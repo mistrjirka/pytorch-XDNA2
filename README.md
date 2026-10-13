@@ -1,8 +1,6 @@
 # torch-xdna2
 
-Experimental first-class PyTorch backend for the AMD XDNA2 NPU in Ryzen AI / Strix systems.
-
-The target interface is ordinary PyTorch:
+A PyTorch backend for the AMD XDNA2 NPU in Ryzen AI (Strix) laptops. It adds a `torch.device("xdna")` that trains BF16 models with the usual PyTorch calls:
 
 ```python
 import torch
@@ -18,9 +16,62 @@ loss.backward()
 optimizer.step()
 ```
 
-No model rewrite is required for the first-class device path. Unsupported operations execute on the CPU over the same host-visible XRT-backed tensor storage.
+The model code does not change. Operations the NPU cannot run execute on the CPU over the same XRT-backed memory, so every PyTorch op works on the device.
 
-> **Status:** experimental / alpha. Current performance work targets BF16 training on XDNA2. FP32 tensors mostly use CPU compatibility paths and are not the performance target.
+Status: alpha. Only BF16 training is a performance target. FP32 tensors work through CPU paths and are not accelerated.
+
+## Performance
+
+The backend aims to be at least as fast as PyTorch CPU BF16 on every model, and faster where the NPU can help. Most of the speedup on small models comes from the host side (see [what makes it faster](#what-makes-it-faster)); the NPU itself runs 3x3 convolutions and a few matrix shapes.
+
+Setup: Ryzen AI 9 365, XRT 2.21.75, PyTorch 2.14.1, Python 3.12, BF16, AC power, 16 CPU threads. Each model trains for 10 timed steps after 24 warmup steps, CPU and XDNA in separate processes, two ABBA rounds. Times are the median step.
+
+| Model | Input (batch) | CPU ms | XDNA ms | Speedup |
+|---|---|---|---|---|
+| resnet18 | 3x64x64 (32) | 53.7 | 46.6 | 1.15x |
+| resnet18 | 3x224x224 (8) | 98.2 | 84.7 | 1.16x |
+| vgg11 | 3x128x128 (8) | 225.0 | 173.3 | 1.30x |
+| mobilenet_v3_small | 3x96x96 (32) | 55.8 | 57.4 | 0.97x |
+| 3-level U-Net | 3x96x96 (8) | 69.1 | 48.4 | 1.43x |
+| Transformer encoder, 4 layers, d=256 | 128 tokens (16) | 87.0 | 83.4 | 1.04x |
+| MLP 784-1024-1024-10 | 784 (256) | 3.8 | 3.3 | 1.16x |
+| LSTM, 2 layers, 256 hidden | 64x64 (32) | 18.6 | 18.0 | 1.03x |
+| 1-D conv audio classifier | 16000 samples (16) | 26.1 | 24.6 | 1.06x |
+| Conv autoencoder | 3x128x128 (16) | 27.3 | 27.2 | 1.01x |
+| Embedding + MLP | 64 tokens (128) | 5.5 | 2.7 | 2.03x |
+| NIS style-transfer net (MyNet) | 3x36x36 (40) | 145.3 | 93.0 | 1.56x |
+
+Geometric mean over the 12 models: 1.21x. Data: `benchmarks/results/zoo_fae72c2_ac.json`; reproduce with `python benchmarks/model_zoo.py --rounds 2`. Run-to-run noise on a laptop is about 5 to 10 percent, so mobilenet_v3 (0.97x), the conv autoencoder and the LSTM should be read as equal to the CPU. The losses of the two devices match in the first step and stay close afterwards (the fused optimizer rounds slightly differently in BF16).
+
+Real training scripts, measured with the scripts' own model, loss and optimizer:
+
+- NIS `style_transfer.py` (MyNet, batch 40, 36x36, VGG loss, Adam): 1.33x to 1.39x faster per training step than CPU BF16 in two ABBA runs (171.8 to 128.8 ms on 2026-10-10, 187.7 to 135.5 ms on 2026-10-13, one round). `benchmarks/nis_style_transfer.py` runs this comparison.
+- Full-frame DRIVE segmentation, `MyNet(3,1,7)`, batch 4, 584x564, training plus validation: about 1.4x faster end to end in an earlier measurement (0.151 to 0.155 it/s on CPU, 0.210 to 0.212 it/s on XDNA). It has not been re-run since the cleanup of 2026-10-12; details are in [docs/OPTIMIZATION_LOG.md](docs/OPTIMIZATION_LOG.md).
+
+These numbers describe one machine and these workloads. They are not a general claim.
+
+### What makes it faster
+
+- **Backward pass on the calling thread.** PyTorch runs the backward pass of a non-CPU device on its own thread with its own OpenMP pool, which competes with the forward pool for cores. The backend turns that off (`XDNA_AUTOGRAD_THREAD=1` restores it). It moved the MLP, embedding and mobilenet models from slower than the CPU to equal or faster (MLP 8.0 to 3.8 ms, embedding 11.3 to 5.9 ms, mobilenet 60 to 49 ms).
+- **CPU islands for LSTM and GRU.** On a custom device PyTorch decomposes an LSTM into thousands of small ops. The backend runs the fused oneDNN kernel instead, on zero-copy views of the same memory.
+- **Fused optimizers.** Adam, AdamW and SGD use PyTorch's fused kernels by default.
+- **NPU convolutions.** 3x3, stride 1, padding 1 convolutions run on the NPU for forward, input gradient and weight gradient (the `conv3x3w` family). Small ones stay on the CPU, because the NPU call has a fixed cost of about 0.5 ms and the weight-gradient program costs a 2.6 ms hardware-context switch.
+- **A step autotuner.** The first optimizer that trains XDNA parameters times whole training steps in three modes (all NPU, NPU without weight gradients, CPU only) and keeps the fastest. It decides on the 21st optimizer step, or later if kernels are still compiling. `xdna_train.autotune_result()` shows the choice.
+
+### Where the NPU is not used
+
+The NPU executes only: 3x3 convolutions as above (up to 36 columns per pass; wider images run as vertical strips), three fixed bf16 matrix shapes (256x768x3072, 256x3072x768, 3072x256x768), and the full-frame DRIVE decoder programs. Transformers, MLPs, LSTMs, depthwise and 1x1 convolutions, normalization and elementwise ops run on the CPU. The 1.04x of the transformer comes from the host-side changes above, not from the NPU.
+
+NPU convolutions use BF16 activations with BFP16 weights and operands. The relative error against FP32 is about 1 percent, against 0.2 percent for CPU BF16. A 300-step NIS training run with every eligible convolution in this arithmetic tracked BF16 training within noise (`benchmarks/bfp16_training_gate.py`).
+
+## Networks and operations tested
+
+- The 12 models in the table above (`benchmarks/model_zoo.py`): ResNet, VGG, MobileNet, U-Net, Transformer, MLP, LSTM, 1-D conv, conv autoencoder, embedding.
+- NIS style transfer and DRIVE segmentation, the two workloads the backend was built for.
+- `torch-xdna2-coverage` trains small motifs end to end: MLP, residual CNN, U-Net-like decoder, Transformer, MobileNet-style depthwise, embedding + MLP, and `nis-mini` (the NIS MyNet graph at 72x68). At that size almost all convolutions stay on the CPU, so `nis-mini` checks coverage and correctness, not speed. It also reports which ops fall back to the CPU.
+- Correctness scripts in `tests/` check views and storage resizing, deferred writes, weight-cache invalidation, LSTM/GRU gradients including dropout and `create_graph`, and CPU/XDNA loss agreement (see [Tests](#tests)).
+
+Not tested: FP32 or FP16 training, inference-only speed, several processes using the NPU at once, PyTorch versions other than 2.14.
 
 ## Install
 
@@ -32,16 +83,9 @@ You need:
 - AMD XRT development headers and runtime (`xrt/xrt_device.h`, `libxrt_coreutil.so`);
 - a C++20 compiler.
 
-On the Arch Linux development machine the XRT packages are:
+On the Arch Linux development machine the XRT packages are `xrt` and `xrt-plugin-amdxdna`. The Python package does not install the kernel driver or XRT.
 
-```text
-xrt
-xrt-plugin-amdxdna
-```
-
-The Python package does **not** install the kernel driver or XRT.
-
-### 2. Install directly from GitHub
+### 2. Install from GitHub
 
 With uv:
 
@@ -49,47 +93,23 @@ With uv:
 uv pip install "git+https://github.com/mistrjirka/pytorch-XDNA2.git"
 ```
 
-Install the PyTorch build you want first (for example ROCm on AMD systems). If you are force-reinstalling only this backend and want to preserve that PyTorch build, use:
+Install the PyTorch build you want first. To reinstall only this backend and keep your PyTorch build:
 
 ```bash
 uv pip install --reinstall --no-deps "git+https://github.com/mistrjirka/pytorch-XDNA2.git"
 ```
 
-Or add it to a uv project:
+Or add it to a uv project with `uv add "git+https://github.com/mistrjirka/pytorch-XDNA2.git"`, or use `pip install` with the same URL.
+
+The `conv3x3w` convolutions need an [mlir-aie / IRON](https://github.com/Xilinx/mlir-aie) Python environment to compile their instruction streams on first use (about 7 s each, cached under `~/.cache/torch-xdna2/`). Point `XDNA_IRON_PYTHON` at it, or put it at `~/mlir-aie-env`. Without it those convolutions stay on the CPU. During the first training run, while streams compile, steps run on the CPU and the autotuner repeats its measurement once the builds finish.
+
+The first import builds a small native bridge against the installed PyTorch and caches it under `~/.cache/torch-xdna2/`. To build and check explicitly:
 
 ```bash
-uv add "git+https://github.com/mistrjirka/pytorch-XDNA2.git"
+python -m xdna_train      # or: torch-xdna2-build
 ```
 
-With pip:
-
-```bash
-pip install "git+https://github.com/mistrjirka/pytorch-XDNA2.git"
-```
-
-The conv3x3w NPU convolution families (large 3x3 convs, forward/dX/dW) need an
-[mlir-aie / IRON](https://github.com/Xilinx/mlir-aie) Python environment to compile their
-instruction streams on first use (~7 s each, cached under `~/.cache/torch-xdna2/`). Point
-`XDNA_IRON_PYTHON` at it (or put it at `~/mlir-aie-env`); without it those convs silently
-stay on the CPU. See [docs/OPTIMIZATION_LOG.md](docs/OPTIMIZATION_LOG.md) for what is
-accelerated and what was tried.
-
-The first import builds a small native bridge against the **exact installed PyTorch ABI** and caches it under `~/.cache/torch-xdna2/`. Validated XDNA instruction streams are bundled with the package.
-
-To build/check explicitly:
-
-```bash
-python -m xdna_train
-# or
-torch-xdna2-build
-```
-
-If XRT is in a non-standard location:
-
-```bash
-export XRT_INCLUDE_DIR=/path/to/xrt/include
-export XRT_LIB_DIR=/path/to/xrt/lib
-```
+If XRT is in a non-standard location, set `XRT_INCLUDE_DIR` and `XRT_LIB_DIR`.
 
 ## Quick check
 
@@ -97,230 +117,92 @@ export XRT_LIB_DIR=/path/to/xrt/lib
 import torch
 import xdna_train
 
-xdna_train.register_xdna_device()
 print(torch.xdna.is_available())
-
 x = torch.ones(1024, dtype=torch.bfloat16, device="xdna")
 print(x.device, x.cpu()[:4])
 ```
 
 ### What `import xdna_train` changes in the process
 
-Importing registers the device (like other out-of-tree PyTorch backends), so
-`torch.device("xdna")` works without further calls. The first import compiles
-the native extension into `~/.cache/torch-xdna2` (later imports reuse it).
-Effects outside XDNA tensors are kept small:
+Importing registers the device, as other out-of-tree PyTorch backends do, so `torch.device("xdna")` works without further calls. If registration fails (no NPU, a missing driver, all hardware contexts in use), the import prints a warning and the rest of PyTorch is unaffected. Outside XDNA tensors the changes are small:
 
-- `Module.to("xdna")`, `.xdna()` and `.to_empty(device="xdna")` keep the
-  module's `Parameter` objects (PyTorch would create new ones for an
-  out-of-tree device, leaving an optimizer built before the move on the old
-  CPU tensors). Other conversions keep PyTorch's default behaviour.
-- Optimizer hooks act only on XDNA parameters: fused kernels by default, a
-  version bump after fused steps (the NPU weight cache relies on it), and the
-  step autotuner, which only times an optimizer that trains XDNA parameters.
-- The CPU allocator is wrapped so CPU fallback ops can write their outputs
-  straight into NPU-visible memory; other CPU allocations pass through
-  unchanged (`XDNA_ADOPT_HOST_OUTPUTS=0` disables the wrapper).
-- Backward runs on the calling thread for the importing thread (see below).
+- `Module.to("xdna")`, `.xdna()` and `.to_empty(device="xdna")` keep the module's `Parameter` objects. PyTorch would create new ones for an out-of-tree device, which leaves an optimizer built before the move pointing at the old CPU tensors. Other conversions behave as usual.
+- Optimizer hooks act only on XDNA parameters: fused kernels by default, a version bump after fused steps (the NPU weight cache relies on it), and the step autotuner.
+- The CPU allocator is wrapped so CPU fallback ops can write their results straight into NPU-visible memory. Other allocations pass through (`XDNA_ADOPT_HOST_OUTPUTS=0` removes the wrapper).
+- The backward pass runs on the calling thread for the thread that imported the package.
 
-## What is implemented
+## How it works
 
-The current backend uses PyTorch `PrivateUse1` renamed to `xdna` and provides:
+The backend registers PyTorch's `PrivateUse1` device under the name `xdna`. Tensors live in XRT buffer objects mapped into host memory. A coherency tracker records whether the host or the NPU wrote last, because the NPU's DMA is not cache coherent and needs explicit flushes. Ops without an NPU implementation run PyTorch's CPU kernels on the mapped memory without copying.
 
-- `torch.device("xdna")` / `torch.xdna`;
-- XRT-BO-backed PyTorch storage;
-- a caching XRT allocator;
-- host/device coherency tracking;
-- CPU execution directly over mapped XRT storage for unsupported operations;
-- BF16 rectangular GEMM forward/dX/dW on XDNA2;
-- BF16 3x3 Conv forward/dX families for validated training geometries;
-- channels-last layout preservation through important compatibility operations;
-- stride-aware view support for non-contiguous tensors when PyTorch can represent the view without copying;
-- native mapped-storage `add.out` support for autograd gradient accumulation, avoiding a large generic CPU-fallback boundary;
-- mapped-storage out-variant coverage for common AdamW/elementwise primitives (`mul`, `div`, `sqrt`, `addcmul`, `addcdiv`, `lerp`, `sigmoid`, `sub`);
-- mapped-storage `addmm.out` and `bmm.out` compatibility paths for Linear/attention shapes not yet covered by the fixed NPU GEMM family;
-- CPU `dW` overlapped with dependency-critical NPU `dX` when that is faster;
-- batch-4 CPU `dW` reduction split into batch-1 oneDNN calls by default, reducing shared LPDDR/fabric pressure during NPU `dX` overlap;
-- full-frame batch-4 decoder/residual programs for the current Strix training path.
+Supported on the NPU or with a native mapped-memory path:
 
-The bundled full-frame family is enabled automatically. The current Strix package also enables validated resident-weight / queue-pipelined fast paths for the large decoder dX family and conv11 dX when their bundled artifacts are present. Disable them independently for A/B debugging (about +7 % step time each on the B4 584x564 workload) with:
+- bf16 matrix multiply for the three shapes above, forward and both gradients;
+- 3x3 convolution forward, input gradient and weight gradient (`conv3x3w`), and the full-frame batch-4 decoder and residual programs used by the DRIVE workload;
+- `add.out`, `mul`, `div`, `sqrt`, `addcmul`, `addcdiv`, `lerp`, `sigmoid`, `sub`, `addmm.out` and `bmm.out` on mapped storage, so autograd accumulation and AdamW avoid the generic fallback;
+- strided views of non-contiguous tensors, channels-last layout, `as_strided`, `set_`, `resize_` and `out=` with the same checks as the CPU backend.
 
-```bash
-XDNA_ENABLE_FAST_FULLFRAME=0 python ...
-XDNA_ENABLE_FAST_CONV11=0 python ...
-```
+Details of the `conv3x3w` family:
 
-Disable the full-frame backend entirely with:
+- One xclbin per family. Instruction streams per (groups, padded width, channel chunks) are compiled on first use in a low-priority background process and cached under `~/.cache/torch-xdna2/<family>/<source hash>/`. Until a stream exists, that convolution runs on the CPU.
+- The weight-gradient program is a second xclbin. NPU weight gradients are deferred until their first reader, normally the optimizer step, and run back to back. Weight gradients below 3 GMAC (`XDNA_CONV3X3W_DW_MIN_MACS`) stay on the CPU: below that the program switch costs more than it saves. A deferred weight gradient that is freed unread is dropped.
+- `torch.xdna.synchronize()` does not run deferred weight gradients. A benchmark that times `backward()` plus `synchronize()` leaves that work out. Time through `optimizer.step()` or read a gradient with `.cpu()` or `.item()`.
+- Convolution outputs are contiguous NCHW. A removed family returned the kernel's native strided layout; CPU BatchNorm on those strides was much slower, and converting once on the producer side took the NIS step from 598 to 510 ms.
 
-```bash
-XDNA_ENABLE_EXPERIMENTAL_FULLFRAME_CONV=0 python ...
-```
+Design rules the backend follows, each learned from a measurement:
 
-For batch-4 heterogeneous Conv backward, the CPU weight-gradient reduction is split into batch-1 oneDNN calls by default. This preserves oneDNN's AVX-512 BF16 compute kernel while reducing the working set and shared memory-fabric pressure seen by concurrent NPU dX. Override or disable it with:
+- Do not promote an NPU primitive from a kernel-only timing; measure the whole training step.
+- Do not build im2col matrices.
+- Overlap CPU and NPU work only when the memory-bandwidth cost has been measured.
+- Do not keep large monotonic buffer arenas just to reduce allocation calls.
 
-```bash
-XDNA_CPU_DW_BATCH_CHUNK=0 python ...   # disable
-XDNA_CPU_DW_BATCH_CHUNK=2 python ...   # alternate chunk size
-```
+See [docs/xdna-device-architecture.md](docs/xdna-device-architecture.md), [docs/fullframe-conv-backward-plan.md](docs/fullframe-conv-backward-plan.md) and [docs/OPTIMIZATION_LOG.md](docs/OPTIMIZATION_LOG.md) (what was tried, with the measurements).
 
 ## Environment variables
 
-Nothing needs to be set for normal use. Every variable, its default and the evidence for
-it is listed in [docs/MODES_AUDIT.md](docs/MODES_AUDIT.md); the ones worth knowing:
+Nothing needs to be set for normal use. [docs/MODES_AUDIT.md](docs/MODES_AUDIT.md) lists every variable with its default and the evidence behind it. The ones worth knowing:
 
 | Purpose | Variables |
 |---|---|
-| Choose NPU paths | `XDNA_NPU_MODE=0\|1\|2` (fixes the mode, disables the tuner), `XDNA_AUTOTUNE=0` (no step tuning), `XDNA_AUTOTUNE_VERBOSE=1` (print the choice), `XDNA_AUTOTUNE_{WARMUP,STEPS,ROUNDS,TOLERANCE}` |
-| Kill switches (A/B runs) | `XDNA_CONV3X3W=0`, `XDNA_CONV3X3W_DW=0`, `XDNA_ENABLE_FAST_FULLFRAME=0`, `XDNA_ENABLE_FAST_CONV11=0`, `XDNA_ENABLE_EXPERIMENTAL_FULLFRAME_CONV=0`, `XDNA_DISABLE_CPU_DW_OVERLAP=1`, `XDNA_CPU_DW_BATCH_CHUNK=0`, `XDNA_CPU_ISLANDS=0`, `XDNA_FUSED_OPTIMIZER=0`, `XDNA_ZERO_COPY_FALLBACK=0`, `XDNA_ADOPT_HOST_OUTPUTS=0` |
-| Keep PyTorch behaviour | `XDNA_AUTOGRAD_THREAD=1` (keep PyTorch's separate autograd device thread) |
-| conv3x3w build and tuning | `XDNA_IRON_PYTHON` (mlir-aie Python; empty disables on-demand builds), `XDNA_CONV3X3W_SYNC_BUILD=1` (build before the first call), `XDNA_CONV3X3W_{MIN_MACS,DW_MIN_MACS}` (size floors), `XDNA_CONV3X3W_FORCE=1` (bypass the cost model), `XDNA_CONV3X3W_PIECES` (pipelined piece count), `XDNA_CONV3X3W_WEIGHT_CACHE=0`, cost-model constants `XDNA_CONV3X3W_{NPU_OVERHEAD_MS,NPU_GMACS,HOST_GBS,CPU_GMACS,MARGIN}` |
-| Artifact overrides (use another build) | `XDNA_CONV3X3W_DIR`, `XDNA_CONV3X3W_DW_DIR` (xclbin + streams), `XDNA_FULLFRAME_ARTIFACT_DIR`, `XDNA_FAST_FULLFRAME_ARTIFACT_DIR`, `XDNA_FAST_CONV11_ARTIFACT_DIR` |
-| Host resources | `XDNA_BO_CACHE_MB` (freed-BO cache size), `XDNA_HOST_THREADS` (intra-op width), `XDNA_CONV_PACK_THREADS` (full-frame pack/unpack width), `XDNA_CPU_DW_BATCH_CHUNK` (batch-split CPU dW, default 1 for B4) |
-| Diagnostics | `XDNA_CONV3X3W_TRACE=1` (per-conv trace), `XDNA_PROFILE_MAPPED_CPU=1` (`xdna_train.mapped_cpu_stats()`), `XDNA_PROFILE_FALLBACK=1` (per-op CPU-fallback counters) |
-| Build and tests | `TORCH_XDNA2_CACHE` (native build cache), `TORCH_XDNA2_BUILD_VERBOSE=1`, `XRT_INCLUDE_DIR`, `XRT_LIB_DIR`, `XDNA_TRAIN_PHYSICAL=1` (enable the pytest hardware tests) |
+| Choose NPU paths | `XDNA_NPU_MODE=0\|1\|2` (fixes the mode and disables the tuner), `XDNA_AUTOTUNE=0` (no step tuning, all NPU paths), `XDNA_AUTOTUNE_VERBOSE=1` (print the choice), `XDNA_AUTOTUNE_{WARMUP,STEPS,ROUNDS,TOLERANCE}` |
+| Switch a feature off for A/B runs | `XDNA_CONV3X3W=0`, `XDNA_CONV3X3W_DW=0`, `XDNA_ENABLE_FAST_FULLFRAME=0`, `XDNA_ENABLE_FAST_CONV11=0`, `XDNA_ENABLE_EXPERIMENTAL_FULLFRAME_CONV=0` (legacy full-frame forward streams only), `XDNA_DISABLE_CPU_DW_OVERLAP=1`, `XDNA_CPU_DW_BATCH_CHUNK=0`, `XDNA_CPU_ISLANDS=0`, `XDNA_FUSED_OPTIMIZER=0`, `XDNA_ZERO_COPY_FALLBACK=0`, `XDNA_ADOPT_HOST_OUTPUTS=0` |
+| PyTorch behaviour | `XDNA_AUTOGRAD_THREAD=1` (keep PyTorch's separate autograd device thread) |
+| `conv3x3w` build and tuning | `XDNA_IRON_PYTHON` (mlir-aie Python; empty disables on-demand builds), `XDNA_CONV3X3W_SYNC_BUILD=1` (build before the first call), `XDNA_CONV3X3W_{MIN_MACS,DW_MIN_MACS}` (size floors), `XDNA_CONV3X3W_FORCE=1` (bypass the cost model), `XDNA_CONV3X3W_PIECES`, `XDNA_CONV3X3W_WEIGHT_CACHE=0`, cost-model constants `XDNA_CONV3X3W_{NPU_OVERHEAD_MS,NPU_GMACS,HOST_GBS,CPU_GMACS,MARGIN}` |
+| Use another build of an artifact | `XDNA_CONV3X3W_DIR`, `XDNA_CONV3X3W_DW_DIR`, `XDNA_FULLFRAME_ARTIFACT_DIR`, `XDNA_FAST_FULLFRAME_ARTIFACT_DIR`, `XDNA_FAST_CONV11_ARTIFACT_DIR` |
+| Host resources | `XDNA_BO_CACHE_MB` (cache of freed buffers), `XDNA_HOST_THREADS`, `XDNA_CONV_PACK_THREADS`, `XDNA_CPU_DW_BATCH_CHUNK` (default 1 for batch 4) |
+| Diagnostics | `XDNA_CONV3X3W_TRACE=1` (per-convolution trace), `XDNA_PROFILE_MAPPED_CPU=1` (`xdna_train.mapped_cpu_stats()`), `XDNA_PROFILE_FALLBACK=1` (per-op CPU fallback counters) |
+| Build and tests | `TORCH_XDNA2_CACHE`, `TORCH_XDNA2_BUILD_VERBOSE=1`, `XRT_INCLUDE_DIR`, `XRT_LIB_DIR`, `XDNA_TRAIN_PHYSICAL=1` (enable the pytest hardware tests) |
 
-Variables that were removed (experiments that were slower or dead code) are no
-longer read; `docs/MODES_AUDIT.md` lists each one with the measurement behind the removal.
+Variables of removed experiments are ignored; setting one prints a warning that names it. `docs/MODES_AUDIT.md` lists each removed variable with the measurement behind the removal.
 
-## Current measured checkpoint
+## Limitations
 
-On the development Ryzen AI 9 365 / Strix machine, XRT 2.21.75, BF16, 16 CPU threads, performance power profile, the real full-frame DRIVE `MyNet(3,1,7)` training+validation loop has recently measured approximately:
-
-```text
-CPU BF16:                              0.151 - 0.155 it/s
-XDNA legacy full-frame path:           ~0.200 - 0.201 it/s
-XDNA q4 resident full-frame + conv11:  ~0.210 - 0.212 it/s
-Mean speedup vs CPU:                   ~1.38x end-to-end
-```
-
-In the latest package-level ABBA bracket, the q4 resident full-frame path alone averaged about 0.2038 it/s; adding the validated conv11 q4 dX path averaged about 0.2111 it/s. The large 256→128 @ 584 decoder dX itself improved from roughly 615 ms to roughly 469 ms, while preserving BF16 numerical agreement with the CPU reference.
-
-A later same-package ABBA test of the batch-split CPU dW scheduler measured 0.20295 it/s enabled versus 0.19823 it/s disabled (+2.4% throughput in that run). On the isolated 256→128 @ 584 backward region, the same change reduced median wall time from about 659 ms to about 621–623 ms while keeping the NPU dX path unchanged and preserving BF16 training loss.
-
-The next generic fallback audit found seven large `aten::add.out` calls in backward costing about 60–66 ms per step through the generic fallback. Registering a mapped-storage `add.out` implementation removed that fallback; a short interleaved NIS check measured roughly 0.2117 it/s with the native overload versus 0.2053 it/s without it, with unchanged loss.
-
-Applying the bounded rolling-DMA schedule to the non-resident forward streams improved fwd292 from about 124 ms to about 97 ms and fwd584 from about 486 ms to about 382 ms without changing the universal XCLBIN. A clean-fork NIS ABBA measured about 0.21572 it/s with the rolled forward streams versus about 0.20995 it/s with the previous streams (+2.7%), with unchanged loss.
-
-The metric is the notebook metric:
-
-```python
-len(train_loader) / (train_time + validation_time)
-```
-
-with training batch size 4 and validation batch size 2.
-
-These numbers are hardware/workload-specific checkpoints, not a general performance claim.
-
-## Design rules
-
-The backend deliberately avoids several XDNA2 performance anti-patterns discovered during development:
-
-- do not promote an NPU primitive from kernel-only timing;
-- do not materialize im2col matrices;
-- preserve useful physical layouts across producer/consumer regions;
-- overlap CPU and NPU only when lifetime and memory-bandwidth costs are measured;
-- do not retain giant monotonic XRT arenas merely to reduce allocation calls;
-- prefer bounded resident physical program families over per-op program switching;
-- measure the complete training loop after every promoted optimization.
-
-See:
-
-- `docs/xdna-device-architecture.md`
-- `docs/fullframe-conv-backward-plan.md`
-
-## Conv output layout
-
-NPU convolutions return contiguous NCHW tensors. A fixed-shape family (since removed)
-returned the kernel's native `[Y,X,B,C]` layout as a strided view; **CPU BatchNorm
-forward/backward was substantially slower** on those strides (zero-copy does not imply
-cheap CPU execution), and one producer-side conversion to NCHW took the real NIS
-style-transfer step from 598.3 to 510.1 ms (10 Torch threads, B40, 36x36, before conv3x3w). Run the hardware smoke test with
-`python tests/run_conv_output_layout.py`, or with `pytest` installed,
-`XDNA_TRAIN_PHYSICAL=1 pytest tests/test_conv_output_layout.py`.
-
-## conv3x3w: general 3x3 convolution family
-
-`xdna_train/_designs/conv3x3w.py` (forward and dX) and `conv3x3w_dw.py` (dW)
-run any 3x3 / stride-1 / pad-1 convolution with width <= 36 on the full
-array: bf16 activations with bfp16 weights/operands, ~1% relative error
-against FP32 (CPU BF16 is ~0.2%). A 300-step NIS training run with every
-eligible forward, dX and dW in this arithmetic tracked BF16 training within
-noise (`benchmarks/bfp16_training_gate.py`).
-
-- One xclbin per family; instruction streams per (groups, padded width,
-  channel chunks[, pass]) are compiled on first use in a niced background
-  process (~7 s each) and cached under `~/.cache/torch-xdna2/<family>/<source
-  hash>/`. Until a stream exists the convolution runs on the CPU.
-  `XDNA_IRON_PYTHON` names the mlir-aie (IRON) Python used for builds.
-- dW lives in a second xclbin; a hardware-context switch costs ~2.6 ms, so NPU
-  dWs are deferred to the gradient's first reader (normally the optimizer)
-  and run back to back. dWs below 1 GMAC stay on the CPU, overlapped with
-  the NPU dX chain.
-- Switches: `XDNA_CONV3X3W=0`, `XDNA_CONV3X3W_DW=0`,
-  `XDNA_CONV3X3W_MIN_MACS`, `XDNA_CONV3X3W_DW_MIN_MACS`,
-  `XDNA_CONV3X3W_WEIGHT_CACHE=0`, `XDNA_CONV3X3W_SYNC_BUILD=1` (build before
-  the first call, for tests).
-- Before pushing: `PYTHONPATH=. python tests/quick_check.py` (~15 s; trains a
-  small conv net on CPU and XDNA and compares the loss, then the fast
-  scripts below).
-- Tests: `tests/run_conv3x3w_pack.py`, `tests/run_conv3x3w_torch.py`
-  (includes the weight cache under every optimizer, fused ones too),
-  `tests/run_conv3x3w_hw.py`, `tests/run_conv3x3w_dw_hw.py`,
-  `tests/run_view_safety.py` (out-of-bounds `as_strided`, overlapping
-  `copy_`, `unfold` as a view), `tests/run_deferred_dw.py` (deferred NPU dW
-  does not read X / dY after backward), `tests/run_conv_output_layout.py`
-  (contiguous NCHW output feeds CPU BatchNorm), `tests/run_conv3x3w_costmodel.py`.
-
-### Never slower than the CPU: what the backend does for every model
-
-- **Backward on the calling thread.** PyTorch normally runs a non-CPU
-  device's backward on a separate thread with its own OpenMP pool, which
-  fights the forward pool for cores. `register_xdna_device()` disables that
-  for the registering thread (`XDNA_AUTOGRAD_THREAD=1` restores it).
-- **Step autotuner.** During the first ~21 steps of the first optimizer
-  that trains XDNA parameters, the backend times
-  whole training steps with all NPU paths, without NPU weight gradients, and
-  CPU only (ABBA order), and keeps the fastest. An NPU mode must win by 3 %.
-  `xdna_train.autotune_result()` shows the choice, and
-  `XDNA_AUTOTUNE_VERBOSE=1` prints it. `XDNA_NPU_MODE=0|1|2` fixes the mode,
-  and `XDNA_AUTOTUNE=0` keeps all NPU paths without measuring.
-- **CPU islands.** `nn.LSTM` and `nn.GRU` run as PyTorch's fused oneDNN CPU
-  kernels on zero-copy views of the XDNA tensors (`XDNA_CPU_ISLANDS=0`
-  disables this).
-- **Fused optimizers.** Adam, AdamW and SGD param groups that left both
-  `fused` and `foreach` unset use PyTorch's fused kernel
-  (`XDNA_FUSED_OPTIMIZER=0` disables this). Fused kernels do not bump the
-  parameters' version counters, so a post-step hook does, or NPU convs
-  would keep using cached old weights.
-- **Deferred weight gradients.** An NPU dW is not run when the backward pass
-  ends: it runs on the first read of the gradient (normally the optimizer
-  step) and is dropped if the gradient is freed unread. So
-  `torch.xdna.synchronize()` does **not** flush it, and a benchmark that
-  times `backward()` plus `synchronize()` leaves the dW out. Time through
-  `optimizer.step()` or read a gradient (`.cpu()`, `.item()`).
-  Weight gradients below 3 GMAC (`XDNA_CONV3X3W_DW_MIN_MACS`) stay on the
-  CPU: below that the NPU dW's program switch costs more than it saves.
-
-NIS style transfer (MyNet(3,3,5), B40, 36x36, VGG loss, Adam), Ryzen AI 9 365
-on AC, quick-mode ABBA (`benchmarks/nis_style_transfer.py`): CPU BF16 171.4
-ms/step, XDNA 147.7 ms/step (1.16x); without NPU dW 167.7 ms/step.
+- BF16 training only; FP32 uses CPU paths.
+- NPU convolution arithmetic is BFP16 (about 1 percent error, see above).
+- The first training run on a machine compiles NPU programs and runs partly on the CPU until they are cached.
+- The NPU has a limited number of hardware contexts. A second process using it at the same time can fail to load its programs.
+- The device is tied to PyTorch 2.14.x. The native bridge depends on the `PrivateUse1` ABI and is rebuilt for each Python/PyTorch/source combination.
+- Linux with the `amdxdna` driver only.
 
 ## Compatibility
 
-Currently tested on:
+Tested on Linux with `amdxdna`, a Ryzen AI 9 365 (XDNA2), XRT 2.21.75, PyTorch 2.14.1 and Python 3.12. The package metadata requires `torch>=2.14,<2.15` and Python 3.12 to 3.14; there is no runtime version check, and installing with `--no-deps` bypasses the metadata pin.
 
-- Linux / `amdxdna`;
-- XDNA2 / Ryzen AI Strix;
-- XRT 2.21.75;
-- PyTorch 2.14.1;
-- Python 3.12;
-- BF16 training.
+## Tests
 
-The package pins the supported PyTorch range to 2.14.x because the native `PrivateUse1` ABI is version-sensitive. The extension is rebuilt for each Python/PyTorch/source fingerprint.
+Before pushing a backend change, run:
 
-## Training coverage suite
+```bash
+PYTHONPATH=. python tests/quick_check.py     # about 1 minute, needs the NPU
+```
 
-The installed `torch-xdna2-coverage` command runs small real training motifs rather than inference-only operator probes. It currently covers MLP, residual CNN, U-Net-like decoder, Transformer, Mobile/depthwise, embedding/MLP, and a `nis-mini` workload. `nis-mini` preserves the NIS MyNet channel widths, all seven residual blocks, both cat/nearest-upsample decoder stages, final 1x1 Conv, sigmoid+BCE, and Adam while shrinking only the spatial input from 584x564 to 72x68. Each result reports full-step time, overload-aware generic CPU fallbacks, and XDNA handlers that still execute CPU math over mapped XRT storage.
+It trains a small conv net on CPU and on XDNA from the same seed and compares the loss (this catches NPU convolutions running on stale weights), then runs 16 correctness scripts: views and `as_strided`, GEMM safety, tensor semantics, deferred weight gradients, pending writes, coherency lifetime, `set_` variants, import side effects, LSTM/GRU islands including dropout and higher-order gradients, convolution packing, the weight-gradient floor, the autotuner with pending builds, and runtime hygiene. Run NPU tests one at a time: two processes loading programs can exhaust the hardware contexts.
+
+Hardware scripts for the convolution family: `tests/run_conv3x3w_torch.py` (weight cache under every optimizer), `run_conv3x3w_hw.py`, `run_conv3x3w_dw_hw.py`, `run_conv3x3w_costmodel.py`, `run_conv_output_layout.py`. With pytest installed, `pytest` runs the import-only tests and `XDNA_TRAIN_PHYSICAL=1 pytest` adds the hardware ones.
+
+Benchmarks (all in `benchmarks/`): `model_zoo.py`, `nis_style_transfer.py`, `conv_shape_sweep.py`, `conv_coverage.py`, `bfp16_training_gate.py`. Run them on AC power and compare CPU and XDNA in alternating order (ABBA), because the first run of a pair sees a cooler chip.
+
+The training coverage suite:
 
 ```bash
 torch-xdna2-coverage --motif all --steps 2 --threads 8
@@ -328,34 +210,16 @@ torch-xdna2-coverage --motif nis-mini --steps 5 --threads 16
 torch-xdna2-coverage --motif transformer --json
 ```
 
-Use this suite as an admission test for generic backend work: an optimization should improve the relevant motif and should not regress unrelated motifs before it is promoted. On the development Strix machine, the first `nis-mini` checkpoint measured about 96.6 ms/step through XDNA versus about 73.0 ms/step on CPU BF16; roughly 75 ms/step of the XDNA run was generic-shape Conv forward/backward still executing on CPU over mapped XRT storage, making it a fast target for broadening NPU Conv support.
+Use it as an admission test: a change should improve its target motif and not regress the others.
 
 ## Development
 
-Build a wheel:
-
 ```bash
-uv build
-```
-
-Install a local checkout:
-
-```bash
-uv pip install --no-deps .
-```
-
-Run the import-only test:
-
-```bash
-pytest
-```
-
-Hardware check:
-
-```bash
-python -m xdna_train
+uv build                         # build a wheel
+uv pip install --no-deps .       # install a local checkout
+python -m xdna_train             # hardware check
 ```
 
 ## License
 
-Project code is MIT licensed. Bundled/generated third-party components retain their own licenses; see `THIRD_PARTY_NOTICES.md` and `LICENSES/`.
+Project code is MIT licensed. Bundled and generated third-party components keep their own licenses; see `THIRD_PARTY_NOTICES.md` and `LICENSES/`.

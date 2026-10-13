@@ -169,3 +169,34 @@ Each removal is its own commit on the pruning branch (`9e1a5de..HEAD`):
 - Lazy decoder values (`XDNA_LAZY_DECODER_VALUES`, `XDNA_LAZY_DECODER_DW`), virtual values, fused cat2+upsample2 forward; their two tests.
 - Shadowed legacy full-frame streams (res146 / dX292 / dX584 of the legacy family), `configure_fast_dx584` and the `XDNA_ENABLE_FAST_DX584` / `XDNA_FAST_DX584_ARTIFACT_DIR` aliases; the `XDNA_FULLFRAME_TM` environment channel (tile M is now passed as an argument).
 - Unused C pack entry points in `conv_pack.cpp`.
+
+## Full-frame DRIVE checkpoints (moved from the README on 2026-10-13)
+
+Measured on the legacy and q4 full-frame paths before the 2026-10-12 cleanup; not re-run since.
+
+On the development Ryzen AI 9 365 / Strix machine, XRT 2.21.75, BF16, 16 CPU threads, performance power profile, the real full-frame DRIVE `MyNet(3,1,7)` training+validation loop has recently measured approximately:
+
+```text
+CPU BF16:                              0.151 - 0.155 it/s
+XDNA legacy full-frame path:           ~0.200 - 0.201 it/s
+XDNA q4 resident full-frame + conv11:  ~0.210 - 0.212 it/s
+Mean speedup vs CPU:                   ~1.38x end-to-end
+```
+
+In the latest package-level ABBA bracket, the q4 resident full-frame path alone averaged about 0.2038 it/s; adding the validated conv11 q4 dX path averaged about 0.2111 it/s. The large 256→128 @ 584 decoder dX itself improved from roughly 615 ms to roughly 469 ms, while preserving BF16 numerical agreement with the CPU reference.
+
+A later same-package ABBA test of the batch-split CPU dW scheduler measured 0.20295 it/s enabled versus 0.19823 it/s disabled (+2.4% throughput in that run). On the isolated 256→128 @ 584 backward region, the same change reduced median wall time from about 659 ms to about 621–623 ms while keeping the NPU dX path unchanged and preserving BF16 training loss.
+
+The next generic fallback audit found seven large `aten::add.out` calls in backward costing about 60–66 ms per step through the generic fallback. Registering a mapped-storage `add.out` implementation removed that fallback; a short interleaved NIS check measured roughly 0.2117 it/s with the native overload versus 0.2053 it/s without it, with unchanged loss.
+
+Applying the bounded rolling-DMA schedule to the non-resident forward streams improved fwd292 from about 124 ms to about 97 ms and fwd584 from about 486 ms to about 382 ms without changing the universal XCLBIN. A clean-fork NIS ABBA measured about 0.21572 it/s with the rolled forward streams versus about 0.20995 it/s with the previous streams (+2.7%), with unchanged loss.
+
+The metric is the notebook metric:
+
+```python
+len(train_loader) / (train_time + validation_time)
+```
+
+with training batch size 4 and validation batch size 2.
+
+These numbers are specific to this machine and workload.
