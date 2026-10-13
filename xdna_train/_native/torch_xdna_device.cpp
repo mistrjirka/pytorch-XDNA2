@@ -359,6 +359,13 @@ struct DeferredHostJob {
 // comes from the conv backward after the last NPU dX of the step (learned from
 // the previous steps, see AsyncDwPolicy), so the dW passes run while the CPU
 // finishes the rest of backward.  A job a reader already started is skipped.
+// Opt-in experiment (XDNA_PREWARM_FWD=1): when the helper thread finishes the last
+// queued dW of a step it runs one tiny forward dispatch so the NPU's switch back
+// to the forward/dX program happens during the CPU backward tail.
+void conv3x3w_prewarm_after_dw();
+std::atomic<uint64_t> g_prewarm_runs{0};
+std::atomic<uint64_t> g_prewarm_us{0};
+
 class DeferredJobLauncher {
  public:
   static DeferredJobLauncher& instance() {
@@ -409,6 +416,12 @@ class DeferredJobLauncher {
       if (job->claim()) {
         ++started_;
         job->run_claimed();
+        bool drained;
+        {
+          std::lock_guard<std::mutex> lock(m_);
+          drained = ready_.empty();
+        }
+        if (drained) conv3x3w_prewarm_after_dw();
       }
     }
   }
@@ -1823,6 +1836,38 @@ struct XdnaConv3x3wRuntime {
   std::mutex mutex;  // kernel, streams, dispatch
   ShimKernel* kernel = nullptr;
   std::map<std::string, std::unique_ptr<Conv3x3wStream>> streams;
+  std::shared_ptr<Conv3x3wPacked> pw_in, pw_out;  // prewarm scratch
+
+  // Run the smallest ready stream once on scratch buffers (output discarded):
+  // a dispatch whose only purpose is to make the NPU load this program.
+  void prewarm() {
+    std::lock_guard<std::mutex> guard(mutex);
+    if (!kernel) return;
+    const Conv3x3wStream* best = nullptr;
+    long best_g = 0, best_c = 0;
+    for (const auto& [key, st] : streams) {
+      if (st->wslots.empty() || st->wslots.front().bo == nullptr) continue;
+      long g = 0, w = 0, c = 0;
+      if (std::sscanf(key.c_str(), "g%ld_w%ld_c%ld", &g, &w, &c) != 3) continue;
+      if (!best || g < best_g) { best = st.get(); best_g = g; best_c = c; }
+    }
+    if (!best) return;
+    const size_t in_bytes = size_t(best_g * best_c) * size_t(kGroupRows * kRowBytes);
+    const size_t out_bytes = size_t(best_g * kGroupOutRows * kN * 2);
+    if (!pw_in || pw_in->bytes != in_bytes) {
+      pw_in = acquire_packed(in_bytes);
+      std::memset(pw_in->ptr, 0, in_bytes);
+      if (shim_bo_sync_to_device(pw_in->bo) != 0) return;
+    }
+    if (!pw_out || pw_out->bytes != out_bytes) pw_out = acquire_npu_out(out_bytes);
+    ShimBo* data[3] = {pw_in->bo, best->wslots.front().bo, pw_out->bo};
+    const auto t0 = std::chrono::steady_clock::now();
+    if (shim_run_kernel(kernel, 3, best->instr, best->instr_words, data, 3) != 0) return;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+    g_prewarm_runs.fetch_add(1, std::memory_order_relaxed);
+    g_prewarm_us.fetch_add(uint64_t(us), std::memory_order_relaxed);
+  }
 
   static int64_t ceil_div(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
@@ -2282,6 +2327,20 @@ struct XdnaConv3x3wRuntime {
 std::unique_ptr<XdnaConv3x3wRuntime>& conv3x3w_runtime_slot() {
   static auto* slot = new std::unique_ptr<XdnaConv3x3wRuntime>();
   return *slot;
+}
+
+std::atomic<int> g_prewarm_enabled{[] {
+  const char* raw = std::getenv("XDNA_PREWARM_FWD");
+  return int(raw != nullptr && raw[0] != 0 && raw[0] != '0');
+}()};
+
+void conv3x3w_prewarm_after_dw() {
+  if (!g_prewarm_enabled.load(std::memory_order_relaxed)) return;
+  try {
+    if (auto& rt = conv3x3w_runtime_slot()) rt->prewarm();
+  } catch (...) {
+    // a failed prewarm only loses the experiment, never the step
+  }
 }
 
 // conv3x3w_dw: weight gradient of the same convolutions on the NPU
@@ -5089,6 +5148,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return prev;
   });
   m.def("conv3x3w_npu_runs", []() { return g_conv3x3w_npu_runs.load(); });
+  m.def("set_prewarm_fwd", [](int on) { g_prewarm_enabled.store(on); });
   m.def("iron_builds_pending", []() {
     int n = 0;
     if (auto& rt = conv3x3w_runtime_slot()) n += rt->builder.outstanding.load();
@@ -5151,6 +5211,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["kicks"] = py::int_(launcher.kicks());
     out["started_by_helper"] = py::int_(launcher.started_by_thread());
     out["dx_per_step"] = py::int_(policy.stable.load());
+    out["prewarm_runs"] = py::int_(g_prewarm_runs.load());
+    out["prewarm_ms"] = py::float_(double(g_prewarm_us.load()) / 1e3);
     return out;
   });
   m.def("mapped_cpu_stats", []() {

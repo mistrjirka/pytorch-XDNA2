@@ -81,3 +81,20 @@ real-data run is still to be confirmed.
 Re-measured with the new script (fixed mode 2, 10 threads): 106.2 ms median
 unprofiled.  Automatic policy: the autotuner selected mode 2 (samples 108-136 ms,
 noisy; median wall 114 ms in that run).
+
+## Prewarm experiment (opt-in `XDNA_PREWARM_FWD=1`, default off)
+
+When the dW helper thread finishes the last queued dW of a step it runs the smallest ready
+forward stream once on scratch buffers (about 3.4 ms of NPU time, in the background), so the
+NPU's switch back to the forward/dX program happens during the CPU backward tail.
+
+- Mechanism verified: the first forward conv's host wait falls from 2.8 ms to 0.4 ms
+  (`XDNA_CONV3X3W_TRACE`), so that wait was the program switch.
+- Full-step effect NOT established.  Separate-process ABBA (warm 40, 40 timed steps, fused
+  loss, 8 runs each): median 92.55 off vs 92.25 on (-0.3 ms; mean without the outlier -1.1).
+  In-process alternation (toggle `set_prewarm_fwd`): steady blocks about -2 to -5 ms, but a
+  toggle leaves a transient of more than a block (first block after switching is 5-15 ms
+  slower), thermal drift hit the late blocks, and the clean pairs are few.  Run-to-run noise
+  is about +-2 ms.  Best reading: a gain of roughly 0-3 ms, not shown to beat noise.
+- Not a promised 3%.  To settle it: a long run with many separate-process pairs, or find the
+  toggle transient (not understood).
