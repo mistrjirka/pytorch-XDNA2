@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 
@@ -342,6 +343,116 @@ inline void scatter_channels(const uint16_t* s, uint16_t* d, std::size_t dstride
   }
   for (; x < nx; ++x)
     for (int n = 0; n < nv; ++n) d[std::size_t(n) * dstride + x] = s[std::size_t(x) * kN + n];
+}
+
+// Copy `bytes` (a multiple of 64) with streaming stores; dst 64-byte aligned.
+__attribute__((target("avx512f,avx512bw")))
+inline void stream_copy64(char* dst, const char* src, std::size_t bytes) {
+  for (std::size_t k = 0; k < bytes; k += 64)
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + k), _mm512_loadu_si512(static_cast<const void*>(src + k)));
+}
+
+
+bool have_avx512bw();
+
+// Tiled unpack for single-strip images (S == 1).  The generic loop below scatters one
+// image row at a time: every channel gets a 72-byte write into its own plane, the
+// destination lines are read for ownership first, and cold memory runs at about
+// 40 GB/s.  Here one work item is (image, block of 32 channels): it transposes all
+// the rows of the piece into a cache-resident buffer of 32 plane segments and then
+// writes each segment out contiguously with streaming stores (no read for
+// ownership).  Rows only partly inside [p0, p1) go through scatter_channels.
+// Returns false when the shape is not worth it (the generic loop runs instead).
+bool unpack_strips_s1_tiled(const uint16_t* c, uint16_t* dst, int B, int H, int W,
+                            int cout_valid, int C_total, int c_start, int p0, int p1) {
+  static const bool enabled = [] {
+    // opt-in: bit-exact (tests/run_conv3x3w_pack.py) and faster on some calls, but no
+    // step-level gain could be measured, so it is not the default
+    const char* e = std::getenv("XDNA_UNPACK_TILED");
+    return e != nullptr && e[0] != 0 && e[0] != '0';
+  }();
+  const std::size_t HW = std::size_t(H) * W;
+  const int ncg = (cout_valid + 31) / 32;
+  const int wp0 = W + 2;
+  const std::size_t img = std::size_t(H + 2) * wp0;
+  // only the images the piece touches (a piece is a few pixel groups; iterating over
+  // all images would leave most threads without work under the static schedule)
+  const int b0 = int(std::size_t(p0) / img);
+  const int b1 = int((std::size_t(p1) - 1) / img) + 1 < B ? int((std::size_t(p1) - 1) / img) + 1 : B;
+  if (!enabled || !have_avx512bw() || W < 8 || cout_valid < 8 || b1 <= b0 ||
+      (b1 - b0) * ncg < 2 * g_pack_threads)
+    return false;
+  const bool nt = std::size_t(b1 - b0) * cout_valid * HW * 2 >= 3000000;
+  const int wp = W + 2;
+  const std::size_t bstride = (HW + 31) / 32 * 32;
+#pragma omp parallel num_threads(g_pack_threads)
+  {
+    uint16_t* buf = static_cast<uint16_t*>(std::aligned_alloc(64, 32 * bstride * sizeof(uint16_t)));
+#pragma omp for collapse(2) schedule(static)
+    for (int b = b0; b < b1; ++b) {
+      for (int cg = 0; cg < ncg; ++cg) {
+        const int nc = cout_valid - cg * 32 < 32 ? cout_valid - cg * 32 : 32;
+        // rows fully inside the piece form [ya, yb); the rows around them may be partial
+        int ya = H, yb = 0;
+        for (int y = 0; y < H; ++y) {
+          const long pr = long(std::size_t(b) * (H + 2) + y) * wp;
+          if (pr >= p0 && pr + W <= p1) {
+            if (y < ya) ya = y;
+            yb = y + 1;
+          }
+        }
+        for (int y = 0; y < H; ++y) {
+          const long pr = long(std::size_t(b) * (H + 2) + y) * wp;
+          if (pr + W <= p0 || pr >= p1) continue;  // outside the piece
+          const bool full = pr >= p0 && pr + W <= p1;
+          if (!full) {  // partial row: scatter its in-range pixels directly
+            const int ta = pr < p0 ? int(p0 - pr) : 0;
+            const int tb = pr + W > p1 ? int(p1 - pr) : W;
+            scatter_channels(c + std::size_t(pr + ta - p0) * kN + cg * 32,
+                             dst + ((std::size_t(b) * C_total + c_start + cg * 32) * H + y) * W + ta,
+                             HW, tb - ta, nc);
+            continue;
+          }
+          const uint16_t* s0 = c + std::size_t(pr - p0) * kN + cg * 32;
+          uint16_t* brow = buf + std::size_t(y - ya) * W;
+          for (int x8 = 0; x8 < W; x8 += 8) {
+            const int nx = W - x8 < 8 ? W - x8 : 8;
+            for (int n8 = 0; n8 < nc; n8 += 8) {
+              if (nx == 8 && n8 + 8 <= nc) {
+                transpose8x8_u16(s0 + std::size_t(x8) * kN + n8, kN, brow + std::size_t(n8) * bstride + x8, bstride);
+              } else {
+                const int nn = nc - n8 < 8 ? nc - n8 : 8;
+                for (int j = 0; j < nn; ++j)
+                  for (int i = 0; i < nx; ++i)
+                    brow[std::size_t(n8 + j) * bstride + x8 + i] = s0[std::size_t(x8 + i) * kN + n8 + j];
+              }
+            }
+          }
+        }
+        if (yb > ya) {
+          const std::size_t seg = std::size_t(yb - ya) * W * sizeof(uint16_t);
+          for (int n = 0; n < nc; ++n) {
+            char* d = reinterpret_cast<char*>(
+                dst + (std::size_t(b) * C_total + c_start + cg * 32 + n) * HW + std::size_t(ya) * W);
+            const char* sb = reinterpret_cast<const char*>(buf + std::size_t(n) * bstride);
+            if (!nt) {
+              std::memcpy(d, sb, seg);
+              continue;
+            }
+            std::size_t head = (64 - (reinterpret_cast<uintptr_t>(d) & 63)) & 63;
+            if (head > seg) head = seg;
+            std::memcpy(d, sb, head);
+            const std::size_t body = (seg - head) & ~std::size_t(63);
+            stream_copy64(d + head, sb + head, body);
+            std::memcpy(d + head + body, sb + head + body, seg - head - body);
+          }
+        }
+      }
+    }
+    _mm_sfence();
+    std::free(buf);
+  }
+  return true;
 }
 }  // namespace
 
@@ -927,6 +1038,7 @@ void xdna_conv3x3w_unpack_output_strips_range_bf16(
   const int Bv = B * S;
   const std::size_t img = std::size_t(H + 2) * wp;
   if (p1 <= p0) return;
+  if (S == 1 && unpack_strips_s1_tiled(c, dst, B, H, W, cout_valid, C_total, c_start, p0, p1)) return;
   const int v0 = int(std::size_t(p0) / img);
   const int v1 = int((std::size_t(p1) - 1) / img) + 1 < Bv ? int((std::size_t(p1) - 1) / img) + 1 : Bv;
 #pragma omp parallel for num_threads(g_pack_threads) collapse(2) schedule(static)

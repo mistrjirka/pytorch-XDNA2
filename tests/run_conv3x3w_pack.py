@@ -3,6 +3,8 @@
 import ctypes, os, shlex, subprocess, sys, tempfile, time
 import numpy as np
 
+os.environ["XDNA_UNPACK_TILED"] = "1"  # cover the opt-in tiled unpack (read once at the first call)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "xdna_train", "_designs"))
 import conv3x3w_host as ref
@@ -300,6 +302,44 @@ def bfp_case(B, C, H, W):
 for s in [(2, 64, 8, 36), (2, 70, 9, 30), (2, 3, 7, 68), (3, 128, 4, 112), (2, 64, 5, 35),
           (40, 256, 36, 36), (8, 64, 48, 48)]:
     bfp_case(*s)
+
+
+def unpack_s1_case(B, H, W, cv, CT, cs, threads):
+    """Single-strip unpack over group-aligned and arbitrary pieces (the tiled path
+    handles pieces that start or end mid-row / mid-image) against a numpy reference."""
+    lib.xdna_conv_set_threads(threads)
+    wp = W + 2
+    img = (H + 2) * wp
+    total = B * img
+    rows = rng.integers(0, 65535, size=(total + 4096, 128), dtype=np.uint16)
+    ref_out = np.zeros((B, CT, H, W), np.uint16)
+    ref_out[:, cs:cs + cv] = rows[:total].reshape(B, H + 2, wp, 128)[:, :H, :W, :cv].transpose(0, 3, 1, 2)
+    ok = True
+    for trial in range(6):
+        if trial % 2 == 0:
+            cuts = sorted({0, total} | {k * 2048 for k in range(1, total // 2048 + 1)
+                                        if rng.random() < 0.7 and k * 2048 < total})
+        else:
+            cuts = sorted({0, total} | {int(v) for v in rng.integers(1, total, size=int(rng.integers(1, 5)))})
+        out = np.zeros((B, CT, H, W), np.uint16)
+        for a, b_ in zip(cuts[:-1], cuts[1:]):
+            piece = np.ascontiguousarray(rows[a:b_])
+            lib.xdna_conv3x3w_unpack_output_strips_range_bf16(
+                piece.ctypes.data, out.ctypes.data, B, H, W, 1, 0, cv, CT, cs, a, b_)
+        ok &= np.array_equal(out, ref_out)
+    lib.xdna_conv_set_threads(8)
+    return bool(ok)
+
+
+print("unpack S=1 (tiled + generic paths, pieces) vs numpy")
+for case_ in [(40, 36, 36, 128, 256, 0), (40, 36, 36, 67, 195, 128), (8, 36, 36, 128, 128, 0),
+              (6, 20, 20, 128, 200, 64), (5, 17, 37, 100, 150, 3), (16, 9, 9, 128, 128, 0),
+              (16, 18, 18, 128, 256, 128), (3, 12, 13, 33, 40, 5), (40, 36, 36, 1, 8, 3)]:
+    for th in (1, 8):
+        good = unpack_s1_case(*case_, th)
+        print(f"  B,H,W,cv,CT,cs={case_} threads={th}: {'OK' if good else 'FAIL'}")
+        fails += not good
+
 
 print("ALL OK" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

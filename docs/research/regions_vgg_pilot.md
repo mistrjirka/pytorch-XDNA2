@@ -143,3 +143,27 @@ explicitly.  After `model.to('xdna', bf16)` and building the loss on XDNA the sc
     regions.fuse_perceptual_loss(loss_fn)            # loss_fn = ImageGenLoss(...) on xdna
     sys.path.insert(0, '<repo>/benchmarks'); from nis_adapters import fuse_nis_norm_act
     fuse_nis_norm_act(model)                         # optional; gain not established
+
+## Host packing/unpacking experiment (2026-10-14)
+
+Per-call trace of the current step (fused loss, mode 2): host pack ~11-12 ms + unpack ~8 ms per step over 12 NPU conv
+calls (largest: forward upconv1 pack 3.0, conv11 pack 2.6, dX conv11 unpack 1.8-2.0, dX upconv1 pack 1.5 / unpack 2.0-2.3).
+
+Findings:
+- The strip unpack scatters one image row at a time (72-byte writes into 128 planes, destination lines read for
+  ownership).  A standalone, cache-cold harness (cycling buffers larger than L3) showed 0.72-0.75 ms per 128-channel
+  block (39 GB/s combined, ~57 GB/s counting the read-for-ownership); a hot loop (99 GB/s) hides this, so benchmark cold.
+- A tiled variant (work item = image x 32 channels, transposed into a cache-resident buffer, then streaming stores of
+  whole plane segments) ran 0.39-0.45 ms cold (1.7-1.9x), bit-exact against a numpy reference over 66 random piece
+  layouts at 1/4/10 threads and now in `tests/run_conv3x3w_pack.py` (pieces that start mid-row / mid-image included).
+- First integration was SLOWER in the step (unpack 14.3 vs 7.7 ms): the runtime unpacks in several pixel-group pieces and my
+  loop iterated over all images with a static schedule, leaving most threads idle.  Restricting the loop to the images of the
+  piece fixed that.
+- In place the gain is far smaller than the cold benchmark: per call -34% (dX 256ch), -20% (a forward), 0% (dX 195ch, whose
+  last 3-channel group takes the scalar path); step unpack 8.0-8.5 -> 7.4-8.2 ms.  Paired full-step A/B (6 pairs, thermal
+  outliers included, the machine ran at 88-90 C): paired differences +0.3 +2.0 -1.6 -2.6 0.0 ms (+ one 26.7 ms throttling
+  outlier), median +0.15 ms: no detectable step gain.  So `XDNA_UNPACK_TILED=1` is opt-in, default off.
+- Reading: while a conv runs, the NPU's DMA streams ~46 GB/s through the same DRAM, so host pack/unpack are bandwidth-
+  limited in the overlapped phases; making the kernels faster in isolation does not help, only moving fewer bytes does.
+  That supports the layout-resident / fewer-conversions direction over more pack/unpack polishing.
+- Channels-last on the residual stack (xdna or CPU): 20.25 -> 19.06 ms; oneDNN is not held back by the layout, not pursued.
