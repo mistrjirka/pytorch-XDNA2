@@ -59,3 +59,18 @@ This is a short run, not a convergence study.
 - Target features early (while the generator runs), NPU-resident chain (needs a layout that
   keeps relu/pool/taps on device; all VGG intermediates are loss taps, so residency alone saves nothing here).
 - Prewarming of the NPU program switch: separate opt-in experiment, not started.
+
+## Next target measured: the residual stack (5 blocks, 128ch @ 9x9, B40), mode 2
+
+In isolation (fwd, bwd): 6.4 + 13.7 = **20 ms** of the ~94 ms step.  Profile of the stack: oneDNN
+convolution 5.0 fwd + 11.9 bwd; BatchNorm, LeakyReLU, add and copies together ~2.5 ms.
+- A host-fused BN/activation region would save at most ~2 ms here (elementwise is negligible).
+  The cost is the convolutions: 30 conv-equivalents x 0.96 GFLOP at ~1.4 TFLOPS on the CPU.
+- Forcing these convs onto the NPU one by one (XDNA_CONV3X3W_FORCE=1): forward 5.8 ms (-0.5),
+  backward 26.7 ms (+13): ~0.4 ms per NPU forward call is mostly dispatch/pack/unpack, and the
+  backward per-conv NPU dX + CPU dW is slower than one fused oneDNN backward call.
+- So the 20 ms is only reachable with a different execution model: the whole block resident on the
+  NPU (the [40,128,81] activation is 0.83 MB and fits in the ~4 MiB memory tiles, BN statistics are
+  over only 3240 values per channel), i.e. conv -> BN -> LeakyReLU -> conv -> BN -> add in one
+  dispatch, forward and backward.  That needs BatchNorm and activation kernels on the NPU
+  (research agent report: docs/research/bn-npu-notes/) and is the large project, not a quick win.
