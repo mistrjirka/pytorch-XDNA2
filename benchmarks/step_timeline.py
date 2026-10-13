@@ -43,6 +43,8 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=0, help="default: 12, or 40 for --mode auto")
     ap.add_argument("--wall-steps", type=int, default=20)
     ap.add_argument("--no-trace", action="store_true", help="only the unprofiled wall time")
+    ap.add_argument("--fuse-loss", action="store_true",
+                    help="route the perceptual loss through xdna_train.regions (opt-in region)")
     a = ap.parse_args()
     nis_root = os.environ.get("NIS_ROOT", "")
     if not os.path.isdir(nis_root):
@@ -63,10 +65,18 @@ def main() -> None:
     torch.manual_seed(0)
     model = MyNet(3, 3, 5).to(dev, dt)
     loss_fn = ImageGenLoss(4.0, 6.0, device=dev).to(dev, dt)
+    fused = False
+    if a.fuse_loss:
+        from xdna_train import regions
+        fused = regions.fuse_perceptual_loss(loss_fn)
+        if not fused:
+            sys.exit("--fuse-loss: the loss module does not match the region pattern")
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
     g = torch.Generator().manual_seed(1)
     x = torch.randn(40, 3, 36, 36, generator=g).to(dev).to(dt)
     y = torch.rand(40, 3, 36, 36, generator=g).to(dev).to(dt)
+
+    losses = []
 
     def step(spans: bool = False) -> float:
         t = time.perf_counter()
@@ -80,7 +90,7 @@ def main() -> None:
             loss.backward()
         with rf("step:optimizer"):
             opt.step()
-        loss.item()
+        losses.append(loss.item())
         return (time.perf_counter() - t) * 1e3
 
     class _Null:
@@ -109,6 +119,7 @@ def main() -> None:
     meta = {
         "probe": "synthetic NIS-shaped step (fixed random B40 36x36, Adam without weight decay)",
         "commit": commit, "torch": torch.__version__, "threads": a.threads,
+        "fuse_loss": fused, "first_losses": losses[:3], "last_loss": losses[-1],
         "requested_mode": a.mode, "npu_mode_now": xdna_train.npu_mode(),
         "autotune_result": xdna_train.autotune_result(),
         "env": {k: v for k, v in os.environ.items() if k.startswith(("XDNA_", "OMP_", "MKL_"))},
