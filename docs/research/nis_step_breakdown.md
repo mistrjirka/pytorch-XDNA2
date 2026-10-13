@@ -45,13 +45,39 @@ context switch away from the dW program; the other five waits are 0.14-0.35 ms.
 dW (async, helper thread, off the main thread): 14.8 ms of NPU run+sync time per
 step, hidden under the 26 ms residual/encoder backward tail.
 
-## Reading
+## Reading (weakened after review)
 
-- The NPU is not the bottleneck: it works ~20 of 108 ms.  Host conversions around it
-  (15 ms) cost 10x its waiting.
-- Largest addressable blocks: CPU convs 42.5 (residual 18, VGG ~13, encoder ~8),
-  NPU-call host overhead 25, BN+activation+cat/resize 15.6.
-- Residual 9x9 convs are overhead-bound on the NPU per call (~0.05 ms compute
-  against ~0.5 ms dispatch + conversions); a win needs the whole block to stay in
-  one layout, which also needs BN on the device.
-- Cheap and verified: pre-trigger the context switch (3.2 ms, ~3% of the step).
+What the trace supports: main-thread host time by operator kind in one profiled
+step.  It does not give a helper-thread or NPU-device timeline, and the "NPU conv
+calls" row is the exclusive time of `aten::*convolution*_overrideable`, a native
+dispatch wrapper that also runs for the CPU-fallback branch; read it as "dispatch
+wrapper incl. NPU pack/wait/unpack", not as hardware-proven NPU time.
+
+- Largest recorded blocks: CPU convs 42.5 (serial forward/loss work AND the
+  backward tail; residual 18, VGG ~13, encoder ~8), dispatch wrapper 25 (pack 8.9 +
+  unpack 6.4 + wait 4.4 + sync 1.4 over the 6 traced calls), BN + activation + cat/resize 15.6.
+- The 15.6 ms is not all decoder handoff glue: it includes residual-block BN and
+  activation and the VGG feature concatenation (1.8 ms in loss forward).  Do not
+  add "15 ms conversions + 15 ms glue" and call 30 ms removable.
+- Estimates, not measurements: NPU activity "~20 ms", "0.05 ms compute" for a 9x9
+  conv, "10-15 ms realistic saving".  Hidden dW has little *exposed* waiting
+  here, not zero cost (bandwidth, program switches).
+- The 3.2 ms wait on the first forward conv is observed.  That it is a context
+  switch away from the dW program, and that pre-triggering it wins, is
+  unverified: prewarming is a separate opt-in experiment (own on/off A/B of
+  complete steps, gradients and energy), not a promised 3%.
+
+## Capture settings (P0 closeout)
+
+`step_timeline.py` now takes `--mode 2|1|0|auto`, `--threads`, saves
+`<out>.meta.json` (commit, torch, env, requested/actual NPU mode, autotune
+result, async-dW counters, native counters per step, unprofiled wall times), and
+writes named `step:*` phase spans that `step_timeline_buckets.py` reads (no manual
+timestamps).  The bucket script keeps one stack per (pid, tid).  Wall time comes
+from separate unprofiled steps.  It is still a synthetic probe (fixed random B40
+inputs, Adam without weight decay, no loader/scheduler/validation); a warmed
+real-data run is still to be confirmed.
+
+Re-measured with the new script (fixed mode 2, 10 threads): 106.2 ms median
+unprofiled.  Automatic policy: the autotuner selected mode 2 (samples 108-136 ms,
+noisy; median wall 114 ms in that run).
