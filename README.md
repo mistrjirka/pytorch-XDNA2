@@ -16,6 +16,21 @@ does not guarantee that every PyTorch operation works.
 Tested on a Ryzen AI 9 365 with XRT 2.21.75, PyTorch 2.14.1 and Python 3.12.
 The Python package does not install the driver or XRT.
 
+### Supported hardware
+
+| NPU | PCI id | NPU kernels | `torch.device("xdna")` |
+|---|---|---|---|
+| XDNA2 (Strix, AIE2P) | 1022:17f0 | yes | accelerated |
+| XDNA1 (Phoenix / Hawk Point, AIE2) | 1022:1502 | not yet | works, CPU fallback only |
+| any other generation | other | no | works, CPU fallback only |
+
+The generation is read from sysfs at import. Where there are no NPU kernels, none is
+loaded or compiled, the compiler is not downloaded, and every op runs on the CPU.
+`torch-xdna2-doctor` reports the generation (this is not an error). XDNA1 kernels may
+follow; the CPU fallback is there so models run meanwhile. `xdna_train.generation_info()`
+and `xdna_train.npu_families()` show what is active. `XDNA_FORCE_GENERATION=xdna1`
+simulates another generation **for testing only**.
+
 ## Install
 
 In a virtual environment with your preferred PyTorch 2.14.x build:
