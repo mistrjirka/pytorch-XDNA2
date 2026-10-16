@@ -15,7 +15,6 @@ import torch
 _ROOT = Path(__file__).resolve().parent
 _INITIALIZED = False
 _C = None
-_GENERATION: dict = {"generation": "none", "mlir_device": None, "pci": None, "forced": False}
 
 
 def _device_index(device=None, optional: bool = False) -> int:
@@ -237,10 +236,12 @@ def register_xdna_device() -> None:
             stacklevel=2,
         )
 
+    # Only XDNA2 has NPU kernels; there is no CPU-only mode, so any other
+    # generation (or no NPU) is an error before anything is built or loaded.
     from xdna_tools import generation
+    generation.require_supported()
     from xdna_tools.diagnostics import require_runtime_dependencies
     require_runtime_dependencies()
-    _GENERATION.update(generation.detect())
     _configure_default_allocator_budget()
 
     _load_native()
@@ -263,22 +264,9 @@ def register_xdna_device() -> None:
     if os.environ.get("XDNA_AUTOGRAD_THREAD", "0") != "1":
         torch.autograd.set_multithreading_enabled(False)
 
-    # Every NPU program is built for XDNA2.  On any other generation nothing is
-    # loaded or compiled and every op runs through the CPU fallback.
-    npu = generation.npu_kernels_supported(_GENERATION)
-    if npu:
-        _configure_npu_families()
-    else:
-        warnings.warn(f"xdna_train: {generation.describe(_GENERATION)}", RuntimeWarning, stacklevel=2)
+    _configure_npu_families()
 
-    if not hasattr(torch, "xdna"):
-        torch._register_device_module("xdna", _XdnaDeviceModule)
-
-    torch.utils.generate_methods_for_privateuse1_backend(
-        for_tensor=True,
-        for_module=True,
-        for_storage=False,
-    )
+    _register_python_device(_XdnaDeviceModule)
     # torch.autocast("xdna") with no dtype would otherwise pick float16, which
     # this backend does not support (get_amp_supported_dtype), and silently
     # disable itself.  An explicit dtype= still takes precedence.
@@ -288,11 +276,8 @@ def register_xdna_device() -> None:
         from . import cpu_islands
 
         cpu_islands.install()
-    if npu:
-        _start_build_wait()      # before the autotuner: its step timing excludes the wait
-        _start_npu_mode_selection()
-    else:
-        _C.set_npu_mode(0)
+    _start_build_wait()      # before the autotuner: its step timing excludes the wait
+    _start_npu_mode_selection()
     from torch.optim.optimizer import (
         register_optimizer_step_post_hook,
         register_optimizer_step_pre_hook,
@@ -304,14 +289,59 @@ def register_xdna_device() -> None:
     _INITIALIZED = True
 
 
+def _register_python_device(module) -> None:
+    """Register torch.xdna and the .xdna() methods (torch allows it once per
+    process); replaces the guard installed by a failed import-time registration."""
+    if getattr(torch, "xdna", None) is _UnavailableDeviceModule:
+        del torch.xdna
+    if not hasattr(torch, "xdna"):
+        torch._register_device_module("xdna", module)
+    if not hasattr(torch.Tensor, "xdna"):
+        torch.utils.generate_methods_for_privateuse1_backend(
+            for_tensor=True,
+            for_module=True,
+            for_storage=False,
+        )
+
+
+class _UnavailableDeviceModule:
+    """torch.xdna after a failed registration: torch calls _lazy_init on first use
+    of the device, which raises the registration error."""
+    error = "the xdna device is not registered"
+
+    @staticmethod
+    def _lazy_init() -> None:
+        raise RuntimeError(f"xdna_train: the xdna device is unavailable: {_UnavailableDeviceModule.error}")
+
+    @staticmethod
+    def is_available() -> bool:
+        return False
+
+    @staticmethod
+    def device_count() -> int:
+        return 0
+
+
+def _install_unavailable_device(error: str) -> None:
+    _UnavailableDeviceModule.error = error
+    if torch._C._get_privateuse1_backend_name() == "privateuseone":
+        torch.utils.rename_privateuse1_backend("xdna")
+    if torch._C._get_privateuse1_backend_name() == "xdna" and not hasattr(torch, "xdna"):
+        _register_python_device(_UnavailableDeviceModule)
+
+
 def _family(name: str, configure, *args) -> None:
-    """Configure one NPU family.  A family that fails to load stays disabled
-    (its ops run on the CPU); it never prevents the device from registering."""
+    """Configure one NPU family.  An unexpected load failure is an error naming the
+    family; a family the user switched off (XDNA_CONV3X3W=0 and friends) is never
+    configured, so it never gets here."""
     try:
         configure(*args)
     except Exception as e:
-        warnings.warn(f"xdna_train: NPU family {name!r} disabled, its ops run on the CPU: "
-                      f"{type(e).__name__}: {e}", RuntimeWarning, stacklevel=2)
+        raise RuntimeError(
+            f"xdna_train: NPU family {name!r} failed to load: {type(e).__name__}: {e}. "
+            "Run torch-xdna2-doctor; a family can be switched off explicitly "
+            "(see docs/MODES_AUDIT.md)."
+        ) from e
 
 
 def _configure_npu_families() -> None:
@@ -701,9 +731,10 @@ def npu_mode() -> int:
 
 
 def try_register_xdna_device() -> bool:
-    """Register the device if possible (called on import).  On failure, warn
-    with the cause: otherwise the first sign is a confusing
-    "No module named 'torch.xdna'" much later."""
+    """Register the device if possible (called on import, so tooling and tests can
+    import the package anywhere).  On failure, warn with the cause and leave a
+    guard behind: any use of the "xdna" device (tensor creation, .to("xdna"),
+    Module.to) then raises the same cause, so nothing silently runs elsewhere."""
     try:
         register_xdna_device()
     except (ImportError, RuntimeError, OSError) as e:
@@ -711,20 +742,14 @@ def try_register_xdna_device() -> bool:
 
         warnings.warn(f"xdna_train: XDNA device not registered: {type(e).__name__}: {e}",
                       RuntimeWarning, stacklevel=2)
+        _install_unavailable_device(str(e))
         return False
     return True
 
 
-def generation_info() -> dict:
-    """The NPU generation the backend runs on: {"generation": "xdna1"|"xdna2"|"unknown"|"none",
-    "mlir_device", "pci", "forced"}.  Anything but "xdna2" runs every op on the CPU."""
-    register_xdna_device()
-    return dict(_GENERATION)
-
-
 def npu_families() -> dict[str, bool]:
-    """NPU program families -> whether each is configured.  All False on a
-    generation without NPU kernels, or for a family that failed to load."""
+    """NPU program families -> whether each is configured (False: switched off
+    explicitly, or an on-demand family with no compiler or cached program)."""
     register_xdna_device()
     return {
         "gemm": _C.gemm_family_configured(),
@@ -737,7 +762,7 @@ def npu_families() -> dict[str, bool]:
 
 
 def xclbin_loads() -> int:
-    """Number of NPU programs (xclbin files) loaded into the device so far."""
+    """Number of NPU program (xclbin) load attempts so far."""
     register_xdna_device()
     return int(_C.xclbin_loads())
 

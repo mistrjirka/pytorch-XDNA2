@@ -223,17 +223,13 @@ def _check_device() -> dict:
 
 
 def _check_generation() -> dict:
-    """The NPU generation.  Only XDNA2 has NPU kernels; any other result is a warning
-    (not blocking: the backend still works, on the CPU fallback)."""
+    """The NPU generation.  Only XDNA2 has NPU kernels; any other result is an error
+    (the backend refuses to register the device: there is no CPU-only mode)."""
     info = generation.detect()
-    detail = generation.describe(info)
     if generation.npu_kernels_supported(info):
-        return _entry("npu-generation", "ok", detail)
-    hint = ("No NPU acceleration is available on this device; training runs on the CPU through the "
-            "backend's fallback. NPU kernels exist for XDNA2 only. See " + DOCS)
-    if info["generation"] == "none":
-        hint = "Set XDNA_FORCE_GENERATION=xdna2 if this is an XDNA2 machine with sysfs hidden. " + hint
-    return _entry("npu-generation", "warning", detail, hint)
+        return _entry("npu-generation", "ok", generation.describe(info))
+    return _entry("npu-generation", "error", generation.unsupported_message(info),
+                  "XDNA1 support is in progress; until then use an XDNA2 machine.")
 
 
 def _check_memlock() -> dict:
@@ -272,7 +268,7 @@ def _check_xclbinutil() -> dict:
 def _check_iron() -> dict:
     from . import toolchain
     if generation.detect()["generation"] in ("xdna1", "unknown"):
-        return _entry("convolution-compiler", "ok", "Not needed: this NPU generation has no NPU kernels (CPU fallback only).")
+        return _entry("convolution-compiler", "ok", "Not used: this NPU generation has no NPU kernels.")
     raw = os.environ.get("XDNA_IRON_PYTHON")
     if raw is not None:
         if not raw:
@@ -330,8 +326,7 @@ def require_runtime_dependencies() -> list[dict]:
             "XDNA2 backend prerequisites are missing:\n" + "\n".join(lines)
             + f"\nRun `python -m xdna_tools.diagnostics` for the full report; see {DOCS}."
         )
-    # The generation warning is reported once, by the backend's own registration message.
-    advisory = [r for r in results if r["status"] == "warning" and r["name"] != "npu-generation"]
+    advisory = [r for r in results if r["status"] == "warning"]
     if advisory:
         warnings.warn("XDNA2 dependency advisory: " + "; ".join(
             r["detail"] + " " + r["hint"] for r in advisory
@@ -347,8 +342,6 @@ def _format(results: list[dict]) -> str:
             lines.append(f"          fix: {r['hint']}")
     blocking = _blocking(results)
     lines.append(f"{len(blocking)} blocking problem(s); see {DOCS}" if blocking else "All required prerequisites found.")
-    if any(r["name"] == "npu-generation" and r["status"] != "ok" for r in results):
-        lines.append("No NPU acceleration is available on this device: every op runs on the CPU.")
     return "\n".join(lines)
 
 

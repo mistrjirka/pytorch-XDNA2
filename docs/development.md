@@ -30,10 +30,11 @@ python -m unittest discover -s tests -p 'test_generation.py'
 ```
 
 `test_generation.py` covers the NPU-generation detection and its gates (doctor,
-compiler setup) against a fake sysfs tree. `tests/run_xdna1_fallback.py` (part of
+compiler setup) against a fake sysfs tree. `tests/run_generation_gate.py` (part of
 `quick_check.py`, needs the device) runs with `XDNA_FORCE_GENERATION=xdna1` to check
-that a generation without NPU kernels trains on the CPU fallback and loads no program,
-and that a broken NPU family disables only itself.
+that an unsupported generation raises on use of the device and loads or builds no
+program, that a broken NPU family makes registration raise naming it, and that a
+family switched off explicitly does not.
 
 An installed wheel must contain the compiler lock file and the doctor/setup entry
 points. Test the isolated managed compiler on hardware before changing its pins.

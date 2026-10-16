@@ -96,10 +96,10 @@ def _supported_host() -> None:
 def _require_npu2_host() -> None:
     """The compiler builds npu2 (XDNA2) kernels only; never do that for another NPU.
     No NPU at all (a build machine) is fine."""
-    from .generation import describe, detect
+    from .generation import detect, unsupported_message
     info = detect()
     if info["generation"] in ("xdna1", "unknown"):
-        raise SetupError(f"{describe(info)}. The compiler builds XDNA2 (npu2) kernels only.")
+        raise SetupError(unsupported_message(info) + " The compiler builds XDNA2 (npu2) kernels only.")
 
 
 def _offline() -> bool:

@@ -35,14 +35,20 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(generation.detect(), {"generation": "xdna1", "mlir_device": "npu1",
                                                "pci": "1022:1502", "forced": False})
         self.assertFalse(generation.npu_kernels_supported())
-        self.assertEqual(generation.describe(), "XDNA1 (npu1, PCI 1022:1502): no NPU kernels yet, CPU fallback only")
+        self.assertEqual(generation.describe(), "XDNA1 (npu1, PCI 1022:1502)")
+        self.assertEqual(generation.unsupported_message(),
+                         "XDNA1 (npu1, PCI 1022:1502) is not supported yet: torch-xdna2 has NPU kernels for XDNA2 "
+                         "(npu2) only and no CPU-only mode. See " + generation.SUPPORTED_HARDWARE_DOCS + ".")
+        with self.assertRaises(generation.UnsupportedNPUError) as raised:
+            generation.require_supported()
+        self.assertIn("XDNA1 (npu1, PCI 1022:1502) is not supported yet", str(raised.exception))
 
     def test_xdna2(self):
         self.node(0, "1022", "17f0")
         self.assertEqual(generation.detect(), {"generation": "xdna2", "mlir_device": "npu2",
                                                "pci": "1022:17f0", "forced": False})
         self.assertTrue(generation.npu_kernels_supported())
-        self.assertNotIn("CPU fallback", generation.describe())
+        self.assertEqual(generation.require_supported()["generation"], "xdna2")
 
     def test_unknown_ids_are_conservative(self):
         for vendor, device in (("1022", "17f2"), ("1022", "1b0c"), ("8086", "17f0"), ("1022", "ffff")):
@@ -51,12 +57,16 @@ class GenerationTests(unittest.TestCase):
                 info = generation.detect()
                 self.assertEqual((info["generation"], info["mlir_device"]), ("unknown", None))
                 self.assertFalse(generation.npu_kernels_supported(info))
-                self.assertIn("CPU fallback only", generation.describe(info))
+                with self.assertRaises(generation.UnsupportedNPUError):
+                    generation.require_supported(info)
                 shutil.rmtree(self.sysfs / "accel0")
 
     def test_no_device(self):
         self.assertEqual(generation.detect()["generation"], "none")
         self.assertFalse(generation.npu_kernels_supported())
+        with self.assertRaises(generation.UnsupportedNPUError) as raised:
+            generation.require_supported()
+        self.assertIn("XDNA_FORCE_GENERATION=xdna2", str(raised.exception))
 
     def test_first_node_decides(self):
         self.node(0, "1022", "1502")
@@ -81,17 +91,20 @@ class GenerationTests(unittest.TestCase):
             self.assertEqual(generation.detect()["generation"], "xdna2")
         self.assertTrue(any("XDNA_FORCE_GENERATION" in str(w.message) for w in caught))
 
-    def test_doctor_reports_xdna1_without_failing(self):
+    def test_doctor_fails_on_unsupported_generation(self):
+        for device in ("1502", "17f2"):
+            self.node(0, "1022", device)
+            entry = diagnostics._check_generation()
+            self.assertEqual(entry["status"], "error")
+            self.assertIn("is not supported yet", entry["detail"])
+            self.assertEqual(diagnostics._blocking([entry]), [entry])
+            self.assertEqual(diagnostics._check_iron()["status"], "ok")
+            shutil.rmtree(self.sysfs / "accel0")
         self.node(0, "1022", "1502")
-        entry = diagnostics._check_generation()
-        self.assertEqual(entry["status"], "warning")
-        self.assertIn("XDNA1 (npu1, PCI 1022:1502): no NPU kernels yet, CPU fallback only", entry["detail"])
-        self.assertEqual(diagnostics._blocking([entry]), [])
         out = io.StringIO()
         with redirect_stdout(out):
-            diagnostics.main([])
-        self.assertIn("No NPU acceleration is available", out.getvalue())
-        self.assertEqual(diagnostics._check_iron()["status"], "ok")
+            self.assertEqual(diagnostics.main([]), 1)
+        self.assertIn("[ERROR  ] npu-generation: XDNA1 (npu1, PCI 1022:1502) is not supported yet", out.getvalue())
 
     def test_doctor_xdna2_is_ok(self):
         self.node(0, "1022", "17f0")

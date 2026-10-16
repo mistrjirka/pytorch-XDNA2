@@ -18,18 +18,21 @@ The Python package does not install the driver or XRT.
 
 ### Supported hardware
 
-| NPU | PCI id | NPU kernels | `torch.device("xdna")` |
-|---|---|---|---|
-| XDNA2 (Strix, AIE2P) | 1022:17f0 | yes | accelerated |
-| XDNA1 (Phoenix / Hawk Point, AIE2) | 1022:1502 | not yet | works, CPU fallback only |
-| any other generation | other | no | works, CPU fallback only |
+| NPU | PCI id | `torch.device("xdna")` |
+|---|---|---|
+| XDNA2 (Strix, AIE2P) | 1022:17f0 | supported |
+| XDNA1 (Phoenix / Hawk Point, AIE2) | 1022:1502 | **not supported yet** (support in progress) |
+| any other or unidentified NPU | other | not supported |
 
-The generation is read from sysfs at import. Where there are no NPU kernels, none is
-loaded or compiled, the compiler is not downloaded, and every op runs on the CPU.
-`torch-xdna2-doctor` reports the generation (this is not an error). XDNA1 kernels may
-follow; the CPU fallback is there so models run meanwhile. `xdna_train.generation_info()`
-and `xdna_train.npu_families()` show what is active. `XDNA_FORCE_GENERATION=xdna1`
-simulates another generation **for testing only**.
+The generation is read from sysfs. There is no CPU-only mode: on an unsupported NPU
+(or none), `import xdna_train` still works for tooling, but registering or using the
+device raises, e.g. `XDNA1 (npu1, PCI 1022:1502) is not supported yet: torch-xdna2 has
+NPU kernels for XDNA2 (npu2) only and no CPU-only mode.` No NPU program is loaded or
+built there. An NPU kernel family that fails to load on XDNA2 raises too, naming the
+family; a family you switch off explicitly (for example `XDNA_CONV3X3W=0`) is fine.
+`torch-xdna2-doctor` reports the generation and exits non-zero when it is unsupported.
+Operators the NPU does not implement still run on the CPU, on XDNA2, as before.
+`XDNA_FORCE_GENERATION=xdna1` simulates another generation **for testing only**.
 
 ## Install
 

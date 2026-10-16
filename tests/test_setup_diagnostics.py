@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from xdna_tools import diagnostics as d
+from xdna_tools import diagnostics as d, generation
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -25,6 +25,9 @@ class DiagnosticsTests(unittest.TestCase):
                            '_OPT_XRT':str(self.root/'opt/xilinx/xrt'),
                            '_DEVICE_DIR':str(self.root/'dev/accel')}.items():
             p=patch.object(d,key,value);p.start();self.addCleanup(p.stop)
+        node=self.root/'sys/accel0/device';node.mkdir(parents=True)  # a fake XDNA2: results must not depend on the host
+        (node/'vendor').write_text('0x1022\n');(node/'device').write_text('0x17f0\n')
+        p=patch.object(generation,'_SYSFS_ACCEL',str(self.root/'sys'));p.start();self.addCleanup(p.stop)
 
     def make(self, name):
         p=self.root/name;p.parent.mkdir(parents=True,exist_ok=True);p.touch();return p
