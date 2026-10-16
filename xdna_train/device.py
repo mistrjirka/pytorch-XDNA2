@@ -15,6 +15,7 @@ import torch
 _ROOT = Path(__file__).resolve().parent
 _INITIALIZED = False
 _C = None
+_GENERATION: dict = {"generation": "none", "mlir_device": None, "pci": None, "forced": False}
 
 
 def _device_index(device=None, optional: bool = False) -> int:
@@ -236,8 +237,10 @@ def register_xdna_device() -> None:
             stacklevel=2,
         )
 
+    from xdna_tools import generation
     from xdna_tools.diagnostics import require_runtime_dependencies
     require_runtime_dependencies()
+    _GENERATION.update(generation.detect())
     _configure_default_allocator_budget()
 
     _load_native()
@@ -260,67 +263,13 @@ def register_xdna_device() -> None:
     if os.environ.get("XDNA_AUTOGRAD_THREAD", "0") != "1":
         torch.autograd.set_multithreading_enabled(False)
 
-    gemm = _ROOT / "_artifacts" / "train_gemm_64x32x96"
-    if gemm.is_dir():
-        _C.configure_gemm_family(
-            str(gemm / "base.xclbin"),
-            str(gemm / "fwd.bin"),
-            str(gemm / "dx.bin"),
-            str(gemm / "dw.bin"),
-        )
-
-    # General 3x3 conv family (BFP16 weights); XDNA_CONV3X3W=0 disables it.
-    # Below ~20 MMAC host packing and dispatch cost more than the CPU conv; on
-    # top of that floor, plan() runs a padded-work cost model (RGB input convs
-    # stay on the CPU).  XDNA_CONV3X3W_FORCE=1 bypasses the model; see
-    # XDNA_CONV3X3W_{NPU_OVERHEAD_MS,NPU_GMACS,HOST_GBS,CPU_GMACS}.
-    if os.environ.get("XDNA_CONV3X3W", "1") == "1":
-        _configure_iron_family("conv3x3w", _C.configure_conv3x3w, 20_000_000)
-        # Its weight gradient (BFP16 operands, fp32 sums), deferred to the
-        # optimizer.  Smaller dWs stay on the CPU, where they overlap the NPU dX
-        # chain for free; XDNA_CONV3X3W_DW=0 keeps every dW on the CPU.  The 3e9
-        # floor is where the NPU dW starts to win (it pays a program switch):
-        # a 1e9 floor made B31 128->128 16x16, B7 128->128 36x36 and similar
-        # 20-45 % slower per step; B40 128->128 36x36 and B40 192->128 36x36 win.
-        if os.environ.get("XDNA_CONV3X3W_DW", "1") == "1":
-            _configure_iron_family("conv3x3w_dw", _C.configure_conv3x3w_dw, 3_000_000_000)
-
-    # Full-frame (B4, 584x564) families.  Each has a kill switch for A/B runs and
-    # an artifact-directory override.  Weights stay resident in the "fast" q4
-    # programs (res146 forward, decoder dX); the strix_b4 program supplies the
-    # 292/584 forwards.
-    if os.environ.get("XDNA_ENABLE_EXPERIMENTAL_FULLFRAME_CONV", "1") == "1":
-        full = _artifact_dir("XDNA_FULLFRAME_ARTIFACT_DIR", "fullframe_strix_b4_m96")
-        fwd292, fwd584 = full / "fwd292.bin", full / "fwd584.bin"
-        if (full / "final.xclbin").is_file() and (fwd292.is_file() or fwd584.is_file()):
-            _C.configure_fullframe_conv_family(
-                str(full / "final.xclbin"),
-                str(fwd292) if fwd292.is_file() else "",
-                str(fwd584) if fwd584.is_file() else "",
-                _tile_m(full),
-            )
-
-    if os.environ.get("XDNA_ENABLE_FAST_FULLFRAME", "1") == "1":
-        fast = _artifact_dir("XDNA_FAST_FULLFRAME_ARTIFACT_DIR", "fullframe_q4_resident_k1152_m96")
-        dx292 = fast / "dx292.bin"
-        if all((fast / n).is_file() for n in ("final.xclbin", "res146.bin", "dx584s73.bin")):
-            _C.configure_fast_fullframe_family(
-                str(fast / "final.xclbin"),
-                str(fast / "res146.bin"),
-                str(dx292) if dx292.is_file() else "",
-                str(fast / "dx584s73.bin"),
-                _tile_m(fast),
-            )
-
-    if os.environ.get("XDNA_ENABLE_FAST_CONV11", "1") == "1":
-        conv11 = _artifact_dir("XDNA_FAST_CONV11_ARTIFACT_DIR", "conv11_dx_q4_resident_k576_m96")
-        if all((conv11 / n).is_file() for n in ("final.xclbin", "dx584c64.bin")):
-            _C.configure_fast_conv11_dx(
-                str(conv11 / "final.xclbin"),
-                str(conv11 / "dx584c64.bin"),
-                128,
-                _tile_m(conv11),
-            )
+    # Every NPU program is built for XDNA2.  On any other generation nothing is
+    # loaded or compiled and every op runs through the CPU fallback.
+    npu = generation.npu_kernels_supported(_GENERATION)
+    if npu:
+        _configure_npu_families()
+    else:
+        warnings.warn(f"xdna_train: {generation.describe(_GENERATION)}", RuntimeWarning, stacklevel=2)
 
     if not hasattr(torch, "xdna"):
         torch._register_device_module("xdna", _XdnaDeviceModule)
@@ -339,8 +288,11 @@ def register_xdna_device() -> None:
         from . import cpu_islands
 
         cpu_islands.install()
-    _start_build_wait()      # before the autotuner: its step timing excludes the wait
-    _start_npu_mode_selection()
+    if npu:
+        _start_build_wait()      # before the autotuner: its step timing excludes the wait
+        _start_npu_mode_selection()
+    else:
+        _C.set_npu_mode(0)
     from torch.optim.optimizer import (
         register_optimizer_step_post_hook,
         register_optimizer_step_pre_hook,
@@ -350,6 +302,89 @@ def register_xdna_device() -> None:
     if os.environ.get("XDNA_FUSED_OPTIMIZER", "1") == "1":
         register_optimizer_step_pre_hook(_prefer_fused_optimizer)
     _INITIALIZED = True
+
+
+def _family(name: str, configure, *args) -> None:
+    """Configure one NPU family.  A family that fails to load stays disabled
+    (its ops run on the CPU); it never prevents the device from registering."""
+    try:
+        configure(*args)
+    except Exception as e:
+        warnings.warn(f"xdna_train: NPU family {name!r} disabled, its ops run on the CPU: "
+                      f"{type(e).__name__}: {e}", RuntimeWarning, stacklevel=2)
+
+
+def _configure_npu_families() -> None:
+    """Load the NPU programs.  Call only on XDNA2: every program is built for npu2."""
+    gemm = _ROOT / "_artifacts" / "train_gemm_64x32x96"
+    if gemm.is_dir():
+        _family(
+            "gemm",
+            _C.configure_gemm_family,
+            str(gemm / "base.xclbin"),
+            str(gemm / "fwd.bin"),
+            str(gemm / "dx.bin"),
+            str(gemm / "dw.bin"),
+        )
+
+    # General 3x3 conv family (BFP16 weights); XDNA_CONV3X3W=0 disables it.
+    # Below ~20 MMAC host packing and dispatch cost more than the CPU conv; on
+    # top of that floor, plan() runs a padded-work cost model (RGB input convs
+    # stay on the CPU).  XDNA_CONV3X3W_FORCE=1 bypasses the model; see
+    # XDNA_CONV3X3W_{NPU_OVERHEAD_MS,NPU_GMACS,HOST_GBS,CPU_GMACS}.
+    if os.environ.get("XDNA_CONV3X3W", "1") == "1":
+        _family("conv3x3w", _configure_iron_family, "conv3x3w", _C.configure_conv3x3w, 20_000_000)
+        # Its weight gradient (BFP16 operands, fp32 sums), deferred to the
+        # optimizer.  Smaller dWs stay on the CPU, where they overlap the NPU dX
+        # chain for free; XDNA_CONV3X3W_DW=0 keeps every dW on the CPU.  The 3e9
+        # floor is where the NPU dW starts to win (it pays a program switch):
+        # a 1e9 floor made B31 128->128 16x16, B7 128->128 36x36 and similar
+        # 20-45 % slower per step; B40 128->128 36x36 and B40 192->128 36x36 win.
+        if os.environ.get("XDNA_CONV3X3W_DW", "1") == "1":
+            _family("conv3x3w_dw", _configure_iron_family, "conv3x3w_dw", _C.configure_conv3x3w_dw, 3_000_000_000)
+
+    # Full-frame (B4, 584x564) families.  Each has a kill switch for A/B runs and
+    # an artifact-directory override.  Weights stay resident in the "fast" q4
+    # programs (res146 forward, decoder dX); the strix_b4 program supplies the
+    # 292/584 forwards.
+    if os.environ.get("XDNA_ENABLE_EXPERIMENTAL_FULLFRAME_CONV", "1") == "1":
+        full = _artifact_dir("XDNA_FULLFRAME_ARTIFACT_DIR", "fullframe_strix_b4_m96")
+        fwd292, fwd584 = full / "fwd292.bin", full / "fwd584.bin"
+        if (full / "final.xclbin").is_file() and (fwd292.is_file() or fwd584.is_file()):
+            _family(
+                "fullframe_conv",
+                _C.configure_fullframe_conv_family,
+                str(full / "final.xclbin"),
+                str(fwd292) if fwd292.is_file() else "",
+                str(fwd584) if fwd584.is_file() else "",
+                _tile_m(full),
+            )
+
+    if os.environ.get("XDNA_ENABLE_FAST_FULLFRAME", "1") == "1":
+        fast = _artifact_dir("XDNA_FAST_FULLFRAME_ARTIFACT_DIR", "fullframe_q4_resident_k1152_m96")
+        dx292 = fast / "dx292.bin"
+        if all((fast / n).is_file() for n in ("final.xclbin", "res146.bin", "dx584s73.bin")):
+            _family(
+                "fast_fullframe",
+                _C.configure_fast_fullframe_family,
+                str(fast / "final.xclbin"),
+                str(fast / "res146.bin"),
+                str(dx292) if dx292.is_file() else "",
+                str(fast / "dx584s73.bin"),
+                _tile_m(fast),
+            )
+
+    if os.environ.get("XDNA_ENABLE_FAST_CONV11", "1") == "1":
+        conv11 = _artifact_dir("XDNA_FAST_CONV11_ARTIFACT_DIR", "conv11_dx_q4_resident_k576_m96")
+        if all((conv11 / n).is_file() for n in ("final.xclbin", "dx584c64.bin")):
+            _family(
+                "fast_conv11",
+                _C.configure_fast_conv11_dx,
+                str(conv11 / "final.xclbin"),
+                str(conv11 / "dx584c64.bin"),
+                128,
+                _tile_m(conv11),
+            )
 
 
 class _SwapModuleParams:
@@ -678,6 +713,33 @@ def try_register_xdna_device() -> bool:
                       RuntimeWarning, stacklevel=2)
         return False
     return True
+
+
+def generation_info() -> dict:
+    """The NPU generation the backend runs on: {"generation": "xdna1"|"xdna2"|"unknown"|"none",
+    "mlir_device", "pci", "forced"}.  Anything but "xdna2" runs every op on the CPU."""
+    register_xdna_device()
+    return dict(_GENERATION)
+
+
+def npu_families() -> dict[str, bool]:
+    """NPU program families -> whether each is configured.  All False on a
+    generation without NPU kernels, or for a family that failed to load."""
+    register_xdna_device()
+    return {
+        "gemm": _C.gemm_family_configured(),
+        "conv3x3w": _C.conv3x3w_configured(),
+        "conv3x3w_dw": _C.conv3x3w_dw_configured(),
+        "fullframe_conv": _C.fullframe_conv_family_configured(),
+        "fast_fullframe": _C.fast_dx584_configured(),
+        "fast_conv11": _C.fast_conv11_dx_configured(),
+    }
+
+
+def xclbin_loads() -> int:
+    """Number of NPU programs (xclbin files) loaded into the device so far."""
+    register_xdna_device()
+    return int(_C.xclbin_loads())
 
 
 def is_available() -> bool:

@@ -8,10 +8,12 @@ from .device import (
     coherency_state,
     empty_cache,
     fallback_stats,
+    generation_info,
     mapped_cpu_stats,
     is_available,
     is_xrt_backed,
     native_library_path,
+    npu_families,
     npu_mode,
     register_xdna_device,
     reset_fallback_stats,
@@ -20,6 +22,7 @@ from .device import (
     synchronize,
     try_register_xdna_device,
     wait_for_builds,
+    xclbin_loads,
 )
 
 __version__ = "0.1.0"
@@ -38,6 +41,9 @@ __all__ = [
     "autotune_result",
     "set_npu_mode",
     "npu_mode",
+    "npu_families",
+    "generation_info",
+    "xclbin_loads",
     "wait_for_builds",
     "reset_fallback_stats",
     "fallback_stats",

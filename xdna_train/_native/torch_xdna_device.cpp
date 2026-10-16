@@ -516,6 +516,15 @@ ShimDevice* xdna_device() {
   return device;
 }
 
+// Every NPU program load goes through here; the counter lets a test prove that
+// none was attempted (generations without NPU kernels never load one).
+std::atomic<int64_t> g_xclbin_loads{0};
+
+ShimKernel* load_xclbin(const char* path) {
+  g_xclbin_loads.fetch_add(1);
+  return shim_kernel_load(xdna_device(), path, nullptr, QOS_PRIORITY_NONE);
+}
+
 XdnaAllocation* allocation_from_tensor(const at::Tensor& tensor) {
   TORCH_CHECK(
       tensor.defined() && tensor.device().type() == kXdnaType,
@@ -1359,8 +1368,7 @@ struct XdnaGemmRuntime {
       const std::string& xclbin_path,
       const std::array<std::string, 3>& instr_paths) {
     TORCH_CHECK(kernel == nullptr, "XDNA GEMM runtime already configured");
-    kernel = shim_kernel_load(
-        xdna_device(), xclbin_path.c_str(), nullptr, QOS_PRIORITY_NONE);
+    kernel = load_xclbin(xclbin_path.c_str());
     TORCH_CHECK(
         kernel != nullptr,
         "failed to load XDNA GEMM family: ",
@@ -2177,8 +2185,7 @@ struct XdnaConv3x3wRuntime {
     }
     std::lock_guard<std::mutex> lock(mutex);
     if (!kernel) {
-      kernel = shim_kernel_load(
-          xdna_device(), xclbin_path().c_str(), nullptr, QOS_PRIORITY_NONE);
+      kernel = load_xclbin(xclbin_path().c_str());
       TORCH_CHECK(kernel != nullptr, "failed to load conv3x3w xclbin: ", shim_last_error());
     }
     auto blob = XdnaGemmRuntime::read_file(builder.path(p.key).string());
@@ -2648,7 +2655,7 @@ struct XdnaConv3x3wDwRuntime {
   void load_kernel() {
     if (kernel) return;
     const auto xclbin = std::filesystem::path(builder.dir) / "conv3x3w_dw.xclbin";
-    kernel = shim_kernel_load(xdna_device(), xclbin.c_str(), nullptr, QOS_PRIORITY_NONE);
+    kernel = load_xclbin(xclbin.c_str());
     TORCH_CHECK(kernel != nullptr, "failed to load conv3x3w_dw xclbin: ", shim_last_error());
     c = alloc(static_cast<size_t>(kCols * kRows * kAcc * 4), &c_ptr);
   }
@@ -2882,8 +2889,7 @@ struct XdnaFullFrameConvRuntime {
   // schedule is padded to whole tiles of tile_m / kBatch columns.
   int64_t load_kernel(
       const std::string& xclbin, const char* what, int64_t tile_m) {
-    kernel = shim_kernel_load(
-        xdna_device(), xclbin.c_str(), nullptr, QOS_PRIORITY_NONE);
+    kernel = load_xclbin(xclbin.c_str());
     TORCH_CHECK(
         kernel != nullptr,
         "failed to load ", what, ": ", shim_last_error());
@@ -5374,6 +5380,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         runtime->open(xclbin, {fwd, dx, dw});
         gemm_runtime_slot() = std::move(runtime);
       });
+  m.def("xclbin_loads", []() { return g_xclbin_loads.load(); });
   m.def("gemm_family_configured", []() {
     return static_cast<bool>(gemm_runtime_slot());
   });
@@ -5618,6 +5625,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("npu_mode", []() { return g_npu_mode.load(); });
   m.def("conv3x3w_configured", []() {
     return static_cast<bool>(conv3x3w_runtime_slot());
+  });
+  m.def("conv3x3w_dw_configured", []() {
+    return static_cast<bool>(conv3x3w_dw_runtime_slot());
   });
   m.def(
       "configure_fullframe_conv_family",
