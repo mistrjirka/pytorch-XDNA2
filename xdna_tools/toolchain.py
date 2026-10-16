@@ -93,6 +93,15 @@ def _supported_host() -> None:
         raise SetupError("The pinned IRON wheel requires glibc >= 2.35 (Ubuntu 22.04 or newer).")
 
 
+def _require_npu2_host() -> None:
+    """The compiler builds npu2 (XDNA2) kernels only; never do that for another NPU.
+    No NPU at all (a build machine) is fine."""
+    from .generation import describe, detect
+    info = detect()
+    if info["generation"] in ("xdna1", "unknown"):
+        raise SetupError(f"{describe(info)}. The compiler builds XDNA2 (npu2) kernels only.")
+
+
 def _offline() -> bool:
     return os.environ.get("UV_OFFLINE", "").lower() in {"1", "true", "yes"}
 
@@ -144,6 +153,7 @@ def _install_environment(base: Path) -> dict[str, str]:
 
 def compiler_environment(venv: Path) -> dict[str, str]:
     """Paths apply only to compiler children, never to the training process."""
+    _require_npu2_host()
     from .diagnostics import find_xrt_paths
     env = _install_environment(venv.parent)
     site = _site(venv)
@@ -205,6 +215,7 @@ def ensure_toolchain(*, retry: bool = False) -> Path:
     if cached is not None:
         return cached
     _supported_host()
+    _require_npu2_host()
     if _offline():
         raise SetupError("IRON is not cached and UV_OFFLINE is enabled. Run torch-xdna2-setup while online first.")
     uv = _uv_command()

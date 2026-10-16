@@ -21,6 +21,8 @@ import sysconfig
 import warnings
 from pathlib import Path
 
+from . import generation
+
 DOCS = "https://github.com/mistrjirka/pytorch-XDNA2/blob/main/docs/system-dependencies.md"
 TORCH_SERIES = "2.14"
 PYTHON_MIN, PYTHON_MAX = (3, 12), (3, 14)
@@ -220,6 +222,20 @@ def _check_device() -> dict:
     )
 
 
+def _check_generation() -> dict:
+    """The NPU generation.  Only XDNA2 has NPU kernels; any other result is a warning
+    (not blocking: the backend still works, on the CPU fallback)."""
+    info = generation.detect()
+    detail = generation.describe(info)
+    if generation.npu_kernels_supported(info):
+        return _entry("npu-generation", "ok", detail)
+    hint = ("No NPU acceleration is available on this device; training runs on the CPU through the "
+            "backend's fallback. NPU kernels exist for XDNA2 only. See " + DOCS)
+    if info["generation"] == "none":
+        hint = "Set XDNA_FORCE_GENERATION=xdna2 if this is an XDNA2 machine with sysfs hidden. " + hint
+    return _entry("npu-generation", "warning", detail, hint)
+
+
 def _check_memlock() -> dict:
     soft = _memlock_soft()
     if soft is None or soft < 0 or soft >= MEMLOCK_ADVISORY_BYTES:
@@ -255,6 +271,8 @@ def _check_xclbinutil() -> dict:
 
 def _check_iron() -> dict:
     from . import toolchain
+    if generation.detect()["generation"] in ("xdna1", "unknown"):
+        return _entry("convolution-compiler", "ok", "Not needed: this NPU generation has no NPU kernels (CPU fallback only).")
     raw = os.environ.get("XDNA_IRON_PYTHON")
     if raw is not None:
         if not raw:
@@ -282,7 +300,7 @@ def _check_iron() -> dict:
 
 _CHECKS = (
     _check_platform, _check_python, _check_torch, _check_ninja, _check_compiler, _check_python_headers,
-    _check_xrt_headers, _check_xrt_library, _check_device, _check_memlock, _check_plugin, _check_xclbinutil, _check_iron,
+    _check_xrt_headers, _check_xrt_library, _check_device, _check_generation, _check_memlock, _check_plugin, _check_xclbinutil, _check_iron,
 )
 
 
@@ -312,7 +330,8 @@ def require_runtime_dependencies() -> list[dict]:
             "XDNA2 backend prerequisites are missing:\n" + "\n".join(lines)
             + f"\nRun `python -m xdna_tools.diagnostics` for the full report; see {DOCS}."
         )
-    advisory = [r for r in results if r["status"] == "warning"]
+    # The generation warning is reported once, by the backend's own registration message.
+    advisory = [r for r in results if r["status"] == "warning" and r["name"] != "npu-generation"]
     if advisory:
         warnings.warn("XDNA2 dependency advisory: " + "; ".join(
             r["detail"] + " " + r["hint"] for r in advisory
@@ -328,6 +347,8 @@ def _format(results: list[dict]) -> str:
             lines.append(f"          fix: {r['hint']}")
     blocking = _blocking(results)
     lines.append(f"{len(blocking)} blocking problem(s); see {DOCS}" if blocking else "All required prerequisites found.")
+    if any(r["name"] == "npu-generation" and r["status"] != "ok" for r in results):
+        lines.append("No NPU acceleration is available on this device: every op runs on the CPU.")
     return "\n".join(lines)
 
 
