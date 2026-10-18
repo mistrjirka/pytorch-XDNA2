@@ -3461,11 +3461,24 @@ at::Tensor avg_pool3d_backward_xdna(
   return xdna_from_cpu(low ? res.to(dtype) : res);
 }
 
+// Custom kernels alias their operands as CPU tensors, so a CPU operand would be
+// read silently.  Same rule as the generic fallback: one device, 0-d CPU scalars
+// allowed.
+void require_same_xdna_device(std::initializer_list<const at::Tensor*> tensors) {
+  for (const at::Tensor* t : tensors) {
+    TORCH_CHECK(
+        !t->defined() || t->device().type() == kXdnaType || t->dim() == 0,
+        "Expected all tensors to be on the same device, but found at least "
+        "two devices, xdna:0 and ", t->device(), "!");
+  }
+}
+
 at::Tensor add_tensor_xdna(
     const at::Tensor& self,
     const at::Tensor& other,
     const at::Scalar& alpha) {
   ScopedMappedCpu mapped_phase("aten::add.Tensor");
+  require_same_xdna_device({&self, &other});
   ensure_host_current(self);
   ensure_host_current(other);
   auto self_cpu = cpu_alias(self);
@@ -3513,7 +3526,8 @@ void prepare_out_xdna(
   TORCH_CHECK(
       out.device().type() == kXdnaType,
       "Expected all tensors to be on the same device, but found at least two "
-      "devices, ", (*inputs.begin())->device(), " and ", out.device(), "!");
+      "devices, xdna:0 and ", out.device(), "!");
+  for (const at::Tensor* t : inputs) require_same_xdna_device({t});
   c10::DimVector shape((*inputs.begin())->sizes());
   for (const at::Tensor* t : inputs) {
     if (!t->sizes().equals(shape)) {
@@ -3705,6 +3719,7 @@ at::Tensor reduced_loss_xdna(
     Functional functional,
     OutOverload with_out) {
   ScopedMappedCpu mapped_phase(name);
+  require_same_xdna_device({&self, &target});
   ensure_host_current(self);
   ensure_host_current(target);
   auto self_cpu = cpu_alias(self);
@@ -3759,6 +3774,7 @@ at::Tensor& addmm_out_xdna(
     const at::Scalar& alpha,
     at::Tensor& out) {
   ScopedMappedCpu mapped_phase("aten::addmm.out");
+  require_same_xdna_device({&self, &mat1, &mat2, &out});
   TORCH_CHECK(
       mat1.dim() == 2 && mat2.dim() == 2,
       "addmm: expected 2D matrices, got ", mat1.dim(), "D and ", mat2.dim(), "D");
@@ -3786,6 +3802,7 @@ at::Tensor& bmm_out_xdna(
     const at::Tensor& mat2,
     at::Tensor& out) {
   ScopedMappedCpu mapped_phase("aten::bmm.out");
+  require_same_xdna_device({&self, &mat2, &out});
   TORCH_CHECK(
       self.dim() == 3 && mat2.dim() == 3,
       "batch1 and batch2 must be 3D tensors, got ", self.dim(), "D and ",
@@ -5313,51 +5330,59 @@ void run_cpu_fallback(
 }
 
 // The fallback aliases XDNA arguments as CPU tensors and runs the CPU kernel,
-// which would happily accept an XDNA input with a CPU out= (or the reverse),
-// where every real device raises.  Only the written (out=/in-place) argument is
-// compared; read-only CPU arguments stay legal (0-d scalars, index tensors).
-void check_written_args_device(
+// which would happily mix an XDNA tensor with a CPU one (dot(xdna, cpu), an
+// out= on the other device), where every real device raises.  The rule is the
+// one of PyTorch's TensorIterator: all tensor arguments share the device, except
+// 0-d CPU tensors, which act as scalars.  Arguments that hold CPU-side metadata
+// by design (sequence lengths for packing and CTC) are exempt, and so are
+// optional-tensor lists (aten::index indices may live on the host).
+bool cpu_metadata_argument(const std::string& name) {
+  return name == "lengths" || name == "input_lengths" ||
+      name == "target_lengths" || name == "batch_sizes";
+}
+
+void check_fallback_devices(
     const c10::OperatorHandle& op,
     const torch::jit::Stack* stack) {
   const auto& args = op.schema().arguments();
   const size_t n = args.size();
   if (stack->size() < n) return;
   const size_t base = stack->size() - n;
-  bool write_xdna = false, write_other = false, read_xdna = false;
-  bool read_other_nonscalar = false;
+  bool any_xdna = false;
+  bool any_other = false;
   c10::Device other_device(c10::DeviceType::CPU);
+  auto visit = [&](const at::Tensor& t, bool is_write, bool exempt) {
+    if (!t.defined() || exempt) return;
+    if (t.device().type() == kXdnaType) {
+      any_xdna = true;
+    } else if (is_write || t.dim() > 0) {
+      any_other = true;
+      other_device = t.device();
+    }
+  };
   for (size_t i = 0; i < n; ++i) {
     const auto& iv = (*stack)[base + i];
-    if (!iv.isTensor()) continue;
-    const auto& t = iv.toTensor();
-    if (!t.defined()) continue;
     const auto* alias = args[i].alias_info();
     const bool is_write = alias && alias->isWrite();
-    const bool on_xdna = t.device().type() == kXdnaType;
-    if (!on_xdna) other_device = t.device();
-    if (is_write) {
-      (on_xdna ? write_xdna : write_other) = true;
-    } else if (on_xdna) {
-      read_xdna = true;
-    } else if (t.dim() > 0) {
-      read_other_nonscalar = true;
+    const bool exempt = cpu_metadata_argument(args[i].name());
+    if (iv.isTensor()) {
+      visit(iv.toTensor(), is_write, exempt);
+    } else if (iv.isTensorList()) {
+      for (const at::Tensor t : iv.toTensorList()) visit(t, is_write, exempt);
     }
   }
-  if ((write_other && (write_xdna || read_xdna)) ||
-      (write_xdna && read_other_nonscalar)) {
-    TORCH_CHECK(
-        false,
-        "Expected all tensors to be on the same device, but found at least "
-        "two devices, xdna:0 and ", other_device, "! (in ",
-        op.schema().name(), ")");
-  }
+  TORCH_CHECK(
+      !(any_xdna && any_other),
+      "Expected all tensors to be on the same device, but found at least two "
+      "devices, xdna:0 and ", other_device, "! (when calling ",
+      op.schema().name(), ")");
 }
 
 void xdna_cpu_fallback(
     const c10::OperatorHandle& op,
     torch::jit::Stack* stack) {
   sync_host_threads();
-  check_written_args_device(op, stack);
+  check_fallback_devices(op, stack);
   if (!profile_fallbacks()) {
     run_cpu_fallback(op, stack);
     return;
