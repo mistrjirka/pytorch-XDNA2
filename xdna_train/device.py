@@ -92,9 +92,46 @@ class _XdnaDeviceModule:
     def _is_in_bad_fork() -> bool:
         return False
 
+    # Random ops on XDNA tensors run the CPU kernels over the mapped storage,
+    # so the device has no generator of its own: its RNG is the default CPU
+    # generator.  PyTorch's test helpers (freeze_rng_state) and user code that
+    # saves and restores the state call these on the device module.
+    @staticmethod
+    def get_rng_state(device="xdna") -> torch.Tensor:
+        return torch.random.default_generator.get_state()
+
+    @staticmethod
+    def set_rng_state(new_state: torch.Tensor, device="xdna") -> None:
+        torch.random.default_generator.set_state(new_state)
+
+    @staticmethod
+    def get_rng_state_all() -> list[torch.Tensor]:
+        return [torch.random.default_generator.get_state()]
+
+    @staticmethod
+    def set_rng_state_all(new_states) -> None:
+        for state in new_states:
+            torch.random.default_generator.set_state(state)
+
+    @staticmethod
+    def manual_seed(seed: int) -> None:
+        torch.random.default_generator.manual_seed(seed)
+
     @staticmethod
     def manual_seed_all(seed: int) -> None:
         torch.random.default_generator.manual_seed(seed)
+
+    @staticmethod
+    def seed() -> None:
+        torch.random.default_generator.seed()
+
+    @staticmethod
+    def seed_all() -> None:
+        torch.random.default_generator.seed()
+
+    @staticmethod
+    def initial_seed() -> int:
+        return torch.random.default_generator.initial_seed()
 
 
 def _configure_default_allocator_budget() -> None:

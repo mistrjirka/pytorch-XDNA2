@@ -544,6 +544,13 @@ at::Tensor cpu_alias_unchecked(const at::Tensor& t) {
   // the physical values (complex gradients lost their conjugation).
   if (t.is_conj()) alias = at::_conj(alias);
   if (t.is_neg()) alias = at::_neg_view(alias);
+  // A Python scalar arrives as a "wrapped number" 0-d tensor, which takes part
+  // in type promotion as a weak operand (float32 tensor + 1.5 stays float32).
+  // Without the flag the alias is an ordinary float64 0-d tensor and the
+  // result type of 0-d float32 + scalar became float64.
+  if (t.unsafeGetTensorImpl()->is_wrapped_number()) {
+    alias.unsafeGetTensorImpl()->set_wrapped_number(true);
+  }
   return alias;
 }
 
@@ -1250,17 +1257,18 @@ bool defer_copy_behind_pending_write(const at::Tensor& src, const at::Tensor& ds
 }
 
 void host_storage_copy(
-    const at::Tensor& src,
+    const at::Tensor& src_in,
     const at::Tensor& dst) {
   // dst is written: a pending host write (a deferred gradient) must finish
   // first, or it would overwrite this copy when it runs.
   ensure_host_current(dst);
-  TORCH_CHECK(
-      src.sizes().equals(dst.sizes()),
-      "XDNA copy requires identical shapes, got ",
-      src.sizes(),
-      " and ",
-      dst.sizes());
+  // copy_ broadcasts its source to the destination shape; expand() reports a
+  // shape that cannot be broadcast like CPU does.
+  if (!src_in.sizes().equals(dst.sizes())) {
+    host_storage_copy(src_in.expand(dst.sizes()), dst);
+    return;
+  }
+  const at::Tensor& src = src_in;
   if (defer_copy_behind_pending_write(src, dst)) {
     return;
   }
@@ -3500,6 +3508,12 @@ at::Tensor add_tensor_xdna(
 void prepare_out_xdna(
     at::Tensor& out,
     std::initializer_list<const at::Tensor*> inputs) {
+  // The dispatcher picks this kernel when any argument is an XDNA tensor, so a
+  // CPU out= reaches it too; CPU/CUDA reject mixed devices here.
+  TORCH_CHECK(
+      out.device().type() == kXdnaType,
+      "Expected all tensors to be on the same device, but found at least two "
+      "devices, ", (*inputs.begin())->device(), " and ", out.device(), "!");
   c10::DimVector shape((*inputs.begin())->sizes());
   for (const at::Tensor* t : inputs) {
     if (!t->sizes().equals(shape)) {
@@ -3957,6 +3971,34 @@ at::Tensor cat_xdna(
           tensor.scalar_type() == common ? tensor : tensor.to(common));
     }
     return cat_xdna(at::ITensorListRef(converted), dim);
+  }
+  // The block-copy kernel below covers the regular case: equal ranks of at
+  // least 1, a valid dim and matching sizes elsewhere.  Everything else (the
+  // legacy rule that an empty 1-D tensor is skipped, bad dims, size and rank
+  // errors, 0-d inputs) has CPU torch.cat semantics and error messages, so the
+  // CPU op decides on aliases of the same storage.
+  {
+    for (const auto& tensor : tensors) {
+      TORCH_CHECK(
+          tensor.device().type() == kXdnaType,
+          "Expected all tensors to be on the same device, but found at least "
+          "two devices, ", first.device(), " and ", tensor.device(), "!");
+    }
+    bool regular = first.dim() >= 1 && dim >= -first.dim() && dim < first.dim();
+    for (const auto& tensor : tensors) {
+      if (!regular) break;
+      regular = tensor.dim() == first.dim() &&
+          !(tensor.dim() == 1 && tensor.sym_size(0) == 0);
+      const int64_t d = c10::maybe_wrap_dim(dim, first.dim());
+      for (int64_t i = 0; regular && i < first.dim(); ++i) {
+        if (i != d && tensor.sym_size(i) != first.sym_size(i)) regular = false;
+      }
+    }
+    if (!regular) {
+      std::vector<at::Tensor> cpu_inputs;
+      for (const auto& tensor : tensors) cpu_inputs.push_back(cpu_alias(tensor));
+      return xdna_from_cpu(at::cat(cpu_inputs, dim));
+    }
   }
   const int64_t ndim = first.dim();
   dim = c10::maybe_wrap_dim(dim, ndim);
@@ -5270,10 +5312,52 @@ void run_cpu_fallback(
   at::native::cpu_fallback(op, stack, false, c10::DispatchKey::CPU);
 }
 
+// The fallback aliases XDNA arguments as CPU tensors and runs the CPU kernel,
+// which would happily accept an XDNA input with a CPU out= (or the reverse),
+// where every real device raises.  Only the written (out=/in-place) argument is
+// compared; read-only CPU arguments stay legal (0-d scalars, index tensors).
+void check_written_args_device(
+    const c10::OperatorHandle& op,
+    const torch::jit::Stack* stack) {
+  const auto& args = op.schema().arguments();
+  const size_t n = args.size();
+  if (stack->size() < n) return;
+  const size_t base = stack->size() - n;
+  bool write_xdna = false, write_other = false, read_xdna = false;
+  bool read_other_nonscalar = false;
+  c10::Device other_device(c10::DeviceType::CPU);
+  for (size_t i = 0; i < n; ++i) {
+    const auto& iv = (*stack)[base + i];
+    if (!iv.isTensor()) continue;
+    const auto& t = iv.toTensor();
+    if (!t.defined()) continue;
+    const auto* alias = args[i].alias_info();
+    const bool is_write = alias && alias->isWrite();
+    const bool on_xdna = t.device().type() == kXdnaType;
+    if (!on_xdna) other_device = t.device();
+    if (is_write) {
+      (on_xdna ? write_xdna : write_other) = true;
+    } else if (on_xdna) {
+      read_xdna = true;
+    } else if (t.dim() > 0) {
+      read_other_nonscalar = true;
+    }
+  }
+  if ((write_other && (write_xdna || read_xdna)) ||
+      (write_xdna && read_other_nonscalar)) {
+    TORCH_CHECK(
+        false,
+        "Expected all tensors to be on the same device, but found at least "
+        "two devices, xdna:0 and ", other_device, "! (in ",
+        op.schema().name(), ")");
+  }
+}
+
 void xdna_cpu_fallback(
     const c10::OperatorHandle& op,
     torch::jit::Stack* stack) {
   sync_host_threads();
+  check_written_args_device(op, stack);
   if (!profile_fallbacks()) {
     run_cpu_fallback(op, stack);
     return;
