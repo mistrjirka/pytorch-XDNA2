@@ -5504,12 +5504,13 @@ TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {
 
 // Ops with a CompositeExplicitAutograd kernel never reach the fallback above:
 // that kernel runs for every device and ends in a DispatchStub (or a device
-// whitelist) that has no PrivateUse1 entry ("DispatchStub: missing kernel for
+// whitelist) that has no PrivateUse1 entry.  Only the backend op is listed
+// (conj_physical itself is CompositeImplicit and keeps its autograd formula) ("DispatchStub: missing kernel for
 // xdna", "mode only supports CPU, CUDA and XPU").  Route them to the CPU
 // kernel on the mapped storage explicitly.
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   for (const char* name :
-       {"conj_physical", "conj_physical.out", "conj_physical_",
+       {"_conj_physical", "conj_physical.out", "conj_physical_",
         "mode.values",
         // addr.out composes other ops and ends in a plain copy into out, which
         // would quietly accept an out= on another device.
