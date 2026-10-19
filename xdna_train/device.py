@@ -192,6 +192,23 @@ def _iron_python() -> str:
     return ""
 
 
+def _optional_family(name: str, configure, *args) -> None:
+    """Load an NPU kernel family.  A family that cannot be opened (typically the
+    NPU's hardware contexts are taken by other processes, ``CREATE_HWCTX``) must
+    not disable the device: its operations stay on the CPU kernels, which compute
+    the same results."""
+    try:
+        configure(*args)
+    except RuntimeError as e:
+        import warnings
+
+        warnings.warn(
+            f"xdna_train: NPU {name} kernels are unavailable, those operations run on the CPU: {e}",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
 def _configure_iron_family(name: str, configure, min_macs: int) -> None:
     """Configure an on-demand IRON family: _designs/<name>.py + <name>_kernel.cc,
     streams cached under the source hash."""
@@ -299,7 +316,9 @@ def register_xdna_device() -> None:
 
     gemm = _ROOT / "_artifacts" / "train_gemm_64x32x96"
     if gemm.is_dir():
-        _C.configure_gemm_family(
+        _optional_family(
+            "GEMM",
+            _C.configure_gemm_family,
             str(gemm / "base.xclbin"),
             str(gemm / "fwd.bin"),
             str(gemm / "dx.bin"),
@@ -330,7 +349,9 @@ def register_xdna_device() -> None:
         full = _artifact_dir("XDNA_FULLFRAME_ARTIFACT_DIR", "fullframe_strix_b4_m96")
         fwd292, fwd584 = full / "fwd292.bin", full / "fwd584.bin"
         if (full / "final.xclbin").is_file() and (fwd292.is_file() or fwd584.is_file()):
-            _C.configure_fullframe_conv_family(
+            _optional_family(
+                "full-frame convolution",
+                _C.configure_fullframe_conv_family,
                 str(full / "final.xclbin"),
                 str(fwd292) if fwd292.is_file() else "",
                 str(fwd584) if fwd584.is_file() else "",
@@ -341,7 +362,9 @@ def register_xdna_device() -> None:
         fast = _artifact_dir("XDNA_FAST_FULLFRAME_ARTIFACT_DIR", "fullframe_q4_resident_k1152_m96")
         dx292 = fast / "dx292.bin"
         if all((fast / n).is_file() for n in ("final.xclbin", "res146.bin", "dx584s73.bin")):
-            _C.configure_fast_fullframe_family(
+            _optional_family(
+                "fast full-frame convolution",
+                _C.configure_fast_fullframe_family,
                 str(fast / "final.xclbin"),
                 str(fast / "res146.bin"),
                 str(dx292) if dx292.is_file() else "",
@@ -352,7 +375,9 @@ def register_xdna_device() -> None:
     if os.environ.get("XDNA_ENABLE_FAST_CONV11", "1") == "1":
         conv11 = _artifact_dir("XDNA_FAST_CONV11_ARTIFACT_DIR", "conv11_dx_q4_resident_k576_m96")
         if all((conv11 / n).is_file() for n in ("final.xclbin", "dx584c64.bin")):
-            _C.configure_fast_conv11_dx(
+            _optional_family(
+                "conv11 dX",
+                _C.configure_fast_conv11_dx,
                 str(conv11 / "final.xclbin"),
                 str(conv11 / "dx584c64.bin"),
                 128,

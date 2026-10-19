@@ -115,6 +115,21 @@ o = torch.ones(4, device="xdna")
 torch.cat([torch.zeros(0, device="xdna"), torch.zeros(0, device="xdna")], out=o)
 check("out= shrinking to zero elements", o.numel() == 0)
 
+# an NPU kernel family that cannot be opened (hardware contexts taken by other
+# processes) degrades to the CPU kernels instead of disabling the device
+import warnings
+from xdna_train import device as _device
+
+
+def _cannot_open(*args):
+    raise RuntimeError("DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed (err=-22)")
+
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    _device._optional_family("GEMM", _cannot_open, "x")
+check("family load failure only warns", len(caught) == 1 and "run on the CPU" in str(caught[0].message))
+
 if failures:
     print("FAILED:", ", ".join(failures))
     sys.exit(1)

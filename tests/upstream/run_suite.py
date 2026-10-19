@@ -13,21 +13,24 @@ instantiates the ``...PRIVATEUSE1`` / ``...XDNA`` test classes, and
     python tests/upstream/run_suite.py run   --ids results/ids.txt --out results/run.jsonl
     python tests/upstream/run_suite.py summary results/run.jsonl
 
-``run`` splits the ids into chunks, one pytest process per chunk, and resumes: a
-crash or hang loses only the offending test, which is recorded as ``crash``.
-Run it on an idle NPU (one process at a time); a full pass takes about an hour.
+``run`` splits the ids into chunks, one pytest process per chunk (``--jobs`` of
+them at a time), and resumes: a crash or hang loses only the offending test, which
+is recorded as ``crash``.  The OpInfo tests run CPU kernels almost exclusively, so
+a few jobs are fine; do not run other NPU workloads next to it.
 Needs pytest, pytest-timeout, pytest-reportlog, expecttest, hypothesis, scipy.
 """
 from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -94,27 +97,17 @@ def _outcome(entries: list[dict]):
     return e["outcome"], msg, e.get("duration", 0.0), e.get("wasxfail")
 
 
-def cmd_run(args) -> None:
-    src = Path(args.src)
-    pt = src / "pytorch"
-    ids = [l.strip() for l in Path(args.ids).read_text().splitlines() if l.strip()]
-    out = Path(args.out)
-    done = set()
-    if out.exists():
-        done = {json.loads(l)["nodeid"] for l in out.read_text().splitlines() if l.strip()}
-    pending = [i for i in ids if i not in done]
-    stats = os.environ.get("XDNA_STATS_FILE") or str(out.with_suffix(".stats.jsonl"))
-    env = _env(src)
-    env.update(XDNA_PROFILE_FALLBACK="1", XDNA_PROFILE_MAPPED_CPU="1", XDNA_STATS_FILE=stats)
-    print(f"{len(pending)} of {len(ids)} tests to run")
+def _run_chunk(args, env, pt: Path, batch: list[str], out: Path, lock: threading.Lock) -> int:
+    """Run `batch` until every test has an outcome; a test that crashes or hangs
+    the process is recorded as `crash` and the rest of the batch continues."""
+    pending = list(batch)
     while pending:
-        batch = pending[: args.chunk]
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "report.jsonl"
             try:
                 subprocess.run(
                     [sys.executable, "-m", "pytest", "-p", "xdna_pytest_plugin", "-p", "no:cacheprovider", "-q",
-                     "--timeout", str(args.timeout), "--timeout-method=thread", f"--report-log={log}", *batch],
+                     "--timeout", str(args.timeout), "--timeout-method=thread", f"--report-log={log}", *pending],
                     cwd=pt, env=env, timeout=args.chunk_timeout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except subprocess.TimeoutExpired:
                 pass
@@ -127,22 +120,48 @@ def cmd_run(args) -> None:
                         continue
                     if d.get("$report_type") == "TestReport":
                         reports[d["nodeid"]].append(d)
-        finished = [i for i in batch if i in reports and any(e["when"] == "teardown" for e in reports[i])]
-        started = [i for i in batch if i in reports and i not in finished]
-        with out.open("a") as f:
-            for i in finished:
-                oc, msg, dur, xf = _outcome(reports[i])
-                f.write(json.dumps({"nodeid": i, "outcome": oc, "message": msg[:400], "duration": dur,
-                                    "wasxfail": xf}) + "\n")
-            if not finished or started:
-                # a crash or hang: the test that started but never finished is the culprit
-                culprit = (started or [batch[0]])[0]
-                if culprit not in finished:
-                    f.write(json.dumps({"nodeid": culprit, "outcome": "crash",
-                                        "message": "process crashed or hung", "duration": 0, "wasxfail": None}) + "\n")
-                    finished.append(culprit)
-        pending = [i for i in pending if i not in set(finished)]
-        print(f"  {len(ids) - len(pending)}/{len(ids)} done", flush=True)
+        finished = [i for i in pending if i in reports and any(e["when"] == "teardown" for e in reports[i])]
+        started = [i for i in pending if i in reports and i not in finished]
+        rows = []
+        for i in finished:
+            oc, msg, dur, xf = _outcome(reports[i])
+            rows.append({"nodeid": i, "outcome": oc, "message": msg[:400], "duration": dur, "wasxfail": xf})
+        if not finished or started:
+            # a crash or hang: the test that started but never finished is the culprit
+            culprit = (started or [pending[0]])[0]
+            rows.append({"nodeid": culprit, "outcome": "crash", "message": "process crashed or hung",
+                         "duration": 0, "wasxfail": None})
+            finished.append(culprit)
+        with lock, out.open("a") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+        gone = set(finished)
+        pending = [i for i in pending if i not in gone]
+    return len(batch)
+
+
+def cmd_run(args) -> None:
+    src = Path(args.src)
+    pt = src / "pytorch"
+    ids = [l.strip() for l in Path(args.ids).read_text().splitlines() if l.strip()]
+    out = Path(args.out)
+    done = set()
+    if out.exists():
+        done = {json.loads(l)["nodeid"] for l in out.read_text().splitlines() if l.strip()}
+    pending = [i for i in ids if i not in done]
+    stats = os.environ.get("XDNA_STATS_FILE") or str(out.with_suffix(".stats.jsonl"))
+    env = _env(src)
+    env.update(XDNA_PROFILE_FALLBACK="1", XDNA_PROFILE_MAPPED_CPU="1", XDNA_STATS_FILE=stats)
+    if args.jobs > 1:
+        # these tests run CPU kernels almost exclusively; keep the pool from oversubscribing the cores
+        env.setdefault("OMP_NUM_THREADS", str(max(1, (os.cpu_count() or 8) // args.jobs)))
+    print(f"{len(pending)} of {len(ids)} tests to run, {args.jobs} job(s)", flush=True)
+    chunks = [pending[i:i + args.chunk] for i in range(0, len(pending), args.chunk)]
+    lock = threading.Lock()
+    finished = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for n in pool.map(lambda c: _run_chunk(args, env, pt, c, out, lock), chunks):
+            finished += n
+            print(f"  {len(ids) - len(pending) + finished}/{len(ids)} done", flush=True)
 
 
 def cmd_summary(args) -> None:
@@ -176,7 +195,7 @@ def main() -> None:
     p = sub.add_parser("collect"); p.add_argument("files", nargs="+"); p.add_argument("--out", default="ids.txt")
     p.set_defaults(fn=cmd_collect)
     p = sub.add_parser("run"); p.add_argument("--ids", required=True); p.add_argument("--out", required=True)
-    p.add_argument("--chunk", type=int, default=1500); p.add_argument("--timeout", type=int, default=120)
+    p.add_argument("--chunk", type=int, default=300); p.add_argument("--jobs", type=int, default=1); p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--chunk-timeout", type=int, default=3600); p.set_defaults(fn=cmd_run)
     p = sub.add_parser("summary"); p.add_argument("results"); p.set_defaults(fn=cmd_summary)
     args = ap.parse_args()
