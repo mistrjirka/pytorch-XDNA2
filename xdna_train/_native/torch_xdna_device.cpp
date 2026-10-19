@@ -1340,6 +1340,12 @@ at::Tensor copy_from_and_resize(
     const at::Tensor& dst) {
   if (dst.device().type() == kXdnaType) {
     resize_xdna_(dst, src.sym_sizes(), std::nullopt);
+    // An out= that the CPU kernel resized gets the layout TensorIterator chose
+    // (abs of a transposed matrix stays transposed), not a contiguous one.
+    if (src.device().type() == c10::DeviceType::CPU && !src.is_contiguous() &&
+        src.is_non_overlapping_and_dense()) {
+      dst.unsafeGetTensorImpl()->set_sizes_and_strides(src.sizes(), src.strides());
+    }
   } else {
     dst.resize_(src.sizes());
   }
@@ -3383,19 +3389,10 @@ at::Tensor xdna_empty_like_shape(
       at::MemoryFormat::Contiguous);
 }
 
+// empty_like(preserve_format): a dense input keeps its stride order (channels
+// last, transposed, ...), anything else gets contiguous strides.
 at::Tensor xdna_empty_like_layout(const at::Tensor& reference) {
-  const auto format =
-      reference.dim() == 4 &&
-          reference.is_contiguous(at::MemoryFormat::ChannelsLast)
-      ? at::MemoryFormat::ChannelsLast
-      : at::MemoryFormat::Contiguous;
-  return empty_memory_format(
-      reference.sym_sizes(),
-      reference.scalar_type(),
-      at::Layout::Strided,
-      c10::Device(kXdnaType, 0),
-      false,
-      format);
+  return at::empty_like(reference);
 }
 
 
@@ -3531,20 +3528,43 @@ at::Tensor add_tensor_xdna(
   std::vector<c10::SymInt> sym_shape;
   sym_shape.reserve(shape.size());
   for (auto v : shape) sym_shape.emplace_back(v);
+  // Contiguous operands give a contiguous result even when a size-1 dimension
+  // also makes them channels-last contiguous; otherwise channels-last
+  // operands keep their layout.
+  const bool both_contiguous = self.is_contiguous() && other.is_contiguous();
   const bool preserve_channels_last =
-      self.dim() == 4 && other.dim() == 4 &&
+      !both_contiguous && self.dim() == 4 && other.dim() == 4 &&
       self.sym_sizes().equals(other.sym_sizes()) &&
-      (self.is_contiguous(at::MemoryFormat::ChannelsLast) ||
-       other.is_contiguous(at::MemoryFormat::ChannelsLast));
-  auto out = preserve_channels_last
-      ? empty_memory_format(
-            sym_shape,
-            self.scalar_type(),
-            at::Layout::Strided,
-            c10::Device(kXdnaType, 0),
-            false,
-            at::MemoryFormat::ChannelsLast)
-      : xdna_empty_like_shape(sym_shape, self.scalar_type());
+      self.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+      other.is_contiguous(at::MemoryFormat::ChannelsLast);
+  at::Tensor out;
+  if (preserve_channels_last) {
+    out = empty_memory_format(
+        sym_shape,
+        self.scalar_type(),
+        at::Layout::Strided,
+        c10::Device(kXdnaType, 0),
+        false,
+        at::MemoryFormat::ChannelsLast);
+  } else if (both_contiguous) {
+    out = xdna_empty_like_shape(sym_shape, self.scalar_type());
+  } else {
+    // TensorIterator gives the result the stride order of its operands
+    // (x.t() + y stays transposed); the meta kernel computes that layout
+    // without touching data.
+    auto as_meta = [](const at::Tensor& t) {
+      return at::empty_strided(
+          t.sizes(), t.strides(), t.options().device(c10::DeviceType::Meta));
+    };
+    const auto laid_out = at::add(as_meta(self), as_meta(other));
+    out = empty_strided(
+        laid_out.sym_sizes(),
+        laid_out.sym_strides(),
+        self.scalar_type(),
+        at::Layout::Strided,
+        c10::Device(kXdnaType, 0),
+        false);
+  }
   auto out_cpu = cpu_alias(out);
   at::add_out(out_cpu, self_cpu, other_cpu, alpha);
   mark_host_dirty(out);
@@ -3766,8 +3786,24 @@ at::Tensor reduced_loss_xdna(
   if (reduction == at::Reduction::None) {
     const auto shape = at::infer_size(self.sizes(), target.sizes());
     std::vector<c10::SymInt> sym_shape(shape.begin(), shape.end());
-    auto out = xdna_empty_like_shape(
-        sym_shape, at::result_type(self, target));
+    at::Tensor out;
+    if (self.is_contiguous() && target.is_contiguous()) {
+      out = xdna_empty_like_shape(sym_shape, at::result_type(self, target));
+    } else {
+      // same stride-order rule as the CPU kernel; computed on meta tensors
+      auto as_meta = [](const at::Tensor& t) {
+        return at::empty_strided(
+            t.sizes(), t.strides(), t.options().device(c10::DeviceType::Meta));
+      };
+      const auto laid_out = functional(as_meta(self), as_meta(target));
+      out = empty_strided(
+          laid_out.sym_sizes(),
+          laid_out.sym_strides(),
+          at::result_type(self, target),
+          at::Layout::Strided,
+          c10::Device(kXdnaType, 0),
+          false);
+    }
     auto out_cpu = cpu_alias(out);
     with_out(out_cpu, self_cpu, target_cpu);
     mark_host_dirty(out);
@@ -4082,12 +4118,14 @@ at::Tensor cat_xdna(
         out_shape[static_cast<size_t>(dim)] + tensor.sym_size(dim);
   }
 
+  // Like ATen's cat_compute_output_memory_format: one input that suggests
+  // contiguous (also any size-1 ambiguity) makes the result contiguous;
+  // channels last only if every input suggests it.
   bool preserve_channels_last = ndim == 4;
   if (preserve_channels_last) {
-    preserve_channels_last = false;
     for (const auto& tensor : tensors) {
-      if (tensor.is_contiguous(at::MemoryFormat::ChannelsLast)) {
-        preserve_channels_last = true;
+      if (tensor.suggest_memory_format() != at::MemoryFormat::ChannelsLast) {
+        preserve_channels_last = false;
         break;
       }
     }

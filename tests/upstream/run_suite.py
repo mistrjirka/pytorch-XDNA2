@@ -105,13 +105,21 @@ def _run_chunk(args, env, pt: Path, batch: list[str], out: Path, lock: threading
     while pending:
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "report.jsonl"
+            returncode = None
             try:
-                subprocess.run(
+                returncode = subprocess.run(
                     [sys.executable, "-m", "pytest", "-p", "xdna_pytest_plugin", "-p", "no:cacheprovider", "-q",
                      "--timeout", str(args.timeout), "--timeout-method=thread", f"--report-log={log}", *pending],
-                    cwd=pt, env=env, timeout=args.chunk_timeout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    cwd=pt, env=env, timeout=args.chunk_timeout, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL).returncode
             except subprocess.TimeoutExpired:
                 pass
+            if returncode in (3, 4, 5):
+                # internal/usage error or nothing collected: the test ids do not exist in this
+                # process, typically because the device could not be opened (another process
+                # holds the NPU).  That says nothing about the tests: do not record a result.
+                raise RuntimeError(f"pytest could not run {pending[0]} (exit code {returncode}); "
+                                   "is the xdna device available and not used by another process?")
             reports: dict[str, list[dict]] = collections.defaultdict(list)
             if log.exists():
                 for line in log.read_text().splitlines():
@@ -156,7 +164,13 @@ def cmd_run(args) -> None:
         # these tests run CPU kernels almost exclusively; keep the pool from oversubscribing the cores
         env.setdefault("OMP_NUM_THREADS", str(max(1, (os.cpu_count() or 8) // args.jobs)))
     print(f"{len(pending)} of {len(ids)} tests to run, {args.jobs} job(s)", flush=True)
-    chunks = [pending[i:i + args.chunk] for i in range(0, len(pending), args.chunk)]
+    # One test file per process: PyTorch's device-generic machinery renames the
+    # PrivateUse1 test base while it instantiates the first module, so test ids of a
+    # second module in the same process may not exist.
+    by_file: dict[str, list[str]] = collections.defaultdict(list)
+    for i in pending:
+        by_file[i.split("::")[0]].append(i)
+    chunks = [ids_[i:i + args.chunk] for ids_ in by_file.values() for i in range(0, len(ids_), args.chunk)]
     lock = threading.Lock()
     finished = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -184,9 +198,12 @@ def cmd_twins(args) -> None:
     out.unlink(missing_ok=True)
     lock = threading.Lock()
     twin_args = argparse.Namespace(timeout=args.timeout, chunk_timeout=args.chunk_timeout)
+    by_file: dict[str, list[str]] = collections.defaultdict(list)
+    for t in twins:
+        by_file[t.split("::")[0]].append(t)
     list(concurrent.futures.ThreadPoolExecutor(1).map(
         lambda c: _run_chunk(twin_args, env, src / "pytorch", c, out, lock),
-        [list(twins)[i:i + 200] for i in range(0, len(twins), 200)]))
+        [ids_[i:i + 200] for ids_ in by_file.values() for i in range(0, len(ids_), 200)]))
     res = {json.loads(l)["nodeid"]: json.loads(l) for l in out.read_text().splitlines() if l.strip()}
     table = collections.Counter()
     for t, x in sorted(twins.items(), key=lambda kv: kv[1]):

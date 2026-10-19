@@ -129,6 +129,32 @@ want = torch.linalg.lu_solve(lu, piv, rhs, left=False)
 got = torch.linalg.lu_solve(lu.to("xdna"), piv.to("xdna"), rhs.to("xdna"), left=False)
 check("lu_solve(left=False) complex", torch.allclose(want.resolve_conj(), got.cpu().resolve_conj()))
 
+# result layouts follow the stride order of the operands, like CPU's TensorIterator
+import torch.nn.functional as F
+
+
+def layouts(dev):
+    t = torch.randn(5, 5, device=dev).t()
+    sq = torch.randn(1, 1, 5, 5, device=dev)
+    a4 = torch.randn(3, 2, 1, 2, device=dev)
+    return {
+        "add": (t + t).stride(), "add T + dense": (sq + sq.transpose(-1, -2)).stride(), "abs": t.abs().stride(),
+        "leaky_relu": F.leaky_relu(t).stride(), "mse none": F.mse_loss(t, t, reduction="none").stride(),
+        "sqrt": t.abs().sqrt().stride(), "cat": torch.cat([a4, a4], 1).stride(),
+        "cat permuted": torch.cat([a4.permute(0, 2, 3, 1), a4.permute(0, 2, 3, 1)], 3).stride(),
+    }
+
+
+lc, lx = layouts("cpu"), layouts("xdna")
+for k in lc:
+    check(f"layout of {k}: cpu {lc[k]}", lc[k] == lx[k])
+
+# torch._lazy_clone (copy-on-write) is a copy on this device
+src = torch.arange(6.0, device="xdna").reshape(2, 3)
+dup = torch._lazy_clone(src)
+dup[0, 0] = 100
+check("_lazy_clone gives an independent tensor", src[0, 0].item() == 0.0 and dup[0, 0].item() == 100.0)
+
 # out= that shrinks a non-empty tensor to nothing (storage pointer disappears)
 o = torch.ones(4, device="xdna")
 torch.cat([torch.zeros(0, device="xdna"), torch.zeros(0, device="xdna")], out=o)
