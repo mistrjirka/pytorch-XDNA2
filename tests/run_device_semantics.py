@@ -100,6 +100,16 @@ same_result("conj_physical complex64", lambda d: torch.conj_physical(torch.tenso
 same_result("mode out=", lambda d: (lambda o: (torch.mode(torch.tensor([[1., 2, 2], [3, 3, 1]], device=d), 1, out=o), o[0])[1])(
     (torch.empty(2, device=d), torch.empty(2, dtype=torch.long, device=d))))
 
+# gradients through ops that were routed to the CPU kernel keep their autograd formula
+xr = torch.tensor([0.3, -0.5, 2.0], dtype=torch.float64, device="xdna", requires_grad=True)
+torch.conj_physical(xr).sum().backward()
+check("conj_physical keeps its gradient", xr.grad is not None and xr.grad.cpu().tolist() == [1.0, 1.0, 1.0])
+xc = torch.tensor([1 + 2j, 3 - 1j], dtype=torch.complex128, device="xdna", requires_grad=True)
+torch.conj_physical(xc).abs().sum().backward()
+cc = torch.tensor([1 + 2j, 3 - 1j], dtype=torch.complex128, requires_grad=True)
+torch.conj_physical(cc).abs().sum().backward()
+check("conj_physical complex gradient", torch.allclose(xc.grad.cpu(), cc.grad))
+
 # out= that shrinks a non-empty tensor to nothing (storage pointer disappears)
 o = torch.ones(4, device="xdna")
 torch.cat([torch.zeros(0, device="xdna"), torch.zeros(0, device="xdna")], out=o)
