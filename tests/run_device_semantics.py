@@ -123,10 +123,11 @@ check("conj view of an XDNA complex copies to the CPU resolved", torch.equal(cx.
 
 # a functional result that is a lazy conj view stays one (CPU's vdot with a conjugated operand)
 va = torch.randn(5, dtype=torch.complex64)
-vb = torch.randn(5, dtype=torch.complex64).conj()
-check("vdot result keeps its conj flag",
-      torch.vdot(va.to("xdna"), vb.to("xdna")).is_conj() == torch.vdot(va, vb).is_conj()
-      and torch.allclose(torch.vdot(va.to("xdna"), vb.to("xdna")).cpu().resolve_conj(), torch.vdot(va, vb).resolve_conj()))
+vb0 = torch.randn(5, dtype=torch.complex64)
+want = torch.vdot(va, vb0.conj())
+got = torch.vdot(va.to("xdna"), vb0.to("xdna").conj())
+check("vdot result keeps its conj flag", got.is_conj() == want.is_conj()
+      and torch.allclose(got.cpu().resolve_conj(), want.resolve_conj()))
 
 # an op that flips the conjugate bit of its out= (lu_solve(left=False) solves through out.mH())
 torch.manual_seed(0)
