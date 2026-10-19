@@ -1210,6 +1210,45 @@ at::Tensor cpu_alias(const at::Tensor& t) {
   return cpu_alias_unchecked(t);
 }
 
+// CPU aliases of one allocation made by cpu_alias() each get their own storage
+// object, so ATen's overlap checks (assert_no_overlap / assert_no_partial_overlap,
+// which compare storages) cannot see that out=x with input x, or x[1:] written
+// into x[:-1], touch the same memory, and the CPU kernel silently computes
+// garbage instead of raising.  Within one fallback call, aliases of the same
+// allocation share one non-owning CPU storage.
+using AliasStorages = std::unordered_map<const void*, c10::Storage>;
+
+at::Tensor cpu_alias_shared(const at::Tensor& t, AliasStorages& storages) {
+  ensure_host_current(t);
+  const auto itemsize = static_cast<int64_t>(t.element_size());
+  auto* base = const_cast<char*>(static_cast<const char*>(t.const_data_ptr())) -
+      t.storage_offset() * itemsize;
+  auto it = storages.find(base);
+  if (it == storages.end()) {
+    it = storages
+             .emplace(
+                 base,
+                 c10::Storage(
+                     c10::Storage::use_byte_size_t(),
+                     t.storage().nbytes(),
+                     at::DataPtr(base, c10::Device(c10::DeviceType::CPU)),
+                     /*allocator=*/nullptr,
+                     /*resizable=*/false))
+             .first;
+  }
+  auto options = at::TensorOptions()
+                     .dtype(t.scalar_type())
+                     .device(c10::DeviceType::CPU);
+  auto alias = at::empty({0}, options);
+  alias.set_(it->second, t.storage_offset(), t.sizes(), t.strides());
+  if (t.is_conj()) alias = at::_conj(alias);
+  if (t.is_neg()) alias = at::_neg_view(alias);
+  if (t.unsafeGetTensorImpl()->is_wrapped_number()) {
+    alias.unsafeGetTensorImpl()->set_wrapped_number(true);
+  }
+  return alias;
+}
+
 // A copy (typically a dtype cast, e.g. autocast turning the BF16 weight gradient
 // into the FP32 parameter gradient) whose source is still a pending deferred
 // write (an NPU dW) must not force that job: the cast would end the overlap of the
@@ -5225,6 +5264,7 @@ bool zero_copy_cpu_fallback(
   // non-owning aliases, and they are restored if the CPU kernel throws.
   std::vector<c10::IValue> originals(stack->begin() + base, stack->end());
   std::vector<std::pair<at::Tensor, at::Tensor>> written;  // {cpu, xdna}
+  AliasStorages storages;
   for (size_t i = 0; i < n; ++i) {
     auto& iv = (*stack)[base + i];
     const auto* alias = args[i].alias_info();
@@ -5232,7 +5272,7 @@ bool zero_copy_cpu_fallback(
     if (iv.isTensor()) {
       const auto t = iv.toTensor();
       if (!t.defined() || t.device().type() != kXdnaType) continue;
-      auto cpu = cpu_alias(t);
+      auto cpu = cpu_alias_shared(t, storages);
       if (is_write) written.emplace_back(cpu, t);
       iv = c10::IValue(cpu);
     } else if (iv.isTensorList()) {
@@ -5241,7 +5281,7 @@ bool zero_copy_cpu_fallback(
       cpu_list.reserve(list.size());
       for (const at::Tensor t : list) {
         if (t.defined() && t.device().type() == kXdnaType) {
-          auto cpu = cpu_alias(t);
+          auto cpu = cpu_alias_shared(t, storages);
           if (is_write) written.emplace_back(cpu, t);
           cpu_list.push_back(cpu);
         } else {
@@ -5262,6 +5302,32 @@ bool zero_copy_cpu_fallback(
     // alias, which fails before the kernel writes anything.  Any other error
     // is final: retrying would run the op twice (RNG draws, partial writes).
     if (std::strstr(e.what(), "not resizable") == nullptr) throw;
+    // The copying fallback gives every argument its own CPU copy, which hides
+    // that an out= that must be resized (so it is a pure output, never
+    // in-place) shares memory with an input; CPU rejects that.
+    for (size_t i = 0; i < n; ++i) {
+      const auto* alias = args[i].alias_info();
+      const auto& wiv = (*stack)[base + i];
+      if (!(alias && alias->isWrite() && wiv.isTensor())) continue;
+      const at::Tensor& w = wiv.toTensor();
+      if (!w.defined() || w.device().type() != kXdnaType) continue;
+      for (size_t j = 0; j < n; ++j) {
+        if (j == i) continue;
+        const auto& riv = (*stack)[base + j];
+        if (riv.isTensor()) {
+          const at::Tensor& r = riv.toTensor();
+          if (r.defined() && r.device().type() == kXdnaType) {
+            at::assert_no_overlap(w, r);
+          }
+        } else if (riv.isTensorList()) {
+          for (const at::Tensor r : riv.toTensorList()) {
+            if (r.defined() && r.device().type() == kXdnaType) {
+              at::assert_no_overlap(w, r);
+            }
+          }
+        }
+      }
+    }
     return false;
   }
 
@@ -5269,8 +5335,10 @@ bool zero_copy_cpu_fallback(
     // The kernel saw a non-owning alias, so metadata changes landed there.
     // Shape changes inside the same bytes (out= shrinking) belong to the
     // XDNA tensor; moving to other storage or offset cannot be mirrored.
+    // An empty tensor has no meaningful data pointer (resizing to 0 elements
+    // drops it), only its sizes below matter.
     TORCH_CHECK(
-        cpu.const_data_ptr() == xdna.const_data_ptr(),
+        cpu.numel() == 0 || cpu.const_data_ptr() == xdna.const_data_ptr(),
         "XDNA CPU fallback: an in-place operation changed the storage or "
         "storage offset of a tensor, which is not supported");
     if (!cpu.sizes().equals(xdna.sizes()) ||
@@ -5406,6 +5474,24 @@ void xdna_cpu_fallback(
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {
   m.fallback(
       torch::CppFunction::makeFromBoxedFunction<&xdna_cpu_fallback>());
+}
+
+// Ops with a CompositeExplicitAutograd kernel never reach the fallback above:
+// that kernel runs for every device and ends in a DispatchStub (or a device
+// whitelist) that has no PrivateUse1 entry ("DispatchStub: missing kernel for
+// xdna", "mode only supports CPU, CUDA and XPU").  Route them to the CPU
+// kernel on the mapped storage explicitly.
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+  for (const char* name :
+       {"conj_physical", "conj_physical.out", "conj_physical_",
+        "mode.values",
+        // addr.out composes other ops and ends in a plain copy into out, which
+        // would quietly accept an out= on another device.
+        "addr.out"}) {
+    m.impl(
+        name,
+        torch::CppFunction::makeFromBoxedFunction<&xdna_cpu_fallback>());
+  }
 }
 
 // ---------------------------------------------------------------------------
