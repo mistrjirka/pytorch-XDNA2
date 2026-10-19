@@ -4539,42 +4539,15 @@ at::Tensor mm_xdna(
   return cpu_mm_xdna(lhs, rhs);
 }
 
-// torch.conj() / torch._neg_view() normally return views that only set a flag.
-// PyTorch's lazy-view fallback crashes on XDNA tensors (any op on such a view
-// died with a bad size array), so the flag never reaches the backend:
-// these two ops return a materialised tensor instead.  The result is not a
-// view of its input (writing through x.conj() does not modify x).
-at::Tensor materialize_lazy_view_xdna(const at::Tensor& self, bool conj) {
-  TORCH_CHECK(self.device().type() == kXdnaType, "expected an XDNA tensor");
-  if (conj ? !self.is_complex() : false) {
-    return self;
-  }
-  ensure_host_current(self);
-  auto src = cpu_alias_unchecked(self);
-  auto out = empty_memory_format(
-      self.sym_sizes(),
-      self.scalar_type(),
-      at::Layout::Strided,
-      c10::Device(kXdnaType, 0),
-      false,
-      at::MemoryFormat::Contiguous);
-  auto dst = cpu_alias_unchecked(out);
-  if (conj) {
-    at::conj_physical_out(dst, src);
-  } else {
-    at::neg_out(dst, src);
-  }
-  mark_host_dirty(out);
-  return out;
+// torch._lazy_clone builds a copy-on-write storage, which needs a "simple"
+// data pointer (context == data); XDNA storage carries its allocation record
+// as the context.  Copy-on-write is an optimisation of value semantics, so an
+// eager copy is the same result for every program that does not ask whether
+// the storage is shared (torch._C._is_cow_tensor).
+at::Tensor lazy_clone_xdna(const at::Tensor& self) {
+  return at::_ops::clone::call(self, c10::nullopt);
 }
 
-at::Tensor conj_xdna(const at::Tensor& self) {
-  return materialize_lazy_view_xdna(self, true);
-}
-
-at::Tensor neg_view_xdna(const at::Tensor& self) {
-  return materialize_lazy_view_xdna(self, false);
-}
 
 at::Tensor xdna_from_cpu(const at::Tensor& cpu) {
   if (!cpu.defined()) {
@@ -5181,6 +5154,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("addmm.out", TORCH_FN(addmm_out_xdna));
   m.impl("bmm.out", TORCH_FN(bmm_out_xdna));
   m.impl("cat", TORCH_FN(cat_xdna));
+  m.impl("_lazy_clone", TORCH_FN(lazy_clone_xdna));
   m.impl("cat.out", TORCH_FN(cat_out_xdna));
   m.impl("upsample_nearest2d", TORCH_FN(upsample_nearest2d_xdna));
   m.impl("native_batch_norm", TORCH_FN(native_batch_norm_xdna));

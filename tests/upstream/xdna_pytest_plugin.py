@@ -11,36 +11,13 @@
 """
 import json
 import os
-import re
-from pathlib import Path
 
 import pytest
 
 import xdna_train
+from deviations import classify
 
-_RULES = json.loads((Path(__file__).with_name("known_deviations.json")).read_text())["rules"]
 _STATS = os.environ.get("XDNA_STATS_FILE")
-
-
-def _match(rule, name, message):
-    if "tests" in rule and name not in rule["tests"]:
-        return False
-    if "match" in rule and not re.search(rule["match"], name):
-        return False
-    if "message" in rule and rule["message"] not in message:
-        return False
-    if any(s not in message for s in rule.get("message_all", [])):
-        return False
-    if any(s in message for s in rule.get("message_none", [])):
-        return False
-    return True
-
-
-def classify(name: str, message: str):
-    for rule in _RULES:
-        if _match(rule, name, message):
-            return rule
-    return None
 
 
 @pytest.hookimpl(hookwrapper=True)

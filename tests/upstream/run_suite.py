@@ -12,6 +12,7 @@ instantiates the ``...PRIVATEUSE1`` / ``...XDNA`` test classes, and
     python tests/upstream/run_suite.py collect test_ops.py test_ops_gradients.py
     python tests/upstream/run_suite.py run   --ids results/ids.txt --out results/run.jsonl
     python tests/upstream/run_suite.py summary results/run.jsonl
+    python tests/upstream/run_suite.py twins   results/run.jsonl --out results/twins.jsonl
 
 ``run`` splits the ids into chunks, one pytest process per chunk (``--jobs`` of
 them at a time), and resumes: a crash or hang loses only the offending test, which
@@ -125,7 +126,7 @@ def _run_chunk(args, env, pt: Path, batch: list[str], out: Path, lock: threading
         rows = []
         for i in finished:
             oc, msg, dur, xf = _outcome(reports[i])
-            rows.append({"nodeid": i, "outcome": oc, "message": msg[:400], "duration": dur, "wasxfail": xf})
+            rows.append({"nodeid": i, "outcome": oc, "message": msg[:3000], "duration": dur, "wasxfail": xf})
         if not finished or started:
             # a crash or hang: the test that started but never finished is the culprit
             culprit = (started or [pending[0]])[0]
@@ -164,9 +165,50 @@ def cmd_run(args) -> None:
             print(f"  {len(ids) - len(pending) + finished}/{len(ids)} done", flush=True)
 
 
+def _cpu_twin(nodeid: str) -> str:
+    """The same upstream test instantiated for the CPU device."""
+    return re.sub(r"(Test\w+?)(PRIVATEUSE1|XDNA)::", r"\1CPU::", nodeid).replace("_xdna", "_cpu")
+
+
+def cmd_twins(args) -> None:
+    """Run the CPU twin of every failed/crashed test: XDNA executes CPU kernels,
+    so a test that the CPU is also expected to fail (OpInfo decorates it for
+    device_type='cpu') or skips is not a defect of the device."""
+    rows = [json.loads(l) for l in Path(args.results).read_text().splitlines() if l.strip()]
+    last = {r["nodeid"]: r for r in rows}
+    bad = sorted(i for i, r in last.items() if r["outcome"] in ("failed", "crash"))
+    twins = {_cpu_twin(i): i for i in bad}
+    src = Path(args.src)
+    env = _env(src)
+    out = Path(args.out)
+    out.unlink(missing_ok=True)
+    lock = threading.Lock()
+    twin_args = argparse.Namespace(timeout=args.timeout, chunk_timeout=args.chunk_timeout)
+    list(concurrent.futures.ThreadPoolExecutor(1).map(
+        lambda c: _run_chunk(twin_args, env, src / "pytorch", c, out, lock),
+        [list(twins)[i:i + 200] for i in range(0, len(twins), 200)]))
+    res = {json.loads(l)["nodeid"]: json.loads(l) for l in out.read_text().splitlines() if l.strip()}
+    table = collections.Counter()
+    for t, x in sorted(twins.items(), key=lambda kv: kv[1]):
+        c = res.get(t, {"outcome": "missing", "wasxfail": None})
+        kind = c["outcome"] + ("(xfail)" if c.get("wasxfail") else "")
+        table[kind] += 1
+        print(f"{x.split('::')[-1][:78]:78s} xdna: {last[x]['outcome']:7s} cpu: {kind}")
+    print(dict(table))
+    print("cpu passes where xdna fails -> a defect of the device; cpu xfail/skip/fail -> inherited from the CPU kernel")
+
+
 def cmd_summary(args) -> None:
     rows = [json.loads(l) for l in Path(args.results).read_text().splitlines() if l.strip()]
+    sys.path.insert(0, str(HERE))
+    from deviations import classify
+
     last = {r["nodeid"]: r for r in rows}  # a later record (rerun) supersedes
+    for r in last.values():  # the manifest applies retroactively
+        if r["outcome"] == "failed":
+            rule = classify(r["nodeid"].split("::")[-1], r["message"])
+            if rule:
+                r["outcome"], r["wasxfail"] = "skipped", f"known deviation [{rule['code']}]: {rule['why']}"
     counts = collections.Counter()
     deviations = collections.Counter()
     bad = []
@@ -198,6 +240,10 @@ def main() -> None:
     p.add_argument("--chunk", type=int, default=300); p.add_argument("--jobs", type=int, default=1); p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--chunk-timeout", type=int, default=3600); p.set_defaults(fn=cmd_run)
     p = sub.add_parser("summary"); p.add_argument("results"); p.set_defaults(fn=cmd_summary)
+    p = sub.add_parser("twins", help="run the CPU twin of every failed test and compare")
+    p.add_argument("results"); p.add_argument("--out", required=True)
+    p.add_argument("--timeout", type=int, default=600); p.add_argument("--chunk-timeout", type=int, default=7200)
+    p.set_defaults(fn=cmd_twins)
     args = ap.parse_args()
     args.fn(args)
 
