@@ -4161,9 +4161,9 @@ at::Tensor& cat_out_xdna(
   }
   at::assert_no_internal_overlap(out);
   auto result = cat_xdna(tensors, dim);
-  TORCH_CHECK(
+  TORCH_CHECK_TYPE(
       c10::canCast(result.scalar_type(), out.scalar_type()),
-      "result type ", result.scalar_type(),
+      "torch.cat(): result type ", result.scalar_type(),
       " can't be cast to the desired output type ", out.scalar_type());
   at::native::resize_output(out, result.sizes());
   out.copy_(result);
@@ -5164,8 +5164,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("mm", TORCH_FN(mm_xdna));
   m.impl("avg_pool3d", TORCH_FN(avg_pool3d_xdna));
   m.impl("avg_pool3d_backward", TORCH_FN(avg_pool3d_backward_xdna));
-  m.impl("_conj", TORCH_FN(conj_xdna));
-  m.impl("_neg_view", TORCH_FN(neg_view_xdna));
   m.impl("leaky_relu", TORCH_FN(leaky_relu_xdna));
   m.impl("leaky_relu_backward", TORCH_FN(leaky_relu_backward_xdna));
   m.impl("add.Tensor", TORCH_FN(add_tensor_xdna));
@@ -5377,6 +5375,21 @@ bool zero_copy_cpu_fallback(
 
   const size_t r = rets.size();
   TORCH_INTERNAL_ASSERT(stack->size() >= r);
+  if (written.empty()) {
+    // A functional result that is a lazy conj / neg view (lu_solve(left=False)
+    // returns X.mH()) cannot be handed over by adopting or copying its memory;
+    // the copying fallback materialises it.  Nothing was written, so running
+    // the op again there is harmless.
+    for (size_t j = 0; j < r; ++j) {
+      const auto& iv = (*stack)[stack->size() - r + j];
+      if (iv.isTensor() && iv.toTensor().defined() &&
+          (iv.toTensor().is_conj() || iv.toTensor().is_neg())) {
+        stack->resize(base);
+        stack->insert(stack->end(), originals.begin(), originals.end());
+        return false;
+      }
+    }
+  }
   for (size_t j = 0; j < r; ++j) {
     auto& iv = (*stack)[stack->size() - r + j];
     if (!iv.isTensor()) continue;
@@ -5495,6 +5508,22 @@ void xdna_cpu_fallback(
   auto& stat = fallback_stats_map()[name];
   ++stat.calls;
   stat.total_ns += ns;
+}
+
+// conj() / _neg_view() are real lazy views (a flag on a tensor that shares the
+// storage), like on every other device.  PyTorch's lazy-view fallbacks resolve
+// such a tensor by clone() -> copy_() -> _copy_from(), which would hit the same
+// fallback again for the conj/neg source, forever.  The device copy understands
+// the flags itself (the CPU alias it copies from carries them), so _copy_from
+// sees the flagged tensor.
+TORCH_LIBRARY_IMPL(aten, Conjugate, m) {
+  m.impl("_copy_from", torch::CppFunction::makeFallthrough());
+  m.impl("_copy_from_and_resize", torch::CppFunction::makeFallthrough());
+}
+
+TORCH_LIBRARY_IMPL(aten, Negative, m) {
+  m.impl("_copy_from", torch::CppFunction::makeFallthrough());
+  m.impl("_copy_from_and_resize", torch::CppFunction::makeFallthrough());
 }
 
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {
