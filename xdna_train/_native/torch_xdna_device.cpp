@@ -1339,11 +1339,13 @@ at::Tensor copy_from_and_resize(
     const at::Tensor& src,
     const at::Tensor& dst) {
   if (dst.device().type() == kXdnaType) {
+    const bool resized = !dst.sym_sizes().equals(src.sym_sizes());
     resize_xdna_(dst, src.sym_sizes(), std::nullopt);
     // An out= that the CPU kernel resized gets the layout TensorIterator chose
-    // (abs of a transposed matrix stays transposed), not a contiguous one.
-    if (src.device().type() == c10::DeviceType::CPU && !src.is_contiguous() &&
-        src.is_non_overlapping_and_dense()) {
+    // (abs of a transposed matrix stays transposed), not a contiguous one; an
+    // out= that already had the right size keeps its own strides.
+    if (resized && src.device().type() == c10::DeviceType::CPU &&
+        !src.is_contiguous() && src.is_non_overlapping_and_dense()) {
       dst.unsafeGetTensorImpl()->set_sizes_and_strides(src.sizes(), src.strides());
     }
   } else {
@@ -5397,9 +5399,17 @@ bool zero_copy_cpu_fallback(
     if (!iv.isTensor()) continue;
     auto t = iv.toTensor();
     if (!t.defined() || t.device().type() != c10::DeviceType::CPU) continue;
-    // A functional result that is a lazy conj / neg view cannot be handed over
-    // by adopting its memory (the flag would be dropped): materialise it.
-    if (t.is_conj() || t.is_neg()) t = t.resolve_conj().resolve_neg();
+    // A functional result may be a lazy conj / neg view (vdot with a conjugated
+    // operand, like CPU).  Hand over the physical data and put the flags back.
+    const bool lazy_conj = t.is_conj();
+    const bool lazy_neg = t.is_neg();
+    if (lazy_conj) t = at::_conj(t);
+    if (lazy_neg) t = at::_neg_view(t);
+    auto with_flags = [&](at::Tensor result) {
+      if (lazy_conj) result = at::_conj(result);
+      if (lazy_neg) result = at::_neg_view(result);
+      return result;
+    };
     bool mapped = false;
     for (const auto& [cpu, xdna] : written) {
       if (t.is_same(cpu)) {
@@ -5410,7 +5420,7 @@ bool zero_copy_cpu_fallback(
     }
     if (mapped) continue;
     if (auto adopted = adopt_host_tensor(t)) {
-      iv = c10::IValue(*adopted);
+      iv = c10::IValue(with_flags(*adopted));
       continue;
     }
     const bool dense = t.is_non_overlapping_and_dense();
@@ -5425,7 +5435,7 @@ bool zero_copy_cpu_fallback(
         false);
     cpu_alias_unchecked(out).copy_(t);
     mark_host_dirty(out);
-    iv = c10::IValue(out);
+    iv = c10::IValue(with_flags(out));
   }
   return true;
 }

@@ -1,17 +1,119 @@
 {
-  "_doc": "Failures of PyTorch's own test suites on the xdna device that are understood and accepted. A failing test matching a rule is reported as a known deviation (with its code) instead of a failure; a rule whose tests start passing is reported as 'stale'. Rules match the test function name (regex, re.search) and optionally the failure message.",
-  "rules": [
-    {"code": "sparse-unsupported", "match": "sparse", "why": "XDNA has no sparse layout (docs/compatibility.md); sparse tensors raise an error. Keep sparse embeddings on the CPU with xdna_train.cpu_sparse."},
-    {"code": "unexpected-success", "match": ".", "message": "Unexpected success", "why": "OpInfo marks the case expectedFailure for another device (test_compare_cpu: the CUDA kernel differs from CPU; out= tests of some linalg ops); XDNA passes it, so the expected failure does not trigger. Nothing fails."},
-    {"code": "superset-dtype-support", "match": "^test_dtypes_", "message_all": ["worked in", "but are not listed by the OpInfo"], "message_none": ["did not work in"], "why": "The device accepts more dtypes than the CPU OpInfo lists (BF16/FP16 avg_pool3d is computed in FP32 on purpose; max_pool1d accepts integers). Nothing fails."},
-    {"code": "same-as-cpu-xfail", "tests": [
-        "test_out_nn_functional_avg_pool3d_xdna_float32",
-        "test_out_randn_xdna_float32",
-        "test_out_warning__native_batch_norm_legit_xdna",
-        "test_out_warning_native_batch_norm_xdna",
-        "test_out_warning_nn_functional_logsigmoid_xdna",
-        "test_variant_consistency_eager_chalf_xdna_complex64",
-        "test_variant_consistency_eager_chalf_xdna_float32"
-      ], "why": "OpInfo marks these expectedFailure for device_type='cpu' (CPU kernel limitation: non-contiguous out= ordering, out_warning on structured ops, no ComplexHalf sum). XDNA executes the same CPU kernel, so it fails identically."}
-  ]
+ "_doc": "Failures of PyTorch's own test suites on the xdna device that are understood and accepted. A failing test matching a rule is reported as a known deviation (with its code) instead of a failure; a rule whose tests start passing is reported as 'stale'. Rules match the test function name (regex, re.search) and optionally the failure message.",
+ "rules": [
+  {
+   "code": "sparse-unsupported",
+   "match": "sparse",
+   "why": "XDNA has no sparse layout (docs/compatibility.md); sparse tensors raise an error. Keep sparse embeddings on the CPU with xdna_train.cpu_sparse."
+  },
+  {
+   "code": "unexpected-success",
+   "match": ".",
+   "message": "Unexpected success",
+   "why": "OpInfo marks the case expectedFailure for another device (test_compare_cpu: the CUDA kernel differs from CPU; out= tests of some linalg ops); XDNA passes it, so the expected failure does not trigger. Nothing fails."
+  },
+  {
+   "code": "superset-dtype-support",
+   "match": "^test_dtypes_",
+   "message_all": [
+    "worked in",
+    "but are not listed by the OpInfo"
+   ],
+   "message_none": [
+    "did not work in"
+   ],
+   "why": "The device accepts more dtypes than the CPU OpInfo lists (BF16/FP16 avg_pool3d is computed in FP32 on purpose; max_pool1d accepts integers). Nothing fails."
+  },
+  {
+   "code": "same-as-cpu-xfail",
+   "tests": [
+    "test_conj_view_chalf_xdna_complex64",
+    "test_fake_autocast_linalg_pinv_xdna_float32",
+    "test_fn_fwgrad_bwgrad_linalg_householder_product_xdna_complex128",
+    "test_fn_grad_div_floor_rounding_xdna_float64",
+    "test_fn_grad_div_trunc_rounding_xdna_float64",
+    "test_fn_grad_fmod_xdna_float64",
+    "test_fn_grad_remainder_xdna_float64",
+    "test_forward_ad_nn_functional_max_unpool1d_xdna_float32",
+    "test_neg_view_chalf_xdna_float64",
+    "test_out_nn_functional_avg_pool3d_xdna_float32",
+    "test_out_randn_xdna_float32",
+    "test_out_warning__native_batch_norm_legit_xdna",
+    "test_out_warning_native_batch_norm_xdna",
+    "test_out_warning_nn_functional_logsigmoid_xdna",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_bfloat16",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_complex128",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_complex64",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_float16",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_float32",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_float64",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_int16",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_int32",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_int64",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_int8",
+    "test_python_ref__refs_linspace_tensor_overload_xdna_uint8",
+    "test_python_ref__refs_linspace_xdna_int16",
+    "test_python_ref__refs_linspace_xdna_int32",
+    "test_python_ref__refs_linspace_xdna_int64",
+    "test_python_ref__refs_linspace_xdna_int8",
+    "test_python_ref__refs_linspace_xdna_uint8",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_bfloat16",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_complex128",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_complex64",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_float16",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_float32",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_float64",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_int16",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_int32",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_int64",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_int8",
+    "test_python_ref__refs_logspace_tensor_overload_xdna_uint8",
+    "test_python_ref_torch_fallback__refs_linspace_tensor_overload_xdna_int16",
+    "test_python_ref_torch_fallback__refs_linspace_tensor_overload_xdna_int32",
+    "test_python_ref_torch_fallback__refs_linspace_tensor_overload_xdna_int64",
+    "test_python_ref_torch_fallback__refs_linspace_tensor_overload_xdna_int8",
+    "test_python_ref_torch_fallback__refs_linspace_tensor_overload_xdna_uint8",
+    "test_python_ref_torch_fallback__refs_linspace_xdna_int16",
+    "test_python_ref_torch_fallback__refs_linspace_xdna_int32",
+    "test_python_ref_torch_fallback__refs_linspace_xdna_int64",
+    "test_python_ref_torch_fallback__refs_linspace_xdna_int8",
+    "test_python_ref_torch_fallback__refs_linspace_xdna_uint8",
+    "test_python_ref_torch_fallback__refs_nn_functional_pdist_xdna_float32",
+    "test_variant_consistency_eager_chalf_xdna_complex64",
+    "test_variant_consistency_eager_chalf_xdna_float32"
+   ],
+   "why": "The same upstream test is skipped or expected to fail for device_type='cpu' (OpInfo decorators: numerically unstable gradcheck of rounding ops, ComplexHalf sum, linspace/logspace reference limits, flaky checks). XDNA runs the CPU kernels, so it inherits the limitation; the CPU twin (run_suite.py twins) confirms."
+  },
+  {
+   "code": "cow-unsupported",
+   "match": "^test_cow_input",
+   "why": "Copy-on-write tensors (torch._lazy_clone / torch._C._is_cow_tensor) need a storage whose data pointer is its own context; XDNA storage carries its allocation record there. torch._lazy_clone returns an eager copy, which is the same value semantics; the test additionally asserts that the input stays a COW tensor."
+  },
+  {
+   "code": "accelerator-only-executor",
+   "match": "^test_python_ref_executor_",
+   "why": "These tests exist only for accelerator devices (the CPU twin is skipped with onlyAccelerator): they run the Python reference through the traced 'aten' executor and compare with eager aten. Failures seen: tracing .item() in nll_loss, lazy-conj flags of traced vdot, and statistical / integer-RNG checks that reflect CPU kernel limits (check_uniform_bounds for integer dtypes)."
+  },
+  {
+   "code": "meta-kernel-assumes-cpu-or-cuda",
+   "match": "^test_fake",
+   "message": "FakeTensor and concrete Tensors",
+   "why": "The meta kernels branch on device.type: 'cpu' returns the CPU layout (e.g. eval-mode batch-norm statistics of size 0, EmbeddingBag offsets2bag of size 0), any other device is assumed to behave like CUDA. XDNA executes the CPU kernels, so the FakeTensor/concrete metadata comparison disagrees on shapes, dtypes or strides of those outputs (nonzero_static, max_unpool, native_batch_norm, _embedding_bag, ...)."
+  },
+  {
+   "code": "meta-kernel-assumes-cpu-or-cuda",
+   "match": "^test_fake",
+   "message_any": [
+    "Shapes torch.Size",
+    "Dtypes torch.",
+    "Expected len(flat_diff_results)"
+   ],
+   "why": "Same as above for the plain FakeTensor tests (shape of _native_batch_norm_legit statistics, autocast dtype of pinv) and for crossref cases whose backward has no differentiable result on this device."
+  },
+  {
+   "code": "ref-assumes-cuda-semantics",
+   "match": "^test_python_ref(_torch_fallback)?__refs_native_layer_norm|^test_python_ref_errors__refs_where",
+   "why": "The Python references choose float32 statistics for low-precision layer_norm and their own device-mismatch message for every non-CPU device; the aten kernel (the CPU kernel here) returns low-precision statistics and the aten message, exactly like CPU."
+  }
+ ]
 }

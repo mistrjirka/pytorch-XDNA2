@@ -121,6 +121,13 @@ nv = torch.tensor([1.0, -2.0], device="xdna")._neg_view()
 check("neg view", nv.is_neg() and torch.equal((nv * 3).cpu(), torch.tensor([-3.0, 6.0])))
 check("conj view of an XDNA complex copies to the CPU resolved", torch.equal(cx.conj().cpu(), cx.cpu().conj()))
 
+# a functional result that is a lazy conj view stays one (CPU's vdot with a conjugated operand)
+va = torch.randn(5, dtype=torch.complex64)
+vb = torch.randn(5, dtype=torch.complex64).conj()
+check("vdot result keeps its conj flag",
+      torch.vdot(va.to("xdna"), vb.to("xdna")).is_conj() == torch.vdot(va, vb).is_conj()
+      and torch.allclose(torch.vdot(va.to("xdna"), vb.to("xdna")).cpu().resolve_conj(), torch.vdot(va, vb).resolve_conj()))
+
 # an op that flips the conjugate bit of its out= (lu_solve(left=False) solves through out.mH())
 torch.manual_seed(0)
 lu, piv = torch.linalg.lu_factor(torch.randn(3, 3, dtype=torch.complex128))

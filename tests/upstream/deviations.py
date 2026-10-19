@@ -16,6 +16,8 @@ def _match(rule, name, message):
         return False
     if any(s not in message for s in rule.get("message_all", [])):
         return False
+    if "message_any" in rule and not any(s in message for s in rule["message_any"]):
+        return False
     if any(s in message for s in rule.get("message_none", [])):
         return False
     return True

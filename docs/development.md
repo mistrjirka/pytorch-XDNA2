@@ -45,7 +45,10 @@ They cover views, tensor/storage semantics, matrix multiplication, deferred writ
 weight-cache invalidation, recurrent-layer gradients, packing and runtime behavior.
 The suite requires IRON or the relevant cached convolution programs.
 
-Run NPU tests one at a time. Concurrent processes can exhaust hardware contexts.
+Run NPU tests one at a time. Concurrent processes can exhaust hardware contexts,
+and enough of them stop the NPU firmware until the driver is reloaded (`sudo modprobe -r amdxdna && sudo modprobe amdxdna`) or the machine rebooted.
+PyTorch's own OpInfo, gradient, operator-benchmark and TorchBench suites run through
+[`tests/upstream`](upstream-tests.md).
 For a focused convolution check:
 
 ```bash

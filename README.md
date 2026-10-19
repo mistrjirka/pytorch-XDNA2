@@ -123,6 +123,7 @@ When benchmarking, include `optimizer.step()` or explicitly read the gradients.
 - [Compatibility](docs/compatibility.md): tested network families, known gaps and numerical limits.
 - [Performance](docs/performance.md): all measurements, tested workloads and reproduction commands.
 - [Development](docs/development.md): tests, local builds and backend architecture.
+- [PyTorch's own suites](docs/upstream-tests.md): OpInfo (`test_ops.py` and the gradient suites), `operator_benchmark` and TorchBench on the `xdna` device.
 
 For bugs, [open an issue](https://github.com/mistrjirka/pytorch-XDNA2/issues) with a
 minimal example, tensor shapes and dtypes, hardware/software versions, and the
