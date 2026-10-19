@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Regressions found by PyTorch's own OpInfo suite (tests/upstream): XDNA must
+behave like CPU for broadcasting copies, weak scalar promotion, memory-overlap
+errors, mixed-device arguments, cat edge cases, RNG state and ops that reach a
+device-specific dispatch stub.  Every check compares with the CPU result or
+requires the error CPU raises.
+
+Run with a Python with PyTorch 2.14 and PYTHONPATH=<repo>.
+"""
+import sys
+
+import torch
+import xdna_train
+
+xdna_train.register_xdna_device()
+failures = []
+
+
+def check(name, cond):
+    print(f"{name}: {'OK' if cond else 'FAIL'}")
+    if not cond:
+        failures.append(name)
+
+
+def same_error(name, fn):
+    """fn(device) must raise a RuntimeError on CPU and on XDNA (cases that are
+    about mixing devices build their XDNA tensors themselves and ignore it)."""
+    outcome = {}
+    for dev in ("cpu", "xdna"):
+        try:
+            fn(dev)
+            outcome[dev] = None
+        except RuntimeError as e:
+            outcome[dev] = str(e)[:60]
+    check(f"{name} (cpu: {outcome['cpu']!r})", outcome["cpu"] is not None and outcome["xdna"] is not None)
+
+
+def same_result(name, fn):
+    """fn(device) results must match."""
+    a, b = fn("cpu"), fn("xdna")
+    check(name, a.dtype == b.dtype and a.shape == b.shape and torch.equal(a, b.cpu()))
+
+
+# copy_ broadcasts its source (the backend used to require identical shapes)
+same_result("copy_ 0-d into 1-d", lambda d: torch.zeros(3, device=d).copy_(torch.tensor(2.0, device=d)))
+same_result("copy_ row into 3-d", lambda d: torch.zeros(2, 3, 4, device=d).copy_(torch.arange(4.0, device=d)))
+same_error("copy_ non-broadcastable", lambda d: torch.zeros(3, device=d).copy_(torch.ones(2, device=d)))
+
+# a Python scalar is a weak operand: float32 0-d tensor + 2.5 stays float32
+for name, fn in (("radd", lambda x: 2.5 + x), ("add", lambda x: x + 2.5), ("mul", lambda x: x * 2.5),
+                 ("sub", lambda x: 2.5 - x), ("div", lambda x: x / 2.5), ("pow", lambda x: x ** 2.5)):
+    same_result(f"0-d float32 {name} Python scalar", lambda d, fn=fn: fn(torch.tensor(1.5, device=d)))
+
+# RNG state API used by torch.testing and by user code
+s = torch.xdna.get_rng_state()
+a = torch.rand(4, device="xdna")
+torch.xdna.set_rng_state(s)
+check("rng state restore", torch.equal(a.cpu(), torch.rand(4, device="xdna").cpu()))
+torch.xdna.manual_seed(5); a = torch.rand(3, device="xdna"); torch.xdna.manual_seed(5)
+check("manual_seed reproducible", torch.equal(a.cpu(), torch.rand(3, device="xdna").cpu()) and torch.xdna.initial_seed() == 5)
+
+# memory overlap: the CPU kernels only see it when the aliases share a storage
+same_error("add out= partially overlapping an input",
+           lambda d: (lambda y: torch.add(y[1:], 1, out=y[:-1]))(torch.randn(8, device=d)))
+same_error("sin out= partially overlapping an input",
+           lambda d: (lambda y: torch.sin(y[1:], out=y[:-1]))(torch.randn(8, device=d)))
+same_error("gather out= the input",
+           lambda d: (lambda x: torch.gather(x, 0, torch.tensor([0, 1, 2], device=d), out=x))(torch.randn(3, device=d)))
+same_error("cat out= a view of an input",
+           lambda d: (lambda y, z: torch.cat((y, z), out=z[:2]))(torch.randn(4, 6, device=d), torch.zeros(4, 6, device=d)))
+same_error("cat out= the (empty) input",
+           lambda d: (lambda x, y: torch.cat((x, y), dim=0, out=x))(torch.zeros(0, device=d), torch.randn(4, 6, device=d)))
+
+# mixed devices raise like on any other device (CPU raises for CPU/meta, the
+# reference here is the message); 0-d CPU scalars and CPU lengths stay legal
+x = torch.ones(3, device="xdna")
+same_error("dot with a CPU operand", lambda d: torch.dot(x, torch.ones(3)))
+same_error("sin out= on the CPU", lambda d: torch.sin(x, out=torch.empty(3)))
+same_error("in-place CPU tensor with an XDNA operand", lambda d: torch.ones(3).add_(x))
+same_error("cat with a CPU tensor", lambda d: torch.cat([x, torch.ones(3)]))
+same_error("addr out= on the CPU", lambda d: torch.addr(torch.ones(5, 10, device="xdna"), torch.ones(5, device="xdna"),
+                                                      torch.ones(10, device="xdna"), out=torch.empty(5, 10)))
+check("0-d CPU tensor scalar operand", (x + torch.tensor(2.0)).device.type == "xdna")
+packed = torch.nn.utils.rnn.pack_padded_sequence(torch.ones(3, 2, 4, device="xdna"), torch.tensor([3, 2]))
+check("pack_padded_sequence with CPU lengths", packed.data.shape == (5, 4))
+
+# cat: empty 1-d tensors are skipped, errors have CPU's wording, odd dtypes work
+same_result("cat skips an empty 1-d tensor",
+            lambda d: torch.cat([torch.zeros(0, dtype=torch.complex64, device=d),
+                                 torch.ones(5, 5, dtype=torch.complex64, device=d)], 1))
+same_error("cat size mismatch", lambda d: torch.cat([torch.ones(2, 3, device=d), torch.ones(3, 3, device=d)], 1))
+same_error("cat rank mismatch", lambda d: torch.cat([torch.ones(2, 3, device=d), torch.ones(2, 3, 1, device=d)]))
+same_error("cat 0-d tensors", lambda d: torch.cat([torch.tensor(1.0, device=d), torch.tensor(2.0, device=d)]))
+same_result("cat negative dim", lambda d: torch.cat([torch.ones(2, 3, device=d), torch.zeros(2, 1, device=d)], -1))
+o = torch.empty(0, device="xdna"); torch.cat([x, x], out=o)
+check("cat out= resizes an empty out", o.shape == (6,))
+
+# ops whose composite kernel ends in a stub without an XDNA entry run on the CPU kernel
+same_result("conj_physical complex64", lambda d: torch.conj_physical(torch.tensor([1 + 2j, 3 - 1j], device=d)))
+same_result("mode out=", lambda d: (lambda o: (torch.mode(torch.tensor([[1., 2, 2], [3, 3, 1]], device=d), 1, out=o), o[0])[1])(
+    (torch.empty(2, device=d), torch.empty(2, dtype=torch.long, device=d))))
+
+# out= that shrinks a non-empty tensor to nothing (storage pointer disappears)
+o = torch.ones(4, device="xdna")
+torch.cat([torch.zeros(0, device="xdna"), torch.zeros(0, device="xdna")], out=o)
+check("out= shrinking to zero elements", o.numel() == 0)
+
+if failures:
+    print("FAILED:", ", ".join(failures))
+    sys.exit(1)
+print("all OK")

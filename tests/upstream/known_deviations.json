@@ -1,0 +1,17 @@
+{
+  "_doc": "Failures of PyTorch's own test suites on the xdna device that are understood and accepted. A failing test matching a rule is reported as a known deviation (with its code) instead of a failure; a rule whose tests start passing is reported as 'stale'. Rules match the test function name (regex, re.search) and optionally the failure message.",
+  "rules": [
+    {"code": "sparse-unsupported", "match": "sparse", "why": "XDNA has no sparse layout (docs/compatibility.md); sparse tensors raise an error. Keep sparse embeddings on the CPU with xdna_train.cpu_sparse."},
+    {"code": "cuda-xfail-not-applicable", "match": "^test_compare_cpu", "message": "Unexpected success", "why": "OpInfo marks these test_compare_cpu cases expectedFailure because the CUDA kernel differs from CPU; XDNA runs the CPU kernel, so it matches and the expected failure does not trigger."},
+    {"code": "superset-dtype-support", "match": "^test_dtypes_", "message_all": ["worked in", "but are not listed by the OpInfo"], "message_none": ["did not work in"], "why": "The device accepts more dtypes than the CPU OpInfo lists (BF16/FP16 avg_pool3d is computed in FP32 on purpose; max_pool1d accepts integers). Nothing fails."},
+    {"code": "same-as-cpu-xfail", "tests": [
+        "test_out_nn_functional_avg_pool3d_xdna_float32",
+        "test_out_randn_xdna_float32",
+        "test_out_warning__native_batch_norm_legit_xdna",
+        "test_out_warning_native_batch_norm_xdna",
+        "test_out_warning_nn_functional_logsigmoid_xdna",
+        "test_variant_consistency_eager_chalf_xdna_complex64",
+        "test_variant_consistency_eager_chalf_xdna_float32"
+      ], "why": "OpInfo marks these expectedFailure for device_type='cpu' (CPU kernel limitation: non-contiguous out= ordering, out_warning on structured ops, no ComplexHalf sum). XDNA executes the same CPU kernel, so it fails identically."}
+  ]
+}

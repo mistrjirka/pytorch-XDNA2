@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Run PyTorch's own test suites (OpInfo test_ops.py and friends) on the xdna device.
+
+The suites are not part of the PyTorch wheel, so ``fetch`` clones the matching
+tag (sparse checkout, ~100 MB).  Nothing in them is modified: the xdna device is
+registered as the PrivateUse1 backend, PyTorch's device-generic test machinery
+instantiates the ``...PRIVATEUSE1`` / ``...XDNA`` test classes, and
+``xdna_pytest_plugin`` only classifies understood failures
+(``known_deviations.json``) and records which ops fell back to the CPU.
+
+    python tests/upstream/run_suite.py fetch
+    python tests/upstream/run_suite.py collect test_ops.py test_ops_gradients.py
+    python tests/upstream/run_suite.py run   --ids results/ids.txt --out results/run.jsonl
+    python tests/upstream/run_suite.py summary results/run.jsonl
+
+``run`` splits the ids into chunks, one pytest process per chunk, and resumes: a
+crash or hang loses only the offending test, which is recorded as ``crash``.
+Run it on an idle NPU (one process at a time); a full pass takes about an hour.
+Needs pytest, pytest-timeout, pytest-reportlog, expecttest, hypothesis, scipy.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+DEFAULT_SRC = Path(os.environ.get("XDNA_UPSTREAM_DIR", Path.home() / ".cache" / "torch-xdna2" / "upstream"))
+
+
+def _torch_tag() -> str:
+    import torch
+    return "v" + torch.__version__.split("+")[0]
+
+
+def _env(src: Path) -> dict:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(HERE), str(REPO), str(src / "pytorch" / "test"), env.get("PYTHONPATH", "")) if p)
+    return env
+
+
+def cmd_fetch(args) -> None:
+    src = Path(args.src)
+    src.mkdir(parents=True, exist_ok=True)
+    tag = args.tag or _torch_tag()
+    pt = src / "pytorch"
+    if not pt.exists():
+        subprocess.check_call(["git", "clone", "--depth", "1", "--branch", tag, "--filter=blob:none",
+                               "--sparse", "https://github.com/pytorch/pytorch.git", str(pt)])
+    # test/ holds test_ops*.py; the aten/tools/torchgen sources are read by
+    # test_pointwise_tag_coverage; benchmarks/operator_benchmark is suite 2.
+    subprocess.check_call(["git", "-C", str(pt), "sparse-checkout", "set", "test", "benchmarks/operator_benchmark",
+                           "aten/src/ATen/native", "tools", "torchgen"])
+    tb = src / "torchbench"
+    if not tb.exists():
+        subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/pytorch/benchmark.git", str(tb)])
+    print(f"fetched PyTorch {tag} tests and TorchBench into {src}")
+
+
+def cmd_collect(args) -> None:
+    src = Path(args.src)
+    pt = src / "pytorch"
+    ids: list[str] = []
+    for f in args.files:
+        out = subprocess.run(
+            [sys.executable, "-m", "pytest", "-p", "xdna_pytest_plugin", "-p", "no:cacheprovider", "-q",
+             "--collect-only", f"test/{f}"], cwd=pt, env=_env(src), capture_output=True, text=True).stdout
+        ids += [l for l in out.splitlines() if "::" in l and re.search(r"PRIVATEUSE1|XDNA", l, re.I)]
+    Path(args.out).write_text("\n".join(ids) + "\n")
+    print(f"{len(ids)} test ids -> {args.out}")
+
+
+def _outcome(entries: list[dict]):
+    """(outcome, message, duration, wasxfail) of one test from its report entries."""
+    by_when = {e["when"]: e for e in entries}
+    call = by_when.get("call")
+    e = call or by_when.get("setup") or entries[0]
+    msg = ""
+    lr = e.get("longrepr")
+    if isinstance(lr, dict):
+        msg = lr.get("reprcrash", {}).get("message", "")
+    elif isinstance(lr, list):
+        msg = str(lr[-1])
+    elif lr:
+        msg = str(lr)[-400:]
+    return e["outcome"], msg, e.get("duration", 0.0), e.get("wasxfail")
+
+
+def cmd_run(args) -> None:
+    src = Path(args.src)
+    pt = src / "pytorch"
+    ids = [l.strip() for l in Path(args.ids).read_text().splitlines() if l.strip()]
+    out = Path(args.out)
+    done = set()
+    if out.exists():
+        done = {json.loads(l)["nodeid"] for l in out.read_text().splitlines() if l.strip()}
+    pending = [i for i in ids if i not in done]
+    stats = os.environ.get("XDNA_STATS_FILE") or str(out.with_suffix(".stats.jsonl"))
+    env = _env(src)
+    env.update(XDNA_PROFILE_FALLBACK="1", XDNA_PROFILE_MAPPED_CPU="1", XDNA_STATS_FILE=stats)
+    print(f"{len(pending)} of {len(ids)} tests to run")
+    while pending:
+        batch = pending[: args.chunk]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "report.jsonl"
+            try:
+                subprocess.run(
+                    [sys.executable, "-m", "pytest", "-p", "xdna_pytest_plugin", "-p", "no:cacheprovider", "-q",
+                     "--timeout", str(args.timeout), "--timeout-method=thread", f"--report-log={log}", *batch],
+                    cwd=pt, env=env, timeout=args.chunk_timeout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                pass
+            reports: dict[str, list[dict]] = collections.defaultdict(list)
+            if log.exists():
+                for line in log.read_text().splitlines():
+                    try:
+                        d = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if d.get("$report_type") == "TestReport":
+                        reports[d["nodeid"]].append(d)
+        finished = [i for i in batch if i in reports and any(e["when"] == "teardown" for e in reports[i])]
+        started = [i for i in batch if i in reports and i not in finished]
+        with out.open("a") as f:
+            for i in finished:
+                oc, msg, dur, xf = _outcome(reports[i])
+                f.write(json.dumps({"nodeid": i, "outcome": oc, "message": msg[:400], "duration": dur,
+                                    "wasxfail": xf}) + "\n")
+            if not finished or started:
+                # a crash or hang: the test that started but never finished is the culprit
+                culprit = (started or [batch[0]])[0]
+                if culprit not in finished:
+                    f.write(json.dumps({"nodeid": culprit, "outcome": "crash",
+                                        "message": "process crashed or hung", "duration": 0, "wasxfail": None}) + "\n")
+                    finished.append(culprit)
+        pending = [i for i in pending if i not in set(finished)]
+        print(f"  {len(ids) - len(pending)}/{len(ids)} done", flush=True)
+
+
+def cmd_summary(args) -> None:
+    rows = [json.loads(l) for l in Path(args.results).read_text().splitlines() if l.strip()]
+    last = {r["nodeid"]: r for r in rows}  # a later record (rerun) supersedes
+    counts = collections.Counter()
+    deviations = collections.Counter()
+    bad = []
+    for r in last.values():
+        if r["outcome"] == "skipped" and r.get("wasxfail"):
+            counts["known-deviation"] += 1
+            m = re.match(r"known deviation \[([^\]]+)\]", r["wasxfail"])
+            deviations[m.group(1) if m else r["wasxfail"][:40]] += 1
+        else:
+            counts[r["outcome"]] += 1
+            if r["outcome"] in ("failed", "crash"):
+                bad.append(r)
+    print(dict(counts))
+    for code, n in deviations.most_common():
+        print(f"  known deviation {code}: {n}")
+    for r in sorted(bad, key=lambda r: r["nodeid"]):
+        print(f"FAIL {r['nodeid'].split('::')[-1]}: {r['message'][:160]}")
+    sys.exit(1 if bad else 0)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--src", default=str(DEFAULT_SRC), help="directory with the fetched suites")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("fetch"); p.add_argument("--tag"); p.set_defaults(fn=cmd_fetch)
+    p = sub.add_parser("collect"); p.add_argument("files", nargs="+"); p.add_argument("--out", default="ids.txt")
+    p.set_defaults(fn=cmd_collect)
+    p = sub.add_parser("run"); p.add_argument("--ids", required=True); p.add_argument("--out", required=True)
+    p.add_argument("--chunk", type=int, default=1500); p.add_argument("--timeout", type=int, default=120)
+    p.add_argument("--chunk-timeout", type=int, default=3600); p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("summary"); p.add_argument("results"); p.set_defaults(fn=cmd_summary)
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

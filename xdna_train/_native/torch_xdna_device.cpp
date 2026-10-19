@@ -4145,6 +4145,31 @@ at::Tensor cat_xdna(
   return out;
 }
 
+// cat.out: CPU raises when out shares memory with any input (also when out is
+// an input itself, even an empty one).  The generic fallback cannot see that
+// for an out that must be resized, so the result is built by cat_xdna and
+// written into out.
+at::Tensor& cat_out_xdna(
+    const at::ITensorListRef& tensors, int64_t dim, at::Tensor& out) {
+  TORCH_CHECK(
+      out.device().type() == kXdnaType,
+      "Expected all tensors to be on the same device, but found at least two "
+      "devices, xdna:0 and ", out.device(), "!");
+  for (const auto& tensor : tensors) {
+    require_same_xdna_device({&tensor});
+    at::assert_no_overlap(out, tensor);
+  }
+  at::assert_no_internal_overlap(out);
+  auto result = cat_xdna(tensors, dim);
+  TORCH_CHECK(
+      c10::canCast(result.scalar_type(), out.scalar_type()),
+      "result type ", result.scalar_type(),
+      " can't be cast to the desired output type ", out.scalar_type());
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+
 at::Tensor upsample_nearest2d_xdna(
     const at::Tensor& self,
     c10::SymIntArrayRef output_size,
@@ -5158,6 +5183,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("addmm.out", TORCH_FN(addmm_out_xdna));
   m.impl("bmm.out", TORCH_FN(bmm_out_xdna));
   m.impl("cat", TORCH_FN(cat_xdna));
+  m.impl("cat.out", TORCH_FN(cat_out_xdna));
   m.impl("upsample_nearest2d", TORCH_FN(upsample_nearest2d_xdna));
   m.impl("native_batch_norm", TORCH_FN(native_batch_norm_xdna));
   m.impl(
