@@ -5370,31 +5370,24 @@ bool zero_copy_cpu_fallback(
       xdna.unsafeGetTensorImpl()->set_sizes_and_strides(
           cpu.sizes(), cpu.strides());
     }
+    // Some kernels hand their result back as a lazy view of the out tensor
+    // (lu_solve(left=False) flips the conjugate bit of out itself).
+    auto* impl = xdna.unsafeGetTensorImpl();
+    if (cpu.is_conj() != xdna.is_conj()) impl->_set_conj(cpu.is_conj());
+    if (cpu.is_neg() != xdna.is_neg()) impl->_set_neg(cpu.is_neg());
     mark_host_dirty(xdna);
   }
 
   const size_t r = rets.size();
   TORCH_INTERNAL_ASSERT(stack->size() >= r);
-  if (written.empty()) {
-    // A functional result that is a lazy conj / neg view (lu_solve(left=False)
-    // returns X.mH()) cannot be handed over by adopting or copying its memory;
-    // the copying fallback materialises it.  Nothing was written, so running
-    // the op again there is harmless.
-    for (size_t j = 0; j < r; ++j) {
-      const auto& iv = (*stack)[stack->size() - r + j];
-      if (iv.isTensor() && iv.toTensor().defined() &&
-          (iv.toTensor().is_conj() || iv.toTensor().is_neg())) {
-        stack->resize(base);
-        stack->insert(stack->end(), originals.begin(), originals.end());
-        return false;
-      }
-    }
-  }
   for (size_t j = 0; j < r; ++j) {
     auto& iv = (*stack)[stack->size() - r + j];
     if (!iv.isTensor()) continue;
-    const auto t = iv.toTensor();
+    auto t = iv.toTensor();
     if (!t.defined() || t.device().type() != c10::DeviceType::CPU) continue;
+    // A functional result that is a lazy conj / neg view cannot be handed over
+    // by adopting its memory (the flag would be dropped): materialise it.
+    if (t.is_conj() || t.is_neg()) t = t.resolve_conj().resolve_neg();
     bool mapped = false;
     for (const auto& [cpu, xdna] : written) {
       if (t.is_same(cpu)) {
