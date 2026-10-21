@@ -6,8 +6,9 @@ device names.  This launcher edits none of its files; before the suite's test
 modules are imported it
 
 * allows "xdna" as a device name,
-* maps the "cuda" entries of every config to "xdna" (cpu entries stay, so each
-  test definition yields a cpu and an xdna case that can be compared),
+* with ``--device xdna`` maps the cpu and cuda entries of every config to "xdna", so
+  each test definition runs once on the device with the suite's own shapes and
+  dtypes (``--device cpu`` runs the suite unchanged, for the baseline),
 * forces the accelerator-style synchronisation after every timed batch (NPU work
   is queued; unsynchronised timings would be wrong),
 * switches on the per-op CPU-fallback / NPU counters and prints them at the end.
@@ -42,6 +43,18 @@ import xdna_train  # noqa: E402
 
 torch.accelerator.synchronize = torch.xdna.synchronize
 
+# The suite imports a small C++ extension (pt_extension, "pip install ." upstream).
+# Build it the same way the backend builds its own, into the XDNA cache, so the
+# launcher needs no pip in the environment.
+from torch.utils.cpp_extension import load  # noqa: E402
+from xdna_tools.toolchain import cache_root  # noqa: E402
+
+sys.modules["benchmark_cpp_extension"] = load(
+    name="benchmark_cpp_extension",
+    sources=[str(suite / "pt_extension" / "extension.cpp")],
+    build_directory=str((cache_root() / "native" / "operator_benchmark_ext").resolve()),
+)
+
 import benchmark_utils  # noqa: E402
 import operator_benchmark as op_bench  # noqa: E402
 import benchmark_pytorch  # noqa: E402
@@ -49,13 +62,23 @@ import benchmark_pytorch  # noqa: E402
 benchmark_utils._supported_devices.add("xdna")
 
 
-def _xdna_for_cuda(fn):
+def _devices(devices):
+    """The suite's own device list with cpu/cuda replaced by xdna (once)."""
+    out = []
+    for d in devices:
+        d = "xdna" if d in ("cpu", "cuda") else d
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def _xdna_for_cpu_and_cuda(fn):
     def wrapper(*a, **kw):
         def fix(cfg):
             if isinstance(cfg, dict):
                 cfg = dict(cfg)
                 if "device" in cfg:
-                    cfg["device"] = [("xdna" if d == "cuda" else d) for d in cfg["device"]]
+                    cfg["device"] = _devices(cfg["device"])
                 if "cross_product_configs" in cfg:
                     cfg["cross_product_configs"] = fix(cfg["cross_product_configs"])
             return cfg
@@ -63,9 +86,13 @@ def _xdna_for_cuda(fn):
     return wrapper
 
 
-for name in ("config_list", "cross_product_configs"):
-    for mod in (op_bench, benchmark_utils):
-        setattr(mod, name, _xdna_for_cuda(getattr(mod, name)))
+# Only with --device xdna: the suite's cpu (and cuda) cases become xdna cases, so each
+# test definition runs once on the device; --device cpu runs the suite unchanged.
+device_arg = args[args.index("--device") + 1] if "--device" in args[:-1] else None
+if device_arg == "xdna":
+    for name in ("config_list", "cross_product_configs"):
+        for mod in (op_bench, benchmark_utils):
+            setattr(mod, name, _xdna_for_cpu_and_cuda(getattr(mod, name)))
 
 case = benchmark_pytorch.PyTorchOperatorTestCase
 _forward, _backward = case.run_forward, case.run_backward
