@@ -1,3 +1,6 @@
+#include <cmath>
+#include <limits>
+#include <type_traits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1303,6 +1306,148 @@ void xdna_rows_depth_to_space_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src
       }
     }
   });
+}
+
+}  // extern "C"
+
+namespace {
+// 2x2 / stride 2 max-pool over rows of grid gi (even H, W) into the pooled
+// grid go, the input's lazy pointwise applied first (pointwise_one: the bytes
+// eager would pool).  Ties and NaN as ATen's CPU kernel: the first maximum in
+// window order wins, a NaN wins.  Mode 0: values into y (rows of go).
+// Mode 1: ATen's flat indices into idx (NCHW int64 of go).  Mode 2: backward,
+// dy (rows of go) to the argmax of each window in dx (rows of gi), 0 elsewhere.
+// One output pixel's channels of the 2x2 pool (maxpool2x2_rows): xs the 4
+// window pixels in window order.  Cloned for the vector ISAs; the OpenMP
+// region that calls it is compiled for the baseline only.
+// best[k], which[k] = the first maximum of a, b, c, e at k and its window
+// position.  NanRule: ATen's (val > max) || isnan(val), and once the maximum
+// is NaN nothing beats it.  Branch-free, 32-bit lanes and integer NaN tests
+// throughout: the vectorizer rejects mixed 16/32-bit selects, && chains and
+// the float self-compares here.
+template <bool NanRule>
+[[gnu::always_inline]] inline void pool_first_max(const uint16_t* __restrict a, const uint16_t* __restrict b,
+                                                  const uint16_t* __restrict c, const uint16_t* __restrict e, int nv,
+                                                  uint16_t* __restrict best, uint16_t* __restrict which) {
+  auto is_nan = [](uint32_t u) { return uint32_t((u & 0x7fffu) > 0x7f80u); };
+#pragma omp simd
+  for (int k = 0; k < nv; ++k) {
+    const uint32_t u0 = a[k], u1 = b[k], u2 = c[k], u3 = e[k];
+    uint32_t m = u0, bi = 0, mnan = NanRule ? is_nan(u0) : 0u;
+    float mv = __builtin_bit_cast(float, u0 << 16);
+#define XDNA_POOL_STEP(ui, i)                                               \
+    {                                                                       \
+      const float f = __builtin_bit_cast(float, ui << 16);                  \
+      const uint32_t ni = NanRule ? is_nan(ui) : 0u;                        \
+      const uint32_t t = (uint32_t(f > mv) | ni) & (mnan ^ 1u);             \
+      m = t ? ui : m;                                                       \
+      bi = t ? uint32_t(i) : bi;                                            \
+      mv = t ? f : mv;                                                      \
+      mnan |= t & ni;                                                       \
+    }
+    XDNA_POOL_STEP(u1, 1)
+    XDNA_POOL_STEP(u2, 2)
+    XDNA_POOL_STEP(u3, 3)
+#undef XDNA_POOL_STEP
+    best[k] = uint16_t(m);
+    which[k] = uint16_t(bi);
+  }
+}
+
+XDNA_SIMD_CLONES
+void maxpool_pixel(const uint16_t* const* xs, int nv, const Pointwise& pw, int c0, int mode, bool monotone,
+                   uint16_t* yo, int64_t* idx, std::size_t idx_stride, int64_t i00, int W, const uint16_t* g,
+                   uint16_t* const* d) {
+  alignas(64) uint16_t v0[kN], v1[kN], v2[kN], v3[kN], best[kN], which[kN];
+  auto has_nan = [&](const uint16_t* const* p) {
+    uint32_t any = 0;
+    for (int i = 0; i < 4; ++i)
+      for (int k = 0; k < nv; ++k) any |= uint32_t((p[i][k] & 0x7fffu) > 0x7f80u);
+    return any != 0;
+  };
+  if (mode == 0 && monotone && !has_nan(xs)) {
+    // f non-decreasing: max f(v) = f(max v), one pointwise per output.
+    pool_first_max<false>(xs[0], xs[1], xs[2], xs[3], nv, best, which);
+    apply_pointwise(best, yo, nv, pw, c0, 1);
+    return;
+  }
+  uint16_t* vs[4] = {v0, v1, v2, v3};
+  const bool pointwise = pw.scale || pw.act != kActNone;
+  for (int i = 0; i < 4; ++i) {
+    if (pointwise) apply_pointwise(xs[i], vs[i], nv, pw, c0, 1);
+    else std::memcpy(vs[i], xs[i], std::size_t(nv) * sizeof(uint16_t));
+  }
+  pool_first_max<true>(v0, v1, v2, v3, nv, best, which);
+  if (mode == 0) {
+    std::memcpy(yo, best, std::size_t(nv) * sizeof(uint16_t));
+  } else if (mode == 1) {
+    for (int k = 0; k < nv; ++k) idx[k * idx_stride] = i00 + (which[k] >> 1) * W + (which[k] & 1);
+  } else {
+    uint16_t *d0 = d[0], *d1 = d[1], *d2 = d[2], *d3 = d[3];
+#pragma omp simd
+    for (int k = 0; k < nv; ++k) {
+      const uint32_t gk = g[k], w = which[k];
+      d0[k] = uint16_t(w == 0 ? gk : 0u);
+      d1[k] = uint16_t(w == 1 ? gk : 0u);
+      d2[k] = uint16_t(w == 2 ? gk : 0u);
+      d3[k] = uint16_t(w == 3 ? gk : 0u);
+    }
+  }
+}
+
+void maxpool2x2_rows(const XdnaRowsGeom& gi, const XdnaRowsRef& x, const Pointwise& pw,
+                     const XdnaRowsGeom& go, int mode, const XdnaRowsRef* y, int64_t* idx,
+                     const XdnaRowsRef* dy, const XdnaRowsRef* dx) {
+  const int C = gi.C;
+  bool monotone = pw.act != kActLeaky || pw.slope >= 0.f;
+  if (pw.scale) {
+    for (int c = 0; c < C; ++c) monotone = monotone && pw.scale[c] >= 0.f;
+  }
+  const std::size_t plane = std::size_t(gi.H / 2) * (gi.W / 2);
+  for_valid_rows(go, [&](long row, int b, int oy, int x0, int cols) {
+    for (int t = 0; t < cols; ++t) {
+      const int ox = x0 + t;
+      long r[4];
+      for (int i = 0; i < 4; ++i) r[i] = long(row_of(gi, b, 2 * oy + (i >> 1), 2 * ox + (i & 1)));
+      for (int nb = 0; nb * kN < C; ++nb) {
+        const int nv = C - nb * kN < kN ? C - nb * kN : kN;
+        const uint16_t* xs[4];
+        uint16_t* d[4] = {};
+        for (int i = 0; i < 4; ++i) {
+          xs[i] = rows_at(x, nb, r[i]);
+          if (mode == 2) d[i] = rows_at(*dx, nb, r[i]);
+        }
+        int64_t* ip = mode == 1 ? idx + (std::size_t(b) * C + nb * kN) * plane + std::size_t(oy) * (gi.W / 2) + ox
+                                : nullptr;
+        maxpool_pixel(xs, nv, pw, nb * kN, mode, monotone, mode == 0 ? rows_at(*y, nb, row + t) : nullptr, ip,
+                      plane, int64_t(2 * oy) * gi.W + 2 * ox, gi.W,
+                      mode == 2 ? rows_at(*dy, nb, row + t) : nullptr, d);
+      }
+    }
+  });
+}
+}  // namespace
+
+extern "C" {
+void xdna_rows_maxpool2x2_bf16(const XdnaRowsGeom* gi, const XdnaRowsRef* x, const float* scale,
+                               const float* shift, int act, float slope, const XdnaRowsGeom* go,
+                               int mode, const XdnaRowsRef* y, int64_t* idx, const XdnaRowsRef* dy,
+                               const XdnaRowsRef* dx) {
+  maxpool2x2_rows(*gi, *x, Pointwise{scale, shift, act, slope}, *go, mode, y, idx, dy, dx);
+}
+}  // extern "C"
+
+extern "C" {
+
+void xdna_pointwise_planes_bf16(uint16_t* p, int B, int C, int c0, int n, long hw, const float* scale,
+                                const float* shift, int act, float slope) {
+  const Pointwise pw{scale, shift, act, slope};
+#pragma omp parallel for num_threads(g_pack_threads) collapse(2) schedule(static)
+  for (int b = 0; b < B; ++b)
+    for (int k = 0; k < n; ++k) {
+      uint16_t* q = p + (std::size_t(b) * C + c0 + k) * std::size_t(hw);
+      apply_pointwise(q, q, hw, pw, k, 0);
+    }
 }
 
 void xdna_rows_depth_to_space_phase_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src, int ph,

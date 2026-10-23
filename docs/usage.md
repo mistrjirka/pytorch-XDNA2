@@ -276,6 +276,7 @@ and the LeakyReLU and ReLU backward take their mask from the value's input. Any 
 view, an in-place write) writes the bytes first, so results never depend on who reads. Results equal the eager
 XDNA path bit for bit, except the BatchNorm running variance (within one bf16 step, eval mode only).
 
+- 2x2 max-pool (stride 2) reads conv rows and writes rows the next conv reads directly; a conv bias stays lazy on the rows.
 - NPU 3x3 conv outputs stay in the NPU's row layout until something reads them as NCHW. The next conv,
   BatchNorm (forward and backward), the activations and their backward, upsample backward and residual adds
   work on that layout directly, so a conv -> BatchNorm -> activation -> conv chain is not unpacked between

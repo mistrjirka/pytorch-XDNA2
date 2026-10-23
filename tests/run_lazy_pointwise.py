@@ -393,19 +393,25 @@ check("rows leaky backward on cat slices equals eager",
 # "res" is a ResNet block: conv -> BN -> relu_ -> clone (skip) -> conv -> BN,
 # + skip -> relu -> conv.  "dec" is lab04's decoder: conv -> BN -> leaky,
 # cat with the block input, upsample 2x -> conv -> BN -> leaky -> conv.
+# "vgg" is the perceptual loss's VGG: conv + bias -> relu_ -> 2x2 max-pool ->
+# conv + bias -> relu (the bias and the pool stay on the rows, stage 7b).
 def net(dev, mode):
     torch.manual_seed(2)
     x = torch.randn(8, 64, 16, 16).bfloat16().to(dev).requires_grad_()
     w1 = (torch.randn(128, 64, 3, 3) * 0.05).bfloat16().to(dev).requires_grad_()
     w2 = (torch.randn(128, 192 if mode == "dec" else 128, 3, 3) * 0.05).bfloat16().to(dev).requires_grad_()
     w3 = (torch.randn(128, 128, 3, 3) * 0.05).bfloat16().to(dev).requires_grad_()
+    b1, b2 = (torch.randn(128) * 0.1).bfloat16().to(dev), (torch.randn(128) * 0.1).bfloat16().to(dev)
     norms = [torch.nn.BatchNorm2d(128).to(dev, torch.bfloat16) for _ in range(2)]
     for norm in norms:
         with torch.no_grad():
             norm.weight.uniform_(0.5, 1.5)
             norm.bias.uniform_(-0.5, 0.5)
-    h = F.conv2d(x, w1, padding=1)
-    if mode == "res":
+    h = F.conv2d(x, w1, b1 if mode == "vgg" else None, padding=1)
+    if mode == "vgg":
+        h = F.max_pool2d(F.relu(h, inplace=True), 2)
+        out = F.relu(F.conv2d(h, w2, b2, padding=1))
+    elif mode == "res":
         h = F.relu(norms[0](h), inplace=True)
         skip = h.clone()
         h = norms[1](F.conv2d(h, w2, padding=1)) + skip
@@ -424,13 +430,13 @@ def net(dev, mode):
         net.forward_stats = stats()
     out.float().square().mean().backward()
     res = [t.grad.cpu().float() for t in (x, w1, w2) + ((w3,) if mode in ("res", "dec") else ())]
-    for norm in norms[: {"plain": 0, "bn": 1, "res": 2, "dec": 2}[mode]]:
+    for norm in norms[: {"plain": 0, "bn": 1, "res": 2, "dec": 2, "vgg": 0}[mode]]:
         res += [norm.weight.grad.cpu().float(), norm.bias.grad.cpu().float(),
                 norm.running_mean.cpu().float(), norm.running_var.cpu().float()]
     return res
 
 
-MODES = ("plain", "bn", "res", "dec")
+MODES = ("plain", "bn", "res", "dec", "vgg")
 if os.environ.get("_LAZY_CHILD"):
     torch.save({m: net("xdna", m) for m in MODES}, os.environ["_LAZY_CHILD"])
     sys.exit(0)
@@ -443,7 +449,7 @@ with tempfile.TemporaryDirectory() as d:
     eager = torch.load(path)
 for tag in MODES:
     names = ["dx", "dw1", "dw2"] + (["dw3"] if tag in ("res", "dec") else [])
-    for i in range({"plain": 0, "bn": 1, "res": 2, "dec": 2}[tag]):
+    for i in range({"plain": 0, "bn": 1, "res": 2, "dec": 2, "vgg": 0}[tag]):
         names += [f"{n}{i}" for n in ("dgamma", "dbeta", "running_mean", "running_var")]
     c0 = stats()
     lazy_r = net("xdna", tag)
@@ -463,11 +469,21 @@ for tag in MODES:
         rel_c = ((a - b).norm() / a.norm().clamp_min(1e-12)).item()
         if name.startswith("running_var"):  # see the TODO in lazy_batch_norm_training
             check(f"{tag}: {name} vs eager XDNA", rel_e < 0.01, f"rel {rel_e:.5f}")
+        elif tag in ("bn", "dec"):
+            # A materialized lazy value keeps its conv's rows, so backward reads
+            # them where eager reads NCHW: the NPU dW reads dY rows directly
+            # (other bfp16 blocks than the pack) and the BN backward runs on rows
+            # (other summation order).  Same distance to FP32, not bit-equal.
+            check(f"{tag}: {name} matches eager XDNA", torch.equal(b, e) or rel_e < 1e-3, f"rel {rel_e:.5f}")
         else:
             check(f"{tag}: {name} equals eager XDNA", torch.equal(b, e), f"rel {rel_e:.5f}")
         # The deeper res block accumulates more bfp16 weight rounding.
         check(f"{tag}: {name} vs CPU", rel_c < (0.2 if tag in ("res", "dec") else 0.1), f"rel {rel_c:.4f}")
 
+ms = xdna_train.mapped_cpu_stats()
+check("vgg: max-pool forward and backward on rows",
+      "aten::max_pool2d_with_indices.rows" in ms and "aten::max_pool2d_with_indices_backward.rows" in ms,
+      str(sorted(k for k in ms if "pool" in k)))
 print(f"stats {xdna_train.allocator_stats()}")
 print("ALL OK" if not failures else f"FAILED {failures}")
 sys.exit(bool(failures))

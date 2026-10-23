@@ -92,6 +92,16 @@ void xdna_rows_upsample2x_backward_bf16(
 void xdna_rows_depth_to_space_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src, uint16_t* dst);
 // One phase ph = (a, b) of it: src holds that phase's C channels (g->C);
 // dst[b][c][2y + a][2x + b'] = src at the valid row of (y, x).
+// 2x2 / stride 2 max-pool of rows (x on grid gi, its lazy pointwise applied
+// first) on the pooled grid go: mode 0 values into y, 1 ATen's flat indices
+// into idx (NCHW int64), 2 the backward of dy into dx (rows of gi).
+void xdna_rows_maxpool2x2_bf16(const XdnaRowsGeom* gi, const XdnaRowsRef* x, const float* scale,
+                               const float* shift, int act, float slope, const XdnaRowsGeom* go,
+                               int mode, const XdnaRowsRef* y, int64_t* idx, const XdnaRowsRef* dy,
+                               const XdnaRowsRef* dx);
+// In place on NCHW planes p[b][c0 + k], k < n: act(x * scale[k] + shift[k]).
+void xdna_pointwise_planes_bf16(uint16_t* p, int B, int C, int c0, int n, long hw, const float* scale,
+                                const float* shift, int act, float slope);
 void xdna_rows_depth_to_space_phase_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src, int ph,
                                          uint16_t* dst);
 // dst (contiguous NCHW [B][C][H][W] bf16) = the value the segments describe.

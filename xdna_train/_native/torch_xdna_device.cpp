@@ -235,6 +235,7 @@ std::optional<ConvMeasureKey> conv_measure_key(const at::Tensor& input, const at
 // The placement plan() uses for 3x3 convs on this thread (0 cost model, 1 NPU,
 // 2 CPU), set around a plan by the measuring callers.
 thread_local int g_conv_choice = 0;
+at::Tensor xdna_empty_like_layout(const at::Tensor& reference);
 struct Conv3x3wPacked;
 // Set by stride2_input_grad around its phase plans (Conv3x3wPlan::tap_class).
 thread_local int g_conv_tap_class = 0;
@@ -1001,13 +1002,50 @@ void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation) 
     // The unpack the conv skipped.
     unpack_rows_into(*rows, static_cast<uint16_t*>(out.mutable_data_ptr()), out.sizes());
   } else {
+    // A segment over rows: unpacked straight into its channels, then its
+    // pointwise in place, so the source keeps its rows for its other readers
+    // (a pool or activation backward reading them directly).
+    auto* dst = static_cast<uint16_t*>(out.mutable_data_ptr());
+    const int64_t B = out.size(0), C = out.size(1), hw = out.size(2) * out.size(3);
+    std::vector<XdnaLazySegment> rest;
+    int64_t c0 = 0;
     for (const auto& seg : value->segments) {
-      if (rows_of(seg.source)) make_source_readable(seg.source);
+      const int64_t n = seg.source.size(1);
+      auto rows = seg.up == 1 ? rows_of(seg.source) : nullptr;
+      if (rows) {
+        for (int64_t nb = 0; nb * 128 < n; ++nb) {
+          xdna_conv3x3w_unpack_output_strips_range_stats_bf16(
+              rows->base + nb * rows->block_stride, dst, int(B), int(out.size(2)), int(out.size(3)),
+              int(rows->strips), int(rows->strip_out), int(std::min<int64_t>(128, n - nb * 128)), int(C),
+              int(c0 + nb * 128), 0, int(rows->rows), nullptr, nullptr, long(rows->row_stride));
+        }
+        if (!seg.scale.empty() || seg.act != XdnaAct::None) {
+          xdna_pointwise_planes_bf16(dst, int(B), int(C), int(c0), int(n), long(hw),
+                                     seg.scale.empty() ? nullptr : seg.scale.data(),
+                                     seg.shift.empty() ? nullptr : seg.shift.data(), int(seg.act), seg.slope);
+        }
+      } else {
+        if (rows_of(seg.source)) make_source_readable(seg.source);
+        rest.push_back(seg);
+      }
+      c0 += n;
     }
-    const auto segs = pack_segments(value->segments);
-    xdna_lazy_segments_write_bf16(
-        segs.data(), int(segs.size()), static_cast<uint16_t*>(out.mutable_data_ptr()),
-        int(out.size(0)), int(out.size(1)), int(out.size(2)), int(out.size(3)));
+    if (rest.size() == value->segments.size()) {
+      const auto segs = pack_segments(value->segments);
+      xdna_lazy_segments_write_bf16(segs.data(), int(segs.size()), dst, int(B), int(C),
+                                    int(out.size(2)), int(out.size(3)));
+    } else if (!rest.empty()) {
+      // pack_segments assigns c0 in order: keep the full list's offsets, drop
+      // the rows segments written above.
+      std::vector<std::shared_ptr<XdnaConvRows>> alive;
+      auto segs = pack_segments(value->segments, &alive);
+      std::vector<XdnaPackSegment> keep;
+      for (const auto& sg : segs) {
+        if (!sg.rows) keep.push_back(sg);
+      }
+      xdna_lazy_segments_write_bf16(keep.data(), int(keep.size()), dst, int(B), int(C),
+                                    int(out.size(2)), int(out.size(3)));
+    }
   }
   allocation->virtual_value.reset();
   allocation->coherency = XdnaCoherency::HostDirty;
@@ -3098,8 +3136,10 @@ struct XdnaConv3x3wRuntime {
     // nb+1 runs.
     // With lookahead: a conv with a consumer that would unpack the rows anyway
     // unpacks now, in the pass that overlaps the NPU, not in a separate one.
-    const bool keep_rows = conv_rows_enabled() && !(bias.has_value() && bias->defined()) &&
-        !use.plain_reader;
+    // A bias stays lazy: the output is then the per-channel shift of the rows
+    // (bf16(conv) + bias, as the unpack path rounds it).
+    const bool has_bias = bias.has_value() && bias->defined();
+    const bool keep_rows = conv_rows_enabled() && !use.plain_reader;
     const int64_t slots = keep_rows ? n_blocks : std::min<int64_t>(n_blocks, 2);
     const size_t block_bytes = static_cast<size_t>(p.groups * kGroupOutRows * kN * 2);
     // Stage 7: an output a prologue conv can read directly gets the direct
@@ -3350,8 +3390,22 @@ struct XdnaConv3x3wRuntime {
       rows->rows = m_total;
       auto value = std::make_shared<XdnaVirtualValue>();
       value->rows = std::move(rows);
-      set_virtual_value(out, std::move(value));
-      if (stats) attach_channel_stats(out, std::move(stats));
+      if (!has_bias) {
+        set_virtual_value(out, std::move(value));
+        if (stats) attach_channel_stats(out, std::move(stats));
+        return out;
+      }
+      auto raw = xdna_empty_like_layout(out);
+      set_virtual_value(raw, std::move(value));
+      if (stats) attach_channel_stats(raw, std::move(stats));  // of the rows, before the bias
+      ensure_host_current(*bias);
+      const auto bias_f = cpu_alias(*bias).to(at::kFloat).contiguous();
+      auto biased = std::make_shared<XdnaVirtualValue>();
+      biased->segments.push_back(plain_segment(raw));
+      auto& seg = biased->segments[0];
+      seg.scale.assign(size_t(p.cout), 1.0f);
+      seg.shift.assign(bias_f.data_ptr<float>(), bias_f.data_ptr<float>() + p.cout);
+      set_virtual_value(out, std::move(biased));
       return out;
     }
     if (bias.has_value() && bias->defined()) {
@@ -5630,6 +5684,107 @@ at::Tensor lazy_upsample2x(
   return out;
 }
 
+// Stage 7b: 2x2 / stride 2 max-pool of a tensor in conv rows (a conv output,
+// or a lazy pointwise of one, e.g. bias + ReLU): the pooled values go to
+// host rows the next conv reads directly, no NCHW unpack of the input.  The
+// indices are a deferred host job (ATen's flat indices), dropped unread when
+// only the rows backward below uses the pool: it finds each window's argmax
+// again from the same input.
+bool maxpool2x2_args(at::IntArrayRef kernel, at::IntArrayRef stride, at::IntArrayRef padding,
+                     at::IntArrayRef dilation, bool ceil_mode) {
+  auto all = [](at::IntArrayRef v, int64_t want) {
+    return std::all_of(v.begin(), v.end(), [&](int64_t e) { return e == want; });
+  };
+  return kernel.size() == 2 && all(kernel, 2) && (stride.empty() || (stride.size() == 2 && all(stride, 2))) &&
+      all(padding, 0) && all(dilation, 1) && !ceil_mode;
+}
+
+std::optional<RowsOperand> maxpool_rows_input(const at::Tensor& self) {
+  if (!conv_rows_enabled() || self.dim() != 4 || self.size(2) % 2 != 0 || self.size(3) % 2 != 0) {
+    return std::nullopt;
+  }
+  auto x = rows_operand(self);
+  if (!x || (x->seg && x->seg->up != 1)) return std::nullopt;
+  return x;
+}
+
+std::tuple<at::Tensor, at::Tensor> max_pool2d_with_indices_xdna(
+    const at::Tensor& self, at::IntArrayRef kernel_size, at::IntArrayRef stride,
+    at::IntArrayRef padding, at::IntArrayRef dilation, bool ceil_mode) {
+  if (maxpool2x2_args(kernel_size, stride, padding, dilation, ceil_mode)) {
+    if (auto x = maxpool_rows_input(self)) {
+      ScopedMappedCpu mapped_phase("aten::max_pool2d_with_indices.rows");
+      const int64_t B = self.size(0), C = self.size(1), H = self.size(2), W = self.size(3);
+      uint16_t* base = nullptr;
+      auto out = new_rows_tensor({B, C, H / 2, W / 2}, grid_for(B, H / 2, W / 2), &base);
+      const auto gi = rows_geom(self, *x->rows);
+      const auto go = rows_geom(out, *rows_of(out));
+      const auto rx = rows_ref(*x->rows), ry = rows_ref(*rows_of(out));
+      std::vector<float> scale = x->seg ? x->seg->scale : std::vector<float>{};
+      std::vector<float> shift = x->seg ? x->seg->shift : std::vector<float>{};
+      const int act = x->seg ? int(x->seg->act) : 0;
+      const float slope = x->seg ? x->seg->slope : 0.f;
+      xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
+      xdna_rows_maxpool2x2_bf16(&gi, &rx, opt_data(scale), opt_data(shift), act, slope, &go, 0, &ry,
+                                nullptr, nullptr, nullptr);
+      g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
+      auto idx = empty_memory_format({c10::SymInt(B), c10::SymInt(C), c10::SymInt(H / 2), c10::SymInt(W / 2)},
+                                     at::ScalarType::Long, at::Layout::Strided, c10::Device(kXdnaType, 0),
+                                     false, at::MemoryFormat::Contiguous);
+      auto* ip = static_cast<int64_t*>(cpu_alias_unchecked(idx).data_ptr());
+      // The job keeps the input's rows and pointwise alive (immutable).
+      auto job = std::make_shared<DeferredHostJob>(
+          [keep = x->keep, rows = x->rows, gi, go, rx, scale = std::move(scale), shift = std::move(shift),
+           act, slope, ip]() {
+            xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
+            xdna_rows_maxpool2x2_bf16(&gi, &rx, opt_data(scale), opt_data(shift), act, slope, &go, 1,
+                                      nullptr, ip, nullptr, nullptr);
+          });
+      set_pending_host_write(idx, job);
+      return std::make_tuple(out, idx);
+    }
+  }
+  ScopedMappedCpu mapped_phase("aten::max_pool2d_with_indices");
+  ensure_host_current(self);
+  AdoptHostAllocations adopt;
+  auto [o, i] = at::_ops::max_pool2d_with_indices::call(cpu_alias(self), kernel_size, stride, padding,
+                                                        dilation, ceil_mode);
+  return std::make_tuple(adopt_or_copy(o), adopt_or_copy(i));
+}
+
+at::Tensor max_pool2d_with_indices_backward_xdna(
+    const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef kernel_size,
+    at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation, bool ceil_mode,
+    const at::Tensor& indices) {
+  if (maxpool2x2_args(kernel_size, stride, padding, dilation, ceil_mode)) {
+    auto x = maxpool_rows_input(self);
+    auto g = x ? rows_operand(grad_output) : std::nullopt;
+    if (x && g && !g->seg) {
+      ScopedMappedCpu mapped_phase("aten::max_pool2d_with_indices_backward.rows");
+      uint16_t* base = nullptr;
+      auto gi_t = new_rows_tensor(self.sizes(), *x->rows, &base);
+      const auto gi = rows_geom(self, *x->rows);
+      const auto go = rows_geom(grad_output, *g->rows);
+      const auto rx = rows_ref(*x->rows), rg = rows_ref(*g->rows), rd = rows_ref(*rows_of(gi_t));
+      xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
+      xdna_rows_maxpool2x2_bf16(&gi, &rx, x->seg ? opt_data(x->seg->scale) : nullptr,
+                                x->seg ? opt_data(x->seg->shift) : nullptr,
+                                x->seg ? int(x->seg->act) : 0, x->seg ? x->seg->slope : 0.f, &go, 2,
+                                nullptr, nullptr, &rg, &rd);
+      g_lazy_consumed.fetch_add(2, std::memory_order_relaxed);
+      return gi_t;
+    }
+  }
+  ScopedMappedCpu mapped_phase("aten::max_pool2d_with_indices_backward");
+  ensure_host_current(grad_output);
+  ensure_host_current(self);
+  ensure_host_current(indices);
+  AdoptHostAllocations adopt;
+  return adopt_or_copy(at::_ops::max_pool2d_with_indices_backward::call(
+      cpu_alias(grad_output), cpu_alias(self), kernel_size, stride, padding, dilation, ceil_mode,
+      cpu_alias(indices)));
+}
+
 at::Tensor upsample_nearest2d_xdna(
     const at::Tensor& self,
     c10::SymIntArrayRef output_size,
@@ -7513,6 +7668,7 @@ LazyOutputUse lazy_output_use(const char* op, size_t output) {
       "aten::native_batch_norm", "aten::native_batch_norm_backward", "aten::leaky_relu",
       "aten::leaky_relu_backward", "aten::relu", "aten::threshold_backward", "aten::add",
       "aten::cat", "aten::clone", "aten::upsample_nearest2d", "aten::upsample_nearest2d_backward",
+      "aten::max_pool2d_with_indices", "aten::max_pool2d_with_indices_backward",
       "aten::convolution_overrideable", "aten::convolution_backward_overrideable"};
   std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
   auto* marker = marker_of(storage.get());
@@ -8289,6 +8445,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("bmm.out", XDNA_LAZY_FN("bmm.out", bmm_out_xdna));
   m.impl("cat", XDNA_LAZY_FN("cat", cat_xdna));
   m.impl("upsample_nearest2d", XDNA_LAZY_FN("upsample_nearest2d", upsample_nearest2d_xdna));
+  m.impl("max_pool2d_with_indices", XDNA_LAZY_FN("max_pool2d_with_indices", max_pool2d_with_indices_xdna));
+  m.impl("max_pool2d_with_indices_backward",
+         XDNA_LAZY_FN("max_pool2d_with_indices_backward", max_pool2d_with_indices_backward_xdna));
   m.impl("native_batch_norm", XDNA_LAZY_FN("native_batch_norm", native_batch_norm_xdna));
   m.impl("native_batch_norm_backward", XDNA_LAZY_FN("native_batch_norm_backward", native_batch_norm_backward_xdna));
   m.impl("upsample_nearest2d_backward", XDNA_LAZY_FN("upsample_nearest2d_backward", upsample_nearest2d_backward_xdna));
