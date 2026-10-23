@@ -503,6 +503,10 @@ want, _ = feats(True)
 check("cat of flattened lazy features equals writing them", torch.equal(got, want))
 check("cat of flattened lazy features writes no clone", written == 0, f"materialized {written}")
 ms = xdna_train.mapped_cpu_stats()
+# conv -> BN -> leaky -> conv ("bn", "dec"): the leaky backward sums its
+# gradient for the BN backward (no statistics pass); values checked above.
+check("bn: BN backward took the activation backward's sums",
+      "aten::native_batch_norm_backward.rows_fused" in ms, str(sorted(k for k in ms if "batch_norm" in k)))
 check("vgg: max-pool forward and backward on rows",
       "aten::max_pool2d_with_indices.rows" in ms and "aten::max_pool2d_with_indices_backward.rows" in ms,
       str(sorted(k for k in ms if "pool" in k)))

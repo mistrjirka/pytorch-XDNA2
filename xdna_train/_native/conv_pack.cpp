@@ -521,6 +521,19 @@ void bn_backward_sums_span(const uint16_t* dy, const uint16_t* x, int n, const f
   }
 }
 
+// Float partial sums of one row of pixels (at most a strip's 64), added to
+// the double totals once per row: per-element double FMAs cost more than the
+// activation backward itself.
+XDNA_SIMD_CLONES
+void grad_dot_span(const uint16_t* dy, const uint16_t* x, int n, float* sum, float* dot) {
+#pragma omp simd
+  for (int i = 0; i < n; ++i) {
+    const float g = bf16_to_f32(dy[i]);
+    sum[i] += g;
+    dot[i] += bf16_to_f32(x[i]) * g;
+  }
+}
+
 XDNA_SIMD_CLONES
 void bn_backward_dx_span(const uint16_t* dy, const uint16_t* x, uint16_t* dx, int n,
                          const float* mean, const float* k, const float* grad_mean,
@@ -1195,6 +1208,48 @@ inline uint16_t* rows_at(const XdnaRowsRef& r, int nb, long row) {
   return r.p + std::size_t(nb) * r.block_stride + std::size_t(row) * r.row_stride;
 }
 
+void xdna_rows_act_backward_stats_bf16(
+    const XdnaRowsGeom* g, const XdnaRowsRef* dy, const XdnaRowsRef* x, const XdnaRowsRef* dx,
+    const float* scale, const float* shift, int mode, float slope, double* sum, double* dot) {
+  const int C = g->C;
+  const int Bv = g->B * g->S;
+#pragma omp parallel num_threads(g_pack_threads)
+  {
+    std::vector<double> ls(C, 0.0), ld(C, 0.0);
+#pragma omp for collapse(2) schedule(static)
+    for (int vb = 0; vb < Bv; ++vb) {
+      for (int y = 0; y < g->H; ++y) {
+        const int sidx = vb % g->S;
+        const long row = long(std::size_t(vb) * (g->H + 2) + y) * g->wp + (g->S == 1 ? 0 : 1);
+        const int cols = g->S == 1 ? g->W : (g->W - sidx * g->So < g->So ? g->W - sidx * g->So : g->So);
+        for (int nb = 0; nb * kN < C; ++nb) {
+          const int nv = C - nb * kN < kN ? C - nb * kN : kN;
+          const uint16_t* a = rows_at(*dy, nb, row);
+          const uint16_t* b = rows_at(*x, nb, row);
+          uint16_t* o = rows_at(*dx, nb, row);
+          alignas(64) float fs[kN] = {}, fd[kN] = {};
+          for (int t = 0; t < cols; ++t) {
+            act_backward_span(a + t * dy->row_stride, b + t * x->row_stride, o + t * dx->row_stride,
+                              nv, scale ? scale + nb * kN : nullptr,
+                              shift ? shift + nb * kN : nullptr, mode, slope);
+            // The written (bf16) gradient, against the raw source x.
+            grad_dot_span(o + t * dx->row_stride, b + t * x->row_stride, nv, fs, fd);
+          }
+          for (int k = 0; k < nv; ++k) {
+            ls[nb * kN + k] += fs[k];
+            ld[nb * kN + k] += fd[k];
+          }
+        }
+      }
+    }
+#pragma omp critical(xdna_rows_act_backward_stats)
+    for (int c = 0; c < C; ++c) {
+      sum[c] += ls[c];
+      dot[c] += ld[c];
+    }
+  }
+}
+
 void xdna_rows_act_backward_bf16(
     const XdnaRowsGeom* g, const XdnaRowsRef* dy, const XdnaRowsRef* x, const XdnaRowsRef* dx,
     const float* scale, const float* shift, int mode, float slope) {
@@ -1214,12 +1269,21 @@ void xdna_rows_act_backward_bf16(
 
 void xdna_rows_bn_backward_bf16(
     const XdnaRowsGeom* g, const XdnaRowsRef* dy, const XdnaRowsRef* x, const XdnaRowsRef* dx,
-    const float* mean, const float* invstd, const float* w, float* dgamma, float* dbeta) {
+    const float* mean, const float* invstd, const float* w, float* dgamma, float* dbeta,
+    const double* pre_sum, const double* pre_dot) {
   const int C = g->C;
   std::vector<double> sum(C, 0.0), dotp(C, 0.0);
   const int Bv = g->B * g->S;
-#pragma omp parallel num_threads(g_pack_threads)
-  {
+  if (pre_sum) {
+    // The activation backward that wrote dy summed dy and dy * x on the way:
+    // sum (x - mean) dy = sum x dy - mean sum dy, no pass over dy and x here.
+    for (int c = 0; c < C; ++c) {
+      sum[c] = pre_sum[c];
+      dotp[c] = pre_dot[c] - double(mean[c]) * pre_sum[c];
+    }
+  }
+#pragma omp parallel num_threads(g_pack_threads) if (!pre_sum)
+  if (!pre_sum) {
     std::vector<double> ls(C, 0.0), ld(C, 0.0);
 #pragma omp for collapse(2) schedule(static)
     for (int vb = 0; vb < Bv; ++vb) {

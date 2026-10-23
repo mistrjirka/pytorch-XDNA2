@@ -650,7 +650,12 @@ std::atomic<uint64_t> g_bn_stats_reused{0};
 // conv3x3w unpack that wrote it.  Valid while the allocation's write epoch and
 // the tensor's view are unchanged.
 struct XdnaChannelStats {
-  std::vector<double> sum, sumsq;
+  std::vector<double> sum, sumsq;  // of the values (a conv output), empty for a gradient
+  // A gradient written by an activation backward: sum of it and of it times
+  // the raw rows at grad_source (the activation input's source, a BatchNorm's
+  // input), so that BatchNorm backward skips its statistics pass.
+  std::vector<double> grad_sum, grad_dot;
+  const void* grad_source = nullptr;
   double count = 0;
   uint64_t epoch = 0;
   std::vector<int64_t> sizes;
@@ -4610,9 +4615,22 @@ at::Tensor rows_act_backward(const at::Tensor& grad, const at::Tensor& self, int
   const auto geom = rows_geom(self, *x->rows);
   const auto rg = rows_ref(*g->rows), rx = rows_ref(*x->rows), ro = rows_ref(*rows_of(out));
   xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
-  xdna_rows_act_backward_bf16(&geom, &rg, &rx, &ro,
-                              x->seg ? opt_data(x->seg->scale) : nullptr,
-                              x->seg ? opt_data(x->seg->shift) : nullptr, mode, slope);
+  if (x->seg && !x->seg->scale.empty()) {
+    // The activation of a BatchNorm output: its backward comes next and reads
+    // this gradient and the same rows; sum both here, in the same pass.
+    auto stats = std::make_shared<XdnaChannelStats>();
+    stats->grad_sum.assign(size_t(self.size(1)), 0.0);
+    stats->grad_dot.assign(size_t(self.size(1)), 0.0);
+    stats->grad_source = x->rows->base;
+    stats->count = double(self.size(0)) * double(self.size(2)) * double(self.size(3));
+    xdna_rows_act_backward_stats_bf16(&geom, &rg, &rx, &ro, opt_data(x->seg->scale), opt_data(x->seg->shift),
+                                      mode, slope, stats->grad_sum.data(), stats->grad_dot.data());
+    attach_channel_stats(out, std::move(stats));
+  } else {
+    xdna_rows_act_backward_bf16(&geom, &rg, &rx, &ro,
+                                x->seg ? opt_data(x->seg->scale) : nullptr,
+                                x->seg ? opt_data(x->seg->shift) : nullptr, mode, slope);
+  }
   g_lazy_consumed.fetch_add(2, std::memory_order_relaxed);
   return out;
 }
@@ -6068,6 +6086,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> lazy_batch_norm_tr
   // A lazy input only when it is a conv output kept in rows with the
   // statistics its conv summed: the output then reads the rows (stage 4).
   auto stats = channel_stats_of(input);
+  if (stats && stats->sum.empty()) stats = nullptr;  // a gradient's sums, not the values'
   if (virtual_value_of(input) && !(rows_of(input) && stats)) return std::nullopt;
   auto out = xdna_empty_like_layout(input);
   if (!out.is_contiguous()) return std::nullopt;
@@ -6225,7 +6244,10 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> rows_batch_norm_ba
   auto g = rows_operand(grad_out);
   auto x = g && !g->seg ? rows_operand(input) : std::nullopt;
   if (!x || x->seg || !same_grid(*g->rows, *x->rows)) return std::nullopt;
-  ScopedMappedCpu mapped_phase("aten::native_batch_norm_backward.rows");
+  auto gs = channel_stats_of(grad_out);
+  const bool pre = gs && !gs->grad_sum.empty() && gs->grad_source == x->rows->base;
+  ScopedMappedCpu mapped_phase(pre ? "aten::native_batch_norm_backward.rows_fused"
+                                   : "aten::native_batch_norm_backward.rows");
   auto floats = [](const at::Tensor& t) {
     ensure_host_current(t);
     auto c = cpu_alias(t).to(at::kFloat).contiguous();
@@ -6244,7 +6266,8 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> rows_batch_norm_ba
   const XdnaRowsRef rgi = gi.defined() ? rows_ref(*rows_of(gi)) : XdnaRowsRef{nullptr, 0, 0};
   xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
   xdna_rows_bn_backward_bf16(&geom, &rg, &rx, &rgi, mean.data(),
-                             invstd.data(), opt_data(w), dgamma.data(), dbeta.data());
+                             invstd.data(), opt_data(w), dgamma.data(), dbeta.data(),
+                             pre ? gs->grad_sum.data() : nullptr, pre ? gs->grad_dot.data() : nullptr);
   g_lazy_consumed.fetch_add(2, std::memory_order_relaxed);
   const auto dtype = defined(weight) ? weight->scalar_type()
                                      : batch_norm_param_dtype(input, std::nullopt, save_mean);

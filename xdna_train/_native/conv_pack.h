@@ -67,6 +67,12 @@ void xdna_conv3x3w_pack_weights_plan_bfp16(
 // are.  A pointwise (scale/shift: per channel, nullptr = none) applies to x.
 // mode 1: LeakyReLU backward, dx = dy * (z > 0 ? 1 : slope), z = affine(x).
 // mode 2: ReLU backward (threshold_backward on relu(z)), dx = z <= 0 ? 0 : dy.
+// xdna_rows_act_backward_bf16 that also sums, per channel, the written
+// gradient (sum) and gradient * x (dot): x is the activation input's raw
+// source, so a BatchNorm backward of x skips its statistics pass.
+void xdna_rows_act_backward_stats_bf16(
+    const XdnaRowsGeom* g, const XdnaRowsRef* dy, const XdnaRowsRef* x, const XdnaRowsRef* dx,
+    const float* scale, const float* shift, int mode, float slope, double* sum, double* dot);
 void xdna_rows_act_backward_bf16(
     const XdnaRowsGeom* g, const XdnaRowsRef* dy, const XdnaRowsRef* x, const XdnaRowsRef* dx,
     const float* scale, const float* shift, int mode, float slope);
@@ -75,7 +81,8 @@ void xdna_rows_act_backward_bf16(
 // invstd * w with k = dotp * invstd^2 / N.  w may be null (1); dx->p may be null.
 void xdna_rows_bn_backward_bf16(
     const XdnaRowsGeom* g, const XdnaRowsRef* dy, const XdnaRowsRef* x, const XdnaRowsRef* dx,
-    const float* mean, const float* invstd, const float* w, float* dgamma, float* dbeta);
+    const float* mean, const float* invstd, const float* w, float* dgamma, float* dbeta,
+    const double* pre_sum, const double* pre_dot);
 // out = pw_a(a) + pw_b(b), each rounded to bf16 first (the lazy add).
 void xdna_rows_add_bf16(
     const XdnaRowsGeom* g, const XdnaRowsRef* a, const float* a_scale, const float* a_shift,
