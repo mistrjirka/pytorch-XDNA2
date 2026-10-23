@@ -546,18 +546,28 @@ class _StepAutotuner:
     the schedule does not advance then: any measurement is dropped, the mode
     stays at 2, and timing restarts once the builds are done.  Otherwise a
     fresh install would settle on CPU only.
+
+    A mode whose timed step is over `drop_factor` times the best median of
+    another mode leaves the schedule at once: the full ABBA schedule spent
+    about 12 steps at 1.7-2.4x the step time on lab04, where modes 0 and 1
+    lose by far.  The factor is above single-step laptop noise (outliers of
+    about 1.4x), so close calls (UNet: 1.34x) still get the full measurement.
     """
 
-    def __init__(self, warmup: int, steps: int, rounds: int, tolerance: float) -> None:
+    def __init__(self, warmup: int, steps: int, rounds: int, tolerance: float,
+                 drop_factor: float = 1.5) -> None:
         self.warmup, self.steps, self.tolerance = warmup, steps, tolerance
+        self.drop_factor = drop_factor
         self.optimizer_id = None
         self.last = None
         self.seen = 0
+        self.rounds = rounds
         self.order = [2, 1, 0, 0, 1, 2] * rounds
         self.phase = 0          # index into order while measuring
         self.skip = 1           # transition steps left in this block
         self.timed = 0          # timed steps in this block
         self.samples: dict[int, list[float]] = {m: [] for m in (2, 1, 0)}
+        self.dropped: set[int] = set()  # modes that lost by more than drop_factor
         self.result: dict | None = None
         self.active = True
 
@@ -589,21 +599,37 @@ class _StepAutotuner:
         if self.skip > 0:
             self.skip -= 1
             return
-        self.samples[self.order[self.phase]].append((now - last) * 1e3)
+        mode = self.order[self.phase]
+        self.samples[mode].append((now - last) * 1e3)
         self.timed += 1
+        if self._clearly_slower(mode):
+            self.dropped.add(mode)
+            self.order = self.order[:self.phase + 1] + [m for m in self.order[self.phase + 1:] if m != mode]
+            self.timed = self.steps
         if self.timed < self.steps:
             return
         self.phase += 1
         self.timed = 0
+        if len(self.dropped) == len(self.samples) - 1:
+            # One candidate left: its remaining blocks cannot change the choice.
+            self.phase = len(self.order)
         if self.phase < len(self.order):
             _C.set_npu_mode(self.order[self.phase])
             self.skip = 1
             return
         self._decide()
 
+    def _clearly_slower(self, mode: int) -> bool:
+        import statistics
+
+        others = [statistics.median(v) for m, v in self.samples.items() if m != mode and v]
+        return bool(others) and self.samples[mode][-1] > self.drop_factor * min(others)
+
     def _restart(self) -> None:
         """Drop the measurements so far; run in mode 2 until builds are done."""
         self.samples = {m: [] for m in (2, 1, 0)}
+        self.dropped = set()
+        self.order = [2, 1, 0, 0, 1, 2] * self.rounds
         self.phase, self.timed, self.skip = 0, 0, 1
         _C.set_npu_mode(self.order[0])
 

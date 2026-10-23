@@ -194,7 +194,9 @@ among these modes:
 Set `XDNA_AUTOTUNE_VERBOSE=1` to print its choice. `autotune_result()` returns
 `None` before a decision or when tuning is disabled. The current tuner discards
 measurements affected by pending builds: while a build is pending the mode stays
-at 2 and timing starts over once the builds are done. It does not continually
+at 2 and timing starts over once the builds are done. A mode that is more than
+1.5x slower than another mode is dropped after one timed step, so a clear choice
+costs only a few slow steps. Time steady-state steps after the choice. It does not continually
 retune when a model or batch shape changes.
 
 For a controlled comparison, choose a mode before starting the application:
