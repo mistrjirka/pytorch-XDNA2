@@ -199,6 +199,10 @@ at 2 and timing starts over once the builds are done. A mode that is more than
 costs only a few slow steps. Time steady-state steps after the choice. It does not continually
 retune when a model or batch shape changes.
 
+Each 3x3 convolution shape is also measured: its first 7 forward calls run on the NPU and on the CPU
+(timed), then it and its input gradient stay on the faster one. The choice holds for the process, so
+start timing after a few steps. `XDNA_CONV3X3W_MEASURE=0` uses the fixed cost model only.
+
 For a controlled comparison, choose a mode before starting the application:
 
 ```bash

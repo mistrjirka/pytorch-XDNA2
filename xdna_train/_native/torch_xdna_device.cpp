@@ -187,6 +187,68 @@ struct LazyInside {
 // regions for their own convolutions): 0 = cost model, 1 = NPU if it can run,
 // 2 = CPU.  g_conv3x3w_npu_runs counts convolutions actually executed on the NPU.
 thread_local int g_conv_placement = 0;
+
+// Measured placement, per forward conv shape (like cudnn.benchmark): the cost
+// model's CPU constant only holds in one power state (power-saver: lab04's
+// stride-2 conv2 ran 11.3 ms on the CPU, the model expected 2.7; the NPU took
+// 3.3).  The first forward calls of a shape run on the NPU (2 warm-up calls:
+// the piece streams and their buffers come into use on the second; then the
+// best of 2 timed) and on the CPU (1 warm-up: oneDNN builds its primitive;
+// best of 2 timed); later calls, and the dX of that conv in backward, take
+// the faster path.
+// TODO: decided once per process; re-measure if the power state changes
+// mid-run (trigger: a long run switching between AC and battery).
+struct ConvMeasure {
+  // Calls done: 0-1 NPU warm-up, 2-3 NPU timed, 4 CPU warm-up, 5-6 CPU timed,
+  // kDecided: choice made.
+  static constexpr int kCpuFirst = 4, kDecided = 7;
+  int state = 0;
+  double npu_ms = 1e30, cpu_ms = 1e30;  // best timed call
+  bool npu = false;
+};
+using ConvMeasureKey = std::array<int64_t, 6>;  // B, cin, cout, H, W, stride
+
+bool conv_measure_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("XDNA_CONV3X3W_MEASURE");
+    const char* f = std::getenv("XDNA_CONV3X3W_FORCE");
+    return !(e && e[0] == '0') && !(f && f[0] != 0 && std::strcmp(f, "0") != 0);
+  }();
+  return on;
+}
+
+// Stable addresses (std::map nodes); only the thread running convs updates them.
+ConvMeasure* conv_measure(const ConvMeasureKey& k) {
+  static auto* m = new std::mutex();
+  static auto* table = new std::map<ConvMeasureKey, ConvMeasure>();
+  std::lock_guard<std::mutex> lock(*m);
+  return &(*table)[k];
+}
+
+std::optional<ConvMeasureKey> conv_measure_key(const at::Tensor& input, const at::Tensor& weight,
+                                               c10::SymIntArrayRef stride) {
+  if (input.dim() != 4 || weight.dim() != 4 || stride.size() != 2) return std::nullopt;
+  return ConvMeasureKey{input.size(0), input.size(1), weight.size(0), input.size(2), input.size(3),
+                        stride[0].expect_int()};
+}
+
+// The placement plan() uses for 3x3 convs on this thread (0 cost model, 1 NPU,
+// 2 CPU), set around a plan by the measuring callers.
+thread_local int g_conv_choice = 0;
+// The forward entry sets this around its try_forward: only there can the CPU
+// alternative be timed.  try_forward leaves the shape to time on the CPU in
+// g_conv_cpu_sample.
+thread_local bool g_conv_measure_call = false;
+thread_local ConvMeasure* g_conv_cpu_sample = nullptr;
+
+// The measured choice for a conv shape, 0 while undecided.
+int conv_measured_choice(const at::Tensor& input, const at::Tensor& weight, c10::SymIntArrayRef stride) {
+  if (!conv_measure_enabled() || g_conv_placement != 0) return 0;
+  auto k = conv_measure_key(input, weight, stride);
+  if (!k) return 0;
+  const auto* m = conv_measure(*k);
+  return m->state == ConvMeasure::kDecided ? (m->npu ? 1 : 2) : 0;
+}
 std::atomic<int64_t> g_conv3x3w_npu_runs{0};
 std::atomic<int64_t> g_conv3x3w_prologue_runs{0};  // of those, with the stage 7 prologue
 
@@ -2681,6 +2743,8 @@ struct XdnaConv3x3wRuntime {
     }();
     if (g_conv_placement == 2) return false;
     if (g_conv_placement == 1 || force) return true;
+    if (g_conv_choice == 2) return false;
+    if (g_conv_choice == 1) return true;
     static const double overhead_ms = env_double("XDNA_CONV3X3W_NPU_OVERHEAD_MS", 0.5);
     static const double npu_gmacs = env_double("XDNA_CONV3X3W_NPU_GMACS", 5.5);
     static const double host_gbs = env_double("XDNA_CONV3X3W_HOST_GBS", 20.0);
@@ -3253,9 +3317,23 @@ struct XdnaConv3x3wRuntime {
       bool transposed,
       c10::SymIntArrayRef output_padding,
       const c10::SymInt& groups) {
+    // Measured placement (see ConvMeasure), only from the forward entry.
+    ConvMeasure* m = nullptr;
+    const int saved_choice = g_conv_choice;
+    struct Restore { int v; ~Restore() { g_conv_choice = v; } } restore{saved_choice};
+    if (g_conv_measure_call && conv_measure_enabled() && g_conv_placement == 0) {
+      if (auto k = conv_measure_key(input, weight, stride)) {
+        m = conv_measure(*k);
+        g_conv_choice = m->state == ConvMeasure::kDecided ? (m->npu ? 1 : 2)
+            : m->state < ConvMeasure::kCpuFirst ? 1 : 2;
+      }
+    }
     auto p = plan(input, weight, false, stride, padding, dilation, transposed,
                   output_padding, groups);
-    if (!p) return std::nullopt;
+    if (!p) {
+      if (m && m->state >= ConvMeasure::kCpuFirst && m->state < ConvMeasure::kDecided) g_conv_cpu_sample = m;
+      return std::nullopt;
+    }
     if (bias.has_value() && bias->defined() &&
         (bias->dim() != 1 || bias->size(0) != p->cout)) {
       return std::nullopt;
@@ -3279,11 +3357,19 @@ struct XdnaConv3x3wRuntime {
       }
     }
     if (!s) s = stream(*p);
-    if (!s) return std::nullopt;
+    if (!s) return std::nullopt;  // not built yet: no NPU sample
     std::shared_ptr<Conv3x3wPacked> packed;
+    const auto t0 = std::chrono::steady_clock::now();
     auto out = run(input, weight, false, bias, *p, *s, "npu_conv3x3w.fwd.run",
                    keep ? &packed : nullptr);
     if (packed) attach_packed(input, p->chunks, std::move(packed));
+    if (m && m->state < ConvMeasure::kCpuFirst) {
+      if (m->state >= 2) {
+        m->npu_ms = std::min(m->npu_ms, std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - t0).count());
+      }
+      ++m->state;
+    }
     return out;
   }
 
@@ -6168,6 +6254,17 @@ std::vector<c10::SymInt> conv_output_shape(
   return out;
 }
 
+at::Tensor convolution_cpu_xdna(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const std::optional<at::Tensor>& bias,
+    c10::SymIntArrayRef stride,
+    c10::SymIntArrayRef padding,
+    c10::SymIntArrayRef dilation,
+    bool transposed,
+    c10::SymIntArrayRef output_padding,
+    c10::SymInt groups);
+
 at::Tensor convolution_overrideable_xdna(
     const at::Tensor& input,
     const at::Tensor& weight,
@@ -6181,8 +6278,10 @@ at::Tensor convolution_overrideable_xdna(
   auto npu_forward = [&]() -> std::optional<at::Tensor> {
   if (auto& w3 = conv3x3w_runtime_slot()) {
     g_conv_out_use = lazy_output_use("aten::convolution_overrideable", 0);
+    g_conv_measure_call = true;
     auto out = w3->try_forward(input, weight, bias, stride, padding, dilation, transposed,
                                output_padding, groups);
+    g_conv_measure_call = false;
     g_conv_out_use = {};  // not taken if the NPU path declined
     if (out) return *out;
   }
@@ -6219,9 +6318,53 @@ at::Tensor convolution_overrideable_xdna(
   return std::nullopt;
   };
   if (g_npu_mode.load(std::memory_order_relaxed) > 0) {
-    if (auto out = npu_forward()) return *out;
+    auto out = npu_forward();
+    ConvMeasure* sample = std::exchange(g_conv_cpu_sample, nullptr);
+    if (out) return *out;
+    if (sample) {
+      // Time the CPU path for the measured placement (first call: warm-up).
+      const auto t0 = std::chrono::steady_clock::now();
+      struct Done {
+        ConvMeasure* m;
+        std::chrono::steady_clock::time_point t0;
+        const at::Tensor& input;
+        const at::Tensor& weight;
+        c10::SymIntArrayRef stride;
+        ~Done() {
+          if (m->state > ConvMeasure::kCpuFirst) {
+            m->cpu_ms = std::min(m->cpu_ms, std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - t0).count());
+          }
+          if (m->state + 1 == ConvMeasure::kDecided) {
+            m->npu = m->npu_ms < m->cpu_ms;
+            if (const char* e = std::getenv("XDNA_CONV3X3W_TRACE"); e && e[0] && e[0] != '0') {
+              std::fprintf(stderr, "MEASURE conv %ldx%ldx%ldx%ld cout %ld stride %ld: npu %.3f cpu %.3f ms -> %s\n",
+                           long(input.size(0)), long(input.size(1)), long(input.size(2)),
+                           long(input.size(3)), long(weight.size(0)), long(stride[0].expect_int()),
+                           m->npu_ms, m->cpu_ms, m->npu ? "NPU" : "CPU");
+            }
+          }
+          ++m->state;
+        }
+      } done{sample, t0, input, weight, stride};
+      return convolution_cpu_xdna(input, weight, bias, stride, padding, dilation, transposed,
+                                  output_padding, groups);
+    }
   }
+  return convolution_cpu_xdna(input, weight, bias, stride, padding, dilation, transposed,
+                              output_padding, groups);
+}
 
+at::Tensor convolution_cpu_xdna(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const std::optional<at::Tensor>& bias,
+    c10::SymIntArrayRef stride,
+    c10::SymIntArrayRef padding,
+    c10::SymIntArrayRef dilation,
+    bool transposed,
+    c10::SymIntArrayRef output_padding,
+    c10::SymInt groups) {
   ScopedMappedCpu mapped_phase("aten::convolution.cpu_mapped");
   ensure_host_current(input);
   ensure_host_current(weight);
@@ -6338,7 +6481,11 @@ convolution_backward_overrideable_xdna(
   XdnaFullFrameConvRuntime* full_dx_owner = nullptr;
   const int npu_mode = g_npu_mode.load(std::memory_order_relaxed);
   auto& w3_slot = conv3x3w_runtime_slot();
+  // The dX takes the placement measured for this conv's forward.
+  const int dx_choice = conv_measured_choice(input, weight, stride);
   if (output_mask[0] && npu_mode > 0 && w3_slot) {
+    struct Choice { ~Choice() { g_conv_choice = 0; } } choice_reset;
+    g_conv_choice = dx_choice;
     w3_dx_plan = w3_slot->plan(
         grad_output, weight, true, stride, padding, dilation, transposed,
         output_padding, groups);
@@ -6502,15 +6649,30 @@ convolution_backward_overrideable_xdna(
     cpu_mask[1] = false;
   }
 
+  std::optional<at::Tensor> s2;
   if (!w3_dx && !full_dx && output_mask[0] && npu_mode > 0) {
-    if (auto s2 = stride2_input_grad(grad_output, input, weight, stride, padding, dilation,
-                                     transposed, output_padding, groups)) {
+    struct Choice { ~Choice() { g_conv_choice = 0; } } choice_reset;
+    g_conv_choice = dx_choice;
+    s2 = stride2_input_grad(grad_output, input, weight, stride, padding, dilation, transposed,
+                            output_padding, groups);
+  }
+  if (!w3_dx && !full_dx && output_mask[0] && npu_mode > 0) {
+    if (s2) {
       gi = *s2;
       cpu_mask[0] = false;
       // A dX on the NPU like any other: the async dW batch must start after it
       // (async_dw_maybe_kick), not queue in front of it.
       async_dw_count_dx();
     }
+  }
+  // The CPU dW overlap above makes dY host-current, which can drop the rows
+  // the dX plan reads directly: plan again (packed input), or the CPU takes it.
+  if (w3_dx && w3_dx_plan->in_rs && !conv_direct_input(grad_output)) {
+    struct Choice { ~Choice() { g_conv_choice = 0; } } choice_reset;
+    g_conv_choice = dx_choice;
+    w3_dx_plan = w3_slot->plan(grad_output, weight, true, stride, padding, dilation, transposed,
+                               output_padding, groups);
+    w3_dx = w3_dx_plan ? w3_slot->stream(*w3_dx_plan) : nullptr;
   }
   if (w3_dx) {
     g_conv_out_use = lazy_output_use("aten::convolution_backward_overrideable", 0);

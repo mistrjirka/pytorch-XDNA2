@@ -13,6 +13,7 @@ os.environ["XDNA_PROFILE_MAPPED_CPU"] = "1"
 os.environ["XDNA_CONV3X3W_MIN_MACS"] = "0"
 os.environ["XDNA_CONV3X3W_DW"] = "0"
 os.environ.pop("XDNA_CONV3X3W_FORCE", None)
+os.environ["XDNA_CONV3X3W_MEASURE"] = "0"  # this test checks the static model, not the measured choice
 
 import torch  # noqa: E402
 import xdna_train  # noqa: E402
