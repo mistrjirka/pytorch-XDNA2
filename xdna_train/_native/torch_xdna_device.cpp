@@ -984,6 +984,63 @@ void clear_virtual_value(XdnaAllocation* allocation) {
 
 // Writes the lazy value of `storage`, if any, through the producer's recorded
 // view: the access that triggers it may come through any alias of the storage.
+// The NCHW bytes of `value` (sizes [B, C, H, W]) into dst laid out as
+// [B][C_total][H][W] from channel c0: the materialize (C_total = C, c0 0),
+// or one input's slice of a cat that reads it in place.
+void write_virtual_into(const XdnaVirtualValue& value, uint16_t* dst, at::IntArrayRef sizes,
+                        int64_t C_total, int64_t c_off) {
+  xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
+  const int64_t B = sizes[0], hw = sizes[2] * sizes[3];
+  if (const auto& rows = value.rows) {
+    // The unpack the conv skipped.
+    for (int64_t nb = 0; nb * 128 < sizes[1]; ++nb) {
+      xdna_conv3x3w_unpack_output_strips_range_stats_bf16(
+          rows->base + nb * rows->block_stride, dst, int(B), int(sizes[2]), int(sizes[3]), int(rows->strips),
+          int(rows->strip_out), int(std::min<int64_t>(128, sizes[1] - nb * 128)), int(C_total),
+          int(c_off + nb * 128), 0, int(rows->rows), nullptr, nullptr, long(rows->row_stride));
+    }
+    return;
+  }
+  // A segment over rows: unpacked straight into its channels, then its
+  // pointwise in place, so the source keeps its rows for its other readers
+  // (a pool or activation backward reading them directly).
+  std::vector<XdnaLazySegment> rest;
+  int64_t c0 = c_off;
+  for (const auto& seg : value.segments) {
+    const int64_t n = seg.source.size(1);
+    auto rows = seg.up == 1 ? rows_of(seg.source) : nullptr;
+    if (rows) {
+      for (int64_t nb = 0; nb * 128 < n; ++nb) {
+        xdna_conv3x3w_unpack_output_strips_range_stats_bf16(
+            rows->base + nb * rows->block_stride, dst, int(B), int(sizes[2]), int(sizes[3]),
+            int(rows->strips), int(rows->strip_out), int(std::min<int64_t>(128, n - nb * 128)), int(C_total),
+            int(c0 + nb * 128), 0, int(rows->rows), nullptr, nullptr, long(rows->row_stride));
+      }
+      if (!seg.scale.empty() || seg.act != XdnaAct::None) {
+        xdna_pointwise_planes_bf16(dst, int(B), int(C_total), int(c0), int(n), long(hw),
+                                   seg.scale.empty() ? nullptr : seg.scale.data(),
+                                   seg.shift.empty() ? nullptr : seg.shift.data(), int(seg.act), seg.slope);
+      }
+    } else {
+      if (rows_of(seg.source)) make_source_readable(seg.source);
+    }
+    c0 += n;
+  }
+  // The other segments, at the offsets pack_segments assigns in order.
+  std::vector<std::shared_ptr<XdnaConvRows>> alive;
+  auto segs = pack_segments(value.segments, &alive);
+  std::vector<XdnaPackSegment> keep;
+  for (auto sg : segs) {
+    if (sg.rows) continue;
+    sg.c0 += int(c_off);
+    keep.push_back(sg);
+  }
+  if (!keep.empty()) {
+    xdna_lazy_segments_write_bf16(keep.data(), int(keep.size()), dst, int(B), int(C_total), int(sizes[2]),
+                                  int(sizes[3]));
+  }
+}
+
 void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation) {
   std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
   auto value = allocation->virtual_value;
@@ -997,56 +1054,7 @@ void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation) 
   impl->set_sizes_and_strides(value->sizes, value->strides);
   impl->set_storage_offset(value->storage_offset);
   auto out = at::Tensor(std::move(impl));
-  xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
-  if (const auto& rows = value->rows) {
-    // The unpack the conv skipped.
-    unpack_rows_into(*rows, static_cast<uint16_t*>(out.mutable_data_ptr()), out.sizes());
-  } else {
-    // A segment over rows: unpacked straight into its channels, then its
-    // pointwise in place, so the source keeps its rows for its other readers
-    // (a pool or activation backward reading them directly).
-    auto* dst = static_cast<uint16_t*>(out.mutable_data_ptr());
-    const int64_t B = out.size(0), C = out.size(1), hw = out.size(2) * out.size(3);
-    std::vector<XdnaLazySegment> rest;
-    int64_t c0 = 0;
-    for (const auto& seg : value->segments) {
-      const int64_t n = seg.source.size(1);
-      auto rows = seg.up == 1 ? rows_of(seg.source) : nullptr;
-      if (rows) {
-        for (int64_t nb = 0; nb * 128 < n; ++nb) {
-          xdna_conv3x3w_unpack_output_strips_range_stats_bf16(
-              rows->base + nb * rows->block_stride, dst, int(B), int(out.size(2)), int(out.size(3)),
-              int(rows->strips), int(rows->strip_out), int(std::min<int64_t>(128, n - nb * 128)), int(C),
-              int(c0 + nb * 128), 0, int(rows->rows), nullptr, nullptr, long(rows->row_stride));
-        }
-        if (!seg.scale.empty() || seg.act != XdnaAct::None) {
-          xdna_pointwise_planes_bf16(dst, int(B), int(C), int(c0), int(n), long(hw),
-                                     seg.scale.empty() ? nullptr : seg.scale.data(),
-                                     seg.shift.empty() ? nullptr : seg.shift.data(), int(seg.act), seg.slope);
-        }
-      } else {
-        if (rows_of(seg.source)) make_source_readable(seg.source);
-        rest.push_back(seg);
-      }
-      c0 += n;
-    }
-    if (rest.size() == value->segments.size()) {
-      const auto segs = pack_segments(value->segments);
-      xdna_lazy_segments_write_bf16(segs.data(), int(segs.size()), dst, int(B), int(C),
-                                    int(out.size(2)), int(out.size(3)));
-    } else if (!rest.empty()) {
-      // pack_segments assigns c0 in order: keep the full list's offsets, drop
-      // the rows segments written above.
-      std::vector<std::shared_ptr<XdnaConvRows>> alive;
-      auto segs = pack_segments(value->segments, &alive);
-      std::vector<XdnaPackSegment> keep;
-      for (const auto& sg : segs) {
-        if (!sg.rows) keep.push_back(sg);
-      }
-      xdna_lazy_segments_write_bf16(keep.data(), int(keep.size()), dst, int(B), int(C),
-                                    int(out.size(2)), int(out.size(3)));
-    }
-  }
+  write_virtual_into(*value, static_cast<uint16_t*>(out.mutable_data_ptr()), out.sizes(), out.size(1), 0);
   allocation->virtual_value.reset();
   allocation->coherency = XdnaCoherency::HostDirty;
   g_lazy_materialized.fetch_add(1, std::memory_order_relaxed);
@@ -5614,6 +5622,49 @@ at::Tensor cat_xdna(
   bool fast_cat = out.is_contiguous();
   for (const auto& tensor : tensors) {
     fast_cat = fast_cat && tensor.is_contiguous();
+  }
+  // Flattened lazy NCHW values (x.clone().view(B, -1), as a perceptual loss
+  // concatenates feature maps): each is written straight into its slice of
+  // the output, never into its own storage first.  The slice must start and
+  // the output row must span whole H x W planes of that value.
+  if (fast_cat && ndim == 2 && dim == 1 && dtype == at::ScalarType::BFloat16) {
+    const int64_t total = out.size(1);
+    auto lazy_flat = [&](const at::Tensor& t, int64_t off) -> std::shared_ptr<XdnaVirtualValue> {
+      auto v = virtual_value_of(t);
+      if (!v || v->sizes.size() != 4 || v->sizes[0] != t.size(0) || t.storage_offset() != v->storage_offset ||
+          v->strides != std::vector<int64_t>{v->sizes[1] * v->sizes[2] * v->sizes[3], v->sizes[2] * v->sizes[3],
+                                             v->sizes[3], 1} ||
+          v->dtype != t.dtype()) {
+        return nullptr;
+      }
+      const int64_t hw = v->sizes[2] * v->sizes[3];
+      if (v->sizes[1] * hw != t.size(1) || total % hw != 0 || off % hw != 0) return nullptr;
+      return v;
+    };
+    bool any = false;
+    int64_t off = 0;
+    for (const auto& t : tensors) {
+      any = any || lazy_flat(t, off) != nullptr;
+      off += t.size(1);
+    }
+    if (any) {
+      auto out_cpu = cpu_alias(out);
+      off = 0;
+      for (const auto& t : tensors) {
+        if (auto v = lazy_flat(t, off)) {
+          sync_value_sources(*v);
+          const int64_t hw = v->sizes[2] * v->sizes[3];
+          write_virtual_into(*v, static_cast<uint16_t*>(out_cpu.data_ptr()), v->sizes, total / hw, off / hw);
+          g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          ensure_host_current(t);
+          out_cpu.narrow(1, off, t.size(1)).copy_(cpu_alias(t));
+        }
+        off += t.size(1);
+      }
+      mark_host_dirty(out);
+      return out;
+    }
   }
   if (fast_cat) {
     std::vector<const char*> src;

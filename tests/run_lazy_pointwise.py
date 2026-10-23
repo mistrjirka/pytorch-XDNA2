@@ -480,6 +480,28 @@ for tag in MODES:
         # The deeper res block accumulates more bfp16 weight rounding.
         check(f"{tag}: {name} vs CPU", rel_c < (0.2 if tag in ("res", "dec") else 0.1), f"rel {rel_c:.4f}")
 
+# A perceptual loss's feature cat: flattened clones of lazy values (conv rows,
+# rows + bias + relu, a plain tensor) written straight into the cat.  Equal
+# bytes to writing each clone first; none of the clones is written.
+torch.manual_seed(5)
+xf = torch.randn(4, 64, 16, 16).bfloat16().to("xdna")
+wf = (torch.randn(64, 64, 3, 3) * 0.05).bfloat16().to("xdna")
+bf = (torch.randn(64) * 0.1).bfloat16().to("xdna")
+def feats(write):
+    f1 = F.conv2d(xf, wf, padding=1)
+    f2 = F.relu(F.conv2d(xf, wf, bf, padding=1), inplace=True)
+    f3 = F.max_pool2d(f2, 2)
+    parts = [f.clone() for f in (f1, f2, f3, xf)]
+    if write:
+        for p in parts:
+            p.add_(0)
+    c0 = stats()
+    out = torch.cat([p.view(p.shape[0], -1) for p in parts], 1).cpu()
+    return out, stats()[2] - c0[2]
+got, written = feats(False)
+want, _ = feats(True)
+check("cat of flattened lazy features equals writing them", torch.equal(got, want))
+check("cat of flattened lazy features writes no clone", written == 0, f"materialized {written}")
 ms = xdna_train.mapped_cpu_stats()
 check("vgg: max-pool forward and backward on rows",
       "aten::max_pool2d_with_indices.rows" in ms and "aten::max_pool2d_with_indices_backward.rows" in ms,
