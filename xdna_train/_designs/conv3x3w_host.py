@@ -82,6 +82,37 @@ def pack_weights(w_oihw, chunks, n_block=0):
     return bfp16_encode(atb_shuffle(wk))
 
 
+PROLOGUE_OBJ = K_STEP * N // 8 * 9   # bytes of one B object (k x N/8 bfp16 blocks)
+
+
+def prologue_object(scale, shift, slope, batch, height, width, row0=0):
+    """One 64-channel chunk's prologue parameters (stage 7, conv3x3w --prologue)
+    as the B object the core reads: bf16 scale and fp32 shift per 8-channel
+    block, each block's 8 values repeated for 8 rows (one 64-lane vector),
+    then int32 {wp, (H+2)*wp, m_total, slope as bf16 bits << 16, 1, row0}
+    (row0: first grid row of this dispatch, for a conv run as pieces).  Missing
+    channels (a partial chunk) get scale 0, shift 0, so they stay 0."""
+    wp, m_total, _ = geometry(batch, height, width)
+    sc = np.zeros(K_STEP, np.float32)
+    sh = np.zeros(K_STEP, np.float32)
+    sc[:len(scale)] = scale
+    sh[:len(shift)] = shift
+    o = np.zeros(PROLOGUE_OBJ, np.uint8)
+    o[:1024] = bf16_bits(np.tile(sc.reshape(8, 1, 8), (1, 8, 1)).reshape(-1)).view(np.uint8)
+    o[1024:3072] = np.tile(sh.reshape(8, 1, 8), (1, 8, 1)).reshape(-1).view(np.uint8)
+    slope_bits = int(bf16_bits(np.array([slope], np.float32))[0]) << 16
+    hdr = np.array([wp, (height + 2) * wp, m_total, slope_bits, 1, row0, 0, 0], np.uint32)
+    o[3072:3104] = hdr.view(np.uint8)
+    return o
+
+
+def with_prologue(b, chunks, objects):
+    """B of pack_weights -> the --prologue B: objects[c] before chunk c's 9 taps."""
+    per = 9 * PROLOGUE_OBJ
+    return np.concatenate([np.concatenate([objects[c], b[c * per:(c + 1) * per]])
+                           for c in range(chunks)])
+
+
 def unpack_output(c_bits, batch, height, width, cout):
     """[groups*2048][128] bf16 bits -> NCHW float32 (valid pixels/channels)."""
     wp, m_total, _ = geometry(batch, height, width)

@@ -276,8 +276,14 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
   convs. BatchNorm backward there sums in double, so a value can differ from eager by one bf16 step.
 - Gradients that the host computes in that layout go to NPU buffers the next NPU 3x3 conv and its weight
   gradient read directly, with no pack (single-strip images, channels a multiple of 64).
+- An NPU 3x3 conv whose input is another NPU conv's output (or a BatchNorm / activation of it) applies the
+  per-channel `act(x * scale + shift)` on the NPU and reads that output directly, with no host pack (single-strip
+  images, input channels a multiple of 64 and at most 128, conv not using an NPU weight gradient). The NPU
+  rounds the BatchNorm scale to bf16 and skips the rounding between BatchNorm and activation, so these convs
+  are within one bf16 step of the eager path, not bit-equal.
 - `XDNA_LAZY_POINTWISE=0` computes these ops eagerly. `XDNA_LAZY_CONV_ROWS=0` keeps the lazy values but
-  unpacks every conv output. `XDNA_CONV_DIRECT_INPUT=0` packs every conv input.
+  unpacks every conv output. `XDNA_CONV_DIRECT_INPUT=0` packs every conv input. `XDNA_CONV_PROLOGUE=0`
+  packs the inputs that the NPU would transform itself.
 - Writing the input of a lazy value without reading it first (e.g. an `out=` op on a BatchNorm output that a
   LeakyReLU already used) raises an error instead of returning stale data.
 - `xdna_train.allocator_stats()` counts `lazy_created`, `lazy_consumed` (applied by a consumer),

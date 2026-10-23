@@ -113,8 +113,8 @@ the CPU. Measure your own workload after compilation and warmup.
 - BF16 BatchNorm (training), LeakyReLU, ReLU, residual adds, channel concatenation and 2x nearest
   upsampling are computed lazily: the next NPU convolution applies them while it reads its input, and
   NPU convolution outputs stay in the NPU layout between operations. Results match the eager XDNA
-  path, except BatchNorm backward (within one BF16 step). `XDNA_LAZY_POINTWISE=0`,
-  `XDNA_LAZY_CONV_ROWS=0` and `XDNA_CONV_DIRECT_INPUT=0` turn these stages off; see
+  path, except BatchNorm backward and an NPU convolution that applies a BatchNorm itself (within one BF16 step). `XDNA_LAZY_POINTWISE=0`,
+  `XDNA_LAZY_CONV_ROWS=0`, `XDNA_CONV_DIRECT_INPUT=0` and `XDNA_CONV_PROLOGUE=0` turn these stages off; see
   [lazy pointwise values](docs/usage.md#lazy-pointwise-values).
 - Concurrent NPU processes can exhaust hardware contexts and fail to initialize.
 - Import installs allocator and optimizer hooks and changes backward threading

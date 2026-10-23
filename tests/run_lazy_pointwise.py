@@ -15,6 +15,10 @@ os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
 os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
+# The host stages are bit-exact with eager XDNA; the NPU prologue (stage 7)
+# rounds the BatchNorm scale and the LeakyReLU slope to bf16, so it is only
+# within one bf16 step (tests/run_conv_prologue.py checks that).
+os.environ.setdefault("XDNA_CONV_PROLOGUE", "0")
 
 import torch
 import torch.nn.functional as F

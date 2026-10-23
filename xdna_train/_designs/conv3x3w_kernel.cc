@@ -138,6 +138,123 @@ void matmul_window(const bfloat16 *__restrict pWin,
 }
 #endif
 
+
+#ifdef PROLOGUE_ONLY
+#ifndef WIN_R
+#error "WIN_R (window rows) must be defined"
+#endif
+// Stage 7 prologue: the window of one 64-channel chunk becomes
+// act(x * scale + shift) in place before its 9 taps, then the padding rows
+// are zeroed again (affine(0) = shift).  The parameters arrive as an extra
+// object of the B stream (the core has only two input DMA channels), laid out
+// by the host for the vector code (AIE has no scalar float unit, so the core
+// converts nothing itself): per 8-channel block i, bf16 scale[64] at
+// i*64 elements and float shift[64] at byte 1024 + i*256, each its 8 channels
+// repeated for 8 rows; int32 hdr[8] at byte 3072 = {wp, image rows (H+2)*wp,
+// m_total, slope bits, enable, row0}.  A row's place in the padded grid
+// follows from the dispatch's first grid row (row0: a conv split into pieces
+// runs each as its own dispatch over the same stream), the core's first row
+// (rtp[RTP_CORE]) and the group number, which `state` counts (state[0]
+// group, state[1] chunk within the group).
+#ifdef PROLOGUE_BEGIN
+void prologue_begin(int32_t *__restrict state) {
+  state[0] = 0;
+  state[1] = 0;
+}
+#else
+// 4 row bits -> 32 lane bits (8 lanes per row).
+static constexpr uint32_t kSpread4[16] = {
+    0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu, 0x00FF0000u, 0x00FF00FFu,
+    0x00FFFF00u, 0x00FFFFFFu, 0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FFFFu,
+    0xFFFF0000u, 0xFFFF00FFu, 0xFFFFFF00u, 0xFFFFFFFFu};
+
+void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
+                     const int32_t *__restrict rtp, int32_t *__restrict state) {
+  const char *__restrict base = reinterpret_cast<const char *>(pS);
+  const bfloat16 *__restrict scb = reinterpret_cast<const bfloat16 *>(base);
+  const float *__restrict shb = reinterpret_cast<const float *>(base + 1024);
+  const int32_t *__restrict hdr = reinterpret_cast<const int32_t *>(base + 3072);
+  const int32_t group = state[0];
+  if (++state[1] == rtp[1]) {
+    state[1] = 0;
+    state[0] = group + 1;
+  }
+  if (hdr[4] == 0) return;
+  // Padding rows of this window as a bitmap.  They come in runs (a whole
+  // top/bottom image row, or one border column), so jump from run to run.
+  uint32_t pad[(WIN_R + 31) / 32 + 1] = {};
+  {
+    const int32_t wp = hdr[0], ip = hdr[1], m_total = hdr[2], hp = ip / wp;
+    int32_t q = hdr[5] + group * GROUP_OUT + rtp[RTP_CORE];
+    const int32_t t = q % ip;
+    int32_t y = t / wp, x = t - (t / wp) * wp;
+    int r = 0;
+    while (r < WIN_R) {
+      int run;
+      if (q >= m_total) {
+        run = WIN_R - r;
+      } else if (y == 0 || y == hp - 1) {
+        run = wp - x;
+      } else if (x == 0 || x == wp - 1) {
+        run = 1;
+      } else {
+        const int skip = wp - 1 - x;
+        r += skip;
+        q += skip;
+        x = wp - 1;
+        continue;
+      }
+      if (run > WIN_R - r) run = WIN_R - r;
+      for (int k = r; k < r + run; ++k) pad[k >> 5] |= 1u << (k & 31);
+      r += run;
+      q += run;
+      x += run;
+      if (x >= wp) {
+        x -= wp;
+        if (++y == hp) y = 0;
+      }
+    }
+  }
+  const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
+  // slope as bf16 bits: the upper half of the float (host rounds it).
+  const uint16_t slope16 = static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
+  bfloat16 slope;
+  __builtin_memcpy(&slope, &slope16, 2);
+  constexpr int full = WIN_R / 8 * 8;
+  const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
+  for (int i = 0; i < 8; ++i) {
+    const aie::vector<bfloat16, 64> vsc = aie::load_v<64>(scb + i * 64);
+    const aie::vector<float, 64> vsh = aie::load_v<64>(shb + i * 64);
+    bfloat16 *__restrict p = win + i * WIN_R * 8;
+    AIE_PREPARE_FOR_PIPELINING
+    for (int r = 0; r < full; r += 8) {
+      const auto x = aie::load_unaligned_v<64>(p + r * 8, 8);
+      aie::accum<accfloat, 64> acc;
+      acc.from_vector(vsh);
+      acc = aie::mac(acc, x, vsc);
+      const auto y = acc.template to_vector<bfloat16>();
+      const auto a = aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
+      const uint32_t bits = (pad[r >> 5] >> (r & 31)) & 0xFFu;
+      const auto m = aie::mask<64>::from_uint32(kSpread4[bits & 15], kSpread4[bits >> 4]);
+      aie::store_unaligned_v(p + r * 8, aie::select(a, zeros, m), 8);
+    }
+    for (int r = full; r < WIN_R; r += 2) {
+      const auto x = aie::load_unaligned_v<16>(p + r * 8, 8);
+      aie::accum<accfloat, 16> acc;
+      acc.from_vector(vsh.template extract<16>(0));
+      acc = aie::mac(acc, x, vsc.template extract<16>(0));
+      const auto y = acc.template to_vector<bfloat16>();
+      const auto a = aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
+      const uint32_t bits = (pad[r >> 5] >> (r & 31)) & 0x3u;
+      const auto m = aie::mask<16>::from_uint32(kSpread4[bits] & 0xFFFFu);
+      aie::store_unaligned_v(p + r * 8, aie::select(a, zeros.template extract<16>(0), m), 8);
+    }
+  }
+  aie::set_rounding(saved_rounding);
+}
+#endif
+#endif
+
 #ifdef ZERO_ONLY
 void zero_kernel_bf16(bfloat16 *__restrict c) {
   zero_vectorized<bfloat16, DIM_M, DIM_N>(c);
