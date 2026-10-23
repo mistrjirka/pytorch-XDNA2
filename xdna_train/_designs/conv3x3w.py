@@ -2,8 +2,15 @@
 
 One core program serves every shape up to the family limits; a shape only
 changes the instruction stream.  Each dispatch writes, per core, a runtime
-parameter block [groups, channel_chunks, 9 tap row offsets] and releases a
+parameter block [groups, chunks per tap class, tap row offsets] and releases a
 barrier, so switching layers costs no hardware-context switch.
+
+Tap classes: the input chunks arrive grouped by class, and every chunk of
+class c is read with TAPS[c] taps.  Class 0 is the dense 3x3.  Classes 1-4 run
+a stride-2 conv as a stride-1 conv on the half grid: the input is split into
+its four 2x2 phases (space to depth), and phase (a, b) only meets 1, 2, 2 or 4
+of the half-grid taps, so no zero tap is computed (9 taps per input channel,
+as the stride-2 conv itself).
 
 Data flow (bf16 activations x bfp16ebs8 weights -> bf16, BF16 running sum):
   * Output rows are padded-grid pixels: row p of image b is the window whose
@@ -67,11 +74,18 @@ MAX_WIDTH = 64
 WIN_ROWS = M_CORE + 2 * (MAX_WIDTH + 2) + 2
 GROUP_OUT_ROWS = M_CORE * ROWS * COLS
 GROUP_ROWS = GROUP_OUT_ROWS + WIN_ROWS - M_CORE
-RTP_LEN = 16
+RTP_LEN = 32
+# Tap classes: every input chunk of class c is read with TAPS[c] taps (their
+# row offsets in the RTP).  Class 0 is the dense 3x3; classes 1-4 are the four
+# input phases of a stride-2 conv run on the half grid (1, 2, 2, 4 taps).
+TAPS = (9, 1, 2, 2, 4)
+RTP_COUNTS = 1                      # rtp[1 + c]: chunks of class c
+RTP_OFFS = [6 + sum(TAPS[:c]) for c in range(len(TAPS))]  # rtp[RTP_OFFS[c] + t]
 
 
-def stream_key(groups, wp, chunks, in_cin=0):
-    return f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
+def stream_key(groups, wp, chunks, in_cin=0, classes=""):
+    return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
+            + (f"_t{classes.replace(',', '-')}" if classes else ""))
 
 
 def default_aie_kernels():
@@ -97,15 +111,19 @@ def conv3x3w(
     wp: CompileTime[int] = 38,
     chunks: CompileTime[int] = 4,
     aie_kernels: CompileTime[str] = "",
-    debug_static: CompileTime[int] = 0,
     b_l1_depth: CompileTime[int] = 2,
     slots: CompileTime[int] = 2,
     in_cin: CompileTime[int] = 0,
+    classes: CompileTime[str] = "",
 ):
+    # classes "n0,n1,n2,n3,n4": chunks per tap class (default all dense); tap
+    # offsets of the stride-2 classes come from wp of the half grid.
+    counts = [int(v) for v in classes.split(",")] if classes else [chunks, 0, 0, 0, 0]
+    assert len(counts) == len(TAPS) and sum(counts) == chunks
     assert 3 <= wp <= MAX_WIDTH + 2 and groups >= 1 and chunks >= 1
     r, s, t = 8, 8, 8
     k = K_STEP
-    K = 9 * k * chunks
+    K = k * sum(n * t for n, t in zip(counts, TAPS))
 
     A_l2_ty = np.ndarray[(ROWS * WIN_ROWS, k), np.dtype[bfloat16]]
     A_l1_ty = np.ndarray[(WIN_ROWS, k), np.dtype[bfloat16]]
@@ -159,16 +177,9 @@ def conv3x3w(
 
     def core_fn(in_a, in_b, out_c, zero, matmul, rtp, barrier):
         barrier.wait_for_value(1)
-        # debug_static: 1 = all static, 2 = static offsets, 3 = static loops
-        if debug_static in (1, 3):
-            n_groups, n_chunks = groups, chunks
-        else:
-            n_groups = rtp[0]
-            n_chunks = rtp[1]
-        if debug_static in (1, 2):
-            offs = [dy * wp + dx for dy in range(3) for dx in range(3)]
-        else:
-            offs = [rtp[2 + i] for i in range(9)]
+        n_groups = rtp[0]
+        n_class = [rtp[RTP_COUNTS + c] for c in range(len(TAPS))]
+        offs = [[rtp[RTP_OFFS[c] + t] for t in range(TAPS[c])] for c in range(len(TAPS))]
         # wait_for_value is an acquire-equal and leaves the lock at 1; move it
         # to 2 so the next dispatch blocks until its own set_barrier(1).
         # Releasing here, after the parameters are in registers, rather than
@@ -177,13 +188,14 @@ def conv3x3w(
         for _ in range_(n_groups):
             elem_out = out_c.acquire(1)
             zero(elem_out)
-            for _ in range_(n_chunks):
-                win = in_a.acquire(1)
-                for tap in range(9):
-                    eb = in_b.acquire(1)
-                    matmul(win, eb, elem_out, offs[tap])
-                    in_b.release(1)
-                in_a.release(1)
+            for c in range(len(TAPS)):
+                for _ in range_(n_class[c]):
+                    win = in_a.acquire(1)
+                    for tap in range(TAPS[c]):
+                        eb = in_b.acquire(1)
+                        matmul(win, eb, elem_out, offs[c][tap])
+                        in_b.release(1)
+                    in_a.release(1)
             out_c.release(1)
 
     workers = Worker.grid(ROWS, COLS, lambda row, col: Worker(
@@ -220,7 +232,10 @@ def conv3x3w(
         return TensorAccessPattern((x_elems,), base, [chunks, ROWS, WIN_ROWS, k],
                                    [GROUP_ROWS * k, M_CORE * k, k, 1])
 
-    params = [groups, chunks] + [dy * wp + dx for dy in range(3) for dx in range(3)]
+    half = [(1, 1)], [(1, 0), (1, 1)], [(0, 1), (1, 1)], [(0, 0), (0, 1), (1, 0), (1, 1)]
+    taps = [[(dy, dx) for dy in range(3) for dx in range(3)]] + list(half)
+    params = [groups] + counts + [ty * wp + tx for tl in taps for ty, tx in tl]
+    assert len(params) <= RTP_LEN
 
     def write_params(*bufs):
         for buf in bufs:
@@ -265,21 +280,20 @@ def conv3x3w(
     return Program(iron.get_current_device(), rt).resolve_program()
 
 
-def build(out_dir, groups, wp, chunks, aie_kernels=None, debug_static=0, b_l1_depth=2,
-          slots=2, keep_prj=False, in_cin=0):
+def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
+          slots=2, keep_prj=False, in_cin=0, classes=""):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    key = stream_key(groups, wp, chunks, in_cin)
+    key = stream_key(groups, wp, chunks, in_cin, classes)
     aie_kernels = aie_kernels or default_aie_kernels()
     tmp_x = out / f".{key}.xclbin.tmp"
     tmp_i = out / f".{key}.bin.tmp"
     from aie.iron.device import from_name
     from aie.utils.hostruntime import set_current_device
     set_current_device(from_name("npu2", n_cols=None))
-    conv3x3w.specialize(groups=groups, wp=wp, chunks=chunks,
-                        aie_kernels=aie_kernels, debug_static=debug_static,
-                        b_l1_depth=b_l1_depth, slots=slots, in_cin=in_cin).compile(xclbin_path=str(tmp_x),
-                                                         inst_path=str(tmp_i))
+    conv3x3w.specialize(groups=groups, wp=wp, chunks=chunks, aie_kernels=aie_kernels,
+                        b_l1_depth=b_l1_depth, slots=slots, in_cin=in_cin,
+                        classes=classes).compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
     shared = out / "conv3x3w.xclbin"
     if not shared.exists():
         tmp_x.replace(shared)
@@ -302,15 +316,15 @@ def main():
     ap.add_argument("--chunks", type=int, required=True)
     ap.add_argument("--aie-kernels", default=None)
     ap.add_argument("--keep-prj", action="store_true")
-    ap.add_argument("--debug-static", type=int, default=0)
     ap.add_argument("--b-l1-depth", type=int, default=2)
     ap.add_argument("--slots", type=int, default=2)
     ap.add_argument("--in-cin", type=int, default=0)
+    ap.add_argument("--classes", default="")
     a = ap.parse_args()
     if a.groups is None:
         a.wp, _, a.groups = geometry(a.batch, a.height, a.width)
-    print(build(a.out, a.groups, a.wp, a.chunks, a.aie_kernels, a.debug_static,
-                a.b_l1_depth, a.slots, a.keep_prj, a.in_cin))
+    print(build(a.out, a.groups, a.wp, a.chunks, a.aie_kernels,
+                a.b_l1_depth, a.slots, a.keep_prj, a.in_cin, a.classes))
 
 
 if __name__ == "__main__":

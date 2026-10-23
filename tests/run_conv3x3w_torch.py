@@ -158,6 +158,49 @@ def weight_cache_test(dev):
     return good
 
 
+def stride2_test(dev):
+    """Stride 2 on the NPU (four 2x2 phases): forward with tap classes, dX as a
+    stride-1 conv of dY and dW from the phase conv's dW, for a plain input, a
+    lazy LeakyReLU input and an input still in conv rows, against fp32."""
+    good = True
+    torch.manual_seed(3)
+    for B, Cin, H, W, Cout, source in [(4, 64, 64, 64, 128, "plain"), (4, 128, 32, 32, 128, "plain"),
+                                       (2, 64, 20, 36, 64, "plain"), (4, 128, 32, 32, 128, "leaky"),
+                                       (4, 64, 64, 64, 128, "rows")]:
+        x = torch.randn(B, Cin, H, W).bfloat16()
+        w = (torch.randn(Cout, Cin, 3, 3) * (2.0 / (9 * Cin)) ** 0.5).bfloat16()
+        w0 = (torch.randn(Cin, Cin, 3, 3) * (2.0 / (9 * Cin)) ** 0.5).bfloat16()
+        xd.reset_mapped_cpu_stats()
+        xd_ = x.to(dev).requires_grad_()
+        if source == "leaky":
+            xin = F.leaky_relu(xd_, 0.2)
+        elif source == "rows":
+            xin = F.conv2d(xd_, w0.to(dev), padding=1)
+        else:
+            xin = xd_
+        wd = w.to(dev).requires_grad_()
+        y = F.conv2d(xin, wd, stride=2, padding=1)
+        ran = xd.mapped_cpu_stats().get("npu_conv3x3w.fwd.run", {}).get("calls", 0) > (source == "rows")
+        dy = torch.randn(y.shape).bfloat16()
+        xin_r = xin.detach().cpu().float().requires_grad_()
+        w_r = w.float().requires_grad_()
+        ref = F.conv2d(xin_r, w_r, stride=2, padding=1)
+        ref.backward(dy.float())
+        e = rel(y.detach().cpu(), ref.detach())
+        gin, gw = torch.autograd.grad(y, (xin, wd), dy.to(dev))
+        e_dw = rel(gw.cpu(), w_r.grad)  # the deferred dW runs on this read
+        st = xd.mapped_cpu_stats()
+        ran_dx = "aten::convolution_backward.stride2_dx" in st
+        ran_dw = "npu_conv3x3w.dw.run" in st
+        e_dx = rel(gin.cpu(), xin_r.grad)
+        ok = ran and ran_dx and ran_dw and e < 0.02 and e_dx < 0.02 and e_dw < 0.02
+        good &= ok
+        print(f"stride2 B{B} Cin{Cin} {H}x{W} Cout{Cout} {source}: fwd {100 * e:.2f}% dx {100 * e_dx:.2f}% "
+              f"dw {100 * e_dw:.2f}% npu fwd={ran} dx={ran_dx} dw={ran_dw} {'OK' if ok else 'FAIL'}",
+              flush=True)
+    return good
+
+
 def main():
     dev = torch.device("xdna")
     torch.manual_seed(0)
@@ -190,6 +233,7 @@ def main():
         print(f"B{B} Cin{Cin} {H}x{W} Cout{Cout} bias={use_bias}: fwd {100*e_y:.2f}% "
               f"dx {100*e_dx:.2f}% dw {100*e_dw:.2f}% npu fwd={ran_fwd} dx={ran_dx} dw={ran_dw} {'OK' if good else 'FAIL'}",
               flush=True)
+    ok &= stride2_test(dev)
     ok &= weight_cache_test(dev)
     print("ALL OK" if ok else "FAILED")
     sys.exit(0 if ok else 1)

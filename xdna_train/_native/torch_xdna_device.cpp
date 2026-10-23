@@ -794,7 +794,7 @@ std::vector<XdnaPackSegment> pack_segments(
   for (const auto& seg : segments) {
     const int channels = int(seg.source.size(1));
     XdnaPackSegment ps{static_cast<const uint16_t*>(seg.source.const_data_ptr()), c0, channels,
-                       int(seg.up), seg.scale.empty() ? nullptr : seg.scale.data(),
+                       int(seg.up), 1, 0, 0, seg.scale.empty() ? nullptr : seg.scale.data(),
                        seg.shift.empty() ? nullptr : seg.shift.data(), int(seg.act), seg.slope,
                        nullptr, 0, 0, 0, 0, 0};
     if (auto rows = rows_of(seg.source)) {
@@ -2440,8 +2440,42 @@ struct Conv3x3wPlan {
   int64_t strips = 1, strip_out = 0, grid_w = 0;       // width tiling (see conv3x3w_strips)
   int64_t groups = 0, wp = 0, chunks = 0;              // of the (virtual) padded grid
   int64_t in_rs = 0;  // > 0: reads its input directly from rows (conv_direct_input)
+  // Stride 2 (forward only): run as a stride-1 conv on the half grid (h, w
+  // are the output size) over the input's four 2x2 phases, chunks = 4 cin /
+  // 64, each phase in its tap class (conv3x3w.TAPS: 9 taps per input channel).
+  bool stride2 = false;
   std::string key;
+  // 64-row blocks of K (the weight operand) per output block.
+  int64_t k_blocks() const { return stride2 ? 9 * chunks / 4 : 9 * chunks; }
+  // Channels of the packed value (all four phases for stride 2).
+  int64_t pack_channels() const { return stride2 ? 4 * cin : cin; }
 };
+
+// Stride-2 phases in tap-class order (classes 1-4) with their half-grid taps
+// (ty, tx), as conv3x3w.py lists them.  Phase (a, b) at half-grid tap t reads
+// kernel index kStride2Kernel[a][t] (dy for rows, dx for columns): a 0 only
+// meets t 1 (dy 1); a 1 meets t 0 (dy 0) and t 1 (dy 2).
+constexpr int kStride2Phases[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+const std::vector<std::pair<int, int>> kStride2Taps[4] = {
+    {{1, 1}}, {{1, 0}, {1, 1}}, {{0, 1}, {1, 1}}, {{0, 0}, {0, 1}, {1, 0}, {1, 1}}};
+constexpr int kStride2Kernel[2][2] = {{-1, 1}, {0, 2}};
+
+// The pack segments of a value -> those of its four 2x2 phases (space to
+// depth, phase ph at channels [ph * cin, +cin)), as a stride-2 conv packs it.
+std::vector<XdnaPackSegment> stride2_phases(const std::vector<XdnaPackSegment>& segs,
+                                            int64_t cin) {
+  std::vector<XdnaPackSegment> phased;
+  for (int ph = 0; ph < 4; ++ph) {
+    for (auto sg : segs) {
+      sg.c0 += ph * int(cin);
+      sg.down = 2;
+      sg.pa = kStride2Phases[ph][0];
+      sg.pb = kStride2Phases[ph][1];
+      phased.push_back(sg);
+    }
+  }
+  return phased;
+}
 
 // Stage 6: the rows of x when the conv can read them as its input directly
 // (a host-written rows tensor in an NPU buffer, XdnaConvRows::npu), else null.
@@ -2547,9 +2581,9 @@ struct XdnaConv3x3wRuntime {
     static const double host_gbs = env_double("XDNA_CONV3X3W_HOST_GBS", 20.0);
     static const double cpu_gmacs = env_double("XDNA_CONV3X3W_CPU_GMACS", 0.9);
     const double padded_macs = double(p.groups * kGroupOutRows) *
-        double(p.chunks * kKStep) * double(ceil_div(p.cout, kN) * kN) * 9.0;
+        double(p.k_blocks() * kKStep) * double(ceil_div(p.cout, kN) * kN);
     const double io_bytes =
-        2.0 * double(p.batch) * (double(p.cin) + double(p.cout)) * p.h * p.w;  // real tensors
+        2.0 * double(p.batch) * (double(p.pack_channels()) + double(p.cout)) * p.h * p.w;  // real tensors
     const double npu_ms =
         overhead_ms + padded_macs / (npu_gmacs * 1e9) + io_bytes / (host_gbs * 1e6);
     const double cpu_ms = double(real_macs) / (cpu_gmacs * 1e9);
@@ -2575,7 +2609,8 @@ struct XdnaConv3x3wRuntime {
         weight.scalar_type() != at::ScalarType::BFloat16 ||
         x.dim() != 4 || weight.dim() != 4 ||
         weight.size(2) != 3 || weight.size(3) != 3 ||
-        stride.size() != 2 || stride[0] != 1 || stride[1] != 1 ||
+        stride.size() != 2 || stride[0] != stride[1] ||
+        !(stride[0] == 1 || (stride[0] == 2 && !for_dx)) ||
         padding.size() != 2 || padding[0] != 1 || padding[1] != 1 ||
         dilation.size() != 2 || dilation[0] != 1 || dilation[1] != 1 ||
         transposed ||
@@ -2588,11 +2623,19 @@ struct XdnaConv3x3wRuntime {
     p.batch = x.size(0);
     p.cin = for_dx ? weight.size(0) : weight.size(1);
     p.cout = for_dx ? weight.size(1) : weight.size(0);
+    p.stride2 = stride[0] == 2;
     p.h = x.size(2);
     p.w = x.size(3);
     if (x.size(1) != p.cin || p.batch < 1 || p.h < 1 || p.w < 1 ||
         p.cin < 1 || p.cout < 1) {
       return std::nullopt;
+    }
+    if (p.stride2) {
+      // Whole 64-channel chunks per phase, and even sizes (then the output is
+      // exactly the half grid).
+      if (p.cin % kKStep != 0 || p.h % 2 != 0 || p.w % 2 != 0) return std::nullopt;
+      p.h /= 2;
+      p.w /= 2;
     }
     const int64_t real_macs = p.batch * p.h * p.w * p.cin * p.cout * 9;
     if (real_macs < min_macs) return std::nullopt;
@@ -2600,23 +2643,32 @@ struct XdnaConv3x3wRuntime {
     p.strips = tiles.s; p.strip_out = tiles.so; p.grid_w = tiles.wg;
     p.wp = p.grid_w + 2;
     p.groups = ceil_div(p.batch * p.strips * (p.h + 2) * p.wp, kGroupOutRows);
-    p.chunks = ceil_div(p.cin, kKStep);
+    p.chunks = ceil_div(p.pack_channels(), kKStep);
     if (!cost_model_prefers_npu(p, real_macs)) return std::nullopt;
     if (p.groups > kMaxGroups) return std::nullopt;
-    if (auto direct = conv_direct_input(x)) p.in_rs = direct->row_stride;
+    if (auto direct = p.stride2 ? nullptr : conv_direct_input(x)) p.in_rs = direct->row_stride;
     p.key = plan_key(p);
     return p;
   }
 
+  // Chunks per tap class (conv3x3w --classes), "" for the dense conv.
+  static std::string classes_of(const Conv3x3wPlan& p, char sep) {
+    if (!p.stride2) return "";
+    const std::string n = std::to_string(p.chunks / 4);
+    return "0" + std::string(1, sep) + n + sep + n + sep + n + sep + n;
+  }
+
   static std::string plan_key(const Conv3x3wPlan& p) {
     return "g" + std::to_string(p.groups) + "_w" + std::to_string(p.wp) +
-        "_c" + std::to_string(p.chunks) + (p.in_rs ? "_i" + std::to_string(p.in_rs) : "");
+        "_c" + std::to_string(p.chunks) + (p.in_rs ? "_i" + std::to_string(p.in_rs) : "") +
+        (p.stride2 ? "_t" + classes_of(p, '-') : "");
   }
 
   static std::string build_args(const Conv3x3wPlan& p) {
     return "--groups " + std::to_string(p.groups) + " --wp " + std::to_string(p.wp) +
         " --chunks " + std::to_string(p.chunks) +
-        (p.in_rs ? " --in-cin " + std::to_string(p.in_rs) : "");
+        (p.in_rs ? " --in-cin " + std::to_string(p.in_rs) : "") +
+        (p.stride2 ? " --classes " + classes_of(p, ',') : "");
   }
 
   // The stream for p if it is ready, else nullptr (and a build is queued,
@@ -2804,7 +2856,8 @@ struct XdnaConv3x3wRuntime {
     const auto direct = p.in_rs ? conv_direct_input(x) : nullptr;
     TORCH_CHECK(!p.in_rs || (direct && direct->row_stride == p.in_rs),
                 "XDNA conv3x3w: direct input changed after planning");
-    const auto x_in = direct ? ConvPackInput{} : conv_pack_input(x);
+    auto x_in = direct ? ConvPackInput{} : conv_pack_input(x);
+    if (p.stride2) x_in.segs = stride2_phases(x_in.segs, p.cin);
     auto out = empty_memory_format(
         {c10::SymInt(p.batch), c10::SymInt(p.cout), c10::SymInt(p.h), c10::SymInt(p.w)},
         at::ScalarType::BFloat16, at::Layout::Strided, c10::Device(kXdnaType, 0),
@@ -2821,7 +2874,7 @@ struct XdnaConv3x3wRuntime {
       stats->sumsq.assign(p.cout, 0.0);
       stats->count = double(p.batch) * double(p.h) * double(p.w);
     }
-    const size_t b_bytes = static_cast<size_t>(p.chunks * 9 * kKStep * kN / 8 * 9);
+    const size_t b_bytes = static_cast<size_t>(p.k_blocks() * kKStep * kN / 8 * 9);
     const int64_t n_blocks = ceil_div(p.cout, kN);
     // Stage 4: the output stays in the NPU's rows (every block kept) and is
     // unpacked only if something reads it as NCHW; the next conv packs from
@@ -2873,7 +2926,7 @@ struct XdnaConv3x3wRuntime {
       xdna_conv3x3w_pack_segments_bf16(
           x_in.segs.data(), int(x_in.segs.size()),
           static_cast<uint16_t*>(xin->ptr) + pc.g0 * in_group / 2,
-          int(p.batch), int(p.cin), int(p.h), int(p.w), int(p.strips), int(p.strip_out), 0,
+          int(p.batch), int(p.pack_channels()), int(p.h), int(p.w), int(p.strips), int(p.strip_out), 0,
           int(p.chunks), int(pc.g0), int(pc.ng));
       const double ts = now_ms();
       TORCH_CHECK(shim_bo_sync_to_device(xin->sub(pc.g0 * in_group, pc.ng * in_group)) == 0,
@@ -2898,7 +2951,22 @@ struct XdnaConv3x3wRuntime {
         w_cpu = w.is_contiguous() ? w : w.contiguous();
       }
       const auto* wp = static_cast<const uint16_t*>(w_cpu->const_data_ptr());
-      if (for_dx) {
+      if (p.stride2) {
+        // K in tap-class order: phase, its 64-channel chunks, its taps.
+        std::vector<int> c0, tap;
+        for (int ph = 0; ph < 4; ++ph) {
+          const int a = kStride2Phases[ph][0], b = kStride2Phases[ph][1];
+          for (int64_t ch = 0; ch < p.cin / kKStep; ++ch) {
+            for (const auto& [ty, tx] : kStride2Taps[ph]) {
+              c0.push_back(int(ch * kKStep));
+              tap.push_back(kStride2Kernel[a][ty] * 3 + kStride2Kernel[b][tx]);
+            }
+          }
+        }
+        xdna_conv3x3w_pack_weights_plan_bfp16(
+            wp, static_cast<uint8_t*>(slot.ptr), int(p.cout), int(p.cin), int(c0.size()),
+            c0.data(), tap.data(), int(nb));
+      } else if (for_dx) {
         xdna_conv3x3w_pack_weights_dx_bfp16(
             wp, static_cast<uint8_t*>(slot.ptr),
             int(p.cin), int(p.cout), int(p.chunks), int(nb));
@@ -3066,6 +3134,13 @@ struct Conv3x3wDwPlan {
   int64_t strips = 1, strip_out = 0, grid_w = 0;
   int64_t groups = 0, wp = 0, chunks = 0, cochunks = 0;
   int64_t x_rs = 0, d_rs = 0;  // > 0: that operand is read directly from rows
+  // Stride 2: the dW of the stride-1 conv the forward ran (X = the input's four
+  // 2x2 phases, cin = 4 real_cin, h and w the output size).  Only the taps each
+  // phase meets are real weights; compute() picks them out.
+  // TODO: the other 3 of 4 dW' entries are computed and dropped.  Upgrade: tap
+  // classes in the dW kernel; revisit if stride-2 dW shows in the NPU time.
+  bool stride2 = false;
+  int64_t real_cin = 0;
   std::string buf_key;
   std::vector<std::pair<std::string, std::string>> passes;  // key, build args
 };
@@ -3104,7 +3179,7 @@ struct XdnaConv3x3wDwRuntime {
         weight.scalar_type() != at::ScalarType::BFloat16 ||
         input.dim() != 4 || grad_output.dim() != 4 || weight.dim() != 4 ||
         weight.size(2) != 3 || weight.size(3) != 3 ||
-        stride.size() != 2 || stride[0] != 1 || stride[1] != 1 ||
+        stride.size() != 2 || stride[0] != stride[1] || (stride[0] != 1 && stride[0] != 2) ||
         padding.size() != 2 || padding[0] != 1 || padding[1] != 1 ||
         dilation.size() != 2 || dilation[0] != 1 || dilation[1] != 1 ||
         transposed || output_padding.size() != 2 ||
@@ -3113,17 +3188,25 @@ struct XdnaConv3x3wDwRuntime {
     }
     Conv3x3wDwPlan p;
     p.batch = input.size(0);
-    p.cin = input.size(1);
+    p.cin = p.real_cin = input.size(1);
     p.h = input.size(2);
     p.w = input.size(3);
     p.cout = grad_output.size(1);
-    if (weight.size(0) != p.cout || weight.size(1) != p.cin ||
+    p.stride2 = stride[0] == 2;
+    if (p.stride2) {
+      // As the stride-2 forward plan: whole chunks per phase, even sizes.
+      if (p.cin % kKStep != 0 || p.h % 2 != 0 || p.w % 2 != 0) return std::nullopt;
+      p.h /= 2;
+      p.w /= 2;
+      p.cin *= 4;
+    }
+    if (weight.size(0) != p.cout || weight.size(1) != p.real_cin ||
         grad_output.size(0) != p.batch || grad_output.size(2) != p.h ||
         grad_output.size(3) != p.w || p.batch < 1 || p.h < 1 ||
         p.w < 1) {
       return std::nullopt;
     }
-    if (p.batch * p.h * p.w * p.cin * p.cout * 9 < min_macs) return std::nullopt;
+    if (p.batch * p.h * p.w * p.real_cin * p.cout * 9 < min_macs) return std::nullopt;
     const auto tiles = conv3x3w_strips(p.w);
     p.strips = tiles.s; p.strip_out = tiles.so; p.grid_w = tiles.wg;
     p.wp = p.grid_w + 2;
@@ -3138,7 +3221,7 @@ struct XdnaConv3x3wDwRuntime {
     p.buf_key = base;
     // Stage 6: operands still in directly readable rows are read there (the
     // forward or dX conv read them the same way and packed nothing).
-    if (auto r = conv_direct_input(input)) p.x_rs = r->row_stride;
+    if (auto r = p.stride2 ? nullptr : conv_direct_input(input)) p.x_rs = r->row_stride;
     if (auto r = conv_direct_input(grad_output)) p.d_rs = r->row_stride;
     const std::string direct_key = (p.x_rs ? "_xr" + std::to_string(p.x_rs) : "") +
         (p.d_rs ? "_dr" + std::to_string(p.d_rs) : "");
@@ -3196,6 +3279,7 @@ struct XdnaConv3x3wDwRuntime {
     // Rows read directly are immutable snapshots already (host rows are never
     // written after their kernel ran).
     if (p.x_rs) job.x_rows = conv_direct_input(input);
+    const bool x_phases = p.stride2;
     if (p.d_rs) job.d_rows = conv_direct_input(grad_output);
     TORCH_CHECK(bool(job.x_rows) == bool(p.x_rs) && bool(job.d_rows) == bool(p.d_rs),
                 "XDNA conv3x3w_dw: direct operands changed after planning");
@@ -3204,16 +3288,21 @@ struct XdnaConv3x3wDwRuntime {
     // neighbours) does not have: repack it.
     if (p.strips > 1) d_buf.reset();
     auto pack = [&](std::shared_ptr<Conv3x3wPacked>& buf, const at::Tensor& t, int64_t chunks,
-                    bool halo_zero) {
+                    bool halo_zero, bool phases) {
       if (buf) return;
       ScopedMappedCpu pack_phase("npu_conv3x3w.dw.pack");
       // A lazy X is packed from its sources, as the forward pack does.
-      const auto t_in = conv_pack_input(t);
+      auto t_in = conv_pack_input(t);
+      std::vector<int64_t> sizes(t.sizes().begin(), t.sizes().end());
+      if (phases) {
+        t_in.segs = stride2_phases(t_in.segs, p.real_cin);
+        sizes = {p.batch, p.cin, p.h, p.w};
+      }
       buf = acquire_packed(static_cast<size_t>(p.groups * chunks * kGroupRows * kKStep * 2));
-      pack_conv3x3w_input(*buf, t_in, t.sizes(), chunks, halo_zero);
+      pack_conv3x3w_input(*buf, t_in, sizes, chunks, halo_zero);
     };
-    if (!p.x_rs) pack(x_buf, input, p.chunks, false);
-    if (!p.d_rs) pack(d_buf, grad_output, p.cochunks, true);
+    if (!p.x_rs) pack(x_buf, input, p.chunks, false, x_phases);
+    if (!p.d_rs) pack(d_buf, grad_output, p.cochunks, true, false);
   }
 
   // The device buffer of an operand: packed, or rows from padded row 0
@@ -3240,6 +3329,10 @@ struct XdnaConv3x3wDwRuntime {
     std::lock_guard<std::mutex> guard(mutex);
     ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
+    // Stride 2: dW' of the phase conv first, then its real taps.
+    std::vector<uint16_t> phase_dw(p.stride2 ? size_t(p.cout * p.cin * 9) : 0);
+    uint16_t* const gw_out = gw;
+    if (p.stride2) gw = phase_dw.data();
     const int64_t co_passes = ceil_div(p.cochunks, 2);
     for (size_t i = 0; i < p.passes.size(); ++i) {
       const auto& key = p.passes[i].first;
@@ -3296,6 +3389,20 @@ struct XdnaConv3x3wDwRuntime {
                         c10::BFloat16(src[e]).x;
                   }
                 }
+        }
+      }
+    }
+    if (p.stride2) {
+      // w[co][ci][dy][dx] is the phase conv's weight at the one (phase, tap)
+      // that reads kernel index (dy, dx).
+      const int64_t C = p.real_cin;
+      for (int ph = 0; ph < 4; ++ph) {
+        const int a = kStride2Phases[ph][0], b = kStride2Phases[ph][1];
+        for (const auto& [ty, tx] : kStride2Taps[ph]) {
+          const int k = kStride2Kernel[a][ty] * 3 + kStride2Kernel[b][tx];
+          for (int64_t co = 0; co < p.cout; ++co)
+            for (int64_t ci = 0; ci < C; ++ci)
+              gw_out[(co * C + ci) * 9 + k] = gw[(co * p.cin + ph * C + ci) * 9 + ty * 3 + tx];
         }
       }
     }
@@ -5902,6 +6009,67 @@ at::Tensor convolution_overrideable_xdna(
   return adopt_or_copy(out_cpu);
 }
 
+// dX of a 3x3 / stride 2 / pad 1 conv on the NPU.  With the input split into
+// its four 2x2 phases x' (space to depth), the conv is a stride-1 conv of x'
+// on the half grid (the stride-2 forward plan); its dX' is then a stride-1
+// conv of dY with W_dx[(ph, c)][o][2 - ty][2 - tx] = w[o][c][dy][dx] for each
+// tap (ty, tx) phase ph meets (kStride2Taps).  dX is dX' put back in place
+// (depth to space).
+// TODO: W_dx is dense, so 3 of 4 MACs multiply zero taps.  Upgrade: per output
+// block tap classes with flipped offsets (one stream per block); revisit if
+// these dX runs show up in the NPU time.
+std::optional<at::Tensor> stride2_input_grad(
+    const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& weight,
+    c10::SymIntArrayRef stride, c10::SymIntArrayRef padding, c10::SymIntArrayRef dilation,
+    bool transposed, c10::SymIntArrayRef output_padding, const c10::SymInt& groups) {
+  auto& w3 = conv3x3w_runtime_slot();
+  if (!w3 || g_npu_mode.load(std::memory_order_relaxed) == 0 || transposed || groups != 1 ||
+      stride.size() != 2 || stride[0] != 2 || stride[1] != 2 || padding.size() != 2 ||
+      padding[0] != 1 || padding[1] != 1 || dilation.size() != 2 || dilation[0] != 1 ||
+      dilation[1] != 1 || input.dim() != 4 || weight.dim() != 4 || weight.size(2) != 3 ||
+      weight.size(3) != 3 || input.scalar_type() != at::ScalarType::BFloat16 ||
+      weight.scalar_type() != at::ScalarType::BFloat16 || input.size(2) % 2 != 0 ||
+      input.size(3) % 2 != 0) {
+    return std::nullopt;
+  }
+  const int64_t B = input.size(0), C = input.size(1), O = weight.size(0);
+  const int64_t h = input.size(2) / 2, w = input.size(3) / 2;
+  ensure_host_current(weight);
+  const auto wc = cpu_alias(weight).contiguous();
+  auto wdx = at::zeros({4 * C, O, 3, 3}, wc.options());
+  for (int ph = 0; ph < 4; ++ph) {
+    const int a = kStride2Phases[ph][0], b = kStride2Phases[ph][1];
+    for (const auto& [ty, tx] : kStride2Taps[ph]) {
+      wdx.narrow(0, ph * C, C).select(2, 2 - ty).select(2, 2 - tx).copy_(
+          wc.select(2, kStride2Kernel[a][ty]).select(2, kStride2Kernel[b][tx]).t());
+    }
+  }
+  auto wdx_x = xdna_empty_like_shape(
+      {c10::SymInt(4 * C), c10::SymInt(O), c10::SymInt(3), c10::SymInt(3)}, weight.scalar_type());
+  cpu_alias(wdx_x).copy_(wdx);
+  mark_host_dirty(wdx_x);
+  const std::vector<c10::SymInt> one = {1, 1}, zero = {0, 0};
+  auto dxp = w3->try_forward(grad_output, wdx_x, std::nullopt, one, one, one, false, zero, 1);
+  if (!dxp) return std::nullopt;
+  ScopedMappedCpu mapped_phase("aten::convolution_backward.stride2_dx");
+  auto gi = xdna_empty_like_shape(
+      {c10::SymInt(B), c10::SymInt(C), c10::SymInt(2 * h), c10::SymInt(2 * w)},
+      input.scalar_type());
+  auto gi_cpu = cpu_alias(gi);
+  if (auto rows = rows_of(*dxp)) {
+    const auto geom = rows_geom(*dxp, *rows);
+    const auto ref = rows_ref(*rows);
+    xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
+    xdna_rows_depth_to_space_bf16(&geom, &ref, static_cast<uint16_t*>(gi_cpu.data_ptr()));
+  } else {
+    ensure_host_current(*dxp);
+    gi_cpu.copy_(cpu_alias(*dxp).view({B, 2, 2, C, h, w}).permute({0, 3, 4, 1, 5, 2})
+                     .reshape({B, C, 2 * h, 2 * w}));
+  }
+  mark_host_dirty(gi);
+  return gi;
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
 convolution_backward_overrideable_xdna(
     const at::Tensor& grad_output,
@@ -6091,6 +6259,16 @@ convolution_backward_overrideable_xdna(
     cpu_mask[1] = false;
   }
 
+  if (!w3_dx && !full_dx && output_mask[0] && npu_mode > 0) {
+    if (auto s2 = stride2_input_grad(grad_output, input, weight, stride, padding, dilation,
+                                     transposed, output_padding, groups)) {
+      gi = *s2;
+      cpu_mask[0] = false;
+      // A dX on the NPU like any other: the async dW batch must start after it
+      // (async_dw_maybe_kick), not queue in front of it.
+      async_dw_count_dx();
+    }
+  }
   if (w3_dx) {
     gi = w3_slot->input_grad(grad_output, weight, *w3_dx_plan, *w3_dx,
                              w3_dw_job ? &w3_dy_packed : nullptr);

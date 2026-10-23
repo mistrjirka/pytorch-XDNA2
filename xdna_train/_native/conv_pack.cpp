@@ -561,14 +561,16 @@ void accumulate_channel_stats(const uint16_t* rows, long nrows, long rs, int nv,
 // for xi < nx (<= 8), k < n, with the segment's pointwise applied.
 inline void gather_segment(const XdnaPackSegment& sg, int b, int y, int x0, int nx, int k0, int n,
                            int H, int W, uint16_t (*tile)[kKStep], int off) {
-  const int up = sg.up;
-  const int Hs = H / up, Ws = W / up;
+  const int up = sg.up, down = sg.down;
+  const int Hs = H * down / up, Ws = W * down / up;
+  // Source pixel of target column x (and row y): (down * x + pb) / up.
+  auto src_x = [&](int x) { return (down * x + sg.pb) / up; };
+  const int sy = (down * y + sg.pa) / up;
   auto* t = reinterpret_cast<uint16_t (*)[kKStep]>(&tile[0][off]);
   if (sg.rows) {
     // Channels are contiguous in a row: copies, no transpose.
-    const int sy = y / up;
     for (int xi = 0; xi < nx; ++xi) {
-      const int sx = (x0 + xi) / up;
+      const int sx = src_x(x0 + xi);
       std::size_t row;
       if (sg.rows_s == 1) {
         row = (std::size_t(b) * (Hs + 2) + sy) * sg.rows_wp + sx;
@@ -585,19 +587,21 @@ inline void gather_segment(const XdnaPackSegment& sg, int b, int y, int x0, int 
         k += cnt;
       }
     }
-  } else if (up == 1) {
+  } else if (up == 1 && down == 1) {
     const std::size_t hw = std::size_t(Hs) * Ws;
-    const uint16_t* s = sg.src + ((std::size_t(b) * sg.channels + k0) * Hs + y / up) * Ws;
+    const uint16_t* s = sg.src + ((std::size_t(b) * sg.channels + k0) * Hs + sy) * Ws;
     gather_pixels(s + x0, hw, n, nx, t);
   } else {
     const std::size_t hw = std::size_t(Hs) * Ws;
-    const uint16_t* s = sg.src + ((std::size_t(b) * sg.channels + k0) * Hs + y / up) * Ws;
-    // The source columns under the nx target columns, gathered once.
-    const int sa = x0 / up, sb = (x0 + nx - 1) / up + 1;
-    uint16_t src_tile[8][kKStep];
-    gather_pixels(s + sa, hw, n, sb - sa, src_tile);
+    const uint16_t* s = sg.src + ((std::size_t(b) * sg.channels + k0) * Hs + sy) * Ws;
+    // The source columns under the nx target columns (up to 2 * 8 of them),
+    // gathered once in runs of 8.
+    const int sa = src_x(x0), sb = src_x(x0 + nx - 1) + 1;
+    uint16_t src_tile[16][kKStep];
+    for (int c = sa; c < sb; c += 8)
+      gather_pixels(s + c, hw, n, sb - c < 8 ? sb - c : 8, src_tile + (c - sa));
     for (int xi = 0; xi < nx; ++xi)
-      std::memcpy(t[xi], src_tile[(x0 + xi) / up - sa], std::size_t(n) * sizeof(uint16_t));
+      std::memcpy(t[xi], src_tile[src_x(x0 + xi) - sa], std::size_t(n) * sizeof(uint16_t));
   }
   if (sg.scale || sg.act) {
     const Pointwise pw{sg.scale, sg.shift, sg.act, sg.slope};
@@ -702,11 +706,22 @@ void xdna_conv3x3w_pack_weights_bfp16(
     int Cin,
     int chunks,
     int n_block) {
-  const int nkb = chunks * 9;
+  std::vector<int> c0(chunks * 9), tap(chunks * 9);
+  for (int kb = 0; kb < chunks * 9; ++kb) {
+    c0[kb] = kb / 9 * kKStep;
+    tap[kb] = kb % 9;
+  }
+  xdna_conv3x3w_pack_weights_plan_bfp16(w, dst, Cout, Cin, chunks * 9, c0.data(), tap.data(),
+                                        n_block);
+}
+
+void xdna_conv3x3w_pack_weights_plan_bfp16(
+    const uint16_t* w, uint8_t* dst, int Cout, int Cin, int nkb, const int* kb_c0,
+    const int* kb_tap, int n_block) {
 #pragma omp parallel for num_threads(g_pack_threads) collapse(2) schedule(static)
   for (int kb = 0; kb < nkb; ++kb) {
     for (int n16 = 0; n16 < kN / 16; ++n16) {
-      const int chunk = kb / 9, tap = kb % 9;
+      const int cbase = kb_c0[kb], tap = kb_tap[kb];
       uint8_t* out = dst + std::size_t(kb * (kN / 16) + n16) * 8 * 2 * 8 * 9;
       for (int k8 = 0; k8 < 8; ++k8) {
         for (int two = 0; two < 2; ++two) {
@@ -715,9 +730,9 @@ void xdna_conv3x3w_pack_weights_bfp16(
             uint32_t u[8];
             int mx = 0;
             for (int kl = 0; kl < 8; ++kl) {
-              const int c = chunk * kKStep + k8 * 8 + kl;
+              const int c = cbase + k8 * 8 + kl;
               uint32_t bits = 0;
-              if (c < Cin && n < Cout)
+              if (cbase >= 0 && c < Cin && n < Cout)
                 bits = uint32_t(w[(std::size_t(n) * Cin + c) * 9 + tap]) << 16;
               u[kl] = bits;
               const int e = int((bits >> 23) & 0xFF);
@@ -1011,7 +1026,7 @@ void xdna_conv3x3w_pack_segments_bf16(
 void xdna_conv3x3w_pack_input_strips_range_bf16(
     const uint16_t* src, uint16_t* dst, int B, int C, int H, int W, int S, int So,
     int halo_zero, int chunks, int g0, int ng) {
-  const XdnaPackSegment seg{src, 0, C, 1, nullptr, nullptr, kActNone, 0.f, nullptr, 0, 0, 0, 0};
+  const XdnaPackSegment seg{src, 0, C, 1, 1, 0, 0, nullptr, nullptr, kActNone, 0.f, nullptr, 0, 0, 0, 0, 0};
   xdna_conv3x3w_pack_segments_bf16(&seg, 1, dst, B, C, H, W, S, So, halo_zero, chunks, g0, ng);
 }
 
@@ -1269,6 +1284,22 @@ void xdna_rows_add_bf16(
         if (pa.scale || pa.act) { apply_pointwise(va, ta, nv, pa, nb * kN, 1); va = ta; }
         if (pb.scale || pb.act) { apply_pointwise(vb, tb, nv, pb, nb * kN, 1); vb = tb; }
         add_bf16_span(va, vb, ro + t * out->row_stride, nv);
+      }
+    }
+  });
+}
+
+void xdna_rows_depth_to_space_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src, uint16_t* dst) {
+  const int C = g->C / 4;
+  const std::size_t H2 = std::size_t(2) * g->H, W2 = std::size_t(2) * g->W;
+  for_valid_rows(*g, [&](long row, int b, int y, int x0, int cols) {
+    for (int ph = 0; ph < 4; ++ph) {
+      const int a = ph >> 1, pb = ph & 1;
+      for (int c = 0; c < C; ++c) {
+        const int k = ph * C + c;
+        const uint16_t* s = rows_at(*src, k / kN, row) + k % kN;
+        uint16_t* d = dst + ((std::size_t(b) * C + c) * H2 + 2 * y + a) * W2 + 2 * x0 + pb;
+        for (int t = 0; t < cols; ++t) d[2 * t] = s[std::size_t(t) * src->row_stride];
       }
     }
   });

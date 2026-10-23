@@ -6,10 +6,14 @@
 // channels [c0, c0 + channels) of the value are
 // act(up(src) * scale + shift), with up() a nearest upsample by an integer
 // factor.  A plain tensor is one segment with up 1 and no pointwise.
+// The stride-2 conv pack reads phase (pa, pb) of the value (space to depth):
+// target pixel (y, x) is value pixel (down * y + pa, down * x + pb), so the
+// value is down x the target size (the materialize kernel needs down 1).
 struct XdnaPackSegment {
-  const uint16_t* src;  // NCHW bf16 [B][channels][H / up][W / up], contiguous
+  const uint16_t* src;  // NCHW bf16 [B][channels][H * down / up][W * down / up]
   int c0, channels;
   int up;
+  int down, pa, pb;
   const float* scale;   // per segment channel, nullptr: no affine
   const float* shift;
   int act;              // 0 none, 1 LeakyReLU with slope, 2 ReLU (XdnaAct)
@@ -50,6 +54,14 @@ void xdna_conv3x3w_pack_segments_bf16(
 void xdna_conv3x3w_unpack_output_strips_range_stats_bf16(
     const uint16_t* c, uint16_t* dst, int B, int H, int W, int S, int So, int cout_valid,
     int C_total, int c_start, int p0, int p1, double* sum, double* sumsq, long row_stride);
+// OIHW bf16 -> the conv3x3w B operand (atb-shuffled bfp16ebs8) for output
+// channels [128 * n_block, +128), K laid out by a plan: K rows [64 kb, +64)
+// are input channels [c0[kb], +64) at tap index tap[kb] (dy * 3 + dx) of w,
+// or zero where c0[kb] < 0.  The dense conv is kb = (chunk, tap) with
+// c0 = 64 chunk; a stride-2 conv lists its tap classes (conv3x3w.TAPS).
+void xdna_conv3x3w_pack_weights_plan_bfp16(
+    const uint16_t* w, uint8_t* dst, int Cout, int Cin, int nkb, const int* c0, const int* tap,
+    int n_block);
 // Elementwise and BatchNorm backward on tensors kept in rows of the same grid
 // (stage 4).  Only valid rows are read or written; padding rows stay as they
 // are.  A pointwise (scale/shift: per channel, nullptr = none) applies to x.
@@ -74,6 +86,10 @@ void xdna_rows_add_bf16(
 // as the eager kernel does.
 void xdna_rows_upsample2x_backward_bf16(
     const XdnaRowsGeom* gb, const XdnaRowsRef* go, const XdnaRowsGeom* gs, const XdnaRowsRef* gi);
+// Depth to space of a stride-2 conv's input gradient: src on grid g holds the
+// four 2x2 phases (channel ph * C + c, ph = 2a + b, g->C = 4C) at half size;
+// dst is NCHW [B][C][2H][2W] with pixel (2y + a, 2x + b) from phase (a, b).
+void xdna_rows_depth_to_space_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src, uint16_t* dst);
 // dst (contiguous NCHW [B][C][H][W] bf16) = the value the segments describe.
 void xdna_lazy_segments_write_bf16(
     const XdnaPackSegment* segs, int nsegs, uint16_t* dst, int B, int C, int H, int W);
