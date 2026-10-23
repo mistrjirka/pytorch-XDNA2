@@ -1305,6 +1305,19 @@ void xdna_rows_depth_to_space_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src
   });
 }
 
+void xdna_rows_depth_to_space_phase_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src, int ph,
+                                         uint16_t* dst) {
+  const int C = g->C, a = ph >> 1, pb = ph & 1;
+  const std::size_t H2 = std::size_t(2) * g->H, W2 = std::size_t(2) * g->W;
+  for_valid_rows(*g, [&](long row, int b, int y, int x0, int cols) {
+    for (int c = 0; c < C; ++c) {
+      const uint16_t* s = rows_at(*src, c / kN, row) + c % kN;
+      uint16_t* d = dst + ((std::size_t(b) * C + c) * H2 + 2 * y + a) * W2 + 2 * x0 + pb;
+      for (int t = 0; t < cols; ++t) d[2 * t] = s[std::size_t(t) * src->row_stride];
+    }
+  });
+}
+
 void xdna_rows_upsample2x_backward_bf16(
     const XdnaRowsGeom* gb, const XdnaRowsRef* go, const XdnaRowsGeom* gs, const XdnaRowsRef* gi) {
   for_valid_rows(*gs, [&](long row, int b, int y, int x0, int cols) {

@@ -161,12 +161,15 @@ def weight_cache_test(dev):
 def stride2_test(dev):
     """Stride 2 on the NPU (four 2x2 phases): forward with tap classes, dX as a
     stride-1 conv of dY and dW from the phase conv's dW, for a plain input, a
-    lazy LeakyReLU input and an input still in conv rows, against fp32."""
+    lazy LeakyReLU input and an input still in conv rows, against fp32.  The dX
+    runs as 4 phase dispatches (one tap class each); a wrong phase shift or tap
+    mapping gives errors of tens of percent."""
     good = True
     torch.manual_seed(3)
     for B, Cin, H, W, Cout, source in [(4, 64, 64, 64, 128, "plain"), (4, 128, 32, 32, 128, "plain"),
                                        (2, 64, 20, 36, 64, "plain"), (4, 128, 32, 32, 128, "leaky"),
-                                       (4, 64, 64, 64, 128, "rows")]:
+                                       (4, 64, 64, 64, 128, "rows"), (2, 64, 20, 160, 64, "plain"), (2, 128, 20, 160, 64, "plain"),
+                                       (2, 256, 32, 32, 128, "plain")]:
         x = torch.randn(B, Cin, H, W).bfloat16()
         w = (torch.randn(Cout, Cin, 3, 3) * (2.0 / (9 * Cin)) ** 0.5).bfloat16()
         w0 = (torch.randn(Cin, Cin, 3, 3) * (2.0 / (9 * Cin)) ** 0.5).bfloat16()
@@ -187,16 +190,22 @@ def stride2_test(dev):
         ref = F.conv2d(xin_r, w_r, stride=2, padding=1)
         ref.backward(dy.float())
         e = rel(y.detach().cpu(), ref.detach())
+        dx0 = xd.mapped_cpu_stats().get("npu_conv3x3w.dx.run", {}).get("calls", 0)
         gin, gw = torch.autograd.grad(y, (xin, wd), dy.to(dev))
         e_dw = rel(gw.cpu(), w_r.grad)  # the deferred dW runs on this read
         st = xd.mapped_cpu_stats()
         ran_dx = "aten::convolution_backward.stride2_dx" in st
+        # Phases (one dx.run per phase and 128-channel block) for whole blocks,
+        # else the dense W_dx (a forward conv of dY: no dx.run).
+        n_dx = 4 * (Cin // 128) if Cin % 128 == 0 else 0
+        phases = st.get("npu_conv3x3w.dx.run", {}).get("calls", 0) - dx0 == n_dx
         ran_dw = "npu_conv3x3w.dw.run" in st
         e_dx = rel(gin.cpu(), xin_r.grad)
-        ok = ran and ran_dx and ran_dw and e < 0.02 and e_dx < 0.02 and e_dw < 0.02
+        # The NPU dW takes the 4 * Cin phase channels only up to Cin 128.
+        ok = ran and ran_dx and phases and (ran_dw or Cin > 128) and e < 0.02 and e_dx < 0.02 and e_dw < 0.02
         good &= ok
         print(f"stride2 B{B} Cin{Cin} {H}x{W} Cout{Cout} {source}: fwd {100 * e:.2f}% dx {100 * e_dx:.2f}% "
-              f"dw {100 * e_dw:.2f}% npu fwd={ran} dx={ran_dx} dw={ran_dw} {'OK' if ok else 'FAIL'}",
+              f"dw {100 * e_dw:.2f}% npu fwd={ran} dx={ran_dx} phases={phases} dw={ran_dw} {'OK' if ok else 'FAIL'}",
               flush=True)
     return good
 

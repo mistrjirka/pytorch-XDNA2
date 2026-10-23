@@ -206,7 +206,7 @@ struct ConvMeasure {
   double npu_ms = 1e30, cpu_ms = 1e30;  // best timed call
   bool npu = false;
 };
-using ConvMeasureKey = std::array<int64_t, 6>;  // B, cin, cout, H, W, stride
+using ConvMeasureKey = std::array<int64_t, 7>;  // B, cin, cout, H, W, stride, kernel
 
 bool conv_measure_enabled() {
   static const bool on = [] {
@@ -229,12 +229,19 @@ std::optional<ConvMeasureKey> conv_measure_key(const at::Tensor& input, const at
                                                c10::SymIntArrayRef stride) {
   if (input.dim() != 4 || weight.dim() != 4 || stride.size() != 2) return std::nullopt;
   return ConvMeasureKey{input.size(0), input.size(1), weight.size(0), input.size(2), input.size(3),
-                        stride[0].expect_int()};
+                        stride[0].expect_int(), weight.size(2)};
 }
 
 // The placement plan() uses for 3x3 convs on this thread (0 cost model, 1 NPU,
 // 2 CPU), set around a plan by the measuring callers.
 thread_local int g_conv_choice = 0;
+struct Conv3x3wPacked;
+// Set by stride2_input_grad around its phase plans (Conv3x3wPlan::tap_class).
+thread_local int g_conv_tap_class = 0;
+// A packed input for the next run() on this thread whose input shape matches
+// (the 4 dX phases share dY's pack); run() takes it, or packs and leaves it here.
+thread_local std::shared_ptr<Conv3x3wPacked> g_conv_shared_input;
+thread_local bool g_conv_share_input = false;
 // The forward entry sets this around its try_forward: only there can the CPU
 // alternative be timed.  try_forward leaves the shape to time on the CPU in
 // g_conv_cpu_sample.
@@ -2580,6 +2587,15 @@ std::shared_ptr<Conv3x3wPacked> take_packed(const at::Tensor& t, int64_t chunks)
 // Defined with the dW runtime: would a conv of this shape get an NPU dW?
 bool conv3x3w_dw_wants(int64_t batch, int64_t cin, int64_t cout, int64_t h, int64_t w);
 
+// Stride-2 phases in tap-class order (classes 1-4) with their half-grid taps
+// (ty, tx), as conv3x3w.py lists them.  Phase (a, b) at half-grid tap t reads
+// kernel index kStride2Kernel[a][t] (dy for rows, dx for columns): a 0 only
+// meets t 1 (dy 1); a 1 meets t 0 (dy 0) and t 1 (dy 2).
+constexpr int kStride2Phases[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+const std::vector<std::pair<int, int>> kStride2Taps[4] = {
+    {{1, 1}}, {{1, 0}, {1, 1}}, {{0, 1}, {1, 1}}, {{0, 0}, {0, 1}, {1, 0}, {1, 1}}};
+constexpr int kStride2Kernel[2][2] = {{-1, 1}, {0, 2}};
+
 struct Conv3x3wPlan {
   int64_t batch = 0, cin = 0, cout = 0, h = 0, w = 0;  // the real tensor
   int64_t strips = 1, strip_out = 0, grid_w = 0;       // width tiling (see conv3x3w_strips)
@@ -2592,21 +2608,23 @@ struct Conv3x3wPlan {
   // are the output size) over the input's four 2x2 phases, chunks = 4 cin /
   // 64, each phase in its tap class (conv3x3w.TAPS: 9 taps per input channel).
   bool stride2 = false;
+  // 1x1 conv (stride 1, no padding): every chunk in tap class 1, the single
+  // centre tap of the padded grid, so the output grid is the 3x3 one.
+  bool k1 = false;
+  // > 0: every chunk in this one tap class (conv3x3w.TAPS), its taps from
+  // kStride2Taps[tap_class - 1].  1x1 convs (class 1) and the phases of a
+  // stride-2 dX (stride2_input_grad).
+  int tap_class = 0;
   std::string key;
   // 64-row blocks of K (the weight operand) per output block.
-  int64_t k_blocks() const { return stride2 ? 9 * chunks / 4 : 9 * chunks; }
+  int64_t k_blocks() const {
+    return tap_class ? chunks * int64_t(kStride2Taps[tap_class - 1].size())
+                     : stride2 ? 9 * chunks / 4 : 9 * chunks;
+  }
   // Channels of the packed value (all four phases for stride 2).
   int64_t pack_channels() const { return stride2 ? 4 * cin : cin; }
 };
 
-// Stride-2 phases in tap-class order (classes 1-4) with their half-grid taps
-// (ty, tx), as conv3x3w.py lists them.  Phase (a, b) at half-grid tap t reads
-// kernel index kStride2Kernel[a][t] (dy for rows, dx for columns): a 0 only
-// meets t 1 (dy 1); a 1 meets t 0 (dy 0) and t 1 (dy 2).
-constexpr int kStride2Phases[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
-const std::vector<std::pair<int, int>> kStride2Taps[4] = {
-    {{1, 1}}, {{1, 0}, {1, 1}}, {{0, 1}, {1, 1}}, {{0, 0}, {0, 1}, {1, 0}, {1, 1}}};
-constexpr int kStride2Kernel[2][2] = {{-1, 1}, {0, 2}};
 
 // The pack segments of a value -> those of its four 2x2 phases (space to
 // depth, phase ph at channels [ph * cin, +cin)), as a stride-2 conv packs it.
@@ -2775,13 +2793,14 @@ struct XdnaConv3x3wRuntime {
       c10::SymIntArrayRef output_padding,
       const c10::SymInt& groups,
       bool allow_prologue = false) const {
+    const bool k1 = weight.dim() == 4 && weight.size(2) == 1 && weight.size(3) == 1;
     if (x.scalar_type() != at::ScalarType::BFloat16 ||
         weight.scalar_type() != at::ScalarType::BFloat16 ||
         x.dim() != 4 || weight.dim() != 4 ||
-        weight.size(2) != 3 || weight.size(3) != 3 ||
+        !(k1 || (weight.size(2) == 3 && weight.size(3) == 3)) ||
         stride.size() != 2 || stride[0] != stride[1] ||
-        !(stride[0] == 1 || (stride[0] == 2 && !for_dx)) ||
-        padding.size() != 2 || padding[0] != 1 || padding[1] != 1 ||
+        !(stride[0] == 1 || (stride[0] == 2 && !for_dx && !k1)) ||
+        padding.size() != 2 || padding[0] != (k1 ? 0 : 1) || padding[1] != (k1 ? 0 : 1) ||
         dilation.size() != 2 || dilation[0] != 1 || dilation[1] != 1 ||
         transposed ||
         output_padding.size() != 2 ||
@@ -2794,6 +2813,9 @@ struct XdnaConv3x3wRuntime {
     p.cin = for_dx ? weight.size(0) : weight.size(1);
     p.cout = for_dx ? weight.size(1) : weight.size(0);
     p.stride2 = stride[0] == 2;
+    p.k1 = k1;
+    // A stride-2 dX phase (stride2_input_grad): a stride-1 3x3 conv in one tap class.
+    p.tap_class = k1 ? 1 : (!for_dx && !p.stride2 ? g_conv_tap_class : 0);
     p.h = x.size(2);
     p.w = x.size(3);
     if (x.size(1) != p.cin || p.batch < 1 || p.h < 1 || p.w < 1 ||
@@ -2807,7 +2829,8 @@ struct XdnaConv3x3wRuntime {
       p.h /= 2;
       p.w /= 2;
     }
-    const int64_t real_macs = p.batch * p.h * p.w * p.cin * p.cout * 9;
+    const int64_t real_macs = p.batch * p.h * p.w * p.cin * p.cout *
+        (p.tap_class ? int64_t(kStride2Taps[p.tap_class - 1].size()) : 9);
     if (real_macs < min_macs) return std::nullopt;
     const auto tiles = conv3x3w_strips(p.w);
     p.strips = tiles.s; p.strip_out = tiles.so; p.grid_w = tiles.wg;
@@ -2818,7 +2841,7 @@ struct XdnaConv3x3wRuntime {
     if (p.groups > kMaxGroups) return std::nullopt;
     if (auto direct = p.stride2 ? nullptr : conv_direct_input(x)) {
       p.in_rs = direct->row_stride;
-    } else if (allow_prologue && !for_dx && !p.stride2) {
+    } else if (allow_prologue && !for_dx && !p.stride2 && !p.tap_class) {  // the core's prologue: dense chunks only
       if (auto pro = conv_prologue_input(x)) {
         p.in_rs = pro->rows->row_stride;
         p.prologue = true;
@@ -2830,6 +2853,11 @@ struct XdnaConv3x3wRuntime {
 
   // Chunks per tap class (conv3x3w --classes), "" for the dense conv.
   static std::string classes_of(const Conv3x3wPlan& p, char sep) {
+    if (p.tap_class) {
+      std::string r = "0";
+      for (int c = 1; c <= 4; ++c) r += sep + std::string(c == p.tap_class ? std::to_string(p.chunks) : "0");
+      return r;
+    }
     if (!p.stride2) return "";
     const std::string n = std::to_string(p.chunks / 4);
     return "0" + std::string(1, sep) + n + sep + n + sep + n + sep + n;
@@ -2838,14 +2866,14 @@ struct XdnaConv3x3wRuntime {
   static std::string plan_key(const Conv3x3wPlan& p) {
     return "g" + std::to_string(p.groups) + "_w" + std::to_string(p.wp) +
         "_c" + std::to_string(p.chunks) + (p.in_rs ? "_i" + std::to_string(p.in_rs) : "") +
-        (p.stride2 ? "_t" + classes_of(p, '-') : "") + (p.prologue ? "_p" : "");
+        (p.stride2 || p.tap_class ? "_t" + classes_of(p, '-') : "") + (p.prologue ? "_p" : "");
   }
 
   static std::string build_args(const Conv3x3wPlan& p) {
     return "--groups " + std::to_string(p.groups) + " --wp " + std::to_string(p.wp) +
         " --chunks " + std::to_string(p.chunks) +
         (p.in_rs ? " --in-cin " + std::to_string(p.in_rs) : "") +
-        (p.stride2 ? " --classes " + classes_of(p, ',') : "") + (p.prologue ? " --prologue 1" : "");
+        (p.stride2 || p.tap_class ? " --classes " + classes_of(p, ',') : "") + (p.prologue ? " --prologue 1" : "");
   }
 
   // The stream for p if it is ready, else nullptr (and a build is queued,
@@ -3091,9 +3119,17 @@ struct XdnaConv3x3wRuntime {
     const size_t in_group = static_cast<size_t>(p.chunks * kGroupRows * kKStep * 2);
     const size_t out_group = static_cast<size_t>(kGroupOutRows * kN * 2);
     const int64_t m_total = p.batch * p.strips * (p.h + 2) * p.wp;
-    auto xin = direct ? nullptr : acquire_packed(static_cast<size_t>(p.groups) * in_group);
-    xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
     const std::array<int64_t, 5> xshape = {p.batch, p.cin, p.h, p.w, p.chunks};
+    std::shared_ptr<Conv3x3wPacked> xin;
+    bool xin_ready = false;  // packed by an earlier run (g_conv_share_input)
+    if (!direct && g_conv_share_input && g_conv_shared_input && g_conv_shared_input->shape == xshape) {
+      xin = g_conv_shared_input;
+      xin_ready = true;
+    } else if (!direct) {
+      xin = acquire_packed(static_cast<size_t>(p.groups) * in_group);
+      if (g_conv_share_input) g_conv_shared_input = xin;
+    }
+    xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
     if (xin && xin->shape != xshape) {
       if (xin->shape != std::array<int64_t, 5>{}) std::memset(xin->ptr, 0, xin->bytes);
       xin->shape = xshape;
@@ -3118,7 +3154,7 @@ struct XdnaConv3x3wRuntime {
                               (pc.ng * kGroupOutRows + kConv3x3wWinRows) * row_bytes);
     };
     auto pack_piece = [&](const Conv3x3wPiece& pc) {
-      if (direct) return;
+      if (direct || xin_ready) return;
       ScopedMappedCpu pack_phase("npu_conv3x3w.pack");
       struct Acc { double& d; double t; decltype(now_ms)& f; ~Acc() { d += f() - t; } } acc{trace_pack_ms, now_ms(), now_ms};
       xdna_conv3x3w_pack_segments_bf16(
@@ -3164,8 +3200,28 @@ struct XdnaConv3x3wRuntime {
         auto w = cpu_alias(weight);
         w_cpu = w.is_contiguous() ? w : w.contiguous();
       }
+      if (p.k1) {
+        // As a 3x3 weight with only the centre tap (the plan packer's layout);
+        // the dX's is the transpose (a 1x1 conv of dY with W^T).
+        auto w1 = w_cpu->reshape({w_cpu->size(0), w_cpu->size(1)});
+        if (for_dx) w1 = w1.t();
+        auto w3 = at::zeros({w1.size(0), w1.size(1), 3, 3}, w1.options());
+        w3.select(3, 1).select(2, 1).copy_(w1);
+        w_cpu = w3;
+      }
       const auto* wp = static_cast<const uint16_t*>(w_cpu->const_data_ptr());
-      if (p.stride2) {
+      if (p.tap_class) {
+        std::vector<int> c0, tap;
+        for (int64_t ch = 0; ch < p.chunks; ++ch) {
+          for (const auto& [ty, tx] : kStride2Taps[p.tap_class - 1]) {
+            c0.push_back(int(ch * kKStep));
+            tap.push_back(ty * 3 + tx);
+          }
+        }
+        xdna_conv3x3w_pack_weights_plan_bfp16(
+            wp, static_cast<uint8_t*>(slot.ptr), int(p.cout), int(p.cin), int(c0.size()),
+            c0.data(), tap.data(), int(nb));
+      } else if (p.stride2) {
         // K in tap-class order: phase, its 64-channel chunks, its taps.
         std::vector<int> c0, tap;
         for (int ph = 0; ph < 4; ++ph) {
@@ -6265,6 +6321,59 @@ at::Tensor convolution_cpu_xdna(
     c10::SymIntArrayRef output_padding,
     c10::SymInt groups);
 
+// A 3x3 conv with few input channels (an RGB stem) as a 1x1 conv of its
+// im2col: 9 * cin <= 64 channels are one chunk with the centre tap, so the
+// NPU computes 1 tap-chunk instead of 9 mostly-zero ones.  Channel
+// tap * cin + c holds x[c] shifted by tap (dy, dx), zero outside.  Forward
+// only: the backward runs as the 3x3 conv it is.
+// TODO: the im2col is torch ops on the host (B*9*cin*H*W writes); a pack
+// segment with a pixel shift would build it in the pack instead (revisit if
+// the stem's pack shows in profiles).
+std::optional<std::pair<at::Tensor, at::Tensor>> stem_im2col(
+    const at::Tensor& input, const at::Tensor& weight, c10::SymIntArrayRef stride,
+    c10::SymIntArrayRef padding, c10::SymIntArrayRef dilation, bool transposed,
+    const c10::SymInt& groups, bool& cpu) {
+  cpu = false;
+  if (input.dim() != 4 || weight.dim() != 4 || weight.size(2) != 3 || weight.size(3) != 3 ||
+      input.size(1) != weight.size(1) || 9 * input.size(1) > 64 || transposed || groups != 1 ||
+      input.scalar_type() != at::ScalarType::BFloat16 ||
+      weight.scalar_type() != at::ScalarType::BFloat16 || stride.size() != 2 || stride[0] != 1 ||
+      stride[1] != 1 || padding.size() != 2 || padding[0] != 1 || padding[1] != 1 ||
+      dilation.size() != 2 || dilation[0] != 1 || dilation[1] != 1) {
+    return std::nullopt;
+  }
+  const int64_t B = input.size(0), C = input.size(1), H = input.size(2), W = input.size(3);
+  // Measured on the CPU (the 1x1 conv's key): no im2col, and no dense 3x3
+  // plan either.
+  if (conv_measure_enabled() && g_conv_placement == 0) {
+    const auto* m = conv_measure({B, 9 * C, weight.size(0), H, W, 1, 1});
+    if (m->state == ConvMeasure::kDecided && !m->npu) {
+      cpu = true;
+      return std::nullopt;
+    }
+  }
+  ScopedMappedCpu phase("aten::convolution.stem_im2col");
+  ensure_host_current(input);
+  ensure_host_current(weight);
+  auto cols = xdna_empty_like_shape(
+      {c10::SymInt(B), c10::SymInt(9 * C), c10::SymInt(H), c10::SymInt(W)}, input.scalar_type());
+  {
+    auto xp = at::constant_pad_nd(cpu_alias(input), {1, 1, 1, 1});
+    auto c = cpu_alias(cols).view({B, 9, C, H, W});
+    for (int t = 0; t < 9; ++t) c.select(1, t).copy_(xp.narrow(2, t / 3, H).narrow(3, t % 3, W));
+  }
+  mark_host_dirty(cols);
+  // An inference tensor: the conv's weight cache keys on the tensor and is off
+  // for these, so a fresh one at a reused address cannot hit a stale encoding.
+  c10::InferenceMode no_cache;
+  auto w1 = xdna_empty_like_shape(
+      {c10::SymInt(weight.size(0)), c10::SymInt(9 * C), c10::SymInt(1), c10::SymInt(1)},
+      weight.scalar_type());
+  cpu_alias(w1).copy_(cpu_alias(weight).permute({0, 2, 3, 1}).reshape({weight.size(0), 9 * C, 1, 1}));
+  mark_host_dirty(w1);
+  return std::make_pair(cols, w1);
+}
+
 at::Tensor convolution_overrideable_xdna(
     const at::Tensor& input,
     const at::Tensor& weight,
@@ -6279,8 +6388,15 @@ at::Tensor convolution_overrideable_xdna(
   if (auto& w3 = conv3x3w_runtime_slot()) {
     g_conv_out_use = lazy_output_use("aten::convolution_overrideable", 0);
     g_conv_measure_call = true;
-    auto out = w3->try_forward(input, weight, bias, stride, padding, dilation, transposed,
-                               output_padding, groups);
+    std::optional<at::Tensor> out;
+    bool stem_cpu = false;
+    if (auto cols = stem_im2col(input, weight, stride, padding, dilation, transposed, groups, stem_cpu)) {
+      const std::vector<c10::SymInt> one = {1, 1}, zero = {0, 0};
+      out = w3->try_forward(cols->first, cols->second, bias, one, zero, one, false, zero, 1);
+    } else if (!stem_cpu) {
+      out = w3->try_forward(input, weight, bias, stride, padding, dilation, transposed,
+                            output_padding, groups);
+    }
     g_conv_measure_call = false;
     g_conv_out_use = {};  // not taken if the NPU path declined
     if (out) return *out;
@@ -6404,6 +6520,76 @@ at::Tensor convolution_cpu_xdna(
 // TODO: W_dx is dense, so 3 of 4 MACs multiply zero taps.  Upgrade: per output
 // block tap classes with flipped offsets (one stream per block); revisit if
 // these dX runs show up in the NPU time.
+// The stride-2 dX by phases: phase (a, b) of dX' only meets the taps of its
+// forward tap class (1, 2, 2, 4 taps: 9 per channel instead of the dense
+// W_dx's 36).  Phase ph is that class's conv of dY read at grid row
+// q = p + a * wp + b: its tap (cy, cx) reads dY at p + (a + cy, b + cx), the
+// dense W_dx tap (2 - ty, 2 - tx) for (ty, tx) = (2 - a - cy, 2 - b - cx).
+// The 4 dispatches share one pack of dY.  nullopt (dense path) while a phase
+// stream builds, without rows outputs, or for C not a multiple of 128.
+std::optional<at::Tensor> stride2_input_grad_phases(
+    const at::Tensor& grad_output, const at::Tensor& wc, int64_t B, int64_t C, int64_t O,
+    int64_t h, int64_t w) {
+  auto& w3 = conv3x3w_runtime_slot();
+  // With 1-4 taps per chunk the core waits on the input stream, so a dispatch
+  // costs about one pass over dY per 128-channel output block: the phases
+  // make 4 * ceil(C / 128) passes, the dense W_dx ceil(4C / 128).  Equal only
+  // for whole blocks (lab04 C 64: phases 12 ms vs dense 6.3 ms).
+  if (!conv_rows_enabled() || C % 128 != 0) return std::nullopt;
+  struct Reset {
+    int choice = g_conv_choice;
+    ~Reset() { g_conv_tap_class = 0; g_conv_choice = choice; g_conv_share_input = false; g_conv_shared_input.reset(); }
+  } reset;
+  const std::vector<c10::SymInt> one = {1, 1};
+  const std::vector<c10::SymInt> zero = {0, 0};
+  std::array<at::Tensor, 4> wph;
+  std::array<std::optional<Conv3x3wPlan>, 4> plans;
+  std::array<Conv3x3wStream*, 4> streams{};
+  bool ready = true;
+  // The caller planned this dX for the NPU; the phases follow (each alone is
+  // smaller than the cost model's floor).
+  if (g_conv_choice != 2) g_conv_choice = 1;
+  for (int ph = 0; ph < 4; ++ph) {
+    const int a = kStride2Phases[ph][0], b = kStride2Phases[ph][1];
+    auto wt = at::zeros({C, O, 3, 3}, wc.options());
+    for (const auto& [cy, cx] : kStride2Taps[ph]) {
+      wt.select(2, cy).select(2, cx).copy_(
+          wc.select(2, kStride2Kernel[a][2 - a - cy]).select(2, kStride2Kernel[b][2 - b - cx]).t());
+    }
+    wph[ph] = xdna_empty_like_shape(
+        {c10::SymInt(C), c10::SymInt(O), c10::SymInt(3), c10::SymInt(3)}, wc.scalar_type());
+    cpu_alias(wph[ph]).copy_(wt);
+    mark_host_dirty(wph[ph]);
+    g_conv_tap_class = ph + 1;
+    plans[ph] = w3->plan(grad_output, wph[ph], false, one, one, one, false, zero, 1);
+    if (!plans[ph]) return std::nullopt;
+    streams[ph] = w3->stream(*plans[ph]);
+    ready = ready && streams[ph];
+  }
+  g_conv_tap_class = 0;
+  if (!ready) return std::nullopt;
+  std::array<at::Tensor, 4> outs;
+  g_conv_share_input = true;
+  for (int ph = 0; ph < 4; ++ph) {
+    outs[ph] = w3->run(grad_output, wph[ph], false, std::nullopt, *plans[ph], *streams[ph],
+                       "npu_conv3x3w.dx.run");
+    if (!rows_of(outs[ph])) return std::nullopt;  // TODO: unreachable while rows are on
+  }
+  ScopedMappedCpu mapped_phase("aten::convolution_backward.stride2_dx");
+  auto gi = xdna_empty_like_shape(
+      {c10::SymInt(B), c10::SymInt(C), c10::SymInt(2 * h), c10::SymInt(2 * w)}, wc.scalar_type());
+  xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
+  for (int ph = 0; ph < 4; ++ph) {
+    const auto rows = rows_of(outs[ph]);
+    const auto geom = rows_geom(outs[ph], *rows);
+    auto ref = rows_ref(*rows);
+    ref.p += (kStride2Phases[ph][0] * rows->wp + kStride2Phases[ph][1]) * ref.row_stride;
+    xdna_rows_depth_to_space_phase_bf16(&geom, &ref, ph, static_cast<uint16_t*>(cpu_alias(gi).data_ptr()));
+  }
+  mark_host_dirty(gi);
+  return gi;
+}
+
 std::optional<at::Tensor> stride2_input_grad(
     const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& weight,
     c10::SymIntArrayRef stride, c10::SymIntArrayRef padding, c10::SymIntArrayRef dilation,
@@ -6422,6 +6608,7 @@ std::optional<at::Tensor> stride2_input_grad(
   const int64_t h = input.size(2) / 2, w = input.size(3) / 2;
   ensure_host_current(weight);
   const auto wc = cpu_alias(weight).contiguous();
+  if (auto gi = stride2_input_grad_phases(grad_output, wc, B, C, O, h, w)) return gi;
   auto wdx = at::zeros({4 * C, O, 3, 3}, wc.options());
   for (int ph = 0; ph < 4; ++ph) {
     const int a = kStride2Phases[ph][0], b = kStride2Phases[ph][1];
@@ -7334,7 +7521,8 @@ LazyOutputUse lazy_output_use(const char* op, size_t output) {
   auto npu_conv = [](const DeferredNode& d, size_t weight_arg) {
     if (d.inputs.size() <= weight_arg || !d.inputs[weight_arg].isTensor()) return false;
     const auto& w = d.inputs[weight_arg].toTensor();
-    return w.defined() && w.dim() == 4 && w.size(2) == 3 && w.size(3) == 3 && w.size(1) % 64 == 0;
+    return w.defined() && w.dim() == 4 && w.size(2) == w.size(3) && (w.size(2) == 3 || w.size(2) == 1) &&
+        w.size(1) % 64 == 0;
   };
   for (const auto& w : marker->access.readers) {
     auto d = w.lock();

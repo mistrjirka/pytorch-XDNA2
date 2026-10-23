@@ -8,7 +8,7 @@ The result must not depend on that:
 
 1. identical losses and final weights with XDNA_ASYNC_DW=0 and 1;
 2. the helper thread really started jobs (kicks > 0) and the policy learned the
-   step length (2 NPU dX calls);
+   step length (3 NPU dX calls: the 2 3x3 convs and the 1x1 head);
 3. freeing the gradients right after backward, while the helper may still be
    running, neither crashes nor hangs;
 4. a step structure that changes after the policy learned (a third NPU conv)
@@ -43,7 +43,8 @@ def child(async_on):
     xdna_train.register_xdna_device()
 
     class Net(nn.Module):
-        """CPU stem, then NPU 3x3 convs, so backward ends with a CPU tail."""
+        """CPU stem, then NPU 3x3 convs and a 1x1 head (dX on the NPU too), so
+        backward ends with a CPU tail."""
 
         def __init__(self, npu_convs):
             super().__init__()
@@ -93,7 +94,7 @@ def child(async_on):
     print(f"LOSS C 0 {loss.item():.9g}", flush=True)
     print("SURVIVED_FREE", flush=True)
 
-    # 4: the step now has 3 NPU convs: the learned count (2) mispredicts once.
+    # 4: the step now has 3 NPU 3x3 convs: the learned count (3) mispredicts once.
     run(3, 4, 2, "D")
     print("STATS_END", dict(xdna_train.async_dw_stats()), flush=True)
     print("SURVIVED", flush=True)
@@ -142,7 +143,7 @@ def main():
         return eval(ln[-1].split(" ", 1)[1]) if ln else {}
 
     sa = stats(ao, "STATS_A")
-    check("async: step length learned", sa.get("dx_per_step") == 2, str(sa))
+    check("async: step length learned", sa.get("dx_per_step") == 3, str(sa))
     check("async: helper thread started jobs", sa.get("kicks", 0) >= 1 and sa.get("started_by_helper", 0) >= 1, str(sa))
     ss = stats(so, "STATS_END")
     check("sync: no early starts", ss.get("kicks") == 0 and ss.get("started_by_helper") == 0, str(ss))

@@ -90,6 +90,10 @@ void xdna_rows_upsample2x_backward_bf16(
 // four 2x2 phases (channel ph * C + c, ph = 2a + b, g->C = 4C) at half size;
 // dst is NCHW [B][C][2H][2W] with pixel (2y + a, 2x + b) from phase (a, b).
 void xdna_rows_depth_to_space_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src, uint16_t* dst);
+// One phase ph = (a, b) of it: src holds that phase's C channels (g->C);
+// dst[b][c][2y + a][2x + b'] = src at the valid row of (y, x).
+void xdna_rows_depth_to_space_phase_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src, int ph,
+                                         uint16_t* dst);
 // dst (contiguous NCHW [B][C][H][W] bf16) = the value the segments describe.
 void xdna_lazy_segments_write_bf16(
     const XdnaPackSegment* segs, int nsegs, uint16_t* dst, int B, int C, int H, int W);
