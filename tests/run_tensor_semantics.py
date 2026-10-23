@@ -301,6 +301,7 @@ def rnn_no_leak(cls):
     def step():
         x = torch.randn(3, 2, 4, device="xdna", requires_grad=True)
         model(x)[0].sum().backward()
+        xdna_train.synchronize()  # a step's sync point (runs ops the lazy graph recorded)
         refs.append(weakref.ref(x))
 
     for _ in range(3):

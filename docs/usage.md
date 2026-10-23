@@ -285,6 +285,27 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
   taken from the conv that produced its input). With `XDNA_PROFILE_MAPPED_CPU=1`, `mapped_cpu_stats()` lists
   the writes as `lazy.write[<op>]` under the op that forced them.
 
+## Lazy graph (experimental, opt-in)
+
+`XDNA_LAZY_GRAPH=1` records ops on `xdna` instead of running them. It is the base for scheduling and fusing
+whole chains of ops; on its own it does not make training faster yet.
+
+- A recorded op returns tensors whose bytes do not exist yet; an `out=` or in-place op becomes a pending write.
+  Recorded ops run, in the order they were recorded and through the same kernels, when something needs
+  their bytes: an op that is not recorded takes them as input, `.item()`, `.cpu()`, print, or
+  `torch.xdna.synchronize()` (which runs everything pending). Results equal the graph-off run bit for bit.
+- An op output that nothing reads is never computed.
+- A program with no sync point keeps recorded ops and their inputs alive: past `XDNA_LAZY_GRAPH_MAX_PENDING`
+  pending ops (default 8192) everything runs. A training loop that logs its loss (`.item()`) syncs every step.
+- Not recorded (run at once): random ops, ops that change tensor metadata in place (`unsqueeze_`, `resize_`,
+  `set_`), copies to or from the CPU, ops whose output shape depends on the data, and the first call of an op
+  with new argument shapes (it learns the output shapes and dtypes).
+- An error inside a recorded op appears when its result is needed, not where the op was called. Rerun with
+  `XDNA_LAZY_GRAPH=0` to see it at the call.
+- `xdna_train.allocator_stats()` counts `lazy_graph_recorded`, `_executed`, `_dropped` (never needed),
+  `_flushes`, `_eager` and `_meta_calls`. With `XDNA_PROFILE_MAPPED_CPU=1`, `xdna_train.lazy_graph_stats()`
+  lists the ops that ran at once (with the reason) and the ops that made recorded ops run.
+
 ## Deferred gradients and timing
 
 NPU convolution weight gradients can be returned before their computation runs.

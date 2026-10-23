@@ -180,6 +180,7 @@ CPU_MM = "aten::mm.cpu_mapped"
 def cpu_mm_calls(fn):
     xdna_train.reset_mapped_cpu_stats()
     fn().float().sum().backward()
+    xdna_train.synchronize()  # runs ops the lazy graph (XDNA_LAZY_GRAPH=1) recorded
     return xdna_train.mapped_cpu_stats().get(CPU_MM, {}).get("calls", 0)
 
 
@@ -204,6 +205,9 @@ def lin_autocast():
         return lin_ac(xl)
 
 
+# One warm-up call each: under the lazy graph (XDNA_LAZY_GRAPH=1) the first call
+# with new shapes runs eagerly, later ones skip the unread forward mm.
+cpu_mm_calls(lin_autocast), cpu_mm_calls(lambda: lin_bf(xl.bfloat16()))
 check("nn.Linear routing parity with BF16",
       cpu_mm_calls(lin_autocast) == cpu_mm_calls(lambda: lin_bf(xl.bfloat16())),
       "autocast and BF16 take the same mm path")

@@ -161,6 +161,7 @@ def part_data_writes():
             op(conv.weight)
             before = fwd_runs()
             y = conv(x)
+        xdna_train.synchronize()  # runs ops the lazy graph (XDNA_LAZY_GRAPH=1) recorded
         ran = fwd_runs() > before
         ref = F.conv2d(x.cpu().float(), conv.weight.detach().cpu().float(), padding=1)
         err = ((y.cpu().float() - ref).norm() / (ref.norm() + 1e-6)).item()

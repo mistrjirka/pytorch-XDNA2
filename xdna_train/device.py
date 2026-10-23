@@ -731,6 +731,15 @@ def allocator_stats() -> dict[str, int]:
     return dict(_C.allocator_stats())
 
 
+def lazy_graph_stats() -> dict[str, dict[str, int]]:
+    """Lazy graph (XDNA_LAZY_GRAPH=1) per-op counters, collected with
+    XDNA_PROFILE_MAPPED_CPU=1: "eager" = ops that ran at once (reason in
+    brackets), "flush" = eager ops that had to run recorded ops first.
+    Cleared by reset_mapped_cpu_stats()."""
+    register_xdna_device()
+    return {k: dict(v) for k, v in dict(_C.lazy_graph_stats()).items()}
+
+
 def async_dw_stats() -> dict:
     """State of the early weight-gradient launch: kicks of the helper thread,
     jobs it started, and the learned NPU dX calls per step (0 until two steps agree)."""

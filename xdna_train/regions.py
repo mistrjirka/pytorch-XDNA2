@@ -95,7 +95,7 @@ class _Placer:
             return self._run(C, st["choice"], fn)[0]
         place = 2 if st["calls"] % 2 == 0 else 1  # CPU first, then NPU, alternating
         st["calls"] += 1
-        out, dt, on_npu = self._run(C, place, fn)
+        out, dt, on_npu = self._run(C, place, fn, measure=True)
         if place == 2:
             st["cpu"].append(dt)
         elif on_npu:
@@ -115,12 +115,16 @@ class _Placer:
         return out
 
     @staticmethod
-    def _run(C, place, fn):
+    def _run(C, place, fn, measure=False):
         prev = C.set_conv_placement(place)
         before = C.conv3x3w_npu_runs()
         t = time.perf_counter()
         try:
             out = fn()
+            if measure:
+                # Under the lazy graph (XDNA_LAZY_GRAPH=1) fn only records its
+                # ops: run them, so the time and the NPU count are the call's own.
+                C.synchronize()
         finally:
             C.set_conv_placement(prev)
         dt = (time.perf_counter() - t) * 1e3

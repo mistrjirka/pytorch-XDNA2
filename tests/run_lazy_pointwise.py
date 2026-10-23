@@ -137,6 +137,7 @@ check("relu equals eager", eq(r.cpu(), F.relu(x_cpu)),
 c0 = stats()
 a = lazy()
 b = a.clone()
+xdna_train.synchronize()  # runs ops the lazy graph (XDNA_LAZY_GRAPH=1) recorded
 c1 = stats()
 check("clone of a lazy value is lazy", c1[0] == c0[0] + 2 and c1[2] == c0[2])
 p_cpu = torch.randn(4, 64, 8, 8).bfloat16()
@@ -154,6 +155,7 @@ cases = {
 for name, (got_fn, want_fn) in cases.items():
     c0 = stats()
     got = got_fn()
+    xdna_train.synchronize()
     c1 = stats()
     check(f"add {name}", eq(got.cpu(), want_fn()) and c1[1] > c0[1],
           f"consumed {c1[1]-c0[1]} materialized {c1[2]-c0[2]}")
@@ -414,6 +416,7 @@ def net(dev, mode):
             h = norms[0](h)
         out = F.conv2d(F.leaky_relu(h, SLOPE), w2, padding=1)
     if dev == "xdna":
+        xdna_train.synchronize()
         net.forward_stats = stats()
     out.float().square().mean().backward()
     res = [t.grad.cpu().float() for t in (x, w1, w2) + ((w3,) if mode in ("res", "dec") else ())]

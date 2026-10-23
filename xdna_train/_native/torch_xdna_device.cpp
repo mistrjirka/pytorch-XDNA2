@@ -46,6 +46,9 @@
 #include <c10/core/DeviceGuard.h>
 #include <c10/core/StorageImpl.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
+#include <ATen/core/boxing/impl/boxing.h>
+#include <ATen/core/enum_tag.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
 #include <torch/extension.h>
 #include "xrt_shim.h"
 #include "conv_pack.h"
@@ -59,6 +62,7 @@
 #include <optional>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <array>
 #include <filesystem>
@@ -155,6 +159,19 @@ constexpr c10::DeviceType kXdnaType = c10::DeviceType::PrivateUse1;
 constexpr size_t kPageAlignment = 4096;
 constexpr uint64_t kXdnaAllocationMagic = 0x58444e41424f3031ULL; // "XDNABO01"
 thread_local c10::DeviceIndex g_current_device = 0;
+
+// Lazy graph (XDNA_LAZY_GRAPH): non-zero while a backend kernel, a deferred
+// node or a host job runs.  Ops issued from there always run eagerly, and so
+// never wait for the graph lock that the thread waiting for them may hold.
+thread_local int g_lazy_inside = 0;
+// The node execute_node is running on this thread (lookahead for its kernel).
+thread_local const struct DeferredNode* g_lazy_running = nullptr;
+struct LazyInside {
+  LazyInside() { ++g_lazy_inside; }
+  ~LazyInside() { --g_lazy_inside; }
+  LazyInside(const LazyInside&) = delete;
+  LazyInside& operator=(const LazyInside&) = delete;
+};
 
 // Intra-op width for host (CPU) compute issued from XDNA kernels.
 //
@@ -339,6 +356,7 @@ struct DeferredHostJob {
 
   void run_claimed() {
     std::exception_ptr failure;
+    LazyInside inside;
     try {
       fn();
     } catch (...) {
@@ -565,6 +583,18 @@ struct XdnaChannelStats {
   int64_t storage_offset = 0;
 };
 
+// Lazy graph (XDNA_LAZY_GRAPH, defined further down): a recorded op whose
+// outputs are not computed yet.
+struct DeferredNode;
+
+// Recorded nodes that touch one storage, guarded by lazy_graph_mutex().
+// Readers run before the next write to it; writers (pending, in record order)
+// run before any later access.
+struct LazyAccess {
+  std::vector<std::weak_ptr<DeferredNode>> readers;
+  std::vector<std::shared_ptr<DeferredNode>> writers;
+};
+
 struct XdnaAllocation {
   uint64_t magic = kXdnaAllocationMagic;
   ShimBo* bo = nullptr;
@@ -594,7 +624,41 @@ struct XdnaAllocation {
   std::shared_ptr<XdnaVirtualValue> virtual_value;
   std::shared_ptr<XdnaChannelStats> channel_stats;
   std::vector<c10::weak_intrusive_ptr<c10::StorageImpl>> dependents;
+
+  // Lazy graph: recorded nodes that read or write this storage.
+  LazyAccess lazy_access;
 };
+
+constexpr uint64_t kDeferredMarkerMagic = 0x58444e4144454630ULL; // "XDNADEF0"
+
+// The DataPtr context of a deferred output's storage until its node runs.  The
+// data pointer is null, so an unresolved data access fails ("data is not
+// allocated").  The magic comes first, like XdnaAllocation's, so code that
+// casts the context checks it and refuses.
+struct DeferredMarker {
+  uint64_t magic = kDeferredMarkerMagic;
+  std::shared_ptr<DeferredNode> node;
+  // Moves to the real allocation when the node runs.
+  LazyAccess access;
+};
+
+void deferred_marker_deleter(void* ctx);
+// Runs the node that produces this storage if it is still deferred, and,
+// outside node execution, its pending writers.
+void resolve_deferred_storage(c10::StorageImpl* storage);
+bool lazy_graph_enabled();
+
+// Lazy graph lookahead (plan A2): what the recorded consumers of an output of
+// the running node do with it.  `known` is false outside node execution, when
+// the running node is not `op` (a kernel called inside another op), or when
+// nothing recorded reads the output yet (its readers may be eager ops or ops
+// not recorded so far): then kernels keep their default behaviour.
+struct LazyOutputUse {
+  bool known = false;
+  bool plain_reader = false;  // some consumer unpacks a conv output kept in rows anyway
+  bool bn_reader = false;     // some consumer is a BatchNorm (wants channel statistics)
+};
+LazyOutputUse lazy_output_use(const char* op, size_t output);
 
 ShimDevice* xdna_device() {
   static ShimDevice* device = []() {
@@ -612,6 +676,9 @@ XdnaAllocation* allocation_from_tensor(const at::Tensor& tensor) {
   TORCH_CHECK(
       tensor.defined() && tensor.device().type() == kXdnaType,
       "expected an XDNA tensor");
+  // Safety net for native code that reads a deferred output directly (the
+  // dispatcher entry points resolve their arguments before this).
+  if (lazy_graph_enabled()) resolve_deferred_storage(tensor.storage().unsafeGetStorageImpl());
   auto* ctx = tensor.storage().data_ptr().get_context();
   auto* allocation = static_cast<XdnaAllocation*>(ctx);
   TORCH_CHECK(
@@ -1270,6 +1337,8 @@ struct XdnaGuardImpl final : c10::impl::DeviceGuardImplInterface {
 
 void resize_xdna_storage(c10::StorageImpl* storage, size_t newsize) {
   TORCH_CHECK(storage != nullptr, "XDNA resize received null storage");
+  // A deferred storage gets its bytes before it moves.
+  if (lazy_graph_enabled()) resolve_deferred_storage(storage);
   const size_t oldsize = storage->nbytes();
   if (newsize <= oldsize) {
     storage->set_nbytes(newsize);
@@ -2536,6 +2605,9 @@ struct Conv3x3wStream {
   uint64_t use_clock = 0;
 };
 
+// Set by the conv entry kernels right before the run they mean; run() takes it.
+thread_local LazyOutputUse g_conv_out_use;
+
 struct XdnaConv3x3wRuntime {
   static constexpr int64_t kN = 128;
   static constexpr int64_t kKStep = 64;
@@ -2833,6 +2905,8 @@ struct XdnaConv3x3wRuntime {
       const char* phase,
       std::shared_ptr<Conv3x3wPacked>* keep_input = nullptr) {
     g_conv3x3w_npu_runs.fetch_add(1, std::memory_order_relaxed);
+    // Lookahead from the entry point (plan A2), for this run only.
+    const LazyOutputUse use = std::exchange(g_conv_out_use, LazyOutputUse{});
     static const bool trace = [] {
       const char* e = std::getenv("XDNA_CONV3X3W_TRACE");
       return e != nullptr && e[0] != 0 && e[0] != '0';
@@ -2866,7 +2940,7 @@ struct XdnaConv3x3wRuntime {
     // Statistics for a following BatchNorm, while the unpack has the rows in
     // cache.  Not with a bias: eager adds it to the unpacked bf16 values.
     const bool with_stats = !for_dx && lazy_pointwise_enabled() &&
-        !(bias.has_value() && bias->defined());
+        !(bias.has_value() && bias->defined()) && !(use.known && !use.bn_reader);
     std::shared_ptr<XdnaChannelStats> stats;
     if (with_stats) {
       stats = std::make_shared<XdnaChannelStats>();
@@ -2880,7 +2954,10 @@ struct XdnaConv3x3wRuntime {
     // unpacked only if something reads it as NCHW; the next conv packs from
     // the rows.  Otherwise two block slots, so block nb is unpacked while
     // nb+1 runs.
-    const bool keep_rows = conv_rows_enabled() && !(bias.has_value() && bias->defined());
+    // With lookahead: a conv with a consumer that would unpack the rows anyway
+    // unpacks now, in the pass that overlaps the NPU, not in a separate one.
+    const bool keep_rows = conv_rows_enabled() && !(bias.has_value() && bias->defined()) &&
+        !use.plain_reader;
     const int64_t slots = keep_rows ? n_blocks : std::min<int64_t>(n_blocks, 2);
     const size_t block_bytes = static_cast<size_t>(p.groups * kGroupOutRows * kN * 2);
     auto raw = acquire_npu_out(static_cast<size_t>(slots) * block_bytes);
@@ -5937,11 +6014,11 @@ at::Tensor convolution_overrideable_xdna(
     c10::SymInt groups) {
   auto npu_forward = [&]() -> std::optional<at::Tensor> {
   if (auto& w3 = conv3x3w_runtime_slot()) {
-    if (auto out = w3->try_forward(
-            input, weight, bias, stride, padding, dilation, transposed,
-            output_padding, groups)) {
-      return *out;
-    }
+    g_conv_out_use = lazy_output_use("aten::convolution_overrideable", 0);
+    auto out = w3->try_forward(input, weight, bias, stride, padding, dilation, transposed,
+                               output_padding, groups);
+    g_conv_out_use = {};  // not taken if the NPU path declined
+    if (out) return *out;
   }
   auto& full_conv_slot = fullframe_conv_runtime_slot();
   auto& fast_full_slot = fast_dx584_runtime_slot();
@@ -6270,8 +6347,10 @@ convolution_backward_overrideable_xdna(
     }
   }
   if (w3_dx) {
+    g_conv_out_use = lazy_output_use("aten::convolution_backward_overrideable", 0);
     gi = w3_slot->input_grad(grad_output, weight, *w3_dx_plan, *w3_dx,
                              w3_dw_job ? &w3_dy_packed : nullptr);
+    g_conv_out_use = {};
     // The dX packed dY exactly as dW needs it (same chunks: dX's input
     // channels are dW's output channels).
     if (w3_dw_job) w3_dw_job->d_buf = std::move(w3_dy_packed);
@@ -6490,10 +6569,1165 @@ fused_gru_cell_backward_xdna(
           grad_hidden_bias};
 }
 
+// ---------------------------------------------------------------------------
+// Lazy graph (XDNA_LAZY_GRAPH=1): every eligible op on xdna is recorded, not
+// run.  The base for scheduling and fusing whole chains (plan part A); on its
+// own it only defers work.
+//
+// * A fresh output is a tensor whose storage has no buffer yet (a
+//   DeferredMarker).  A write into an existing tensor (out=, in-place) is a
+//   pending writer of its storage.
+// * A recorded node runs, with everything it depends on, when its bytes are
+//   needed: an eager op takes the storage as an argument (view arguments
+//   excepted: a view shares the storage and resolves when read), or native
+//   code reads it (allocation_from_tensor).
+// * Ordering: a node depends on the producers of its inputs, the pending
+//   writers of what it reads, and (for what it writes) the earlier readers and
+//   writers.  Dependencies run in record order through the same kernels as
+//   eager mode, so results are the eager results.
+//
+// Eligible: not a seeded random op (RNG draws keep their eager order), not a
+// metadata-only in-place op, returns that are fresh tensors or the written
+// arguments, at least one xdna tensor, no CPU tensor except 0-dim scalars,
+// and a meta kernel (proof that output shapes do not depend on the data).
+// Fresh output shapes and dtypes are learned from the first eager run with
+// the same argument shapes: PyTorch's meta kernels assume CUDA rules for
+// every non-CPU device (float BatchNorm statistics), the XDNA kernels follow
+// CPU rules.
+
+bool lazy_graph_enabled() {
+  static const bool on = [] {
+    const char* raw = std::getenv("XDNA_LAZY_GRAPH");
+    return raw != nullptr && std::strcmp(raw, "1") == 0;
+  }();
+  return on;
+}
+
+// XDNA_LAZY_GRAPH_DEBUG=1: one stderr line per recorded, eager and run op,
+// and the meta kernel errors.
+bool lazy_debug() {
+  static const bool on = std::getenv("XDNA_LAZY_GRAPH_DEBUG") != nullptr;
+  return on;
+}
+
+std::recursive_mutex& lazy_graph_mutex() {
+  static auto* m = new std::recursive_mutex();  // process lifetime
+  return *m;
+}
+
+std::atomic<uint64_t> g_lg_seq{0}, g_lg_recorded{0}, g_lg_executed{0}, g_lg_dropped{0},
+    g_lg_flushes{0}, g_lg_eager{0}, g_lg_moved{0}, g_lg_copied{0}, g_lg_meta_calls{0},
+    g_lg_learned{0};
+
+// Per-op counters for lazy_graph_stats(): ops that ran at once (and why), and
+// eager ops that had to run recorded nodes first.
+struct LazyGraphCounts {
+  std::mutex m;
+  std::map<std::string, uint64_t> eager, flush;
+};
+LazyGraphCounts& lazy_graph_counts() {
+  static auto* c = new LazyGraphCounts();
+  return *c;
+}
+void lazy_count(std::map<std::string, uint64_t> LazyGraphCounts::*map, const c10::OperatorHandle& op,
+                const char* reason) {
+  if (!profile_mapped_cpu()) return;
+  std::string key = op.schema().name();
+  if (!op.schema().overload_name().empty()) key += "." + op.schema().overload_name();
+  if (reason) key += std::string(" (") + reason + ")";
+  auto& c = lazy_graph_counts();
+  std::lock_guard<std::mutex> guard(c.m);
+  ++(c.*map)[key];
+}
+
+// One return of a recorded op: a written argument, or a fresh tensor.
+struct DeferredOutMeta {
+  int alias_arg = -1;
+  bool defined = false;
+  std::vector<int64_t> sizes, strides;
+  at::ScalarType dtype = at::ScalarType::Undefined;
+};
+
+struct DeferredNode {
+  explicit DeferredNode(c10::OperatorHandle h) : op(std::move(h)) {}
+  ~DeferredNode() {
+    if (!done) g_lg_dropped.fetch_add(1, std::memory_order_relaxed);
+  }
+  c10::OperatorHandle op;
+  std::vector<c10::IValue> inputs;                    // dropped once the node ran
+  // Output (out=) arguments, held weakly: their storage owns this node
+  // (pending writer), so a strong reference would be a cycle, and a write
+  // into a storage nobody holds need not run.  The view is rebuilt when it
+  // runs.  In-place targets are also read and stay in `inputs`.
+  struct WeakView {
+    bool defined = false;
+    c10::weak_intrusive_ptr<c10::StorageImpl> storage{c10::intrusive_ptr<c10::StorageImpl>()};
+    std::vector<int64_t> sizes, strides;
+    int64_t offset = 0;
+    at::ScalarType dtype = at::ScalarType::Undefined;
+  };
+  struct WeakWrite {
+    size_t arg = 0;
+    bool list = false;
+    std::vector<WeakView> views;
+  };
+  std::vector<WeakWrite> weak_writes;
+  std::vector<std::shared_ptr<DeferredNode>> after;   // ordering dependencies
+  std::vector<DeferredOutMeta> out_meta;
+  std::vector<c10::weak_intrusive_ptr<c10::StorageImpl>> outputs;  // fresh returns
+  uint64_t seq = 0;
+  // The dispatch state the op was called with (below autograd), restored
+  // when it runs.
+  c10::impl::LocalDispatchKeySet keys = c10::impl::tls_local_dispatch_key_set();
+  bool grad_mode = false;
+  // The backend's own thread-local settings the kernels read.
+  int conv_placement = g_conv_placement;
+  c10::DeviceIndex device = g_current_device;
+  bool done = false;  // ran, or failed (error set)
+  std::exception_ptr error;
+};
+
+void deferred_marker_deleter(void* ctx) {
+  delete static_cast<DeferredMarker*>(ctx);
+}
+
+DeferredMarker* marker_of(c10::StorageImpl* storage) {
+  return storage != nullptr && storage->data_ptr().get_deleter() == &deferred_marker_deleter
+      ? static_cast<DeferredMarker*>(storage->data_ptr().get_context())
+      : nullptr;
+}
+
+LazyAccess* lazy_access_of(c10::StorageImpl* storage) {
+  if (auto* marker = marker_of(storage)) return &marker->access;
+  if (auto* allocation = xdna_allocation_of(storage)) return &allocation->lazy_access;
+  return nullptr;
+}
+
+template <class F>
+void for_each_tensor(const c10::IValue& iv, F&& f) {
+  if (iv.isTensor()) {
+    f(iv.toTensor());
+  } else if (iv.isTensorList()) {
+    for (const at::Tensor t : iv.toTensorList()) f(t);
+  } else if (iv.isList()) {
+    for (const auto& e : iv.toListRef()) {
+      if (e.isTensor()) f(e.toTensor());
+    }
+  }
+}
+
+bool is_xdna(const at::Tensor& t) {
+  return t.defined() && t.device().type() == kXdnaType;
+}
+
+// Drops readers that died or ran, so the lists of long-lived storages (the
+// parameters) stay short.
+void prune_readers(std::vector<std::weak_ptr<DeferredNode>>& readers) {
+  if (readers.size() < 16) return;
+  readers.erase(std::remove_if(readers.begin(), readers.end(),
+                               [](const std::weak_ptr<DeferredNode>& w) {
+                                 auto n = w.lock();
+                                 return !n || n->done;
+                               }),
+                readers.end());
+}
+
+// The deferred output `so` takes the computed result `r`: its buffer (with the
+// XdnaAllocation, so a local lazy value, kept rows or a pending dW move along)
+// when the layout matches and nothing else holds it, else a copy.
+void adopt_result(const c10::intrusive_ptr<c10::StorageImpl>& so, const DeferredOutMeta& meta,
+                  at::Tensor r, const c10::OperatorHandle& op) {
+  auto* marker = marker_of(so.get());
+  // An undefined result keeps the marker: a later read fails with "data is
+  // not allocated".
+  if (marker == nullptr || !r.defined()) return;
+  TORCH_CHECK(r.sizes().equals(meta.sizes) && r.scalar_type() == meta.dtype,
+              "XDNA lazy graph: ", op.schema().name(), " returned ", r.sizes(), " ",
+              r.scalar_type(), " where its first run with the same argument shapes returned ",
+              c10::IntArrayRef(meta.sizes), " ", meta.dtype,
+              " (set XDNA_LAZY_GRAPH=0 for this workload)");
+  LazyAccess access = std::move(marker->access);
+  at::DataPtr old;
+  const bool movable = is_xdna(r) && r.storage_offset() == 0 &&
+      r.strides().equals(meta.strides) && !r.is_conj() && !r.is_neg() && r.use_count() == 1 &&
+      r.storage().use_count() == 1 && xdna_allocation_of(r.storage().unsafeGetStorageImpl()) &&
+      r.storage().nbytes() >= so->nbytes();
+  if (movable) {
+    auto* sr = r.storage().unsafeGetStorageImpl();
+    const size_t nbytes = sr->nbytes();
+    at::DataPtr data = sr->set_data_ptr(at::DataPtr(nullptr, r.device()));
+    sr->set_nbytes(0);
+    old = so->set_data_ptr(std::move(data));
+    so->set_nbytes(nbytes);
+    // A local lazy value moved with the buffer: its sources must materialize
+    // it (now through `so`) before they change.
+    auto* allocation = xdna_allocation_of(so.get());
+    std::shared_ptr<XdnaVirtualValue> value;
+    {
+      std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+      value = allocation->virtual_value;
+    }
+    if (value) {
+      for (const auto& seg : value->segments) {
+        auto* src = allocation_from_tensor(seg.source);
+        std::lock_guard<std::mutex> guard(src->virtual_mutex);
+        src->dependents.push_back(c10::weak_intrusive_ptr<c10::StorageImpl>(so));
+      }
+    }
+    g_lg_moved.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    old = so->set_data_ptr(g_xdna_allocator.allocate(so->nbytes()));
+    auto impl = c10::make_intrusive<c10::TensorImpl>(
+        c10::TensorImpl::VIEW, c10::Storage(so), c10::DispatchKeySet(c10::DispatchKey::PrivateUse1),
+        caffe2::TypeMeta::fromScalarType(meta.dtype));
+    impl->set_sizes_and_strides(meta.sizes, meta.strides);
+    at::Tensor(std::move(impl)).copy_(r);
+    g_lg_copied.fetch_add(1, std::memory_order_relaxed);
+  }
+  xdna_allocation_of(so.get())->lazy_access = std::move(access);
+}
+
+// A new tensor object viewing `storage`.  Kernels read the autograd version
+// (packed-copy tags), so it gets its own counter starting at `version`.
+at::Tensor tensor_on_storage(c10::intrusive_ptr<c10::StorageImpl> storage, at::IntArrayRef sizes,
+                             at::IntArrayRef strides, int64_t offset, at::ScalarType dtype,
+                             uint32_t version = 0) {
+  // The VIEW constructor adds no autograd keys; without ADInplaceOrView the
+  // tensor would be an inference tensor, which has no version counter.
+  const auto keys = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1)
+                        .add(c10::DispatchKey::ADInplaceOrView)
+                        .add(c10::DispatchKey::AutogradPrivateUse1);
+  auto impl = c10::make_intrusive<c10::TensorImpl>(
+      c10::TensorImpl::VIEW, c10::Storage(std::move(storage)), keys,
+      caffe2::TypeMeta::fromScalarType(dtype));
+  impl->set_sizes_and_strides(sizes, strides);
+  impl->set_storage_offset(offset);
+  impl->set_version_counter(c10::VariableVersion(version));
+  return at::Tensor(std::move(impl));
+}
+
+// The node's arguments with its written views rebuilt; false if nothing it
+// writes or returns is alive any more (the node need not run).
+bool node_arguments(const DeferredNode& n, torch::jit::Stack& stack) {
+  stack.assign(n.inputs.begin(), n.inputs.end());
+  bool needed = n.weak_writes.empty();
+  for (const auto& w : n.outputs) needed = needed || w.use_count() > 0;
+  std::vector<std::vector<at::Tensor>> rebuilt;
+  for (const auto& ww : n.weak_writes) {
+    std::vector<at::Tensor> views;
+    for (const auto& v : ww.views) {
+      if (!v.defined) {
+        views.emplace_back();
+      } else if (auto storage = v.storage.lock()) {
+        views.push_back(tensor_on_storage(std::move(storage), v.sizes, v.strides, v.offset, v.dtype));
+        needed = true;
+      } else {
+        // Dead target of a write that still has to run for its other effects.
+        views.push_back(at::empty_strided(v.sizes, v.strides,
+                                          at::TensorOptions().dtype(v.dtype).device(kXdnaType)));
+      }
+    }
+    if (ww.list) {
+      stack[ww.arg] = c10::List<at::Tensor>(views);
+    } else {
+      stack[ww.arg] = views.at(0);
+    }
+  }
+  return needed;
+}
+
+void execute_node(DeferredNode& n) {
+  if (!n.done && lazy_debug()) std::fprintf(stderr, "lazy run #%lu %s\n", (unsigned long)n.seq, n.op.schema().name().c_str());
+  if (n.done) {
+    if (n.error) std::rethrow_exception(n.error);
+    return;
+  }
+  torch::jit::Stack stack;
+  if (!node_arguments(n, stack)) {
+    n.done = true;  // writes only into storages that died: dropped
+    n.inputs.clear();
+    n.after.clear();
+    g_lg_dropped.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  try {
+    LazyInside inside;
+    struct Running {
+      const DeferredNode* prev = g_lazy_running;
+      ~Running() { g_lazy_running = prev; }
+    } running;
+    g_lazy_running = &n;
+    c10::impl::ForceDispatchKeyGuard keys(n.keys);
+    c10::AutoGradMode grad(n.grad_mode);
+    struct RestoreSettings {
+      int placement = g_conv_placement;
+      c10::DeviceIndex device = g_current_device;
+      ~RestoreSettings() {
+        g_conv_placement = placement;
+        g_current_device = device;
+      }
+    } restore;
+    g_conv_placement = n.conv_placement;
+    g_current_device = n.device;
+    n.op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), &stack);
+    TORCH_INTERNAL_ASSERT(stack.size() == n.out_meta.size(), "XDNA lazy graph: return count");
+    for (size_t j = 0; j < stack.size(); ++j) {
+      if (n.out_meta[j].alias_arg >= 0) continue;
+      auto so = n.outputs[j].lock();
+      if (!so || !stack[j].isTensor()) continue;
+      at::Tensor r = std::move(stack[j]).toTensor();
+      stack[j] = c10::IValue();
+      adopt_result(so, n.out_meta[j], std::move(r), n.op);
+    }
+  } catch (const std::exception& e) {
+    n.done = true;
+    n.inputs.clear();
+    n.after.clear();
+    try {
+      TORCH_CHECK(false, "XDNA lazy graph: the deferred ", n.op.schema().name(),
+                  " failed when its result was needed (set XDNA_LAZY_GRAPH=0 to see the "
+                  "error where the op is called): ", e.what());
+    } catch (...) {
+      n.error = std::current_exception();
+    }
+    std::rethrow_exception(n.error);
+  }
+  n.done = true;
+  n.inputs.clear();
+  n.after.clear();
+  g_lg_executed.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Runs `root` and every recorded node it depends on, in record order.
+void run_deferred(const std::shared_ptr<DeferredNode>& root) {
+  std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+  if (root->done) {
+    if (root->error) std::rethrow_exception(root->error);
+    return;
+  }
+  std::vector<std::shared_ptr<DeferredNode>> order, todo{root};
+  std::unordered_set<DeferredNode*> seen{root.get()};
+  while (!todo.empty()) {
+    auto n = std::move(todo.back());
+    todo.pop_back();
+    auto need = [&](const std::shared_ptr<DeferredNode>& d) {
+      if (d && !d->done && seen.insert(d.get()).second) todo.push_back(d);
+    };
+    for (const auto& d : n->after) need(d);
+    for (const auto& iv : n->inputs) {
+      for_each_tensor(iv, [&](const at::Tensor& t) {
+        if (!is_xdna(t)) return;
+        if (auto* marker = marker_of(t.storage().unsafeGetStorageImpl())) need(marker->node);
+      });
+    }
+    for (const auto& ww : n->weak_writes) {
+      for (const auto& v : ww.views) {
+        if (auto storage = v.storage.lock()) {
+          if (auto* marker = marker_of(storage.get())) need(marker->node);
+        }
+      }
+    }
+    order.push_back(std::move(n));
+  }
+  std::sort(order.begin(), order.end(),
+            [](const auto& a, const auto& b) { return a->seq < b->seq; });
+  g_lg_flushes.fetch_add(1, std::memory_order_relaxed);
+  for (const auto& n : order) execute_node(*n);
+}
+
+// Every recorded node not yet run, in record order.  A node that writes in
+// place into a tensor only it still holds would otherwise never run (the
+// storage and the node hold each other).
+std::vector<std::weak_ptr<DeferredNode>>& lazy_pending() {
+  static auto* v = new std::vector<std::weak_ptr<DeferredNode>>();  // under lazy_graph_mutex
+  return *v;
+}
+
+// Runs every pending node: at .item() and torch.xdna.synchronize(), where
+// eager mode would have run them already.
+void lazy_flush_all() {
+  if (!lazy_graph_enabled() || g_lazy_inside) return;
+  std::vector<std::shared_ptr<DeferredNode>> nodes;
+  {
+    std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+    for (auto& w : lazy_pending()) {
+      if (auto n = w.lock(); n && !n->done) nodes.push_back(std::move(n));
+    }
+    lazy_pending().clear();
+  }
+  for (const auto& n : nodes) run_deferred(n);
+}
+
+// A program with no sync point (.item(), synchronize()) would keep every
+// recorded op and its inputs forever: past this many pending ops all run.
+size_t lazy_max_pending() {
+  static const size_t limit = [] {
+    const char* raw = std::getenv("XDNA_LAZY_GRAPH_MAX_PENDING");
+    return raw && *raw ? size_t(std::max(1L, std::atol(raw))) : size_t(8192);
+  }();
+  return limit;
+}
+
+void resolve_deferred_storage(c10::StorageImpl* storage) {
+  std::vector<std::shared_ptr<DeferredNode>> need;
+  {
+    std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+    if (auto* marker = marker_of(storage)) need.push_back(marker->node);
+    // Inside an execution the dependency order decides: a pending writer
+    // recorded after the running node must not run first.
+    if (!g_lazy_inside) {
+      if (auto* access = lazy_access_of(storage)) {
+        for (const auto& w : access->writers) {
+          if (!w->done) need.push_back(w);
+        }
+      }
+    }
+  }
+  for (const auto& n : need) run_deferred(n);
+}
+
+LazyOutputUse lazy_output_use(const char* op, size_t output) {
+  LazyOutputUse use;
+  const DeferredNode* n = g_lazy_running;
+  if (n == nullptr || n->op.schema().name() != op || output >= n->outputs.size()) return use;
+  auto storage = n->outputs[output].lock();
+  if (!storage) return use;
+  // Ops whose XDNA kernels read a conv output kept in rows without unpacking
+  // it (stage 4); any other reader unpacks it first.
+  static const std::unordered_set<std::string> rows_readers = {
+      "aten::native_batch_norm", "aten::native_batch_norm_backward", "aten::leaky_relu",
+      "aten::leaky_relu_backward", "aten::relu", "aten::threshold_backward", "aten::add",
+      "aten::cat", "aten::clone", "aten::upsample_nearest2d", "aten::upsample_nearest2d_backward",
+      "aten::convolution_overrideable", "aten::convolution_backward_overrideable"};
+  std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+  auto* marker = marker_of(storage.get());
+  if (marker == nullptr) return use;
+  // A conv reads rows only on the NPU 3x3 path; the CPU convs unpack.
+  auto npu_conv = [](const DeferredNode& d, size_t weight_arg) {
+    if (d.inputs.size() <= weight_arg || !d.inputs[weight_arg].isTensor()) return false;
+    const auto& w = d.inputs[weight_arg].toTensor();
+    return w.defined() && w.dim() == 4 && w.size(2) == 3 && w.size(3) == 3 && w.size(1) % 64 == 0;
+  };
+  for (const auto& w : marker->access.readers) {
+    auto d = w.lock();
+    if (!d || d->done) continue;
+    const auto& name = d->op.schema().name();
+    use.known = true;
+    bool rows = rows_readers.count(name) > 0;
+    if (name == "aten::convolution_overrideable") rows = npu_conv(*d, 1);
+    if (name == "aten::convolution_backward_overrideable") rows = npu_conv(*d, 2);
+    use.plain_reader = use.plain_reader || !rows;
+    use.bn_reader = use.bn_reader || name == "aten::native_batch_norm";
+  }
+  if (!marker->access.writers.empty()) use.known = true;
+  if (lazy_debug()) {
+    std::string names;
+    for (const auto& w : marker->access.readers)
+      if (auto d = w.lock(); d && !d->done) names += " " + d->op.schema().name();
+    std::fprintf(stderr, "lazy use %s out%zu: known=%d plain=%d bn=%d writers=%zu readers:%s\n", op, output,
+                 use.known, use.plain_reader, use.bn_reader, marker->access.writers.size(), names.c_str());
+  }
+  return use;
+}
+
+// Before an eager op reads (or, `write`, writes) `t`: its producer and the
+// pending writers of its storage run; for a write also its recorded readers,
+// which must see the old bytes.
+void resolve_storage_for_access(c10::StorageImpl* storage, bool write,
+                                const c10::OperatorHandle& op) {
+  bool ran = false;
+  for (;;) {
+    std::vector<std::shared_ptr<DeferredNode>> need;
+    {
+      std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+      if (auto* marker = marker_of(storage)) {
+        if (!marker->node->done) need.push_back(marker->node);
+      }
+      if (auto* access = lazy_access_of(storage)) {
+        auto& writers = access->writers;
+        writers.erase(std::remove_if(writers.begin(), writers.end(),
+                                     [](const auto& w) { return w->done && !w->error; }),
+                      writers.end());
+        need.insert(need.end(), writers.begin(), writers.end());
+        if (write) {
+          for (const auto& w : access->readers) {
+            if (auto n = w.lock(); n && !n->done) need.push_back(std::move(n));
+          }
+          if (need.empty()) access->readers.clear();
+        }
+      }
+    }
+    if (need.empty()) break;
+    for (const auto& n : need) run_deferred(n);
+    ran = true;
+  }
+  if (ran) lazy_count(&LazyGraphCounts::flush, op, nullptr);
+}
+
+void resolve_for_access(const at::Tensor& t, bool write, const c10::OperatorHandle& op) {
+  if (is_xdna(t)) resolve_storage_for_access(t.storage().unsafeGetStorageImpl(), write, op);
+}
+
+// Schema facts the interceptor needs, computed once per op.
+struct LazyOpInfo {
+  const char* ineligible = nullptr;  // why the op never defers (nullptr: it may)
+  std::vector<uint8_t> arg_write;    // written in place (`a!`, or known hidden writes)
+  std::vector<uint8_t> arg_out;      // written without being read (out=)
+  std::vector<uint8_t> arg_view;     // `a`: aliased by a view return, not read
+  std::vector<int> ret_alias;        // per return: the written argument it is, or -1
+  bool fresh_returns = false;
+  // Backend hooks with no meta kernel whose output shapes never depend on the
+  // data: they learn from the first run without the meta check.
+  bool shape_stable = false;
+
+  // Per argument key (shapes, dtypes, integer arguments).
+  struct Entry {
+    enum class State { Learn, Ready, Never } state = State::Never;
+    const char* why = nullptr;  // Never: the reason
+    std::shared_ptr<const std::vector<DeferredOutMeta>> metas;  // Ready
+  };
+  struct KeyHash {
+    size_t operator()(const std::vector<int64_t>& v) const {
+      size_t h = v.size();
+      for (int64_t x : v) h ^= std::hash<int64_t>()(x) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  std::mutex cache_mutex;
+  std::unordered_map<std::vector<int64_t>, Entry, KeyHash> entries;
+};
+
+std::unique_ptr<LazyOpInfo> make_lazy_op_info(const c10::OperatorHandle& op) {
+  auto info = std::make_unique<LazyOpInfo>();
+  const auto& schema = op.schema();
+  const auto& args = schema.arguments();
+  const std::string& name = schema.name();
+  info->arg_write.assign(args.size(), 0);
+  info->arg_out.assign(args.size(), 0);
+  info->arg_view.assign(args.size(), 0);
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (const auto* alias = args[i].alias_info()) {
+      (alias->isWrite() ? info->arg_write : info->arg_view)[i] = 1;
+    }
+    info->arg_out[i] = args[i].is_out();
+  }
+  // A view whose schema does not say so (its input is a temporary).
+  if (name == "aten::_unsafe_view") info->arg_view[0] = 1;
+  // Writes without an annotation: BatchNorm's running statistics, and the
+  // destination of _copy_from (which it also returns).
+  if (name == "aten::native_batch_norm") info->arg_write[3] = info->arg_write[4] = 1;
+  const bool copy_from = name == "aten::_copy_from";
+  if (copy_from) info->arg_write[1] = info->arg_out[1] = 1;
+  info->shape_stable = name == "aten::convolution_overrideable" ||
+      name == "aten::convolution_backward_overrideable" || copy_from;
+
+  auto refuse = [&](const char* why) {
+    if (!info->ineligible) info->ineligible = why;
+  };
+  if (op.hasTag(at::Tag::nondeterministic_seeded)) refuse("random");
+  if (op.hasTag(at::Tag::inplace_view)) refuse("metadata");
+  if (name == "aten::_local_scalar_dense" || name == "aten::_unsafe_view" ||
+      name.find("resize") != std::string::npos || name.rfind("aten::set_", 0) == 0) {
+    refuse("special");
+  }
+  for (const auto& ret : schema.returns()) {
+    int alias_arg = -1;
+    if (ret.type()->kind() != c10::TypeKind::TensorType) {
+      refuse("returns");
+    } else if (copy_from) {
+      alias_arg = 1;
+    } else if (const auto* alias = ret.alias_info()) {
+      for (size_t i = 0; i < args.size() && alias->isWrite(); ++i) {
+        const auto* a = args[i].alias_info();
+        if (a && a->isWrite() && a->beforeSets() == alias->beforeSets() &&
+            args[i].type()->kind() == c10::TypeKind::TensorType) {
+          alias_arg = int(i);
+        }
+      }
+      if (alias_arg < 0) refuse("returns");
+    } else {
+      info->fresh_returns = true;
+    }
+    info->ret_alias.push_back(alias_arg);
+  }
+  for (const auto& arg : args) {
+    const auto type = arg.type()->str();
+    if (type.find("Generator") != std::string::npos || type.find("Storage") != std::string::npos ||
+        type.find("Stream") != std::string::npos) {
+      refuse("argument type");
+    }
+  }
+  return info;
+}
+
+LazyOpInfo& lazy_op_info(const c10::OperatorHandle& op) {
+  static std::mutex m;
+  static auto* map = new std::unordered_map<const c10::FunctionSchema*, std::unique_ptr<LazyOpInfo>>();
+  std::lock_guard<std::mutex> guard(m);
+  auto& slot = (*map)[&op.schema()];
+  if (!slot) slot = make_lazy_op_info(op);
+  return *slot;
+}
+
+// The shape key of one argument; false if the op must run eagerly.
+bool lazy_key_arg(const c10::IValue& iv, std::vector<int64_t>& key, bool& any_xdna,
+                  const char*& why) {
+  auto key_tensor = [&](const at::Tensor& t) {
+    if (!t.defined()) {
+      key.push_back(-1);
+      return true;
+    }
+    if (t.device().type() == kXdnaType) {
+      if (t.is_conj() || t.is_neg() || t.layout() != at::Layout::Strided) {
+        why = "flagged view";
+        return false;
+      }
+      any_xdna = true;
+      key.push_back(1);
+      key.push_back(int64_t(t.scalar_type()));
+      key.push_back(t.dim());
+      key.insert(key.end(), t.sizes().begin(), t.sizes().end());
+      key.insert(key.end(), t.strides().begin(), t.strides().end());
+      return true;
+    }
+    if (t.device().type() == c10::DeviceType::CPU && t.dim() == 0) {
+      key.push_back(2);
+      key.push_back(int64_t(t.scalar_type()));
+      key.push_back(t.unsafeGetTensorImpl()->is_wrapped_number());
+      return true;
+    }
+    why = "cpu tensor";
+    return false;
+  };
+  if (iv.isTensor()) return key_tensor(iv.toTensor());
+  if (iv.isNone()) {
+    key.push_back(4);
+    return true;
+  }
+  if (iv.isDevice()) {
+    if (iv.toDevice().type() != kXdnaType) {
+      why = "device";
+      return false;
+    }
+    key.push_back(3);
+    return true;
+  }
+  // Shapes may depend on integers and flags, never on float values.
+  if (iv.isInt()) {
+    key.push_back(5);
+    key.push_back(iv.toInt());
+    return true;
+  }
+  if (iv.isSymInt()) {
+    auto v = iv.toSymInt().maybe_as_int();
+    if (!v) {
+      why = "symbolic";
+      return false;
+    }
+    key.push_back(5);
+    key.push_back(*v);
+    return true;
+  }
+  if (iv.isBool()) {
+    key.push_back(6);
+    key.push_back(iv.toBool());
+    return true;
+  }
+  if (iv.isDouble()) {
+    key.push_back(7);
+    return true;
+  }
+  if (iv.isComplexDouble()) {
+    key.push_back(8);
+    return true;
+  }
+  if (iv.isString()) {
+    key.push_back(10);
+    key.push_back(int64_t(std::hash<std::string>()(iv.toStringRef())));
+    return true;
+  }
+  if (iv.isList()) {
+    const auto list = iv.toListRef();
+    key.push_back(9);
+    key.push_back(int64_t(list.size()));
+    for (const auto& e : list) {
+      if (!lazy_key_arg(e, key, any_xdna, why)) return false;
+    }
+    return true;
+  }
+  why = "argument";
+  return false;
+}
+
+// An argument as the meta kernel takes it: tensors become meta tensors of the
+// same layout, an xdna device becomes the meta device.
+c10::IValue lazy_meta_arg(const c10::IValue& iv) {
+  auto meta_tensor = [](const at::Tensor& t) -> at::Tensor {
+    if (!t.defined()) return t;
+    // CPU 0-dim scalars stay as they are: they mix with any device, and Python
+    // meta kernels turn wrapped numbers back into Python scalars (CPU only).
+    if (t.device().type() != kXdnaType) return t;
+    auto opts = at::TensorOptions().dtype(t.scalar_type()).device(c10::kMeta);
+    return at::empty_strided(t.sizes(), t.strides(), opts);
+  };
+  if (iv.isTensor()) return meta_tensor(iv.toTensor());
+  if (iv.isDevice()) return c10::IValue(c10::Device(c10::kMeta));
+  if (iv.isTensorList()) {
+    c10::List<at::Tensor> out;
+    for (const at::Tensor t : iv.toTensorList()) out.push_back(meta_tensor(t));
+    return out;
+  }
+  if (iv.isList()) {
+    auto list = iv.toList();
+    bool has_tensor = false;
+    for (const auto& e : list) has_tensor = has_tensor || static_cast<c10::IValue>(e).isTensor();
+    if (!has_tensor) return iv;
+    c10::impl::GenericList out(list.elementType());
+    for (const auto& e : list) out.push_back(lazy_meta_arg(e));
+    return out;
+  }
+  return iv;
+}
+
+// First sight of an argument key: the meta kernel must accept it (shapes do
+// not depend on the data) and must not resize a written argument.
+LazyOpInfo::Entry lazy_meta_check(const c10::OperatorHandle& op, const LazyOpInfo& info,
+                                  const torch::jit::Stack& stack, size_t base) {
+  using State = LazyOpInfo::Entry::State;
+  LazyOpInfo::Entry entry;
+  if (info.shape_stable) {
+    entry.state = State::Learn;
+    return entry;
+  }
+  g_lg_meta_calls.fetch_add(1, std::memory_order_relaxed);
+  try {
+    LazyInside inside;
+    torch::jit::Stack ms;
+    for (size_t i = base; i < stack.size(); ++i) ms.push_back(lazy_meta_arg(stack[i]));
+    const std::vector<c10::IValue> meta_args(ms.begin(), ms.end());
+    op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::Meta), &ms);
+    for (size_t i = 0; i < meta_args.size(); ++i) {
+      if (!info.arg_write[i]) continue;
+      bool same = true;
+      auto before = stack[base + i];
+      auto after = meta_args[i];
+      if (before.isTensor() && after.isTensor() && before.toTensor().defined()) {
+        same = before.toTensor().sizes().equals(after.toTensor().sizes());
+      }
+      if (!same) {
+        entry.why = "resizes";
+        return entry;
+      }
+    }
+    entry.state = State::Learn;
+  } catch (const std::exception& e) {
+    if (lazy_debug()) std::fprintf(stderr, "lazy meta %s: %.300s\n", op.schema().name().c_str(), e.what());
+    entry.why = "no meta shape";  // no meta kernel, or one that needs the data
+  }
+  return entry;
+}
+
+// The decision for one call: deferred, or eager (then `learn` asks the caller
+// to report the returns, which fixes the output shapes for this key).
+struct LazyDecision {
+  bool deferred = false;
+  LazyOpInfo* info = nullptr;
+  std::optional<std::vector<int64_t>> learn;
+  // Write epochs of the arguments the schema says are only read, taken before
+  // the learning run (lazy_learn_begin).
+  std::vector<std::pair<c10::intrusive_ptr<c10::StorageImpl>, uint64_t>> read_epochs;
+};
+
+// An argument as it is at the call: a recorded op must not see later changes
+// of the caller's tensor object (`param.data = ...`, set_, in-place metadata
+// ops), only of its storage contents, which the ordering edges cover.  XDNA
+// tensors become a new view of the same storage; CPU scalars are copied.
+c10::IValue lazy_snapshot(const c10::IValue& iv) {
+  auto snap = [](const at::Tensor& t) -> at::Tensor {
+    if (!t.defined()) return t;
+    if (t.device().type() != kXdnaType) {
+      LazyInside inside;
+      auto c = t.clone();
+      c.unsafeGetTensorImpl()->set_wrapped_number(t.unsafeGetTensorImpl()->is_wrapped_number());
+      return c;
+    }
+    auto v = tensor_on_storage(
+        c10::intrusive_ptr<c10::StorageImpl>::reclaim_copy(t.storage().unsafeGetStorageImpl()),
+        t.sizes(), t.strides(), t.storage_offset(), t.scalar_type(),
+        t.is_inference() ? 0 : t._version());
+    // Kernels read it: the conv forward keeps a packed input for the NPU dW
+    // only when the weight requires grad.
+    if (t.requires_grad()) v.set_requires_grad(true);
+    return v;
+  };
+  if (iv.isTensor()) return snap(iv.toTensor());
+  if (iv.isTensorList()) {
+    c10::List<at::Tensor> out;
+    for (const at::Tensor t : iv.toTensorList()) out.push_back(snap(t));
+    return out;
+  }
+  if (iv.isList()) {
+    auto list = iv.toList();
+    bool has_tensor = false;
+    for (const auto& e : list) has_tensor = has_tensor || static_cast<c10::IValue>(e).isTensor();
+    if (!has_tensor) return iv;
+    c10::impl::GenericList out(list.elementType());
+    for (const auto& e : list) out.push_back(lazy_snapshot(e));
+    return out;
+  }
+  return iv;
+}
+
+// Records op(stack args) and replaces the arguments with its returns.
+// Returns deferred == false, with the stack untouched, if the op must run now.
+LazyDecision lazy_try_defer(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
+  using State = LazyOpInfo::Entry::State;
+  LazyDecision decision;
+  auto& info = lazy_op_info(op);
+  decision.info = &info;
+  const char* why = info.ineligible;
+  const size_t n = op.schema().arguments().size();
+  const size_t base = stack->size() - n;
+  std::vector<int64_t> key;
+  if (why == nullptr) {
+    key.reserve(32);
+    bool any_xdna = false;
+    for (size_t i = base; i < stack->size() && why == nullptr; ++i) {
+      if (!lazy_key_arg((*stack)[i], key, any_xdna, why) && why == nullptr) why = "argument";
+      // Only xdna storages track pending writes (a CPU scalar is read only).
+      if (why == nullptr && info.arg_write[i - base]) {
+        for_each_tensor((*stack)[i], [&](const at::Tensor& t) {
+          if (t.defined() && !is_xdna(t)) why = "writes a cpu tensor";
+        });
+      }
+    }
+    if (why == nullptr && !any_xdna) why = "no xdna tensor";
+  }
+  std::shared_ptr<const std::vector<DeferredOutMeta>> metas;
+  if (why == nullptr) {
+    LazyOpInfo::Entry entry;
+    bool known = false;
+    {
+      std::lock_guard<std::mutex> guard(info.cache_mutex);
+      auto it = info.entries.find(key);
+      if (it != info.entries.end()) {
+        entry = it->second;
+        known = true;
+      }
+    }
+    if (!known) {
+      entry = lazy_meta_check(op, info, *stack, base);
+      std::lock_guard<std::mutex> guard(info.cache_mutex);
+      info.entries.emplace(key, entry);
+    }
+    if (entry.state == State::Never) {
+      why = entry.why;
+    } else if (entry.state == State::Learn) {
+      why = "learning shapes";
+      decision.learn = std::move(key);
+    } else {
+      metas = entry.metas;
+    }
+  }
+  if (why != nullptr) {
+    if (lazy_debug()) std::fprintf(stderr, "lazy eager %s.%s (%s)\n", op.schema().name().c_str(), op.schema().overload_name().c_str(), why);
+    g_lg_eager.fetch_add(1, std::memory_order_relaxed);
+    lazy_count(&LazyGraphCounts::eager, op, why);
+    return decision;
+  }
+
+  bool flush_now = false;
+  auto node = std::make_shared<DeferredNode>(op);
+  const std::vector<c10::IValue> args(stack->begin() + base, stack->end());
+  node->inputs.reserve(n);
+  for (const auto& iv : args) node->inputs.push_back(lazy_snapshot(iv));
+  node->out_meta = *metas;
+  node->grad_mode = c10::GradMode::is_enabled();
+  {
+    std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+    node->seq = ++g_lg_seq;
+    auto& pending = lazy_pending();
+    if (pending.size() >= 4096 && (pending.size() & 1023) == 0) {
+      pending.erase(std::remove_if(pending.begin(), pending.end(),
+                                   [](const auto& w) {
+                                     auto p = w.lock();
+                                     return !p || p->done;
+                                   }),
+                    pending.end());
+    }
+    pending.push_back(node);
+    flush_now = pending.size() > lazy_max_pending();
+    auto add_after = [&](const std::shared_ptr<DeferredNode>& d) {
+      if (d && d != node && !d->done) node->after.push_back(d);
+    };
+    // Reads first: they wait for the pending writers.
+    for (size_t i = 0; i < n; ++i) {
+      if (info.arg_write[i] || info.arg_view[i]) continue;
+      for_each_tensor(node->inputs[i], [&](const at::Tensor& t) {
+        if (!is_xdna(t)) return;
+        if (auto* access = lazy_access_of(t.storage().unsafeGetStorageImpl())) {
+          for (const auto& w : access->writers) add_after(w);
+          access->readers.push_back(node);
+          prune_readers(access->readers);
+        }
+      });
+    }
+    // Writes wait for every earlier reader and writer, then are the pending
+    // writer of that storage.
+    for (size_t i = 0; i < n; ++i) {
+      if (!info.arg_write[i]) continue;
+      for_each_tensor(node->inputs[i], [&](const at::Tensor& t) {
+        if (!is_xdna(t)) return;
+        if (auto* access = lazy_access_of(t.storage().unsafeGetStorageImpl())) {
+          for (const auto& w : access->readers) add_after(w.lock());
+          for (const auto& w : access->writers) add_after(w);
+          access->readers.clear();
+          access->writers.assign(1, node);
+        }
+      });
+    }
+  }
+  stack->resize(base);
+  for (const auto& m : node->out_meta) {
+    if (m.alias_arg >= 0) {
+      // The caller's own tensor (`x.add_(1) is x`).
+      node->outputs.emplace_back(c10::intrusive_ptr<c10::StorageImpl>());
+      stack->push_back(args[m.alias_arg]);
+      continue;
+    }
+    if (!m.defined) {
+      node->outputs.emplace_back(c10::intrusive_ptr<c10::StorageImpl>());
+      stack->emplace_back(at::Tensor());
+      continue;
+    }
+    const auto item = c10::elementSize(m.dtype);
+    const size_t nbytes = at::detail::computeStorageNbytes(m.sizes, m.strides, item);
+    auto* marker = new DeferredMarker();
+    marker->node = node;
+    auto storage = c10::make_intrusive<c10::StorageImpl>(
+        c10::StorageImpl::use_byte_size_t(), nbytes,
+        at::DataPtr(nullptr, marker, &deferred_marker_deleter, c10::Device(kXdnaType, 0)),
+        &g_xdna_allocator, /*resizable=*/true);
+    node->outputs.emplace_back(storage);
+    auto impl = c10::make_intrusive<c10::TensorImpl>(
+        c10::Storage(std::move(storage)), c10::DispatchKeySet(c10::DispatchKey::PrivateUse1),
+        caffe2::TypeMeta::fromScalarType(m.dtype));
+    impl->set_sizes_and_strides(m.sizes, m.strides);
+    stack->emplace_back(at::Tensor(std::move(impl)));
+  }
+  // Outputs (out=) are held weakly; in-place targets are also read, so the
+  // node keeps them (the full flush in lazy_flush_all bounds that cycle).
+  for (size_t i = 0; i < n; ++i) {
+    if (!info.arg_out[i] || node->inputs[i].isNone()) continue;
+    DeferredNode::WeakWrite ww;
+    ww.arg = i;
+    ww.list = !node->inputs[i].isTensor();
+    for_each_tensor(node->inputs[i], [&](const at::Tensor& t) {
+      DeferredNode::WeakView v;
+      if (t.defined()) {
+        v.defined = true;
+        v.storage = t.storage().getWeakStorageImpl();
+        v.sizes = t.sizes().vec();
+        v.strides = t.strides().vec();
+        v.offset = t.storage_offset();
+        v.dtype = t.scalar_type();
+      }
+      ww.views.push_back(std::move(v));
+    });
+    node->weak_writes.push_back(std::move(ww));
+    node->inputs[i] = c10::IValue();
+  }
+  if (lazy_debug()) std::fprintf(stderr, "lazy record #%lu %s.%s after=%zu\n", (unsigned long)node->seq, op.schema().name().c_str(), op.schema().overload_name().c_str(), node->after.size());
+  g_lg_recorded.fetch_add(1, std::memory_order_relaxed);
+  decision.deferred = true;
+  if (flush_now) lazy_flush_all();
+  return decision;
+}
+
+// Before the learning run (arguments resolved): the write epochs of the
+// storages the op should only read.
+void lazy_learn_begin(LazyDecision& decision, const c10::OperatorHandle& op,
+                      const torch::jit::Stack& stack) {
+  if (!decision.learn) return;
+  const auto& info = *decision.info;
+  const size_t n = op.schema().arguments().size();
+  const size_t base = stack.size() - n;
+  std::unordered_set<c10::StorageImpl*> written;
+  for (size_t i = 0; i < n; ++i) {
+    if (!info.arg_write[i]) continue;
+    for_each_tensor(stack[base + i], [&](const at::Tensor& t) {
+      if (is_xdna(t)) written.insert(t.storage().unsafeGetStorageImpl());
+    });
+  }
+  for (size_t i = 0; i < n; ++i) {
+    if (info.arg_write[i]) continue;
+    for_each_tensor(stack[base + i], [&](const at::Tensor& t) {
+      if (!is_xdna(t)) return;
+      auto* storage = t.storage().unsafeGetStorageImpl();
+      auto* allocation = xdna_allocation_of(storage);
+      if (allocation == nullptr || written.count(storage)) return;
+      decision.read_epochs.emplace_back(
+          c10::intrusive_ptr<c10::StorageImpl>::reclaim_copy(storage), allocation->write_epoch.load());
+    });
+  }
+}
+
+// After an eager run that `decision` asked to learn from: the returns' shapes
+// become the recorded shapes for this argument key.  An argument the schema
+// calls read-only but the run wrote (a hidden write) keeps the op eager.
+void lazy_learn(const LazyDecision& decision, const std::vector<at::Tensor>& returns) {
+  if (!decision.learn) return;
+  auto& info = *decision.info;
+  LazyOpInfo::Entry entry;
+  auto metas = std::make_shared<std::vector<DeferredOutMeta>>();
+  entry.state = LazyOpInfo::Entry::State::Ready;
+  if (returns.size() != info.ret_alias.size()) {
+    entry.state = LazyOpInfo::Entry::State::Never;
+    entry.why = "returns";
+  }
+  for (const auto& [storage, epoch] : decision.read_epochs) {
+    auto* allocation = xdna_allocation_of(storage.get());
+    if (allocation == nullptr || allocation->write_epoch.load() != epoch) {
+      entry.state = LazyOpInfo::Entry::State::Never;
+      entry.why = "hidden write";
+    }
+  }
+  for (size_t j = 0; j < returns.size() && entry.why == nullptr; ++j) {
+    DeferredOutMeta m;
+    m.alias_arg = info.ret_alias[j];
+    const auto& r = returns[j];
+    if (m.alias_arg < 0 && r.defined()) {
+      if (!is_xdna(r) || r.is_conj() || r.is_neg()) {
+        entry.state = LazyOpInfo::Entry::State::Never;
+        entry.why = "result off device";
+        break;
+      }
+      m.defined = true;
+      m.sizes = r.sizes().vec();
+      m.strides = r.strides().vec();
+      m.dtype = r.scalar_type();
+    }
+    metas->push_back(std::move(m));
+  }
+  if (entry.state == LazyOpInfo::Entry::State::Ready) entry.metas = std::move(metas);
+  g_lg_learned.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> guard(info.cache_mutex);
+  info.entries[*decision.learn] = std::move(entry);
+}
+
+// Eager path: the arguments' recorded producers and pending writers run
+// first, and for written arguments also their recorded readers.  View sources
+// are left alone.
+void lazy_prepare_eager(const c10::OperatorHandle& op, const torch::jit::Stack& stack) {
+  auto& info = lazy_op_info(op);
+  if (op.schema().name() == "aten::_local_scalar_dense") lazy_flush_all();
+  const size_t n = op.schema().arguments().size();
+  const size_t base = stack.size() - n;
+  for (size_t i = 0; i < n; ++i) {
+    if (info.arg_view[i]) continue;
+    const auto& iv = stack[base + i];
+    // A storage argument (set_) may be grown or rebound: written.
+    if (iv.isStorage()) {
+      const auto& storage = iv.toStorage();
+      if (storage.device_type() == kXdnaType)
+        resolve_storage_for_access(storage.unsafeGetStorageImpl(), true, op);
+      continue;
+    }
+    for_each_tensor(iv, [&](const at::Tensor& t) {
+      resolve_for_access(t, info.arg_write[i] != 0, op);
+    });
+  }
+}
+
+c10::OperatorHandle lazy_find_op(const char* qualified) {
+  std::string s(qualified);
+  const auto dot = s.find('.');
+  const std::string name = "aten::" + s.substr(0, dot);
+  const std::string overload = dot == std::string::npos ? "" : s.substr(dot + 1);
+  return c10::Dispatcher::singleton().findSchemaOrThrow(name.c_str(), overload.c_str());
+}
+
+template <size_t N>
+struct OpLiteral {
+  char s[N];
+  constexpr OpLiteral(const char (&v)[N]) {
+    for (size_t i = 0; i < N; ++i) s[i] = v[i];
+  }
+};
+
+// The returns of an unboxed kernel, for lazy_learn.
+template <class R>
+std::vector<at::Tensor> lazy_returns_of(const R& r) {
+  if constexpr (std::is_same_v<std::decay_t<R>, at::Tensor>) {
+    return {r};
+  } else if constexpr (c10::guts::is_instantiation_of<std::tuple, std::decay_t<R>>::value) {
+    std::vector<at::Tensor> out;
+    std::apply([&](const auto&... t) { (out.push_back(t), ...); }, r);
+    return out;
+  } else {
+    return {};
+  }
+}
+
+// The argument a deferred in-place or out= kernel returns by reference.
+template <class Ret, class... Args>
+Ret lazy_alias_return(int index, Args&... args) {
+  using Ptr = std::add_pointer_t<std::remove_reference_t<Ret>>;
+  Ptr out = nullptr;
+  int i = 0;
+  auto pick = [&](auto& a) {
+    if constexpr (std::is_convertible_v<decltype(&a), Ptr>) {
+      if (i == index) out = &a;
+    }
+    ++i;
+  };
+  (pick(args), ...);
+  TORCH_INTERNAL_ASSERT(out != nullptr, "XDNA lazy graph: aliased return not found");
+  return *out;
+}
+
+// An XDNA kernel behind the lazy graph interceptor.  With the graph off it is
+// the kernel itself plus one branch.
+template <OpLiteral Name, auto Fn>
+struct LazyKernel;
+
+template <OpLiteral Name, class Ret, class... Args, Ret (*Fn)(Args...)>
+struct LazyKernel<Name, Fn> {
+  static Ret call(Args... args) {
+    if (!lazy_graph_enabled() || g_lazy_inside) return Fn(args...);
+    static const c10::OperatorHandle op = lazy_find_op(Name.s);
+    auto stack = c10::impl::boxArgs<Args...>(args...);
+    auto decision = lazy_try_defer(op, &stack);
+    if (decision.deferred) {
+      if constexpr (std::is_reference_v<Ret>) {
+        return lazy_alias_return<Ret>(decision.info->ret_alias.at(0), args...);
+      } else {
+        return c10::impl::PopResult<Ret>::call(stack);
+      }
+    }
+    lazy_prepare_eager(op, stack);
+    lazy_learn_begin(decision, op, stack);
+    LazyInside inside;
+    if constexpr (std::is_reference_v<Ret>) {
+      decltype(auto) r = Fn(args...);
+      lazy_learn(decision, std::vector<at::Tensor>(decision.info->ret_alias.size()));
+      return r;
+    } else {
+      Ret r = Fn(args...);
+      lazy_learn(decision, lazy_returns_of(r));
+      return r;
+    }
+  }
+};
+
 } // namespace
 
 REGISTER_ALLOCATOR(c10::DeviceType::PrivateUse1, &g_xdna_allocator)
 C10_REGISTER_GUARD_IMPL(PrivateUse1, XdnaGuardImpl)
+
+// Kernels behind the lazy graph interceptor (factories and pure view kernels
+// stay direct: they never read or write data).
+#define XDNA_LAZY_FN(name, fn) TORCH_FN((LazyKernel<name, &fn>::call))
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("empty.memory_format", TORCH_FN(empty_memory_format));
@@ -6506,59 +7740,50 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   // copy, and in-place updates through it (Adam on complex parameters) were lost.
   m.impl("view_as_real", TORCH_FN(at::native::view_as_real));
   m.impl("view_as_complex", TORCH_FN(at::native::view_as_complex));
-  m.impl("resize_", TORCH_FN(resize_xdna_));
-  m.impl("set_.source_Storage", TORCH_FN(set_source_storage_xdna_));
-  m.impl(
-      "set_.source_Storage_storage_offset", TORCH_FN(set_storage_xdna_));
-  m.impl("set_.source_Tensor", TORCH_FN(set_source_tensor_xdna_));
-  m.impl("set_", TORCH_FN(set_empty_xdna_));
-  m.impl("mm", TORCH_FN(mm_xdna));
-  m.impl("avg_pool3d", TORCH_FN(avg_pool3d_xdna));
-  m.impl("avg_pool3d_backward", TORCH_FN(avg_pool3d_backward_xdna));
+  m.impl("resize_", XDNA_LAZY_FN("resize_", resize_xdna_));
+  m.impl("set_.source_Storage", XDNA_LAZY_FN("set_.source_Storage", set_source_storage_xdna_));
+  m.impl("set_.source_Storage_storage_offset", XDNA_LAZY_FN("set_.source_Storage_storage_offset", set_storage_xdna_));
+  m.impl("set_.source_Tensor", XDNA_LAZY_FN("set_.source_Tensor", set_source_tensor_xdna_));
+  m.impl("set_", XDNA_LAZY_FN("set_", set_empty_xdna_));
+  m.impl("mm", XDNA_LAZY_FN("mm", mm_xdna));
+  m.impl("avg_pool3d", XDNA_LAZY_FN("avg_pool3d", avg_pool3d_xdna));
+  m.impl("avg_pool3d_backward", XDNA_LAZY_FN("avg_pool3d_backward", avg_pool3d_backward_xdna));
   m.impl("_conj", TORCH_FN(conj_xdna));
   m.impl("_neg_view", TORCH_FN(neg_view_xdna));
-  m.impl("leaky_relu", TORCH_FN(leaky_relu_xdna));
-  m.impl("leaky_relu_backward", TORCH_FN(leaky_relu_backward_xdna));
-  m.impl("add.Tensor", TORCH_FN(add_tensor_xdna));
-  m.impl("add_.Tensor", TORCH_FN(add__xdna));
-  m.impl("relu", TORCH_FN(relu_xdna));
-  m.impl("relu_", TORCH_FN(relu__xdna));
-  m.impl("threshold_backward", TORCH_FN(threshold_backward_xdna));
-  m.impl("clone", TORCH_FN(clone_xdna));
-  m.impl("add.out", TORCH_FN(add_out_xdna));
-  m.impl("mul.out", TORCH_FN(mul_out_xdna));
-  m.impl("div.out", TORCH_FN(div_out_xdna));
-  m.impl("sqrt.out", TORCH_FN(sqrt_out_xdna));
-  m.impl("addcmul.out", TORCH_FN(addcmul_out_xdna));
-  m.impl("addcdiv.out", TORCH_FN(addcdiv_out_xdna));
-  m.impl("lerp.Scalar_out", TORCH_FN(lerp_scalar_out_xdna));
-  m.impl("sigmoid.out", TORCH_FN(sigmoid_out_xdna));
-  m.impl("sub.out", TORCH_FN(sub_out_xdna));
-  m.impl("mse_loss", TORCH_FN(mse_loss_xdna));
-  m.impl("smooth_l1_loss", TORCH_FN(smooth_l1_loss_xdna));
-  m.impl("addmm.out", TORCH_FN(addmm_out_xdna));
-  m.impl("bmm.out", TORCH_FN(bmm_out_xdna));
-  m.impl("cat", TORCH_FN(cat_xdna));
-  m.impl("upsample_nearest2d", TORCH_FN(upsample_nearest2d_xdna));
-  m.impl("native_batch_norm", TORCH_FN(native_batch_norm_xdna));
-  m.impl(
-      "native_batch_norm_backward",
-      TORCH_FN(native_batch_norm_backward_xdna));
-  m.impl(
-      "upsample_nearest2d_backward",
-      TORCH_FN(upsample_nearest2d_backward_xdna));
-  m.impl("_copy_from", TORCH_FN(copy_from));
-  m.impl("_copy_from_and_resize", TORCH_FN(copy_from_and_resize));
-  m.impl("convolution_overrideable", TORCH_FN(convolution_overrideable_xdna));
-  m.impl(
-      "convolution_backward_overrideable",
-      TORCH_FN(convolution_backward_overrideable_xdna));
-  m.impl("_thnn_fused_lstm_cell", TORCH_FN(fused_lstm_cell_xdna));
-  m.impl(
-      "_thnn_fused_lstm_cell_backward_impl",
-      TORCH_FN(fused_lstm_cell_backward_xdna));
-  m.impl("_thnn_fused_gru_cell", TORCH_FN(fused_gru_cell_xdna));
-  m.impl("_thnn_fused_gru_cell_backward", TORCH_FN(fused_gru_cell_backward_xdna));
+  m.impl("leaky_relu", XDNA_LAZY_FN("leaky_relu", leaky_relu_xdna));
+  m.impl("leaky_relu_backward", XDNA_LAZY_FN("leaky_relu_backward", leaky_relu_backward_xdna));
+  m.impl("add.Tensor", XDNA_LAZY_FN("add.Tensor", add_tensor_xdna));
+  m.impl("add_.Tensor", XDNA_LAZY_FN("add_.Tensor", add__xdna));
+  m.impl("relu", XDNA_LAZY_FN("relu", relu_xdna));
+  m.impl("relu_", XDNA_LAZY_FN("relu_", relu__xdna));
+  m.impl("threshold_backward", XDNA_LAZY_FN("threshold_backward", threshold_backward_xdna));
+  m.impl("clone", XDNA_LAZY_FN("clone", clone_xdna));
+  m.impl("add.out", XDNA_LAZY_FN("add.out", add_out_xdna));
+  m.impl("mul.out", XDNA_LAZY_FN("mul.out", mul_out_xdna));
+  m.impl("div.out", XDNA_LAZY_FN("div.out", div_out_xdna));
+  m.impl("sqrt.out", XDNA_LAZY_FN("sqrt.out", sqrt_out_xdna));
+  m.impl("addcmul.out", XDNA_LAZY_FN("addcmul.out", addcmul_out_xdna));
+  m.impl("addcdiv.out", XDNA_LAZY_FN("addcdiv.out", addcdiv_out_xdna));
+  m.impl("lerp.Scalar_out", XDNA_LAZY_FN("lerp.Scalar_out", lerp_scalar_out_xdna));
+  m.impl("sigmoid.out", XDNA_LAZY_FN("sigmoid.out", sigmoid_out_xdna));
+  m.impl("sub.out", XDNA_LAZY_FN("sub.out", sub_out_xdna));
+  m.impl("mse_loss", XDNA_LAZY_FN("mse_loss", mse_loss_xdna));
+  m.impl("smooth_l1_loss", XDNA_LAZY_FN("smooth_l1_loss", smooth_l1_loss_xdna));
+  m.impl("addmm.out", XDNA_LAZY_FN("addmm.out", addmm_out_xdna));
+  m.impl("bmm.out", XDNA_LAZY_FN("bmm.out", bmm_out_xdna));
+  m.impl("cat", XDNA_LAZY_FN("cat", cat_xdna));
+  m.impl("upsample_nearest2d", XDNA_LAZY_FN("upsample_nearest2d", upsample_nearest2d_xdna));
+  m.impl("native_batch_norm", XDNA_LAZY_FN("native_batch_norm", native_batch_norm_xdna));
+  m.impl("native_batch_norm_backward", XDNA_LAZY_FN("native_batch_norm_backward", native_batch_norm_backward_xdna));
+  m.impl("upsample_nearest2d_backward", XDNA_LAZY_FN("upsample_nearest2d_backward", upsample_nearest2d_backward_xdna));
+  m.impl("_copy_from", XDNA_LAZY_FN("_copy_from", copy_from));
+  m.impl("_copy_from_and_resize", XDNA_LAZY_FN("_copy_from_and_resize", copy_from_and_resize));
+  m.impl("convolution_overrideable", XDNA_LAZY_FN("convolution_overrideable", convolution_overrideable_xdna));
+  m.impl("convolution_backward_overrideable", XDNA_LAZY_FN("convolution_backward_overrideable", convolution_backward_overrideable_xdna));
+  m.impl("_thnn_fused_lstm_cell", XDNA_LAZY_FN("_thnn_fused_lstm_cell", fused_lstm_cell_xdna));
+  m.impl("_thnn_fused_lstm_cell_backward_impl", XDNA_LAZY_FN("_thnn_fused_lstm_cell_backward_impl", fused_lstm_cell_backward_xdna));
+  m.impl("_thnn_fused_gru_cell", XDNA_LAZY_FN("_thnn_fused_gru_cell", fused_gru_cell_xdna));
+  m.impl("_thnn_fused_gru_cell_backward", XDNA_LAZY_FN("_thnn_fused_gru_cell_backward", fused_gru_cell_backward_xdna));
 }
 
 struct FallbackStat {
@@ -6749,7 +7974,38 @@ void run_cpu_fallback(
   at::native::cpu_fallback(op, stack, false, c10::DispatchKey::CPU);
 }
 
+void xdna_cpu_fallback_run(const c10::OperatorHandle& op, torch::jit::Stack* stack);
+
 void xdna_cpu_fallback(
+    const c10::OperatorHandle& op,
+    torch::jit::Stack* stack) {
+  std::optional<LazyDecision> lazy;
+  if (lazy_graph_enabled() && !g_lazy_inside) {
+    lazy = lazy_try_defer(op, stack);
+    if (lazy->deferred) return;
+    lazy_prepare_eager(op, *stack);
+    lazy_learn_begin(*lazy, op, *stack);
+  }
+  LazyInside inside;
+  struct LearnReturns {
+    const std::optional<LazyDecision>& lazy;
+    const c10::OperatorHandle& op;
+    torch::jit::Stack* stack;
+    void report() const {
+      if (!lazy || !lazy->learn) return;
+      const size_t r = op.schema().returns().size();
+      std::vector<at::Tensor> returns;
+      for (size_t j = stack->size() - r; j < stack->size(); ++j) {
+        returns.push_back((*stack)[j].isTensor() ? (*stack)[j].toTensor() : at::Tensor());
+      }
+      lazy_learn(*lazy, returns);
+    }
+  } learn{lazy, op, stack};
+  xdna_cpu_fallback_run(op, stack);
+  learn.report();
+}
+
+void xdna_cpu_fallback_run(
     const c10::OperatorHandle& op,
     torch::jit::Stack* stack) {
   sync_host_threads();
@@ -6850,7 +8106,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     TORCH_CHECK(index == 0, "only xdna:0 is currently supported");
     g_current_device = 0;
   });
-  m.def("synchronize", []() {});
+  m.def("synchronize", []() { lazy_flush_all(); });
   m.def("is_available", []() { return true; });
   m.def("alignment", []() { return kPageAlignment; });
   m.def("cpu_mm", &cpu_mm_xdna);
@@ -7152,6 +8408,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("reset_mapped_cpu_stats", []() {
     std::lock_guard<std::mutex> guard(mapped_cpu_stats_mutex());
     mapped_cpu_stats_map().clear();
+     auto& c = lazy_graph_counts();
+    std::lock_guard<std::mutex> lazy_guard(c.m);
+    c.eager.clear();
+    c.flush.clear();
   });
   m.def("async_dw_stats", []() {
     py::dict out;
@@ -7209,6 +8469,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_consumed"] = pybind11::int_(g_lazy_consumed.load());
     out["lazy_materialized"] = pybind11::int_(g_lazy_materialized.load());
     out["bn_stats_reused"] = pybind11::int_(g_bn_stats_reused.load());
+    // Lazy graph (XDNA_LAZY_GRAPH=1): ops recorded, run, never needed; runs
+    // forced by eager ops; results that kept their buffer vs were copied.
+    out["lazy_graph_recorded"] = pybind11::int_(g_lg_recorded.load());
+    out["lazy_graph_executed"] = pybind11::int_(g_lg_executed.load());
+    out["lazy_graph_dropped"] = pybind11::int_(g_lg_dropped.load());
+    out["lazy_graph_flushes"] = pybind11::int_(g_lg_flushes.load());
+    out["lazy_graph_eager"] = pybind11::int_(g_lg_eager.load());
+    out["lazy_graph_moved"] = pybind11::int_(g_lg_moved.load());
+    out["lazy_graph_copied"] = pybind11::int_(g_lg_copied.load());
+    out["lazy_graph_meta_calls"] = pybind11::int_(g_lg_meta_calls.load());
+    return out;
+  });
+  // Per op (with XDNA_PROFILE_MAPPED_CPU=1): "eager" counts ops that ran at
+  // once and why, "flush" counts eager ops that had to run recorded nodes.
+  m.def("lazy_graph_stats", []() {
+    auto& c = lazy_graph_counts();
+    std::lock_guard<std::mutex> guard(c.m);
+    pybind11::dict out, eager, flush;
+    for (const auto& [k, v] : c.eager) eager[pybind11::str(k)] = pybind11::int_(v);
+    for (const auto& [k, v] : c.flush) flush[pybind11::str(k)] = pybind11::int_(v);
+    out["eager"] = eager;
+    out["flush"] = flush;
     return out;
   });
   m.def("is_xrt_backed", [](const at::Tensor& tensor) {
