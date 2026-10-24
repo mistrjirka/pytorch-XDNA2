@@ -2486,6 +2486,9 @@ struct Conv3x3wPacked {
   // Rows buffers (stage 6) are read by the deferred dW thread and by convs on
   // the main thread at the same time.
   std::mutex subs_mutex;
+  // The CPU may hold dirty lines of it (flush_for_npu_read; guarded by
+  // subs_mutex).
+  bool host_dirty = true;
 
   // A device-side window of this buffer (cached).
   ShimBo* sub(size_t offset, size_t size) {
@@ -2499,6 +2502,22 @@ struct Conv3x3wPacked {
     return b;
   }
 };
+
+// Before an NPU dispatch reads a buffer of host-written rows: flushes the CPU
+// cache once per acquire.  The host writes such a buffer only between
+// acquire_rows_buffer and the end of its kernel (rows tensors are immutable),
+// and the lines it reads back afterwards stay clean, which the NPU's reads of
+// DRAM never see.  (Streaming stores do not make a flush unnecessary: with
+// the lines cached the NPU read stale data on hardware, scratchpad
+// spike9/probe_nt.py.)  The dX and the dW of a conv read the same rows, so
+// this saves the second flush; the lock keeps the other reader from
+// dispatching before the flush ends.
+void flush_for_npu_read(Conv3x3wPacked& b, const char* what) {
+  std::lock_guard<std::mutex> lock(b.subs_mutex);
+  if (!b.host_dirty) return;
+  TORCH_CHECK(shim_bo_sync_to_device(b.bo) == 0, "failed to sync ", what, ": ", shim_last_error());
+  b.host_dirty = false;
+}
 
 std::mutex& packed_pool_mutex() {
   static auto* m = new std::mutex();
@@ -2571,6 +2590,7 @@ std::shared_ptr<Conv3x3wPacked> acquire_npu_out(size_t bytes) {
     TORCH_CHECK(shim_bo_sync_to_device(buf->bo) == 0,
                 "failed to sync conv3x3w output: ", shim_last_error());
   }
+  buf->host_dirty = false;  // the CPU only reads it
   return std::shared_ptr<Conv3x3wPacked>(buf, [](Conv3x3wPacked* b) {
     if (shim_dispatch_poisoned()) return;  // a stuck command may still use it: leak
     std::lock_guard<std::mutex> lock(out_pool_mutex());
@@ -2643,6 +2663,10 @@ std::shared_ptr<Conv3x3wPacked> acquire_rows_buffer(size_t bytes, std::array<int
   } else if (buf->shape != tag) {
     std::memset(buf->ptr, 0, bytes);
     buf->shape = tag;
+  }
+  {
+    std::lock_guard<std::mutex> lock(buf->subs_mutex);
+    buf->host_dirty = true;  // its new writer writes it next
   }
   return std::shared_ptr<Conv3x3wPacked>(buf, [](Conv3x3wPacked* b) {
     if (shim_dispatch_poisoned()) return;  // a stuck command may still use it: leak
@@ -3382,10 +3406,7 @@ struct XdnaConv3x3wRuntime {
       ScopedMappedCpu flush_phase("npu_conv3x3w.direct_flush");
       direct_row0 = static_cast<size_t>(
           direct->base - direct->margin * p.in_rs - static_cast<const uint16_t*>(direct->npu->ptr)) * 2;
-      // TODO: flushes the whole buffer on every read (dX and dW read it twice);
-      // track a clean flag if the flush shows up in profiles.
-      TORCH_CHECK(shim_bo_sync_to_device(direct->npu->bo) == 0,
-                  "failed to sync conv3x3w direct input: ", shim_last_error());
+      flush_for_npu_read(*direct->npu, "conv3x3w direct input");
       g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
     }
     auto x_sub = [&](const Conv3x3wPiece& pc) {
@@ -3406,8 +3427,7 @@ struct XdnaConv3x3wRuntime {
                   "XDNA conv3x3w: epilogue input is not in direct rows of the output grid");
       xe_row0 = static_cast<size_t>(xr.base - xr.margin * xr.row_stride -
                                     static_cast<const uint16_t*>(xr.npu->ptr)) * 2;
-      TORCH_CHECK(shim_bo_sync_to_device(xr.npu->bo) == 0,
-                  "failed to sync conv3x3w epilogue input: ", shim_last_error());
+      flush_for_npu_read(*xr.npu, "conv3x3w epilogue input");
       sums_buf = acquire_npu_out(static_cast<size_t>(n_blocks) * pieces.size() * kSumsBytes);
       epi->grad_sum.assign(size_t(p.cout), 0.0);
       epi->grad_dot.assign(size_t(p.cout), 0.0);
@@ -4025,8 +4045,7 @@ struct XdnaConv3x3wDwRuntime {
   ShimBo* operand_bo(const Conv3x3wDwPlan& p, const std::shared_ptr<Conv3x3wPacked>& buf,
                      const std::shared_ptr<XdnaConvRows>& rows) {
     if (!rows) return buf->bo;
-    TORCH_CHECK(shim_bo_sync_to_device(rows->npu->bo) == 0,
-                "failed to sync conv3x3w_dw rows: ", shim_last_error());
+    flush_for_npu_read(*rows->npu, "conv3x3w_dw rows");
     const auto rs = rows->row_stride;
     const size_t row0 = static_cast<size_t>(
         rows->base - rows->margin * rs - static_cast<const uint16_t*>(rows->npu->ptr)) * 2;
