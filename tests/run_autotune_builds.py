@@ -25,6 +25,7 @@ def cost():
 fake_c = types.SimpleNamespace(
     iron_builds_pending=lambda: 1 if state["step"] < BUILT_AT else 0,
     set_npu_mode=lambda m: state.update(mode=m),
+    conv_placements=lambda: [],
 )
 real_c, real_clock = device._C, time.perf_counter
 device._C = fake_c

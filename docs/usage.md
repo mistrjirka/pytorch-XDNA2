@@ -202,7 +202,10 @@ retune when a model or batch shape changes.
 Each 3x3 and 1x1 convolution shape (stride 1, or stride 2 for 3x3) is also measured: its first 7
 forward calls run on the NPU and on the CPU (timed), then it and its input gradient stay on the faster
 one. A 3x3 conv with at most 7 input channels (an RGB stem) runs on the NPU as a 1x1 conv of its
-im2col. The choice holds for the process, so
+im2col. The per-call timing cannot see what a CPU result costs the NPU ops around it (their
+packs and unpacks), so once the autotuner has chosen the mode it runs each CPU-placed shape on the
+NPU in ABBA blocks and keeps it there if the median step is at least 1 % faster
+(`autotune_result()["placements"]`). The choice holds for the process, so
 start timing after a few steps. `XDNA_CONV3X3W_MEASURE=0` uses the fixed cost model only.
 
 For a controlled comparison, choose a mode before starting the application:

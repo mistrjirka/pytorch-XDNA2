@@ -217,12 +217,19 @@ bool conv_measure_enabled() {
   return on;
 }
 
-// Stable addresses (std::map nodes); only the thread running convs updates them.
-ConvMeasure* conv_measure(const ConvMeasureKey& k) {
+// Stable addresses (std::map nodes); only the thread running convs updates
+// them, and the step autotuner overrides `npu` between steps.
+std::mutex& conv_measure_mutex() {
   static auto* m = new std::mutex();
+  return *m;
+}
+std::map<ConvMeasureKey, ConvMeasure>& conv_measure_table() {
   static auto* table = new std::map<ConvMeasureKey, ConvMeasure>();
-  std::lock_guard<std::mutex> lock(*m);
-  return &(*table)[k];
+  return *table;
+}
+ConvMeasure* conv_measure(const ConvMeasureKey& k) {
+  std::lock_guard<std::mutex> lock(conv_measure_mutex());
+  return &conv_measure_table()[k];
 }
 
 std::optional<ConvMeasureKey> conv_measure_key(const at::Tensor& input, const at::Tensor& weight,
@@ -9120,6 +9127,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     const int prev = g_conv_placement;
     g_conv_placement = mode;
     return prev;
+  });
+  // Decided conv placements, for the step autotuner: the per-call timing
+  // cannot see what a CPU result costs its NPU consumers (pack, unpack), so
+  // the tuner re-judges the CPU choices on whole-step time.
+  m.def("conv_placements", []() {
+    std::lock_guard<std::mutex> lock(conv_measure_mutex());
+    pybind11::list out;
+    for (const auto& [k, v] : conv_measure_table()) {
+      if (v.state != ConvMeasure::kDecided) continue;
+      pybind11::dict d;
+      d["key"] = pybind11::make_tuple(k[0], k[1], k[2], k[3], k[4], k[5], k[6]);
+      d["npu"] = v.npu;
+      d["npu_ms"] = v.npu_ms;
+      d["cpu_ms"] = v.cpu_ms;
+      out.append(d);
+    }
+    return out;
+  });
+  m.def("set_conv_placement_of", [](std::array<int64_t, 7> key, bool npu) {
+    std::lock_guard<std::mutex> lock(conv_measure_mutex());
+    auto it = conv_measure_table().find(key);
+    TORCH_CHECK(it != conv_measure_table().end() && it->second.state == ConvMeasure::kDecided,
+                "XDNA: no decided conv placement for this shape");
+    it->second.npu = npu;
   });
   m.def("conv3x3w_npu_runs", []() { return g_conv3x3w_npu_runs.load(); });
   m.def("iron_builds_pending", []() {

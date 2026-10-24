@@ -17,7 +17,8 @@ def tune(cost):
     """Steps until the tuner decides, the chosen mode, and slow steps taken."""
     state = {"mode": 2, "clock": 0.0}
     fake_c = types.SimpleNamespace(iron_builds_pending=lambda: 0,
-                                   set_npu_mode=lambda m: state.update(mode=m))
+                                   set_npu_mode=lambda m: state.update(mode=m),
+                                   conv_placements=lambda: [])
     real_c, real_clock = device._C, time.perf_counter
     device._C = fake_c
     time.perf_counter = lambda: state["clock"]

@@ -528,6 +528,64 @@ def _start_build_wait() -> None:
 NPU_MODES = {2: "all NPU paths", 1: "NPU without weight gradients", 0: "CPU only"}
 
 
+class _PlacementTuner:
+    """Re-judges the convolution shapes that the per-call timing put on the
+    CPU, on whole-step time.
+
+    The per-call timing (XDNA_CONV3X3W_MEASURE) compares one conv call on each
+    side.  It cannot see what a CPU result costs the ops around it: an NPU
+    consumer packs it, and an NPU producer's rows are unpacked for it.  So
+    after the mode is chosen, each CPU shape runs on the NPU for a while, in
+    ABBA blocks (NPU, CPU, CPU, NPU) of one transition step plus `steps`
+    timed steps, and stays there if the median step is faster by `tolerance`.
+    TODO: shapes, not call sites: two convs of one shape (lab04's stem and
+    VGG's first conv) move together.  Revisit when a placement key per call
+    site exists (stage 10 program bricks).
+    """
+
+    def __init__(self, steps: int, tolerance: float) -> None:
+        self.steps, self.tolerance = steps, tolerance
+        self.keys = [p["key"] for p in _C.conv_placements() if not p["npu"]]
+        self.result: list[dict] = []
+        self._next_key()
+
+    @property
+    def done(self) -> bool:
+        return self.key is None
+
+    def _next_key(self) -> None:
+        self.key = self.keys.pop(0) if self.keys else None
+        self.restart()
+
+    def restart(self) -> None:
+        """Drop this shape's measurements (a kernel build was pending)."""
+        self.order = ["npu", "cpu", "cpu", "npu"]
+        self.phase, self.skip, self.timed = 0, 1, 0
+        self.samples: dict[str, list[float]] = {"npu": [], "cpu": []}
+        if self.key is not None:
+            _C.set_conv_placement_of(self.key, True)
+
+    def step(self, ms: float) -> None:
+        import statistics
+
+        if self.skip > 0:
+            self.skip -= 1
+            return
+        self.samples[self.order[self.phase]].append(ms)
+        self.timed += 1
+        if self.timed < self.steps:
+            return
+        self.phase, self.timed, self.skip = self.phase + 1, 0, 1
+        if self.phase < len(self.order):
+            _C.set_conv_placement_of(self.key, self.order[self.phase] == "npu")
+            return
+        med = {k: statistics.median(v) for k, v in self.samples.items()}
+        npu = med["npu"] < med["cpu"] * (1.0 - self.tolerance)
+        _C.set_conv_placement_of(self.key, npu)
+        self.result.append({"key": self.key, "npu": npu, "step_ms": med})
+        self._next_key()
+
+
 class _StepAutotuner:
     """Times real training steps under each NPU mode and keeps the fastest.
 
@@ -555,8 +613,10 @@ class _StepAutotuner:
     """
 
     def __init__(self, warmup: int, steps: int, rounds: int, tolerance: float,
-                 drop_factor: float = 1.5) -> None:
+                 drop_factor: float = 1.5, placement_tolerance: float = 0.01) -> None:
         self.warmup, self.steps, self.tolerance = warmup, steps, tolerance
+        self.placement_tolerance = placement_tolerance
+        self.placement: _PlacementTuner | None = None
         self.drop_factor = drop_factor
         self.optimizer_id = None
         self.last = None
@@ -590,6 +650,14 @@ class _StepAutotuner:
         last, self.last = self.last, now
         self.seen += 1
         if last is None:
+            return
+        if self.placement is not None:
+            if _C.iron_builds_pending() > 0:
+                self.placement.restart()
+            else:
+                self.placement.step((now - last) * 1e3)
+            if self.placement.done:
+                self._finish()
             return
         if _C.iron_builds_pending() > 0:
             self._restart()
@@ -641,12 +709,26 @@ class _StepAutotuner:
         if med[best] > med[0] * (1.0 - self.tolerance):
             best = 0
         _C.set_npu_mode(best)
-        self.result = {"mode": best, "step_ms": med, "samples": self.samples}
-        self.active = False
+        self.mode_result = {"mode": best, "step_ms": med, "samples": self.samples}
         if os.environ.get("XDNA_AUTOTUNE_VERBOSE", "0") == "1":
             times = ", ".join(f"{NPU_MODES[m]} {med[m]:.1f}" for m in (2, 1, 0))
             print(f"xdna: using {NPU_MODES[best]} (median step ms: {times})",
                   file=sys.stderr, flush=True)
+        self.placement = _PlacementTuner(self.steps, self.placement_tolerance) if best else None
+        if self.placement is None or self.placement.done:
+            self._finish()
+
+    def _finish(self) -> None:
+        placements = self.placement.result if self.placement else []
+        self.result = {**self.mode_result, "placements": placements}
+        self.placement = None
+        self.active = False
+        if os.environ.get("XDNA_AUTOTUNE_VERBOSE", "0") == "1":
+            for r in placements:
+                med = r["step_ms"]
+                print(f"xdna: conv {r['key']} on {'NPU' if r['npu'] else 'CPU'} "
+                      f"(median step ms: NPU {med['npu']:.1f}, CPU {med['cpu']:.1f})",
+                      file=sys.stderr, flush=True)
 
 
 _AUTOTUNER: _StepAutotuner | None = None
@@ -675,7 +757,8 @@ def _start_npu_mode_selection() -> None:
 
 def autotune_result() -> dict | None:
     """The step autotuner's choice once it has finished, else None:
-    {"mode": 0|1|2, "step_ms": {mode: median step ms}}."""
+    {"mode": 0|1|2, "step_ms": {mode: median step ms}, "placements": [{"key":
+    conv shape, "npu": bool, "step_ms": {"npu"|"cpu": median}}]}."""
     return None if _AUTOTUNER is None else _AUTOTUNER.result
 
 
