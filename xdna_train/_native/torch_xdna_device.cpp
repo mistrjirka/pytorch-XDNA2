@@ -610,6 +610,9 @@ struct XdnaLazySegment {
   std::vector<float> scale, shift;  // per channel, empty: no affine
   XdnaAct act = XdnaAct::None;
   float slope = 0.f;            // Leaky only
+  // An im2col tap (stem_im2col): pixel (y, x) reads source (y + dy, x + dx),
+  // zero outside.  up == 1 and an NCHW source only.
+  int dy = 0, dx = 0;
 };
 
 struct Conv3x3wPacked;
@@ -949,7 +952,7 @@ std::vector<XdnaPackSegment> pack_segments(
     XdnaPackSegment ps{static_cast<const uint16_t*>(seg.source.const_data_ptr()), c0, channels,
                        int(seg.up), 1, 0, 0, seg.scale.empty() ? nullptr : seg.scale.data(),
                        seg.shift.empty() ? nullptr : seg.shift.data(), int(seg.act), seg.slope,
-                       nullptr, 0, 0, 0, 0, 0};
+                       nullptr, 0, 0, 0, 0, 0, seg.dy, seg.dx};
     if (auto rows = rows_of(seg.source)) {
       TORCH_CHECK(rows_alive, "XDNA: conv rows read without holding them");
       ps.rows = rows->base;
@@ -5777,7 +5780,10 @@ at::Tensor lazy_upsample2x(
   } else {
     segments.push_back(plain_segment(self));
   }
-  for (auto& seg : segments) seg.up *= 2;
+  for (auto& seg : segments) {
+    if (seg.dy || seg.dx) return {};  // the shift is in source pixels
+    seg.up *= 2;
+  }
   auto out = empty_memory_format(
       {self.sym_size(0), self.sym_size(1), output_size[0], output_size[1]},
       at::ScalarType::BFloat16, at::Layout::Strided, c10::Device(kXdnaType, 0), false,
@@ -6589,10 +6595,9 @@ at::Tensor convolution_cpu_xdna(
 // im2col: 9 * cin <= 64 channels are one chunk with the centre tap, so the
 // NPU computes 1 tap-chunk instead of 9 mostly-zero ones.  Channel
 // tap * cin + c holds x[c] shifted by tap (dy, dx), zero outside.  Forward
-// only: the backward runs as the 3x3 conv it is.
-// TODO: the im2col is torch ops on the host (B*9*cin*H*W writes); a pack
-// segment with a pixel shift would build it in the pack instead (revisit if
-// the stem's pack shows in profiles).
+// only: the backward runs as the 3x3 conv it is.  The im2col is a lazy
+// value of 9 shifted segments of the input: the conv pack builds it while
+// writing its rows, and it is written only if something else reads it.
 std::optional<std::pair<at::Tensor, at::Tensor>> stem_im2col(
     const at::Tensor& input, const at::Tensor& weight, c10::SymIntArrayRef stride,
     c10::SymIntArrayRef padding, c10::SymIntArrayRef dilation, bool transposed,
@@ -6617,16 +6622,32 @@ std::optional<std::pair<at::Tensor, at::Tensor>> stem_im2col(
     }
   }
   ScopedMappedCpu phase("aten::convolution.stem_im2col");
-  ensure_host_current(input);
   ensure_host_current(weight);
-  auto cols = xdna_empty_like_shape(
-      {c10::SymInt(B), c10::SymInt(9 * C), c10::SymInt(H), c10::SymInt(W)}, input.scalar_type());
-  {
-    auto xp = at::constant_pad_nd(cpu_alias(input), {1, 1, 1, 1});
-    auto c = cpu_alias(cols).view({B, 9, C, H, W});
-    for (int t = 0; t < 9; ++t) c.select(1, t).copy_(xp.narrow(2, t / 3, H).narrow(3, t % 3, W));
+  // The taps of an input that is itself lazy carry its pointwise (zero stays
+  // zero, as in the padded im2col); a source kept in rows is made NCHW first,
+  // since the shifted gather reads NCHW only.
+  std::vector<XdnaLazySegment> base;
+  if (auto value = virtual_value_of(input) ? consumable_value_of(input) : nullptr) {
+    base = segments_of(input, *value);
   }
-  mark_host_dirty(cols);
+  if (base.size() != 1 || base[0].up != 1 || base[0].dy || base[0].dx) {
+    base = {plain_segment(input.is_contiguous() ? input : input.contiguous())};
+  }
+  if (rows_of(base[0].source)) make_source_readable(base[0].source);
+  // Not ensure_host_current: that writes the source's lazy dependents, the
+  // input value itself among them.
+  sync_host(allocation_from_tensor(base[0].source));
+  auto im2col = std::make_shared<XdnaVirtualValue>();
+  for (int t = 0; t < 9; ++t) {
+    auto seg = base[0];
+    seg.dy = t / 3 - 1;
+    seg.dx = t % 3 - 1;
+    im2col->segments.push_back(std::move(seg));
+  }
+  auto cols = empty_memory_format(
+      {c10::SymInt(B), c10::SymInt(9 * C), c10::SymInt(H), c10::SymInt(W)}, input.scalar_type(),
+      at::Layout::Strided, c10::Device(kXdnaType, 0), false, at::MemoryFormat::Contiguous);
+  set_virtual_value(cols, std::move(im2col));
   // An inference tensor: the conv's weight cache keys on the tensor and is off
   // for these, so a fresh one at a reused address cannot hit a stale encoding.
   c10::InferenceMode no_cache;

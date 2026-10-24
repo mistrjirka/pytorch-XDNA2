@@ -583,6 +583,22 @@ inline void gather_segment(const XdnaPackSegment& sg, int b, int y, int x0, int 
   auto src_x = [&](int x) { return (down * x + sg.pb) / up; };
   const int sy = (down * y + sg.pa) / up;
   auto* t = reinterpret_cast<uint16_t (*)[kKStep]>(&tile[0][off]);
+  if (sg.dy | sg.dx) {
+    // The zero padding stays zero: the pointwise applies to real pixels only.
+    for (int xi = 0; xi < nx; ++xi) std::memset(t[xi], 0, std::size_t(n) * sizeof(uint16_t));
+    const int ty = y + sg.dy, tx = x0 + sg.dx;
+    if (ty < 0 || ty >= H) return;
+    const int a = tx < 0 ? -tx : 0, e = W - tx < nx ? W - tx : nx;
+    if (a >= e) return;
+    const std::size_t hw = std::size_t(H) * W;
+    gather_pixels(sg.src + ((std::size_t(b) * sg.channels + k0) * H + ty) * W + tx + a, hw, n, e - a,
+                  t + a);
+    if (sg.scale || sg.act) {
+      const Pointwise pw{sg.scale, sg.shift, sg.act, sg.slope};
+      for (int xi = a; xi < e; ++xi) apply_pointwise(t[xi], t[xi], n, pw, k0, 1);
+    }
+    return;
+  }
   if (sg.rows) {
     // Channels are contiguous in a row: copies, no transpose.
     for (int xi = 0; xi < nx; ++xi) {
@@ -1060,6 +1076,18 @@ void xdna_lazy_segments_write_bf16(
       for (int k = 0; k < sg.channels; ++k) {
         const uint16_t* sp = sg.src + (std::size_t(b) * sg.channels + k) * Hs * Ws;
         uint16_t* dp = dst + (std::size_t(b) * C + sg.c0 + k) * hw;
+        if (sg.dy | sg.dx) {
+          // An im2col tap: rows and columns shifted in, zeros outside.
+          std::memset(dp, 0, hw * sizeof(uint16_t));
+          const int xa = sg.dx < 0 ? -sg.dx : 0, xe = sg.dx > 0 ? W - sg.dx : W;
+          for (int y = 0; y < H; ++y) {
+            const int sy = y + sg.dy;
+            if (sy < 0 || sy >= H || xa >= xe) continue;
+            uint16_t* drow = dp + std::size_t(y) * W + xa;
+            apply_pointwise(sp + std::size_t(sy) * W + xa + sg.dx, drow, xe - xa, pw, k, 0);
+          }
+          continue;
+        }
         if (up == 1) {
           apply_pointwise(sp, dp, long(hw), pw, k, 0);
           continue;

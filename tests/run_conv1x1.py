@@ -58,5 +58,27 @@ for k, (B, C, H, W, O, bias) in [(1, s) for s in SHAPES] + [(3, s) for s in STEM
           flush=True)
     if not ok:
         failures.append((B, C, H, W, O))
+# A stem whose input is a lazy LeakyReLU: the im2col taps carry its pointwise
+# (the zero padding stays zero) and the pack reads it without writing it.
+torch.manual_seed(0)
+conv = torch.nn.Conv2d(3, 64, 3, padding=1).bfloat16()
+x = torch.randn(4, 3, 20, 24).bfloat16()
+ref = torch.nn.Conv2d(3, 64, 3, padding=1)
+ref.load_state_dict({k: v.float() for k, v in conv.state_dict().items()})
+yr = ref(torch.nn.functional.leaky_relu(x.float() - 0.3, 0.2))
+dev = conv.to("xdna")
+s0 = xdna_train.allocator_stats()
+xd.reset_mapped_cpu_stats()
+with torch.no_grad():
+    y = dev(torch.nn.functional.leaky_relu(x.to("xdna") - 0.3, 0.2))
+s1 = xdna_train.allocator_stats()
+fwd = xd.mapped_cpu_stats().get("npu_conv3x3w.fwd.run", {}).get("calls", 0)
+ey = rel(y.cpu(), yr)
+mat = s1["lazy_materialized"] - s0["lazy_materialized"]
+ok = fwd >= 1 and ey < 0.02 and mat == 0
+print(f"stem of a lazy value: npu fwd {fwd} y rel {ey:.4f} materialized {mat} {'OK' if ok else 'FAIL'}",
+      flush=True)
+if not ok:
+    failures.append("stem of a lazy value")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

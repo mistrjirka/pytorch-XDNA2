@@ -24,6 +24,10 @@ struct XdnaPackSegment {
   const uint16_t* rows;
   long block_stride, row_stride;  // elements
   int rows_s, rows_so, rows_wp;
+  // An im2col tap (a 3x3 conv with few input channels as a 1x1 conv): target
+  // pixel (y, x) reads source pixel (y + dy, x + dx), zero outside the
+  // image.  Only for up == down == 1 and NCHW sources (src, not rows).
+  int dy, dx;
 };
 
 // The grid of a tensor kept in conv rows (stage 4): B x C x H x W in the strip
