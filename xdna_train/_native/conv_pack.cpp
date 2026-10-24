@@ -1403,6 +1403,164 @@ void xdna_rows_depth_to_space_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src
 }  // extern "C"
 
 namespace {
+constexpr int kEwC = 64, kEwX = 64;  // a tile: 64 pixels of one image row x 64 channels
+
+[[gnu::always_inline]] inline float ew_round(float x) { return bf16_to_f32(f32_to_bf16(x)); }
+
+// t[i * kEwC + c] = leaf channel c0 + c at pixel (b, y, x0 + i): pixel-major,
+// so rows (a pixel's channels contiguous) load without a transpose.
+XDNA_SIMD_CLONES
+void ew_load(const XdnaEwLeaf& L, int b, int y, int x0, int nx, int c0, int nc, int C, int H, int W,
+             float* t) {
+  uint16_t tile[kEwX][kKStep];
+  static_assert(kKStep == kEwC, "tile rows are one channel block");
+  if (L.rows.p) {
+    const XdnaRowsGeom g{0, C, H, W, L.S, L.So, L.wp};
+    const Pointwise pw{L.scale, L.shift, L.act, L.slope};
+    for (int i = 0; i < nx; ++i) {
+      const uint16_t* s = rows_at(L.rows, c0 / kN, long(row_of(g, b, y, x0 + i))) + c0 % kN;
+      if (pw.scale || pw.act) {
+        apply_pointwise(s, tile[i], nc, pw, c0, 1);
+        s = tile[i];
+      }
+      float* d = t + i * kEwC;
+#pragma omp simd
+      for (int c = 0; c < nc; ++c) d[c] = bf16_to_f32(s[c]);
+    }
+    return;
+  }
+  if (!L.nchw) {
+    for (int i = 0; i < nx; ++i)
+      for (int c = 0; c < nc; ++c) t[i * kEwC + c] = L.value;
+    return;
+  }
+  const std::size_t hw = std::size_t(H) * W;
+  const uint16_t* s = L.nchw + std::size_t(b) * L.sample_stride + std::size_t(c0) * hw + std::size_t(y) * W + x0;
+  // 8 planes at a time (see ew_store_nchw).
+  int c = 0;
+  for (; c + 8 <= nc; c += 8) {
+    int i = 0;
+    for (; i + 8 <= nx; i += 8) transpose8x8_u16(s + std::size_t(c) * hw + i, hw, &tile[i][c], kKStep);
+    for (; i < nx; ++i)
+      for (int k = 0; k < 8; ++k) tile[i][c + k] = s[std::size_t(c + k) * hw + i];
+  }
+  for (; c < nc; ++c)
+    for (int i = 0; i < nx; ++i) tile[i][c] = s[std::size_t(c) * hw + i];
+  for (int i = 0; i < nx; ++i) {
+    float* d = t + i * kEwC;
+#pragma omp simd
+    for (int c = 0; c < nc; ++c) d[c] = bf16_to_f32(tile[i][c]);
+  }
+}
+
+// The tile as bf16 into NCHW planes (plane c at d + c * plane).
+XDNA_SIMD_CLONES
+void ew_store_nchw(const float* r, int nx, int nc, uint16_t* d, std::size_t plane) {
+  uint16_t out[kEwX][kEwC];
+  for (int i = 0; i < nx; ++i) {
+#pragma omp simd
+    for (int c = 0; c < kEwC; ++c) out[i][c] = f32_to_bf16(r[i * kEwC + c]);
+  }
+  // 8 planes at a time across the whole run: the planes are often 2^k bytes
+  // apart, and touching all 64 at once thrashed their cache sets (5x slower).
+  int c = 0;
+  for (; c + 8 <= nc; c += 8) {
+    int i = 0;
+    for (; i + 8 <= nx; i += 8) transpose8x8_u16(&out[i][c], kEwC, d + std::size_t(c) * plane + i, plane);
+    for (; i < nx; ++i)
+      for (int k = 0; k < 8; ++k) d[std::size_t(c + k) * plane + i] = out[i][c + k];
+  }
+  for (; c < nc; ++c)
+    for (int i = 0; i < nx; ++i) d[std::size_t(c) * plane + i] = out[i][c];
+}
+
+// One partial sum per channel lane: a single fp32 accumulator is a serial
+// add chain (no reassociation without -ffast-math), 4x slower than the loads.
+XDNA_SIMD_CLONES
+double ew_tile_sum(const float* r, int nx, int nc) {
+  float acc[kEwC] = {};
+  for (int i = 0; i < nx; ++i) {
+#pragma omp simd
+    for (int c = 0; c < nc; ++c) acc[c] += r[i * kEwC + c];
+  }
+  double t = 0.0;
+  for (int c = 0; c < nc; ++c) t += acc[c];
+  return t;
+}
+
+XDNA_SIMD_CLONES
+void ew_apply(int code, float alpha, float* a, const float* b, int n) {
+  switch (code) {
+    case kEwAdd:
+#pragma omp simd
+      for (int i = 0; i < n; ++i) a[i] = ew_round(a[i] + b[i]);
+      break;
+    case kEwSub:
+#pragma omp simd
+      for (int i = 0; i < n; ++i) a[i] = ew_round(a[i] - b[i]);
+      break;
+    case kEwMul:
+#pragma omp simd
+      for (int i = 0; i < n; ++i) a[i] = ew_round(a[i] * b[i]);
+      break;
+    case kEwSquare:
+#pragma omp simd
+      for (int i = 0; i < n; ++i) a[i] = ew_round(a[i] * a[i]);
+      break;
+    case kEwMulScalar:
+#pragma omp simd
+      for (int i = 0; i < n; ++i) a[i] = ew_round(a[i] * alpha);
+      break;
+    default:
+      break;
+  }
+}
+}  // namespace
+
+extern "C" double xdna_ew_eval_bf16(const XdnaEwInstr* code, int ncode, const XdnaEwLeaf* leaves, int B,
+                                    int C, int H, int W, uint16_t* dst, long dst_sample_stride) {
+  double total = 0.0;
+#pragma omp parallel num_threads(g_pack_threads) reduction(+ : total)
+  {
+    // One tile per stack level (the stack is at most ncode deep).
+    std::vector<float> stack(std::size_t(ncode) * kEwC * kEwX);
+#pragma omp for collapse(2) schedule(static)
+    for (int b = 0; b < B; ++b) {
+      for (int y = 0; y < H; ++y) {
+        for (int x0 = 0; x0 < W; x0 += kEwX) {
+          const int nx = W - x0 < kEwX ? W - x0 : kEwX;
+          for (int c0 = 0; c0 < C; c0 += kEwC) {
+            const int nc = C - c0 < kEwC ? C - c0 : kEwC;
+            int sp = 0;
+            for (int k = 0; k < ncode; ++k) {
+              const XdnaEwInstr& in = code[k];
+              if (in.code == kEwLeaf) {
+                ew_load(leaves[in.leaf], b, y, x0, nx, c0, nc, C, H, W, &stack[std::size_t(sp++) * kEwC * kEwX]);
+              } else if (in.code == kEwSquare || in.code == kEwMulScalar) {
+                ew_apply(in.code, in.alpha, &stack[std::size_t(sp - 1) * kEwC * kEwX], nullptr, nx * kEwC);
+              } else {
+                --sp;
+                ew_apply(in.code, in.alpha, &stack[std::size_t(sp - 1) * kEwC * kEwX],
+                         &stack[std::size_t(sp) * kEwC * kEwX], nx * kEwC);
+              }
+            }
+            // Tile entries past nc / nx are left over from other tiles: never read.
+            const float* r = stack.data();
+            if (dst) {
+              ew_store_nchw(r, nx, nc, dst + std::size_t(b) * dst_sample_stride + (std::size_t(c0) * H + y) * W + x0,
+                            std::size_t(H) * W);
+            } else {
+              total += ew_tile_sum(r, nx, nc);
+            }
+          }
+        }
+      }
+    }
+  }
+  return total;
+}
+
+namespace {
 // 2x2 / stride 2 max-pool over rows of grid gi (even H, W) into the pooled
 // grid go, the input's lazy pointwise applied first (pointwise_one: the bytes
 // eager would pool).  Ties and NaN as ATen's CPU kernel: the first maximum in

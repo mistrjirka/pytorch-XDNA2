@@ -114,7 +114,7 @@ workloads listed in section 4; "default" means default env, warm conv3x3w stream
 | `XDNA_HOLD_CPU_DW` | 1 (only matters with DEFER) | hold queued CPU dW until the NPU dW starts | cpp:582 | experiment | log only | REMOVE | removed |
 | `XDNA_LAZY_DECODER_VALUES` | 0 | keep cat/upsample results virtual and fuse them into the next conv | cpp:1013,4176 | experiment | README: "gain smaller and more variable"; here `=1`: 3762/4245 vs 3660/4159 ms (+2 %, i.e. no gain); source of the recent set_(Storage)/view audit bugs | REMOVE | removed |
 | `XDNA_LAZY_DECODER_DW` | 0 | CPU dW directly from the virtual decoder inputs | cpp:4997 | experiment | none; here (with lazy values) +8 % | REMOVE | removed |
-| `XDNA_PROFILE_MAPPED_CPU` | 0 | per-handler counters (`mapped_cpu_stats()`) | cpp:1535 | debug | used by tests, tuner tools | KEEP | kept |
+| `XDNA_PROFILE_MAPPED_CPU` | 0 | per-handler counters (`mapped_cpu_stats()`); 2 adds the span timeline (`mapped_cpu_timeline()`) | cpp:1535 | debug | used by tests, tuner tools | KEEP | kept |
 | `XDNA_PROFILE_FALLBACK` | 0 | per-op CPU-fallback counters | cpp:5736; training_coverage.py:13 | debug | coverage tool | KEEP | kept |
 | `XDNA_ZERO_COPY_FALLBACK` | 1 | `0` uses PyTorch's copying CPU fallback | cpp:5895 | debug | bisecting tool for fallback bugs | KEEP-BUT-DOCUMENT | kept |
 | `XDNA_ADOPT_HOST_OUTPUTS` | 1 | `0` skips the CPU allocator wrapper | cpp:5933 | debug | README | KEEP | kept |

@@ -658,6 +658,19 @@ struct XdnaVirtualValue {
   // first reader runs it, or, if that is the activation backward it can fold
   // in, runs it with the epilogue instead (act_backward_by_epilogue).
   std::shared_ptr<PendingConvDx> pending_dx;
+  // A composite of whole tensors, `operands` (producer views; their epochs are
+  // checked like segment sources): a 2-D cat along dim 1 of flattened 4-D
+  // tensors (FlatCat, a perceptual loss's feature vector), an elementwise op
+  // of equally shaped tensors (Elementwise: ew_code, a kEw* code of
+  // conv_pack.h, on operands a[, b]), or every element ew_alpha (Fill, a bf16
+  // value: a mean's gradient).  No segments, no rows: only the composite
+  // readers (run_ew) and materialize_virtual read it.  Never 4-D, so the
+  // 4-D readers of segment / rows values (conv pack, rows kernels) never see
+  // one.
+  enum class Composite { None, FlatCat, Elementwise, Fill } composite = Composite::None;
+  int ew_code = 0;
+  float ew_alpha = 0.f;
+  std::vector<XdnaLazySegment> operands;
   // The producer's view, so it can be materialized from the storage alone (an
   // alias with other sizes, a storage resize, a dependent of another storage).
   std::vector<int64_t> sizes, strides;
@@ -908,6 +921,14 @@ void sync_value_sources(const XdnaVirtualValue& value) {
                 "(set XDNA_LAZY_POINTWISE=0 to compute such ops eagerly)");
     if (!rows_of(seg.source)) sync_host(src);
   }
+  for (const auto& op : value.operands) {
+    auto* src = allocation_from_tensor(op.source);
+    TORCH_CHECK(src->write_epoch.load() == op.source_epoch,
+                "XDNA: the input of a lazy value was modified after the value was created "
+                "(set XDNA_LAZY_POINTWISE=0 to compute such ops eagerly)");
+    // A lazy operand is read through its own value (run_ew, write_composite_into).
+    if (!virtual_value_peek(op.source)) sync_host(src);
+  }
 }
 
 void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation);
@@ -1003,7 +1024,7 @@ void set_virtual_value(const at::Tensor& tensor, std::shared_ptr<XdnaVirtualValu
   value->strides.assign(tensor.strides().begin(), tensor.strides().end());
   value->storage_offset = tensor.storage_offset();
   value->dtype = tensor.dtype();
-  for (auto& seg : value->segments) {
+  for (auto* list : {&value->segments, &value->operands}) for (auto& seg : *list) {
     auto* src = allocation_from_tensor(seg.source);
     seg.source_epoch = src->write_epoch.load();
     std::lock_guard<std::mutex> guard(src->virtual_mutex);
@@ -1084,6 +1105,10 @@ void write_virtual_into(const XdnaVirtualValue& value, uint16_t* dst, at::IntArr
   }
 }
 
+// Defined with the composite values: writes a composite value into out (its
+// producer view).  Called with out's virtual_mutex held.
+void write_composite_into(const XdnaVirtualValue& value, const at::Tensor& out);
+
 void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation) {
   run_pending_value(allocation);
   std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
@@ -1098,7 +1123,11 @@ void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation) 
   impl->set_sizes_and_strides(value->sizes, value->strides);
   impl->set_storage_offset(value->storage_offset);
   auto out = at::Tensor(std::move(impl));
-  write_virtual_into(*value, static_cast<uint16_t*>(out.mutable_data_ptr()), out.sizes(), out.size(1), 0);
+  if (value->composite != XdnaVirtualValue::Composite::None) {
+    write_composite_into(*value, out);
+  } else {
+    write_virtual_into(*value, static_cast<uint16_t*>(out.mutable_data_ptr()), out.sizes(), out.size(1), 0);
+  }
   allocation->virtual_value.reset();
   allocation->coherency = XdnaCoherency::HostDirty;
   g_lazy_materialized.fetch_add(1, std::memory_order_relaxed);
@@ -2092,6 +2121,27 @@ void record_lazy_write(const char* kind, std::chrono::steady_clock::time_point t
   stat.total_ns += uint64_t(ns);
 }
 
+// XDNA_PROFILE_MAPPED_CPU=2 also keeps every scope as (thread, name, start,
+// end), for critical-path analysis (mapped_cpu_timeline()).
+struct MappedCpuSpan {
+  uint64_t tid;
+  const char* name;
+  int64_t t0, t1;  // steady_clock ns
+};
+
+bool profile_timeline() {
+  static const bool enabled = [] {
+    const char* raw = std::getenv("XDNA_PROFILE_MAPPED_CPU");
+    return raw != nullptr && raw[0] == '2';
+  }();
+  return enabled;
+}
+
+std::vector<MappedCpuSpan>& mapped_cpu_timeline_spans() {
+  static auto* spans = new std::vector<MappedCpuSpan>();
+  return *spans;
+}
+
 class ScopedMappedCpu {
  public:
   explicit ScopedMappedCpu(const char* name)
@@ -2111,6 +2161,12 @@ class ScopedMappedCpu {
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             end - start_).count());
     record_mapped_cpu_ns(name_, ns);
+    if (profile_timeline()) {
+      const uint64_t tid = std::hash<std::thread::id>()(std::this_thread::get_id());
+      std::lock_guard<std::mutex> guard(mapped_cpu_stats_mutex());
+      mapped_cpu_timeline_spans().push_back(
+          {tid, name_, start_.time_since_epoch().count(), end.time_since_epoch().count()});
+    }
   }
  private:
   const char* name_;
@@ -2771,6 +2827,8 @@ struct ConvPrologueInput {
   std::shared_ptr<XdnaVirtualValue> keep;
 };
 std::optional<ConvPrologueInput> conv_prologue_input(const at::Tensor& x);
+// XDNA_CONV3X3W_TRACE: why a rows input of a packing conv was not read directly.
+void trace_no_prologue(const at::Tensor& x, const char* phase, int plan_prologue);
 // Defined with conv_prologue_input: one chunk's prologue B object.
 void write_prologue_object(uint8_t* o, const XdnaLazySegment* seg, int64_t c0, int64_t channels,
                            int64_t wp, int64_t h, int64_t m_total, int64_t row0);
@@ -3229,6 +3287,17 @@ struct XdnaConv3x3wRuntime {
                 "XDNA conv3x3w: direct input changed after planning");
     auto x_in = direct ? ConvPackInput{} : conv_pack_input(x);
     if (p.stride2) x_in.segs = stride2_phases(x_in.segs, p.cin);
+    if (trace && !direct) {
+      trace_no_prologue(x, phase, int(p.prologue));
+      // Where a pack comes from: per segment c=channels, u=upsample, a=affine,
+      // r=read from rows (else NCHW), act code.
+      std::string src;
+      for (const auto& sg : x_in.segs)
+        src += " [c" + std::to_string(sg.channels) + (sg.up > 1 ? " u" + std::to_string(sg.up) : "") +
+            (sg.scale ? " a" : "") + (sg.rows ? " r" : "") + (sg.act ? " act" + std::to_string(sg.act) : "") + "]";
+      std::fprintf(stderr, "TRACE packsrc %s B%ld %ldx%ld cin%ld lazy%d%s\n", phase, long(p.batch), long(p.h),
+                   long(p.w), long(p.cin), int(bool(x_in.lazy)), src.c_str());
+    }
     auto out = empty_memory_format(
         {c10::SymInt(p.batch), c10::SymInt(p.cout), c10::SymInt(p.h), c10::SymInt(p.w)},
         at::ScalarType::BFloat16, at::Layout::Strided, c10::Device(kXdnaType, 0),
@@ -4840,6 +4909,15 @@ std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x) {
   return op->rows;
 }
 
+void trace_no_prologue(const at::Tensor& x, const char* phase, int plan_prologue) {
+  auto op = rows_operand(x);
+  if (!op) return;
+  const auto& r = *op->rows;
+  std::fprintf(stderr, "TRACE nopro %s cin%ld npu%d strips%ld row_stride%ld seg%d up%d act%d plan_pro%d\n", phase,
+               long(x.size(1)), int(r.npu != nullptr), long(r.strips), long(r.row_stride), int(op->seg != nullptr),
+               op->seg ? int(op->seg->up) : 0, op->seg ? int(op->seg->act) : -1, plan_prologue);
+}
+
 std::optional<ConvPrologueInput> conv_prologue_input(const at::Tensor& x) {
   if (!conv_prologue_enabled() || !conv_rows_enabled()) return std::nullopt;
   auto op = rows_operand(x);
@@ -4905,6 +4983,265 @@ XdnaRowsGeom rows_geom(const at::Tensor& t, const XdnaConvRows& r) {
 // The kernels' view of rows; inputs are only read through it.
 XdnaRowsRef rows_ref(const XdnaConvRows& r) {
   return {const_cast<uint16_t*>(r.base), long(r.block_stride), long(r.row_stride)};
+}
+
+// --- Composite values (perceptual-loss chains) ---------------------------
+// lab04's perceptual loss flattens VGG feature maps (conv outputs kept in
+// rows), concatenates them, subtracts the target's, squares and averages.
+// Eager, cat, sub, pow and mean's fp32 copy each write an 84 MB tensor (about
+// 50 ms per step).  Here they stay composite values; a sum / mean or a
+// materialize runs the whole chain in one pass that reads the rows
+// (xdna_ew_eval_bf16).  Elementwise results are bit-equal to eager; the
+// fused sum adds in another order (about 1 bf16 ulp).
+
+using Composite = XdnaVirtualValue::Composite;
+const float* opt_data(const std::vector<float>& v);
+
+std::shared_ptr<XdnaVirtualValue> composite_value(const at::Tensor& t, Composite kind) {
+  auto v = virtual_value_of(t);
+  return v && v->composite == kind ? v : nullptr;
+}
+
+XdnaLazySegment operand_of(const at::Tensor& t) {
+  XdnaLazySegment seg;
+  seg.source = t;
+  return seg;
+}
+
+struct EwProgram {
+  std::vector<XdnaEwInstr> code;
+  std::vector<at::Tensor> leaves;
+};
+
+void emit_ew(const at::Tensor& t, EwProgram& prog);
+
+void emit_ew_value(const XdnaVirtualValue& v, EwProgram& prog) {
+  for (const auto& op : v.operands) emit_ew(op.source, prog);
+  prog.code.push_back({v.ew_code, 0, v.ew_alpha});
+}
+
+void emit_ew(const at::Tensor& t, EwProgram& prog) {
+  if (auto v = composite_value(t, Composite::Elementwise)) {
+    emit_ew_value(*v, prog);
+  } else {
+    prog.code.push_back({kEwLeaf, int(prog.leaves.size()), 0.f});
+    prog.leaves.push_back(t);
+  }
+}
+
+bool same_pieces(const XdnaVirtualValue& a, const XdnaVirtualValue& b) {
+  if (a.operands.size() != b.operands.size()) return false;
+  for (size_t i = 0; i < a.operands.size(); ++i)
+    if (a.operands[i].source.sizes() != b.operands[i].source.sizes()) return false;
+  return true;
+}
+
+// The program of `root` (an Elementwise value; null: t itself is the only
+// leaf) over the [B, N] elements of t (B = size 0): writes them to dst
+// (contiguous) or returns their sum.  FlatCat leaves with the same pieces are
+// read piece by piece from their sources (rows directly); other leaves as
+// written tensors.
+double run_ew(const at::Tensor& t, const XdnaVirtualValue* root, uint16_t* dst) {
+  EwProgram prog;
+  if (root) emit_ew_value(*root, prog);
+  else emit_ew(t, prog);
+  int64_t B = t.size(0), N = t.numel() / B;
+  const size_t n = prog.leaves.size();
+  std::vector<std::shared_ptr<XdnaVirtualValue>> flat(n), fill(n);
+  std::shared_ptr<XdnaVirtualValue> layout;
+  for (size_t i = 0; i < n; ++i) {
+    flat[i] = composite_value(prog.leaves[i], Composite::FlatCat);
+    fill[i] = composite_value(prog.leaves[i], Composite::Fill);
+    if (flat[i] && !layout) layout = flat[i];
+  }
+  for (size_t i = 0; i < n; ++i) {
+    if (flat[i] && !same_pieces(*flat[i], *layout)) flat[i] = nullptr;
+    if (flat[i]) sync_value_sources(*flat[i]);
+    else if (!fill[i]) make_source_readable(prog.leaves[i]);
+  }
+  std::vector<std::array<int64_t, 3>> pieces;
+  if (layout) {
+    for (const auto& op : layout->operands)
+      pieces.push_back({op.source.size(1), op.source.size(2), op.source.size(3)});
+  } else {
+    // Plain leaves only: any split of the contiguous elements works.  Rows of
+    // up to 4096 elements, so the kernel has rows to share between threads.
+    // TODO: a numel with no divisor near 4096 gets short rows (slow, correct).
+    int64_t w = std::min<int64_t>(4096, B * N);
+    while ((B * N) % w != 0) --w;
+    B = B * N / w;
+    N = w;
+    pieces.push_back({1, 1, N});
+  }
+  xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
+  double sum = 0.0;
+  int64_t off = 0;
+  for (size_t p = 0; p < pieces.size(); ++p) {
+    const auto [C, H, W] = pieces[p];
+    std::vector<XdnaEwLeaf> leaves(n);
+    std::vector<RowsOperand> alive;
+    for (size_t i = 0; i < n; ++i) {
+      XdnaEwLeaf& L = leaves[i];
+      L = XdnaEwLeaf{};
+      if (fill[i]) {
+        L.value = fill[i]->ew_alpha;
+        continue;
+      }
+      if (!flat[i]) {
+        L.nchw = static_cast<const uint16_t*>(prog.leaves[i].const_data_ptr()) + off;
+        L.sample_stride = long(N);
+        continue;
+      }
+      const auto& P = flat[i]->operands[p].source;
+      if (auto op = rows_operand(P)) {
+        const auto& r = *op->rows;
+        L.rows = rows_ref(r);
+        L.S = int(r.strips);
+        L.So = int(r.strip_out);
+        L.wp = int(r.wp);
+        if (op->seg) {
+          L.scale = opt_data(op->seg->scale);
+          L.shift = opt_data(op->seg->shift);
+          L.act = int(op->seg->act);
+          L.slope = op->seg->slope;
+        }
+        alive.push_back(std::move(*op));
+      } else {
+        make_source_readable(P);
+        L.nchw = static_cast<const uint16_t*>(P.const_data_ptr());
+        L.sample_stride = long(C * H * W);
+      }
+    }
+    sum += xdna_ew_eval_bf16(prog.code.data(), int(prog.code.size()), leaves.data(), int(B), int(C), int(H),
+                             int(W), dst ? dst + off : nullptr, long(N));
+    off += C * H * W;
+  }
+  g_lazy_consumed.fetch_add(n, std::memory_order_relaxed);
+  return sum;
+}
+
+void write_composite_into(const XdnaVirtualValue& value, const at::Tensor& out) {
+  auto* dst = static_cast<uint16_t*>(out.mutable_data_ptr());
+  if (value.composite == Composite::Elementwise) {
+    run_ew(out, &value, dst);
+    return;
+  }
+  if (value.composite == Composite::Fill) {
+    std::fill_n(dst, out.numel(), c10::BFloat16(value.ew_alpha).x);
+    return;
+  }
+  // FlatCat: each piece into its slice, a lazy piece straight from its
+  // sources.  The slice must start, and the row span, whole H x W planes of
+  // the piece (the planes write_virtual_into writes).
+  const int64_t B = out.size(0), N = out.size(1);
+  int64_t off = 0;
+  for (const auto& op : value.operands) {
+    const auto& P = op.source;
+    const int64_t n = P.numel() / B, hw = P.size(2) * P.size(3);
+    auto pv = consumable_value_of(P);
+    if (pv && pv->composite == Composite::None && N % hw == 0 && off % hw == 0) {
+      write_virtual_into(*pv, dst, P.sizes(), N / hw, off / hw);
+    } else {
+      make_source_readable(P);
+      const auto* src = static_cast<const uint16_t*>(P.const_data_ptr());
+      for (int64_t b = 0; b < B; ++b)
+        std::memcpy(dst + b * N + off, src + b * n, size_t(n) * sizeof(uint16_t));
+    }
+    off += n;
+  }
+}
+
+// out := a lazy value (a write: values reading out are written first).
+void set_lazy_out(at::Tensor& out, std::shared_ptr<XdnaVirtualValue> value) {
+  auto* allocation = allocation_from_tensor(out);
+  materialize_dependents(allocation);
+  ++allocation->write_epoch;
+  set_virtual_value(out, std::move(value));
+}
+
+// out = self / other as a Fill value when self is one element expanded (every
+// stride 0: a mean's gradient, grad.expand(shape) / numel) and other a Python
+// number: the value is ATen's own division of that element.  Plain tensors
+// only, contiguous bf16 out of self's shape.
+bool lazy_fill_div(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
+  if (!lazy_pointwise_enabled() || self.device().type() != kXdnaType ||
+      self.scalar_type() != at::ScalarType::BFloat16 || self.dim() < 1 || self.dim() == 4 || self.numel() < 2 ||
+      out.scalar_type() != at::ScalarType::BFloat16 || other.dim() != 0 || !other.device().is_cpu() ||
+      self.storage().is_alias_of(out.storage())) {
+    return false;
+  }
+  for (int64_t d = 0; d < self.dim(); ++d)
+    if (self.stride(d) != 0) return false;
+  auto one = cpu_alias(self.as_strided({1}, {1}, self.storage_offset())).clone();
+  const float v = static_cast<float>(at::div(one, other).item<c10::BFloat16>());
+  if (!out.sizes().equals(self.sizes())) at::native::resize_output(out, self.sizes());
+  if (!out.is_contiguous()) return false;
+  auto value = std::make_shared<XdnaVirtualValue>();
+  value->composite = Composite::Fill;
+  value->ew_alpha = v;
+  set_lazy_out(out, std::move(value));
+  return true;
+}
+
+// out = a op b (b undefined: unary) as an Elementwise value when an operand is
+// a composite, so the chain stays lazy, and every operand is a contiguous
+// bf16 tensor of one shape.  False: the eager op.
+bool lazy_elementwise(int code, float alpha, const at::Tensor& a, const at::Tensor& b, at::Tensor& out) {
+  // Long chains are evaluated per tile from scratch on every read.
+  constexpr size_t kMaxProgram = 16;
+  if (!lazy_pointwise_enabled() || a.dim() < 1 || a.dim() == 4 || a.numel() == 0 || out.device().type() != kXdnaType ||
+      out.scalar_type() != at::ScalarType::BFloat16) {
+    return false;
+  }
+  bool any = false;
+  for (const at::Tensor* t : {&a, &b}) {
+    if (!t->defined()) continue;
+    if (t->device().type() != kXdnaType || t->scalar_type() != at::ScalarType::BFloat16 ||
+        !t->is_contiguous() || t->sizes() != a.sizes() || t->storage().is_alias_of(out.storage())) {
+      return false;
+    }
+    auto v = consumable_value_of(*t);
+    if (!v && virtual_value_of(*t)) return false;
+    any = any || (v && v->composite != Composite::None);
+  }
+  if (!any) return false;
+  auto value = std::make_shared<XdnaVirtualValue>();
+  value->composite = Composite::Elementwise;
+  value->ew_code = code;
+  value->ew_alpha = alpha;
+  value->operands.push_back(operand_of(a));
+  if (b.defined()) value->operands.push_back(operand_of(b));
+  EwProgram prog;
+  emit_ew_value(*value, prog);
+  if (prog.code.size() > kMaxProgram) return false;
+  if (!out.sizes().equals(a.sizes())) at::native::resize_output(out, a.sizes());
+  if (!out.is_contiguous()) return false;
+  set_lazy_out(out, std::move(value));
+  return true;
+}
+
+// sum() / mean() of a whole bf16 tensor in one pass: a composite runs its
+// program (nothing written), a plain tensor is read once (no fp32 copy).
+std::optional<at::Tensor> fused_full_reduction(const at::Tensor& self, std::optional<at::ScalarType> dtype,
+                                               bool mean) {
+  // Small tensors keep ATen's summation order.
+  constexpr int64_t kMinPlain = int64_t(1) << 16;
+  if (!lazy_pointwise_enabled() || self.device().type() != kXdnaType ||
+      self.scalar_type() != at::ScalarType::BFloat16 || (dtype && *dtype != self.scalar_type()) ||
+      self.dim() < 1 || self.numel() == 0 || !self.is_contiguous()) {
+    return std::nullopt;
+  }
+  auto v = consumable_value_of(self);
+  if (!v && (virtual_value_of(self) || self.numel() < kMinPlain)) return std::nullopt;
+  if (v && v->composite == Composite::None) return std::nullopt;
+  ScopedMappedCpu mapped_phase(mean ? "aten::mean.fused" : "aten::sum.fused");
+  double total = v && v->composite == Composite::Elementwise ? run_ew(self, v.get(), nullptr)
+                                                              : run_ew(self, nullptr, nullptr);
+  if (mean) total /= double(self.numel());
+  auto out = at::empty({}, self.options());
+  static_cast<uint16_t*>(out.mutable_data_ptr())[0] = c10::BFloat16(float(total)).x;
+  mark_host_dirty(out);
+  return out;
 }
 
 // The grid conv3x3w uses for B x . x H x W tensors (as its run computes it):
@@ -5594,6 +5931,7 @@ at::Tensor& add_out_xdna(
     const at::Tensor& other,
     const at::Scalar& alpha,
     at::Tensor& out) {
+  if (alpha.equal(1) && lazy_elementwise(kEwAdd, 0.f, self, other, out)) return out;
   ScopedMappedCpu mapped_phase("aten::add.out");
   prepare_out_xdna(out, {&self, &other});
   ensure_host_current(self);
@@ -5611,6 +5949,14 @@ at::Tensor& mul_out_xdna(
     const at::Tensor& self,
     const at::Tensor& other,
     at::Tensor& out) {
+  // A Python number arrives as a 0-d CPU tensor; ATen multiplies in fp32.
+  const bool scalar = other.dim() == 0 && other.device().is_cpu() && !other.is_complex() &&
+      other.scalar_type() != at::ScalarType::Bool;
+  if (scalar ? lazy_elementwise(kEwMulScalar, other.item<float>(), self, at::Tensor(), out)
+             : self.is_same(other) ? lazy_elementwise(kEwSquare, 0.f, self, at::Tensor(), out)
+                                   : lazy_elementwise(kEwMul, 0.f, self, other, out)) {
+    return out;
+  }
   ScopedMappedCpu mapped_phase("aten::mul.out");
   prepare_out_xdna(out, {&self, &other});
   ensure_host_current(self);
@@ -5627,6 +5973,7 @@ at::Tensor& div_out_xdna(
     const at::Tensor& self,
     const at::Tensor& other,
     at::Tensor& out) {
+  if (lazy_fill_div(self, other, out)) return out;
   ScopedMappedCpu mapped_phase("aten::div.out");
   prepare_out_xdna(out, {&self, &other});
   ensure_host_current(self);
@@ -5729,6 +6076,7 @@ at::Tensor& sub_out_xdna(
     const at::Tensor& other,
     const at::Scalar& alpha,
     at::Tensor& out) {
+  if (alpha.equal(1) && lazy_elementwise(kEwSub, 0.f, self, other, out)) return out;
   ScopedMappedCpu mapped_phase("aten::sub.out");
   prepare_out_xdna(out, {&self, &other});
   ensure_host_current(self);
@@ -6032,6 +6380,27 @@ at::Tensor lazy_cat(const at::ITensorListRef& tensors, int64_t dim) {
   return out;
 }
 
+// pow(x, 2) / pow(x, 1) of a composite stays lazy (x * x as eager rounds it;
+// x * 1 is x); anything else is ATen's CPU kernel.
+at::Tensor& pow_scalar_out_xdna(const at::Tensor& self, const at::Scalar& exponent, at::Tensor& out) {
+  if (!exponent.isComplex() && (exponent.equal(2) || exponent.equal(1)) &&
+      lazy_elementwise(exponent.equal(2) ? kEwSquare : kEwMulScalar, 1.f, self, at::Tensor(), out)) {
+    return out;
+  }
+  return at::native::call_fallback_fn<&xdna_cpu_fallback, at::_ops::pow_Tensor_Scalar_out>::call(
+      self, exponent, out);
+}
+
+at::Tensor sum_xdna(const at::Tensor& self, std::optional<at::ScalarType> dtype) {
+  if (auto out = fused_full_reduction(self, dtype, false)) return *out;
+  return at::native::call_fallback_fn<&xdna_cpu_fallback, at::_ops::sum>::call(self, dtype);
+}
+
+at::Tensor mean_xdna(const at::Tensor& self, std::optional<at::ScalarType> dtype) {
+  if (auto out = fused_full_reduction(self, dtype, true)) return *out;
+  return at::native::call_fallback_fn<&xdna_cpu_fallback, at::_ops::mean>::call(self, dtype);
+}
+
 at::Tensor cat_xdna(
     const at::ITensorListRef& tensors,
     int64_t dim) {
@@ -6111,9 +6480,10 @@ at::Tensor cat_xdna(
     fast_cat = fast_cat && tensor.is_contiguous();
   }
   // Flattened lazy NCHW values (x.clone().view(B, -1), as a perceptual loss
-  // concatenates feature maps): each is written straight into its slice of
-  // the output, never into its own storage first.  The slice must start and
-  // the output row must span whole H x W planes of that value.
+  // concatenates feature maps): a FlatCat value, its pieces read from their
+  // sources when it is reduced or written.  A piece is lazy only when its
+  // slice starts, and the output row spans, whole H x W planes of it (the
+  // planes write_composite_into writes).
   if (fast_cat && ndim == 2 && dim == 1 && dtype == at::ScalarType::BFloat16) {
     const int64_t total = out.size(1);
     auto lazy_flat = [&](const at::Tensor& t, int64_t off) -> std::shared_ptr<XdnaVirtualValue> {
@@ -6135,21 +6505,18 @@ at::Tensor cat_xdna(
       off += t.size(1);
     }
     if (any) {
-      auto out_cpu = cpu_alias(out);
+      // Lazy: a reduction or elementwise chain reads the pieces (run_ew).
+      auto value = std::make_shared<XdnaVirtualValue>();
+      value->composite = Composite::FlatCat;
       off = 0;
       for (const auto& t : tensors) {
-        if (auto v = lazy_flat(t, off)) {
-          sync_value_sources(*v);
-          const int64_t hw = v->sizes[2] * v->sizes[3];
-          write_virtual_into(*v, static_cast<uint16_t*>(out_cpu.data_ptr()), v->sizes, total / hw, off / hw);
-          g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
-        } else {
-          ensure_host_current(t);
-          out_cpu.narrow(1, off, t.size(1)).copy_(cpu_alias(t));
-        }
+        auto v = lazy_flat(t, off);
         off += t.size(1);
+        auto piece = v ? t.as_strided(v->sizes, v->strides, v->storage_offset)
+                       : t.view({t.size(0), t.size(1), 1, 1});
+        value->operands.push_back(operand_of(piece));
       }
-      mark_host_dirty(out);
+      set_lazy_out(out, std::move(value));
       return out;
     }
   }
@@ -9012,6 +9379,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("addmm.out", XDNA_LAZY_FN("addmm.out", addmm_out_xdna));
   m.impl("bmm.out", XDNA_LAZY_FN("bmm.out", bmm_out_xdna));
   m.impl("cat", XDNA_LAZY_FN("cat", cat_xdna));
+  m.impl("pow.Tensor_Scalar_out", XDNA_LAZY_FN("pow.Tensor_Scalar_out", pow_scalar_out_xdna));
+  m.impl("sum", XDNA_LAZY_FN("sum", sum_xdna));
+  m.impl("mean", XDNA_LAZY_FN("mean", mean_xdna));
   m.impl("upsample_nearest2d", XDNA_LAZY_FN("upsample_nearest2d", upsample_nearest2d_xdna));
   m.impl("max_pool2d_with_indices", XDNA_LAZY_FN("max_pool2d_with_indices", max_pool2d_with_indices_xdna));
   m.impl("max_pool2d_with_indices_backward",
@@ -9688,6 +10058,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["kicks"] = py::int_(launcher.kicks());
     out["started_by_helper"] = py::int_(launcher.started_by_thread());
     out["dx_per_step"] = py::int_(policy.stable.load());
+    return out;
+  });
+  // XDNA_PROFILE_MAPPED_CPU=2: the scopes recorded since the last call, as
+  // (thread hash, name, start ns, end ns) on the steady clock (= Python
+  // time.monotonic_ns), then cleared.
+  m.def("mapped_cpu_timeline", []() {
+    std::vector<MappedCpuSpan> spans;
+    {
+      std::lock_guard<std::mutex> guard(mapped_cpu_stats_mutex());
+      spans.swap(mapped_cpu_timeline_spans());
+    }
+    pybind11::list out;
+    for (const auto& sp : spans) out.append(pybind11::make_tuple(sp.tid, sp.name, sp.t0, sp.t1));
     return out;
   });
   m.def("mapped_cpu_stats", []() {

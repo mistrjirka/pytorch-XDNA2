@@ -161,6 +161,11 @@ Entries such as `npu_conv3x3w.fwd.run`, `.dx.run` and `.dw.run` show actual
 convolution dispatches. Other entries report work done on the CPU. Profiling can
 add overhead, so disable it for final timing runs.
 
+`XDNA_PROFILE_MAPPED_CPU=2` also records every scope as a span:
+`xdna_train.device._C.mapped_cpu_timeline()` returns and clears
+`(thread hash, name, start ns, end ns)` tuples on the `time.monotonic_ns()` clock.
+Spans on the main thread outside the `npu_*.run` spans are on the critical path.
+
 ## First run after an install or update: compiling NPU kernel programs
 
 The 3x3 convolution programs are compiled on demand, once per shape, and cached
@@ -297,6 +302,11 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
   gradient for the BatchNorm backward (no host pass); any other reader gets the plain input gradient. The
   mask uses the BatchNorm scale rounded to bf16, so the gradient is within one bf16 step of the host path.
   `XDNA_CONV_EPILOGUE=0` turns this off; `allocator_stats()["conv_epilogue_runs"]` counts its runs.
+- A perceptual loss over feature maps (`torch.cat` of flattened lazy features, then `-`, `+`, `*`, `** 2`
+  on equally shaped 2-D tensors, then `.mean()` / `.sum()`) runs as one host pass over the conv rows, with
+  nothing written. Its backward (the mean's gradient times `2 * (a - b)`) is written once, when read. The
+  elementwise results are bit-equal to eager; `sum` / `mean` of a lazy chain, or of a plain bf16 tensor with
+  at least 65536 elements, add in fp32 tiles in another order (within about one bf16 step of ATen).
 - `XDNA_LAZY_POINTWISE=0` computes these ops eagerly. `XDNA_LAZY_CONV_ROWS=0` keeps the lazy values but
   unpacks every conv output. `XDNA_CONV_DIRECT_INPUT=0` packs every conv input. `XDNA_CONV_PROLOGUE=0`
   packs the inputs that the NPU would transform itself.

@@ -45,6 +45,31 @@ struct XdnaRowsRef {
   long block_stride, row_stride;
 };
 
+// A lazy elementwise value over one [B][C][H][W] piece of equally shaped
+// tensors (a loss over flattened feature maps): postfix code over leaves,
+// every op rounded to bf16 as its eager op rounds.  Codes: leaf (push
+// leaves[leaf]), add, sub, mul (pop b, a; push a op b), square (a * a),
+// mul_scalar (a * alpha).
+enum { kEwLeaf = 0, kEwAdd = 1, kEwSub = 2, kEwMul = 3, kEwSquare = 4, kEwMulScalar = 5 };
+struct XdnaEwInstr {
+  int code, leaf;
+  float alpha;
+};
+// A leaf: conv rows (rows.p set; grid S, So, wp) with the lazy per-channel
+// pointwise of its value applied, NCHW planes (nchw set), sample b at
+// nchw + b * sample_stride, or else the constant `value`.
+struct XdnaEwLeaf {
+  XdnaRowsRef rows;
+  int S, So, wp;
+  const uint16_t* nchw;
+  long sample_stride;
+  const float* scale;
+  const float* shift;
+  int act;
+  float slope;
+  float value;
+};
+
 extern "C" {
 // Groups [g0, g0 + ng) of the packed conv3x3w input (strip layout) of the
 // value the segments describe; see xdna_conv3x3w_pack_input_strips_range_bf16.
@@ -115,6 +140,12 @@ void xdna_pointwise_planes_bf16(uint16_t* p, int B, int C, int c0, int n, long h
                                 const float* shift, int act, float slope);
 void xdna_rows_depth_to_space_phase_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src, int ph,
                                          uint16_t* dst);
+// Runs the program over every element of the piece.  dst null: returns the
+// fp64 sum of the results (fp32 per tile, so the order differs from ATen's
+// sum).  Else writes them as NCHW, sample b at dst + b * dst_sample_stride, and
+// returns 0.
+double xdna_ew_eval_bf16(const XdnaEwInstr* code, int ncode, const XdnaEwLeaf* leaves, int B, int C,
+                         int H, int W, uint16_t* dst, long dst_sample_stride);
 // dst (contiguous NCHW [B][C][H][W] bf16) = the value the segments describe.
 void xdna_lazy_segments_write_bf16(
     const XdnaPackSegment* segs, int nsegs, uint16_t* dst, int B, int C, int H, int W);
