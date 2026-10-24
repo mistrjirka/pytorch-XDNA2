@@ -66,7 +66,7 @@ def main():
             bo_b.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
             for i in range(4):
                 t0 = time.perf_counter()
-                run = kern(3, bo_i, len(instr), bo_x, bo_b, bo_c)
+                run = kern(3, bo_i, len(instr), bo_x, bo_b, bo_c, bo_c, bo_c)  # Xe, S unused
                 state = run.wait()
                 times.append(time.perf_counter() - t0)
             bo_c.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)

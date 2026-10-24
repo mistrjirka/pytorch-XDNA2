@@ -291,6 +291,12 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
   images, input channels a multiple of 64 and at most 128, conv not using an NPU weight gradient). The NPU
   rounds the BatchNorm scale to bf16 and skips the rounding between BatchNorm and activation, so these convs
   are within one bf16 step of the eager path, not bit-equal.
+- The input gradient of such a conv (input `act(BatchNorm(x))`, x another NPU conv's output with 65-128
+  channels, a LeakyReLU or ReLU, single-strip image, gradient arriving in rows) waits for its first reader.
+  If that reader is the activation's backward, the NPU applies the activation mask itself and sums the
+  gradient for the BatchNorm backward (no host pass); any other reader gets the plain input gradient. The
+  mask uses the BatchNorm scale rounded to bf16, so the gradient is within one bf16 step of the host path.
+  `XDNA_CONV_EPILOGUE=0` turns this off; `allocator_stats()["conv_epilogue_runs"]` counts its runs.
 - `XDNA_LAZY_POINTWISE=0` computes these ops eagerly. `XDNA_LAZY_CONV_ROWS=0` keeps the lazy values but
   unpacks every conv output. `XDNA_CONV_DIRECT_INPUT=0` packs every conv input. `XDNA_CONV_PROLOGUE=0`
   packs the inputs that the NPU would transform itself.

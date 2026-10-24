@@ -266,6 +266,109 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
 #endif
 #endif
 
+#ifdef EPILOGUE_ONLY
+#ifndef WIN_R
+#error "WIN_R (window rows) must be defined"
+#endif
+// Stage 9 dX epilogue.  Half hf (64 rows x 64 channels, 8-blocked
+// [z][j][r][t]) of the output object becomes g = dz * (z > 0 ? 1 : slope),
+// z = bf16(x * scale + shift); x comes as window rows row0.. (both halves
+// of x in one window object).  Over the real pixels it also sums g and
+// g * x per channel for the BatchNorm backward: est = {group, valid row
+// bits[2], -, float sums[2][128] (g, then g*x)}.  C row r is padded pixel
+// r + wp + 1.  pS holds per half (at hf * 4096) the prologue's parameter
+// layout: bf16 scale and float shift per 8-channel block, int32 hdr[8] at
+// byte 3072 = {wp, (H+2)*wp, m_total, slope bits, -, row0}.
+static constexpr uint32_t kSpread4e[16] = {
+    0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu, 0x00FF0000u, 0x00FF00FFu,
+    0x00FFFF00u, 0x00FFFFFFu, 0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FFFFu,
+    0xFFFF0000u, 0xFFFF00FFu, 0xFFFFFF00u, 0xFFFFFFFFu};
+#ifdef EPI_BEGIN
+void epilogue_begin(int32_t *__restrict est) {
+  for (int i = 0; i < 260; ++i) est[i] = 0;
+}
+#elif defined(EPI_EMIT)
+void epilogue_emit(bfloat16 *__restrict pC, const int32_t *__restrict est) {
+  int32_t *__restrict o = reinterpret_cast<int32_t *>(pC);
+  for (int i = 0; i < 256; ++i) o[i] = est[4 + i];
+}
+#else
+void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
+                   bfloat16 *__restrict pC, int32_t hf, int32_t row0,
+                   const int32_t *__restrict rtp, int32_t *__restrict est) {
+  const char *__restrict base = reinterpret_cast<const char *>(pS) + hf * 4096;
+  const bfloat16 *__restrict scb = reinterpret_cast<const bfloat16 *>(base);
+  const float *__restrict shb = reinterpret_cast<const float *>(base + 1024);
+  const int32_t *__restrict hdr = reinterpret_cast<const int32_t *>(base + 3072);
+  // Valid rows of this core's 64 output rows as a 64-bit map, built once per
+  // group (half 0) by stepping the pixel position (one division).
+  uint32_t *__restrict valid = reinterpret_cast<uint32_t *>(est + 1);
+  if (hf == 0) {
+    const int32_t wp = hdr[0], ip = hdr[1], m_total = hdr[2], hp = ip / wp;
+    int32_t q = hdr[5] + est[0] * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
+    const int32_t t = q % ip;
+    int32_t y = t / wp, x = t - y * wp;
+    valid[0] = valid[1] = 0;
+    for (int m = 0; m < 64; ++m, ++q) {
+      if (q < m_total && y > 0 && y < hp - 1 && x > 0 && x < wp - 1)
+        valid[m >> 5] |= 1u << (m & 31);
+      if (++x == wp) {
+        x = 0;
+        if (++y == hp) y = 0;
+      }
+    }
+  } else {
+    est[0] += 1;
+  }
+  const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
+  const uint16_t slope16 = static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
+  bfloat16 slope;
+  __builtin_memcpy(&slope, &slope16, 2);
+  bfloat16 *__restrict c = pC + hf * DIM_M * DIM_N;
+  float *__restrict sums = reinterpret_cast<float *>(est + 4);
+  const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
+  for (int j = 0; j < 8; ++j) {
+    const aie::vector<bfloat16, 64> vsc = aie::load_v<64>(scb + j * 64);
+    const aie::vector<float, 64> vsh = aie::load_v<64>(shb + j * 64);
+    const bfloat16 *__restrict px = win + j * WIN_R * 8 + row0 * 8;
+    aie::accum<accfloat, 64> sg = aie::zeros<accfloat, 64>(), sgx = aie::zeros<accfloat, 64>();
+    AIE_PREPARE_FOR_PIPELINING
+    for (int zb = 0; zb < DIM_M / 8; ++zb) {
+      const auto x = aie::load_unaligned_v<64>(px + zb * 64, 8);
+      aie::accum<accfloat, 64> acc;
+      acc.from_vector(vsh);
+      acc = aie::mac(acc, x, vsc);
+      const auto z = acc.template to_vector<bfloat16>();
+      bfloat16 *__restrict pc = c + (zb * (DIM_N / 8) + j) * 64;
+      const auto dz = aie::load_v<64>(pc);
+      const auto ds = aie::mul(dz, slope).template to_vector<bfloat16>();
+      const auto g = aie::select(ds, dz, aie::gt(z, zeros));
+      aie::store_v(pc, g);
+      const uint32_t bits = (valid[zb >> 2] >> ((zb & 3) * 8)) & 0xFFu;
+      const auto m = aie::mask<64>::from_uint32(kSpread4e[bits & 15], kSpread4e[bits >> 4]);
+      const auto gv = aie::select(zeros, g, m);
+      sg = aie::add(sg, gv);
+      sgx = aie::mac(sgx, gv, x);
+    }
+    // Fold the 8 rows of each lane group: lanes are [r][t].
+    auto f1 = sg.template to_vector<float>(), f2 = sgx.template to_vector<float>();
+    auto a32 = aie::add(f1.template extract<32>(0), f1.template extract<32>(1));
+    auto b32 = aie::add(f2.template extract<32>(0), f2.template extract<32>(1));
+    auto a16 = aie::add(a32.template extract<16>(0), a32.template extract<16>(1));
+    auto b16 = aie::add(b32.template extract<16>(0), b32.template extract<16>(1));
+    auto a8 = aie::add(a16.template extract<8>(0), a16.template extract<8>(1));
+    auto b8 = aie::add(b16.template extract<8>(0), b16.template extract<8>(1));
+    float *__restrict s0 = sums + hf * 64 + j * 8;
+    float *__restrict s1 = sums + 128 + hf * 64 + j * 8;
+    // est + 4 is only 16-byte aligned: unaligned accesses.
+    aie::store_unaligned_v(s0, aie::add(aie::load_unaligned_v<8>(s0), a8));
+    aie::store_unaligned_v(s1, aie::add(aie::load_unaligned_v<8>(s1), b8));
+  }
+  aie::set_rounding(saved_rounding);
+}
+#endif
+#endif
+
 #ifdef ZERO_ONLY
 void zero_kernel_bf16(bfloat16 *__restrict c) {
   zero_vectorized<bfloat16, DIM_M, 2 * DIM_N>(c);  // both halves

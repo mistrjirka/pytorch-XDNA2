@@ -89,7 +89,7 @@ def main():
                 bo_b = bo(h.with_prologue(bw, chunks, objects) if prologue else bw, 4)
                 for _ in range(10):
                     t0 = time.perf_counter()
-                    state = kern(3, bo_i, len(instr), bo_x, bo_b, bo_c).wait()
+                    state = kern(3, bo_i, len(instr), bo_x, bo_b, bo_c, bo_c, bo_c).wait()  # Xe, S unused
                     times.append(time.perf_counter() - t0)
                 bo_c.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
                 cbits = np.frombuffer(bo_c.read(c_elems * 2, 0), dtype=np.uint16)
