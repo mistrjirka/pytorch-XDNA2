@@ -16,7 +16,11 @@ Data flow (bf16 activations x bfp16ebs8 weights -> bf16, BF16 running sum):
   * Output rows are padded-grid pixels: row p of image b is the window whose
     top-left input pixel is p, so tap (dy, dx) is row offset dy*(W+2)+dx.
   * Each of the 32 cores owns M = 64 consecutive output rows and all N = 128
-    output channels.  Per (group, 64-channel chunk) a column's shim streams its
+    output channels, as two 64-channel halves (NH) of its output object.  A
+    narrow stream (--narrow 1, cout <= 64) instead fills the halves with 64
+    channels of two consecutive groups, so neither the core nor the DMA moves
+    an unused half: its output rows are 64 channels wide (one core program
+    for both).  Per (group, 64-channel chunk) a column's shim streams its
     4 cores' input windows (64 + halo rows x 64 channels) through the memtile;
     each core keeps its window in L1 and reads the 9 taps by pointer offset.
   * Weights (K ordered (chunk, dy, dx, c)) are read once per group and
@@ -33,7 +37,8 @@ Host layouts (see xdna_train conv packing):
   X: [groups][chunks][GROUP_ROWS][64] bf16, GROUP_ROWS = 2048 + WIN_ROWS - 64 = 2182,
      padded NHWC rows with each group's halo duplicated
   B: [K/64 * N/8 ... ] bfp16ebs8 in AMD's ATB 1x2/8x8 shuffle, K = 576 * chunks
-  C: [groups * 2048][128] bf16 padded-grid rows
+  C: [groups * 2048][128] bf16 padded-grid rows ([64] for a narrow stream,
+     whose groups are even)
 
 Build (mlir-aie IRON environment):
   python conv3x3w.py --out DIR --groups G --wp W+2 --chunks C
@@ -73,7 +78,8 @@ KERNEL_SRC = Path(__file__).resolve().parent / "conv3x3w_kernel.cc"
 # Family constants (the core program depends only on these).
 COLS, ROWS = 8, 4
 M_CORE = 64          # output rows per core
-N = 128              # output channels per pass
+N = 128              # output channels per pass (the weight objects' width)
+NH = 64              # channels per half of a core's output object
 K_STEP = 64          # channels per window chunk / K step
 # Widest supported image (window rows = 64 + 2*(W+2) + 2).  64 makes the
 # window 198 x 64 bf16 (24.75 KB); with B (2 x 9 KB), C (16 KB) and the stack
@@ -90,12 +96,15 @@ TAPS = (9, 1, 2, 2, 4)
 RTP_COUNTS = 1                      # rtp[1 + c]: chunks of class c
 RTP_OFFS = [6 + sum(TAPS[:c]) for c in range(len(TAPS))]  # rtp[RTP_OFFS[c] + t]
 RTP_PRO = RTP_OFFS[-1] + TAPS[-1]   # 1: a prologue object precedes each dense chunk's taps in B
-RTP_CORE = RTP_PRO + 1              # the core's first output row within a group
+RTP_MODE = RTP_PRO + 1              # first group pass: 2 both halves (128 channels), 0 the first
+RTP_EXTRA = RTP_PRO + 2             # 1 (narrow): a second group pass fills the second half
+RTP_CORE = RTP_PRO + 3              # the core's first output row within a group
 
 
-def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0):
+def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
-            + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue else ""))
+            + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue else "")
+            + ("_n" if narrow else ""))
 
 
 def default_aie_kernels():
@@ -126,12 +135,15 @@ def conv3x3w(
     in_cin: CompileTime[int] = 0,
     classes: CompileTime[str] = "",
     prologue: CompileTime[int] = 0,
+    narrow: CompileTime[int] = 0,
 ):
     # classes "n0,n1,n2,n3,n4": chunks per tap class (default all dense); tap
     # offsets of the stride-2 classes come from wp of the half grid.
     counts = [int(v) for v in classes.split(",")] if classes else [chunks, 0, 0, 0, 0]
     assert len(counts) == len(TAPS) and sum(counts) == chunks
     assert 3 <= wp <= MAX_WIDTH + 2 and groups >= 1 and chunks >= 1
+    assert not narrow or groups % 2 == 0
+    out_w = NH if narrow else N  # channels per host output row
     r, s, t = 8, 8, 8
     k = K_STEP
     K = k * sum(n * t for n, t in zip(counts, TAPS))
@@ -145,12 +157,12 @@ def conv3x3w(
     C_l1_ty = np.ndarray[(M_CORE, N), np.dtype[bfloat16]]
     rtp_ty = np.ndarray[(RTP_LEN,), np.dtype[np.int32]]
 
-    flags = [f"-DDIM_M={M_CORE}", f"-DDIM_K={k}", f"-DDIM_N={N}", f"-I{aie_kernels}"]
+    flags = [f"-DDIM_M={M_CORE}", f"-DDIM_K={k}", f"-DDIM_N={NH}", f"-I{aie_kernels}"]
     zero_kernel = ExternalFunction("zero_kernel_bf16", source_file=str(KERNEL_SRC),
                                    arg_types=[C_l1_ty], compile_flags=flags + ["-DZERO_ONLY"],
                                    use_chess=False)
     matmul_kernel = ExternalFunction("matmul_window", source_file=str(KERNEL_SRC),
-                                     arg_types=[A_l1_ty, B_ty_l, C_l1_ty, np.int32],
+                                     arg_types=[A_l1_ty, B_ty_l, C_l1_ty, np.int32, np.int32],
                                      compile_flags=flags + ["-DWINDOW_ONLY", f"-DWIN_R={WIN_ROWS}"],
                                      use_chess=False)
     state_ty = np.ndarray[(4,), np.dtype[np.int32]]
@@ -165,7 +177,10 @@ def conv3x3w(
     # Core receive: rows arrive row-major (WIN_ROWS x 64); store 8-channel
     # blocked [8][WIN_ROWS][8] so every 8x8 A block is contiguous.
     a_l1_dims = [(WIN_ROWS, 8), (k // 8, WIN_ROWS * 8), (8, 1)]
-    c_l2l3_dims = [(M_CORE // r, r * N), (r, t), (N // t, r * t), (t, 1)]
+    # A core's object is two 64x64 halves, each 8-blocked [z][j][r][t]; the
+    # outer dimension runs on through both halves and all 4 cores, so the
+    # stream is (core, half) slabs of 64 rows x 64 channels, row-major.
+    c_l2l3_dims = [(M_CORE // r, r * NH), (r, t), (NH // t, r * t), (t, 1)]
 
     A_l3l2, A_l2l1, C_l2l3 = [], [], []
     C_l1l2 = [[None] * COLS for _ in range(ROWS)]
@@ -204,15 +219,18 @@ def conv3x3w(
         n_class = [rtp[RTP_COUNTS + c] for c in range(len(TAPS))]
         offs = [[rtp[RTP_OFFS[c] + t] for t in range(TAPS[c])] for c in range(len(TAPS))]
         n_pro = rtp[RTP_PRO]
+        mode0 = rtp[RTP_MODE]
+        n_extra = rtp[RTP_EXTRA]
         # wait_for_value is an acquire-equal and leaves the lock at 1; move it
         # to 2 so the next dispatch blocks until its own set_barrier(1).
         # Releasing here, after the parameters are in registers, rather than
         # at the end of the dispatch avoids racing the next set_barrier.
         barrier.release_with_value(1)
         pro0(state)
-        for _ in range_(n_groups):
-            elem_out = out_c.acquire(1)
-            zero(elem_out)
+
+        def group_pass(elem, mode):
+            # One group's windows and weights into elem (matmul_window: mode 2
+            # both halves, 0/1 channels 0-63 into that half).
             for c in range(len(TAPS)):
                 for _ in range_(n_class[c]):
                     win = in_a.acquire(1)
@@ -223,9 +241,20 @@ def conv3x3w(
                             in_b.release(1)
                     for tap in range(TAPS[c]):
                         eb = in_b.acquire(1)
-                        matmul(win, eb, elem_out, offs[c][tap])
+                        matmul(win, eb, elem, offs[c][tap], mode)
                         in_b.release(1)
                     in_a.release(1)
+
+        # IRON has no runtime branch: the narrow second group is a loop that
+        # runs 0 or 1 times (its mode, half 1, is that count).  n_groups counts
+        # dispatch iterations (pairs when narrow).  A 2-deep L1 fifo of halves
+        # would not fit: the lowering allocates depth + 1 buffers.
+        for _ in range_(n_groups):
+            elem_out = out_c.acquire(1)
+            zero(elem_out)
+            group_pass(elem_out, mode0)
+            for _ in range_(n_extra):
+                group_pass(elem_out, n_extra)
             out_c.release(1)
 
     workers = Worker.grid(ROWS, COLS, lambda row, col: Worker(
@@ -245,9 +274,20 @@ def conv3x3w(
         groups * chunks * GROUP_ROWS * k
     X_ty = np.ndarray[(x_elems,), np.dtype[bfloat16]]
     B_ty = np.ndarray[(K_B * N // 8,), np.dtype[v8bfp16ebs8]]
-    C_ty = np.ndarray[(groups * GROUP_OUT_ROWS * N,), np.dtype[bfloat16]]
+    c_elems = groups * GROUP_OUT_ROWS * out_w
+    C_ty = np.ndarray[(c_elems,), np.dtype[bfloat16]]
     B_tap = TensorTiler2D.group_tiler((1, K_B * N // 8), (1, K_B * N // 8), (1, 1))[0]
-    C_taps = TensorTiler2D.group_tiler((groups * GROUP_OUT_ROWS, N), (ROWS * M_CORE, N), (1, 1))
+
+    def c_tap(it, col):
+        # The column's object of iteration it, streamed as (core, half) slabs
+        # of 64 rows x 64 channels; the leading entry iterates the cores.
+        if narrow:  # half h = group 2it + h, rows 64 channels wide
+            base = (2 * it * GROUP_OUT_ROWS + col * ROWS * M_CORE) * NH
+            return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
+                                       [M_CORE * NH, GROUP_OUT_ROWS * NH, NH, 1])
+        base = (it * GROUP_OUT_ROWS + col * ROWS * M_CORE) * N  # half h = channels 64h..
+        return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
+                                   [M_CORE * N, NH, N, 1])
 
     def a_tap(grp, col):
         # One descriptor per (group, column) for all channel chunks: the
@@ -265,7 +305,8 @@ def conv3x3w(
 
     half = [(1, 1)], [(1, 0), (1, 1)], [(0, 1), (1, 1)], [(0, 0), (0, 1), (1, 0), (1, 1)]
     taps = [[(dy, dx) for dy in range(3) for dx in range(3)]] + list(half)
-    params = [groups] + counts + [ty * wp + tx for tl in taps for ty, tx in tl] + [1 if prologue else 0]
+    params = ([groups // 2 if narrow else groups] + counts + [ty * wp + tx for tl in taps for ty, tx in tl]
+              + [1 if prologue else 0, 0 if narrow else 2, 1 if narrow else 0])
     assert len(params) == RTP_CORE and RTP_CORE < RTP_LEN
 
     def write_params(*bufs):
@@ -277,7 +318,7 @@ def conv3x3w(
 
     # Groups in flight.  Each group queues one task per shim channel, and a
     # shim channel's task queue holds 4: more silently drops tasks (hang).
-    assert 1 <= slots <= 4
+    assert 1 <= slots <= 4 and (not narrow or slots <= 2)
     slots_n = slots
     rt = Runtime()
     with rt.sequence(X_ty, B_ty, C_ty) as (x, b, c):
@@ -294,30 +335,35 @@ def conv3x3w(
                 rt.finish_task_group(tgs[si])
                 open_slots.discard(si)
 
-        for grp in range(groups):
-            si = grp % slots_n
+        # One task group per iteration (a narrow one reads two groups: two
+        # tasks per input channel, so with 2 slots its queues hold 4).
+        per_it = 2 if narrow else 1
+        iters = groups // per_it
+        for it in range(iters):
+            si = it % slots_n
             finish(si)
             tg = rt.task_group()
             tgs[si] = tg
             open_slots.add(si)
-            rt.fill(B_l3l2.prod(), b, tap=B_tap, task_group=tg, wait=False, tile=Tile(0, 0))
+            for grp in range(it * per_it, (it + 1) * per_it):
+                rt.fill(B_l3l2.prod(), b, tap=B_tap, task_group=tg, wait=False, tile=Tile(0, 0))
+                for col in range(COLS):
+                    rt.fill(A_l3l2[col].prod(), x, tap=a_tap(grp, col), task_group=tg,
+                            wait=False, tile=Tile(col, 0))
             for col in range(COLS):
-                rt.fill(A_l3l2[col].prod(), x, tap=a_tap(grp, col), task_group=tg,
-                        wait=False, tile=Tile(col, 0))
-            for col in range(COLS):
-                rt.drain(C_l2l3[col].cons(), c, tap=C_taps[grp * COLS + col], task_group=tg,
+                rt.drain(C_l2l3[col].cons(), c, tap=c_tap(it, col), task_group=tg,
                          wait=True, tile=Tile(col, 0))
         for i in range(1, slots_n + 1):
-            finish((groups + i - 1) % slots_n)
+            finish((iters + i - 1) % slots_n)
 
     return Program(iron.get_current_device(), rt).resolve_program()
 
 
 def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
-          slots=2, keep_prj=False, in_cin=0, classes="", prologue=0):
+          slots=2, keep_prj=False, in_cin=0, classes="", prologue=0, narrow=0):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    key = stream_key(groups, wp, chunks, in_cin, classes, prologue)
+    key = stream_key(groups, wp, chunks, in_cin, classes, prologue, narrow)
     aie_kernels = aie_kernels or default_aie_kernels()
     tmp_x = out / f".{key}.xclbin.tmp"
     tmp_i = out / f".{key}.bin.tmp"
@@ -326,7 +372,7 @@ def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
     set_current_device(from_name("npu2", n_cols=None))
     conv3x3w.specialize(groups=groups, wp=wp, chunks=chunks, aie_kernels=aie_kernels,
                         b_l1_depth=b_l1_depth, slots=slots, in_cin=in_cin,
-                        classes=classes, prologue=prologue).compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
+                        classes=classes, prologue=prologue, narrow=narrow).compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
     shared = out / "conv3x3w.xclbin"
     if not shared.exists():
         tmp_x.replace(shared)
@@ -354,11 +400,12 @@ def main():
     ap.add_argument("--in-cin", type=int, default=0)
     ap.add_argument("--classes", default="")
     ap.add_argument("--prologue", type=int, default=0)
+    ap.add_argument("--narrow", type=int, default=0)
     a = ap.parse_args()
     if a.groups is None:
         a.wp, _, a.groups = geometry(a.batch, a.height, a.width)
     print(build(a.out, a.groups, a.wp, a.chunks, a.aie_kernels,
-                a.b_l1_depth, a.slots, a.keep_prj, a.in_cin, a.classes, a.prologue))
+                a.b_l1_depth, a.slots, a.keep_prj, a.in_cin, a.classes, a.prologue, a.narrow))
 
 
 if __name__ == "__main__":

@@ -25,11 +25,13 @@ void zero_vectorized(T *__restrict c) {
 // low address bits (silently reading the wrong rows), so A uses unaligned loads.
 // 8x8 block (row block z, channel block i) starts at
 //   win + tap_rows*8 + z*64 + i*WIN_R*8.
+// pC holds colB 8-channel blocks; they are output blocks [j0, j0 + colB) of
+// the weight object, whose blocks are streamed in j order.
 template <unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s,
           unsigned t, unsigned win_r>
 void matmul_2x2_window(const bfloat16 *__restrict pWin,
                        const bfp16ebs8 *__restrict pB,
-                       bfloat16 *__restrict pC) {
+                       bfloat16 *__restrict pC, unsigned j0) {
   constexpr unsigned sizeC = r * t;
   constexpr unsigned blk_stride = win_r * 8;
 
@@ -43,7 +45,7 @@ void matmul_2x2_window(const bfloat16 *__restrict pWin,
       const bfloat16 *__restrict pA2 = pWin + (z + 1) * 64;
 
       aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pBstream(pB);
-      pBstream.seek(j * colA);
+      pBstream.seek((j0 + j) * colA);
 
       aie::accum<accfloat, sizeC> c00(aie::load_v<sizeC>(pC1));
       aie::accum<accfloat, sizeC> c01(aie::load_v<sizeC>(pC1 + sizeC));
@@ -118,7 +120,7 @@ extern "C" {
 #define DIM_K 64
 #endif
 #ifndef DIM_N
-#define DIM_N 128
+#define DIM_N 64
 #endif
 
 
@@ -126,14 +128,23 @@ extern "C" {
 #ifndef WIN_R
 #error "WIN_R (window rows) must be defined"
 #endif
+// DIM_N: channels per half (64) of the 64 x 128 output object; the weight
+// object holds both halves' channels.  mode 2: channels [0, 64) to the first
+// half and [64, 128) to the second; mode 0/1: channels [0, 64) to that half
+// (a narrow stream, cout <= 64, whose halves are two groups).
 void matmul_window(const bfloat16 *__restrict pWin,
                    const bfp16ebs8 *__restrict pB,
-                   bfloat16 *__restrict pC, int32_t tap_rows) {
+                   bfloat16 *__restrict pC, int32_t tap_rows, int32_t mode) {
   const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
   constexpr unsigned r = 8, s = 8, t = 8;
   static_assert(DIM_M % 16 == 0 && DIM_K == 64 && DIM_N % 16 == 0);
+  constexpr unsigned half = DIM_M * DIM_N;
   matmul_2x2_window<DIM_M / r, DIM_K / s, DIM_N / t, r, s, t, WIN_R>(
-      pWin + tap_rows * 8, pB, pC);
+      pWin + tap_rows * 8, pB, pC + (mode == 1 ? half : 0), 0);
+  if (mode == 2) {
+    matmul_2x2_window<DIM_M / r, DIM_K / s, DIM_N / t, r, s, t, WIN_R>(
+        pWin + tap_rows * 8, pB, pC + half, DIM_N / t);
+  }
   aie::set_rounding(saved_rounding);
 }
 #endif
@@ -257,7 +268,7 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
 
 #ifdef ZERO_ONLY
 void zero_kernel_bf16(bfloat16 *__restrict c) {
-  zero_vectorized<bfloat16, DIM_M, DIM_N>(c);
+  zero_vectorized<bfloat16, DIM_M, 2 * DIM_N>(c);  // both halves
 }
 #endif
 }

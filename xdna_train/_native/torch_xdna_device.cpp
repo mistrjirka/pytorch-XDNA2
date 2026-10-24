@@ -2488,6 +2488,18 @@ bool conv_direct_input_enabled() {
 
 // Stage 7 (conv3x3w --prologue): a conv applies its input's lazy
 // BatchNorm/activation on the NPU core and reads the source rows directly.
+// conv3x3w --narrow: a conv with at most 64 output channels writes 64-channel
+// rows (the NPU's two output objects hold two groups instead of two channel
+// halves), so it and every rows op after it move no unused half.
+// XDNA_CONV3X3W_NARROW=0 writes 128-channel rows as before (A/B tests).
+bool conv_narrow_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("XDNA_CONV3X3W_NARROW");
+    return !(e && e[0] == '0');
+  }();
+  return on;
+}
+
 bool conv_prologue_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("XDNA_CONV_PROLOGUE");
@@ -2662,6 +2674,8 @@ struct Conv3x3wPlan {
   // 1x1 conv (stride 1, no padding): every chunk in tap class 1, the single
   // centre tap of the padded grid, so the output grid is the 3x3 one.
   bool k1 = false;
+  // cout <= 64: 64-channel output rows (conv3x3w --narrow), groups even.
+  bool narrow = false;
   // > 0: every chunk in this one tap class (conv3x3w.TAPS), its taps from
   // kStride2Taps[tap_class - 1].  1x1 convs (class 1) and the phases of a
   // stride-2 dX (stride2_input_grad).
@@ -2674,7 +2688,14 @@ struct Conv3x3wPlan {
   }
   // Channels of the packed value (all four phases for stride 2).
   int64_t pack_channels() const { return stride2 ? 4 * cin : cin; }
+  // Channels per output row (the rows' row_stride).
+  int64_t out_width() const { return narrow ? 64 : 128; }
 };
+
+// Groups an output or host-rows buffer reserves: even, since a narrow conv
+// reading it as its input runs its groups in pairs (the last one may be past
+// the data: zero or zeroed by the prologue).
+int64_t rows_alloc_groups(int64_t groups) { return groups + (groups & 1); }
 
 
 // The pack segments of a value -> those of its four 2x2 phases (space to
@@ -2888,6 +2909,8 @@ struct XdnaConv3x3wRuntime {
     p.wp = p.grid_w + 2;
     p.groups = ceil_div(p.batch * p.strips * (p.h + 2) * p.wp, kGroupOutRows);
     p.chunks = ceil_div(p.pack_channels(), kKStep);
+    p.narrow = p.cout <= 64 && conv_narrow_enabled();
+    if (p.narrow) p.groups = rows_alloc_groups(p.groups);
     if (!cost_model_prefers_npu(p, real_macs)) return std::nullopt;
     if (p.groups > kMaxGroups) return std::nullopt;
     if (auto direct = p.stride2 ? nullptr : conv_direct_input(x)) {
@@ -2917,14 +2940,16 @@ struct XdnaConv3x3wRuntime {
   static std::string plan_key(const Conv3x3wPlan& p) {
     return "g" + std::to_string(p.groups) + "_w" + std::to_string(p.wp) +
         "_c" + std::to_string(p.chunks) + (p.in_rs ? "_i" + std::to_string(p.in_rs) : "") +
-        (p.stride2 || p.tap_class ? "_t" + classes_of(p, '-') : "") + (p.prologue ? "_p" : "");
+        (p.stride2 || p.tap_class ? "_t" + classes_of(p, '-') : "") + (p.prologue ? "_p" : "") +
+        (p.narrow ? "_n" : "");
   }
 
   static std::string build_args(const Conv3x3wPlan& p) {
     return "--groups " + std::to_string(p.groups) + " --wp " + std::to_string(p.wp) +
         " --chunks " + std::to_string(p.chunks) +
         (p.in_rs ? " --in-cin " + std::to_string(p.in_rs) : "") +
-        (p.stride2 || p.tap_class ? " --classes " + classes_of(p, ',') : "") + (p.prologue ? " --prologue 1" : "");
+        (p.stride2 || p.tap_class ? " --classes " + classes_of(p, ',') : "") + (p.prologue ? " --prologue 1" : "") +
+        (p.narrow ? " --narrow 1" : "");
   }
 
   // The stream for p if it is ready, else nullptr (and a build is queued,
@@ -3050,7 +3075,8 @@ struct XdnaConv3x3wRuntime {
     std::vector<std::pair<int64_t, Conv3x3wPlan>> out;
     const int64_t k = piece_count(p.groups);
     if (k <= 1) return out;
-    const int64_t ng = ceil_div(p.groups, k);
+    int64_t ng = ceil_div(p.groups, k);
+    if (p.narrow) ng = rows_alloc_groups(ng);  // a narrow stream runs group pairs
     for (int64_t g0 = 0; g0 < p.groups; g0 += ng) {
       Conv3x3wPlan q = p;
       q.groups = std::min(ng, p.groups - g0);
@@ -3143,6 +3169,7 @@ struct XdnaConv3x3wRuntime {
     const auto b_pieces = p.prologue ? piece_plans(p) : std::vector<std::pair<int64_t, Conv3x3wPlan>>{};
     const size_t b_copies = std::max<size_t>(1, b_pieces.size());
     const int64_t n_blocks = ceil_div(p.cout, kN);
+    const int64_t ow = p.out_width();  // channels per output row
     // Stage 4: the output stays in the NPU's rows (every block kept) and is
     // unpacked only if something reads it as NCHW; the next conv packs from
     // the rows.  Otherwise two block slots, so block nb is unpacked while
@@ -3154,15 +3181,15 @@ struct XdnaConv3x3wRuntime {
     const bool has_bias = bias.has_value() && bias->defined();
     const bool keep_rows = conv_rows_enabled() && !use.plain_reader;
     const int64_t slots = keep_rows ? n_blocks : std::min<int64_t>(n_blocks, 2);
-    const size_t block_bytes = static_cast<size_t>(p.groups * kGroupOutRows * kN * 2);
+    const size_t block_bytes = static_cast<size_t>(rows_alloc_groups(p.groups) * kGroupOutRows * ow * 2);
     // Stage 7: an output a prologue conv can read directly gets the direct
     // layout's margin (buffer row q = padded-grid input row q of the next
     // conv) and a window of slack after the last group.
     const bool rows_direct = keep_rows && n_blocks == 1 && p.strips == 1 && conv_prologue_enabled();
     const int64_t out_margin = rows_direct ? p.wp + 1 : 0;
-    const size_t out_off = static_cast<size_t>(out_margin * kN * 2);
+    const size_t out_off = static_cast<size_t>(out_margin * ow * 2);
     auto raw = acquire_npu_out(out_off + static_cast<size_t>(slots) * block_bytes +
-                               (rows_direct ? static_cast<size_t>(kConv3x3wWinRows * kN * 2) : 0));
+                               (rows_direct ? static_cast<size_t>(kConv3x3wWinRows * ow * 2) : 0));
     auto slot_of = [&](int64_t nb) { return out_off + static_cast<size_t>(keep_rows ? nb : nb & 1) * block_bytes; };
 
     // The conv runs as pieces of consecutive pixel groups, each with its own
@@ -3170,7 +3197,7 @@ struct XdnaConv3x3wRuntime {
     // piece i+1 and unpacks piece i-1 while the NPU computes piece i.
     auto pieces = piece_streams(p, s);
     const size_t in_group = static_cast<size_t>(p.chunks * kGroupRows * kKStep * 2);
-    const size_t out_group = static_cast<size_t>(kGroupOutRows * kN * 2);
+    const size_t out_group = static_cast<size_t>(kGroupOutRows * ow * 2);
     const int64_t m_total = p.batch * p.strips * (p.h + 2) * p.wp;
     const std::array<int64_t, 5> xshape = {p.batch, p.cin, p.h, p.w, p.chunks};
     std::shared_ptr<Conv3x3wPacked> xin;
@@ -3359,12 +3386,12 @@ struct XdnaConv3x3wRuntime {
       const int64_t p0 = pc.g0 * kGroupOutRows;
       const int64_t p1 = std::min(m_total, (pc.g0 + pc.ng) * kGroupOutRows);
       xdna_conv3x3w_unpack_output_strips_range_stats_bf16(
-          static_cast<const uint16_t*>(raw->ptr) + slot_of(t.nb) / 2 + p0 * kN,
+          static_cast<const uint16_t*>(raw->ptr) + slot_of(t.nb) / 2 + p0 * ow,
           keep_rows ? nullptr : static_cast<uint16_t*>(out_cpu.data_ptr()),
           int(p.batch), int(p.h), int(p.w), int(p.strips), int(p.strip_out),
           int(std::min<int64_t>(kN, p.cout - t.nb * kN)), int(p.cout), int(t.nb * kN),
           int(p0), int(p1), stats ? stats->sum.data() + t.nb * kN : nullptr,
-          stats ? stats->sumsq.data() + t.nb * kN : nullptr, long(kN));
+          stats ? stats->sumsq.data() + t.nb * kN : nullptr, long(ow));
     };
 
     // The run phase is the host wait for the NPU, i.e. what the overlapped
@@ -3397,6 +3424,7 @@ struct XdnaConv3x3wRuntime {
       }
       rows->buffer = std::move(raw);
       rows->block_stride = static_cast<int64_t>(block_bytes / 2);
+      rows->row_stride = ow;
       rows->strips = p.strips;
       rows->strip_out = p.strip_out;
       rows->wp = p.wp;
@@ -4571,7 +4599,7 @@ at::Tensor new_rows_tensor(at::IntArrayRef sizes, const XdnaConvRows& grid, uint
   rows->block_stride = 128;
   rows->row_stride = C;
   if (grid.strips == 1 && conv_direct_input_enabled() && xdna_device() != nullptr) {
-    const int64_t groups = (grid.rows + 2047) / 2048;
+    const int64_t groups = rows_alloc_groups((grid.rows + 2047) / 2048);
     rows->margin = grid.wp + 1;
     const size_t bytes = static_cast<size_t>((rows->margin + groups * 2048 + kConv3x3wWinRows) * C * 2);
     auto buf = acquire_rows_buffer(bytes, {sizes[0], C, sizes[2], sizes[3], 1});
