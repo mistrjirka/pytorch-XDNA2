@@ -146,7 +146,7 @@ extra. The other networks show the same shape:
 A conv3x3w output no longer has to be unpacked to NCHW. It stays in the rows
 the NPU wrote (`XdnaConvRows`: blocks of `[grid rows][128]` on the padded
 strip grid), and the tensor is a lazy value of that kind
-(`XDNA_LAZY_CONV_ROWS`, on by default).
+(always, with `XDNA_LAZY_POINTWISE`).
 
 - Forward: lazy BatchNorm takes the stage 3 sums (now from a stats-only pass
   over the rows), LeakyReLU/ReLU/cat/upsample build records on the rows tensor,

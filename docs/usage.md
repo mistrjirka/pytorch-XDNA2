@@ -309,8 +309,8 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
   pack); any other reader gets the whole gradient written once. The
   elementwise results are bit-equal to eager; `sum` / `mean` of a lazy chain, or of a plain bf16 tensor with
   at least 65536 elements, add in fp32 tiles in another order (within about one bf16 step of ATen).
-- `XDNA_LAZY_POINTWISE=0` computes these ops eagerly. `XDNA_LAZY_CONV_ROWS=0` keeps the lazy values but
-  unpacks every conv output. `XDNA_CONV_DIRECT_INPUT=0` packs every conv input. `XDNA_CONV_PROLOGUE=0`
+- `XDNA_LAZY_POINTWISE=0` computes these ops eagerly and unpacks every conv output.
+  `XDNA_CONV_DIRECT_INPUT=0` packs every conv input. `XDNA_CONV_PROLOGUE=0`
   packs the inputs that the NPU would transform itself.
 - Writing the input of a lazy value without reading it first (e.g. an `out=` op on a BatchNorm output that a
   LeakyReLU already used) raises an error instead of returning stale data.

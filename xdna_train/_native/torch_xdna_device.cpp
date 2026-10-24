@@ -887,14 +887,9 @@ bool lazy_pointwise_enabled() {
   return on;
 }
 
-// Stage 4 (needs lazy values): conv3x3w outputs stay in the NPU's rows.
-bool conv_rows_enabled() {
-  static const bool on = [] {
-    const char* raw = std::getenv("XDNA_LAZY_CONV_ROWS");
-    return lazy_pointwise_enabled() && (raw == nullptr || raw[0] == 0 || std::strcmp(raw, "0") != 0);
-  }();
-  return on;
-}
+// Stage 4: conv3x3w outputs stay in the NPU's rows.  Rows are lazy values, so
+// they go with XDNA_LAZY_POINTWISE (its =0 is the eager reference of tests).
+bool conv_rows_enabled() { return lazy_pointwise_enabled(); }
 
 std::shared_ptr<XdnaVirtualValue> virtual_value_peek(const at::Tensor& tensor) {
   if (!tensor.defined() || tensor.device().type() != kXdnaType) return nullptr;
@@ -2609,18 +2604,6 @@ bool conv_direct_input_enabled() {
 
 // Stage 7 (conv3x3w --prologue): a conv applies its input's lazy
 // BatchNorm/activation on the NPU core and reads the source rows directly.
-// conv3x3w --narrow: a conv with at most 64 output channels writes 64-channel
-// rows (the NPU's two output objects hold two groups instead of two channel
-// halves), so it and every rows op after it move no unused half.
-// XDNA_CONV3X3W_NARROW=0 writes 128-channel rows as before (A/B tests).
-bool conv_narrow_enabled() {
-  static const bool on = [] {
-    const char* e = std::getenv("XDNA_CONV3X3W_NARROW");
-    return !(e && e[0] == '0');
-  }();
-  return on;
-}
-
 bool conv_prologue_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("XDNA_CONV_PROLOGUE");
@@ -3052,7 +3035,10 @@ struct XdnaConv3x3wRuntime {
     p.wp = p.grid_w + 2;
     p.groups = ceil_div(p.batch * p.strips * (p.h + 2) * p.wp, kGroupOutRows);
     p.chunks = ceil_div(p.pack_channels(), kKStep);
-    p.narrow = p.cout <= 64 && conv_narrow_enabled();
+    // conv3x3w --narrow: a conv with at most 64 output channels writes
+    // 64-channel rows (the NPU's two output objects hold two groups instead of
+    // two channel halves), so it and every rows op after it move no unused half.
+    p.narrow = p.cout <= 64;
     if (p.narrow) p.groups = rows_alloc_groups(p.groups);
     if (!cost_model_prefers_npu(p, real_macs)) return std::nullopt;
     if (p.groups > kMaxGroups) return std::nullopt;
