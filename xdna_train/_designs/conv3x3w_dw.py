@@ -20,6 +20,14 @@ it once at the end:
 Channel chunks beyond the tensor are read from chunk 0 (results discarded) so
 every pass runs the same core program; only the instruction stream differs.
 
+--s2 1 (stride 2, stream key suffix _s): X is the four 2x2 phases of the
+input (phase ph at chunks [ph*R, (ph+1)*R), R = chunks / 4) and a pass covers
+one real chunk r = ci_pass in all phases: a phase only meets some kernel rows
+on the half grid (conv3x3w.TAPS classes 1-4: dy {1}, {1}, {0, 1}, {0, 1}),
+so the 6 columns hold exactly the needed (phase, dy) windows, S2_COLS.  The
+plain mapping streams every (chunk, dy) window of the 4R phase chunks: twice
+the passes and the X traffic (the dW is X-stream bound).
+
 Build: python conv3x3w_dw.py --out DIR --groups G --wp W+2 --chunks C --cochunks D
        --ci-pass P --co-pass Q   (writes DIR/conv3x3w_dw.xclbin + DIR/<key>.bin)
 """
@@ -55,9 +63,13 @@ MAX_ITER = 64        # shim BD iteration counter limit
 RTP_LEN = 4
 
 
-def stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs=0, d_rs=0):
+# --s2: column -> (phase, kernel row on the half grid).
+S2_COLS = [(0, 1), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)]
+
+
+def stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs=0, d_rs=0, s2=0):
     return (f"g{groups}_w{wp}_c{chunks}_d{cochunks}_p{ci_pass}_q{co_pass}"
-            + (f"_xr{x_rs}" if x_rs else "") + (f"_dr{d_rs}" if d_rs else ""))
+            + (f"_xr{x_rs}" if x_rs else "") + (f"_dr{d_rs}" if d_rs else "") + ("_s" if s2 else ""))
 
 
 def default_aie_kernels():
@@ -81,6 +93,7 @@ def conv3x3w_dw(
     debug_flags: CompileTime[str] = "",
     x_rs: CompileTime[int] = 0,
     d_rs: CompileTime[int] = 0,
+    s2: CompileTime[int] = 0,
 ):
     # A group reads rows up to 2048 + 2 * wp + 2 of its GROUP_ROWS.
     assert 3 <= wp <= (GROUP_ROWS - GROUP_OUT_ROWS - 2) // 2 and groups >= 1
@@ -159,9 +172,14 @@ def conv3x3w_dw(
     C_ty = np.ndarray[(COLS * ROWS * ACC,), np.dtype[np.float32]]
 
     def x_tap(col, g0, ng):
-        chunk = 2 * ci_pass + col // 3
-        chunk = chunk if chunk < chunks else 0
-        dy = col % 3
+        if s2:
+            assert chunks % 4 == 0
+            ph, dy = S2_COLS[col]
+            chunk = ph * (chunks // 4) + ci_pass
+        else:
+            chunk = 2 * ci_pass + col // 3
+            chunk = chunk if chunk < chunks else 0
+            dy = col % 3
         if x_rs:
             base = (g0 * GROUP_OUT_ROWS + dy * wp) * x_rs + chunk * K_STEP
             return TensorAccessPattern((x_elems,), base, [ng, STEPS_PER_GROUP, WIN, K_STEP],
@@ -219,10 +237,10 @@ def conv3x3w_dw(
 
 
 def build(out_dir, groups, wp, chunks, cochunks, ci_pass, co_pass, aie_kernels=None,
-          keep_prj=False, debug_flags="", x_rs=0, d_rs=0):
+          keep_prj=False, debug_flags="", x_rs=0, d_rs=0, s2=0):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    key = stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs, d_rs)
+    key = stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs, d_rs, s2)
     tmp_x = out / f".{key}.xclbin.tmp"
     tmp_i = out / f".{key}.bin.tmp"
     from aie.iron.device import from_name
@@ -231,7 +249,7 @@ def build(out_dir, groups, wp, chunks, cochunks, ci_pass, co_pass, aie_kernels=N
     conv3x3w_dw.specialize(groups=groups, wp=wp, chunks=chunks, cochunks=cochunks,
                            ci_pass=ci_pass, co_pass=co_pass,
                            aie_kernels=aie_kernels or default_aie_kernels(),
-                           debug_flags=debug_flags, x_rs=x_rs, d_rs=d_rs).compile(
+                           debug_flags=debug_flags, x_rs=x_rs, d_rs=d_rs, s2=s2).compile(
         xclbin_path=str(tmp_x), inst_path=str(tmp_i))
     shared = out / "conv3x3w_dw.xclbin"
     if not shared.exists():
@@ -254,9 +272,10 @@ def main():
     ap.add_argument("--debug-flags", default="")
     ap.add_argument("--x-rs", type=int, default=0)
     ap.add_argument("--d-rs", type=int, default=0)
+    ap.add_argument("--s2", type=int, default=0)
     a = ap.parse_args()
     print(build(a.out, a.groups, a.wp, a.chunks, a.cochunks, a.ci_pass, a.co_pass,
-                a.aie_kernels, a.keep_prj, a.debug_flags, a.x_rs, a.d_rs))
+                a.aie_kernels, a.keep_prj, a.debug_flags, a.x_rs, a.d_rs, a.s2))
 
 
 if __name__ == "__main__":

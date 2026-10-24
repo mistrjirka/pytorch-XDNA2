@@ -3820,9 +3820,10 @@ struct Conv3x3wDwPlan {
   int64_t x_rs = 0, d_rs = 0;  // > 0: that operand is read directly from rows
   // Stride 2: the dW of the stride-1 conv the forward ran (X = the input's four
   // 2x2 phases, cin = 4 real_cin, h and w the output size).  Only the taps each
-  // phase meets are real weights; compute() picks them out.
-  // TODO: the other 3 of 4 dW' entries are computed and dropped.  Upgrade: tap
-  // classes in the dW kernel; revisit if stride-2 dW shows in the NPU time.
+  // phase meets are real weights; compute() picks them out.  A pass covers one
+  // real chunk in all phases, only the (phase, dy) windows they meet
+  // (conv3x3w_dw --s2, kDwStride2Cols); the dx columns a phase does not meet
+  // are computed and dropped.
   bool stride2 = false;
   int64_t real_cin = 0;
   bool on_conv = false;  // passes are conv-program dW-mode streams
@@ -3833,6 +3834,9 @@ struct Conv3x3wDwPlan {
   std::string buf_key;
   std::vector<std::pair<std::string, std::string>> passes;  // key, build args
 };
+
+// conv3x3w_dw.S2_COLS: dW column -> (phase, kernel row on the half grid).
+constexpr int kDwStride2Cols[6][2] = {{0, 1}, {1, 1}, {2, 0}, {2, 1}, {3, 0}, {3, 1}};
 
 struct XdnaConv3x3wDwRuntime {
   static constexpr int64_t kKStep = 64;
@@ -3961,14 +3965,17 @@ struct XdnaConv3x3wDwRuntime {
       }
       return p;
     }
-    for (int64_t ci = 0; ci < ceil_div(p.chunks, 2); ++ci) {
+    // A stride-2 pass covers one real chunk (all phases), else two chunks.
+    const int64_t ci_passes = p.stride2 ? p.chunks / 4 : ceil_div(p.chunks, 2);
+    for (int64_t ci = 0; ci < ci_passes; ++ci) {
       for (int64_t co = 0; co < ceil_div(p.cochunks, 2); ++co) {
         p.passes.emplace_back(
-            base + "_p" + std::to_string(ci) + "_q" + std::to_string(co) + direct_key,
+            base + "_p" + std::to_string(ci) + "_q" + std::to_string(co) + direct_key +
+                (p.stride2 ? "_s" : ""),
             "--groups " + std::to_string(p.groups) + " --wp " + std::to_string(p.wp) +
                 " --chunks " + std::to_string(p.chunks) + " --cochunks " +
                 std::to_string(p.cochunks) + " --ci-pass " + std::to_string(ci) +
-                " --co-pass " + std::to_string(co) + direct_args);
+                " --co-pass " + std::to_string(co) + direct_args + (p.stride2 ? " --s2 1" : ""));
       }
     }
     return p;
@@ -4107,7 +4114,12 @@ struct XdnaConv3x3wDwRuntime {
       const int64_t ci_pass = static_cast<int64_t>(i) / co_passes;
       const int64_t co_pass = static_cast<int64_t>(i) % co_passes;
       for (int64_t col = 0; col < kCols; ++col) {
-        const int64_t ci0 = (2 * ci_pass + col / 3) * 64, dy = col % 3;
+        // Stride 2 (--s2): column col holds phase kDwStride2Cols[col][0] of
+        // real chunk ci_pass at kernel row kDwStride2Cols[col][1].
+        const int64_t ci0 = p.stride2
+            ? (kDwStride2Cols[col][0] * (p.chunks / 4) + ci_pass) * 64
+            : (2 * ci_pass + col / 3) * 64;
+        const int64_t dy = p.stride2 ? kDwStride2Cols[col][1] : col % 3;
         if (ci0 >= p.cin) continue;
         for (int64_t row = 0; row < kRows; ++row) {
           const int64_t co0 = 2 * co_pass * 64 + row * 32;
