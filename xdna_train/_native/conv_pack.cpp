@@ -1474,6 +1474,18 @@ void ew_store_nchw(const float* r, int nx, int nc, uint16_t* d, std::size_t plan
     for (int i = 0; i < nx; ++i) d[std::size_t(c) * plane + i] = out[i][c];
 }
 
+// The tile as bf16 into rows: a pixel's channels are contiguous there.
+XDNA_SIMD_CLONES
+void ew_store_rows(const float* r, const XdnaEwLeaf& L, int b, int y, int x0, int nx, int c0, int nc, int C,
+                   int H, int W) {
+  const XdnaRowsGeom g{0, C, H, W, L.S, L.So, L.wp};
+  for (int i = 0; i < nx; ++i) {
+    uint16_t* d = rows_at(L.rows, c0 / kN, long(row_of(g, b, y, x0 + i))) + c0 % kN;
+#pragma omp simd
+    for (int c = 0; c < nc; ++c) d[c] = f32_to_bf16(r[i * kEwC + c]);
+  }
+}
+
 // One partial sum per channel lane: a single fp32 accumulator is a serial
 // add chain (no reassociation without -ffast-math), 4x slower than the loads.
 XDNA_SIMD_CLONES
@@ -1518,7 +1530,8 @@ void ew_apply(int code, float alpha, float* a, const float* b, int n) {
 }  // namespace
 
 extern "C" double xdna_ew_eval_bf16(const XdnaEwInstr* code, int ncode, const XdnaEwLeaf* leaves, int B,
-                                    int C, int H, int W, uint16_t* dst, long dst_sample_stride) {
+                                    int C, int H, int W, uint16_t* dst, long dst_sample_stride,
+                                    const XdnaEwLeaf* rows_out) {
   double total = 0.0;
 #pragma omp parallel num_threads(g_pack_threads) reduction(+ : total)
   {
@@ -1546,7 +1559,9 @@ extern "C" double xdna_ew_eval_bf16(const XdnaEwInstr* code, int ncode, const Xd
             }
             // Tile entries past nc / nx are left over from other tiles: never read.
             const float* r = stack.data();
-            if (dst) {
+            if (rows_out) {
+              ew_store_rows(r, *rows_out, b, y, x0, nx, c0, nc, C, H, W);
+            } else if (dst) {
               ew_store_nchw(r, nx, nc, dst + std::size_t(b) * dst_sample_stride + (std::size_t(c0) * H + y) * W + x0,
                             std::size_t(H) * W);
             } else {

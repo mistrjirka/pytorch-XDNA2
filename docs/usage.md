@@ -304,7 +304,9 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
   `XDNA_CONV_EPILOGUE=0` turns this off; `allocator_stats()["conv_epilogue_runs"]` counts its runs.
 - A perceptual loss over feature maps (`torch.cat` of flattened lazy features, then `-`, `+`, `*`, `** 2`
   on equally shaped 2-D tensors, then `.mean()` / `.sum()`) runs as one host pass over the conv rows, with
-  nothing written. Its backward (the mean's gradient times `2 * (a - b)`) is written once, when read. The
+  nothing written. In its backward (the mean's gradient times `2 * (a - b)`), each feature's gradient is
+  computed straight into conv rows when a rows kernel or an NPU conv reads it (no NCHW gradient, no dY
+  pack); any other reader gets the whole gradient written once. The
   elementwise results are bit-equal to eager; `sum` / `mean` of a lazy chain, or of a plain bf16 tensor with
   at least 65536 elements, add in fp32 tiles in another order (within about one bf16 step of ATen).
 - `XDNA_LAZY_POINTWISE=0` computes these ops eagerly. `XDNA_LAZY_CONV_ROWS=0` keeps the lazy values but

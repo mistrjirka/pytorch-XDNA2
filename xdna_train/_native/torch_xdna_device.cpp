@@ -671,6 +671,12 @@ struct XdnaVirtualValue {
   int ew_code = 0;
   float ew_alpha = 0.f;
   std::vector<XdnaLazySegment> operands;
+  // Elementwise: piece p computed into rows (composite_piece_operand).
+  struct PieceRows {
+    std::mutex mutex;
+    std::vector<at::Tensor> rows;
+  };
+  std::shared_ptr<PieceRows> piece_rows;  // set for Elementwise values
   // The producer's view, so it can be materialized from the storage alone (an
   // alias with other sizes, a storage resize, a dependent of another storage).
   std::vector<int64_t> sizes, strides;
@@ -4873,12 +4879,16 @@ std::shared_ptr<XdnaConvRows> sliced_rows(const at::Tensor& t, const XdnaVirtual
   return rows;
 }
 
+std::optional<RowsOperand> composite_piece_operand(const at::Tensor& t,
+                                                   const std::shared_ptr<XdnaVirtualValue>& value);
+
 std::optional<RowsOperand> rows_operand(const at::Tensor& t, bool allow_slice = true) {
   if (t.scalar_type() != at::ScalarType::BFloat16 || t.dim() != 4 || t.numel() == 0) {
     return std::nullopt;
   }
   if (allow_slice) {
     auto value = virtual_value_of(t);
+    if (value && value->composite != XdnaVirtualValue::Composite::None) return composite_piece_operand(t, value);
     if (value && value->rows) {
       if (auto rows = sliced_rows(t, *value)) return RowsOperand{std::move(rows), nullptr, value};
     }
@@ -4996,6 +5006,7 @@ XdnaRowsRef rows_ref(const XdnaConvRows& r) {
 
 using Composite = XdnaVirtualValue::Composite;
 const float* opt_data(const std::vector<float>& v);
+at::Tensor new_rows_tensor(at::IntArrayRef sizes, const XdnaConvRows& grid, uint16_t** base);
 
 std::shared_ptr<XdnaVirtualValue> composite_value(const at::Tensor& t, Composite kind) {
   auto v = virtual_value_of(t);
@@ -5037,32 +5048,39 @@ bool same_pieces(const XdnaVirtualValue& a, const XdnaVirtualValue& b) {
 }
 
 // The program of `root` (an Elementwise value; null: t itself is the only
-// leaf) over the [B, N] elements of t (B = size 0): writes them to dst
-// (contiguous) or returns their sum.  FlatCat leaves with the same pieces are
-// read piece by piece from their sources (rows directly); other leaves as
-// written tensors.
-double run_ew(const at::Tensor& t, const XdnaVirtualValue* root, uint16_t* dst) {
+// leaf) over the [B, N] elements of a tensor, split into pieces: the pieces
+// of its FlatCat leaves (all the same), else rows of plain elements.  FlatCat
+// leaves are read piece by piece from their sources (rows directly), other
+// leaves as written tensors.
+struct EwPlan {
   EwProgram prog;
-  if (root) emit_ew_value(*root, prog);
-  else emit_ew(t, prog);
-  int64_t B = t.size(0), N = t.numel() / B;
-  const size_t n = prog.leaves.size();
-  std::vector<std::shared_ptr<XdnaVirtualValue>> flat(n), fill(n);
+  std::vector<std::shared_ptr<XdnaVirtualValue>> flat, fill;
+  int64_t B = 0, N = 0;
+  std::vector<std::array<int64_t, 3>> pieces;  // C, H, W
+  std::vector<int64_t> offsets;                // of each piece in a row
+};
+
+EwPlan plan_ew(const at::Tensor& t, const XdnaVirtualValue* root, int64_t B, int64_t N) {
+  EwPlan plan;
+  if (root) emit_ew_value(*root, plan.prog);
+  else emit_ew(t, plan.prog);
+  const size_t n = plan.prog.leaves.size();
+  plan.flat.resize(n);
+  plan.fill.resize(n);
   std::shared_ptr<XdnaVirtualValue> layout;
   for (size_t i = 0; i < n; ++i) {
-    flat[i] = composite_value(prog.leaves[i], Composite::FlatCat);
-    fill[i] = composite_value(prog.leaves[i], Composite::Fill);
-    if (flat[i] && !layout) layout = flat[i];
+    plan.flat[i] = composite_value(plan.prog.leaves[i], Composite::FlatCat);
+    plan.fill[i] = composite_value(plan.prog.leaves[i], Composite::Fill);
+    if (plan.flat[i] && !layout) layout = plan.flat[i];
   }
   for (size_t i = 0; i < n; ++i) {
-    if (flat[i] && !same_pieces(*flat[i], *layout)) flat[i] = nullptr;
-    if (flat[i]) sync_value_sources(*flat[i]);
-    else if (!fill[i]) make_source_readable(prog.leaves[i]);
+    if (plan.flat[i] && !same_pieces(*plan.flat[i], *layout)) plan.flat[i] = nullptr;
+    if (plan.flat[i]) sync_value_sources(*plan.flat[i]);
+    else if (!plan.fill[i]) make_source_readable(plan.prog.leaves[i]);
   }
-  std::vector<std::array<int64_t, 3>> pieces;
   if (layout) {
     for (const auto& op : layout->operands)
-      pieces.push_back({op.source.size(1), op.source.size(2), op.source.size(3)});
+      plan.pieces.push_back({op.source.size(1), op.source.size(2), op.source.size(3)});
   } else {
     // Plain leaves only: any split of the contiguous elements works.  Rows of
     // up to 4096 elements, so the kernel has rows to share between threads.
@@ -5071,53 +5089,131 @@ double run_ew(const at::Tensor& t, const XdnaVirtualValue* root, uint16_t* dst) 
     while ((B * N) % w != 0) --w;
     B = B * N / w;
     N = w;
-    pieces.push_back({1, 1, N});
+    plan.pieces.push_back({1, 1, N});
   }
-  xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
-  double sum = 0.0;
+  plan.B = B;
+  plan.N = N;
   int64_t off = 0;
-  for (size_t p = 0; p < pieces.size(); ++p) {
-    const auto [C, H, W] = pieces[p];
-    std::vector<XdnaEwLeaf> leaves(n);
-    std::vector<RowsOperand> alive;
-    for (size_t i = 0; i < n; ++i) {
-      XdnaEwLeaf& L = leaves[i];
-      L = XdnaEwLeaf{};
-      if (fill[i]) {
-        L.value = fill[i]->ew_alpha;
-        continue;
-      }
-      if (!flat[i]) {
-        L.nchw = static_cast<const uint16_t*>(prog.leaves[i].const_data_ptr()) + off;
-        L.sample_stride = long(N);
-        continue;
-      }
-      const auto& P = flat[i]->operands[p].source;
-      if (auto op = rows_operand(P)) {
-        const auto& r = *op->rows;
-        L.rows = rows_ref(r);
-        L.S = int(r.strips);
-        L.So = int(r.strip_out);
-        L.wp = int(r.wp);
-        if (op->seg) {
-          L.scale = opt_data(op->seg->scale);
-          L.shift = opt_data(op->seg->shift);
-          L.act = int(op->seg->act);
-          L.slope = op->seg->slope;
-        }
-        alive.push_back(std::move(*op));
-      } else {
-        make_source_readable(P);
-        L.nchw = static_cast<const uint16_t*>(P.const_data_ptr());
-        L.sample_stride = long(C * H * W);
-      }
-    }
-    sum += xdna_ew_eval_bf16(prog.code.data(), int(prog.code.size()), leaves.data(), int(B), int(C), int(H),
-                             int(W), dst ? dst + off : nullptr, long(N));
+  for (const auto& [C, H, W] : plan.pieces) {
+    plan.offsets.push_back(off);
     off += C * H * W;
   }
-  g_lazy_consumed.fetch_add(n, std::memory_order_relaxed);
+  return plan;
+}
+
+// The kernel's leaves for piece p; `alive` holds the rows they read.
+std::vector<XdnaEwLeaf> ew_piece_leaves(const EwPlan& plan, size_t p, std::vector<RowsOperand>& alive) {
+  const auto [C, H, W] = plan.pieces[p];
+  const size_t n = plan.prog.leaves.size();
+  std::vector<XdnaEwLeaf> leaves(n);
+  for (size_t i = 0; i < n; ++i) {
+    XdnaEwLeaf& L = leaves[i];
+    L = XdnaEwLeaf{};
+    if (plan.fill[i]) {
+      L.value = plan.fill[i]->ew_alpha;
+      continue;
+    }
+    if (!plan.flat[i]) {
+      L.nchw = static_cast<const uint16_t*>(plan.prog.leaves[i].const_data_ptr()) + plan.offsets[p];
+      L.sample_stride = long(plan.N);
+      continue;
+    }
+    const auto& P = plan.flat[i]->operands[p].source;
+    if (auto op = rows_operand(P)) {
+      const auto& r = *op->rows;
+      L.rows = rows_ref(r);
+      L.S = int(r.strips);
+      L.So = int(r.strip_out);
+      L.wp = int(r.wp);
+      if (op->seg) {
+        L.scale = opt_data(op->seg->scale);
+        L.shift = opt_data(op->seg->shift);
+        L.act = int(op->seg->act);
+        L.slope = op->seg->slope;
+      }
+      alive.push_back(std::move(*op));
+    } else {
+      make_source_readable(P);
+      L.nchw = static_cast<const uint16_t*>(P.const_data_ptr());
+      L.sample_stride = long(C * H * W);
+    }
+  }
+  return leaves;
+}
+
+// The [B, N] elements of t (B = size 0) as root's program (see plan_ew):
+// written to dst (contiguous) or summed.
+double run_ew(const at::Tensor& t, const XdnaVirtualValue* root, uint16_t* dst) {
+  const auto plan = plan_ew(t, root, t.size(0), t.numel() / t.size(0));
+  xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
+  double sum = 0.0;
+  for (size_t p = 0; p < plan.pieces.size(); ++p) {
+    const auto [C, H, W] = plan.pieces[p];
+    std::vector<RowsOperand> alive;
+    const auto leaves = ew_piece_leaves(plan, p, alive);
+    sum += xdna_ew_eval_bf16(plan.prog.code.data(), int(plan.prog.code.size()), leaves.data(), int(plan.B),
+                             int(C), int(H), int(W), dst ? dst + plan.offsets[p] : nullptr, long(plan.N),
+                             nullptr);
+  }
+  g_lazy_consumed.fetch_add(plan.prog.leaves.size(), std::memory_order_relaxed);
   return sum;
+}
+
+// A 4-D view of one piece of a [B, N] composite (a cat's backward narrows
+// the gradient into them) as rows: a FlatCat piece is its source; an
+// Elementwise piece runs its program into new rows on the grid of its rows
+// leaves, once per value (XdnaVirtualValue::piece_rows).  So the backward of
+// a perceptual loss reaches the rows kernels and the convs (direct dY) with
+// no NCHW gradient.
+std::optional<RowsOperand> composite_piece_operand(const at::Tensor& t,
+                                                   const std::shared_ptr<XdnaVirtualValue>& value) {
+  if (t.dim() != 4 || value->sizes.size() != 2 || t.size(0) != value->sizes[0] ||
+      (value->composite != Composite::FlatCat && value->composite != Composite::Elementwise)) {
+    return std::nullopt;
+  }
+  const int64_t B = value->sizes[0], N = value->sizes[1], hw = t.size(2) * t.size(3);
+  const int64_t delta = t.storage_offset() - value->storage_offset;
+  if (value->strides != std::vector<int64_t>{N, 1} ||
+      t.strides() != c10::IntArrayRef({N, hw, t.size(3), 1}) || delta < 0) {
+    return std::nullopt;
+  }
+  auto same = [&](int64_t C, int64_t H, int64_t W) { return t.size(1) == C && t.size(2) == H && t.size(3) == W; };
+  if (value->composite == Composite::FlatCat) {
+    int64_t off = 0;
+    for (const auto& op : value->operands) {
+      const auto& P = op.source;
+      if (off == delta && same(P.size(1), P.size(2), P.size(3))) return rows_operand(P);
+      off += P.numel() / B;
+    }
+    return std::nullopt;
+  }
+  const auto plan = plan_ew(t, value.get(), B, N);
+  size_t p = 0;
+  while (p < plan.pieces.size() && !(plan.offsets[p] == delta && same(plan.pieces[p][0], plan.pieces[p][1], plan.pieces[p][2])))
+    ++p;
+  if (p == plan.pieces.size() || plan.B != B) return std::nullopt;
+  auto& cache = value->piece_rows;
+  std::lock_guard<std::mutex> guard(cache->mutex);
+  if (cache->rows.size() <= p) cache->rows.resize(plan.pieces.size());
+  if (!cache->rows[p].defined()) {
+    std::vector<RowsOperand> alive;
+    const auto leaves = ew_piece_leaves(plan, p, alive);
+    if (alive.empty()) return std::nullopt;
+    uint16_t* base = nullptr;
+    auto out = new_rows_tensor(t.sizes(), *alive.front().rows, &base);
+    const auto& r = *rows_of(out);
+    XdnaEwLeaf o{};
+    o.rows = rows_ref(r);
+    o.S = int(r.strips);
+    o.So = int(r.strip_out);
+    o.wp = int(r.wp);
+    xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
+    xdna_ew_eval_bf16(plan.prog.code.data(), int(plan.prog.code.size()), leaves.data(), int(B), int(t.size(1)),
+                      int(t.size(2)), int(t.size(3)), nullptr, 0, &o);
+    g_lazy_consumed.fetch_add(plan.prog.leaves.size(), std::memory_order_relaxed);
+    cache->rows[p] = std::move(out);
+  }
+  return RowsOperand{rows_of(cache->rows[p]), nullptr, value};
 }
 
 void write_composite_into(const XdnaVirtualValue& value, const at::Tensor& out) {
@@ -5207,6 +5303,7 @@ bool lazy_elementwise(int code, float alpha, const at::Tensor& a, const at::Tens
   if (!any) return false;
   auto value = std::make_shared<XdnaVirtualValue>();
   value->composite = Composite::Elementwise;
+  value->piece_rows = std::make_shared<XdnaVirtualValue::PieceRows>();
   value->ew_code = code;
   value->ew_alpha = alpha;
   value->operands.push_back(operand_of(a));

@@ -140,12 +140,13 @@ void xdna_pointwise_planes_bf16(uint16_t* p, int B, int C, int c0, int n, long h
                                 const float* shift, int act, float slope);
 void xdna_rows_depth_to_space_phase_bf16(const XdnaRowsGeom* g, const XdnaRowsRef* src, int ph,
                                          uint16_t* dst);
-// Runs the program over every element of the piece.  dst null: returns the
-// fp64 sum of the results (fp32 per tile, so the order differs from ATen's
-// sum).  Else writes them as NCHW, sample b at dst + b * dst_sample_stride, and
-// returns 0.
+// Runs the program over every element of the piece.  rows_out set: writes the
+// results into those rows (its grid S, So, wp).  Else dst set: writes them as
+// NCHW, sample b at dst + b * dst_sample_stride.  Both null: returns the fp64
+// sum of the results (fp32 per tile, so the order differs from ATen's sum),
+// else 0.
 double xdna_ew_eval_bf16(const XdnaEwInstr* code, int ncode, const XdnaEwLeaf* leaves, int B, int C,
-                         int H, int W, uint16_t* dst, long dst_sample_stride);
+                         int H, int W, uint16_t* dst, long dst_sample_stride, const XdnaEwLeaf* rows_out);
 // dst (contiguous NCHW [B][C][H][W] bf16) = the value the segments describe.
 void xdna_lazy_segments_write_bf16(
     const XdnaPackSegment* segs, int nsegs, uint16_t* dst, int B, int C, int H, int W);
