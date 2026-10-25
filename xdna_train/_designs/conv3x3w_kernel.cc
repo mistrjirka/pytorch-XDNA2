@@ -25,67 +25,68 @@ void zero_vectorized(T *__restrict c) {
 // low address bits (silently reading the wrong rows), so A uses unaligned loads.
 // 8x8 block (row block z, channel block i) starts at
 //   win + tap_rows*8 + z*64 + i*WIN_R*8.
-// pC holds colB 8-channel blocks; they are output blocks [j0, j0 + colB) of
-// the weight object, whose blocks are streamed in j order.
+// Weight blocks pair up (j, j + 1) along K in the weight object, streamed in
+// block order.
+//
+// The bf16 -> bfp16 conversion of A, not the MACs, bounded this kernel: with
+// 2x2 blocking (4 accumulators fill the register file) each A block was
+// converted once per output block pair, 8 times per tap (conv B64 64x64
+// 256->128: 15.0 ms, 9.7 ms with A not converted at all).  So row blocks
+// z, z + 1 of the tap are converted once into a scratch of 72-byte block
+// vectors (the weights' layout) and used for every output block of both
+// halves (12.2 ms).  Same conversion, same MAC order: bit-equal.  The scratch
+// (1152 B) took the stack's spare (see the stack size in conv3x3w.py).
+// nb: output blocks (8 per half; 16 = both halves).
 template <unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s,
           unsigned t, unsigned win_r>
-void matmul_2x2_window(const bfloat16 *__restrict pWin,
-                       const bfp16ebs8 *__restrict pB,
-                       bfloat16 *__restrict pC, unsigned j0) {
+void matmul_window_scratch(const bfloat16 *__restrict pWin,
+                           const bfp16ebs8 *__restrict pB,
+                           bfloat16 *__restrict pC, unsigned nb) {
   constexpr unsigned sizeC = r * t;
   constexpr unsigned blk_stride = win_r * 8;
+  alignas(64) static uint8_t scratch_bytes[2 * colA * 72];
+  bfp16ebs8 *scratch = reinterpret_cast<bfp16ebs8 *>(scratch_bytes);
 
-  AIE_PREPARE_FOR_PIPELINING
   for (unsigned z = 0; z < rowA; z += 2) {
-    bfloat16 *__restrict pC1 = pC + (z * colB) * sizeC;
-    bfloat16 *__restrict pC2 = pC + ((z + 1) * colB) * sizeC;
-
-    for (unsigned j = 0; j < colB; j += 2) {
+    {
+      aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out(scratch);
       const bfloat16 *__restrict pA1 = pWin + z * 64;
       const bfloat16 *__restrict pA2 = pWin + (z + 1) * 64;
-
+      // Interleaved [k block][row block]: one input stream reads both rows
+      // (three block streams in one loop crash Peano: "immediate operand
+      // value -48 is not a multiple of 64").
+      for (unsigned i = 0; i < colA; ++i) {
+        const auto A0 = aie::load_unaligned_v<64>(pA1, 8); pA1 += blk_stride;
+        const auto A1 = aie::load_unaligned_v<64>(pA2, 8); pA2 += blk_stride;
+        aie::accum<accfloat, 64> a0; a0 = A0;
+        aie::accum<accfloat, 64> a1; a1 = A1;
+        out.push(aie::block_vector<bfp16ebs8, 64>(::to_v64bfp16ebs8(a0)));
+        out.push(aie::block_vector<bfp16ebs8, 64>(::to_v64bfp16ebs8(a1)));
+      }
+    }
+    AIE_PREPARE_FOR_PIPELINING
+    for (unsigned jj = 0; jj < nb; jj += 2) {
+      // Weight block jj; output half jj / colB, block jj % colB of that half.
+      const unsigned h = jj / colB, j = jj % colB;
+      bfloat16 *__restrict pC1 = pC + h * (rowA * colB * sizeC) + (z * colB + j) * sizeC;
+      bfloat16 *__restrict pC2 = pC1 + colB * sizeC;
+      aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sA(scratch);
       aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pBstream(pB);
-      pBstream.seek((j0 + j) * colA);
+      pBstream.seek(jj * colA);
 
       aie::accum<accfloat, sizeC> c00(aie::load_v<sizeC>(pC1));
       aie::accum<accfloat, sizeC> c01(aie::load_v<sizeC>(pC1 + sizeC));
       aie::accum<accfloat, sizeC> c10(aie::load_v<sizeC>(pC2));
       aie::accum<accfloat, sizeC> c11(aie::load_v<sizeC>(pC2 + sizeC));
-
-      static_assert(colA % 4 == 0);
       for (unsigned i = 0; i < colA; i += 4) {
-        const auto A00 = aie::load_unaligned_v<64>(pA1, 8); pA1 += blk_stride;
-        const auto A10 = aie::load_unaligned_v<64>(pA2, 8); pA2 += blk_stride;
-        aie::accum<accfloat, 64> a00; a00 = A00;
-        aie::accum<accfloat, 64> a10; a10 = A10;
-        const auto B00 = pBstream.pop();
-        const auto B10 = pBstream.pop();
-        const aie::block_vector<bfp16ebs8, 64> A0b0(::to_v64bfp16ebs8(a00));
-        const aie::block_vector<bfp16ebs8, 64> A1b0(::to_v64bfp16ebs8(a10));
-        const auto A01 = aie::load_unaligned_v<64>(pA1, 8); pA1 += blk_stride;
-        const auto A11 = aie::load_unaligned_v<64>(pA2, 8); pA2 += blk_stride;
-        aie::accum<accfloat, 64> a01; a01 = A01;
-        aie::accum<accfloat, 64> a11; a11 = A11;
-        const auto B01 = pBstream.pop();
-        const auto B11 = pBstream.pop();
-        const aie::block_vector<bfp16ebs8, 64> A0b1(::to_v64bfp16ebs8(a01));
-        const aie::block_vector<bfp16ebs8, 64> A1b1(::to_v64bfp16ebs8(a11));
-        const auto A02 = aie::load_unaligned_v<64>(pA1, 8); pA1 += blk_stride;
-        const auto A12 = aie::load_unaligned_v<64>(pA2, 8); pA2 += blk_stride;
-        aie::accum<accfloat, 64> a02; a02 = A02;
-        aie::accum<accfloat, 64> a12; a12 = A12;
-        const auto B02 = pBstream.pop();
-        const auto B12 = pBstream.pop();
-        const aie::block_vector<bfp16ebs8, 64> A0b2(::to_v64bfp16ebs8(a02));
-        const aie::block_vector<bfp16ebs8, 64> A1b2(::to_v64bfp16ebs8(a12));
-        const auto A03 = aie::load_unaligned_v<64>(pA1, 8); pA1 += blk_stride;
-        const auto A13 = aie::load_unaligned_v<64>(pA2, 8); pA2 += blk_stride;
-        aie::accum<accfloat, 64> a03; a03 = A03;
-        aie::accum<accfloat, 64> a13; a13 = A13;
-        const auto B03 = pBstream.pop();
-        const auto B13 = pBstream.pop();
-        const aie::block_vector<bfp16ebs8, 64> A0b3(::to_v64bfp16ebs8(a03));
-        const aie::block_vector<bfp16ebs8, 64> A1b3(::to_v64bfp16ebs8(a13));
+        const auto A0b0 = sA.pop(); const auto A1b0 = sA.pop();
+        const auto B00 = pBstream.pop(); const auto B10 = pBstream.pop();
+        const auto A0b1 = sA.pop(); const auto A1b1 = sA.pop();
+        const auto B01 = pBstream.pop(); const auto B11 = pBstream.pop();
+        const auto A0b2 = sA.pop(); const auto A1b2 = sA.pop();
+        const auto B02 = pBstream.pop(); const auto B12 = pBstream.pop();
+        const auto A0b3 = sA.pop(); const auto A1b3 = sA.pop();
+        const auto B03 = pBstream.pop(); const auto B13 = pBstream.pop();
         c00 = mac_8x8_8x8T(A0b0, B00, c00);
         c01 = mac_8x8_8x8T(A0b0, B10, c01);
         c10 = mac_8x8_8x8T(A1b0, B00, c10);
@@ -103,11 +104,10 @@ void matmul_2x2_window(const bfloat16 *__restrict pWin,
         c10 = mac_8x8_8x8T(A1b3, B03, c10);
         c11 = mac_8x8_8x8T(A1b3, B13, c11);
       }
-
-      aie::store_v(pC1, c00.template to_vector<bfloat16>()); pC1 += sizeC;
-      aie::store_v(pC1, c01.template to_vector<bfloat16>()); pC1 += sizeC;
-      aie::store_v(pC2, c10.template to_vector<bfloat16>()); pC2 += sizeC;
-      aie::store_v(pC2, c11.template to_vector<bfloat16>()); pC2 += sizeC;
+      aie::store_v(pC1, c00.template to_vector<bfloat16>());
+      aie::store_v(pC1 + sizeC, c01.template to_vector<bfloat16>());
+      aie::store_v(pC2, c10.template to_vector<bfloat16>());
+      aie::store_v(pC2 + sizeC, c11.template to_vector<bfloat16>());
     }
   }
 }
@@ -139,12 +139,9 @@ void matmul_window(const bfloat16 *__restrict pWin,
   constexpr unsigned r = 8, s = 8, t = 8;
   static_assert(DIM_M % 16 == 0 && DIM_K == 64 && DIM_N % 16 == 0);
   constexpr unsigned half = DIM_M * DIM_N;
-  matmul_2x2_window<DIM_M / r, DIM_K / s, DIM_N / t, r, s, t, WIN_R>(
-      pWin + tap_rows * 8, pB, pC + (mode == 1 ? half : 0), 0);
-  if (mode == 2) {
-    matmul_2x2_window<DIM_M / r, DIM_K / s, DIM_N / t, r, s, t, WIN_R>(
-        pWin + tap_rows * 8, pB, pC + half, DIM_N / t);
-  }
+  matmul_window_scratch<DIM_M / r, DIM_K / s, DIM_N / t, r, s, t, WIN_R>(
+      pWin + tap_rows * 8, pB, pC + (mode == 1 ? half : 0),
+      mode == 2 ? 2 * (DIM_N / t) : DIM_N / t);
   aie::set_rounding(saved_rounding);
 }
 #endif

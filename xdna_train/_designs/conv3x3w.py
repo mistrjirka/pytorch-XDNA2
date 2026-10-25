@@ -82,8 +82,9 @@ N = 128              # output channels per pass (the weight objects' width)
 NH = 64              # channels per half of a core's output object
 K_STEP = 64          # channels per window chunk / K step
 # Widest supported image (window rows = 64 + 2*(W+2) + 2).  64 makes the
-# window 198 x 64 bf16 (24.75 KB); with B (2 x 9 KB), C (16 KB) and the stack
-# that leaves about 2 KB of the 64 KB core memory.  Wider images run as strips.
+# window 198 x 64 bf16 (24.75 KB); with B (2 x 9 KB), C (16 KB), the stack and
+# the matmul's bfp16 scratch (1.1 KB) the 64 KB core memory is full.  Wider
+# images run as strips.
 MAX_WIDTH = 64
 WIN_ROWS = M_CORE + 2 * (MAX_WIDTH + 2) + 2
 GROUP_OUT_ROWS = M_CORE * ROWS * COLS
@@ -355,7 +356,10 @@ def conv3x3w(
          zero_kernel, matmul_kernel, pro_kernel, pro_begin, epi_kernel, epi_begin, epi_emit, dw_kernel,
          rtps[row][col], states[row][col], ests[row][col], barriers[row][col]],
         tile=Tile(col, 2 + row),
-        stack_size=0xD00,
+        # Measured frames (-fstack-usage, objdump of main): main 320 B, deepest
+        # kernel chain (matmul_window + scratch, prologue, epilogue) <= 384 B.
+        # 0xB00 keeps ~2 KB margin; its former 512 B went to the matmul scratch.
+        stack_size=0xB00,
     ))
 
     # in_cin > 0 (stage 6, direct input): X is NHWC rows with in_cin channels
