@@ -101,23 +101,18 @@ RTP_MODE = RTP_PRO + 1              # first group pass: 2 both halves (128 chann
 RTP_EXTRA = RTP_PRO + 2             # 1 (narrow): a second group pass fills the second half
 RTP_EPI = RTP_PRO + 3               # 1: stage 9 epilogue after each group (see conv3x3w())
 RTP_CORE = RTP_PRO + 4              # the core's first output row within a group
-# dW mode (--dwu, see dw_sequence): 1 = run the dW loop; full A objects (3
-# steps each); a tail object (0/1) with 1 or 2 (RTP_DWT2 = 1) real steps; a pad
-# object (0/1, no compute) so the memtile ring ends where it started; the
-# core's first dY channel | dY row stride in the B object << 16.
-RTP_DW, RTP_DWN, RTP_DWT, RTP_DWT2, RTP_DWP, RTP_DWCO = range(RTP_CORE + 1, RTP_CORE + 7)
+# Materialize mode (--mat, see conv3x3w()): groups to run (0 = off), 1 if a
+# second chunk fills the C object's second half, the window row of the core's
+# first output pixel (wp + 1).
+RTP_MAT, RTP_MAT2, RTP_MATR = range(RTP_CORE + 1, RTP_CORE + 4)
+assert RTP_MATR < RTP_LEN
 
 
 def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
-               dwu=None):
-    """dwu: (cochunks, ci_pass, co_chunk, x_rs, d_rs) of a dW-mode stream."""
-    if dwu:
-        d, ci, co, x_rs, d_rs = dwu
-        return (f"g{groups}_w{wp}_c{chunks}_dw{d}_{ci}_{co}" + (f"_xr{x_rs}" if x_rs else "")
-                + (f"_dr{d_rs}" if d_rs else ""))
+               mat=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
             + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue else "")
-            + ("_n" if narrow else "") + (f"_e{epilogue}" if epilogue else ""))
+            + ("_n" if narrow else "") + (f"_e{epilogue}" if epilogue else "") + ("_m" if mat else ""))
 
 
 def default_aie_kernels():
@@ -152,13 +147,7 @@ def conv3x3w(
     prologue: CompileTime[int] = 0,
     narrow: CompileTime[int] = 0,
     epilogue: CompileTime[int] = 0,
-    dwu: CompileTime[int] = 0,
-    dw_cochunks: CompileTime[int] = 1,
-    dw_ci_pass: CompileTime[int] = 0,
-    dw_co_chunk: CompileTime[int] = 0,
-    dw_x_rs: CompileTime[int] = 0,
-    dw_d_rs: CompileTime[int] = 0,
-    dw_regs: CompileTime[str] = "",
+    mat: CompileTime[int] = 0,
 ):
     # classes "n0,n1,n2,n3,n4": chunks per tap class (default all dense); tap
     # offsets of the stride-2 classes come from wp of the half grid.
@@ -169,7 +158,11 @@ def conv3x3w(
     out_w = NH if narrow else N  # channels per host output row
     r, s, t = 8, 8, 8
     k = K_STEP
-    K = k * sum(n * t for n, t in zip(counts, TAPS))
+    # Materialize mode (stage P1): no taps, B carries only the chunks'
+    # prologue objects, and each group's act(x * scale + shift) leaves through
+    # C as rows: the separate dW program's X without a host pack.
+    assert not mat or (prologue and chunks <= 2 and not classes and not narrow and not epilogue)
+    K = 0 if mat else k * sum(n * t for n, t in zip(counts, TAPS))
     # B holds one extra (k, N/8) object per dense chunk when the prologue is on.
     K_B = K + (k * counts[0] if prologue else 0)
     # Stage 9 epilogue (a dX whose gradient feeds a LeakyReLU/ReLU backward
@@ -215,10 +208,12 @@ def conv3x3w(
                                  compile_flags=epi_flags + ["-DEPI_BEGIN"], use_chess=False)
     epi_emit = ExternalFunction("epilogue_emit", source_file=str(KERNEL_SRC), arg_types=[C_l1_ty, est_ty],
                                 compile_flags=epi_flags + ["-DEPI_EMIT"], use_chess=False)
-    dw_kernel = ExternalFunction("dw_union", source_file=str(KERNEL_SRC),
-                                 arg_types=[A_l1_ty, B_ty_l, C_l1_ty, np.int32, np.int32],
-                                 compile_flags=flags + ["-DDWU_ONLY", f"-DWIN_R={WIN_ROWS}"],
-                                 use_chess=False)
+    # Program memory (16 KB) is the limit for more bricks: .text 14.1 KB
+    # with this one (2026-10-25); dW mode (dw_union, ~2.2 KB) was removed for it.
+    mat_kernel = ExternalFunction("materialize_half", source_file=str(KERNEL_SRC),
+                                  arg_types=[A_l1_ty, C_l1_ty, np.int32, np.int32],
+                                  compile_flags=flags + ["-DMATERIALIZE_ONLY", f"-DWIN_R={WIN_ROWS}"],
+                                  use_chess=False)
     pro_kernel = ExternalFunction("prologue_window", source_file=str(KERNEL_SRC),
                                   arg_types=[A_l1_ty, B_ty_l, rtp_ty, state_ty],
                                   compile_flags=pro_flags, use_chess=False)
@@ -264,8 +259,8 @@ def conv3x3w(
     states = [[Buffer(state_ty, name=f"pst_{col}_{row}", initial_value=np.zeros(4, np.int32))
                for col in range(COLS)] for row in range(ROWS)]
 
-    def core_fn(in_a, in_b, out_c, zero, matmul, pro, pro0, epi, epi0, epi_out, dwk, rtp, state, est,
-                barrier):
+    def core_fn(in_a, in_b, out_c, zero, matmul, pro, pro0, epi, epi0, epi_out, matk, rtp, state,
+                est, barrier):
         barrier.wait_for_value(1)
         n_groups = rtp[0]
         n_class = [rtp[RTP_COUNTS + c] for c in range(len(TAPS))]
@@ -274,9 +269,7 @@ def conv3x3w(
         mode0 = rtp[RTP_MODE]
         n_extra = rtp[RTP_EXTRA]
         n_epi = rtp[RTP_EPI]
-        n_dw, n_dwn, n_dwt, n_dwt2, n_dwp = (rtp[RTP_DW], rtp[RTP_DWN], rtp[RTP_DWT], rtp[RTP_DWT2],
-                                             rtp[RTP_DWP])
-        dw_co = rtp[RTP_DWCO]
+        n_mat, n_mat2, mat_r = rtp[RTP_MAT], rtp[RTP_MAT2], rtp[RTP_MATR]
         # wait_for_value is an acquire-equal and leaves the lock at 1; move it
         # to 2 so the next dispatch blocks until its own set_barrier(1).
         # Releasing here, after the parameters are in registers, rather than
@@ -324,36 +317,29 @@ def conv3x3w(
             elem_out = out_c.acquire(1)
             epi_out(elem_out, est)
             out_c.release(1)
-        # dW mode: one C object is the fp32 accumulator of the whole dispatch.
-        for _ in range_(n_dw):
-            acc = out_c.acquire(1)
-            zero(acc)
-            for _ in range_(n_dwn):
+        # Materialize mode: a group's chunks (1 or 2) through the prologue,
+        # their central rows into the halves of one C object.
+        for _ in range_(n_mat):
+            elem = out_c.acquire(1)
+            win = in_a.acquire(1)
+            es = in_b.acquire(1)
+            pro(win, es, rtp, state)
+            in_b.release(1)
+            matk(win, elem, 0, mat_r)
+            in_a.release(1)
+            for _ in range_(n_mat2):
                 win = in_a.acquire(1)
-                for st in range(3):
-                    eb = in_b.acquire(1)
-                    dwk(win, eb, acc, st, dw_co)
-                    in_b.release(1)
-                in_a.release(1)
-            for _ in range_(n_dwt):
-                win = in_a.acquire(1)
-                eb = in_b.acquire(1)
-                dwk(win, eb, acc, 0, dw_co)
+                es = in_b.acquire(1)
+                pro(win, es, rtp, state)
                 in_b.release(1)
-                for _ in range_(n_dwt2):
-                    eb = in_b.acquire(1)
-                    dwk(win, eb, acc, 1, dw_co)
-                    in_b.release(1)
-                in_a.release(1)
-            for _ in range_(n_dwp):
-                in_a.acquire(1)
+                matk(win, elem, 1, mat_r)
                 in_a.release(1)
             out_c.release(1)
 
     workers = Worker.grid(ROWS, COLS, lambda row, col: Worker(
         core_fn,
         [A_l2l1[col][row].cons(), B_l2l1.cons(), C_l1l2[row][col].prod(),
-         zero_kernel, matmul_kernel, pro_kernel, pro_begin, epi_kernel, epi_begin, epi_emit, dw_kernel,
+         zero_kernel, matmul_kernel, pro_kernel, pro_begin, epi_kernel, epi_begin, epi_emit, mat_kernel,
          rtps[row][col], states[row][col], ests[row][col], barriers[row][col]],
         tile=Tile(col, 2 + row),
         # Measured frames (-fstack-usage, objdump of main): main 320 B, deepest
@@ -370,11 +356,6 @@ def conv3x3w(
         groups * chunks * GROUP_ROWS * k
     X_ty = np.ndarray[(x_elems,), np.dtype[bfloat16]]
     xe_elems = (groups * GROUP_OUT_ROWS + WIN_ROWS) * max(epilogue, 1)
-    if dwu:  # X and Xe carry the dW's X and dY (packed, or rows of dw_x_rs / dw_d_rs channels)
-        x_elems = ((groups * GROUP_OUT_ROWS + WIN_ROWS) * dw_x_rs if dw_x_rs
-                   else groups * chunks * GROUP_ROWS * k)
-        xe_elems = ((groups * GROUP_OUT_ROWS + WIN_ROWS) * dw_d_rs if dw_d_rs
-                    else groups * dw_cochunks * GROUP_ROWS * k)
     Xe_ty = np.ndarray[(xe_elems,), np.dtype[bfloat16]]
     s_elems = GROUP_OUT_ROWS * N  # one output object per core
     S_ty = np.ndarray[(s_elems,), np.dtype[bfloat16]]
@@ -421,7 +402,7 @@ def conv3x3w(
 
     half = [(1, 1)], [(1, 0), (1, 1)], [(0, 1), (1, 1)], [(0, 0), (0, 1), (1, 0), (1, 1)]
     taps = [[(dy, dx) for dy in range(3) for dx in range(3)]] + list(half)
-    params = ([groups // 2 if narrow else groups] + counts + [ty * wp + tx for tl in taps for ty, tx in tl]
+    params = ([0 if mat else groups // 2 if narrow else groups] + counts + [ty * wp + tx for tl in taps for ty, tx in tl]
               + [1 if prologue else 0, 0 if narrow else 2, 1 if narrow else 0, n_ep])
     assert len(params) == RTP_CORE and RTP_CORE < RTP_LEN
 
@@ -431,16 +412,15 @@ def conv3x3w(
             for i, v in enumerate(params):
                 buf[i] = v
             buf[RTP_CORE] = (n % COLS) * ROWS * M_CORE + (n // COLS) * M_CORE
-            for i in range(RTP_DW, RTP_DWCO + 1):
-                buf[i] = 0
+            buf[RTP_MAT] = groups if mat else 0
+            buf[RTP_MAT2] = 1 if mat and chunks == 2 else 0
+            buf[RTP_MATR] = wp + 1
 
     # Groups in flight.  Each group queues one task per shim channel, and a
     # shim channel's task queue holds 4: more silently drops tasks (hang).
     # The epilogue's x window is a second task per group on the A channel.
     assert 1 <= slots <= 4 and (not narrow or slots <= 2) and (not epilogue or slots <= 2)
     slots_n = slots
-    if dwu:
-        return dw_sequence(locals())
     rt = Runtime()
     with rt.sequence(X_ty, B_ty, C_ty, Xe_ty, S_ty) as (x, b, c, xe, sm):
         rt.start(*[w for row in workers for w in row])
@@ -489,228 +469,13 @@ def conv3x3w(
     return Program(iron.get_current_device(), rt).resolve_program()
 
 
-def dw_sequence(L):
-    """dW mode: the weight gradient of a conv on the conv program, so dW runs in
-    the same hardware context as the dX chain (no ~2.6 ms program switch).
-
-    dW[co][ci][dy][dx] = sum_p X[p + dy*wp + dx][ci] * dY[p][co].  Column
-    3*c + dy (c < 2) owns input chunk 2*dw_ci_pass + c and kernel row dy, core
-    row q owns input channels 32(q % 2).. of that chunk and channels 32(q // 2)..
-    of output chunk dw_co_chunk; each core keeps its (3 dx, 32 ci, 32 co) fp32
-    tile in its C object and drains it once.  32 x 32 rather than 64 x 16 (the
-    same 12 KB) makes each converted X block feed 4 MACs: 15.1 -> 12.0 ms on
-    B64 32x32 256->128.
-    X windows reach a column's 4 cores as one broadcast: for this dispatch only,
-    register writes (dw_regs, read from the compiled CDO by dw_regs_of) point
-    the memtile A ring at slot 0 and route its 4 core ports from MM2S 0.  Rules
-    (hardware, spike 10): a DMA channel loads its next BD when the previous
-    transfer ends, so the BDs pending at a dispatch boundary (ring entries 0
-    and 4) are never rewritten, and a dispatch moves an even number of A objects
-    so the ring ends where it started.  dY is one global B broadcast: every core
-    takes every object, so columns 6-7 repeat columns 0-1.
-    TODO: columns 6-7 do duplicate work, and 2 passes per 128 output channels
-    (the accumulator fits 12 KB per core) make dW ~2x the separate dW program
-    (12.0 vs 6.0 ms, B64 32x32 256->128): the no-compute floor is 8.9 ms, so
-    the pass count, not the kernel, sets it.  Upgrade: 66-row core A objects in
-    this mode (core BD rewrite, a full pad object on entry, a 66 + 132-row exit
-    with two C drains as syncs) free the A tail for a 24 KB accumulator, which
-    halves the passes.  Revisit when dW-mode pieces no longer fit the backward
-    NPU gaps."""
-    import json
-    groups, wp, chunks, k = L["groups"], L["wp"], L["chunks"], L["k"]
-    x_elems, xe_elems = L["x_elems"], L["xe_elems"]
-    cochunks, co_chunk, ci_pass = L["dw_cochunks"], L["dw_co_chunk"], L["dw_ci_pass"]
-    x_rs, d_rs = L["dw_x_rs"], L["dw_d_rs"]
-    workers, rtps, barriers = L["workers"], L["rtps"], L["barriers"]
-    A_l3l2, B_l3l2, C_l2l3, c_tap = L["A_l3l2"], L["B_l3l2"], L["C_l2l3"], L["c_tap"]
-    steps = groups * (GROUP_OUT_ROWS // 64)
-    n_full, rem = divmod(steps, 3)
-    n_obj = n_full + (1 if rem else 0)
-    pad = n_obj % 2
-    regs = json.loads(Path(L["dw_regs"]).read_text())
-    from aie.dialects.aiex import npu_write32
-
-    def write_regs(key):
-        for col, pairs in regs.items():
-            for a, v in pairs[key]:
-                npu_write32(address=a, value=v, column=int(col), row=1)
-
-    def write_params(*bufs):
-        for n, buf in enumerate(bufs):
-            for i in range(RTP_LEN):
-                buf[i] = 0
-            buf[RTP_DW] = 1  # every core takes every broadcast dY object
-            buf[RTP_DWN] = n_full
-            buf[RTP_DWT] = 1 if rem else 0
-            buf[RTP_DWT2] = 1 if rem == 2 else 0
-            buf[RTP_DWP] = pad
-            q = n // COLS  # core row: input-channel blocks 4(q % 2).., channels 32(q // 2)..
-            buf[RTP_DWCO] = 32 * (q // 2) + (4 * (q % 2) << 8) + ((72 if d_rs else 64) << 16)
-
-    def x_chunk(col):
-        chunk = 2 * ci_pass + (col % 6) // 3
-        return chunk if chunk < chunks else 0  # read but dropped by the host
-
-    def x_tap(col, g0, ng):
-        dy = (col % 6) % 3
-        if x_rs:
-            base = (g0 * GROUP_OUT_ROWS + dy * wp) * x_rs + x_chunk(col) * k
-            return TensorAccessPattern((x_elems,), base, [ng, GROUP_OUT_ROWS // 64, 66, k],
-                                       [GROUP_OUT_ROWS * x_rs, 64 * x_rs, x_rs, 1])
-        base = ((g0 * chunks + x_chunk(col)) * GROUP_ROWS + dy * wp) * k
-        return TensorAccessPattern((x_elems,), base, [ng, GROUP_OUT_ROWS // 64, 66, k],
-                                   [chunks * GROUP_ROWS * k, 64 * k, k, 1])
-
-    def pad_tap(col, n):
-        # Windows that fill the last A objects: any readable rows (no dY meets them).
-        return TensorAccessPattern((x_elems,), 0, [1, 1, n * 66, k], [0, 0, x_rs or k, 1])
-
-    # A B object is 9216 B.  dY output pixel p is padded-grid row p + wp + 1.
-    # Packed (pack_input layout): one contiguous 72-row slab, the core reads
-    # rows 0..63 at stride 64.  Rows of d_rs channels: 64 rows x 72 channels
-    # at stride d_rs (channels 64..71 unused).
-    def d_tap(g0, ng):
-        if d_rs:
-            return TensorAccessPattern((xe_elems,), (g0 * GROUP_OUT_ROWS + wp + 1) * d_rs + co_chunk * k,
-                                       [ng, GROUP_OUT_ROWS // 64, 64, 72],
-                                       [GROUP_OUT_ROWS * d_rs, 64 * d_rs, d_rs, 1])
-        return TensorAccessPattern((xe_elems,), ((g0 * cochunks + co_chunk) * GROUP_ROWS + wp + 1) * k,
-                                   [ng, GROUP_OUT_ROWS // 64, 72, k],
-                                   [cochunks * GROUP_ROWS * k, 64 * k, k, 1])
-
-    X_ty, B_ty, C_ty, Xe_ty, S_ty = L["X_ty"], L["B_ty"], L["C_ty"], L["Xe_ty"], L["S_ty"]
-    MAX_ITER = 64  # shim BD iteration counter
-    rt = Runtime()
-    with rt.sequence(X_ty, B_ty, C_ty, Xe_ty, S_ty) as (x, b, c, xe, sm):
-        rt.start(*[w for row in workers for w in row])
-        rt.inline_ops(write_params, [buf for row in rtps for buf in row])
-        rt.inline_ops(write_regs, ["on"])
-        for row in barriers:
-            for bar in row:
-                rt.set_barrier(bar, 1)
-        # One fill task per channel per <= 64 groups; awaited so that at most 2
-        # are queued per channel (a shim task queue holds 4).
-        prev = None
-        for g0 in range(0, groups, MAX_ITER):
-            ng = min(MAX_ITER, groups - g0)
-            tg = rt.task_group()
-            rt.fill(B_l3l2.prod(), xe, tap=d_tap(g0, ng), task_group=tg, wait=True, tile=Tile(0, 0))
-            for col in range(COLS):
-                rt.fill(A_l3l2[col].prod(), x, tap=x_tap(col, g0, ng), task_group=tg, wait=True,
-                        tile=Tile(col, 0))
-            if prev is not None:
-                rt.finish_task_group(prev)
-            prev = tg
-        extra = 3 * (n_obj + pad) - steps
-        tg = rt.task_group()
-        for col in range(COLS):
-            if extra:
-                rt.fill(A_l3l2[col].prod(), x, tap=pad_tap(col, extra), task_group=tg, wait=True,
-                        tile=Tile(col, 0))
-            rt.drain(C_l2l3[col].cons(), c, tap=c_tap(0, col), task_group=tg, wait=True,
-                     tile=Tile(col, 0))
-        rt.finish_task_group(prev)
-        rt.finish_task_group(tg)
-        rt.inline_ops(write_regs, ["off"])
-    return Program(iron.get_current_device(), rt).resolve_program()
-
-
-def dw_regs_of(prj, cols=COLS):
-    """The dW-mode register writes per column ({"on": [[addr, value]...], "off":
-    [...]}) from a compiled prj of this program (input_with_addresses.mlir and
-    main_aie_cdo_init.bin).  Memtile A ring: S2MM BDs b0s0 b0s1 b0s2 b0s3 b1s0
-    .. (one lock pair per slot) and one MM2S per slot.  "on" rewrites b0s1 as
-    b1s0 with next = b0s0 and b1s1 as b0s0 with next = b1s0 (the ring then
-    alternates slot 0 of both buffers whichever of b0s0 / b1s0 is pending), and
-    points the memtile masters of slots 1-3 at the slave of slot 0's MM2S."""
-    import re
-    import struct
-    prj = Path(prj)
-    mlir = (prj / "input_with_addresses.mlir").read_text()
-    d = (prj / "main_aie_cdo_init.bin").read_bytes()
-    w = struct.unpack("<%dI" % (len(d) // 4), d)
-
-    def bd_words(col, bd):
-        a = (col << 25) | (1 << 20) | (0xA0000 + bd * 0x20)
-        for i in range(len(w) - 9):
-            if w[i] == a and (w[i + 8] >> 31):  # BD block write, valid bit
-                return list(w[i + 1:i + 9])
-        raise RuntimeError(f"memtile BD {bd} of column {col} not in the CDO")
-
-    def reg(col, off):
-        a = (col << 25) | (1 << 20) | off
-        vals = [w[i + 1] for i in range(len(w) - 1) if w[i] == a]
-        return vals[-1] if vals else None
-
-    res = {}
-    for col in range(cols):
-        m = re.search(r"aie\.memtile_dma\(%mem_tile_" + str(col) + r"_1\) \{(.*?)\n    \}", mlir, re.S)
-        s2mm, mm2s = None, {}
-        for ch in re.split(r"aie\.dma_start\(", m.group(1))[1:]:
-            kind, num = re.match(r"(S2MM|MM2S), (\d+)", ch).groups()
-            bds = [(int(bf), int(o), int(i)) for bf, o, i in re.findall(
-                r"aie\.dma_bd\(%A_L3L2_" + str(col) + r"_cons_buff_(\d) : [^,]+, (\d+), \d+\) \{bd_id = (\d+)", ch)]
-            if bds and kind == "S2MM":
-                s2mm = bds
-            elif bds:
-                mm2s[int(num)] = bds
-        assert s2mm and len(s2mm) == 2 * ROWS, (col, s2mm)
-        slot = {o: n for n, o in enumerate(sorted({o for _, o, _ in s2mm}))}
-        by = {(bf, slot[o]): i for bf, o, i in s2mm}
-        ch_of_slot = {slot[bds[0][1]]: ch for ch, bds in mm2s.items()}
-        i0, i1, i4, i5 = by[(0, 0)], by[(0, 1)], by[(1, 0)], by[(1, 1)]
-        assert (bd_words(col, i0)[1] >> 20) & 63 == i1 and (bd_words(col, i4)[1] >> 20) & 63 == i5
-        on, off = [], []
-        for dst, src, nxt in ((i1, i4, i0), (i5, i0, i4)):
-            words = bd_words(col, src)
-            words[1] = (words[1] & ~(63 << 20)) | (nxt << 20)
-            orig = bd_words(col, dst)
-            for j in range(8):
-                if words[j] != orig[j]:
-                    on.append([0xA0000 + dst * 0x20 + 4 * j, words[j]])
-                    off.append([0xA0000 + dst * 0x20 + 4 * j, orig[j]])
-        masters = {o: reg(col, o) for o in range(0xB002C, 0xB0044, 4)}  # NORTH0..5
-        for r in range(1, ROWS):
-            hits = [o for o, v in masters.items() if v == (0x80000000 | ch_of_slot[r])]
-            assert len(hits) == 1, (col, r, masters)
-            on.append([hits[0], 0x80000000 | ch_of_slot[0]])
-            off.append([hits[0], 0x80000000 | ch_of_slot[r]])
-        res[str(col)] = {"on": on, "off": off}
-    return res
-
-
-def ensure_dw_regs(out, aie_kernels):
-    """The program's dW-mode registers (out/conv3x3w_dwregs.json), read once
-    from a small compiled stream; parallel builds wait on a lock file."""
-    import fcntl
-    import json
-    path = out / "conv3x3w_dwregs.json"
-    with open(out / ".dwregs.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if not path.exists():
-            key = build(out, 1, 18, 1, aie_kernels, keep_prj=True)
-            regs = dw_regs_of(out / f".{key}.xclbin.prj")
-            shutil.rmtree(out / f".{key}.xclbin.prj", ignore_errors=True)
-            tmp = out / "conv3x3w_dwregs.json.tmp"
-            tmp.write_text(json.dumps(regs))
-            tmp.replace(path)
-    return path
-
-
 def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
           slots=2, keep_prj=False, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
-          dwu=None):
+          mat=0):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    key = stream_key(groups, wp, chunks, in_cin, classes, prologue, narrow, epilogue, dwu)
+    key = stream_key(groups, wp, chunks, in_cin, classes, prologue, narrow, epilogue, mat)
     aie_kernels = aie_kernels or default_aie_kernels()
-    dw_args = {}
-    if dwu:
-        regs = ensure_dw_regs(out, aie_kernels)
-        d, ci, co, x_rs, d_rs = dwu
-        dw_args = dict(dwu=1, dw_cochunks=d, dw_ci_pass=ci, dw_co_chunk=co, dw_x_rs=x_rs,
-                       dw_d_rs=d_rs, dw_regs=str(regs))
-        keep_prj = True  # checked below against the registers it was built with
     tmp_x = out / f".{key}.xclbin.tmp"
     tmp_i = out / f".{key}.bin.tmp"
     from aie.iron.device import from_name
@@ -719,16 +484,7 @@ def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
     conv3x3w.specialize(groups=groups, wp=wp, chunks=chunks, aie_kernels=aie_kernels,
                         b_l1_depth=b_l1_depth, slots=slots, in_cin=in_cin,
                         classes=classes, prologue=prologue, narrow=narrow, epilogue=epilogue,
-                        **dw_args).compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
-    if dwu:
-        import json
-        prj = out / f".{key}.xclbin.prj"
-        same = dw_regs_of(prj) == json.loads(Path(dw_args["dw_regs"]).read_text())
-        shutil.rmtree(prj, ignore_errors=True)
-        if not same:  # the program changed under a stale registers file
-            tmp_x.unlink(missing_ok=True)
-            tmp_i.unlink(missing_ok=True)
-            raise RuntimeError(f"{key}: dW-mode registers differ from {dw_args['dw_regs']}")
+                        mat=mat).compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
     shared = out / "conv3x3w.xclbin"
     if not shared.exists():
         tmp_x.replace(shared)
@@ -758,13 +514,13 @@ def main():
     ap.add_argument("--prologue", type=int, default=0)
     ap.add_argument("--narrow", type=int, default=0)
     ap.add_argument("--epilogue", type=int, default=0)
-    ap.add_argument("--dw", default="", help="dW mode: COCHUNKS,CI_PASS,CO_CHUNK,X_RS,D_RS")
+    ap.add_argument("--mat", type=int, default=0, help="materialize mode (needs --prologue 1)")
     a = ap.parse_args()
     if a.groups is None:
         a.wp, _, a.groups = geometry(a.batch, a.height, a.width)
     print(build(a.out, a.groups, a.wp, a.chunks, a.aie_kernels,
                 a.b_l1_depth, a.slots, a.keep_prj, a.in_cin, a.classes, a.prologue, a.narrow, a.epilogue,
-                tuple(int(v) for v in a.dw.split(",")) if a.dw else None))
+                a.mat))
 
 
 if __name__ == "__main__":

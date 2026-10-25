@@ -312,6 +312,9 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
 - `XDNA_LAZY_POINTWISE=0` computes these ops eagerly and unpacks every conv output.
   `XDNA_CONV_DIRECT_INPUT=0` packs every conv input. `XDNA_CONV_PROLOGUE=0`
   packs the inputs that the NPU would transform itself.
+- When that conv also has an NPU weight gradient (inputs of at most 128 channels), the NPU writes the
+  transformed input once as rows for it while the CPU goes on, so neither pass packs it on the host.
+  `xdna_train.allocator_stats()["conv3x3w_materialize_runs"]` counts these dispatches.
 - Writing the input of a lazy value without reading it first (e.g. an `out=` op on a BatchNorm output that a
   LeakyReLU already used) raises an error instead of returning stale data.
 - `xdna_train.allocator_stats()` counts `lazy_created`, `lazy_consumed` (applied by a consumer),
@@ -352,8 +355,6 @@ read every gradient being measured, for example with `.cpu()`, and account for
 that readback cost. See [benchmark methodology](performance.md#reproducing-the-measurements).
 
 `XDNA_ASYNC_DW` (default `1`) starts the deferred weight-gradient passes earlier. Once the backend has seen two training steps with the same number K of NPU input-gradient (dX) calls in backward, a helper thread starts the deferred dW passes right after the K-th dX call of the next steps, so they overlap the CPU work that remains in backward. The first two steps, and models whose NPU dX count per step is not stable, keep the lazy behaviour. To check whether it is active, call `xdna_train.async_dw_stats()`; it returns `enabled`, `kicks` (helper wake-ups), `started_by_helper` (jobs the helper started) and `dx_per_step` (the learned K, 0 until two steps agree). Set `XDNA_ASYNC_DW=0` before import to turn it off. A weight-gradient job that the helper thread already started is awaited when its gradient is read.
-
-`XDNA_DW_ON_CONV=1` (experimental, off by default) runs the NPU weight gradients as a mode of the convolution program, in the same NPU context as the input gradients, so no program switch is needed. The helper thread then starts each weight gradient as soon as backward creates it, in pieces of `XDNA_DW_PIECE_GROUPS` (default 16) row groups, and a piece waits while an input-gradient dispatch waits. `allocator_stats()["dw_on_conv_runs"]` counts the dispatches. It is off because this mode is still about twice as slow as the separate weight-gradient program.
 
 ## Further reading
 

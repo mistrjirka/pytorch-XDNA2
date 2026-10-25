@@ -366,72 +366,18 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
 #endif
 #endif
 
-#ifdef DWU_ONLY
-// Stage 10: dW (weight gradient) mode of the conv core (conv3x3w.py --dwu).
-// One call adds one 64-pixel step s (0..2) of the A object: three 66-row
-// windows of one (input chunk, kernel row dy), 8-channel blocked [8][WIN_R][8]
-// (WIN_R = 198).  dY arrives in the B object as bf16 rows [64 p][rs] (channels
-// 0..63 real).  The core owns 4 of the 8 input-channel blocks (from cib0) and
-// 32 output channels (from co0): each converted X block then feeds 4 MACs, as
-// in the separate dW program, in the same 12 KB as 8 blocks x 16 channels.
-// acc (in the C object, which holds no conv output in this mode):
-// [3 dx][4 ci blk][4 co blk][8 ci][8 co] fp32 (12 KB); dyb (its 32 converted
-// dY blocks, 2.3 KB) follows at +12 KB.
-// The reduction runs over pixels, so both operands are converted with their
-// 8-element bfp blocks along p: A = X^T [8 ci][8 p], B = dY^T [8 co][8 p].
-void dw_union(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pB,
-              bfloat16 *__restrict pC, int32_t s, int32_t co_rs) {
-  // co_rs: the core's first dY channel (bits 0-7), first input-channel block
-  // (bits 8-15) and the dY row stride in the B object (high bits: 72 for
-  // strided rows, 64 for a packed slab).
-  const int32_t co0 = co_rs & 0xFF, cib0 = (co_rs >> 8) & 0xFF, rs = co_rs >> 16;
-  const bfloat16 *__restrict dy = reinterpret_cast<const bfloat16 *>(pB);
-  float *__restrict acc = reinterpret_cast<float *>(pC);
-  bfp16ebs8 *__restrict dyb = reinterpret_cast<bfp16ebs8 *>(pC + 2 * 3 * 4 * 4 * 64);
-  const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
-  {
-    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out(dyb);
-    for (unsigned z = 0; z < 8; ++z)
-      for (unsigned j = 0; j < 4; ++j) {
-        // [8 p][8 co] block of the row-major [64][rs] dY: 8 row loads.
-        const bfloat16 *__restrict p = dy + z * 8 * rs + co0 + j * 8;
-        const aie::vector<bfloat16, 64> v = aie::concat(
-            aie::concat(aie::concat(aie::load_v<8>(p), aie::load_v<8>(p + rs)),
-                        aie::concat(aie::load_v<8>(p + 2 * rs), aie::load_v<8>(p + 3 * rs))),
-            aie::concat(aie::concat(aie::load_v<8>(p + 4 * rs), aie::load_v<8>(p + 5 * rs)),
-                        aie::concat(aie::load_v<8>(p + 6 * rs), aie::load_v<8>(p + 7 * rs))));
-        aie::accum<accfloat, 64> a;
-        a = aie::transpose(v, 8, 8);
-        out << a;
-      }
-  }
-  const bfloat16 *__restrict w0 = win + s * 66 * 8 + cib0 * WIN_R * 8;
-  for (unsigned dx = 0; dx < 3; ++dx) {
-    AIE_PREPARE_FOR_PIPELINING
-    for (unsigned i = 0; i < 4; ++i) {
-      const bfloat16 *__restrict pa = w0 + i * WIN_R * 8 + dx * 8;
-      float *__restrict pc = acc + (dx * 4 + i) * 4 * 64;
-      aie::accum<accfloat, 64> c0(aie::load_v<64>(pc));
-      aie::accum<accfloat, 64> c1(aie::load_v<64>(pc + 64));
-      aie::accum<accfloat, 64> c2(aie::load_v<64>(pc + 128));
-      aie::accum<accfloat, 64> c3(aie::load_v<64>(pc + 192));
-      aie::block_vector_input_buffer_stream<bfp16ebs8, 64> bs(dyb);
-      for (unsigned z = 0; z < 8; ++z) {
-        aie::accum<accfloat, 64> at;
-        at = aie::transpose(aie::load_unaligned_v<64>(pa + z * 64, 8), 8, 8);
-        const aie::block_vector<bfp16ebs8, 64> a(::to_v64bfp16ebs8(at));
-        c0 = mac_8x8_8x8T(a, bs.pop(), c0);
-        c1 = mac_8x8_8x8T(a, bs.pop(), c1);
-        c2 = mac_8x8_8x8T(a, bs.pop(), c2);
-        c3 = mac_8x8_8x8T(a, bs.pop(), c3);
-      }
-      aie::store_v(pc, c0.template to_vector<float>());
-      aie::store_v(pc + 64, c1.template to_vector<float>());
-      aie::store_v(pc + 128, c2.template to_vector<float>());
-      aie::store_v(pc + 192, c3.template to_vector<float>());
-    }
-  }
-  aie::set_rounding(saved_rounding);
+#ifdef MATERIALIZE_ONLY
+// Materialize mode (conv3x3w.py --mat): the window's central rows after the
+// prologue, i.e. the rows of the core's 64 output pixels (from window row
+// r0 = wp + 1), into half h of the C object in its [h][z][j][r][t] layout,
+// so the C drain writes them as the conv output's rows.
+void materialize_half(const bfloat16 *__restrict win, bfloat16 *__restrict pC, int32_t h,
+                      int32_t r0) {
+  bfloat16 *__restrict c = pC + h * DIM_M * DIM_N;
+  for (unsigned z = 0; z < 8; ++z)
+    for (unsigned j = 0; j < 8; ++j)
+      aie::store_v(c + (z * 8 + j) * 64,
+                   aie::load_unaligned_v<64>(win + j * WIN_R * 8 + (r0 + z * 8) * 8, 8));
 }
 #endif
 

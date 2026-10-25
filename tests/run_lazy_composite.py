@@ -28,7 +28,7 @@ import xdna_train  # noqa: E402
 
 xdna_train.register_xdna_device()
 
-# The conv shapes of run_dw_on_conv.py (their kernels are built already).
+# Small conv shapes: 3 output chunks, 3 input chunks, a stride-2 conv.
 torch.manual_seed(0)
 c1 = nn.Conv2d(64, 192, 3, padding=1, bias=False).bfloat16().to("xdna")
 c2 = nn.Conv2d(192, 64, 3, padding=1, bias=False).bfloat16().to("xdna")
