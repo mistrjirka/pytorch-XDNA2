@@ -495,8 +495,11 @@ def dw_sequence(L):
 
     dW[co][ci][dy][dx] = sum_p X[p + dy*wp + dx][ci] * dY[p][co].  Column
     3*c + dy (c < 2) owns input chunk 2*dw_ci_pass + c and kernel row dy, core
-    row q owns channels 16q..16q+15 of output chunk dw_co_chunk; each core keeps
-    its (3 dx, 64 ci, 16 co) fp32 tile in its C object and drains it once.
+    row q owns input channels 32(q % 2).. of that chunk and channels 32(q // 2)..
+    of output chunk dw_co_chunk; each core keeps its (3 dx, 32 ci, 32 co) fp32
+    tile in its C object and drains it once.  32 x 32 rather than 64 x 16 (the
+    same 12 KB) makes each converted X block feed 4 MACs: 15.1 -> 12.0 ms on
+    B64 32x32 256->128.
     X windows reach a column's 4 cores as one broadcast: for this dispatch only,
     register writes (dw_regs, read from the compiled CDO by dw_regs_of) point
     the memtile A ring at slot 0 and route its 4 core ports from MM2S 0.  Rules
@@ -506,9 +509,13 @@ def dw_sequence(L):
     so the ring ends where it started.  dY is one global B broadcast: every core
     takes every object, so columns 6-7 repeat columns 0-1.
     TODO: columns 6-7 do duplicate work, and 2 passes per 128 output channels
-    (the accumulator fits 16 co per core) make dW ~2x the separate dW program.
-    Upgrade: double-buffer A in this mode (core BD + lock count, entered and
-    left through transition objects); revisit when dW shows in the NPU time."""
+    (the accumulator fits 12 KB per core) make dW ~2x the separate dW program
+    (12.0 vs 6.0 ms, B64 32x32 256->128): the no-compute floor is 8.9 ms, so
+    the pass count, not the kernel, sets it.  Upgrade: 66-row core A objects in
+    this mode (core BD rewrite, a full pad object on entry, a 66 + 132-row exit
+    with two C drains as syncs) free the A tail for a 24 KB accumulator, which
+    halves the passes.  Revisit when dW-mode pieces no longer fit the backward
+    NPU gaps."""
     import json
     groups, wp, chunks, k = L["groups"], L["wp"], L["chunks"], L["k"]
     x_elems, xe_elems = L["x_elems"], L["xe_elems"]
@@ -537,7 +544,8 @@ def dw_sequence(L):
             buf[RTP_DWT] = 1 if rem else 0
             buf[RTP_DWT2] = 1 if rem == 2 else 0
             buf[RTP_DWP] = pad
-            buf[RTP_DWCO] = 16 * (n // COLS) + ((72 if d_rs else 64) << 16)
+            q = n // COLS  # core row: input-channel blocks 4(q % 2).., channels 32(q // 2)..
+            buf[RTP_DWCO] = 32 * (q // 2) + (4 * (q % 2) << 8) + ((72 if d_rs else 64) << 16)
 
     def x_chunk(col):
         chunk = 2 * ci_pass + (col % 6) // 3

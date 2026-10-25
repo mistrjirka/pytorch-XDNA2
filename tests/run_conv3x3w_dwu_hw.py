@@ -39,25 +39,24 @@ def rows_of(t, groups, wp):
 def unpack_pass(cb, ci_pass, co_chunk, dw):
     """C rows [col*256 + q*64 + z*8 + r][64h + 8j + t] = the C object of core
     (col, q) as the kernel wrote it ([h][z][j][r][t]), whose first 12 KB are its
-    fp32 tile [3 dx][8 ci blk][2 co blk][8 ci][8 co]."""
+    fp32 tile [3 dx][4 ci blk][4 co blk][8 ci][8 co] (row q: input channels
+    32(q % 2).., output channels 32(q // 2)..)."""
     Cout, Cin = dw.shape[:2]
     C = cb.reshape(-1, 128)[:2048]
     for col in range(6):
         c, dy = divmod(col, 3)
         ci0 = (2 * ci_pass + c) * 64
-        if ci0 >= Cin:
-            continue
         for q in range(4):
-            co0 = co_chunk * 64 + 16 * q
-            if co0 >= Cout:
+            co0, ci1 = co_chunk * 64 + 32 * (q // 2), ci0 + 32 * (q % 2)
+            if co0 >= Cout or ci1 >= Cin:
                 continue
             obj = C[col * 256 + q * 64: col * 256 + q * 64 + 64].reshape(8, 8, 2, 8, 8)
             acc = np.ascontiguousarray(obj.transpose(2, 0, 3, 1, 4)).reshape(-1)
-            acc = acc.view(np.float32)[:3072].reshape(3, 8, 2, 8, 8)
+            acc = acc.view(np.float32)[:3072].reshape(3, 4, 4, 8, 8)
             for dx in range(3):
-                blk = acc[dx].transpose(1, 3, 0, 2).reshape(16, 64)
-                nco, nci = min(16, Cout - co0), min(64, Cin - ci0)
-                dw[co0:co0 + nco, ci0:ci0 + nci, dy, dx] = blk[:nco, :nci]
+                blk = acc[dx].transpose(1, 3, 0, 2).reshape(32, 32)
+                nco, nci = min(32, Cout - co0), min(32, Cin - ci1)
+                dw[co0:co0 + nco, ci1:ci1 + nci, dy, dx] = blk[:nco, :nci]
 
 
 def main():

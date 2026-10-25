@@ -3785,12 +3785,13 @@ std::unique_ptr<XdnaConv3x3wRuntime>& conv3x3w_runtime_slot() {
 // (conv3x3w.py --dw) instead, in the dX chain's own hardware context.  Without
 // a switch to pay, each dW starts on the launcher thread as soon as backward
 // created it, in pieces that yield to main-thread dispatches.
-// TODO: off by default: dW mode does ~2.1x the separate program's NPU work
-// (one A buffer per core, 2 passes per 128 output channels), and lab04 B64
-// runs 484-494 ms per step with it vs 450-472 without (ABBA, 2026-10-24;
-// pieces of 16 groups + yield 575-584, the dW then runs after backward).
-// Upgrade: double-buffer A in dW mode; revisit (and flip the default) when a
-// dW-mode pass costs <= ~1.2x the separate program's.
+// TODO: off by default: dW mode takes ~2x the separate program's NPU time
+// (B64 32x32 256->128: 11.8 vs 6.0 ms; its 12 KB accumulator per core needs
+// 2 passes per 128 output channels, and its no-compute floor is 8.9 ms), and
+// lab04 B64 ran 484-494 ms per step with it vs 450-472 without (ABBA,
+// 2026-10-24).  The separate program, batched after the last dX, pays two
+// program switches per step.  Upgrade: 66-row core A objects in dW mode (see
+// conv3x3w.py dw_sequence); revisit when a dW-mode pass can cost <= ~1.2x.
 // A deferred NPU dW: the packed X and dY (or their rows, stage 6), held until
 // the gradient's first reader runs it.  No tensors: the operands are
 // snapshotted when backward runs.
@@ -4228,18 +4229,19 @@ struct XdnaConv3x3wDwRuntime {
         }
         // C row col*256 + q*64 + z*8 + r, channel 64h + 8j + t holds element
         // h*4096 + ((z*8 + j)*8 + r)*8 + t of core (col, q)'s C object, whose
-        // first 3072 floats are its tile [3 dx][8 ci blk][2 co blk][8 ci][8 co]
-        // (column 3c + dy: input chunk 2*ci_pass + c; row q: channels 16q..).
+        // first 3072 floats are its tile [3 dx][4 ci blk][4 co blk][8 ci][8 co]
+        // (column 3c + dy: input chunk 2*ci_pass + c; row q: input channels
+        // 32(q % 2).., output channels 32(q // 2)..).
         ScopedMappedCpu unpack_phase("npu_conv3x3w.dw.unpack");
         const auto* cb = static_cast<const uint16_t*>(conv_c_ptr);
         for (int64_t col = 0; col < kCols; ++col) {
-          const int64_t ci0 = (2 * ci_pass + col / 3) * 64, dy = col % 3;
-          if (ci0 >= p.cin) continue;
+          const int64_t dy = col % 3;
           for (int64_t q = 0; q < kRows; ++q) {
-            const int64_t co0 = co_chunk * 64 + q * 16;
-            if (co0 >= p.cout) continue;
+            const int64_t ci0 = (2 * ci_pass + col / 3) * 64 + 32 * (q % 2);
+            const int64_t co0 = co_chunk * 64 + 32 * (q / 2);
+            if (ci0 >= p.cin || co0 >= p.cout) continue;
             for (int64_t f = 0; f < 3072; ++f) {
-              const int64_t b = f % 8, a = (f / 8) % 8, jj = (f / 64) % 2, cib = (f / 128) % 8,
+              const int64_t b = f % 8, a = (f / 8) % 8, jj = (f / 64) % 4, cib = (f / 256) % 4,
                             dx = f / 1024;
               const int64_t ci = ci0 + cib * 8 + a, co = co0 + jj * 8 + b;
               if (ci >= p.cin || co >= p.cout) continue;
