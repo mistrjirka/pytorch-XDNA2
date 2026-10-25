@@ -64,7 +64,10 @@ from pathlib import Path
 import numpy as np
 from ml_dtypes import bfloat16
 
-from aie.dialects.aiex import v8bfp16ebs8
+from aie.dialects.aiex import v8bfp16ebs8, dma_configure_task_for, shim_dma_bd
+from aie.dialects._aiex_ops_gen import dma_start_task
+from aie.dialects.aie import bds, next_bd, EndOp
+from aie.iron.runtime.dmatask import DMATask
 from aie.helpers.taplib import TensorAccessPattern, TensorTiler2D
 
 import aie.iron as iron
@@ -108,11 +111,35 @@ RTP_MAT, RTP_MAT2, RTP_MATR = range(RTP_CORE + 1, RTP_CORE + 4)
 assert RTP_MATR < RTP_LEN
 
 
+class ChainFill(DMATask):
+    """One shim task whose BDs read `taps` in order (one per input chunk, from
+    several sources): a group's input stays one task on the A channel, so any
+    number of sources keeps the groups in flight."""
+
+    def __init__(self, fifo, rt_data, taps, task_group):
+        DMATask.__init__(self, fifo, rt_data, taps[0], task_group)
+        self._taps = taps
+
+    def resolve(self, loc=None, ip=None):
+        self._task = dma_configure_task_for(self._object_fifo.op, repeat_count=0, issue_token=False)
+        with bds(self._task) as bd:
+            for i, tap in enumerate(self._taps):
+                with bd[i]:
+                    shim_dma_bd(self._rt_data.op, tap=tap)
+                    if i + 1 < len(self._taps):
+                        next_bd(bd[i + 1])
+                    else:
+                        EndOp()
+        dma_start_task(self._task)
+
+
 def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
-               mat=0):
+               mat=0, srcs="", out_rs=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
+            + ("_s" + srcs.replace(":", "x").replace(",", "-") if srcs else "")
             + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue else "")
-            + ("_n" if narrow else "") + (f"_e{epilogue}" if epilogue else "") + ("_m" if mat else ""))
+            + ("_n" if narrow else "") + (f"_e{epilogue}" if epilogue else "") + ("_m" if mat else "")
+            + (f"_o{out_rs}" if out_rs else ""))
 
 
 def default_aie_kernels():
@@ -148,6 +175,8 @@ def conv3x3w(
     narrow: CompileTime[int] = 0,
     epilogue: CompileTime[int] = 0,
     mat: CompileTime[int] = 0,
+    srcs: CompileTime[str] = "",
+    out_rs: CompileTime[int] = 0,
 ):
     # classes "n0,n1,n2,n3,n4": chunks per tap class (default all dense); tap
     # offsets of the stride-2 classes come from wp of the half grid.
@@ -162,6 +191,10 @@ def conv3x3w(
     # prologue objects, and each group's act(x * scale + shift) leaves through
     # C as rows: the separate dW program's X without a host pack.
     assert not mat or (prologue and chunks <= 2 and not classes and not narrow and not epilogue)
+    # out_rs (materialize only): row stride of the output rows, so the chunk
+    # pairs of a wider input land side by side in one buffer (the host points
+    # C at the pair's channel offset).
+    assert not out_rs or (mat and out_rs % N == 0)
     K = 0 if mat else k * sum(n * t for n, t in zip(counts, TAPS))
     # B holds one extra (k, N/8) object per dense chunk when the prologue is on.
     K_B = K + (k * counts[0] if prologue else 0)
@@ -354,13 +387,23 @@ def conv3x3w(
     # keeps every padding position zero.
     x_elems = (groups * GROUP_OUT_ROWS + WIN_ROWS) * in_cin if in_cin else \
         groups * chunks * GROUP_ROWS * k
+    # srcs "n0:rs0,n1:rs1,..": the input chunks come from several direct-rows
+    # tensors (a channel cat), source j's n_j chunks from rows of rs_j
+    # channels.  Source j's fills address region j of X (SRC_REGION elements
+    # each); the host moves each region's address patches to its tensor.
+    src_list = [tuple(int(v) for v in s.split(":")) for s in srcs.split(",")] if srcs else []
+    assert not srcs or (not in_cin and sum(n for n, _ in src_list) == chunks)
+    SRC_REGION = 1 << 27
+    if srcs:
+        x_elems = SRC_REGION * len(src_list)
     X_ty = np.ndarray[(x_elems,), np.dtype[bfloat16]]
     xe_elems = (groups * GROUP_OUT_ROWS + WIN_ROWS) * max(epilogue, 1)
     Xe_ty = np.ndarray[(xe_elems,), np.dtype[bfloat16]]
     s_elems = GROUP_OUT_ROWS * N  # one output object per core
     S_ty = np.ndarray[(s_elems,), np.dtype[bfloat16]]
     B_ty = np.ndarray[(K_B * N // 8,), np.dtype[v8bfp16ebs8]]
-    c_elems = groups * GROUP_OUT_ROWS * out_w
+    c_rs = out_rs or N
+    c_elems = groups * GROUP_OUT_ROWS * (out_rs or out_w)
     C_ty = np.ndarray[(c_elems,), np.dtype[bfloat16]]
     B_tap = TensorTiler2D.group_tiler((1, K_B * N // 8), (1, K_B * N // 8), (1, 1))[0]
 
@@ -371,9 +414,20 @@ def conv3x3w(
             base = (2 * it * GROUP_OUT_ROWS + col * ROWS * M_CORE) * NH
             return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
                                        [M_CORE * NH, GROUP_OUT_ROWS * NH, NH, 1])
-        base = (it * GROUP_OUT_ROWS + col * ROWS * M_CORE) * N  # half h = channels 64h..
+        base = (it * GROUP_OUT_ROWS + col * ROWS * M_CORE) * c_rs  # half h = channels 64h..
         return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
-                                   [M_CORE * N, NH, N, 1])
+                                   [M_CORE * c_rs, NH, c_rs, 1])
+
+    def a_taps(grp, col):
+        # One BD per input chunk, chained in one task (ChainFill).  A BD
+        # per source with its 4th dimension over the chunks hangs.
+        taps = []
+        for j, (n, rs) in enumerate(src_list):
+            for c in range(n):
+                base = SRC_REGION * j + (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE) * rs + c * k
+                taps.append(TensorAccessPattern((x_elems,), base, [1, ROWS, WIN_ROWS, k],
+                                                [0, M_CORE * rs, rs, 1]))
+        return taps
 
     def a_tap(grp, col):
         # One descriptor per (group, column) for all channel chunks: the
@@ -421,6 +475,14 @@ def conv3x3w(
     # The epilogue's x window is a second task per group on the A channel.
     assert 1 <= slots <= 4 and (not narrow or slots <= 2) and (not epilogue or slots <= 2)
     slots_n = slots
+    # Multi-source: a group's chunks are one chained task (ChainFill), so the
+    # groups stay in flight (B16 64x64 256->128, 3 sources: 3.6 ms, the same
+    # as one source; a task per source overflowed the queue at 1 slot, 5.1).
+    # But each chunk takes one of a shim tile's 16 BDs: a narrow iteration
+    # chains 2 groups, so 4 chunks fit one slot only (cout 64, 3 sources:
+    # 3.19 vs 2.97 ms single source).
+    if srcs and narrow and 2 * 2 * chunks > 12:
+        slots_n = 1
     rt = Runtime()
     with rt.sequence(X_ty, B_ty, C_ty, Xe_ty, S_ty) as (x, b, c, xe, sm):
         rt.start(*[w for row in workers for w in row])
@@ -449,8 +511,17 @@ def conv3x3w(
             for grp in range(it * per_it, (it + 1) * per_it):
                 rt.fill(B_l3l2.prod(), b, tap=B_tap, task_group=tg, wait=False, tile=Tile(0, 0))
                 for col in range(COLS):
-                    rt.fill(A_l3l2[col].prod(), x, tap=a_tap(grp, col), task_group=tg,
-                            wait=False, tile=Tile(col, 0))
+                    if srcs:
+                        # Runtime has no chained fill: fill registers the fifo's
+                        # shim endpoint, then its task becomes the chain.
+                        taps = a_taps(grp, col)
+                        rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=tg,
+                                wait=False, tile=Tile(col, 0))
+                        f = rt._tasks[-1]
+                        rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tg)
+                    else:
+                        rt.fill(A_l3l2[col].prod(), x, tap=a_tap(grp, col), task_group=tg,
+                                wait=False, tile=Tile(col, 0))
                     if n_ep:
                         rt.fill(A_l3l2[col].prod(), xe, tap=e_tap(grp, col), task_group=tg,
                                 wait=False, tile=Tile(col, 0))
@@ -471,10 +542,10 @@ def conv3x3w(
 
 def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
           slots=2, keep_prj=False, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
-          mat=0):
+          mat=0, srcs="", out_rs=0):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    key = stream_key(groups, wp, chunks, in_cin, classes, prologue, narrow, epilogue, mat)
+    key = stream_key(groups, wp, chunks, in_cin, classes, prologue, narrow, epilogue, mat, srcs, out_rs)
     aie_kernels = aie_kernels or default_aie_kernels()
     tmp_x = out / f".{key}.xclbin.tmp"
     tmp_i = out / f".{key}.bin.tmp"
@@ -484,7 +555,7 @@ def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
     conv3x3w.specialize(groups=groups, wp=wp, chunks=chunks, aie_kernels=aie_kernels,
                         b_l1_depth=b_l1_depth, slots=slots, in_cin=in_cin,
                         classes=classes, prologue=prologue, narrow=narrow, epilogue=epilogue,
-                        mat=mat).compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
+                        mat=mat, srcs=srcs, out_rs=out_rs).compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
     shared = out / "conv3x3w.xclbin"
     if not shared.exists():
         tmp_x.replace(shared)
@@ -515,12 +586,14 @@ def main():
     ap.add_argument("--narrow", type=int, default=0)
     ap.add_argument("--epilogue", type=int, default=0)
     ap.add_argument("--mat", type=int, default=0, help="materialize mode (needs --prologue 1)")
+    ap.add_argument("--srcs", default="", help="multi-source input: CHUNKS:ROW_STRIDE,...")
+    ap.add_argument("--out-rs", type=int, default=0, help="materialize output row stride")
     a = ap.parse_args()
     if a.groups is None:
         a.wp, _, a.groups = geometry(a.batch, a.height, a.width)
     print(build(a.out, a.groups, a.wp, a.chunks, a.aie_kernels,
                 a.b_l1_depth, a.slots, a.keep_prj, a.in_cin, a.classes, a.prologue, a.narrow, a.epilogue,
-                a.mat))
+                a.mat, a.srcs, a.out_rs))
 
 
 if __name__ == "__main__":

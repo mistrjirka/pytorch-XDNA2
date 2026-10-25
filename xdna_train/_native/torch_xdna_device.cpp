@@ -122,6 +122,7 @@ extern "C" void xdna_yxbc_slice_stripe_to_channels_last_partial_bf16(
     const uint16_t*, uint16_t*, int, int, int, int, int, int, int, int, int, int);
 extern "C" void xdna_conv3x3w_pack_input_bf16(
     const uint16_t*, uint16_t*, int, int, int, int, int);
+extern "C" void xdna_nchw_to_rows_bf16(const uint16_t*, uint16_t*, int, int, int, int, int);
 extern "C" void xdna_conv3x3w_pack_weights_bfp16(
     const uint16_t*, uint8_t*, int, int, int, int);
 extern "C" void xdna_conv3x3w_pack_weights_dx_bfp16(
@@ -239,6 +240,36 @@ std::optional<ConvMeasureKey> conv_measure_key(const at::Tensor& input, const at
                         stride[0].expect_int(), weight.size(2)};
 }
 
+// A conv on the NPU whose input the core can read without a host pack (the
+// stage 7 prologue, a P2 multi-source cat) runs that way ("direct") or packed,
+// whichever its timed calls found faster.  The pack can hide behind the NPU
+// (run() packs piece j + 1 while piece j runs), while the direct path adds
+// NPU work (the dW input's materialize): lab04 conv11 17.1 ms packed vs 22.8
+// direct, and its materialize delayed the next conv 8 ms.  Each timed call
+// therefore waits for its own materialize.  Calls: 0 direct warm-up, 1-2
+// direct timed, 3 packed warm-up, 4-5 packed timed.  Measured only once the
+// shape's NPU placement is decided.
+// TODO: shapes, not call sites (as ConvMeasure): lab04's 14 ResNet convs move
+// together.  Revisit with a placement key per call site.
+struct ConvVariantMeasure {
+  static constexpr int kDecided = 6;
+  int state = 0;
+  double direct_ms = 1e30, pack_ms = 1e30;
+  bool direct = true;
+  bool direct_now() const { return state < kDecided ? state < 3 : direct; }
+  bool timed() const { return state < kDecided && state % 3 != 0; }
+};
+// ConvMeasureKey + 1 prologue / 2 multi-source.
+using ConvVariantKey = std::array<int64_t, 8>;
+ConvVariantMeasure* conv_variant_measure(const ConvMeasureKey& k, int kind) {
+  static auto* table = new std::map<ConvVariantKey, ConvVariantMeasure>();
+  ConvVariantKey key{};
+  std::copy(k.begin(), k.end(), key.begin());
+  key[7] = kind;
+  std::lock_guard<std::mutex> lock(conv_measure_mutex());
+  return &(*table)[key];
+}
+
 // The placement plan() uses for 3x3 convs on this thread (0 cost model, 1 NPU,
 // 2 CPU), set around a plan by the measuring callers.
 thread_local int g_conv_choice = 0;
@@ -268,6 +299,7 @@ std::atomic<int64_t> g_conv3x3w_npu_runs{0};
 std::atomic<int64_t> g_conv_epilogue_runs{0};  // stage 9: dX runs with the epilogue
 std::atomic<int64_t> g_conv3x3w_prologue_runs{0};  // of those, with the stage 7 prologue
 std::atomic<int64_t> g_conv3x3w_materialize_runs{0};  // P1: dW inputs written by the NPU
+std::atomic<int64_t> g_conv3x3w_multi_runs{0};  // P2: cat inputs read from their sources' rows
 
 std::atomic<int> g_host_threads{0};
 std::thread::id g_host_threads_owner;
@@ -2779,6 +2811,10 @@ struct Conv3x3wPlan {
   // P1 materialize stream (conv3x3w.py --mat): no taps, the prologue's output
   // as rows (Conv3x3wMatRows).
   bool mat = false;
+  // P2 (conv3x3w.py --srcs): the input chunks come from several rows tensors
+  // (ConvMultiInput), in_rs 0; out_rs (materialize): output row stride.
+  std::string srcs;
+  int64_t out_rs = 0;
   // Stride 2 (forward only): run as a stride-1 conv on the half grid (h, w
   // are the output size) over the input's four 2x2 phases, chunks = 4 cin /
   // 64, each phase in its tap class (conv3x3w.TAPS: 9 taps per input channel).
@@ -2844,6 +2880,34 @@ struct ConvPrologueInput {
   std::shared_ptr<XdnaVirtualValue> keep;
 };
 std::optional<ConvPrologueInput> conv_prologue_input(const at::Tensor& x);
+// P2: a forward conv input that is a channel cat (lazy segments) of tensors in
+// direct rows.  The core reads each source's whole 64-channel chunks from its
+// own rows with its own prologue (conv3x3w.py --srcs), so the cat is never
+// packed.  A source without NPU rows (the RGB image a U-Net concatenates, a
+// CPU conv's output) gets host-written raw rows: only it is copied, and the
+// core still applies its pointwise.
+struct ConvMultiSource {
+  std::shared_ptr<XdnaConvRows> rows;  // null until conv_multi_rows for host rows
+  int64_t rs = 0;                      // its row stride
+  int seg = 0;                     // its segment in ConvMultiInput::segments
+  int64_t chunk0 = 0, chunks = 0;  // its chunks in the conv input
+};
+struct ConvMultiInput {
+  std::shared_ptr<XdnaVirtualValue> value;
+  std::vector<XdnaLazySegment> segments;
+  std::vector<ConvMultiSource> srcs;
+  // Source and chunk of input chunk c.
+  std::pair<int, int64_t> source_of(int64_t c) const {
+    for (int j = 0; j < int(srcs.size()); ++j)
+      if (c < srcs[j].chunk0 + srcs[j].chunks) return {j, c - srcs[j].chunk0};
+    TORCH_CHECK(false, "XDNA conv3x3w: chunk outside the sources");
+  }
+};
+std::optional<ConvMultiInput> conv_multi_input(const at::Tensor& x, int64_t wp, int64_t m_total);
+// Writes the host rows of mi's sources without NPU rows (once the plan uses it).
+void conv_multi_rows(ConvMultiInput& mi, int64_t wp, int64_t m_total, int64_t groups);
+// The --srcs spec ("n:rs,...") of input chunks [c0, c0 + n) of mi.
+std::string conv_srcs_spec(const ConvMultiInput& mi, int64_t c0, int64_t n);
 // XDNA_CONV3X3W_TRACE: why a rows input of a packing conv was not read directly.
 void trace_no_prologue(const at::Tensor& x, const char* phase, int plan_prologue);
 // Defined with conv_prologue_input: one chunk's prologue B object.
@@ -2899,23 +2963,29 @@ struct Conv3x3wRun {
 // while the CPU goes on; the dW waits for it (wait()).
 struct Conv3x3wMatRows {
   std::shared_ptr<XdnaConvRows> rows;
-  std::shared_ptr<XdnaConvRows> src;  // the input rows the dispatch reads
-  std::shared_ptr<Conv3x3wPacked> b;  // its prologue objects
+  // Kept until the runs end: the input rows they read, their prologue
+  // objects and patched instruction streams (one run per chunk pair).
+  std::vector<std::shared_ptr<XdnaConvRows>> src;
+  std::vector<std::shared_ptr<Conv3x3wPacked>> b;
+  std::vector<ShimBo*> instr;
   std::mutex m;
-  ShimRun* run = nullptr;
+  std::vector<ShimRun*> runs;
   void wait() {
     std::lock_guard<std::mutex> lock(m);
-    if (!run) return;
-    const int rc = shim_run_wait(run);
-    shim_run_free(run);  // see Conv3x3wRun::wait
-    run = nullptr;
+    int rc = 0;
+    for (auto* r : runs) {
+      rc |= shim_run_wait(r);
+      shim_run_free(r);  // see Conv3x3wRun::wait
+    }
+    runs.clear();
     TORCH_CHECK(rc == 0, "conv3x3w materialize dispatch failed: ", shim_last_error());
   }
   ~Conv3x3wMatRows() {
-    if (run) {
-      shim_run_wait(run);
-      shim_run_free(run);
+    for (auto* r : runs) {
+      shim_run_wait(r);
+      shim_run_free(r);
     }
+    for (auto* i : instr) shim_bo_free(i);
   }
 };
 
@@ -2927,6 +2997,23 @@ void attach_mat_rows(const at::Tensor& t, std::shared_ptr<Conv3x3wMatRows> m) {
 }
 
 // The materialized rows attached to t if they still match t; `take` detaches.
+// Materialize dispatches still queued on the NPU.  A timed placement call
+// (ConvMeasure) waits for them first: their NPU time is the producer's, and
+// counted against the next conv it moved that conv to the CPU (lab04 conv12:
+// 13.8 vs 0.6 ms).
+std::mutex g_mat_inflight_mutex;
+std::vector<std::weak_ptr<Conv3x3wMatRows>> g_mat_inflight;
+
+void wait_mat_inflight() {
+  std::vector<std::weak_ptr<Conv3x3wMatRows>> v;
+  {
+    std::lock_guard<std::mutex> lock(g_mat_inflight_mutex);
+    v.swap(g_mat_inflight);
+  }
+  for (auto& w : v)
+    if (auto m = w.lock()) m->wait();
+}
+
 std::shared_ptr<Conv3x3wMatRows> mat_rows_of(const at::Tensor& t, bool take) {
   auto* a = allocation_from_tensor(t);
   std::lock_guard<std::mutex> lock(a->packed_mutex);
@@ -2947,6 +3034,11 @@ struct Conv3x3wPiece {
 struct Conv3x3wStream {
   ShimBo* instr = nullptr;
   size_t instr_words = 0;
+  // --srcs streams: the words as built, and the BOs of the per-dispatch copy
+  // with the sources' address patches (conv3x3w_patch_sources).
+  std::vector<uint32_t> words;
+  ShimBo* patched[2] = {nullptr, nullptr};
+  int next_patched = 0;
   // bfp16 weight BOs, one per (weight tensor, fwd/dx, 128-channel block): the
   // stream is shared by every layer with the same shape key, so the tag says
   // which encoding a BO currently holds.
@@ -3119,9 +3211,16 @@ struct XdnaConv3x3wRuntime {
   static std::string plan_key(const Conv3x3wPlan& p) {
     return "g" + std::to_string(p.groups) + "_w" + std::to_string(p.wp) +
         "_c" + std::to_string(p.chunks) + (p.in_rs ? "_i" + std::to_string(p.in_rs) : "") +
+        (p.srcs.empty() ? "" : "_s" + srcs_key(p.srcs)) +
         (p.stride2 || p.tap_class ? "_t" + classes_of(p, '-') : "") + (p.prologue ? "_p" : "") +
         (p.narrow ? "_n" : "") + (p.epi_rs ? "_e" + std::to_string(p.epi_rs) : "") +
-        (p.mat ? "_m" : "");
+        (p.mat ? "_m" : "") + (p.out_rs ? "_o" + std::to_string(p.out_rs) : "");
+  }
+
+  // conv3x3w.stream_key's form of a --srcs spec ("2:128,1:64" -> "2x128-1x64").
+  static std::string srcs_key(std::string v) {
+    for (auto& ch : v) ch = ch == ':' ? 'x' : ch == ',' ? '-' : ch;
+    return v;
   }
 
   static std::string build_args(const Conv3x3wPlan& p) {
@@ -3130,34 +3229,96 @@ struct XdnaConv3x3wRuntime {
         (p.in_rs ? " --in-cin " + std::to_string(p.in_rs) : "") +
         (p.stride2 || p.tap_class ? " --classes " + classes_of(p, ',') : "") + (p.prologue ? " --prologue 1" : "") +
         (p.narrow ? " --narrow 1" : "") + (p.epi_rs ? " --epilogue " + std::to_string(p.epi_rs) : "") +
-        (p.mat ? " --mat 1" : "");
+        (p.mat ? " --mat 1" : "") + (p.srcs.empty() ? "" : " --srcs " + p.srcs) +
+        (p.out_rs ? " --out-rs " + std::to_string(p.out_rs) : "");
   }
 
-  // The materialize stream's plan for a forward prologue plan q: the same
-  // input and grid, never narrow (it writes 128-channel rows), at most two
-  // chunks (one C object per group).
-  static std::optional<Conv3x3wPlan> materialize_plan(const Conv3x3wPlan& q) {
-    if (!q.prologue || q.chunks > 2 || q.strips != 1 || q.tap_class || q.stride2) return std::nullopt;
-    Conv3x3wPlan m = q;
-    m.narrow = false;
-    m.epi_rs = 0;
-    m.mat = true;
-    m.groups = ceil_div(m.batch * (m.h + 2) * m.wp, kGroupOutRows);
-    m.key = plan_key(m);
-    return m;
+  // A --srcs stream's instruction words with each source's address patches
+  // (its fills address region j of argument 0, conv3x3w.SRC_REGION) moved to
+  // its rows from grid row g0 * 2048 (+ chunk0 chunks into the row), relative
+  // to x_arg, the BO passed as argument 0.  DDR_PATCH (12 words): opcode
+  // 0x81, size 48, argument index at +8, 64-bit byte offset at +10.  The
+  // offset may point into any BO, also below x_arg (any-BO probe).
+  static void patch_sources(std::vector<uint32_t>& w, ShimBo* x_arg, int64_t g0,
+                            const std::vector<std::pair<const XdnaConvRows*, int64_t>>& srcs) {
+    constexpr uint64_t kRegionBytes = uint64_t(1) << 28;  // SRC_REGION elements * 2
+    const uint64_t base = shim_bo_address(x_arg);
+    for (size_t i = 0; i + 11 < w.size(); ++i) {
+      if ((w[i] & 0xFF) != 0x81 || w[i + 1] != 48) continue;
+      if (w[i + 8] == 0) {
+        const uint64_t old = uint64_t(w[i + 10]) | (uint64_t(w[i + 11]) << 32);
+        const size_t j = static_cast<size_t>(old / kRegionBytes);
+        TORCH_CHECK(j < srcs.size(), "XDNA conv3x3w: address patch outside the sources");
+        const auto& r = *srcs[j].first;
+        const uint64_t row0 = static_cast<uint64_t>(
+            r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr)) * 2;
+        const uint64_t v = shim_bo_address(r.npu->bo) + row0 +
+            static_cast<uint64_t>(g0 * kGroupOutRows * r.row_stride * 2 + srcs[j].second * kKStep * 2) +
+            (old - j * kRegionBytes) - base;
+        w[i + 10] = static_cast<uint32_t>(v);
+        w[i + 11] = static_cast<uint32_t>(v >> 32);
+      }
+      i += 11;
+    }
   }
 
-  // Starts the materialize dispatch of x for plan m (see Conv3x3wMatRows).
-  std::shared_ptr<Conv3x3wMatRows> materialize(const at::Tensor& x, const Conv3x3wPlan& m,
-                                               Conv3x3wStream& ms) {
-    auto pro = conv_prologue_input(x);
-    TORCH_CHECK(pro && pro->seg && pro->rows->row_stride == m.in_rs,
-                "XDNA conv3x3w: materialize input changed after planning");
-    const auto& src = *pro->rows;
-    const int64_t m_total = m.batch * (m.h + 2) * m.wp;
-    const size_t row_bytes = static_cast<size_t>(kN) * 2;
-    const size_t out_off = static_cast<size_t>(m.wp + 1) * row_bytes;
-    const size_t c_bytes = static_cast<size_t>(m.groups * kGroupOutRows) * row_bytes;
+  // The instruction BO for one dispatch of a --srcs stream (run() keeps at
+  // most one in flight per stream; two copies for slack).
+  ShimBo* patched_instr(Conv3x3wStream& st, ShimBo* x_arg, int64_t g0, const ConvMultiInput& mi) {
+    std::vector<std::pair<const XdnaConvRows*, int64_t>> srcs;
+    for (const auto& src : mi.srcs) srcs.emplace_back(src.rows.get(), 0);
+    auto w = st.words;
+    patch_sources(w, x_arg, g0, srcs);
+    ShimBo*& bo = st.patched[st.next_patched];
+    st.next_patched ^= 1;
+    if (!bo) bo = shim_bo_alloc(xdna_device(), kernel, w.size() * 4, 1, shim_kernel_group_id(kernel, 1));
+    TORCH_CHECK(bo && shim_bo_write(bo, w.data(), w.size() * 4, 0) == 0 &&
+                    shim_bo_sync_to_device(bo) == 0,
+                "failed to upload a patched conv3x3w stream: ", shim_last_error());
+    return bo;
+  }
+
+  // The materialize streams' plans for a forward prologue plan q: the same
+  // input and grid, never narrow (128-channel rows), one dispatch per pair of
+  // chunks.  Several pairs (a multi-source input mi of up to 4 chunks) write
+  // side by side into one buffer (out_rs).
+  static std::vector<Conv3x3wPlan> materialize_plans(const Conv3x3wPlan& q,
+                                                     const ConvMultiInput* mi) {
+    if (!q.prologue || q.strips != 1 || q.tap_class || q.stride2 || q.chunks > (mi ? 4 : 2)) return {};
+    const int64_t pairs = ceil_div(q.chunks, 2);
+    std::vector<Conv3x3wPlan> out;
+    for (int64_t pr = 0; pr < pairs; ++pr) {
+      Conv3x3wPlan m = q;
+      m.narrow = false;
+      m.epi_rs = 0;
+      m.mat = true;
+      m.groups = ceil_div(m.batch * (m.h + 2) * m.wp, kGroupOutRows);
+      m.chunks = std::min<int64_t>(2, q.chunks - 2 * pr);
+      m.out_rs = pairs > 1 ? pairs * kN : 0;
+      if (mi) m.srcs = conv_srcs_spec(*mi, 2 * pr, m.chunks);
+      m.key = plan_key(m);
+      out.push_back(std::move(m));
+    }
+    return out;
+  }
+
+  // Starts the materialize dispatches of x (Conv3x3wMatRows): plans[i] with
+  // its stream ms[i]; mi for a multi-source input, else x's single source.
+  std::shared_ptr<Conv3x3wMatRows> materialize(const at::Tensor& x, const std::vector<Conv3x3wPlan>& plans,
+                                               const std::vector<Conv3x3wStream*>& ms,
+                                               const ConvMultiInput* mi) {
+    std::optional<ConvPrologueInput> pro;
+    if (!mi) {
+      pro = conv_prologue_input(x);
+      TORCH_CHECK(pro && pro->seg && pro->rows->row_stride == plans[0].in_rs,
+                  "XDNA conv3x3w: materialize input changed after planning");
+    }
+    const auto& m0 = plans[0];
+    const int64_t m_total = m0.batch * (m0.h + 2) * m0.wp;
+    const int64_t out_rs = m0.out_rs ? m0.out_rs : kN;
+    const size_t row_bytes = static_cast<size_t>(out_rs) * 2;
+    const size_t out_off = static_cast<size_t>(m0.wp + 1) * row_bytes;
+    const size_t c_bytes = static_cast<size_t>(m0.groups * kGroupOutRows) * row_bytes;
     const size_t tail = static_cast<size_t>(kConv3x3wWinRows) * row_bytes;
     auto raw = acquire_npu_out(out_off + c_bytes + tail);
     // The dW reads these rows raw: the top margin (padding pixels 0..wp) and
@@ -3170,34 +3331,75 @@ struct XdnaConv3x3wRuntime {
                 "failed to sync conv3x3w materialize margins: ", shim_last_error());
     constexpr size_t kProObj = static_cast<size_t>(kKStep * kN / 8 * 9);
     auto mr = std::make_shared<Conv3x3wMatRows>();
-    mr->src = pro->rows;
-    mr->b = acquire_packed(static_cast<size_t>(m.chunks) * kProObj);
-    for (int64_t c = 0; c < m.chunks; ++c) {
-      write_prologue_object(static_cast<uint8_t*>(mr->b->ptr) + static_cast<size_t>(c) * kProObj,
-                            pro->seg, c * kKStep, m.cin, m.wp, m.h, m_total, 0);
-    }
-    TORCH_CHECK(shim_bo_sync_to_device(mr->b->bo) == 0,
-                "failed to sync conv3x3w materialize parameters: ", shim_last_error());
-    flush_for_npu_read(*src.npu, "conv3x3w materialize input");
-    const size_t row0 = static_cast<size_t>(
-        src.base - src.margin * m.in_rs - static_cast<const uint16_t*>(src.npu->ptr)) * 2;
-    ShimBo* x_bo = src.npu->sub(row0, static_cast<size_t>(m.groups * kGroupOutRows + kConv3x3wWinRows) *
-                                          static_cast<size_t>(m.in_rs) * 2);
-    ShimBo* c_bo = raw->sub(out_off, c_bytes);
-    {
-      std::lock_guard<std::mutex> guard(mutex);
-      ShimBo* data[5] = {x_bo, mr->b->bo, c_bo, c_bo, c_bo};  // Xe, S unused
-      mr->run = shim_run_kernel_start(kernel, 3, ms.instr, ms.instr_words, data, 5);
-      TORCH_CHECK(mr->run, "conv3x3w materialize dispatch failed: ", shim_last_error());
+    if (pro) mr->src.push_back(pro->rows);
+    if (mi) for (const auto& src : mi->srcs) mr->src.push_back(src.rows);
+    for (const auto& src : mr->src) flush_for_npu_read(*src->npu, "conv3x3w materialize input");
+    std::lock_guard<std::mutex> guard(mutex);
+    for (size_t pr = 0; pr < plans.size(); ++pr) {
+      const auto& m = plans[pr];
+      auto b = acquire_packed(static_cast<size_t>(m.chunks) * kProObj);
+      // Pair pr reads input chunks 2 pr, 2 pr + 1: their sources (patched in
+      // the stream's order) and prologue parameters.
+      std::vector<std::pair<const XdnaConvRows*, int64_t>> srcs;
+      for (int64_t c = 0; c < m.chunks; ++c) {
+        const int64_t chunk = 2 * static_cast<int64_t>(pr) + c;
+        const XdnaLazySegment* seg = pro ? pro->seg : nullptr;
+        int64_t c0 = chunk * kKStep, channels = m.cin;
+        if (mi) {
+          const auto [j, k] = mi->source_of(chunk);
+          const auto& src = mi->srcs[j];
+          seg = &mi->segments[src.seg];
+          c0 = k * kKStep;
+          channels = mi->segments[src.seg].source.size(1);
+          if (srcs.empty() || srcs.back().first != src.rows.get()) srcs.emplace_back(src.rows.get(), k);
+        }
+        write_prologue_object(static_cast<uint8_t*>(b->ptr) + static_cast<size_t>(c) * kProObj,
+                              seg, c0, channels, m.wp, m.h, m_total, 0);
+      }
+      TORCH_CHECK(shim_bo_sync_to_device(b->bo) == 0,
+                  "failed to sync conv3x3w materialize parameters: ", shim_last_error());
+      ShimBo* x_bo = nullptr;
+      ShimBo* instr = ms[pr]->instr;
+      if (mi) {
+        x_bo = srcs[0].first->npu->bo;
+        auto w = ms[pr]->words;
+        patch_sources(w, x_bo, 0, srcs);
+        instr = shim_bo_alloc(xdna_device(), kernel, w.size() * 4, 1, shim_kernel_group_id(kernel, 1));
+        TORCH_CHECK(instr && shim_bo_write(instr, w.data(), w.size() * 4, 0) == 0 &&
+                        shim_bo_sync_to_device(instr) == 0,
+                    "failed to upload a patched conv3x3w stream: ", shim_last_error());
+        mr->instr.push_back(instr);
+      } else {
+        const auto& src = *pro->rows;
+        const size_t row0 = static_cast<size_t>(
+            src.base - src.margin * m.in_rs - static_cast<const uint16_t*>(src.npu->ptr)) * 2;
+        x_bo = src.npu->sub(row0, static_cast<size_t>(m.groups * kGroupOutRows + kConv3x3wWinRows) *
+                                      static_cast<size_t>(m.in_rs) * 2);
+      }
+      // Pair pr's 128 channels at channel 128 pr of the out_rs-wide rows.
+      ShimBo* c_bo = raw->sub(out_off + pr * kN * 2, c_bytes - pr * kN * 2);
+      ShimBo* data[5] = {x_bo, b->bo, c_bo, c_bo, c_bo};  // Xe, S unused
+      auto* run = shim_run_kernel_start(kernel, 3, instr, mi ? ms[pr]->words.size() : ms[pr]->instr_words,
+                                        data, 5);
+      TORCH_CHECK(run, "conv3x3w materialize dispatch failed: ", shim_last_error());
+      mr->runs.push_back(run);
+      mr->b.push_back(std::move(b));
     }
     g_conv3x3w_materialize_runs.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(g_mat_inflight_mutex);
+      g_mat_inflight.erase(std::remove_if(g_mat_inflight.begin(), g_mat_inflight.end(),
+                                          [](const auto& w) { return w.expired(); }),
+                           g_mat_inflight.end());
+      g_mat_inflight.push_back(mr);
+    }
     auto rows = std::make_shared<XdnaConvRows>();
     rows->base = static_cast<const uint16_t*>(raw->ptr) + out_off / 2;
     rows->npu = raw.get();
-    rows->margin = m.wp + 1;
+    rows->margin = m0.wp + 1;
     rows->block_stride = static_cast<int64_t>(c_bytes / 2);
-    rows->row_stride = kN;
-    rows->wp = m.wp;
+    rows->row_stride = out_rs;
+    rows->wp = m0.wp;
     rows->rows = m_total;
     rows->buffer = std::move(raw);
     mr->rows = std::move(rows);
@@ -3257,6 +3459,10 @@ struct XdnaConv3x3wRuntime {
             shim_bo_sync_to_device(s->instr) == 0,
         "failed to upload conv3x3w stream: ", shim_last_error());
     s->instr_words = blob.size() / 4;
+    if (key.find("_s") != std::string::npos) {
+      s->words.resize(s->instr_words);
+      std::memcpy(s->words.data(), blob.data(), blob.size());
+    }
     auto* raw = s.get();
     streams.emplace(key, std::move(s));
     return raw;
@@ -3389,7 +3595,8 @@ struct XdnaConv3x3wRuntime {
       const char* phase,
       std::shared_ptr<Conv3x3wPacked>* keep_input = nullptr,
       Conv3x3wEpilogue* epi = nullptr,
-      const std::shared_ptr<XdnaConvRows>* direct_in = nullptr) {
+      const std::shared_ptr<XdnaConvRows>* direct_in = nullptr,
+      const ConvMultiInput* multi = nullptr) {
     TORCH_CHECK(bool(epi) == bool(p.epi_rs) && (!epi || epi->x->row_stride == p.epi_rs),
                 "XDNA conv3x3w: epilogue does not match the plan");
     g_conv3x3w_npu_runs.fetch_add(1, std::memory_order_relaxed);
@@ -3417,16 +3624,17 @@ struct XdnaConv3x3wRuntime {
     // Stage 6: x read directly from its rows, no pack.  Else packed (lazy
     // values from their sources).
     std::optional<ConvPrologueInput> pro;
-    if (p.prologue) pro = conv_prologue_input(x);
+    if (p.prologue && !multi) pro = conv_prologue_input(x);
+    TORCH_CHECK(bool(multi) == !p.srcs.empty(), "XDNA conv3x3w: multi-source input does not match the plan");
     // direct_in: rows snapshotted when a deferred dX was planned (x itself may
     // have been unpacked since).
     const auto direct = direct_in ? *direct_in
         : !p.in_rs ? nullptr : p.prologue ? (pro ? pro->rows : nullptr) : conv_direct_input(x);
     TORCH_CHECK(!p.in_rs || (direct && direct->row_stride == p.in_rs),
                 "XDNA conv3x3w: direct input changed after planning");
-    auto x_in = direct ? ConvPackInput{} : conv_pack_input(x);
+    auto x_in = direct || multi ? ConvPackInput{} : conv_pack_input(x);
     if (p.stride2) x_in.segs = stride2_phases(x_in.segs, p.cin);
-    if (trace && !direct) {
+    if (trace && !direct && !multi) {
       trace_no_prologue(x, phase, int(p.prologue));
       // Where a pack comes from: per segment c=channels, u=upsample, a=affine,
       // r=read from rows (else NCHW), act code.
@@ -3499,7 +3707,7 @@ struct XdnaConv3x3wRuntime {
     if (!direct && g_conv_share_input && g_conv_shared_input && g_conv_shared_input->shape == xshape) {
       xin = g_conv_shared_input;
       xin_ready = true;
-    } else if (!direct) {
+    } else if (!direct && !multi) {
       xin = acquire_packed(static_cast<size_t>(p.groups) * in_group);
       if (g_conv_share_input) g_conv_shared_input = xin;
     }
@@ -3518,7 +3726,16 @@ struct XdnaConv3x3wRuntime {
       flush_for_npu_read(*direct->npu, "conv3x3w direct input");
       g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
     }
+    if (multi) {
+      ScopedMappedCpu flush_phase("npu_conv3x3w.direct_flush");
+      for (const auto& src : multi->srcs) flush_for_npu_read(*src.rows->npu, "conv3x3w multi-source input");
+      g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
+      g_conv3x3w_multi_runs.fetch_add(1, std::memory_order_relaxed);
+    }
     auto x_sub = [&](const Conv3x3wPiece& pc) {
+      // Multi-source: the patched stream addresses every source from the
+      // first one's BO.
+      if (multi) return multi->srcs[0].rows->npu->bo;
       if (!direct) return xin->sub(pc.g0 * in_group, pc.ng * in_group);
       const size_t row_bytes = static_cast<size_t>(p.in_rs) * 2;
       return direct->npu->sub(direct_row0 + pc.g0 * kGroupOutRows * row_bytes,
@@ -3572,7 +3789,7 @@ struct XdnaConv3x3wRuntime {
       }
     };
     auto pack_piece = [&](const Conv3x3wPiece& pc) {
-      if (direct || xin_ready) return;
+      if (direct || multi || xin_ready) return;
       ScopedMappedCpu pack_phase("npu_conv3x3w.pack");
       struct Acc { double& d; double t; decltype(now_ms)& f; ~Acc() { d += f() - t; } } acc{trace_pack_ms, now_ms(), now_ms};
       xdna_conv3x3w_pack_segments_bf16(
@@ -3598,8 +3815,16 @@ struct XdnaConv3x3wRuntime {
         for (size_t i = 0; i < b_copies; ++i) {
           const int64_t g0 = b_pieces.empty() ? 0 : b_pieces[i].first;
           for (int64_t c = 0; p.prologue && c < p.chunks; ++c) {
-            write_prologue_object(b + i * b_copy + static_cast<size_t>(c) * 10 * kProObj, pro->seg,
-                                  c * kKStep, p.cin, p.wp, p.h, m_total, g0 * kGroupOutRows);
+            const XdnaLazySegment* seg = multi ? nullptr : pro->seg;
+            int64_t c0 = c * kKStep, channels = p.cin;
+            if (multi) {  // chunk c's own source and pointwise
+              const auto [j, k] = multi->source_of(c);
+              seg = &multi->segments[multi->srcs[j].seg];
+              c0 = k * kKStep;
+              channels = seg->source.size(1);
+            }
+            write_prologue_object(b + i * b_copy + static_cast<size_t>(c) * 10 * kProObj, seg,
+                                  c0, channels, p.wp, p.h, m_total, g0 * kGroupOutRows);
           }
           for (int hf = 0; epi && hf < 2; ++hf) {
             write_prologue_object(b + i * b_copy + b_copy - kProObj + hf * 4096, &epi->seg,
@@ -3713,7 +3938,8 @@ struct XdnaConv3x3wRuntime {
       ShimBo* c_bo = raw->sub(slot_of(t.nb) + pc.g0 * out_group, pc.ng * out_group);
       // Xe and S are unused without the epilogue (any buffer will do).
       ShimBo* data[5] = {x_sub(pc), b_bo, c_bo, epi ? xe_sub(t) : c_bo, epi ? s_sub(t) : c_bo};
-      run.r = shim_run_kernel_start(kernel, 3, pc.stream->instr, pc.stream->instr_words, data, 5);
+      ShimBo* instr = multi ? patched_instr(*pc.stream, data[0], pc.g0, *multi) : pc.stream->instr;
+      run.r = shim_run_kernel_start(kernel, 3, instr, pc.stream->instr_words, data, 5);
       TORCH_CHECK(run.r, "conv3x3w dispatch failed: ", shim_last_error());
     };
     auto unpack = [&](const Task& t) {
@@ -3844,27 +4070,89 @@ struct XdnaConv3x3wRuntime {
     // prologue on the core would transform each 66-row window for only 3
     // taps, in 3 core columns (measured 1.5 -> 3.2 ms).
     Conv3x3wStream* s = nullptr;
-    std::optional<Conv3x3wPlan> mat;
-    Conv3x3wStream* ms = nullptr;
+    std::vector<Conv3x3wPlan> mats;
+    std::vector<Conv3x3wStream*> mss;
+    std::optional<ConvMultiInput> multi;
+    // The materialize streams of plan q, true when all are built.
+    auto mat_ready = [&](const Conv3x3wPlan& q, const ConvMultiInput* mi) {
+      mats = materialize_plans(q, mi);
+      mss.clear();
+      for (const auto& m : mats) mss.push_back(stream(m, false));
+      return !mats.empty() && std::find(mss.begin(), mss.end(), nullptr) == mss.end();
+    };
+    // The direct variant (no host pack), when its streams are built.
+    std::optional<Conv3x3wPlan> dp;
+    Conv3x3wStream* ds = nullptr;
     if (conv_prologue_enabled()) {
       auto q = plan(input, weight, false, stride, padding, dilation, transposed, output_padding,
                     groups, true);
-      if (q && q->prologue && keep) {
-        mat = materialize_plan(*q);
-        ms = mat ? stream(*mat, false) : nullptr;
+      if (q && q->prologue) {
+        if ((!keep || mat_ready(*q, nullptr)) && (ds = stream(*q))) dp = std::move(q);
+      } else if (!p->stride2 && !p->tap_class && p->strips == 1) {
+        // P2: a channel cat of rows tensors, read from each source
+        // (conv3x3w.py --srcs).
+        Conv3x3wPlan mq = *p;
+        if ((multi = conv_multi_input(input, mq.wp, mq.batch * (mq.h + 2) * mq.wp)) &&
+            multi->srcs.back().chunk0 + multi->srcs.back().chunks != mq.chunks) {
+          multi.reset();
+        }
+        if (multi) {
+          mq.prologue = true;
+          mq.in_rs = 0;
+          mq.srcs = conv_srcs_spec(*multi, 0, mq.chunks);
+          mq.key = plan_key(mq);
+          if ((!keep || mat_ready(mq, &*multi)) && (ds = stream(mq))) dp = std::move(mq);
+        }
       }
-      if (q && q->prologue && (!keep || ms)) {
-        if ((s = stream(*q))) p = std::move(q);  // else the pack path until it is built
-      }
+    }
+    // Direct or packed (ConvVariantMeasure); without a measured placement
+    // (XDNA_CONV3X3W_FORCE, measuring off) direct.
+    ConvVariantMeasure* vm = nullptr;
+    const char* vkind = multi ? "multi-source" : "prologue";
+    if (dp && m && m->state == ConvMeasure::kDecided) {
+      if (auto k = conv_measure_key(input, weight, stride)) vm = conv_variant_measure(*k, multi ? 2 : 1);
+    }
+    if (dp && (!vm || vm->direct_now())) {
+      if (multi) conv_multi_rows(*multi, dp->wp, dp->batch * (dp->h + 2) * dp->wp, dp->groups);
+      p = std::move(dp);
+      s = ds;
+    } else {
+      multi.reset();
+      dp.reset();
     }
     if (!s) s = stream(*p);
     if (!s) return std::nullopt;  // not built yet: no NPU sample
     std::shared_ptr<Conv3x3wPacked> packed;
+    const bool vm_timed = vm && vm->timed();
+    if ((m && m->state < ConvMeasure::kCpuFirst) || vm_timed) wait_mat_inflight();
     const auto t0 = std::chrono::steady_clock::now();
     auto out = run(input, weight, false, bias, *p, *s, "npu_conv3x3w.fwd.run",
-                   keep && !p->prologue ? &packed : nullptr);
+                   keep && !p->prologue ? &packed : nullptr, nullptr, nullptr,
+                   multi ? &*multi : nullptr);
     if (packed) attach_packed(input, p->chunks, std::move(packed));
-    if (keep && p->prologue) attach_mat_rows(input, materialize(input, *mat, *ms));
+    std::shared_ptr<Conv3x3wMatRows> mr;
+    if (keep && p->prologue) {
+      mr = materialize(input, mats, mss, multi ? &*multi : nullptr);
+      attach_mat_rows(input, mr);
+    }
+    if (vm && vm->state < ConvVariantMeasure::kDecided) {
+      if (vm_timed) {
+        if (mr) mr->wait();  // its NPU time is this variant's cost
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        double& best = p->prologue ? vm->direct_ms : vm->pack_ms;
+        best = std::min(best, ms);
+      }
+      if (++vm->state == ConvVariantMeasure::kDecided) {
+        vm->direct = vm->direct_ms <= vm->pack_ms;
+        if (const char* e = std::getenv("XDNA_CONV3X3W_TRACE"); e && e[0] && e[0] != '0') {
+          std::fprintf(stderr, "MEASURE input conv %ldx%ldx%ldx%ld cout %ld (%s): direct %.3f packed %.3f ms -> %s\n",
+                       long(input.size(0)), long(input.size(1)), long(input.size(2)), long(input.size(3)),
+                       long(weight.size(0)), vkind,
+                       vm->direct_ms, vm->pack_ms, vm->direct ? "direct" : "packed");
+        }
+      }
+    }
     if (m && m->state < ConvMeasure::kCpuFirst) {
       if (m->state >= 2) {
         m->npu_ms = std::min(m->npu_ms, std::chrono::duration<double, std::milli>(
@@ -4916,6 +5204,111 @@ std::optional<ConvPrologueInput> conv_prologue_input(const at::Tensor& x) {
     return std::nullopt;
   }
   return ConvPrologueInput{op->rows, op->seg, op->keep};
+}
+
+// Direct rows (whole 64-channel chunks, buffer row q = padded grid row q,
+// padding zero) of a plain NCHW tensor, read as is.  The buffer keeps its
+// zeros between calls of the same shape: only real pixels are rewritten.
+std::shared_ptr<XdnaConvRows> host_rows(const at::Tensor& t, int64_t wp, int64_t m_total,
+                                        int64_t groups) {
+  ScopedMappedCpu phase("npu_conv3x3w.src_rows");
+  const int64_t B = t.size(0), C = t.size(1), H = t.size(2), W = t.size(3);
+  const int64_t kRs = (C + 63) / 64 * 64;
+  const size_t bytes = static_cast<size_t>(groups * 2048 + kConv3x3wWinRows) * kRs * 2;
+  auto buf = acquire_packed(bytes);
+  const std::array<int64_t, 5> tag = {B, C, H, W, -kRs};  // never a pack shape (chunks > 0)
+  if (buf->shape != tag) {
+    std::memset(buf->ptr, 0, buf->bytes);
+    buf->shape = tag;
+  }
+  // A segment source is never lazy and is contiguous NCHW: only read it.
+  // (ensure_host_current, also inside cpu_alias, would first compute every
+  // lazy value reading this storage on the host, lab04's act(BN(x0)) of this
+  // very cat: 15 ms.)
+  sync_host(allocation_from_tensor(t));
+  const auto src = cpu_alias_unchecked(t);
+  TORCH_CHECK(src.is_contiguous(), "XDNA conv3x3w: a segment source must be contiguous");
+  const auto* sp = static_cast<const uint16_t*>(src.const_data_ptr());
+  auto* d = static_cast<uint16_t*>(buf->ptr);
+  TORCH_CHECK(wp == W + 2, "XDNA conv3x3w: host rows need an untiled grid");
+  xdna_nchw_to_rows_bf16(sp, d, int(B), int(C), int(H), int(W), int(kRs));
+  buf->host_dirty = true;
+  auto rows = std::make_shared<XdnaConvRows>();
+  rows->margin = wp + 1;
+  rows->base = d + rows->margin * kRs;
+  rows->npu = buf.get();
+  rows->row_stride = kRs;
+  rows->block_stride = m_total * kRs;
+  rows->wp = wp;
+  rows->rows = m_total;
+  rows->buffer = std::move(buf);
+  return rows;
+}
+
+std::optional<ConvMultiInput> conv_multi_input(const at::Tensor& x, int64_t wp, int64_t m_total) {
+  if (!conv_prologue_enabled() || !conv_rows_enabled()) return std::nullopt;
+  // Checks before consumable_value_of: it syncs the sources to the host.
+  auto value = virtual_value_of(x);
+  if (!value || value->rows || value->segments.size() < 2 || value->segments.size() > 4) return std::nullopt;
+  ConvMultiInput in;
+  in.segments = value->segments;
+  int64_t chunk = 0;
+  for (int i = 0; i < int(in.segments.size()); ++i) {
+    const auto& seg = in.segments[i];
+    const int64_t c = seg.source.size(1);
+    // The core computes max(y, slope * y), no upsample or pixel shift.
+    if (seg.up != 1 || seg.dy || seg.dx || (seg.act == XdnaAct::Leaky && seg.slope > 1.f)) return std::nullopt;
+    ConvMultiSource src;
+    src.seg = i;
+    src.chunk0 = chunk;
+    src.chunks = (c + 63) / 64;
+    if (auto r = rows_of(seg.source)) {
+      // Whole chunks of one NPU-readable rows block on this grid, with the
+      // DMA rules of conv_direct_input.
+      const auto row0 = r->npu ? r->base - r->margin * r->row_stride - static_cast<const uint16_t*>(r->npu->ptr) : 1;
+      if (c % 64 || !r->npu || r->strips != 1 || r->wp != wp || r->rows != m_total || c > r->row_stride ||
+          r->row_stride % 2 || r->row_stride >= 1024 || row0 % 2) {
+        return std::nullopt;
+      }
+      src.rs = r->row_stride;
+      src.rows = std::move(r);
+    } else {
+      // A partial chunk only last: the core reads whole chunks in order.
+      if (c % 64 && i + 1 != int(in.segments.size())) return std::nullopt;
+      src.rs = src.chunks * 64;
+    }
+    chunk += src.chunks;
+    in.srcs.push_back(std::move(src));
+  }
+  if (!(in.value = consumable_value_of(x))) return std::nullopt;
+  return in;
+}
+
+void conv_multi_rows(ConvMultiInput& mi, int64_t wp, int64_t m_total, int64_t groups) {
+  for (auto& src : mi.srcs)
+    if (!src.rows) src.rows = host_rows(mi.segments[src.seg].source, wp, m_total, groups);
+}
+
+std::string conv_srcs_spec(const ConvMultiInput& mi, int64_t c0, int64_t n) {
+  std::string spec;
+  int prev = -1;
+  int64_t count = 0;
+  auto flush = [&] {
+    if (prev < 0) return;
+    spec += (spec.empty() ? "" : ",") + std::to_string(count) + ":" +
+        std::to_string(mi.srcs[prev].rs);
+  };
+  for (int64_t c = c0; c < c0 + n; ++c) {
+    const int j = mi.source_of(c).first;
+    if (j != prev) {
+      flush();
+      prev = j;
+      count = 0;
+    }
+    ++count;
+  }
+  flush();
+  return spec;
 }
 
 // One 64-channel chunk's prologue parameters as the B object the conv3x3w
@@ -10184,6 +10577,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_consumed"] = pybind11::int_(g_lazy_consumed.load());
     out["conv3x3w_prologue_runs"] = pybind11::int_(g_conv3x3w_prologue_runs.load());
     out["conv3x3w_materialize_runs"] = pybind11::int_(g_conv3x3w_materialize_runs.load());
+    out["conv3x3w_multi_runs"] = pybind11::int_(g_conv3x3w_multi_runs.load());
     out["conv_epilogue_runs"] = pybind11::int_(g_conv_epilogue_runs.load());
     out["lazy_materialized"] = pybind11::int_(g_lazy_materialized.load());
     out["bn_stats_reused"] = pybind11::int_(g_bn_stats_reused.load());

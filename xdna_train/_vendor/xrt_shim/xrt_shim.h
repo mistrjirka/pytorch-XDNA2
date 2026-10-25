@@ -3,6 +3,7 @@
  * Every fallible call returns NULL / nonzero and stashes a message in shim_last_error(). */
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -40,6 +41,8 @@ int         shim_kernel_group_id(ShimKernel*, int arg_index); /* -1 on error */
 /* flag: 0=normal, 1=cacheable (instr), 2=host_only (data) */
 ShimBo*     shim_bo_alloc(ShimDevice*, ShimKernel*, size_t nbytes, int flag, int group_id);
 ShimBo*     shim_bo_subbuffer(ShimBo* parent, size_t size, size_t offset);
+/* Device address of the BO (an instruction stream's DDR_PATCH offsets are relative to it). */
+uint64_t    shim_bo_address(ShimBo*);
 void        shim_bo_free(ShimBo*);
 int         shim_bo_write(ShimBo*, const void* src, size_t nbytes, size_t offset); /* 0 ok */
 int         shim_bo_read (ShimBo*, void* dst, size_t nbytes, size_t offset);

@@ -294,6 +294,9 @@ ShimBo* shim_bo_subbuffer(ShimBo* parent, size_t size, size_t offset) {
   GUARD_PTR( return new ShimBo{ xrt::bo(parent->bo, size, offset) }; )
 }
 void shim_bo_free(ShimBo* b) { release_unless_poisoned(b); }
+uint64_t shim_bo_address(ShimBo* b) {
+  try { return b->bo.address(); } catch (const std::exception& e) { set_err(e.what()); return 0; }
+}
 
 int shim_bo_write(ShimBo* b, const void* src, size_t nbytes, size_t offset) {
   GUARD_INT( b->bo.write(src, nbytes, offset); return 0; )

@@ -312,9 +312,16 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
 - `XDNA_LAZY_POINTWISE=0` computes these ops eagerly and unpacks every conv output.
   `XDNA_CONV_DIRECT_INPUT=0` packs every conv input. `XDNA_CONV_PROLOGUE=0`
   packs the inputs that the NPU would transform itself.
-- When that conv also has an NPU weight gradient (inputs of at most 128 channels), the NPU writes the
+- A conv input that is a `torch.cat` of such outputs (each with its own lazy BatchNorm/activation, up to 4
+  sources, whole 64-channel blocks) is read from each source, so the cat is never packed. A trailing
+  tensor of fewer than 64 channels (a U-Net's input image) is written as one small block on the host.
+  `allocator_stats()["conv3x3w_multi_runs"]` counts these convs.
+- When that conv also has an NPU weight gradient (inputs of at most 128 channels, 256 for a cat), the NPU writes the
   transformed input once as rows for it while the CPU goes on, so neither pass packs it on the host.
   `xdna_train.allocator_stats()["conv3x3w_materialize_runs"]` counts these dispatches.
+- With measured placement (the default), each such conv shape also times this direct read against a
+  host pack (which can hide behind the NPU) on a few calls and keeps the faster one.
+  `XDNA_CONV3X3W_TRACE=1` prints the choice.
 - Writing the input of a lazy value without reading it first (e.g. an `out=` op on a BatchNorm output that a
   LeakyReLU already used) raises an error instead of returning stale data.
 - `xdna_train.allocator_stats()` counts `lazy_created`, `lazy_consumed` (applied by a consumer),

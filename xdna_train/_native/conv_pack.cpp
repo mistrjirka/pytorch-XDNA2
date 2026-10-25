@@ -682,6 +682,31 @@ void for_valid_rows(const XdnaRowsGeom& g, F&& f) {
 
 extern "C" {
 
+// NCHW bf16 -> direct rows: padded-grid pixel p (W + 2 wide) at dst[p * rs],
+// channels 0..C.  Writes only real pixels; the caller zero-fills dst once and
+// reuses it for the same shape.
+void xdna_nchw_to_rows_bf16(const uint16_t* src, uint16_t* dst, int B, int C, int H, int W, int rs) {
+  const int wp = W + 2;
+  const int chunks = (C + kKStep - 1) / kKStep;
+#pragma omp parallel for num_threads(g_pack_threads) collapse(3) schedule(static)
+  for (int b = 0; b < B; ++b) {
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+      for (int y = 0; y < H; ++y) {
+        const int cc = C - chunk * kKStep < kKStep ? C - chunk * kKStep : kKStep;
+        const uint16_t* s = src + ((std::size_t(b) * C + chunk * kKStep) * H + y) * W;
+        uint16_t* d = dst + ((std::size_t(b) * (H + 2) + y + 1) * wp + 1) * rs + chunk * kKStep;
+        for (int xb = 0; xb < W; xb += 8) {
+          const int nx = W - xb < 8 ? W - xb : 8;
+          uint16_t tile[8][kKStep];
+          gather_pixels(s + xb, std::size_t(H) * W, cc, nx, tile);
+          for (int xi = 0; xi < nx; ++xi)
+            std::memcpy(d + std::size_t(xb + xi) * rs, tile[xi], std::size_t(cc) * sizeof(uint16_t));
+        }
+      }
+    }
+  }
+}
+
 // NCHW bf16 -> [groups][chunks][GROUP_ROWS][64].  Writes only real pixels and
 // real channels (plus their halo duplicates in the previous group); the caller
 // zero-fills dst once and reuses it for the same shape.
