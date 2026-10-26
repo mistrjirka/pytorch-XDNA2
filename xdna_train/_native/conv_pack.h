@@ -112,6 +112,20 @@ void xdna_rows_bn_backward_bf16(
     const XdnaRowsGeom* g, const XdnaRowsRef* dy, const XdnaRowsRef* x, const XdnaRowsRef* dx,
     const float* mean, const float* invstd, const float* w, float* dgamma, float* dbeta,
     const double* pre_sum, const double* pre_dot);
+// The BatchNorm backward coefficients of xdna_rows_bn_backward_bf16 from its
+// channel sums (sum dy, sum (x - mean) dy) over n pixels, so a fused NPU
+// consumer and the CPU kernel use the same k and grad_mean.  dgamma, dbeta
+// may be null.
+void xdna_bn_backward_coeffs(int C, double n, const double* sum, const double* dotp,
+                             const float* invstd, float* k, float* grad_mean, float* dgamma,
+                             float* dbeta);
+// The conv3x3w --bn-rs dX B operand for output channels [128 * n_block, +128):
+// per 32-channel input chunk five objects of 9216 bytes.  Object 0 holds the
+// BN parameters (bytes [0, 4608), left for the caller) and then tap 0; object
+// i > 0 holds taps 2i - 1 and 2i.  Each tap is a 32-row K block of the dX
+// weight (as xdna_conv3x3w_pack_weights_dx_bfp16 reads w).
+void xdna_conv3x3w_pack_weights_dx_k32_bfp16(const uint16_t* w, uint8_t* dst, int Cout_fwd,
+                                             int Cin_fwd, int n_block);
 // out = pw_a(a) + pw_b(b), each rounded to bf16 first (the lazy add).
 void xdna_rows_add_bf16(
     const XdnaRowsGeom* g, const XdnaRowsRef* a, const float* a_scale, const float* a_shift,

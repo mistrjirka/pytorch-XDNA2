@@ -8,6 +8,17 @@
 #include "aie_kernel_utils.h"
 #include <aie_api/aie.hpp>
 
+// K32 windows share the normal receive transpose. Each virtual row holds
+// two actual 32-channel pixels. Gather eight adjacent pixels before BFP conversion.
+inline aie::vector<bfloat16, 64> load_k32_pixels(const bfloat16 *win, unsigned block,
+                                               unsigned z, unsigned tap, unsigned win_r) {
+  const auto *p = win + block * win_r * 8 + (tap / 2 + z * 4) * 8;
+  const auto even = aie::load_unaligned_v<32>(p + (tap & 1) * 8, 8);
+  const auto odd = aie::load_unaligned_v<32>(p + 4 * win_r * 8, 8);
+  return (tap & 1) ? aie::concat(aie::interleave_zip(odd, even, 8))
+                  : aie::concat(aie::interleave_zip(even, odd, 8));
+}
+
 template <typename T, int M, int N>
 void zero_vectorized(T *__restrict c) {
   constexpr int r = 512 / (sizeof(T) * 8);
@@ -41,7 +52,7 @@ template <unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s,
           unsigned t, unsigned win_r>
 void matmul_window_scratch(const bfloat16 *__restrict pWin,
                            const bfp16ebs8 *__restrict pB,
-                           bfloat16 *__restrict pC, unsigned nb) {
+                           bfloat16 *__restrict pC, unsigned nb, unsigned nk, unsigned tap_rows) {
   constexpr unsigned sizeC = r * t;
   constexpr unsigned blk_stride = win_r * 8;
   alignas(64) static uint8_t scratch_bytes[2 * colA * 72];
@@ -50,14 +61,14 @@ void matmul_window_scratch(const bfloat16 *__restrict pWin,
   for (unsigned z = 0; z < rowA; z += 2) {
     {
       aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out(scratch);
-      const bfloat16 *__restrict pA1 = pWin + z * 64;
-      const bfloat16 *__restrict pA2 = pWin + (z + 1) * 64;
+      const bfloat16 *__restrict pA1 = pWin + tap_rows * 8 + z * 64;
+      const bfloat16 *__restrict pA2 = pWin + tap_rows * 8 + (z + 1) * 64;
       // Interleaved [k block][row block]: one input stream reads both rows
       // (three block streams in one loop crash Peano: "immediate operand
       // value -48 is not a multiple of 64").
-      for (unsigned i = 0; i < colA; ++i) {
-        const auto A0 = aie::load_unaligned_v<64>(pA1, 8); pA1 += blk_stride;
-        const auto A1 = aie::load_unaligned_v<64>(pA2, 8); pA2 += blk_stride;
+      for (unsigned i = 0; i < nk; ++i) {
+        const auto A0 = nk == 4 ? load_k32_pixels(pWin, i, z, tap_rows, win_r) : aie::load_unaligned_v<64>(pA1, 8); pA1 += blk_stride;
+        const auto A1 = nk == 4 ? load_k32_pixels(pWin, i, z + 1, tap_rows, win_r) : aie::load_unaligned_v<64>(pA2, 8); pA2 += blk_stride;
         aie::accum<accfloat, 64> a0; a0 = A0;
         aie::accum<accfloat, 64> a1; a1 = A1;
         out.push(aie::block_vector<bfp16ebs8, 64>(::to_v64bfp16ebs8(a0)));
@@ -72,13 +83,13 @@ void matmul_window_scratch(const bfloat16 *__restrict pWin,
       bfloat16 *__restrict pC2 = pC1 + colB * sizeC;
       aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sA(scratch);
       aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pBstream(pB);
-      pBstream.seek(jj * colA);
+      pBstream.seek(jj * nk);
 
       aie::accum<accfloat, sizeC> c00(aie::load_v<sizeC>(pC1));
       aie::accum<accfloat, sizeC> c01(aie::load_v<sizeC>(pC1 + sizeC));
       aie::accum<accfloat, sizeC> c10(aie::load_v<sizeC>(pC2));
       aie::accum<accfloat, sizeC> c11(aie::load_v<sizeC>(pC2 + sizeC));
-      for (unsigned i = 0; i < colA; i += 4) {
+      for (unsigned i = 0; i < nk; i += 4) {
         const auto A0b0 = sA.pop(); const auto A1b0 = sA.pop();
         const auto B00 = pBstream.pop(); const auto B10 = pBstream.pop();
         const auto A0b1 = sA.pop(); const auto A1b1 = sA.pop();
@@ -139,9 +150,13 @@ void matmul_window(const bfloat16 *__restrict pWin,
   constexpr unsigned r = 8, s = 8, t = 8;
   static_assert(DIM_M % 16 == 0 && DIM_K == 64 && DIM_N % 16 == 0);
   constexpr unsigned half = DIM_M * DIM_N;
+  const unsigned nk = (mode & 4) ? 4 : 8;
+  const auto *weights = reinterpret_cast<const bfp16ebs8 *>(
+      reinterpret_cast<const uint8_t *>(pB) + ((mode & 8) ? 4608 : 0));
+  mode &= 3;
   matmul_window_scratch<DIM_M / r, DIM_K / s, DIM_N / t, r, s, t, WIN_R>(
-      pWin + tap_rows * 8, pB, pC + (mode == 1 ? half : 0),
-      mode == 2 ? 2 * (DIM_N / t) : DIM_N / t);
+      pWin, weights, pC + (mode == 1 ? half : 0),
+      mode == 2 ? 2 * (DIM_N / t) : DIM_N / t, nk, tap_rows);
   aie::set_rounding(saved_rounding);
 }
 #endif
@@ -171,7 +186,7 @@ void prologue_begin(int32_t *__restrict state) {
 }
 #else
 // 4 row bits -> 32 lane bits (8 lanes per row).
-static constexpr uint32_t kSpread4[16] = {
+extern const uint32_t kSpread4[16] = {
     0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu, 0x00FF0000u, 0x00FF00FFu,
     0x00FFFF00u, 0x00FFFFFFu, 0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FFFFu,
     0xFFFF0000u, 0xFFFF00FFu, 0xFFFFFF00u, 0xFFFFFFFFu};
@@ -378,6 +393,86 @@ void materialize_half(const bfloat16 *__restrict win, bfloat16 *__restrict pC, i
     for (unsigned j = 0; j < 8; ++j)
       aie::store_v(c + (z * 8 + j) * 64,
                    aie::load_unaligned_v<64>(win + j * WIN_R * 8 + (r0 + z * 8) * 8, 8));
+}
+#endif
+
+#ifdef BN_PROLOGUE_ONLY
+// P6: the input is a pending BatchNorm gradient, dx = A g + B x + C per
+// channel.  The shim streams g[198][32], then x[198][32], for each core. The
+// shared receive transpose sees 198 rows of 64 channels: g occupies virtual
+// rows 0..98, x rows 99..197. Blocks 0..3 hold even pixels, 4..7 odd pixels.
+// dx overwrites g in that layout; the K32 matmul gathers adjacent pixels.
+// params (the chunk object's first 4608 bytes), per 8-channel block b of the
+// chunk's 32 channels, each value repeated for 8 rows ([r][t] lanes): bf16
+// A_hi, A_lo, B_hi, B_lo at bytes 0, 512, 1024, 1536 (+ 128 b), fp32 C at
+// 2048 (+ 256 b), int32 hdr {wp, (H+2)*wp, m_total, -, apply, row0} at 4096.
+// A and B as bf16 hi + lo pairs keep ~16 bits through four native bf16 MACs
+// into fp32 (fp32 multiplies are emulated: 14x slower).
+extern const uint32_t kSpread4[16];
+
+void bn_backward_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict params,
+                        const int32_t *__restrict rtp, int32_t *__restrict state) {
+  const auto *__restrict cb = reinterpret_cast<const bfloat16 *>(params);
+  const float *__restrict cf = reinterpret_cast<const float *>(params) + 512;
+  const int32_t *__restrict hdr = reinterpret_cast<const int32_t *>(params) + 1024;
+  const int32_t group = state[0];
+  if (++state[1] == rtp[RTP_BN]) {
+    state[1] = 0;
+    state[0] = group + 1;
+  }
+  if (hdr[4] == 0) return;
+  constexpr int rows = WIN_R / 2;            // virtual rows per block (99)
+  constexpr int nvec = (rows + 7) / 8;       // 8-row vectors, the last overlapping
+  // Padding rows per parity as 8-bit masks of each 8-row vector (vector
+  // nvec - 1 starts at row rows - 8).  Window row q is actual pixel q.
+  uint8_t pad[2][nvec] = {};
+  {
+    const int32_t wp = hdr[0], ip = hdr[1], m_total = hdr[2], hp = ip / wp;
+    int32_t q = hdr[5] + group * GROUP_OUT + rtp[RTP_CORE];
+    const int32_t t = q % ip;
+    int32_t y = t / wp, x = t - y * wp;
+    for (int r = 0; r < WIN_R; ++r, ++q) {
+      if (q >= m_total || y == 0 || y == hp - 1 || x == 0 || x == wp - 1) {
+        const int v = r >> 1, par = r & 1;
+        if (v < 8 * (nvec - 1)) pad[par][v >> 3] |= 1u << (v & 7);
+        if (v >= rows - 8) pad[par][nvec - 1] |= 1u << (v - (rows - 8));
+      }
+      if (++x == wp) {
+        x = 0;
+        if (++y == hp) y = 0;
+      }
+    }
+  }
+  const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
+  const auto zeros = aie::zeros<bfloat16, 64>();
+  for (int j = 0; j < 8; ++j) {
+    const int b = j & 3, par = j >> 2;
+    const auto ah = aie::load_v<64>(cb + b * 64), al = aie::load_v<64>(cb + 256 + b * 64);
+    const auto bh = aie::load_v<64>(cb + 512 + b * 64), bl = aie::load_v<64>(cb + 768 + b * 64);
+    const auto c = aie::load_v<64>(cf + b * 64);
+    bfloat16 *__restrict pg = win + j * WIN_R * 8;
+    const bfloat16 *__restrict px = pg + rows * 8;
+    // The last vector overlaps the one before: keep its g before the loop
+    // overwrites rows rows - 8 .. 8 (nvec - 1) - 1.
+    const auto last_g = aie::load_unaligned_v<64>(pg + (rows - 8) * 8, 8);
+    AIE_PREPARE_FOR_PIPELINING
+    for (int v = 0; v < nvec; ++v) {
+      const bool last = v == nvec - 1;
+      const int r0 = last ? rows - 8 : 8 * v;
+      const auto g = last ? last_g : aie::load_unaligned_v<64>(pg + r0 * 8, 8);
+      const auto x = aie::load_unaligned_v<64>(px + r0 * 8, 8);
+      aie::accum<accfloat, 64> acc;
+      acc.from_vector(c);
+      acc = aie::mac(acc, g, ah);
+      acc = aie::mac(acc, g, al);
+      acc = aie::mac(acc, x, bh);
+      acc = aie::mac(acc, x, bl);
+      const uint32_t bits = pad[par][v];
+      const auto m = aie::mask<64>::from_uint32(kSpread4[bits & 15], kSpread4[bits >> 4]);
+      aie::store_unaligned_v(pg + r0 * 8, aie::select(acc.to_vector<bfloat16>(), zeros, m), 8);
+    }
+  }
+  aie::set_rounding(saved_rounding);
 }
 #endif
 

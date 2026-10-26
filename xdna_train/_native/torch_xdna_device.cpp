@@ -297,6 +297,10 @@ int conv_measured_choice(const at::Tensor& input, const at::Tensor& weight, c10:
 }
 std::atomic<int64_t> g_conv3x3w_npu_runs{0};
 std::atomic<int64_t> g_conv_epilogue_runs{0};  // stage 9: dX runs with the epilogue
+// P6: BatchNorm input gradients left pending for fused consumers, those a
+// non-fused reader made the CPU write, and the dX / dW runs that applied one.
+std::atomic<int64_t> g_bn_pending_created{0}, g_bn_pending_written{0}, g_conv_bn_dx_runs{0},
+    g_conv_bn_dw_runs{0};
 std::atomic<int64_t> g_conv3x3w_prologue_runs{0};  // of those, with the stage 7 prologue
 std::atomic<int64_t> g_conv3x3w_materialize_runs{0};  // P1: dW inputs written by the NPU
 std::atomic<int64_t> g_conv3x3w_multi_runs{0};  // P2: cat inputs read from their sources' rows
@@ -680,6 +684,17 @@ struct XdnaConvRows {
 // writes the bytes first (materialize_virtual).  Only for contiguous NCHW bf16.
 struct PendingConvDx;
 
+// P6: a training BatchNorm's input gradient, not written: per channel
+// dx = (g - grad_mean - (x - mean) * k) * scale (scale = invstd * weight),
+// g the activation backward's output (the stage 9 epilogue, which also summed
+// it) and x the BatchNorm input, both NPU rows of one grid.  The next dX and
+// dW (conv3x3w / conv3x3w_dw --bn-rs) apply it while they read g and x; any
+// other reader makes the CPU write it (rows_batch_norm_backward).
+struct PendingBnGrad {
+  std::shared_ptr<XdnaConvRows> g, x;
+  std::vector<float> mean, k, grad_mean, scale;
+};
+
 struct XdnaVirtualValue {
   std::vector<XdnaLazySegment> segments;
   std::shared_ptr<XdnaConvRows> rows;
@@ -687,6 +702,8 @@ struct XdnaVirtualValue {
   // first reader runs it, or, if that is the activation backward it can fold
   // in, runs it with the epilogue instead (act_backward_by_epilogue).
   std::shared_ptr<PendingConvDx> pending_dx;
+  // P6: a BatchNorm input gradient not written yet (rows empty until then).
+  std::shared_ptr<PendingBnGrad> pending_bn;
   // A composite of whole tensors, `operands` (producer views; their epochs are
   // checked like segment sources): a 2-D cat along dim 1 of flattened 4-D
   // tensors (FlatCat, a perceptual loss's feature vector), an elementwise op
@@ -2828,6 +2845,10 @@ struct Conv3x3wPlan {
   // forward output x from direct rows of this row stride (conv3x3w
   // --epilogue; see Conv3x3wEpilogue).
   int64_t epi_rs = 0;
+  // P6 (dX only): > 0, the input is a pending BatchNorm gradient (in_rs: row
+  // stride of g, bn_rs: of x), applied on the core while it reads them
+  // (conv3x3w --bn-rs).  chunks counts 32-channel chunks then.
+  int64_t bn_rs = 0;
   // > 0: every chunk in this one tap class (conv3x3w.TAPS), its taps from
   // kStride2Taps[tap_class - 1].  1x1 convs (class 1) and the phases of a
   // stride-2 dX (stride2_input_grad).
@@ -2870,6 +2891,8 @@ std::vector<XdnaPackSegment> stride2_phases(const std::vector<XdnaPackSegment>& 
 // Stage 6: the rows of x when the conv can read them as its input directly
 // (a host-written rows tensor in an NPU buffer, XdnaConvRows::npu), else null.
 std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x);
+// P6: the pending BatchNorm gradient t is, else null.  Never runs it.
+std::shared_ptr<PendingBnGrad> pending_bn_of(const at::Tensor& t);
 
 // Stage 7: x as rows in an NPU buffer plus the per-channel pointwise the
 // conv prologue applies to them (seg null: the rows as they are), when a conv
@@ -2913,6 +2936,53 @@ void trace_no_prologue(const at::Tensor& x, const char* phase, int plan_prologue
 // Defined with conv_prologue_input: one chunk's prologue B object.
 void write_prologue_object(uint8_t* o, const XdnaLazySegment* seg, int64_t c0, int64_t channels,
                            int64_t wp, int64_t h, int64_t m_total, int64_t row0);
+
+// P6: channel c of bn as dx = A g + B x + C, the form the NPU consumers
+// apply with four bf16 MACs: A and B as bf16 hi + lo (~16 bits), C fp32.
+// From the centered form (g - grad_mean - (x - mean) k) scale in double.
+struct BnLinear {
+  uint16_t a[2] = {}, b[2] = {};
+  float c = 0.f;
+};
+BnLinear bn_linear(const PendingBnGrad& bn, int64_t c) {
+  BnLinear l;
+  if (c < 0 || static_cast<size_t>(c) >= bn.scale.size()) return l;  // padding channels: 0
+  const double s = bn.scale[c], k = bn.k[c];
+  const double v[2] = {s, -k * s};
+  for (int i = 0; i < 2; ++i) {
+    const c10::BFloat16 hi(static_cast<float>(v[i]));
+    const c10::BFloat16 lo(static_cast<float>(v[i] - static_cast<double>(static_cast<float>(hi))));
+    (i ? l.b : l.a)[0] = hi.x;
+    (i ? l.b : l.a)[1] = lo.x;
+  }
+  l.c = static_cast<float>(s * (k * bn.mean[c] - bn.grad_mean[c]));
+  return l;
+}
+
+// P6: channels [c0, c0 + 32) of bn as the first half of a conv3x3w --bn-rs
+// chunk object (its bn_backward_window), per 8-channel block each value
+// repeated for 8 rows: bf16 A_hi, A_lo, B_hi, B_lo at bytes 0, 512, 1024,
+// 1536, fp32 C at 2048, then int32 {wp, (H+2)*wp, m_total, 0, 1 (apply),
+// row0, 0, 0} at byte 4096.
+void write_bn_object(uint8_t* o, const PendingBnGrad& bn, int64_t c0, int64_t wp, int64_t h,
+                     int64_t m_total, int64_t row0) {
+  auto* hb = reinterpret_cast<uint16_t*>(o);
+  auto* cf = reinterpret_cast<float*>(o + 2048);
+  for (int blk = 0; blk < 4; ++blk)
+    for (int t = 0; t < 8; ++t) {
+      const auto l = bn_linear(bn, c0 + blk * 8 + t);
+      for (int r = 0; r < 8; ++r) {
+        const int i = (blk * 8 + r) * 8 + t;
+        hb[i] = l.a[0];
+        hb[256 + i] = l.a[1];
+        hb[512 + i] = l.b[0];
+        hb[768 + i] = l.b[1];
+        cf[i] = l.c;
+      }
+    }
+  const int32_t hdr[8] = {int32_t(wp), int32_t((h + 2) * wp), int32_t(m_total), 0, 1, int32_t(row0), 0, 0};
+  std::memcpy(o + 4096, hdr, sizeof hdr);
+}
 
 struct Conv3x3wWeightSlot {
   ShimBo* bo = nullptr;
@@ -3184,7 +3254,17 @@ struct XdnaConv3x3wRuntime {
     if (p.narrow) p.groups = rows_alloc_groups(p.groups);
     if (!cost_model_prefers_npu(p, real_macs)) return std::nullopt;
     if (p.groups > kMaxGroups) return std::nullopt;
-    if (auto direct = p.stride2 ? nullptr : conv_direct_input(x)) {
+    auto bn = for_dx && !p.stride2 && !p.tap_class && !p.narrow && p.strips == 1 &&
+            p.cin % kKStep == 0
+        ? pending_bn_of(x)
+        : nullptr;
+    if (bn) {
+      // TODO: narrow (cout <= 64) dX: the --bn-rs stream has no narrow mode,
+      // so such a reader writes the gradient on the CPU first.
+      p.in_rs = bn->g->row_stride;
+      p.bn_rs = bn->x->row_stride;
+      p.chunks = p.cin / 32;
+    } else if (auto direct = p.stride2 || pending_bn_of(x) ? nullptr : conv_direct_input(x)) {
       p.in_rs = direct->row_stride;
     } else if (allow_prologue && !for_dx && !p.stride2 && !p.tap_class) {  // the core's prologue: dense chunks only
       if (auto pro = conv_prologue_input(x)) {
@@ -3214,7 +3294,8 @@ struct XdnaConv3x3wRuntime {
         (p.srcs.empty() ? "" : "_s" + srcs_key(p.srcs)) +
         (p.stride2 || p.tap_class ? "_t" + classes_of(p, '-') : "") + (p.prologue ? "_p" : "") +
         (p.narrow ? "_n" : "") + (p.epi_rs ? "_e" + std::to_string(p.epi_rs) : "") +
-        (p.mat ? "_m" : "") + (p.out_rs ? "_o" + std::to_string(p.out_rs) : "");
+        (p.mat ? "_m" : "") + (p.out_rs ? "_o" + std::to_string(p.out_rs) : "") +
+        (p.bn_rs ? "_bn" + std::to_string(p.bn_rs) : "");
   }
 
   // conv3x3w.stream_key's form of a --srcs spec ("2:128,1:64" -> "2x128-1x64").
@@ -3230,7 +3311,8 @@ struct XdnaConv3x3wRuntime {
         (p.stride2 || p.tap_class ? " --classes " + classes_of(p, ',') : "") + (p.prologue ? " --prologue 1" : "") +
         (p.narrow ? " --narrow 1" : "") + (p.epi_rs ? " --epilogue " + std::to_string(p.epi_rs) : "") +
         (p.mat ? " --mat 1" : "") + (p.srcs.empty() ? "" : " --srcs " + p.srcs) +
-        (p.out_rs ? " --out-rs " + std::to_string(p.out_rs) : "");
+        (p.out_rs ? " --out-rs " + std::to_string(p.out_rs) : "") +
+        (p.bn_rs ? " --bn-rs " + std::to_string(p.bn_rs) : "");
   }
 
   // A --srcs stream's instruction words with each source's address patches
@@ -3267,6 +3349,11 @@ struct XdnaConv3x3wRuntime {
   ShimBo* patched_instr(Conv3x3wStream& st, ShimBo* x_arg, int64_t g0, const ConvMultiInput& mi) {
     std::vector<std::pair<const XdnaConvRows*, int64_t>> srcs;
     for (const auto& src : mi.srcs) srcs.emplace_back(src.rows.get(), 0);
+    return patched_instr(st, x_arg, g0, srcs);
+  }
+  // P6: a --bn-rs stream reads g from region 0 and x from region 1.
+  ShimBo* patched_instr(Conv3x3wStream& st, ShimBo* x_arg, int64_t g0,
+                        const std::vector<std::pair<const XdnaConvRows*, int64_t>>& srcs) {
     auto w = st.words;
     patch_sources(w, x_arg, g0, srcs);
     ShimBo*& bo = st.patched[st.next_patched];
@@ -3459,7 +3546,8 @@ struct XdnaConv3x3wRuntime {
             shim_bo_sync_to_device(s->instr) == 0,
         "failed to upload conv3x3w stream: ", shim_last_error());
     s->instr_words = blob.size() / 4;
-    if (key.find("_s") != std::string::npos) {
+    // Multi-source (_s) and BatchNorm (_bn) streams are patched per dispatch.
+    if (key.find("_s") != std::string::npos || key.find("_bn") != std::string::npos) {
       s->words.resize(s->instr_words);
       std::memcpy(s->words.data(), blob.data(), blob.size());
     }
@@ -3596,9 +3684,16 @@ struct XdnaConv3x3wRuntime {
       std::shared_ptr<Conv3x3wPacked>* keep_input = nullptr,
       Conv3x3wEpilogue* epi = nullptr,
       const std::shared_ptr<XdnaConvRows>* direct_in = nullptr,
-      const ConvMultiInput* multi = nullptr) {
+      const ConvMultiInput* multi = nullptr,
+      const PendingBnGrad* bn_in = nullptr) {
     TORCH_CHECK(bool(epi) == bool(p.epi_rs) && (!epi || epi->x->row_stride == p.epi_rs),
                 "XDNA conv3x3w: epilogue does not match the plan");
+    // P6: bn_in, the pending BatchNorm gradient snapshotted when a deferred
+    // dX was planned (x itself may have been written since).
+    const auto bn_keep = p.bn_rs && !bn_in ? pending_bn_of(x) : nullptr;
+    const PendingBnGrad* bn = p.bn_rs ? (bn_in ? bn_in : bn_keep.get()) : nullptr;
+    TORCH_CHECK(!p.bn_rs || (bn && bn->g->row_stride == p.in_rs && bn->x->row_stride == p.bn_rs),
+                "XDNA conv3x3w: pending BatchNorm input changed after planning");
     g_conv3x3w_npu_runs.fetch_add(1, std::memory_order_relaxed);
     if (p.prologue) g_conv3x3w_prologue_runs.fetch_add(1, std::memory_order_relaxed);
     // Lookahead from the entry point (plan A2), for this run only.
@@ -3628,13 +3723,13 @@ struct XdnaConv3x3wRuntime {
     TORCH_CHECK(bool(multi) == !p.srcs.empty(), "XDNA conv3x3w: multi-source input does not match the plan");
     // direct_in: rows snapshotted when a deferred dX was planned (x itself may
     // have been unpacked since).
-    const auto direct = direct_in ? *direct_in
+    const auto direct = bn ? nullptr : direct_in ? *direct_in
         : !p.in_rs ? nullptr : p.prologue ? (pro ? pro->rows : nullptr) : conv_direct_input(x);
-    TORCH_CHECK(!p.in_rs || (direct && direct->row_stride == p.in_rs),
+    TORCH_CHECK(!p.in_rs || bn || (direct && direct->row_stride == p.in_rs),
                 "XDNA conv3x3w: direct input changed after planning");
-    auto x_in = direct || multi ? ConvPackInput{} : conv_pack_input(x);
+    auto x_in = direct || multi || bn ? ConvPackInput{} : conv_pack_input(x);
     if (p.stride2) x_in.segs = stride2_phases(x_in.segs, p.cin);
-    if (trace && !direct && !multi) {
+    if (trace && !direct && !multi && !bn) {
       trace_no_prologue(x, phase, int(p.prologue));
       // Where a pack comes from: per segment c=channels, u=upsample, a=affine,
       // r=read from rows (else NCHW), act code.
@@ -3661,14 +3756,17 @@ struct XdnaConv3x3wRuntime {
       stats->sumsq.assign(p.cout, 0.0);
       stats->count = double(p.batch) * double(p.h) * double(p.w);
     }
-    const size_t b_bytes = static_cast<size_t>(p.k_blocks() * kKStep * kN / 8 * 9);
     // Prologue: B = each chunk's prologue object, then its 9 taps; one such B
     // per piece, since the objects carry the piece's first grid row.
     constexpr size_t kProObj = static_cast<size_t>(kKStep * kN / 8 * 9);
+    // P6: five objects per 32-channel chunk (BN parameters + tap 0, then tap
+    // pairs), one B per piece as for the prologue.
+    const size_t b_bytes = bn ? static_cast<size_t>(p.chunks) * 5 * kProObj
+                              : static_cast<size_t>(p.k_blocks() * kKStep * kN / 8 * 9);
     // Epilogue: one more object (both halves' parameters) after the weights.
     const size_t b_copy = b_bytes + (p.prologue ? static_cast<size_t>(p.chunks) * kProObj : 0) +
         (epi ? kProObj : 0);
-    const auto b_pieces = p.prologue || epi ? piece_plans(p) : std::vector<std::pair<int64_t, Conv3x3wPlan>>{};
+    const auto b_pieces = p.prologue || epi || bn ? piece_plans(p) : std::vector<std::pair<int64_t, Conv3x3wPlan>>{};
     const size_t b_copies = std::max<size_t>(1, b_pieces.size());
     const int64_t n_blocks = ceil_div(p.cout, kN);
     const int64_t ow = p.out_width();  // channels per output row
@@ -3687,7 +3785,9 @@ struct XdnaConv3x3wRuntime {
     // Stage 7: an output a prologue conv can read directly gets the direct
     // layout's margin (buffer row q = padded-grid input row q of the next
     // conv) and a window of slack after the last group.
-    const bool rows_direct = keep_rows && n_blocks == 1 && p.strips == 1 && conv_prologue_enabled();
+    // A channel slice can expose one block of a multi-block output. The
+    // prologue masks border rows, so one global prefix and tail suffice.
+    const bool rows_direct = keep_rows && p.strips == 1 && conv_prologue_enabled();
     const int64_t out_margin = rows_direct ? p.wp + 1 : 0;
     const size_t out_off = static_cast<size_t>(out_margin * ow * 2);
     auto raw = acquire_npu_out(out_off + static_cast<size_t>(slots) * block_bytes +
@@ -3704,10 +3804,10 @@ struct XdnaConv3x3wRuntime {
     const std::array<int64_t, 5> xshape = {p.batch, p.cin, p.h, p.w, p.chunks};
     std::shared_ptr<Conv3x3wPacked> xin;
     bool xin_ready = false;  // packed by an earlier run (g_conv_share_input)
-    if (!direct && g_conv_share_input && g_conv_shared_input && g_conv_shared_input->shape == xshape) {
+    if (!direct && !bn && g_conv_share_input && g_conv_shared_input && g_conv_shared_input->shape == xshape) {
       xin = g_conv_shared_input;
       xin_ready = true;
-    } else if (!direct && !multi) {
+    } else if (!direct && !multi && !bn) {
       xin = acquire_packed(static_cast<size_t>(p.groups) * in_group);
       if (g_conv_share_input) g_conv_shared_input = xin;
     }
@@ -3732,10 +3832,18 @@ struct XdnaConv3x3wRuntime {
       g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
       g_conv3x3w_multi_runs.fetch_add(1, std::memory_order_relaxed);
     }
+    if (bn) {
+      ScopedMappedCpu flush_phase("npu_conv3x3w.direct_flush");
+      flush_for_npu_read(*bn->g->npu, "conv3x3w BatchNorm gradient");
+      flush_for_npu_read(*bn->x->npu, "conv3x3w BatchNorm input");
+      g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
+      g_conv_bn_dx_runs.fetch_add(1, std::memory_order_relaxed);
+    }
     auto x_sub = [&](const Conv3x3wPiece& pc) {
       // Multi-source: the patched stream addresses every source from the
       // first one's BO.
       if (multi) return multi->srcs[0].rows->npu->bo;
+      if (bn) return bn->g->npu->bo;  // the stream is patched to both
       if (!direct) return xin->sub(pc.g0 * in_group, pc.ng * in_group);
       const size_t row_bytes = static_cast<size_t>(p.in_rs) * 2;
       return direct->npu->sub(direct_row0 + pc.g0 * kGroupOutRows * row_bytes,
@@ -3789,7 +3897,7 @@ struct XdnaConv3x3wRuntime {
       }
     };
     auto pack_piece = [&](const Conv3x3wPiece& pc) {
-      if (direct || multi || xin_ready) return;
+      if (direct || multi || bn || xin_ready) return;
       ScopedMappedCpu pack_phase("npu_conv3x3w.pack");
       struct Acc { double& d; double t; decltype(now_ms)& f; ~Acc() { d += f() - t; } } acc{trace_pack_ms, now_ms(), now_ms};
       xdna_conv3x3w_pack_segments_bf16(
@@ -3826,6 +3934,10 @@ struct XdnaConv3x3wRuntime {
             write_prologue_object(b + i * b_copy + static_cast<size_t>(c) * 10 * kProObj, seg,
                                   c0, channels, p.wp, p.h, m_total, g0 * kGroupOutRows);
           }
+          for (int64_t c = 0; bn && c < p.chunks; ++c) {
+            write_bn_object(b + i * b_copy + static_cast<size_t>(c) * 5 * kProObj, *bn, c * 32, p.wp, p.h,
+                            m_total, g0 * kGroupOutRows);
+          }
           for (int hf = 0; epi && hf < 2; ++hf) {
             write_prologue_object(b + i * b_copy + b_copy - kProObj + hf * 4096, &epi->seg,
                                   nb * kN + hf * kKStep, p.cout, p.wp, p.h, m_total, g0 * kGroupOutRows);
@@ -3834,7 +3946,7 @@ struct XdnaConv3x3wRuntime {
       };
       if (hit) {
         ScopedMappedCpu hit_phase("npu_conv3x3w.weights_hit");
-        if (p.prologue || epi) {
+        if (p.prologue || epi || bn) {
           write_prologue();
           TORCH_CHECK(shim_bo_sync_to_device(slot.bo) == 0,
                       "failed to sync conv3x3w weights: ", shim_last_error());
@@ -3883,6 +3995,9 @@ struct XdnaConv3x3wRuntime {
         xdna_conv3x3w_pack_weights_plan_bfp16(
             wp, static_cast<uint8_t*>(slot.ptr), int(p.cout), int(p.cin), int(c0.size()),
             c0.data(), tap.data(), int(nb));
+      } else if (bn) {
+        xdna_conv3x3w_pack_weights_dx_k32_bfp16(wp, static_cast<uint8_t*>(slot.ptr), int(p.cin),
+                                                int(p.cout), int(nb));
       } else if (for_dx) {
         xdna_conv3x3w_pack_weights_dx_bfp16(
             wp, static_cast<uint8_t*>(slot.ptr),
@@ -3901,7 +4016,7 @@ struct XdnaConv3x3wRuntime {
                        9 * kProObj);
         }
       }
-      if (p.prologue || epi) {
+      if (p.prologue || epi || bn) {
         auto* b = static_cast<uint8_t*>(slot.ptr);
         for (size_t i = 1; i < b_copies; ++i) std::memcpy(b + i * b_copy, b, b_copy);
         write_prologue();
@@ -3938,7 +4053,11 @@ struct XdnaConv3x3wRuntime {
       ShimBo* c_bo = raw->sub(slot_of(t.nb) + pc.g0 * out_group, pc.ng * out_group);
       // Xe and S are unused without the epilogue (any buffer will do).
       ShimBo* data[5] = {x_sub(pc), b_bo, c_bo, epi ? xe_sub(t) : c_bo, epi ? s_sub(t) : c_bo};
-      ShimBo* instr = multi ? patched_instr(*pc.stream, data[0], pc.g0, *multi) : pc.stream->instr;
+      ShimBo* instr = multi ? patched_instr(*pc.stream, data[0], pc.g0, *multi)
+          : bn ? patched_instr(*pc.stream, data[0], pc.g0,
+                               std::vector<std::pair<const XdnaConvRows*, int64_t>>{{bn->g.get(), 0},
+                                                                                    {bn->x.get(), 0}})
+          : pc.stream->instr;
       run.r = shim_run_kernel_start(kernel, 3, instr, pc.stream->instr_words, data, 5);
       TORCH_CHECK(run.r, "conv3x3w dispatch failed: ", shim_last_error());
     };
@@ -4172,9 +4291,10 @@ struct XdnaConv3x3wRuntime {
       Conv3x3wStream& s,
       std::shared_ptr<Conv3x3wPacked>* keep_dy = nullptr,
       Conv3x3wEpilogue* epi = nullptr,
-      const std::shared_ptr<XdnaConvRows>* direct_dy = nullptr) {
+      const std::shared_ptr<XdnaConvRows>* direct_dy = nullptr,
+      const PendingBnGrad* bn_dy = nullptr) {
     return run(grad_output, weight, true, std::nullopt, p, s, "npu_conv3x3w.dx.run", keep_dy, epi,
-               direct_dy);
+               direct_dy, nullptr, bn_dy);
   }
 };
 
@@ -4202,6 +4322,7 @@ struct Conv3x3wDwJob {
   std::shared_ptr<Conv3x3wPacked> x_buf, d_buf;
   std::shared_ptr<XdnaConvRows> x_rows, d_rows;
   std::shared_ptr<Conv3x3wMatRows> x_mat;  // x_rows came from it: wait before reading
+  std::shared_ptr<PendingBnGrad> bn;  // P6: dY pending, d_rows = bn->g
 };
 
 struct Conv3x3wDwPlan {
@@ -4209,6 +4330,9 @@ struct Conv3x3wDwPlan {
   int64_t strips = 1, strip_out = 0, grid_w = 0;
   int64_t groups = 0, wp = 0, chunks = 0, cochunks = 0;
   int64_t x_rs = 0, d_rs = 0;  // > 0: that operand is read directly from rows
+  // P6: > 0, dY is a pending BatchNorm gradient (d_rs: row stride of g, bn_rs:
+  // of x), applied while dY is converted (conv3x3w_dw --bn-rs).
+  int64_t bn_rs = 0;
   // Stride 2: the dW of the stride-1 conv the forward ran (X = the input's four
   // 2x2 phases, cin = 4 real_cin, h and w the output size).  Only the taps each
   // phase meets are real weights; compute() picks them out.  A pass covers one
@@ -4238,6 +4362,8 @@ struct XdnaConv3x3wDwRuntime {
   std::mutex mutex;
   ShimKernel* kernel = nullptr;
   std::map<std::string, std::pair<ShimBo*, size_t>> streams;  // instr, words
+  // P6: --bn-rs streams' words and their patched instruction buffers.
+  std::map<std::string, std::pair<std::vector<uint32_t>, ShimBo*>> bn_streams;
   ShimBo* c = nullptr;
   void* c_ptr = nullptr;
 
@@ -4305,18 +4431,26 @@ struct XdnaConv3x3wDwRuntime {
     } else if (auto m = p.stride2 ? nullptr : mat_rows_of(input, false)) {
       p.x_rs = m->rows->row_stride;  // P1: the forward's materialized rows
     }
-    if (auto r = conv_direct_input(grad_output)) p.d_rs = r->row_stride;
+    // TODO: stride 2 and tiled (strips > 1) dYs: no --bn-rs stream covers
+    // them, so such a dW makes the CPU write the BatchNorm gradient first.
+    if (auto bn = p.stride2 || p.strips != 1 ? nullptr : pending_bn_of(grad_output)) {
+      p.d_rs = bn->g->row_stride;
+      p.bn_rs = bn->x->row_stride;
+    } else if (auto r = pending_bn_of(grad_output) ? nullptr : conv_direct_input(grad_output)) {
+      p.d_rs = r->row_stride;
+    }
     const std::string direct_key = (p.x_rs ? "_xr" + std::to_string(p.x_rs) : "") +
         (p.d_rs ? "_dr" + std::to_string(p.d_rs) : "");
     const std::string direct_args = (p.x_rs ? " --x-rs " + std::to_string(p.x_rs) : "") +
-        (p.d_rs ? " --d-rs " + std::to_string(p.d_rs) : "");
+        (p.d_rs ? " --d-rs " + std::to_string(p.d_rs) : "") +
+        (p.bn_rs ? " --bn-rs " + std::to_string(p.bn_rs) : "");
     // A stride-2 pass covers one real chunk (all phases), else two chunks.
     const int64_t ci_passes = p.stride2 ? p.chunks / 4 : ceil_div(p.chunks, 2);
     for (int64_t ci = 0; ci < ci_passes; ++ci) {
       for (int64_t co = 0; co < ceil_div(p.cochunks, 2); ++co) {
         p.passes.emplace_back(
             base + "_p" + std::to_string(ci) + "_q" + std::to_string(co) + direct_key +
-                (p.stride2 ? "_s" : ""),
+                (p.stride2 ? "_s" : "") + (p.bn_rs ? "_bn" + std::to_string(p.bn_rs) : ""),
             "--groups " + std::to_string(p.groups) + " --wp " + std::to_string(p.wp) +
                 " --chunks " + std::to_string(p.chunks) + " --cochunks " +
                 std::to_string(p.cochunks) + " --ci-pass " + std::to_string(ci) +
@@ -4367,7 +4501,14 @@ struct XdnaConv3x3wDwRuntime {
     if (p.x_rs) job.x_rows = conv_direct_input(input);
     if (p.x_rs && !job.x_rows && (job.x_mat = mat_rows_of(input, true))) job.x_rows = job.x_mat->rows;
     const bool x_phases = p.stride2;
-    if (p.d_rs) job.d_rows = conv_direct_input(grad_output);
+    if (p.bn_rs) {
+      // Snapshotted when the dW was planned: a CPU reader may have written
+      // the gradient since.
+      if (!job.bn) job.bn = pending_bn_of(grad_output);
+      if (job.bn) job.d_rows = job.bn->g;
+    } else if (p.d_rs) {
+      job.d_rows = conv_direct_input(grad_output);
+    }
     TORCH_CHECK(bool(job.x_rows) == bool(p.x_rs) && bool(job.d_rows) == bool(p.d_rs),
                 "XDNA conv3x3w_dw: direct operands changed after planning");
     xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
@@ -4415,7 +4556,23 @@ struct XdnaConv3x3wDwRuntime {
     std::lock_guard<std::mutex> guard(mutex);
     if (job.x_mat) job.x_mat->wait();
     ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
-    ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
+    ShimBo* d_bo = job.bn ? nullptr : operand_bo(p, job.d_buf, job.d_rows);
+    // P6: the stream reads g (region 0 of its dY argument), x (region 1) and
+    // per core row its 32 channels' coefficients (region 2, 4096 bytes).
+    std::shared_ptr<Conv3x3wPacked> bn_params;
+    if (job.bn) {
+      flush_for_npu_read(*job.bn->g->npu, "conv3x3w_dw BatchNorm gradient");
+      flush_for_npu_read(*job.bn->x->npu, "conv3x3w_dw BatchNorm input");
+      d_bo = job.bn->g->npu->bo;
+      bn_params = acquire_packed(static_cast<size_t>(ceil_div(p.cochunks, 2) * kRows * 4096));
+      for (int64_t co = 0; co < ceil_div(p.cochunks, 2); ++co)
+        for (int64_t row = 0; row < kRows; ++row)
+          write_dw_bn_object(static_cast<uint8_t*>(bn_params->ptr) + (co * kRows + row) * 4096, *job.bn,
+                             co * 128 + row * 32, p);
+      TORCH_CHECK(shim_bo_sync_to_device(bn_params->bo) == 0,
+                  "failed to sync conv3x3w_dw BatchNorm parameters: ", shim_last_error());
+      g_conv_bn_dw_runs.fetch_add(1, std::memory_order_relaxed);
+    }
     // Stride 2: dW' of the phase conv first, then its real taps.
     std::vector<uint16_t> phase_dw(p.stride2 ? size_t(p.cout * p.cin * 9) : 0);
     uint16_t* const gw_out = gw;
@@ -4432,12 +4589,29 @@ struct XdnaConv3x3wDwRuntime {
                         shim_bo_sync_to_device(instr) == 0,
                     "failed to upload conv3x3w_dw stream: ", shim_last_error());
         it = streams.emplace(key, std::make_pair(instr, blob.size() / 4)).first;
+        if (job.bn) {
+          std::vector<uint32_t> words(blob.size() / 4);
+          std::memcpy(words.data(), blob.data(), words.size() * 4);
+          bn_streams[key] = {std::move(words), nullptr};
+        }
+      }
+      ShimBo* instr = it->second.first;
+      if (job.bn) {
+        auto& [words, patched] = bn_streams.at(key);
+        auto w = words;
+        patch_bn_regions(w, d_bo, *job.bn, bn_params->bo,
+                         static_cast<uint64_t>(static_cast<int64_t>(i) % ceil_div(p.cochunks, 2)) * kRows * 4096);
+        if (!patched) patched = shim_bo_alloc(xdna_device(), kernel, w.size() * 4, 1, shim_kernel_group_id(kernel, 1));
+        TORCH_CHECK(patched && shim_bo_write(patched, w.data(), w.size() * 4, 0) == 0 &&
+                        shim_bo_sync_to_device(patched) == 0,
+                    "failed to upload a patched conv3x3w_dw stream: ", shim_last_error());
+        instr = patched;
       }
       {
         ScopedMappedCpu run_phase("npu_conv3x3w.dw.run");
         const auto t0 = std::chrono::steady_clock::now();
         ShimBo* data[3] = {x_bo, d_bo, c};
-        TORCH_CHECK(shim_run_kernel(kernel, 3, it->second.first, it->second.second, data, 3) == 0,
+        TORCH_CHECK(shim_run_kernel(kernel, 3, instr, it->second.second, data, 3) == 0,
                     "conv3x3w_dw dispatch failed: ", shim_last_error());
         TORCH_CHECK(shim_bo_sync_from_device(c) == 0,
                     "failed to sync conv3x3w_dw output: ", shim_last_error());
@@ -4485,6 +4659,58 @@ struct XdnaConv3x3wDwRuntime {
       }
     }
     if (p.stride2) stride2_taps(gw_out, gw, p);
+  }
+
+  // P6: the coefficients of dY channels [c0, c0 + 32) and the grid as one
+  // core's D object (conv3x3w_dw load_bn_params): bf16 A_hi, A_lo, B_hi,
+  // B_lo [32] each, fp32 C [32], then int32 {wp, (H+2)*wp, m_total, wp + 1
+  // (first output pixel)}.  Written in the inverse of the core's receive
+  // transpose (64 rows x 4 blocks x 8), so the core finds the words contiguous.
+  static void write_dw_bn_object(uint8_t* o, const PendingBnGrad& bn, int64_t c0, const Conv3x3wDwPlan& p) {
+    uint16_t core[2048] = {};
+    auto* cf = reinterpret_cast<float*>(core + 128);
+    for (int c = 0; c < 32; ++c) {
+      const auto l = bn_linear(bn, c0 + c);
+      core[c] = l.a[0];
+      core[32 + c] = l.a[1];
+      core[64 + c] = l.b[0];
+      core[96 + c] = l.b[1];
+      cf[c] = l.c;
+    }
+    const int32_t hdr[4] = {int32_t(p.wp), int32_t((p.h + 2) * p.wp), int32_t(p.batch * (p.h + 2) * p.wp),
+                            int32_t(p.wp + 1)};
+    std::memcpy(core + 192, hdr, sizeof hdr);
+    auto* out = reinterpret_cast<uint16_t*>(o);
+    for (int r = 0; r < 64; ++r)
+      for (int j = 0; j < 4; ++j)
+        for (int t = 0; t < 8; ++t) out[(r * 4 + j) * 8 + t] = core[(j * 64 + r) * 8 + t];
+  }
+
+  // P6: a --bn-rs stream's dY address patches (argument 1) from regions 0, 1
+  // and 2 (conv3x3w_dw REGION) to g's rows, x's rows (padded row 0) and the
+  // coefficient objects at params_off of params, relative to d_arg.
+  static void patch_bn_regions(std::vector<uint32_t>& w, ShimBo* d_arg, const PendingBnGrad& bn,
+                               ShimBo* params, uint64_t params_off) {
+    constexpr uint64_t kRegionBytes = uint64_t(1) << 28;
+    auto row0 = [](const XdnaConvRows& r) {
+      return uint64_t(r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr)) * 2;
+    };
+    const uint64_t targets[3] = {shim_bo_address(bn.g->npu->bo) + row0(*bn.g),
+                                 shim_bo_address(bn.x->npu->bo) + row0(*bn.x),
+                                 shim_bo_address(params) + params_off};
+    const uint64_t base = shim_bo_address(d_arg);
+    for (size_t i = 0; i + 11 < w.size(); ++i) {
+      if ((w[i] & 0xFF) != 0x81 || w[i + 1] != 48) continue;
+      if (w[i + 8] == 1) {
+        const uint64_t old = uint64_t(w[i + 10]) | (uint64_t(w[i + 11]) << 32);
+        const size_t j = static_cast<size_t>(old / kRegionBytes);
+        TORCH_CHECK(j < 3, "XDNA conv3x3w_dw: address patch outside the BatchNorm regions");
+        const uint64_t v = targets[j] + (old - j * kRegionBytes) - base;
+        w[i + 10] = static_cast<uint32_t>(v);
+        w[i + 11] = static_cast<uint32_t>(v >> 32);
+      }
+      i += 11;
+    }
   }
 
   // w[co][ci][dy][dx] is the phase conv's weight at the one (phase, tap)
@@ -5162,6 +5388,29 @@ std::optional<RowsOperand> rows_operand(const at::Tensor& t, bool allow_slice = 
   return RowsOperand{std::move(rows), seg, value};
 }
 
+std::shared_ptr<PendingBnGrad> pending_bn_of(const at::Tensor& t) {
+  if (!t.defined() || t.device().type() != kXdnaType || t.scalar_type() != at::ScalarType::BFloat16 ||
+      t.dim() != 4 || !t.is_contiguous()) {
+    return nullptr;
+  }
+  // Peek: virtual_value_of would run the pending host write.
+  auto value = virtual_value_peek(t);
+  if (!value || !value->pending_bn || t.sizes() != c10::IntArrayRef(value->sizes) ||
+      t.storage_offset() != value->storage_offset) {
+    return nullptr;
+  }
+  return value->pending_bn;
+}
+
+// P6: rows a fused BatchNorm backward consumer (conv3x3w / conv3x3w_dw
+// --bn-rs) reads in place: NPU rows with buffer row q = padded grid row q,
+// one strip, one 128-channel row.  Their padding rows may hold anything (a
+// conv's border outputs): the consumers mask every padding row.
+bool bn_consumer_rows(const XdnaConvRows& r) {
+  if (!r.npu || r.strips != 1 || r.margin != r.wp + 1 || r.row_stride != 128) return false;
+  return (r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr)) % 2 == 0;
+}
+
 std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x) {
   if (!conv_direct_input_enabled() || !conv_rows_enabled()) return nullptr;
   auto op = rows_operand(x);
@@ -5739,6 +5988,9 @@ at::Tensor new_rows_tensor(at::IntArrayRef sizes, const XdnaConvRows& grid, uint
         at::empty({grid.rows * C}, at::TensorOptions().dtype(at::kBFloat16)));
     *base = static_cast<uint16_t*>(storage->data_ptr());
     rows->buffer = std::move(storage);
+    // This storage is not the NPU buffer copied with the source geometry.
+    rows->npu = nullptr;
+    rows->margin = 0;
   }
   rows->base = *base;
   auto out = empty_memory_format(
@@ -5767,6 +6019,7 @@ bool conv_epilogue_enabled() {
 struct PendingConvDx {
   at::Tensor dy, weight;
   std::shared_ptr<XdnaConvRows> dy_rows, x;
+  std::shared_ptr<PendingBnGrad> bn;  // P6: dY pending (plan.bn_rs), dy_rows null
   Conv3x3wPlan plan, epi_plan;
   Conv3x3wStream* stream = nullptr;
   Conv3x3wStream* epi_stream = nullptr;
@@ -5796,8 +6049,9 @@ at::Tensor defer_dx_for_epilogue(const at::Tensor& dy, const at::Tensor& input, 
       xr.rows != m_total) {
     return {};
   }
-  auto dy_rows = conv_direct_input(dy);
-  if (!dy_rows || dy_rows->row_stride != p.in_rs) return {};
+  auto bn = p.bn_rs ? pending_bn_of(dy) : nullptr;
+  auto dy_rows = p.bn_rs ? nullptr : conv_direct_input(dy);
+  if (p.bn_rs ? !bn : (!dy_rows || dy_rows->row_stride != p.in_rs)) return {};
   auto& w3 = conv3x3w_runtime_slot();
   auto pend = std::make_shared<PendingConvDx>();
   pend->epi_plan = p;
@@ -5808,6 +6062,7 @@ at::Tensor defer_dx_for_epilogue(const at::Tensor& dy, const at::Tensor& input, 
   pend->dy = dy;
   pend->weight = weight;
   pend->dy_rows = std::move(dy_rows);
+  pend->bn = std::move(bn);
   pend->x = op->rows;
   pend->plan = p;
   pend->stream = s;
@@ -5820,7 +6075,7 @@ at::Tensor defer_dx_for_epilogue(const at::Tensor& dy, const at::Tensor& input, 
   // epilogue served the only reader and gi is freed.
   auto job = std::make_shared<DeferredHostJob>([pend, value]() {
     auto out = conv3x3w_runtime_slot()->input_grad(pend->dy, pend->weight, pend->plan, *pend->stream,
-                                                   nullptr, nullptr, &pend->dy_rows);
+                                                   nullptr, nullptr, &pend->dy_rows, pend->bn.get());
     auto ov = virtual_value_peek(out);
     TORCH_CHECK(ov && ov->rows, "XDNA: deferred dX returned no rows");
     value->rows = ov->rows;
@@ -5849,7 +6104,7 @@ at::Tensor act_backward_by_epilogue(const at::Tensor& grad, const at::Tensor& se
   e.seg.act = mode == 1 ? XdnaAct::Leaky : XdnaAct::Relu;
   e.seg.slope = mode == 1 ? slope : 0.f;
   auto out = conv3x3w_runtime_slot()->input_grad(pend->dy, pend->weight, pend->epi_plan, *pend->epi_stream,
-                                                 nullptr, &e, &pend->dy_rows);
+                                                 nullptr, &e, &pend->dy_rows, pend->bn.get());
   auto stats = std::make_shared<XdnaChannelStats>();
   stats->grad_sum = std::move(e.grad_sum);
   stats->grad_dot = std::move(e.grad_dot);
@@ -7557,6 +7812,65 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> rows_batch_norm_ba
   const auto invstd = floats(*save_invstd);
   const auto w = defined(weight) ? floats(*weight) : std::vector<float>();
   std::vector<float> dgamma(C), dbeta(C);
+  const auto dtype = defined(weight) ? weight->scalar_type()
+                                     : batch_norm_param_dtype(input, std::nullopt, save_mean);
+  auto param_grad = [&](bool wanted, std::vector<float>& v) -> at::Tensor {
+    if (!wanted) return {};
+    auto t = xdna_empty_like_shape({c10::SymInt(C)}, dtype);
+    cpu_alias(t).copy_(at::from_blob(v.data(), {C}, at::kFloat));
+    mark_host_dirty(t);
+    return t;
+  };
+  // P6: with the epilogue's sums, nothing here reads g or x.  The input
+  // gradient stays pending for the next dX and dW, which apply it on the NPU.
+  // TODO: C <= 64 and C > 128: the stage 9 epilogue covers neither, so their
+  // gradient is written below.
+  if (pre && output_mask[0] && C % 64 == 0 && C <= 128 && input.is_contiguous() &&
+      bn_consumer_rows(*g->rows) && bn_consumer_rows(*x->rows)) {
+    auto bn = std::make_shared<PendingBnGrad>();
+    bn->g = g->rows;
+    bn->x = x->rows;
+    bn->mean = mean;
+    bn->k.resize(C);
+    bn->grad_mean.resize(C);
+    bn->scale.resize(C);
+    std::vector<double> dotp(C);
+    for (int64_t c = 0; c < C; ++c) dotp[c] = gs->grad_dot[c] - double(mean[c]) * gs->grad_sum[c];
+    xdna_bn_backward_coeffs(int(C), double(input.size(0)) * input.size(2) * input.size(3), gs->grad_sum.data(),
+                            dotp.data(), invstd.data(), bn->k.data(), bn->grad_mean.data(), dgamma.data(),
+                            dbeta.data());
+    for (int64_t c = 0; c < C; ++c) bn->scale[c] = invstd[c] * (w.empty() ? 1.f : w[c]);
+    at::Tensor gi = empty_memory_format(input.sym_sizes(), at::ScalarType::BFloat16, at::Layout::Strided,
+                                        c10::Device(kXdnaType, 0), false, at::MemoryFormat::Contiguous);
+    auto value = std::make_shared<XdnaVirtualValue>();
+    value->pending_bn = bn;
+    set_virtual_value(gi, value);
+    // Any other reader: the CPU kernel from the same sums, as without P6.
+    std::vector<int64_t> sizes(input.sizes().begin(), input.sizes().end());
+    auto job = std::make_shared<DeferredHostJob>(
+        [value, sizes, invstd, w, sum = gs->grad_sum, dot = gs->grad_dot]() {
+          ScopedMappedCpu phase("aten::native_batch_norm_backward.pending_write");
+          const auto bn = value->pending_bn;
+          uint16_t* base = nullptr;
+          auto out = new_rows_tensor(sizes, *bn->x, &base);
+          auto rows = virtual_value_peek(out)->rows;
+          const XdnaRowsGeom geom{int(sizes[0]), int(sizes[1]), int(sizes[2]), int(sizes[3]), int(bn->x->strips),
+                                  int(bn->x->strip_out), int(bn->x->wp)};
+          const auto rg = rows_ref(*bn->g), rx = rows_ref(*bn->x), ro = rows_ref(*rows);
+          xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
+          xdna_rows_bn_backward_bf16(&geom, &rg, &rx, &ro, bn->mean.data(), invstd.data(), opt_data(w), nullptr,
+                                     nullptr, sum.data(), dot.data());
+          value->rows = std::move(rows);
+          value->pending_bn.reset();
+          g_bn_pending_written.fetch_add(1, std::memory_order_relaxed);
+        });
+    job->ends_dw_epoch = false;
+    set_pending_host_write(gi, job);
+    allocation_from_tensor(gi)->pending_value.store(true, std::memory_order_release);
+    g_lazy_consumed.fetch_add(2, std::memory_order_relaxed);
+    g_bn_pending_created.fetch_add(1, std::memory_order_relaxed);
+    return std::make_tuple(gi, param_grad(output_mask[1], dgamma), param_grad(output_mask[2], dbeta));
+  }
   at::Tensor gi;
   uint16_t* gi_base = nullptr;
   if (output_mask[0]) gi = new_rows_tensor(input.sizes(), *x->rows, &gi_base);
@@ -7568,15 +7882,6 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> rows_batch_norm_ba
                              invstd.data(), opt_data(w), dgamma.data(), dbeta.data(),
                              pre ? gs->grad_sum.data() : nullptr, pre ? gs->grad_dot.data() : nullptr);
   g_lazy_consumed.fetch_add(2, std::memory_order_relaxed);
-  const auto dtype = defined(weight) ? weight->scalar_type()
-                                     : batch_norm_param_dtype(input, std::nullopt, save_mean);
-  auto param_grad = [&](bool wanted, std::vector<float>& v) -> at::Tensor {
-    if (!wanted) return {};
-    auto t = xdna_empty_like_shape({c10::SymInt(C)}, dtype);
-    cpu_alias(t).copy_(at::from_blob(v.data(), {C}, at::kFloat));
-    mark_host_dirty(t);
-    return t;
-  };
   return std::make_tuple(gi, param_grad(output_mask[1], dgamma), param_grad(output_mask[2], dbeta));
 }
 
@@ -8277,6 +8582,7 @@ convolution_backward_overrideable_xdna(
     // below: a cycle); gw's deleter also waits on it.  d_buf is filled in by the
     // dX run.
     w3_dw_job = std::make_shared<Conv3x3wDwJob>();
+    if (w3_dw_plan->bn_rs) w3_dw_job->bn = pending_bn_of(grad_output);
     if (!w3_dw_plan->x_rs) w3_dw_job->x_buf = take_packed(input, w3_dw_plan->chunks);
     cpu_mask[1] = false;
   } else if (overlap_cpu_dw && have_npu_dx && output_mask[1]) {
@@ -8397,7 +8703,8 @@ convolution_backward_overrideable_xdna(
   }
   // The CPU dW overlap above makes dY host-current, which can drop the rows
   // the dX plan reads directly: plan again (packed input), or the CPU takes it.
-  if (w3_dx && w3_dx_plan->in_rs && !conv_direct_input(grad_output)) {
+  if (w3_dx && w3_dx_plan->in_rs &&
+      !(w3_dx_plan->bn_rs ? bool(pending_bn_of(grad_output)) : bool(conv_direct_input(grad_output)))) {
     struct Choice { ~Choice() { g_conv_choice = 0; } } choice_reset;
     g_conv_choice = dx_choice;
     w3_dx_plan = w3_slot->plan(grad_output, weight, true, stride, padding, dilation, transposed,
@@ -10579,6 +10886,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["conv3x3w_materialize_runs"] = pybind11::int_(g_conv3x3w_materialize_runs.load());
     out["conv3x3w_multi_runs"] = pybind11::int_(g_conv3x3w_multi_runs.load());
     out["conv_epilogue_runs"] = pybind11::int_(g_conv_epilogue_runs.load());
+    out["bn_pending_created"] = pybind11::int_(g_bn_pending_created.load());
+    out["bn_pending_written"] = pybind11::int_(g_bn_pending_written.load());
+    out["conv_bn_dx_runs"] = pybind11::int_(g_conv_bn_dx_runs.load());
+    out["conv_bn_dw_runs"] = pybind11::int_(g_conv_bn_dw_runs.load());
     out["lazy_materialized"] = pybind11::int_(g_lazy_materialized.load());
     out["bn_stats_reused"] = pybind11::int_(g_bn_stats_reused.load());
     // Lazy graph (XDNA_LAZY_GRAPH=1): ops recorded, run, never needed; runs

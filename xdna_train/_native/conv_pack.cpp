@@ -890,6 +890,51 @@ extern "C" void xdna_conv3x3w_pack_weights_dx_bfp16(
   }
 }
 
+extern "C" void xdna_conv3x3w_pack_weights_dx_k32_bfp16(const uint16_t* w, uint8_t* dst, int Cout_fwd,
+                                                        int Cin_fwd, int n_block) {
+  const int Cin = Cout_fwd, Cout = Cin_fwd;
+  constexpr int kHalf = 32 * kN / 8 * 9;  // one 32-row K block: 4608 bytes
+  const int chunks = (Cin + 31) / 32;
+#pragma omp parallel for num_threads(g_pack_threads) collapse(3) schedule(static)
+  for (int chunk = 0; chunk < chunks; ++chunk) {
+    for (int tap = 0; tap < 9; ++tap) {
+      for (int n16 = 0; n16 < kN / 16; ++n16) {
+        // Tap t sits in half t + 1 of the chunk's ten halves (half 0: BN).
+        uint8_t* out = dst + std::size_t(chunk * 10 + tap + 1) * kHalf + std::size_t(n16) * 4 * 2 * 8 * 9;
+        for (int k8 = 0; k8 < 4; ++k8) {
+          for (int two = 0; two < 2; ++two) {
+            for (int nl = 0; nl < 8; ++nl) {
+              const int n = kN * n_block + n16 * 16 + two * 8 + nl;
+              uint32_t u[8];
+              int mx = 0;
+              for (int kl = 0; kl < 8; ++kl) {
+                const int c = chunk * 32 + k8 * 8 + kl;
+                uint32_t bits = 0;
+                if (c < Cin && n < Cout)
+                  bits = uint32_t(w[(std::size_t(c) * Cin_fwd + n) * 9 + (8 - tap)]) << 16;
+                u[kl] = bits;
+                const int e = int((bits >> 23) & 0xFF);
+                if (e > mx) mx = e;
+              }
+              const uint64_t sb = uint64_t(1023 + 133 - mx) << 52;
+              double scale;
+              std::memcpy(&scale, &sb, sizeof(scale));
+              *out++ = uint8_t(mx);
+              for (int kl = 0; kl < 8; ++kl) {
+                float f;
+                std::memcpy(&f, &u[kl], sizeof(f));
+                double q = __builtin_nearbyint(double(f) * scale);
+                q = q < -128.0 ? -128.0 : (q > 127.0 ? 127.0 : q);
+                *out++ = uint8_t(int8_t(int(q)));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 // ---- conv3x3w group-range variants ----
 
 extern "C" {
@@ -1320,6 +1365,18 @@ void xdna_rows_act_backward_bf16(
   });
 }
 
+void xdna_bn_backward_coeffs(int C, double n, const double* sum, const double* dotp,
+                             const float* invstd, float* k, float* grad_mean, float* dgamma,
+                             float* dbeta) {
+  for (int c = 0; c < C; ++c) {
+    const float fs = float(sum[c]), fd = float(dotp[c]);
+    k[c] = float(fd * invstd[c] * invstd[c] / float(n));
+    grad_mean[c] = float(fs / float(n));
+    if (dgamma) dgamma[c] = fd * invstd[c];
+    if (dbeta) dbeta[c] = fs;
+  }
+}
+
 void xdna_rows_bn_backward_bf16(
     const XdnaRowsGeom* g, const XdnaRowsRef* dy, const XdnaRowsRef* x, const XdnaRowsRef* dx,
     const float* mean, const float* invstd, const float* w, float* dgamma, float* dbeta,
@@ -1360,15 +1417,9 @@ void xdna_rows_bn_backward_bf16(
       dotp[c] += ld[c];
     }
   }
-  const double n = double(g->B) * g->H * g->W;
   std::vector<float> k(C), grad_mean(C), ones(C, 1.0f);
-  for (int c = 0; c < C; ++c) {
-    const float fs = float(sum[c]), fd = float(dotp[c]);
-    k[c] = float(fd * invstd[c] * invstd[c] / float(n));
-    grad_mean[c] = float(fs / float(n));
-    if (dgamma) dgamma[c] = fd * invstd[c];
-    if (dbeta) dbeta[c] = fs;
-  }
+  xdna_bn_backward_coeffs(C, double(g->B) * g->H * g->W, sum.data(), dotp.data(), invstd, k.data(),
+                          grad_mean.data(), dgamma, dbeta);
   if (!dx->p) return;
   const float* wv = w ? w : ones.data();
   for_valid_rows(*g, [&](long row, int, int, int, int cols) {

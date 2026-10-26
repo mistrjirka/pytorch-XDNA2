@@ -19,6 +19,7 @@ I = ctypes.c_int
 lib.xdna_conv3x3w_pack_input_bf16.argtypes = [P, P, I, I, I, I, I]
 lib.xdna_conv3x3w_pack_weights_bfp16.argtypes = [P, P, I, I, I, I]
 lib.xdna_conv3x3w_pack_weights_dx_bfp16.argtypes = [P, P, I, I, I, I]
+lib.xdna_conv3x3w_pack_weights_dx_k32_bfp16.argtypes = [P, P, I, I, I]
 lib.xdna_conv3x3w_unpack_output_bf16.argtypes = [P, P, I, I, I, I, I, I]
 lib.xdna_conv3x3w_pack_input_range_bf16.argtypes = [P, P, I, I, I, I, I, I, I]
 lib.xdna_conv3x3w_unpack_output_range_bf16.argtypes = [P, P, I, I, I, I, I, I, I, I]
@@ -89,6 +90,26 @@ def case(B, C, H, W, Cout):
         ms = max(ms, timed(f, 5))
         ok &= np.array_equal(out, expect)
     report("weightdx", bool(ok), ms)
+
+    # K32 BN dX weights (conv3x3w --bn-rs): per 32-channel chunk the BN
+    # parameter half (left to the caller, zero here), then 9 32-row taps.
+    ok = True
+    ms = 0
+    for nb in range(-(-C // 128)):
+        parts = []
+        for q in range(-(-Cout // 32)):
+            parts.append(np.zeros(4608, np.uint8))
+            for t in range(9):
+                m = np.zeros((32, 128), np.float32)
+                blk = wdx[nb * 128:(nb + 1) * 128, q * 32:(q + 1) * 32, t // 3, t % 3]
+                m[:blk.shape[1], :blk.shape[0]] = blk.T
+                parts.append(ref.bfp16_encode(ref.atb_shuffle(m, k=32)))
+        expect = np.concatenate(parts)
+        out = np.zeros(expect.shape, np.uint8)
+        f = lambda: lib.xdna_conv3x3w_pack_weights_dx_k32_bfp16(wb.ctypes.data, out.ctypes.data, Cout, C, nb)
+        ms = max(ms, timed(f, 5))
+        ok &= np.array_equal(out, expect)
+    report("wdx_k32", bool(ok), ms)
 
     # unpack
     c = rng.integers(0, 65536, (groups * ref.GROUP_OUT_ROWS, 128), dtype=np.uint16)

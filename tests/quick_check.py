@@ -103,11 +103,11 @@ def script(name):
 ok = training_matches_cpu()
 for name in ("run_view_safety.py", "run_gemm_safety.py", "run_tensor_semantics.py",
              "run_deferred_dw.py", "run_import_scope.py", "run_cpu_islands.py",
-             "run_conv3x3w_pack.py", "run_coherency_lifetime.py",
+             "run_conv3x3w_pack.py", "run_coherency_lifetime.py", "run_conv_rows_views.py",
              "run_set_storage_pending.py", "run_pending_writes.py",
              "run_cpu_island_higher_order.py",
              "run_set_storage_variants.py", "run_gru_dropout_grad.py",
-             "run_runtime_hygiene.py", "run_dw_floor.py", "run_autotune_builds.py", "run_autotune_drop.py", "run_autotune_placement.py", "run_conv_epilogue.py", "run_lazy_composite.py", "run_build_wait.py",
+             "run_runtime_hygiene.py", "run_dw_floor.py", "run_autotune_builds.py", "run_autotune_drop.py", "run_autotune_placement.py", "run_conv_epilogue.py", "run_bn_fused.py", "run_lazy_composite.py", "run_build_wait.py",
              "run_norm_backward.py", "run_loss_warnings.py",
              "run_async_dw.py", "run_regions.py", "run_regions_bn.py",
              "run_regions_contract.py", "run_lazy_pointwise.py", "run_lazy_graph.py", "run_conv_prologue.py", "run_conv_multi_source.py", "run_conv_measure.py", "run_conv1x1.py", "run_complex_views.py", "run_autocast.py", "run_avgpool3d.py", "run_cpu_sparse.py"):

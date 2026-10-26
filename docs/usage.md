@@ -302,6 +302,12 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
   gradient for the BatchNorm backward (no host pass); any other reader gets the plain input gradient. The
   mask uses the BatchNorm scale rounded to bf16, so the gradient is within one bf16 step of the host path.
   `XDNA_CONV_EPILOGUE=0` turns this off; `allocator_stats()["conv_epilogue_runs"]` counts its runs.
+- With those sums (from the NPU epilogue or the host activation backward), a training BatchNorm backward
+  reads no tensor: its input gradient stays unwritten. The next NPU dX and dW of a 3x3 conv apply it while
+  they read the gradient and the BatchNorm input (no host pass, no pack). Any other reader gets it written
+  once on the host. This needs 128-channel rows of a single-strip image, a dX with more than 64 output
+  channels and a stride-1 dW. `allocator_stats()` counts `bn_pending_created`, `bn_pending_written`,
+  `conv_bn_dx_runs` and `conv_bn_dw_runs`.
 - A perceptual loss over feature maps (`torch.cat` of flattened lazy features, then `-`, `+`, `*`, `** 2`
   on equally shaped 2-D tensors, then `.mean()` / `.sum()`) runs as one host pass over the conv rows, with
   nothing written. In its backward (the mean's gradient times `2 * (a - b)`), each feature's gradient is
@@ -322,6 +328,9 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
 - With measured placement (the default), each such conv shape also times this direct read against a
   host pack (which can hide behind the NPU) on a few calls and keeps the faster one.
   `XDNA_CONV3X3W_TRACE=1` prints the choice.
+- Channel slices of multi-block conv/dX outputs can feed the next conv prologue from their existing
+  buffer. The slice must fit one 128-channel output block. A whole multi-block tensor still needs
+  packing.
 - Writing the input of a lazy value without reading it first (e.g. an `out=` op on a BatchNorm output that a
   LeakyReLU already used) raises an error instead of returning stale data.
 - `xdna_train.allocator_stats()` counts `lazy_created`, `lazy_consumed` (applied by a consumer),
