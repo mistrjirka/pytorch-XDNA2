@@ -6026,8 +6026,29 @@ at::Tensor relu_xdna(const at::Tensor& self) {
 // the activation joins the record, so the tensor stays lazy.
 at::Tensor& relu__xdna(at::Tensor& self) {
   if (lazy_pointwise_enabled()) {
-    // Not on a conv output kept in rows: its record would read itself.
     auto value = consumable_value_of(self);
+    if (value && value->rows && value->composite == XdnaVirtualValue::Composite::None && lazy_layout_ok(self)) {
+      // A conv / add output kept in rows: its record cannot read itself, so
+      // the rows move to a new tensor and self becomes ReLU of it (a
+      // conv's prologue and the backward chain's mask then read the rows).
+      auto src = xdna_empty_like_layout(self);
+      if (src.is_contiguous() && src.sizes().equals(self.sizes())) {
+        auto rows_value = std::make_shared<XdnaVirtualValue>();
+        rows_value->rows = value->rows;
+        set_virtual_value(src, std::move(rows_value));
+        auto next = std::make_shared<XdnaVirtualValue>(*value);
+        next->rows = nullptr;
+        next->segments = {plain_segment(src)};
+        next->segments[0].act = XdnaAct::Relu;
+        auto* allocation = allocation_from_tensor(self);
+        {
+          std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+          allocation->virtual_value = std::move(next);
+        }
+        ++allocation->write_epoch;
+        return self;
+      }
+    }
     auto composed = value && !value->rows
         ? with_activation(value->segments, XdnaAct::Relu, 0.f) : std::nullopt;
     if (composed) {
@@ -9396,11 +9417,18 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
   };
   std::vector<int> stage_of(static_cast<size_t>(nn), -1);
   // The stage whose node made t whole as its output j (default 0).
+  // ... or the in-place activation stage that wrote it last.
   auto from = [&](int i, const Tensor* t, int j = 0) {
     if (!whole(t)) return -1;
+    const int pr = producer_of(i, t);
+    if (pr < 0) return -1;
     auto f = fresh.find(t->sid);
-    if (f == fresh.end() || f->second.second != j || producer_of(i, t) != f->second.first) return -1;
-    return stage_of[size_t(f->second.first)];
+    if (f != fresh.end() && f->second.first == pr && f->second.second == j) return stage_of[size_t(pr)];
+    const auto& pn = g[size_t(pr)];
+    if ((pn.op == "aten::relu_." || pn.op == "aten::leaky_relu_.") && T(pn, 0) && T(pn, 0)->sid == t->sid) {
+      return stage_of[size_t(pr)];
+    }
+    return -1;
   };
   auto kind_of = [&](int s) { return s < 0 ? -1 : int(p.stages[size_t(s)].kind); };
   std::map<std::string, int> open;  // program + grid -> submission
@@ -9545,7 +9573,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     const auto* out = g[size_t(a)].out.empty() || !g[size_t(a)].out[0] ? nullptr : &*g[size_t(a)].out[0];
     if (!out) return false;
     for (int i = a + 1; i < nn; ++i)
-      if (g[size_t(i)].op == "aten::leaky_relu_backward." && producer_of(i, T(g[size_t(i)], 0)) == a &&
+      if ((g[size_t(i)].op == "aten::leaky_relu_backward." || g[size_t(i)].op == "aten::threshold_backward.") &&
+          producer_of(i, T(g[size_t(i)], 0)) == a &&
           T(g[size_t(i)], 0)->sid == out->sid) {
         return true;
       }
@@ -9577,19 +9606,26 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         why = "BN: parameters not 128 bf16";
       } else if (kind_of(st.src) != int(Kind::Conv)) why = "BN: input not an NPU conv stage";
       else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}, kStats | kCoef) < 0) why = "BN: its conv in another submission";
-    } else if (n.op == "aten::leaky_relu." || n.op == "aten::relu.") {
+    } else if (n.op == "aten::leaky_relu." || n.op == "aten::relu." || n.op == "aten::leaky_relu_." ||
+               n.op == "aten::relu_.") {
+      // In place too: a consumer then reads the act's input storage, last
+      // written by this node (from()).
       st.kind = Kind::Act;
       st.src = from(i, T(n, 0));
-      if (n.op == "aten::leaky_relu." && num(n.args[1]) > 1.0) why = "act: slope > 1";
+      if (n.op.rfind("aten::leaky_relu", 0) == 0 && num(n.args[1]) > 1.0) why = "act: slope > 1";
       else if (st.src < 0 || kind_of(st.src) == int(Kind::Act) || kind_of(st.src) >= int(Kind::Epi)) {
         why = "act: input not an NPU stage";
       } else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}) < 0) {
         why = "act: input in another submission";
       }
-    } else if (n.op == "aten::leaky_relu_backward.") {
+    } else if (n.op == "aten::leaky_relu_backward." || n.op == "aten::threshold_backward.") {
+      // ReLU's backward is threshold_backward(grad, result, 0).
       const auto *gt = T(n, 0), *x = T(n, 1);
       st.kind = Kind::Epi;
-      if (num(n.args[3]) != 0 || num(n.args[2]) > 1.0) why = "act backward: result form / slope";
+      const bool relu = n.op == "aten::threshold_backward.";
+      if (relu ? num(n.args[2]) != 0 : num(n.args[3]) != 0 || num(n.args[2]) > 1.0) {
+        why = "act backward: result form / slope / threshold";
+      }
       else if (!grid_ok(gt) || !x || x->sizes != gt->sizes || x->dtype != "BFloat16") why = "act backward: not a 128-ch grid";
       else {
         std::vector<int> local;
@@ -10274,7 +10310,8 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   auto node = [&](size_t k) -> DeferredNode& { return *order[S[k].node]; };
   auto act_slope = [&](size_t k) {
     const auto& n = node(k);
-    return n.op.schema().name() == "aten::relu" ? 0.f : float(n.inputs[1].toScalar().toDouble());
+    const auto& name = n.op.schema().name();
+    return name == "aten::relu" || name == "aten::relu_" ? 0.f : float(n.inputs[1].toScalar().toDouble());
   };
   const at::Tensor* x0 = nullptr;
   for (size_t k = 0; k < n_st && !x0; ++k)
@@ -10624,23 +10661,39 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
 
   // Each Epi stage's mask (the activation input's rows and BatchNorm affine)
   // and the rows its dot phase reads (its consumer's input, if another).
-  std::vector<std::optional<RowsOperand>> mask(n_st);
-  std::vector<std::shared_ptr<XdnaConvRows>> dot(n_st);
+  HostInputs host;
+  std::vector<std::shared_ptr<XdnaConvRows>> mask(n_st), dot(n_st);
   std::vector<XdnaLazySegment> epi(n_st);
   for (size_t k = 0; k < n_st; ++k) {
     if (S[k].kind != BackwardStage::Epi) continue;
-    mask[k] = rows_operand(*tensor_arg(node(k), 1), false);
-    const auto& m = mask[k];
-    if (!m || !g.npu_rows(*m->rows) || (m->seg && (m->seg->up != 1 || m->seg->act != XdnaAct::None))) {
-      return skip("an activation input not in NPU rows");
+    // LeakyReLU's backward reads the activation's input, ReLU's its result
+    // (threshold_backward): its record ends with the ReLU, and result > 0
+    // exactly where input > 0, so the mask is the same.
+    const bool relu = node(k).op.schema().name() == "aten::threshold_backward";
+    const auto& xt = *tensor_arg(node(k), 1);
+    const auto m = rows_operand(xt, false);
+    const XdnaAct want = relu ? XdnaAct::Relu : XdnaAct::None;
+    if (m) {
+      if (!g.npu_rows(*m->rows) || (relu && !m->seg) || (m->seg && (m->seg->up != 1 || m->seg->act != want))) {
+        return skip("an activation input not in NPU rows");
+      }
+      mask[k] = m->rows;
+    } else if (!virtual_value_of(xt) && xt.is_contiguous()) {
+      // Written out already (a host reader, e.g. the loss read the net's
+      // output): its sign is the mask, read from host rows of it.
+      mask[k] = host_rows(xt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows));
+      flush_for_npu_read(*mask[k]->npu, "conv chain mask");
+      host.keep.push_back(mask[k]);
+    } else {
+      return skip("an activation input in another lazy form");
     }
-    epi[k] = m->seg ? *m->seg : XdnaLazySegment();
-    epi[k].act = XdnaAct::Leaky;
-    epi[k].slope = float(node(k).inputs[2].toScalar().toDouble());
+    epi[k] = m && m->seg ? *m->seg : XdnaLazySegment();
+    epi[k].act = relu ? XdnaAct::Relu : XdnaAct::Leaky;
+    epi[k].slope = relu ? 0.f : float(node(k).inputs[2].toScalar().toDouble());
     if (S[k].consumer >= 0) {
       auto z = rows_of(*tensor_arg(node(size_t(S[k].consumer)), 1));
       if (!z || !g.npu_rows(*z)) return skip("a BatchNorm input not in NPU rows");
-      if (z->base != m->rows->base) dot[k] = z;
+      if (z->base != mask[k]->base) dot[k] = z;
     }
   }
 
@@ -10675,7 +10728,6 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   if (!prog) return skip(why);
 
   // Outside gradients: their rows (NPU rows, or host rows of a plain tensor).
-  HostInputs host;
   std::vector<Target> outside(n_st, Target{nullptr, 0});
   for (size_t k = 0; k < n_st; ++k) {
     if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromOutside) continue;
@@ -10780,7 +10832,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     else t[0] = {outside[k]};
     t[1] = {{bbuf[k]->bo, 0}};
     t[2] = {{out[k]->bo, g.margin}};
-    t[3] = {rows_at(*mask[k]->rows)};
+    t[3] = {rows_at(*mask[k])};
     if (dot[k]) t[3].push_back(rows_at(*dot[k]));
     t[4] = {{sums[k]->bo, 0}};
   }
@@ -10810,7 +10862,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       // BatchNorm backward (as act_backward_by_epilogue gives them).
       auto st = std::make_shared<XdnaChannelStats>();
       read_sums(*sums[k], st->grad_sum, st->grad_dot);
-      st->grad_source = (dot[k] ? dot[k] : mask[k]->rows)->base;
+      st->grad_source = (dot[k] ? dot[k] : mask[k])->base;
       st->count = double(g.B * g.H * g.W);
       attach_channel_stats(r, std::move(st));
       std::vector<at::Tensor> res;

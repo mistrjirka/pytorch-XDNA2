@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Plan step 4 (c): with the lazy graph on, a forward chain of conv3x3w stage
 engines (conv -> BatchNorm -> LeakyReLU -> conv -> BatchNorm -> residual add
--> LeakyReLU, style_net's ResBlock) runs as ONE NPU submission on the forward
+-> LeakyReLU, style_net's ResBlock; the second block with in-place ReLU)
+runs as ONE NPU submission on the forward
 program, and its backward (activation backward as dX epilogues, BatchNorm
 backward as coef + sum stages, the skip gradient as an identity tap) as ONE
 on the backward program.  Checked against the graph off (every op on its own) in a child
@@ -36,21 +37,25 @@ STEPS = 3
 
 
 class Block(nn.Module):
-    def __init__(self, c):
+    """style_net's ResBlock; relu=True: in-place ReLU (resnet's) instead of
+    LeakyReLU, whose backward is threshold_backward on the result."""
+
+    def __init__(self, c, relu=False):
         super().__init__()
+        self.act = (lambda v: F.relu(v, inplace=True)) if relu else (lambda v: F.leaky_relu(v, 0.2))
         self.conv1 = nn.Conv2d(c, c, 3, padding=1, bias=False)
         self.norm1 = nn.BatchNorm2d(c)
         self.conv2 = nn.Conv2d(c, c, 3, padding=1, bias=False)
         self.norm2 = nn.BatchNorm2d(c)
 
     def forward(self, x):
-        y = F.leaky_relu(self.norm1(self.conv1(x)), 0.2)
-        return F.leaky_relu(self.norm2(self.conv2(y)) + x, 0.2)
+        y = self.act(self.norm1(self.conv1(x)))
+        return self.act(self.norm2(self.conv2(y)) + x)
 
 
 def model():
     torch.manual_seed(0)
-    net = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1, bias=False), Block(128), Block(128)).bfloat16()
+    net = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1, bias=False), Block(128), Block(128, relu=True)).bfloat16()
     for m in net.modules():  # away from the init (gamma 1, beta 0)
         if isinstance(m, nn.BatchNorm2d):
             m.weight.data = (torch.randn(128) * 0.3 + 1).bfloat16()
