@@ -9178,127 +9178,6 @@ bool per_channel(const at::Tensor* t) {
 }
 }  // namespace chain_match
 
-// Maximal forward chains in `order` (record order).  A chain runs where its
-// first node is, so its outside inputs must come from earlier nodes, and no
-// other node inside its span may write what it reads.
-std::vector<ForwardChain> match_forward_chains(const std::vector<std::shared_ptr<DeferredNode>>& order) {
-  using namespace chain_match;
-  std::unordered_map<const c10::StorageImpl*, size_t> fresh;  // output storage -> node
-  for (size_t i = 0; i < order.size(); ++i)
-    for (const auto& w : order[i]->outputs)
-      if (auto st = w.lock()) fresh[st.get()] = i;
-  std::unordered_map<size_t, int> stage_of;  // node -> index in `all`
-  std::vector<ChainStage> all;
-  // The stage producing tensor t whole, or -1.
-  auto from = [&](const at::Tensor& t) {
-    if (!whole(t)) return -1;
-    auto f = fresh.find(t.storage().unsafeGetStorageImpl());
-    if (f == fresh.end()) return -1;
-    auto s = stage_of.find(f->second);
-    return s != stage_of.end() ? s->second : -1;
-  };
-  auto kind = [&](int k) { return k < 0 ? -1 : int(all[size_t(k)].kind); };
-  for (size_t i = 0; i < order.size(); ++i) {
-    const auto& n = *order[i];
-    const auto name = n.op.schema().name();
-    ChainStage st;
-    st.node = i;
-    if (conv_ok(n)) {
-      st.kind = ChainStage::Conv;
-      st.src = from(*tensor_arg(n, 0));
-    } else if (name == "aten::native_batch_norm" && n.inputs.size() >= 8 && n.inputs[5].isBool() &&
-               n.inputs[5].toBool()) {
-      const auto* x = tensor_arg(n, 0);
-      if (!x || !per_channel(tensor_arg(n, 1)) || !per_channel(tensor_arg(n, 2)) ||
-          !per_channel(tensor_arg(n, 3)) || !per_channel(tensor_arg(n, 4))) {
-        continue;
-      }
-      st.kind = ChainStage::Bn;
-      st.src = from(*x);
-      if (kind(st.src) != ChainStage::Conv) continue;
-    } else if ((name == "aten::leaky_relu" || name == "aten::relu") && tensor_arg(n, 0)) {
-      if (name == "aten::leaky_relu" && n.inputs[1].toScalar().toDouble() > 1.0) continue;
-      st.kind = ChainStage::Act;
-      st.src = from(*tensor_arg(n, 0));
-      if (st.src < 0 || kind(st.src) == ChainStage::Act) continue;
-    } else if (name == "aten::add" && n.op.schema().overload_name() == "Tensor" && tensor_arg(n, 0) &&
-               tensor_arg(n, 1) && n.inputs[2].toScalar().toDouble() == 1.0) {
-      const auto &a = *tensor_arg(n, 0), &b = *tensor_arg(n, 1);
-      if (!whole(a) || !whole(b) || a.sizes() != b.sizes() || a.size(1) != 128) continue;
-      st.kind = ChainStage::Add;
-      st.src = from(a);
-      st.src2 = from(b);
-      if (st.src < 0 && st.src2 < 0) continue;
-    } else {
-      continue;
-    }
-    stage_of[i] = int(all.size());
-    all.push_back(st);
-  }
-  // Components over the src links, in record order.
-  std::vector<int> root(all.size());
-  for (size_t k = 0; k < all.size(); ++k) root[k] = int(k);
-  std::function<int(int)> find = [&](int k) { return root[k] == k ? k : root[k] = find(root[k]); };
-  for (size_t k = 0; k < all.size(); ++k)
-    for (int s : {all[k].src, all[k].src2})
-      if (s >= 0) root[find(int(k))] = find(s);
-  std::map<int, ForwardChain> comps;
-  for (size_t k = 0; k < all.size(); ++k) {
-    auto st = all[k];
-    // Links inside the chain as indices into its own stage list.
-    auto& c = comps[find(int(k))];
-    auto local = [&](int s) {
-      if (s < 0) return -1;
-      for (size_t j = 0; j < c.stages.size(); ++j)
-        if (c.stages[j].node == all[size_t(s)].node) return int(j);
-      return -1;
-    };
-    st.src = local(st.src);
-    st.src2 = local(st.src2);
-    c.stages.push_back(st);
-  }
-  std::vector<ForwardChain> out;
-  for (auto& [_, c] : comps) {
-    const bool has_conv = std::any_of(c.stages.begin(), c.stages.end(),
-                                      [](const auto& s) { return s.kind == ChainStage::Conv; });
-    if (!has_conv || c.stages.size() < 2) continue;
-    // Hazards: outside inputs produced inside the span, writes into what the
-    // chain reads by other nodes of the span.
-    const size_t first = c.stages.front().node, last = c.stages.back().node;
-    std::unordered_set<size_t> in_chain;
-    for (const auto& st : c.stages) in_chain.insert(st.node);
-    std::unordered_set<const c10::StorageImpl*> reads;
-    bool ok = true;
-    for (const auto& st : c.stages)
-      for (const auto& iv : order[st.node]->inputs)
-        for_each_tensor(iv, [&](const at::Tensor& t) {
-          if (!t.defined()) return;
-          auto* sto = t.storage().unsafeGetStorageImpl();
-          reads.insert(sto);
-          auto f = fresh.find(sto);
-          if (f != fresh.end() ? !in_chain.count(f->second) && f->second > first
-                               : marker_of(sto) != nullptr) {  // pending, from a node outside this flush
-            ok = false;
-          }
-        });
-    for (size_t i = first; ok && i <= last; ++i) {
-      if (in_chain.count(i)) continue;
-      const auto& n = *order[i];
-      const auto& args = n.op.schema().arguments();
-      for (size_t a = 0; a < args.size() && a < n.inputs.size(); ++a)
-        if (args[a].alias_info() && args[a].alias_info()->isWrite())
-          for_each_tensor(n.inputs[a], [&](const at::Tensor& t) {
-            if (t.defined() && reads.count(t.storage().unsafeGetStorageImpl())) ok = false;
-          });
-      for (const auto& ww : n.weak_writes)
-        for (const auto& v : ww.views)
-          if (auto sto = v.storage.lock(); sto && reads.count(sto.get())) ok = false;
-    }
-    if (ok) out.push_back(std::move(c));
-  }
-  return out;
-}
-
 // Debug (lazy_chain_dry_run): the chains each flush matched, not executed.
 struct ChainDryRun {
   bool on = false;
@@ -9309,16 +9188,6 @@ ChainDryRun& chain_dry_run() {
   return *d;
 }
 
-std::string describe_chain(const ForwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order) {
-  static const char* kinds[] = {"conv", "bn", "act", "add"};
-  std::string o;
-  for (size_t k = 0; k < c.stages.size(); ++k) {
-    const auto& st = c.stages[k];
-    o += (k ? " " : "") + std::string(kinds[st.kind]) + "#" + std::to_string(order[st.node]->seq) + "<" +
-         std::to_string(st.src) + "," + std::to_string(st.src2) + ">";
-  }
-  return o;
-}
 
 // Runs `root` and every recorded node it depends on, in record order.
 // ---------------------------------------------------------------------------
@@ -10686,177 +10555,6 @@ bool bn_bwd_ok(const DeferredNode& n) {
 }
 }  // namespace chain_match
 
-std::vector<BackwardChain> match_backward_chains(const std::vector<std::shared_ptr<DeferredNode>>& order) {
-  using namespace chain_match;
-  struct Out {
-    size_t node, j;
-  };
-  std::unordered_map<const c10::StorageImpl*, Out> fresh;
-  for (size_t i = 0; i < order.size(); ++i)
-    for (size_t j = 0; j < order[i]->outputs.size(); ++j)
-      if (auto st = order[i]->outputs[j].lock()) fresh[st.get()] = {i, j};
-  auto producer = [&](const at::Tensor* t) -> std::optional<Out> {
-    if (!t || !whole(*t)) return std::nullopt;
-    auto f = fresh.find(t->storage().unsafeGetStorageImpl());
-    return f == fresh.end() ? std::nullopt : std::optional<Out>(f->second);
-  };
-  std::unordered_map<size_t, int> epi_of, bn_of;  // node -> stage in `all`
-  std::vector<BackwardStage> all;
-  // dz stage of conv backward node c (its dY is a Bn stage's dz), or -1.
-  auto dz_of = [&](size_t c) {
-    if (!conv_bwd_ok(*order[c])) return -1;
-    auto p = producer(tensor_arg(*order[c], 0));
-    if (!p || p->j != 0) return -1;
-    auto b = bn_of.find(p->node);
-    return b == bn_of.end() ? -1 : b->second;
-  };
-  // Add node a as the sum of a chain dX and a chain Epi result (a skip).
-  auto skip_add = [&](size_t a, BackwardStage& st) {
-    const auto& an = *order[a];
-    if (an.op.schema().name() != "aten::add" || an.op.schema().overload_name() != "Tensor" ||
-        an.inputs[2].toScalar().toDouble() != 1.0) {
-      return false;
-    }
-    for (size_t u : {0, 1}) {
-      auto pu = producer(tensor_arg(an, u));
-      auto pv = producer(tensor_arg(an, 1 - u));
-      if (!pu || !pv || pu->j != 0 || pv->j != 0 || !epi_of.count(pv->node)) continue;
-      if (int b = dz_of(pu->node); b >= 0) {
-        st.conv = pu->node;
-        st.dz = b;
-        st.skip = epi_of[pv->node];
-        st.add = a;
-        return true;
-      }
-    }
-    return false;
-  };
-  std::vector<BackwardStage> sums;  // skip adds no Epi stage takes
-  std::unordered_set<size_t> fused_adds;
-  for (size_t i = 0; i < order.size(); ++i) {
-    const auto& n = *order[i];
-    BackwardStage st;
-    st.node = i;
-    if (act_bwd_ok(n)) {
-      st.kind = BackwardStage::Epi;
-      if (auto p = producer(tensor_arg(n, 0)); p && p->j == 0) {
-        if (int b = dz_of(p->node); b >= 0) {
-          st.grad = BackwardStage::FromDx;
-          st.conv = p->node;
-          st.dz = b;
-        } else if (skip_add(p->node, st)) {
-          st.grad = BackwardStage::FromSkip;
-          fused_adds.insert(p->node);
-        }
-      }
-      epi_of[i] = int(all.size());
-    } else if (bn_bwd_ok(n)) {
-      auto p = producer(tensor_arg(n, 0));
-      if (!p || p->j != 0 || !epi_of.count(p->node) || all[size_t(epi_of[p->node])].consumer >= 0) continue;
-      st.kind = BackwardStage::Bn;
-      st.src = epi_of[p->node];
-      all[size_t(st.src)].consumer = int(all.size());
-      bn_of[i] = int(all.size());
-    } else if (skip_add(i, st)) {
-      st.kind = BackwardStage::Sum;
-      sums.push_back(st);
-      continue;
-    } else {
-      continue;
-    }
-    all.push_back(st);
-  }
-  for (const auto& st : sums)
-    if (!fused_adds.count(st.node)) all.push_back(st);
-  std::vector<int> root(all.size());
-  for (size_t k = 0; k < all.size(); ++k) root[k] = int(k);
-  std::function<int(int)> find = [&](int k) { return root[k] == k ? k : root[k] = find(root[k]); };
-  for (size_t k = 0; k < all.size(); ++k)
-    for (int s : {all[k].dz, all[k].skip, all[k].src})
-      if (s >= 0) root[find(int(k))] = find(s);
-  std::map<int, std::vector<int>> comps;
-  for (size_t k = 0; k < all.size(); ++k) comps[find(int(k))].push_back(int(k));
-  std::vector<BackwardChain> out;
-  for (auto& [_, ks] : comps) {
-    // Record order (the Sum stages were appended last): the streams' order
-    // and the chain's first node.
-    std::sort(ks.begin(), ks.end(), [&](int a, int b) { return all[size_t(a)].node < all[size_t(b)].node; });
-    const bool has_bn = std::any_of(ks.begin(), ks.end(), [&](int k) { return all[size_t(k)].kind == BackwardStage::Bn; });
-    if (!has_bn || ks.size() < 2) continue;
-    BackwardChain c;
-    std::unordered_map<int, int> local;
-    for (int k : ks) local[k] = int(local.size());
-    auto loc = [&](int s) { return s < 0 || !local.count(s) ? -1 : local[s]; };
-    std::unordered_set<size_t> in_chain;
-    for (int k : ks) {
-      auto st = all[size_t(k)];
-      st.dz = loc(st.dz);
-      st.skip = loc(st.skip);
-      st.src = loc(st.src);
-      st.consumer = loc(st.consumer);
-      in_chain.insert(st.node);
-      c.stages.push_back(st);
-    }
-    // Hazards (as match_forward_chains): what the stages read must come from
-    // before the chain's first node or from the chain, and no other node of
-    // its span may write it.  The gradients a FromDx / FromSkip stage
-    // replaces are not read.
-    const size_t first = c.stages.front().node, last = c.stages.back().node;
-    std::unordered_set<const c10::StorageImpl*> reads;
-    bool ok = true;
-    auto read = [&](const at::Tensor* t) {
-      if (!t || !t->defined()) return;
-      auto* sto = t->storage().unsafeGetStorageImpl();
-      reads.insert(sto);
-      auto f = fresh.find(sto);
-      if (f != fresh.end() ? !in_chain.count(f->second.node) && f->second.node > first
-                           : marker_of(sto) != nullptr) {  // pending, from a node outside this flush
-        ok = false;
-      }
-    };
-    for (const auto& st : c.stages) {
-      const auto& n = *order[st.node];
-      if (st.kind == BackwardStage::Sum) {
-        read(tensor_arg(*order[st.conv], 2));
-      } else if (st.kind == BackwardStage::Epi) {
-        read(tensor_arg(n, 1));
-        if (st.grad == BackwardStage::FromOutside) read(tensor_arg(n, 0));
-        else read(tensor_arg(*order[st.conv], 2));
-      } else {
-        for (size_t i : {1, 2, 5, 6}) read(tensor_arg(n, i));
-      }
-    }
-    for (size_t i = first; ok && i <= last; ++i) {
-      if (in_chain.count(i)) continue;
-      const auto& n = *order[i];
-      const auto& args = n.op.schema().arguments();
-      for (size_t a = 0; a < args.size() && a < n.inputs.size(); ++a)
-        if (args[a].alias_info() && args[a].alias_info()->isWrite())
-          for_each_tensor(n.inputs[a], [&](const at::Tensor& t) {
-            if (t.defined() && reads.count(t.storage().unsafeGetStorageImpl())) ok = false;
-          });
-      for (const auto& ww : n.weak_writes)
-        for (const auto& v : ww.views)
-          if (auto sto = v.storage.lock(); sto && reads.count(sto.get())) ok = false;
-    }
-    if (ok) out.push_back(std::move(c));
-  }
-  return out;
-}
-
-std::string describe_chain(const BackwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order) {
-  static const char* grads[] = {"dx", "skip", "out"};
-  std::string o;
-  for (size_t k = 0; k < c.stages.size(); ++k) {
-    const auto& st = c.stages[k];
-    const char* kind = st.kind == BackwardStage::Epi ? "epi-" : st.kind == BackwardStage::Bn ? "bnb" : "sum";
-    o += (k ? " " : "") + std::string(kind) + (st.kind == BackwardStage::Epi ? grads[st.grad] : "") + "#" +
-         std::to_string(order[st.node]->seq) + "<" + std::to_string(st.kind == BackwardStage::Bn ? st.src : st.dz) +
-         "," + std::to_string(st.skip) + ">";
-  }
-  return o;
-}
-
 // Runs backward chain c as one submission on the backward program, and gives
 // its activation backward nodes (NPU rows with the epilogue's channel sums)
 // and BatchNorm backward nodes (dz rows, dgamma, dbeta) their results.  The
@@ -11097,6 +10795,58 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   return true;
 }
 
+namespace step_plan {
+// A submission as the chain executors' stage lists (links local to it).
+int local_index(const Submission& sub, int s) {
+  if (s < 0) return -1;
+  auto it = std::find(sub.stages.begin(), sub.stages.end(), s);
+  return it == sub.stages.end() ? -1 : int(it - sub.stages.begin());
+}
+ForwardChain forward_chain(const Plan& p, const Submission& sub) {
+  ForwardChain c;
+  for (int k : sub.stages) {
+    const auto& st = p.stages[size_t(k)];
+    ChainStage cs;
+    cs.kind = st.kind == Kind::Conv ? ChainStage::Conv : st.kind == Kind::Bn ? ChainStage::Bn
+            : st.kind == Kind::Act ? ChainStage::Act : ChainStage::Add;
+    cs.node = size_t(st.node);
+    cs.src = local_index(sub, st.src);
+    cs.src2 = local_index(sub, st.src2);
+    c.stages.push_back(cs);
+  }
+  return c;
+}
+BackwardChain backward_chain(const Plan& p, const Submission& sub) {
+  BackwardChain c;
+  for (int k : sub.stages) {
+    const auto& st = p.stages[size_t(k)];
+    BackwardStage bs;
+    bs.kind = st.kind == Kind::Epi ? BackwardStage::Epi : st.kind == Kind::BnB ? BackwardStage::Bn : BackwardStage::Sum;
+    bs.grad = st.grad == Grad::FromDx ? BackwardStage::FromDx : st.grad == Grad::FromSkip ? BackwardStage::FromSkip
+            : BackwardStage::FromOutside;
+    bs.node = size_t(st.node);
+    if (st.conv >= 0) bs.conv = size_t(st.conv);
+    if (st.add >= 0) bs.add = size_t(st.add);
+    bs.dz = local_index(sub, st.dz);
+    bs.skip = local_index(sub, st.skip);
+    bs.src = local_index(sub, st.kind == Kind::BnB ? st.src : -1);
+    bs.consumer = local_index(sub, st.consumer);
+    c.stages.push_back(bs);
+  }
+  return c;
+}
+// "kind#seq ..." (lazy_chain_dry_run).
+std::string describe_submission(const Graph& g, const Plan& p, const Submission& sub) {
+  static const char* kinds[] = {"conv", "bn", "act", "add", "epi", "bnb", "sum"};
+  std::string o;
+  for (int k : sub.stages) {
+    const auto& st = p.stages[size_t(k)];
+    o += (o.empty() ? "" : " ") + std::string(kinds[int(st.kind)]) + "#" + std::to_string(g[size_t(st.node)].seq);
+  }
+  return o;
+}
+}  // namespace step_plan
+
 // A node a backward chain made unnecessary: its result (a conv backward's dX,
 // a skip add's sum) is computed by the node's op only if something reads it
 // (a pending host write, dropped unstarted when the tensor dies unread).  A
@@ -11175,22 +10925,28 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
             [](const auto& a, const auto& b) { return a->seq < b->seq; });
   if (order.empty()) return;
   g_lg_flushes.fetch_add(1, std::memory_order_relaxed);
-  // A matched chain runs where its first node is (its outside inputs come
-  // from earlier nodes); its conv and add nodes are then done.
+  // The step plan's submissions, each run where its first stage's node is
+  // (the planner put everything it reads before that); their conv and add
+  // nodes are then done.
   std::unordered_map<size_t, ForwardChain> chains;
   std::unordered_map<size_t, BackwardChain> bchains;
   if (chain_dry_run().on || chain_exec_enabled()) {
-    for (auto& c : match_forward_chains(order)) {
-      if (chain_dry_run().on) chain_dry_run().found.push_back(describe_chain(c, order));
-      chains.emplace(c.stages.front().node, std::move(c));
-    }
-    for (auto& c : match_backward_chains(order)) {
-      if (chain_dry_run().on) chain_dry_run().found.push_back(describe_chain(c, order));
-      bchains.emplace(c.stages.front().node, std::move(c));
+    const auto g = step_plan::graph_of(order);
+    const auto plan = step_plan::plan_step(g);
+    for (const auto& sub : plan.subs) {
+      if (sub.stages.empty()) continue;
+      if (chain_dry_run().on) chain_dry_run().found.push_back(step_plan::describe_submission(g, plan, sub));
+      if (sub.program == "fwd") {
+        auto c = step_plan::forward_chain(plan, sub);
+        chains.emplace(c.stages.front().node, std::move(c));
+      } else {
+        auto c = step_plan::backward_chain(plan, sub);
+        bchains.emplace(c.stages.front().node, std::move(c));
+      }
     }
   }
   // A flush inside a chain's preparation (a read of a pending input the
-  // matcher missed) runs its nodes per op, never a chain again.
+  // planner missed) runs its nodes per op, never a chain again.
   thread_local bool in_chain = false;
   std::unordered_map<size_t, LazyResult> lazy;
   for (size_t i = 0; i < order.size(); ++i) {
@@ -11200,7 +10956,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
         ~Reset() { in_chain = false; }
       } reset;
       // As a node's execution: a host read of a chain input then runs only
-      // its producer if pending (the matcher put those before the chain),
+      // its producer if pending (the planner put those before the chain),
       // never writers recorded later (the optimizer's update of a weight).
       LazyInside inside;
       if (auto it = chains.find(i); it != chains.end()) run_forward_chain(it->second, order);
