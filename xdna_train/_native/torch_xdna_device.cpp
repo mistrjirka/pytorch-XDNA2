@@ -9915,17 +9915,21 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
 //                result (a residual skip): the dX with the skip added by an
 //                identity centre tap;
 //   FromOutside: any other gradient (the loss): an identity conv.
+// A skip add of such a dX and a chain result that no activation backward
+// reads (the input block's, its sum goes to the stem's dW): the dX with the
+// identity tap and no epilogue (Sum stage, the add node's result).
 // Each BatchNorm backward of such a result: coef bwd + sum stage.  The conv
-// backward and add nodes themselves still run per op (dW, and their dX /
-// sum, which nothing in the chain reads).
-// TODO(c4b): lazy results for those dX and sums (run only when read).
+// backward nodes still run per op for their dW; their dX and the skip adds'
+// sums, which nothing in the chain reads, become lazy results computed only
+// if something else reads them (run_lazy_result).
 // TODO: ReLU (threshold_backward reads the activation's result).
 struct BackwardStage {
-  enum Kind { Epi, Bn } kind = Epi;
+  enum Kind { Epi, Bn, Sum } kind = Epi;
   enum Grad { FromDx, FromSkip, FromOutside } grad = FromOutside;
-  size_t node = 0;           // the activation / BatchNorm backward node
+  size_t node = 0;           // the activation / BatchNorm backward node, the Sum's add node
   size_t conv = 0;           // FromDx, FromSkip: the conv backward node
-  int dz = -1, skip = -1;    // Epi: the Bn stage of the conv's dY, the skip's Epi stage
+  size_t add = 0;            // FromSkip: the add node
+  int dz = -1, skip = -1;    // Epi, Sum: the Bn stage of the conv's dY, the skip's Epi stage
   int src = -1;              // Bn: the Epi stage of its gradient
   int consumer = -1;         // Epi: the Bn stage reading its result
 };
@@ -9995,6 +9999,29 @@ std::vector<BackwardChain> match_backward_chains(const std::vector<std::shared_p
     auto b = bn_of.find(p->node);
     return b == bn_of.end() ? -1 : b->second;
   };
+  // Add node a as the sum of a chain dX and a chain Epi result (a skip).
+  auto skip_add = [&](size_t a, BackwardStage& st) {
+    const auto& an = *order[a];
+    if (an.op.schema().name() != "aten::add" || an.op.schema().overload_name() != "Tensor" ||
+        an.inputs[2].toScalar().toDouble() != 1.0) {
+      return false;
+    }
+    for (size_t u : {0, 1}) {
+      auto pu = producer(tensor_arg(an, u));
+      auto pv = producer(tensor_arg(an, 1 - u));
+      if (!pu || !pv || pu->j != 0 || pv->j != 0 || !epi_of.count(pv->node)) continue;
+      if (int b = dz_of(pu->node); b >= 0) {
+        st.conv = pu->node;
+        st.dz = b;
+        st.skip = epi_of[pv->node];
+        st.add = a;
+        return true;
+      }
+    }
+    return false;
+  };
+  std::vector<BackwardStage> sums;  // skip adds no Epi stage takes
+  std::unordered_set<size_t> fused_adds;
   for (size_t i = 0; i < order.size(); ++i) {
     const auto& n = *order[i];
     BackwardStage st;
@@ -10002,25 +10029,13 @@ std::vector<BackwardChain> match_backward_chains(const std::vector<std::shared_p
     if (act_bwd_ok(n)) {
       st.kind = BackwardStage::Epi;
       if (auto p = producer(tensor_arg(n, 0)); p && p->j == 0) {
-        const auto& pn = *order[p->node];
         if (int b = dz_of(p->node); b >= 0) {
           st.grad = BackwardStage::FromDx;
           st.conv = p->node;
           st.dz = b;
-        } else if (pn.op.schema().name() == "aten::add" && pn.op.schema().overload_name() == "Tensor" &&
-                   pn.inputs[2].toScalar().toDouble() == 1.0) {
-          for (size_t u : {0, 1}) {
-            auto pu = producer(tensor_arg(pn, u));
-            auto pv = producer(tensor_arg(pn, 1 - u));
-            if (!pu || !pv || pu->j != 0 || pv->j != 0 || !epi_of.count(pv->node)) continue;
-            if (int b = dz_of(pu->node); b >= 0) {
-              st.grad = BackwardStage::FromSkip;
-              st.conv = pu->node;
-              st.dz = b;
-              st.skip = epi_of[pv->node];
-              break;
-            }
-          }
+        } else if (skip_add(p->node, st)) {
+          st.grad = BackwardStage::FromSkip;
+          fused_adds.insert(p->node);
         }
       }
       epi_of[i] = int(all.size());
@@ -10031,11 +10046,17 @@ std::vector<BackwardChain> match_backward_chains(const std::vector<std::shared_p
       st.src = epi_of[p->node];
       all[size_t(st.src)].consumer = int(all.size());
       bn_of[i] = int(all.size());
+    } else if (skip_add(i, st)) {
+      st.kind = BackwardStage::Sum;
+      sums.push_back(st);
+      continue;
     } else {
       continue;
     }
     all.push_back(st);
   }
+  for (const auto& st : sums)
+    if (!fused_adds.count(st.node)) all.push_back(st);
   std::vector<int> root(all.size());
   for (size_t k = 0; k < all.size(); ++k) root[k] = int(k);
   std::function<int(int)> find = [&](int k) { return root[k] == k ? k : root[k] = find(root[k]); };
@@ -10046,6 +10067,9 @@ std::vector<BackwardChain> match_backward_chains(const std::vector<std::shared_p
   for (size_t k = 0; k < all.size(); ++k) comps[find(int(k))].push_back(int(k));
   std::vector<BackwardChain> out;
   for (auto& [_, ks] : comps) {
+    // Record order (the Sum stages were appended last): the streams' order
+    // and the chain's first node.
+    std::sort(ks.begin(), ks.end(), [&](int a, int b) { return all[size_t(a)].node < all[size_t(b)].node; });
     const bool has_bn = std::any_of(ks.begin(), ks.end(), [&](int k) { return all[size_t(k)].kind == BackwardStage::Bn; });
     if (!has_bn || ks.size() < 2) continue;
     BackwardChain c;
@@ -10081,7 +10105,9 @@ std::vector<BackwardChain> match_backward_chains(const std::vector<std::shared_p
     };
     for (const auto& st : c.stages) {
       const auto& n = *order[st.node];
-      if (st.kind == BackwardStage::Epi) {
+      if (st.kind == BackwardStage::Sum) {
+        read(tensor_arg(*order[st.conv], 2));
+      } else if (st.kind == BackwardStage::Epi) {
         read(tensor_arg(n, 1));
         if (st.grad == BackwardStage::FromOutside) read(tensor_arg(n, 0));
         else read(tensor_arg(*order[st.conv], 2));
@@ -10112,9 +10138,10 @@ std::string describe_chain(const BackwardChain& c, const std::vector<std::shared
   std::string o;
   for (size_t k = 0; k < c.stages.size(); ++k) {
     const auto& st = c.stages[k];
-    o += (k ? " " : "") + std::string(st.kind == BackwardStage::Epi ? "epi-" : "bnb") +
-         (st.kind == BackwardStage::Epi ? grads[st.grad] : "") + "#" + std::to_string(order[st.node]->seq) + "<" +
-         std::to_string(st.kind == BackwardStage::Epi ? st.dz : st.src) + "," + std::to_string(st.skip) + ">";
+    const char* kind = st.kind == BackwardStage::Epi ? "epi-" : st.kind == BackwardStage::Bn ? "bnb" : "sum";
+    o += (k ? " " : "") + std::string(kind) + (st.kind == BackwardStage::Epi ? grads[st.grad] : "") + "#" +
+         std::to_string(order[st.node]->seq) + "<" + std::to_string(st.kind == BackwardStage::Bn ? st.src : st.dz) +
+         "," + std::to_string(st.skip) + ">";
   }
   return o;
 }
@@ -10123,7 +10150,9 @@ std::string describe_chain(const BackwardChain& c, const std::vector<std::shared
 // its activation backward nodes (NPU rows with the epilogue's channel sums)
 // and BatchNorm backward nodes (dz rows, dgamma, dbeta) their results.  The
 // BatchNorm backward reads mean and invstd as the forward saved them.
-bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order) {
+enum class LazyResult { ConvDx, Add };
+bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order,
+                        std::unordered_map<size_t, LazyResult>& lazy) {
   using namespace chain_match;
   using namespace chain_exec;
   auto* rt = conv3x3w_runtime_slot().get();
@@ -10171,6 +10200,11 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   std::vector<size_t> first_stream(n_st);
   for (size_t k = 0; k < n_st; ++k) {
     first_stream[k] = stream.size();
+    if (S[k].kind == BackwardStage::Sum) {
+      stream.emplace_back(g.tag() + "_c4_s2x128-2x128_t2-2-0-0-0",
+                          g.geo() + " --chunks 4 --srcs 2:128,2:128 --classes 2,2,0,0,0");
+      continue;
+    }
     if (S[k].kind == BackwardStage::Bn) {
       stream.emplace_back("g1_w18_c2_kb2", "--groups 1 --wp 18 --chunks 2 --coef 2 --coef-bwd 1");
       stream.emplace_back(g.sum_key(), g.sum_args());
@@ -10215,14 +10249,15 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   const auto& ident = identity_objects();
   for (size_t k = 0; k < n_st; ++k) {
     auto& n = node(k);
-    if (S[k].kind == BackwardStage::Epi) {
+    if (S[k].kind != BackwardStage::Bn) {
+      const bool epilogue = S[k].kind == BackwardStage::Epi;
       out[k] = g.out(g.groups * R::kGroupOutRows);
-      sums[k] = acquire_npu_out(kSumBytes);
+      if (epilogue) sums[k] = acquire_npu_out(kSumBytes);
       // B: the dX weights (dense chunks), the identity centre taps (skip /
       // outside gradient chunks), the epilogue object.
-      const size_t dense = S[k].grad == BackwardStage::FromOutside ? 0 : 18;
-      const size_t idn = S[k].grad == BackwardStage::FromDx ? 0 : 2;
-      bbuf[k] = acquire_packed((dense + idn + 1) * kObj);
+      const size_t dense = epilogue && S[k].grad == BackwardStage::FromOutside ? 0 : 18;
+      const size_t idn = epilogue && S[k].grad == BackwardStage::FromDx ? 0 : 2;
+      bbuf[k] = acquire_packed((dense + idn + (epilogue ? 1 : 0)) * kObj);
       auto* b = static_cast<uint8_t*>(bbuf[k]->ptr);
       if (dense) {
         const auto& weight = *tensor_arg(*order[S[k].conv], 2);
@@ -10232,7 +10267,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
                                             int(R::kN), 2, 0);
       }
       if (idn) std::memcpy(b + dense * kObj, ident.data(), 2 * kObj);
-      write_epilogue_object(b + (dense + idn) * kObj, epi[k], g);
+      if (epilogue) write_epilogue_object(b + (dense + idn) * kObj, epi[k], g);
     } else {
       out[k] = g.out(g.gs * kSumGroupRows);
       // The coef parameter object, backward: float gamma at 0, chunk c's
@@ -10263,7 +10298,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       // writes them, and dgamma, dbeta in the second's tail).
       bbuf[k] = acquire_npu_out(4 * kObj);
     }
-    for (auto* bb : {S[k].kind == BackwardStage::Epi ? bbuf[k].get() : nullptr, param[k].get()})
+    for (auto* bb : {S[k].kind != BackwardStage::Bn ? bbuf[k].get() : nullptr, param[k].get()})
       if (bb) TORCH_CHECK(shim_bo_sync_to_device(bb->bo) == 0, "failed to sync conv chain parameters: ", shim_last_error());
   }
 
@@ -10284,6 +10319,12 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       continue;
     }
     auto& t = targets[s];
+    if (S[k].kind == BackwardStage::Sum) {
+      t[0] = {{out[size_t(S[k].dz)]->bo, 0}, {out[size_t(S[k].skip)]->bo, 0}};
+      t[1] = {{bbuf[k]->bo, 0}};
+      t[2] = {{out[k]->bo, g.margin}};
+      continue;
+    }
     if (S[k].grad == BackwardStage::FromDx) t[0] = {{out[size_t(S[k].dz)]->bo, 0}};
     else if (S[k].grad == BackwardStage::FromSkip) t[0] = {{out[size_t(S[k].dz)]->bo, 0}, {out[size_t(S[k].skip)]->bo, 0}};
     else t[0] = {outside[k]};
@@ -10295,10 +10336,23 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   }
   submit(*prog, stream, targets, scratch->bo, "npu_chain.bwd");
   g_chain_bwd_runs.fetch_add(1, std::memory_order_relaxed);
+  for (const auto& st : S) {
+    if (st.kind == BackwardStage::Bn || (st.kind == BackwardStage::Epi && st.grad == BackwardStage::FromOutside)) {
+      continue;
+    }
+    lazy[st.conv] = LazyResult::ConvDx;
+    if (st.kind == BackwardStage::Epi && st.grad == BackwardStage::FromSkip) lazy[st.add] = LazyResult::Add;
+  }
 
   for (size_t k = 0; k < n_st; ++k) {
     auto& n = node(k);
     auto r = g.rows_tensor(out[k]);
+    if (S[k].kind == BackwardStage::Sum) {
+      std::vector<at::Tensor> res;
+      res.push_back(std::move(r));
+      finish_node(n, std::move(res));
+      continue;
+    }
     if (S[k].kind == BackwardStage::Epi) {
       // Sums of g and of g times the BatchNorm input, for a per-op
       // BatchNorm backward (as act_backward_by_epilogue gives them).
@@ -10330,6 +10384,42 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   g_chain_runs.fetch_add(1, std::memory_order_relaxed);
   g_chain_stages.fetch_add(n_st, std::memory_order_relaxed);
   return true;
+}
+
+// A node a backward chain made unnecessary: its result (a conv backward's dX,
+// a skip add's sum) is computed by the node's op only if something reads it
+// (a pending host write, dropped unstarted when the tensor dies unread).  A
+// conv backward still runs now for its dW / dB.
+void run_lazy_result(DeferredNode& n, LazyResult kind) {
+  const auto op = n.op;
+  std::vector<c10::IValue> args = n.inputs;
+  at::Tensor ref = n.inputs[0].toTensor();
+  if (kind == LazyResult::ConvDx) {
+    const auto mask = n.inputs[9].toBoolList();
+    if (mask.get(1) || mask.get(2)) {
+      n.inputs[9] = c10::IValue(c10::List<bool>({false, mask.get(1), mask.get(2)}));
+      execute_node(n);
+    }
+    args[9] = c10::IValue(c10::List<bool>({true, false, false}));
+    ref = args[1].toTensor();  // dX has the input's shape
+  }
+  auto gi = empty_memory_format(ref.sym_sizes(), ref.scalar_type(), at::Layout::Strided, c10::Device(kXdnaType, 0),
+                                false, at::MemoryFormat::Contiguous);
+  auto dst = cpu_alias_unchecked(gi);
+  auto job = std::make_shared<DeferredHostJob>([op, args, dst]() mutable {
+    torch::jit::Stack stack(args.begin(), args.end());
+    op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), &stack);
+    dst.copy_(cpu_alias(stack[0].toTensor()), false);
+  });
+  set_pending_host_write(gi, job);
+  if (kind == LazyResult::ConvDx && n.done) {
+    // execute_node gave the dW / dB; output 0 kept its marker.
+    if (auto so = n.outputs[0].lock()) adopt_result(so, n.out_meta[0], std::move(gi), n.op);
+    return;
+  }
+  std::vector<at::Tensor> res;
+  res.push_back(std::move(gi));
+  chain_exec::finish_node(n, std::move(res));
 }
 
 // Several roots at once (a full flush): one order, so chains across them match.
@@ -10387,6 +10477,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // A flush inside a chain's preparation (a read of a pending input the
   // matcher missed) runs its nodes per op, never a chain again.
   thread_local bool in_chain = false;
+  std::unordered_map<size_t, LazyResult> lazy;
   for (size_t i = 0; i < order.size(); ++i) {
     if (chain_exec_enabled() && !in_chain) {
       in_chain = true;
@@ -10398,7 +10489,11 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       // never writers recorded later (the optimizer's update of a weight).
       LazyInside inside;
       if (auto it = chains.find(i); it != chains.end()) run_forward_chain(it->second, order);
-      if (auto it = bchains.find(i); it != bchains.end()) run_backward_chain(it->second, order);
+      if (auto it = bchains.find(i); it != bchains.end()) run_backward_chain(it->second, order, lazy);
+    }
+    if (auto it = lazy.find(i); it != lazy.end() && !order[i]->done) {
+      run_lazy_result(*order[i], it->second);
+      continue;
     }
     execute_node(*order[i]);
   }

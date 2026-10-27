@@ -30,6 +30,7 @@ import torch.nn.functional as F
 import xdna_train
 
 xdna_train.register_xdna_device()
+from xdna_train.device import _C  # noqa: E402
 DEV = "xdna"
 STEPS = 3
 
@@ -61,8 +62,9 @@ def train(dev=DEV, dtype=torch.bfloat16):
     net, x = model()
     net, x = net.to(dev, dtype), x.to(dev, dtype)
     opt = torch.optim.Adam(net.parameters(), lr=0.0)
-    losses = []
-    for _ in range(STEPS):  # step 1 runs eagerly (learns the shapes), then recorded
+    losses, runs = [], []
+    for _ in range(STEPS):
+        r0 = _C.conv3x3w_npu_runs()  # step 1 runs eagerly (learns the shapes), then recorded
         opt.zero_grad(set_to_none=True)
         y = net(x)
         loss = y.float().square().mean()
@@ -71,7 +73,9 @@ def train(dev=DEV, dtype=torch.bfloat16):
         out.update({n: p.grad.cpu().float() for n, p in net.named_parameters()})
         opt.step()
         losses.append(loss.item())
+        runs.append(_C.conv3x3w_npu_runs() - r0)
     out["losses"] = torch.tensor(losses)
+    out["npu_runs"] = runs
     out.update({n: b.cpu().float() for n, b in net.named_buffers() if "running" in n})
     return out
 
@@ -120,7 +124,10 @@ check("chains ran", chains >= 2 * (STEPS - 1) and bwd >= STEPS - 1 and stages >=
 # As close to FP32 as the graph-off path (both bf16).  The gradients'
 # absolute errors are larger: LeakyReLU masks flip where the input ~ 0 under
 # the bf16 forward (each flip scales an element by 1 / 0.2).
-for k in ref:
+# Every conv of the net runs inside the chains: no per-op conv dispatch is
+# left in a steady step (the chain-fused dX are lazy and never read).
+check("no per-op conv dispatch", got["npu_runs"][-1] == 0, f"per step {got['npu_runs']} (graph off {ref['npu_runs']})")
+for k in (k for k in ref if k != "npu_runs"):
     e, e_ref = rel(got[k], fp32[k]), rel(ref[k], fp32[k])
     check(f"{k} vs fp32", e <= 1.25 * e_ref + (0.005 if k == "y" or "running" in k else 0.02),
           f"chain {100 * e:.2f}% graph off {100 * e_ref:.2f}%")
