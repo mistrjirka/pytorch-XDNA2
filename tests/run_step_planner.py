@@ -4,7 +4,8 @@ captured training step of a residual net (stem conv + 2 style_net
 ResBlocks): one forward submission with every forward conv / BatchNorm /
 activation / add, one backward submission with every activation backward and
 BatchNorm backward, the conv dXs inside it, and only the loss, the optimizer
-and BatchNorm's counters on the host.  No NPU work: the planner only reads
+and BatchNorm's counters on the host.  Programs follow the fragments the
+stages need (no BatchNorm: the base program).  No NPU work: the planner only reads
 the graph.
 
 Run: PYTHONPATH=<repo> python tests/run_step_planner.py
@@ -79,5 +80,15 @@ allowed = {"aten::add_.Tensor", "aten::_fused_adam_.", "aten::mean.", "aten::pow
 check("only loss, optimizer and counters on the host", host <= allowed, str(sorted(host - allowed)))
 dx = [where for _, op, where in plan["placement"] if op == "aten::convolution_backward_overrideable."]
 check("block conv dX inside the backward submission", sum(w.startswith("dX in") for w in dx) == 4, str(dx))
+# Without BatchNorm a forward submission needs no stats / coef fragment: it
+# runs on the base program, the per-op convs' own (no program switch).
+plain = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1, bias=False), nn.LeakyReLU(0.2),
+                      nn.Conv2d(128, 128, 3, padding=1, bias=False)).to("xdna", torch.bfloat16)
+with torch.no_grad():
+    plain(x).cpu()
+    with xdna_train.lazy_graph_capture() as nodes:
+        plain(x).cpu()
+subs = _C.plan_step_graph(nodes)["submissions"]
+check("no BatchNorm: base program", [(s["program"], len(s["stages"])) for s in subs] == [("base", 3)], str(subs))
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

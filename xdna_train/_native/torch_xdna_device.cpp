@@ -9142,6 +9142,7 @@ struct ChainStage {
 };
 struct ForwardChain {
   std::vector<ChainStage> stages;
+  std::string program = "fwd";  // the xclbin it runs on (step plan)
 };
 
 namespace chain_match {
@@ -9206,11 +9207,29 @@ ChainDryRun& chain_dry_run() {
 // submission's start (made before it, or by an earlier submission, or by a
 // stage of it that it links to) and no node in between writes it; else a new
 // submission starts at the stage.  So a host node between two stages (a
-// crossing) splits them.  Programs: forward stages on "fwd", backward stages
-// on "bwd" (conv3x3w.py PROGRAM_DROPS).
-// TODO(step 4 increment 3): programs from the stages' fragment sets and code
-// sizes (design case A), instead of the fixed fwd / bwd pair.
+// crossing) splits them.  Programs: each stage needs some optional code
+// fragments (stats, coef, epilogue); a submission runs on the first program
+// whose fragments cover all its stages' (base first: the per-op convs' own,
+// no switch), and a stage that would leave every program starts a new
+// submission (design case A, code memory).
+// TODO(step 4 increment 3b): programs built per fragment set (conv3x3w.py
+// taking a fragment list) instead of the fixed table below; needs a full
+// stream rebuild.
 namespace step_plan {
+
+// Optional fragments, and conv3x3w.py's PROGRAM_DROPS as what each program
+// keeps (keep in sync with the design).
+enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4 };
+struct Program {
+  const char* name;
+  unsigned keeps;
+};
+constexpr Program kPrograms[] = {{"base", kEpilogue}, {"fwd", kStats | kCoef}, {"bwd", kEpilogue | kCoef}};
+const char* program_for(unsigned needs) {
+  for (const auto& pr : kPrograms)
+    if ((needs & ~pr.keeps) == 0) return pr.name;
+  return nullptr;
+}
 
 struct Tensor {
   int64_t sid = -1;
@@ -9254,6 +9273,7 @@ struct Stage {
 };
 struct Submission {
   std::string program, grid;
+  unsigned needs = 0;  // fragments its stages use
   int start = 0;  // node: the submission runs before it
   std::vector<int> stages;
 };
@@ -9419,9 +9439,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
   };
   // Stage s (not yet in p.stages) joins submission k, or opens one.  Links
   // that must be local (in the same submission) are given in must_local.
-  auto place = [&](Stage st, const std::string& program, const std::string& grid,
-                   const std::vector<int>& must_local) -> int {
-    std::string key = program + "/" + grid;
+  // family: "fwd" or "bwd" (the chain executor that runs it); needs: the
+  // fragments the stage adds to its submission.
+  auto place = [&](Stage st, const std::string& family, const std::string& grid,
+                   const std::vector<int>& must_local, unsigned needs = 0) -> int {
+    std::string key = family + "/" + grid;
     auto it = open.find(key);
     // st with its links into other submissions dropped (they read the
     // finished tensor instead).
@@ -9433,6 +9455,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     };
     auto can_join = [&](int k) {
       const auto& sub = p.subs[size_t(k)];
+      if (!program_for(sub.needs | needs)) return false;  // code memory: case A
       for (int l : must_local)
         if (l < 0 || p.stages[size_t(l)].sub != k) return false;
       const Stage e = local_to(k);
@@ -9466,18 +9489,19 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       k = it->second;
     } else {
       // A new submission at this node; local links cannot cross into it.
-      if (!must_local.empty()) return -1;
+      if (!must_local.empty() || !program_for(needs)) return -1;
       for (auto [reader, t] : outside_reads(local_to(-1))) {
         if (!t) continue;
         auto r = read_of(reader, t);
         if (r && r->producer < 0 && r->pending) return -1;
       }
       k = int(p.subs.size());
-      p.subs.push_back({program, grid, st.node, {}});
+      p.subs.push_back({family, grid, 0, st.node, {}});
       open[key] = k;
     }
     st = local_to(k);
     st.sub = k;
+    p.subs[size_t(k)].needs |= needs;
     const int s = int(p.stages.size());
     p.stages.push_back(st);
     p.subs[size_t(k)].stages.push_back(s);
@@ -9552,7 +9576,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       else if (!per_channel(T(n, 1)) || !per_channel(T(n, 2)) || !per_channel(T(n, 3)) || !per_channel(T(n, 4))) {
         why = "BN: parameters not 128 bf16";
       } else if (kind_of(st.src) != int(Kind::Conv)) why = "BN: input not an NPU conv stage";
-      else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}) < 0) why = "BN: its conv in another submission";
+      else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}, kStats | kCoef) < 0) why = "BN: its conv in another submission";
     } else if (n.op == "aten::leaky_relu." || n.op == "aten::relu.") {
       st.kind = Kind::Act;
       st.src = from(i, T(n, 0));
@@ -9581,13 +9605,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           st.grad = Grad::FromSkip;
           local = {st.dz, st.skip};
         }
-        const int s = place(st, "bwd", grid_of(*gt), local);
+        const int s = place(st, "bwd", grid_of(*gt), local, kEpilogue);
         if (s < 0 && !local.empty()) {
           // Its dX in another submission: the gradient as an outside input.
           Stage o;
           o.kind = Kind::Epi;
           o.node = i;
-          if (place(o, "bwd", grid_of(*gt), {}) < 0) why = "act backward: gradient not ready";
+          if (place(o, "bwd", grid_of(*gt), {}, kEpilogue) < 0) why = "act backward: gradient not ready";
         } else if (s < 0) {
           why = "act backward: gradient not ready";
         } else if (st.grad == Grad::FromSkip) {
@@ -9602,7 +9626,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       else if (!z || z->sizes.size() != 4 || z->dtype != "BFloat16" || !per_channel(T(n, 2))) why = "BN backward: not 128 bf16";
       else if (kind_of(st.src) != int(Kind::Epi) || p.stages[size_t(st.src)].consumer >= 0) {
         why = "BN backward: gradient not from an NPU act-backward epilogue";
-      } else if (int s = place(st, "bwd", grid_of(*z), {st.src}); s < 0) {
+      } else if (int s = place(st, "bwd", grid_of(*z), {st.src}, kCoef); s < 0) {
         why = "BN backward: its gradient in another submission";
       } else {
         p.stages[size_t(st.src)].consumer = s;
@@ -9656,6 +9680,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     }
     sub.stages.clear();
   }
+  for (auto& sub : p.subs) sub.program = program_for(sub.needs);
   static const char* kinds[] = {"conv", "bn", "act", "add", "epi", "bnb", "sum"};
   for (const auto& st : p.stages) {
     if (st.dropped) continue;
@@ -9996,6 +10021,13 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
     *why = "streams building";
     return nullptr;
   }
+  if (!prog.kernel && program == "base") {
+    // The per-op convs' program: their hardware context, so running it after
+    // them is no program switch.
+    std::lock_guard<std::mutex> lock(rt->mutex);
+    rt->load_kernel_locked();
+    prog.kernel = rt->kernel;
+  }
   if (!prog.kernel) {
     const auto xclbin = std::filesystem::path(rt->builder.dir) / ("conv3x3w-" + program + ".xclbin");
     if (!std::filesystem::exists(xclbin) && !prog.xclbin_requested && !rt->builder.cmd.empty()) {
@@ -10300,7 +10332,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     }
   }
   const char* why = nullptr;
-  auto* prog = ready_program(rt, "fwd", stream, &why);
+  auto* prog = ready_program(rt, c.program, stream, &why);
   if (!prog) return skip(why);
 
   HostInputs host;
@@ -10515,6 +10547,7 @@ struct BackwardStage {
 };
 struct BackwardChain {
   std::vector<BackwardStage> stages;
+  std::string program = "bwd";
 };
 
 namespace chain_match {
@@ -10631,7 +10664,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     }
   }
   const char* why = nullptr;
-  auto* prog = ready_program(rt, "bwd", stream, &why);
+  auto* prog = ready_program(rt, c.program, stream, &why);
   if (!prog) return skip(why);
 
   // Outside gradients: their rows (NPU rows, or host rows of a plain tensor).
@@ -10804,6 +10837,7 @@ int local_index(const Submission& sub, int s) {
 }
 ForwardChain forward_chain(const Plan& p, const Submission& sub) {
   ForwardChain c;
+  c.program = sub.program;
   for (int k : sub.stages) {
     const auto& st = p.stages[size_t(k)];
     ChainStage cs;
@@ -10818,6 +10852,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
 }
 BackwardChain backward_chain(const Plan& p, const Submission& sub) {
   BackwardChain c;
+  c.program = sub.program;
   for (int k : sub.stages) {
     const auto& st = p.stages[size_t(k)];
     BackwardStage bs;
@@ -10936,7 +10971,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     for (const auto& sub : plan.subs) {
       if (sub.stages.empty()) continue;
       if (chain_dry_run().on) chain_dry_run().found.push_back(step_plan::describe_submission(g, plan, sub));
-      if (sub.program == "fwd") {
+      if (plan.stages[size_t(sub.stages[0])].kind < step_plan::Kind::Epi) {
         auto c = step_plan::forward_chain(plan, sub);
         chains.emplace(c.stages.front().node, std::move(c));
       } else {
