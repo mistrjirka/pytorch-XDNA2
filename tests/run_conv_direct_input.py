@@ -20,6 +20,10 @@ os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
 os.environ.setdefault("XDNA_CONV3X3W_DW_MIN_MACS", "0")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
+# Bit-equality holds for stage 6 alone: the stage 7 prologue applies the
+# BatchNorm on the core (bf16 scale), so it is checked separately with a
+# tolerance (the prologue child below).
+os.environ.setdefault("XDNA_CONV_PROLOGUE", "0")
 
 import torch
 import torch.nn as nn
@@ -90,6 +94,12 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run([sys.executable, __file__], env=env, check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ref = torch.load(path)
+    # Prologue on: direct reads of plain NPU rows (no pending pointwise) as
+    # well, which must not materialize anything for the dW.
+    env = dict(os.environ, XDNA_CONV_PROLOGUE="1", _DIRECT_CHILD=path)
+    subprocess.run([sys.executable, __file__], env=env, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pro = torch.load(path)
 direct = phases.get("npu_conv3x3w.direct_flush", 0)
 # dX convs reading directly: the 4 block convs (the stem's dX is not needed;
 # the cat slices are packed).
@@ -98,5 +108,18 @@ check("NPU dW ran for every conv", phases.get("npu_conv3x3w.dw.run", 0) >= 8,
       str({k: v for k, v in phases.items() if "dw" in k}))
 for name in ref:
     check(f"{name} grad equals packed path", torch.equal(got[name], ref[name]))
+# Both NPU paths are bf16; LeakyReLU masks flip where the input is ~0, and the
+# flips grow toward the input (packed vs prologue differ by up to ~7 % at the
+# stem).  So the prologue path must be as close to FP32 as the packed path.
+torch.manual_seed(0)
+net32 = Net().to(torch.bfloat16).float()
+x32 = torch.randn(4, 64, 64, 64).bfloat16().float()
+net32(x32).square().mean().backward()
+for name, p32 in net32.named_parameters():
+    g = p32.grad
+    e_pro = float((pro[name].float() - g).norm() / g.norm())
+    e_ref = float((ref[name].float() - g).norm() / g.norm())
+    check(f"{name} grad with the prologue as close to FP32 as packed", e_pro <= 1.25 * e_ref + 5e-3,
+          f"rel {e_pro:.1e} vs packed {e_ref:.1e}")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

@@ -4085,11 +4085,16 @@ struct XdnaConv3x3wRuntime {
     // The direct variant (no host pack), when its streams are built.
     std::optional<Conv3x3wPlan> dp;
     Conv3x3wStream* ds = nullptr;
+    // NPU rows without a pending pointwise are the dW's X as they are (its
+    // plan reads them through conv_direct_input): nothing to materialize.
+    bool plain_rows = false;
     if (conv_prologue_enabled()) {
       auto q = plan(input, weight, false, stride, padding, dilation, transposed, output_padding,
                     groups, true);
       if (q && q->prologue) {
-        if ((!keep || mat_ready(*q, nullptr)) && (ds = stream(*q))) dp = std::move(q);
+        const auto pin = conv_prologue_input(input);
+        plain_rows = pin && !pin->seg;
+        if ((!keep || plain_rows || mat_ready(*q, nullptr)) && (ds = stream(*q))) dp = std::move(q);
       } else if (!p->stride2 && !p->tap_class && p->strips == 1) {
         // P2: a channel cat of rows tensors, read from each source
         // (conv3x3w.py --srcs).
@@ -4133,7 +4138,7 @@ struct XdnaConv3x3wRuntime {
                    multi ? &*multi : nullptr);
     if (packed) attach_packed(input, p->chunks, std::move(packed));
     std::shared_ptr<Conv3x3wMatRows> mr;
-    if (keep && p->prologue) {
+    if (keep && p->prologue && (multi || !plain_rows)) {
       mr = materialize(input, mats, mss, multi ? &*multi : nullptr);
       attach_mat_rows(input, mr);
     }
