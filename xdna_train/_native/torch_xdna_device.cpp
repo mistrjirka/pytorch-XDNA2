@@ -8909,7 +8909,157 @@ bool node_arguments(const DeferredNode& n, torch::jit::Stack& stack) {
   return needed;
 }
 
+// Graph capture (lazy_graph_capture_begin/end, plan step 4): every node that
+// runs inside the window, described before it runs, as JSON for the planner.
+// A storage is identified by a small id; a fresh output always gets a new id
+// (a freed storage's address can be reused within the window).  Guarded by
+// lazy_graph_mutex() (nodes run under it).
+struct LazyCapture {
+  bool on = false;
+  std::unordered_map<const c10::StorageImpl*, int64_t> sid;
+  int64_t next = 0;
+  std::string json;
+  size_t nodes = 0;
+};
+LazyCapture& lazy_capture() {
+  static auto* c = new LazyCapture();  // process lifetime
+  return *c;
+}
+
+int64_t capture_sid(LazyCapture& c, const c10::StorageImpl* st, bool fresh) {
+  if (fresh) return c.sid[st] = c.next++;
+  auto [it, added] = c.sid.emplace(st, c.next);
+  if (added) ++c.next;
+  return it->second;
+}
+
+void capture_ints(std::string& o, c10::IntArrayRef v) {
+  o += '[';
+  for (size_t i = 0; i < v.size(); ++i) o += (i ? "," : "") + std::to_string(v[i]);
+  o += ']';
+}
+
+void capture_tensor(std::string& o, LazyCapture& c, const at::Tensor& t) {
+  if (!t.defined()) {
+    o += "null";
+    return;
+  }
+  o += "{\"s\":" + std::to_string(capture_sid(c, t.storage().unsafeGetStorageImpl(), false)) + ",\"sh\":";
+  capture_ints(o, t.sizes());
+  o += ",\"st\":";
+  capture_ints(o, t.strides());
+  o += ",\"o\":" + std::to_string(t.storage_offset()) + ",\"dt\":\"" + c10::toString(t.scalar_type()) +
+       "\",\"x\":" + (is_xdna(t) ? "1" : "0") + "}";
+}
+
+void capture_value(std::string& o, LazyCapture& c, const c10::IValue& iv) {
+  if (iv.isTensor()) {
+    capture_tensor(o, c, iv.toTensor());
+  } else if (iv.isTensorList()) {
+    o += '[';
+    bool first = true;
+    for (const at::Tensor t : iv.toTensorList()) {
+      if (!first) o += ',';
+      first = false;
+      capture_tensor(o, c, t);
+    }
+    o += ']';
+  } else if (iv.isNone()) {
+    o += "null";
+  } else if (iv.isBool()) {
+    o += iv.toBool() ? "true" : "false";
+  } else if (iv.isInt()) {
+    o += std::to_string(iv.toInt());
+  } else if (iv.isDouble()) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.9g", iv.toDouble());
+    o += std::isfinite(iv.toDouble()) ? b : "null";
+  } else if (iv.isIntList()) {
+    capture_ints(o, iv.toIntVector());
+  } else if (iv.isList()) {
+    o += '[';
+    bool first = true;
+    for (const auto& e : iv.toListRef()) {
+      if (!first) o += ',';
+      first = false;
+      capture_value(o, c, e);
+    }
+    o += ']';
+  } else {
+    o += "\"" + std::string(iv.tagKind()) + "\"";
+  }
+}
+
+// {"op", "seq", "args": [...], "w": [indices of written args], "out": [fresh
+// output or {"alias": arg}]}.
+void capture_node(const DeferredNode& n) {
+  auto& c = lazy_capture();
+  std::string o = "{\"op\":\"" + n.op.schema().name() + "." + n.op.schema().overload_name() +
+                  "\",\"seq\":" + std::to_string(n.seq) + ",\"args\":[";
+  auto weak_view = [&](const DeferredNode::WeakView& v) {
+    auto st = v.storage.lock();
+    if (!v.defined || !st) {
+      o += "null";
+      return;
+    }
+    o += "{\"s\":" + std::to_string(capture_sid(c, st.get(), false)) + ",\"sh\":";
+    capture_ints(o, v.sizes);
+    o += ",\"st\":";
+    capture_ints(o, v.strides);
+    o += ",\"o\":" + std::to_string(v.offset) + ",\"dt\":\"" + c10::toString(v.dtype) + "\",\"x\":1}";
+  };
+  for (size_t i = 0; i < n.inputs.size(); ++i) {
+    if (i) o += ',';
+    // out= targets are held weakly (not in inputs).
+    const auto ww = std::find_if(n.weak_writes.begin(), n.weak_writes.end(),
+                                 [&](const auto& w) { return w.arg == i; });
+    if (ww == n.weak_writes.end()) {
+      capture_value(o, c, n.inputs[i]);
+    } else if (ww->list) {
+      o += '[';
+      for (size_t k = 0; k < ww->views.size(); ++k) {
+        if (k) o += ',';
+        weak_view(ww->views[k]);
+      }
+      o += ']';
+    } else {
+      weak_view(ww->views.at(0));
+    }
+  }
+  o += "],\"w\":[";
+  const auto& args = n.op.schema().arguments();
+  bool first = true;
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (args[i].alias_info() && args[i].alias_info()->isWrite()) {
+      o += (first ? "" : ",") + std::to_string(i);
+      first = false;
+    }
+  }
+  o += "],\"out\":[";
+  for (size_t j = 0; j < n.out_meta.size(); ++j) {
+    if (j) o += ',';
+    const auto& m = n.out_meta[j];
+    if (m.alias_arg >= 0) {
+      o += "{\"alias\":" + std::to_string(m.alias_arg) + "}";
+      continue;
+    }
+    auto so = j < n.outputs.size() ? n.outputs[j].lock() : c10::intrusive_ptr<c10::StorageImpl>();
+    if (!m.defined || !so) {
+      o += "null";
+      continue;
+    }
+    o += "{\"s\":" + std::to_string(capture_sid(c, so.get(), true)) + ",\"sh\":";
+    capture_ints(o, m.sizes);
+    o += ",\"st\":";
+    capture_ints(o, m.strides);
+    o += ",\"dt\":\"" + std::string(c10::toString(m.dtype)) + "\"}";
+  }
+  o += "]}";
+  c.json += (c.nodes++ ? ",\n" : "") + o;
+}
+
 void execute_node(DeferredNode& n) {
+  if (!n.done && lazy_capture().on) capture_node(n);
   if (!n.done && lazy_debug()) std::fprintf(stderr, "lazy run #%lu %s\n", (unsigned long)n.seq, n.op.schema().name().c_str());
   if (n.done) {
     if (n.error) std::rethrow_exception(n.error);
@@ -10605,6 +10755,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   });
   // Per op (with XDNA_PROFILE_MAPPED_CPU=1): "eager" counts ops that ran at
   // once and why, "flush" counts eager ops that had to run recorded nodes.
+  // Plan step 4: the nodes that run between begin and end, as a JSON list.
+  m.def("lazy_graph_capture_begin", []() {
+    std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+    auto& c = lazy_capture();
+    c = LazyCapture();
+    c.on = true;
+  });
+  m.def("lazy_graph_capture_end", []() {
+    std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+    auto& c = lazy_capture();
+    std::string out = "[" + c.json + "]";
+    c = LazyCapture();
+    return out;
+  });
   m.def("lazy_graph_stats", []() {
     auto& c = lazy_graph_counts();
     std::lock_guard<std::mutex> guard(c.m);

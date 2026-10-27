@@ -814,6 +814,28 @@ def allocator_stats() -> dict[str, int]:
     return dict(_C.allocator_stats())
 
 
+class lazy_graph_capture:
+    """The lazy graph's (XDNA_LAZY_GRAPH=1) nodes that run inside the block,
+    in run order, as dicts for the step 4 planner: {"op", "seq", "args",
+    "w" (written arg indices), "out"}.  A tensor is {"s": storage id, "sh",
+    "st", "o", "dt", "x": on xdna}; a fresh output gets a new storage id, so a
+    reader of id s depends on the last node that output or wrote s.  Make the
+    nodes run inside the block (e.g. loss.item()).
+
+        with xdna_train.lazy_graph_capture() as nodes:
+            ...one training step...
+    """
+
+    def __enter__(self) -> list[dict]:
+        register_xdna_device()
+        self.nodes: list[dict] = []
+        _C.lazy_graph_capture_begin()
+        return self.nodes
+
+    def __exit__(self, *exc) -> None:
+        self.nodes.extend(json.loads(_C.lazy_graph_capture_end()))
+
+
 def lazy_graph_stats() -> dict[str, dict[str, int]]:
     """Lazy graph (XDNA_LAZY_GRAPH=1) per-op counters, collected with
     XDNA_PROFILE_MAPPED_CPU=1: "eager" = ops that ran at once (reason in

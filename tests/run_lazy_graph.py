@@ -150,6 +150,24 @@ for _ in range(2):  # the first call learns the shapes; the second is recorded
     src.data = dst
 check("argument object rebound after the call", torch.equal(dst.cpu(), x_cpu.bfloat16()))
 
+# Capture (the step 4 planner's input): the nodes that ran, in order, with the
+# dataflow by storage id: a reader of s depends on the last node that output
+# or wrote s.
+with xdna_train.lazy_graph_capture() as nodes:
+    p = a + b
+    q = torch.empty_like(p)
+    torch.mul(p, 3, out=q)
+    q.add_(1)
+    _ = q.cpu()
+ops = [n["op"] for n in nodes]
+ok = ops == ["aten::add.Tensor", "aten::mul.out", "aten::add_.Tensor"]
+if ok:
+    sp, sq = nodes[0]["out"][0]["s"], nodes[1]["args"][-1]["s"]
+    ok = (nodes[1]["args"][0]["s"] == sp and nodes[1]["w"] == [len(nodes[1]["args"]) - 1]
+          and nodes[2]["args"][0]["s"] == sq and nodes[2]["w"] == [0]
+          and nodes[0]["args"][0]["sh"] == list(a.shape))
+check("capture: ops, out= target and dataflow", ok, str(ops))
+
 d0 = stats()["lazy_graph_dropped"]
 dead = a * 5
 del dead
