@@ -188,6 +188,11 @@ struct LazyInside {
 // regions for their own convolutions): 0 = cost model, 1 = NPU if it can run,
 // 2 = CPU.  g_conv3x3w_npu_runs counts convolutions actually executed on the NPU.
 thread_local int g_conv_placement = 0;
+// Set around the dW of a conv whose dX ran inside a backward chain: its dW
+// goes to the NPU dW program whatever its size (the size floor is for a CPU
+// dW that overlaps the conv's NPU dX; behind a chain there is none, it would
+// be serial host work).
+thread_local bool g_conv_dw_npu = false;
 
 // Measured placement, per forward conv shape (like cudnn.benchmark): the cost
 // model's CPU constant only holds in one power state (power-saver: lab04's
@@ -4292,7 +4297,7 @@ struct XdnaConv3x3wDwRuntime {
         p.w < 1) {
       return std::nullopt;
     }
-    if (p.batch * p.h * p.w * p.real_cin * p.cout * 9 < min_macs) return std::nullopt;
+    if (p.batch * p.h * p.w * p.real_cin * p.cout * 9 < min_macs && !g_conv_dw_npu) return std::nullopt;
     const auto tiles = conv3x3w_strips(p.w);
     p.strips = tiles.s; p.strip_out = tiles.so; p.grid_w = tiles.wg;
     p.wp = p.grid_w + 2;
@@ -10398,6 +10403,10 @@ void run_lazy_result(DeferredNode& n, LazyResult kind) {
     const auto mask = n.inputs[9].toBoolList();
     if (mask.get(1) || mask.get(2)) {
       n.inputs[9] = c10::IValue(c10::List<bool>({false, mask.get(1), mask.get(2)}));
+      struct DwNpu {
+        DwNpu() { g_conv_dw_npu = true; }
+        ~DwNpu() { g_conv_dw_npu = false; }
+      } dw_npu;
       execute_node(n);
     }
     args[9] = c10::IValue(c10::List<bool>({true, false, false}));
