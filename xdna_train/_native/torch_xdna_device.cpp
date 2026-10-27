@@ -9461,22 +9461,25 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
 void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets, ShimBo* base,
             const char* phase) {
   std::vector<uint32_t> joined;
-  for (size_t k = 0; k < stream.size(); ++k) {
-    if (stream[k].first.empty()) continue;
-    auto w = prog.words.at(stream[k].first);
-    patch_targets(w, targets[k], base);
-    join(joined, w);
+  {
+    ScopedMappedCpu prep_phase("npu_chain.join_upload");
+    for (size_t k = 0; k < stream.size(); ++k) {
+      if (stream[k].first.empty()) continue;
+      auto w = prog.words.at(stream[k].first);
+      patch_targets(w, targets[k], base);
+      join(joined, w);
   }
-  const size_t bytes = joined.size() * 4;
-  if (bytes > prog.instr_bytes) {
-    if (prog.instr) shim_bo_free(prog.instr);
-    prog.instr = shim_bo_alloc(xdna_device(), prog.kernel, bytes, 1, shim_kernel_group_id(prog.kernel, 1));
-    TORCH_CHECK(prog.instr, "failed to allocate the conv chain stream: ", shim_last_error());
-    prog.instr_bytes = bytes;
+    const size_t bytes = joined.size() * 4;
+    if (bytes > prog.instr_bytes) {
+      if (prog.instr) shim_bo_free(prog.instr);
+      prog.instr = shim_bo_alloc(xdna_device(), prog.kernel, bytes, 1, shim_kernel_group_id(prog.kernel, 1));
+      TORCH_CHECK(prog.instr, "failed to allocate the conv chain stream: ", shim_last_error());
+      prog.instr_bytes = bytes;
   }
-  TORCH_CHECK(shim_bo_write(prog.instr, joined.data(), bytes, 0) == 0 && shim_bo_sync_to_device(prog.instr) == 0,
-              "failed to upload the conv chain stream: ", shim_last_error());
-  ScopedMappedCpu run_phase(phase);
+    TORCH_CHECK(shim_bo_write(prog.instr, joined.data(), bytes, 0) == 0 && shim_bo_sync_to_device(prog.instr) == 0,
+                "failed to upload the conv chain stream: ", shim_last_error());
+  }
+  ScopedMappedCpu run_phase(phase);  // dispatch and NPU wait
   ShimBo* data[5] = {base, base, base, base, base};
   Conv3x3wRun run;
   run.r = shim_run_kernel_start(prog.kernel, 3, prog.instr, joined.size(), data, 5);
