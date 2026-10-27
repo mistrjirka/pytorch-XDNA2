@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Plan step 4: the step planner (_C.plan_step_graph, a pure function) on a
+captured training step of a residual net (stem conv + 2 style_net
+ResBlocks): one forward submission with every forward conv / BatchNorm /
+activation / add, one backward submission with every activation backward and
+BatchNorm backward, the conv dXs inside it, and only the loss, the optimizer
+and BatchNorm's counters on the host.  No NPU work: the planner only reads
+the graph.
+
+Run: PYTHONPATH=<repo> python tests/run_step_planner.py
+"""
+import os
+import sys
+
+os.environ["XDNA_LAZY_GRAPH"] = "1"
+os.environ["XDNA_NPU_MODE"] = "0"
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import xdna_train
+
+xdna_train.register_xdna_device()
+from xdna_train.device import _C  # noqa: E402
+
+
+class Block(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.conv1 = nn.Conv2d(c, c, 3, padding=1, bias=False)
+        self.norm1 = nn.BatchNorm2d(c)
+        self.conv2 = nn.Conv2d(c, c, 3, padding=1, bias=False)
+        self.norm2 = nn.BatchNorm2d(c)
+
+    def forward(self, x):
+        y = F.leaky_relu(self.norm1(self.conv1(x)), 0.2)
+        return F.leaky_relu(self.norm2(self.conv2(y)) + x, 0.2)
+
+
+torch.manual_seed(0)
+net = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1, bias=False), Block(128), Block(128)).to("xdna", torch.bfloat16)
+opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+x = torch.randn(2, 128, 8, 8).bfloat16().to("xdna")
+
+
+def step():
+    opt.zero_grad(set_to_none=True)
+    loss = net(x).float().square().mean()
+    loss.backward()
+    opt.step()
+    return loss.item()
+
+
+step()  # first calls run eagerly (they learn the output shapes)
+with xdna_train.lazy_graph_capture() as nodes:
+    step()
+plan = _C.plan_step_graph(nodes)
+failures = []
+
+
+def check(name, ok, detail=""):
+    print(f"{name}: {'OK' if ok else 'FAIL'} {detail}", flush=True)
+    if not ok:
+        failures.append(name)
+
+
+subs = plan["submissions"]
+kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
+fwd = ["conv"] + ["conv", "bn", "act", "conv", "bn", "add", "act"] * 2
+bwd = ["epi", "bnb", "epi", "bnb", "epi", "bnb", "epi", "bnb", "sum"]
+check("one forward submission", [s["program"] for s in subs] == ["fwd", "bwd"] and kinds[0] == fwd, str(kinds[:1]))
+check("one backward submission", len(kinds) > 1 and kinds[1] == bwd, str(kinds[1:]))
+grads = [s.split("/")[-1] for s in subs[1]["stages"] if s.startswith("epi")] if len(subs) > 1 else []
+check("backward gradient sources", grads == ["out", "dx", "skip", "dx"], str(grads))
+host = {op for _, op, where in plan["placement"] if where.startswith("host")}
+allowed = {"aten::add_.Tensor", "aten::_fused_adam_.", "aten::mean.", "aten::pow.Tensor_Scalar_out",
+           "aten::mul.out", "aten::div.out", "aten::fill_.Scalar", "aten::_copy_from.", "aten::expand.",
+           "aten::convolution_backward_overrideable."}  # the last: the stem's dW (its input needs no grad)
+check("only loss, optimizer and counters on the host", host <= allowed, str(sorted(host - allowed)))
+dx = [where for _, op, where in plan["placement"] if op == "aten::convolution_backward_overrideable."]
+check("block conv dX inside the backward submission", sum(w.startswith("dX in") for w in dx) == 4, str(dx))
+print("ALL OK" if not failures else f"FAILED: {failures}")
+sys.exit(1 if failures else 0)

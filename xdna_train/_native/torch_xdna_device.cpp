@@ -9321,6 +9321,709 @@ std::string describe_chain(const ForwardChain& c, const std::vector<std::shared_
 }
 
 // Runs `root` and every recorded node it depends on, in record order.
+// ---------------------------------------------------------------------------
+// Plan step 4: the step planner (NPU_Execution_Architecture_v3 section 4).
+// A pure function from the captured step graph to a plan of the WHOLE
+// graph: every node is placed (an engine stage, a fragment of one, a result
+// made lazy by a fusion, or the host with a reason), and the stages are
+// grouped into submissions (one joined NPU stream each) on a program.
+// The catalogue is what the chain executors run today: conv 3x3 s1 128 ch
+// (forward with stats, dX with epilogue / identity skip), BatchNorm forward
+// (coef stage + consumer prologue) and backward (coef bwd + sum), LeakyReLU /
+// ReLU forward (consumer prologue), LeakyReLU backward (dX epilogue), residual
+// add (sum stage, identity tap).  New engines (plan step 5) are new entries.
+// Submissions: stages in record order; a stage joins the open submission of
+// its program and grid when everything it reads is ready at that
+// submission's start (made before it, or by an earlier submission, or by a
+// stage of it that it links to) and no node in between writes it; else a new
+// submission starts at the stage.  So a host node between two stages (a
+// crossing) splits them.  Programs: forward stages on "fwd", backward stages
+// on "bwd" (conv3x3w.py PROGRAM_DROPS).
+// TODO(step 4 increment 3): programs from the stages' fragment sets and code
+// sizes (design case A), instead of the fixed fwd / bwd pair.
+namespace step_plan {
+
+struct Tensor {
+  int64_t sid = -1;
+  std::vector<int64_t> sizes, strides;
+  int64_t offset = 0;
+  std::string dtype;
+  bool xdna = true;
+  bool pending = false;  // a deferred output not made yet (backend graphs only)
+};
+struct Value {
+  enum Kind { None, Tensor_, Scalar, Bool, Ints, Bools, List } kind = None;
+  Tensor t;
+  double num = 0;
+  bool b = false;
+  std::vector<int64_t> ints;
+  std::vector<bool> bools;
+  std::vector<Value> list;
+};
+struct Node {
+  std::string op;  // "aten::add.Tensor": schema name "." overload
+  int64_t seq = 0;
+  std::vector<Value> args;
+  std::vector<int> writes;          // written arguments (schema, out=)
+  std::vector<std::optional<Tensor>> out;  // fresh outputs (sid, meta)
+  std::vector<int> out_alias;       // per output: the argument it aliases, or -1
+};
+using Graph = std::vector<Node>;
+
+enum class Kind { Conv, Bn, Act, Add, Epi, BnB, Sum };
+enum class Grad { FromDx, FromSkip, FromOutside };
+struct Stage {
+  Kind kind = Kind::Conv;
+  int node = 0;
+  int src = -1, src2 = -1;           // forward links; BnB: its Epi
+  Grad grad = Grad::FromOutside;     // Epi
+  int conv = -1, add = -1;           // Epi FromDx / FromSkip, Sum: the conv backward / add node
+  int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
+  int consumer = -1;                 // Epi: the BnB stage reading it
+  int sub = -1;
+  bool dropped = false;
+};
+struct Submission {
+  std::string program, grid;
+  int start = 0;  // node: the submission runs before it
+  std::vector<int> stages;
+};
+struct Plan {
+  std::vector<Stage> stages;
+  std::vector<Submission> subs;
+  std::vector<std::string> placement;  // per node
+  std::vector<int> dropped;            // nodes of submissions without an engine (plan_step reruns)
+};
+
+const Tensor* T(const Node& n, size_t i) {
+  return i < n.args.size() && n.args[i].kind == Value::Tensor_ ? &n.args[i].t : nullptr;
+}
+bool ints_are(const Value& v, int64_t x) {
+  if (v.kind != Value::Ints) return false;
+  for (auto e : v.ints)
+    if (e != x) return false;
+  return true;
+}
+double num(const Value& v) { return v.kind == Value::Bool ? double(v.b) : v.num; }
+bool contiguous(const Tensor& t) {
+  int64_t st = 1;
+  for (size_t d = t.sizes.size(); d-- > 0;) {
+    if (t.sizes[d] != 1 && t.strides[d] != st) return false;
+    st *= t.sizes[d];
+  }
+  return true;
+}
+// The whole of a 4-D bf16 NPU tensor (a stage's input or output).
+bool whole(const Tensor* t) {
+  return t && t->sizes.size() == 4 && t->dtype == "BFloat16" && t->xdna && t->offset == 0 && contiguous(*t);
+}
+bool per_channel(const Tensor* t) {
+  return t && t->sizes.size() == 1 && t->sizes[0] == 128 && t->dtype == "BFloat16" && t->xdna;
+}
+bool grid_ok(const Tensor* t) { return whole(t) && t->sizes[1] == 128 && t->sizes[3] <= 64; }
+std::string grid_of(const Tensor& t) {
+  return std::to_string(t.sizes[0]) + "x" + std::to_string(t.sizes[2]) + "x" + std::to_string(t.sizes[3]);
+}
+
+// Why the conv3x3w stages do not take forward conv n ("" when they do).
+std::string conv_reason(const Node& n) {
+  const auto *x = T(n, 0), *w = T(n, 1);
+  if (!x || !w || x->dtype != "BFloat16") return "conv: not bf16";
+  if (w->sizes.size() != 4 || w->sizes[2] != 3 || w->sizes[3] != 3) {
+    return "conv: kernel " + (w->sizes.size() == 4 ? std::to_string(w->sizes[2]) + "x" + std::to_string(w->sizes[3]) : "?");
+  }
+  if (!ints_are(n.args[3], 1)) return "conv: stride 2";
+  if (!ints_are(n.args[4], 1) || !ints_are(n.args[5], 1) || num(n.args[6]) != 0 || num(n.args[8]) != 1) {
+    return "conv: padding/dilation/transposed/groups";
+  }
+  if (n.args[2].kind != Value::None) return "conv: bias";
+  if (w->sizes[1] != 128) return "conv: cin " + std::to_string(w->sizes[1]);
+  if (w->sizes[0] != 128) return "conv: cout " + std::to_string(w->sizes[0]);
+  if (x->sizes[3] > 64) return "conv: width " + std::to_string(x->sizes[3]) + " (strips)";
+  if (!whole(x)) return "conv: input not a whole NPU tensor";
+  return "";
+}
+bool conv_bwd_ok(const Node& n) {
+  if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
+  const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
+  return grid_ok(g) && x && x->sizes == g->sizes && w && w->sizes == std::vector<int64_t>{128, 128, 3, 3} &&
+         w->dtype == "BFloat16" && ints_are(n.args[3], 1) && ints_are(n.args[4], 1) && ints_are(n.args[5], 1) &&
+         num(n.args[6]) == 0 && num(n.args[8]) == 1 && n.args[9].kind == Value::Bools && !n.args[9].bools.empty() &&
+         n.args[9].bools[0];
+}
+
+Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
+  Plan p;
+  const int nn = int(g.size());
+  p.placement.assign(size_t(nn), "");
+  // Dataflow: per node its reads (sid, producer = last writer, -1: from
+  // before the graph); fresh[sid] = (node, output).
+  struct Read {
+    int64_t sid;
+    int producer;
+    bool pending;
+  };
+  std::vector<std::vector<Read>> reads(static_cast<size_t>(nn));
+  std::vector<std::vector<int64_t>> writes(static_cast<size_t>(nn));
+  std::unordered_map<int64_t, std::pair<int, int>> fresh;
+  std::unordered_map<int64_t, int> last;
+  auto tensors = [](const Value& v, auto&& f) {
+    std::function<void(const Value&)> walk = [&](const Value& x) {
+      if (x.kind == Value::Tensor_) f(x.t);
+      else if (x.kind == Value::List)
+        for (const auto& e : x.list) walk(e);
+    };
+    walk(v);
+  };
+  for (int i = 0; i < nn; ++i) {
+    const auto& n = g[size_t(i)];
+    for (const auto& a : n.args)
+      tensors(a, [&](const Tensor& t) {
+        auto it = last.find(t.sid);
+        reads[size_t(i)].push_back({t.sid, it == last.end() ? -1 : it->second, t.pending});
+      });
+    std::vector<int> wargs = n.writes;
+    for (int a : n.out_alias)
+      if (a >= 0) wargs.push_back(a);
+    for (int a : wargs)
+      if (size_t(a) < n.args.size()) tensors(n.args[size_t(a)], [&](const Tensor& t) { writes[size_t(i)].push_back(t.sid); });
+    for (size_t j = 0; j < n.out.size(); ++j)
+      if (n.out[j]) {
+        writes[size_t(i)].push_back(n.out[j]->sid);
+        fresh[n.out[j]->sid] = {i, int(j)};
+      }
+    for (auto s : writes[size_t(i)]) last[s] = i;
+  }
+  // The read of tensor t by node i: its producer.
+  auto producer_of = [&](int i, const Tensor* t) {
+    for (const auto& r : reads[size_t(i)])
+      if (t && r.sid == t->sid) return r.producer;
+    return -1;
+  };
+  auto read_of = [&](int i, const Tensor* t) -> std::optional<Read> {
+    for (const auto& r : reads[size_t(i)])
+      if (t && r.sid == t->sid) return r;
+    return std::nullopt;
+  };
+  std::vector<int> stage_of(static_cast<size_t>(nn), -1);
+  // The stage whose node made t whole as its output j (default 0).
+  auto from = [&](int i, const Tensor* t, int j = 0) {
+    if (!whole(t)) return -1;
+    auto f = fresh.find(t->sid);
+    if (f == fresh.end() || f->second.second != j || producer_of(i, t) != f->second.first) return -1;
+    return stage_of[size_t(f->second.first)];
+  };
+  auto kind_of = [&](int s) { return s < 0 ? -1 : int(p.stages[size_t(s)].kind); };
+  std::map<std::string, int> open;  // program + grid -> submission
+
+  // What stage s reads from outside its links: (reader node, tensor).
+  auto outside_reads = [&](const Stage& st) {
+    std::vector<std::pair<int, const Tensor*>> r;
+    const auto& n = g[size_t(st.node)];
+    switch (st.kind) {
+      case Kind::Conv:
+        if (st.src < 0) r.push_back({st.node, T(n, 0)});
+        r.push_back({st.node, T(n, 1)});
+        break;
+      case Kind::Bn:
+        for (size_t a : {1, 2}) r.push_back({st.node, T(n, a)});
+        break;
+      case Kind::Add:
+        if (st.src < 0) r.push_back({st.node, T(n, 0)});
+        if (st.src2 < 0) r.push_back({st.node, T(n, 1)});
+        break;
+      case Kind::Act:
+        break;
+      case Kind::Epi:
+        r.push_back({st.node, T(n, 1)});
+        if (st.grad == Grad::FromOutside) r.push_back({st.node, T(n, 0)});
+        else r.push_back({st.conv, T(g[size_t(st.conv)], 2)});
+        break;
+      case Kind::BnB:
+        for (size_t a : {1, 2, 5, 6}) r.push_back({st.node, T(n, a)});
+        break;
+      case Kind::Sum:
+        r.push_back({st.conv, T(g[size_t(st.conv)], 2)});
+        break;
+    }
+    return r;
+  };
+  // Stage s (not yet in p.stages) joins submission k, or opens one.  Links
+  // that must be local (in the same submission) are given in must_local.
+  auto place = [&](Stage st, const std::string& program, const std::string& grid,
+                   const std::vector<int>& must_local) -> int {
+    std::string key = program + "/" + grid;
+    auto it = open.find(key);
+    // st with its links into other submissions dropped (they read the
+    // finished tensor instead).
+    auto local_to = [&](int k) {
+      Stage e = st;
+      for (int* l : {&e.src, &e.src2})
+        if (*l >= 0 && p.stages[size_t(*l)].sub != k) *l = -1;
+      return e;
+    };
+    auto can_join = [&](int k) {
+      const auto& sub = p.subs[size_t(k)];
+      for (int l : must_local)
+        if (l < 0 || p.stages[size_t(l)].sub != k) return false;
+      const Stage e = local_to(k);
+      for (auto [reader, t] : outside_reads(e)) {
+        if (!t) continue;
+        auto r = read_of(reader, t);
+        if (!r) continue;
+        if (r->producer < 0) {
+          if (r->pending) return false;
+          continue;
+        }
+        const int ps = stage_of[size_t(r->producer)];
+        if (ps >= 0 && p.stages[size_t(ps)].sub == k) return false;  // an unlinked read of its own submission
+        if (ps >= 0 ? p.subs[size_t(p.stages[size_t(ps)].sub)].start >= sub.start : r->producer >= sub.start) {
+          return false;
+        }
+      }
+      // No other node between the start and this stage writes what it reads.
+      std::unordered_set<int64_t> rd;
+      for (auto [reader, t] : outside_reads(e))
+        if (t) rd.insert(t->sid);
+      for (int i = sub.start; i < st.node; ++i) {
+        if (stage_of[size_t(i)] >= 0) continue;
+        for (auto s : writes[size_t(i)])
+          if (rd.count(s)) return false;
+      }
+      return true;
+    };
+    int k = -1;
+    if (it != open.end() && can_join(it->second)) {
+      k = it->second;
+    } else {
+      // A new submission at this node; local links cannot cross into it.
+      if (!must_local.empty()) return -1;
+      for (auto [reader, t] : outside_reads(local_to(-1))) {
+        if (!t) continue;
+        auto r = read_of(reader, t);
+        if (r && r->producer < 0 && r->pending) return -1;
+      }
+      k = int(p.subs.size());
+      p.subs.push_back({program, grid, st.node, {}});
+      open[key] = k;
+    }
+    st = local_to(k);
+    st.sub = k;
+    const int s = int(p.stages.size());
+    p.stages.push_back(st);
+    p.subs[size_t(k)].stages.push_back(s);
+    stage_of[size_t(st.node)] = s;
+    return s;
+  };
+
+  // Backward helpers (as the chain executor's matcher).
+  auto dz_of = [&](int c) {
+    if (!conv_bwd_ok(g[size_t(c)])) return -1;
+    const int b = from(c, T(g[size_t(c)], 0));
+    return kind_of(b) == int(Kind::BnB) ? b : -1;
+  };
+  std::unordered_set<int> fused_adds;
+  auto skip_add = [&](int a, Stage& st) {
+    const auto& an = g[size_t(a)];
+    if (an.op != "aten::add.Tensor" || an.args.size() < 3 || num(an.args[2]) != 1.0) return false;
+    for (size_t u : {0, 1}) {
+      const auto* tu = T(an, u);
+      const auto* tv = T(an, 1 - u);
+      if (!whole(tu) || !whole(tv)) continue;
+      auto fu = fresh.find(tu->sid);
+      const int e = from(a, tv);
+      if (fu == fresh.end() || fu->second.second != 0 || producer_of(a, tu) != fu->second.first ||
+          kind_of(e) != int(Kind::Epi)) {
+        continue;
+      }
+      if (int b = dz_of(fu->second.first); b >= 0) {
+        st.conv = fu->second.first;
+        st.dz = b;
+        st.skip = e;
+        st.add = a;
+        return true;
+      }
+    }
+    return false;
+  };
+  // Whether add node a is read by a LeakyReLU backward later (that stage then
+  // takes the sum as FromSkip).
+  auto read_by_act_bwd = [&](int a) {
+    const auto* out = g[size_t(a)].out.empty() || !g[size_t(a)].out[0] ? nullptr : &*g[size_t(a)].out[0];
+    if (!out) return false;
+    for (int i = a + 1; i < nn; ++i)
+      if (g[size_t(i)].op == "aten::leaky_relu_backward." && producer_of(i, T(g[size_t(i)], 0)) == a &&
+          T(g[size_t(i)], 0)->sid == out->sid) {
+        return true;
+      }
+    return false;
+  };
+
+  for (int i = 0; i < nn; ++i) {
+    const auto& n = g[size_t(i)];
+    Stage st;
+    st.node = i;
+    std::string why;
+    if (banned.count(i)) {
+      p.placement[size_t(i)] = "host: alone in its submission";
+      continue;
+    }
+    if (n.op == "aten::convolution_overrideable.") {
+      why = conv_reason(n);
+      if (why.empty()) {
+        st.kind = Kind::Conv;
+        st.src = from(i, T(n, 0));
+        if (place(st, "fwd", grid_of(*T(n, 0)), {}) < 0) why = "conv: input not ready for a submission";
+      }
+    } else if (n.op == "aten::native_batch_norm.") {
+      const bool train = n.args.size() >= 8 && num(n.args[5]) != 0;
+      st.kind = Kind::Bn;
+      st.src = from(i, T(n, 0));
+      if (!train) why = "BN: eval mode";
+      else if (!per_channel(T(n, 1)) || !per_channel(T(n, 2)) || !per_channel(T(n, 3)) || !per_channel(T(n, 4))) {
+        why = "BN: parameters not 128 bf16";
+      } else if (kind_of(st.src) != int(Kind::Conv)) why = "BN: input not an NPU conv stage";
+      else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}) < 0) why = "BN: its conv in another submission";
+    } else if (n.op == "aten::leaky_relu." || n.op == "aten::relu.") {
+      st.kind = Kind::Act;
+      st.src = from(i, T(n, 0));
+      if (n.op == "aten::leaky_relu." && num(n.args[1]) > 1.0) why = "act: slope > 1";
+      else if (st.src < 0 || kind_of(st.src) == int(Kind::Act) || kind_of(st.src) >= int(Kind::Epi)) {
+        why = "act: input not an NPU stage";
+      } else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}) < 0) {
+        why = "act: input in another submission";
+      }
+    } else if (n.op == "aten::leaky_relu_backward.") {
+      const auto *gt = T(n, 0), *x = T(n, 1);
+      st.kind = Kind::Epi;
+      if (num(n.args[3]) != 0 || num(n.args[2]) > 1.0) why = "act backward: result form / slope";
+      else if (!grid_ok(gt) || !x || x->sizes != gt->sizes || x->dtype != "BFloat16") why = "act backward: not a 128-ch grid";
+      else {
+        std::vector<int> local;
+        const int pg = producer_of(i, gt);
+        auto fg = fresh.find(gt->sid);
+        const bool dx_of_pg = pg >= 0 && fg != fresh.end() && fg->second == std::make_pair(pg, 0);
+        if (int b = dx_of_pg ? dz_of(pg) : -1; b >= 0) {
+          st.grad = Grad::FromDx;
+          st.conv = pg;
+          st.dz = b;
+          local = {b};
+        } else if (pg >= 0 && skip_add(pg, st)) {
+          st.grad = Grad::FromSkip;
+          local = {st.dz, st.skip};
+        }
+        const int s = place(st, "bwd", grid_of(*gt), local);
+        if (s < 0 && !local.empty()) {
+          // Its dX in another submission: the gradient as an outside input.
+          Stage o;
+          o.kind = Kind::Epi;
+          o.node = i;
+          if (place(o, "bwd", grid_of(*gt), {}) < 0) why = "act backward: gradient not ready";
+        } else if (s < 0) {
+          why = "act backward: gradient not ready";
+        } else if (st.grad == Grad::FromSkip) {
+          fused_adds.insert(st.add);
+        }
+      }
+    } else if (n.op == "aten::native_batch_norm_backward.") {
+      st.kind = Kind::BnB;
+      st.src = from(i, T(n, 0));
+      const auto* z = T(n, 1);
+      if (n.args.size() < 10 || num(n.args[7]) == 0) why = "BN backward: eval mode";
+      else if (!z || z->sizes.size() != 4 || z->dtype != "BFloat16" || !per_channel(T(n, 2))) why = "BN backward: not 128 bf16";
+      else if (kind_of(st.src) != int(Kind::Epi) || p.stages[size_t(st.src)].consumer >= 0) {
+        why = "BN backward: gradient not from an NPU act-backward epilogue";
+      } else if (int s = place(st, "bwd", grid_of(*z), {st.src}); s < 0) {
+        why = "BN backward: its gradient in another submission";
+      } else {
+        p.stages[size_t(st.src)].consumer = s;
+      }
+    } else if (n.op == "aten::add.Tensor") {
+      // Forward residual add, or a backward skip sum no act backward takes.
+      Stage sk;
+      sk.node = i;
+      if (skip_add(i, sk) && !read_by_act_bwd(i)) {
+        sk.kind = Kind::Sum;
+        if (place(sk, "bwd", grid_of(*T(n, 0)), {sk.dz, sk.skip}) < 0) why = "skip add: operands in another submission";
+      } else if (skip_add(i, sk)) {
+        why = "";  // the act backward that reads it takes it (FromSkip)
+      } else {
+        const auto *a = T(n, 0), *b = T(n, 1);
+        st.kind = Kind::Add;
+        st.src = from(i, a);
+        st.src2 = from(i, b);
+        if (n.args.size() < 3 || num(n.args[2]) != 1.0) why = "add: alpha";
+        else if (!grid_ok(a) || !grid_ok(b) || a->sizes != b->sizes) why = "add: not two 128-ch grids";
+        else if ((st.src < 0 && st.src2 < 0) || kind_of(st.src) >= int(Kind::Epi) || kind_of(st.src2) >= int(Kind::Epi)) {
+          why = "add: no NPU forward input";
+        } else if (place(st, "fwd", grid_of(*a), {}) < 0) {
+          why = "add: inputs not ready";
+        }
+      }
+    } else if (n.op == "aten::convolution_backward_overrideable.") {
+      // Fused ones get "dX in #k" below; the rest run per op (NPU or CPU).
+      why = conv_bwd_ok(n) ? "conv backward: dX not part of a submission" : "conv backward: outside the stage set";
+    } else {
+      auto dot = n.op.find("::");
+      why = "no engine (" + n.op.substr(dot == std::string::npos ? 0 : dot + 2) + ")";
+      if (!why.empty() && why[why.size() - 2] == '.') why.erase(why.size() - 2, 1);
+    }
+    if (stage_of[size_t(i)] < 0 && !why.empty()) p.placement[size_t(i)] = "host: " + why;
+  }
+
+  // A submission without an engine runs nothing worth a dispatch: its nodes
+  // go back to per-op execution.
+  for (size_t k = 0; k < p.subs.size(); ++k) {
+    auto& sub = p.subs[k];
+    bool engine = false;
+    for (int s : sub.stages) {
+      const auto kd = p.stages[size_t(s)].kind;
+      engine = engine || kd == Kind::Conv || kd == Kind::BnB;
+    }
+    if (engine && sub.stages.size() >= 2) continue;
+    for (int s : sub.stages) {
+      p.stages[size_t(s)].dropped = true;
+      p.dropped.push_back(p.stages[size_t(s)].node);
+    }
+    sub.stages.clear();
+  }
+  static const char* kinds[] = {"conv", "bn", "act", "add", "epi", "bnb", "sum"};
+  for (const auto& st : p.stages) {
+    if (st.dropped) continue;
+    p.placement[size_t(st.node)] = std::string(p.subs[size_t(st.sub)].program) + " #" + std::to_string(st.sub) +
+                                   " " + kinds[int(st.kind)];
+    if (st.kind == Kind::Sum || (st.kind == Kind::Epi && st.grad != Grad::FromOutside)) {
+      p.placement[size_t(st.conv)] = "dX in #" + std::to_string(st.sub) + " (dW per op)";
+      if (st.kind == Kind::Epi && st.grad == Grad::FromSkip) {
+        p.placement[size_t(st.add)] = "skip sum in #" + std::to_string(st.sub) + " (lazy)";
+      }
+    }
+  }
+  for (int i = 0; i < nn; ++i)
+    if (p.placement[size_t(i)].empty()) p.placement[size_t(i)] = "host: per op";
+  return p;
+}
+
+// Placements of later stages may rely on a stage that turns out alone in its
+// submission (its node then runs per op, later than the submission start
+// they assumed): plan again without those nodes until nothing is dropped.
+Plan plan_step(const Graph& g) {
+  std::unordered_set<int> banned;
+  for (;;) {
+    Plan p = plan_pass(g, banned);
+    if (p.dropped.empty()) return p;
+    banned.insert(p.dropped.begin(), p.dropped.end());
+  }
+}
+}  // namespace step_plan
+
+namespace step_plan {
+// The planner's graph of a flush's nodes (as capture_node records them:
+// storage ids, a fresh output always a new id).
+Graph graph_of(const std::vector<std::shared_ptr<DeferredNode>>& order) {
+  std::unordered_map<const c10::StorageImpl*, int64_t> ids;
+  int64_t next = 0;
+  auto id = [&](const c10::StorageImpl* st, bool fresh) {
+    if (fresh) return ids[st] = next++;
+    auto [it, added] = ids.emplace(st, next);
+    if (added) ++next;
+    return it->second;
+  };
+  auto tensor = [&](const c10::StorageImpl* st, c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t offset,
+                    at::ScalarType dtype, bool xdna) {
+    Value v;
+    v.kind = Value::Tensor_;
+    v.t.sid = id(st, false);
+    v.t.sizes.assign(sizes.begin(), sizes.end());
+    v.t.strides.assign(strides.begin(), strides.end());
+    v.t.offset = offset;
+    v.t.dtype = c10::toString(dtype);
+    v.t.xdna = xdna;
+    v.t.pending = marker_of(const_cast<c10::StorageImpl*>(st)) != nullptr;
+    return v;
+  };
+  std::function<Value(const c10::IValue&)> value = [&](const c10::IValue& iv) {
+    Value v;
+    if (iv.isTensor()) {
+      const auto& t = iv.toTensor();
+      if (t.defined()) {
+        v = tensor(t.storage().unsafeGetStorageImpl(), t.sizes(), t.strides(), t.storage_offset(), t.scalar_type(),
+                   is_xdna(t));
+      }
+    } else if (iv.isIntList()) {
+      v.kind = Value::Ints;
+      v.ints = iv.toIntVector();
+    } else if (iv.isBoolList()) {
+      v.kind = Value::Bools;
+      for (bool b : iv.toBoolList()) v.bools.push_back(b);
+    } else if (iv.isTensorList()) {
+      v.kind = Value::List;
+      for (const at::Tensor t : iv.toTensorList()) v.list.push_back(value(c10::IValue(t)));
+    } else if (iv.isList()) {
+      v.kind = Value::List;
+      for (const auto& e : iv.toListRef()) v.list.push_back(value(e));
+    } else if (iv.isBool()) {
+      v.kind = Value::Bool;
+      v.b = iv.toBool();
+    } else if (iv.isInt() || iv.isDouble() || iv.isScalar()) {
+      v.kind = Value::Scalar;
+      v.num = iv.isInt() ? double(iv.toInt()) : iv.isDouble() ? iv.toDouble() : iv.toScalar().toDouble();
+    }
+    return v;
+  };
+  auto weak = [&](const DeferredNode::WeakView& w) {
+    auto st = w.storage.lock();
+    return w.defined && st ? tensor(st.get(), w.sizes, w.strides, w.offset, w.dtype, true) : Value();
+  };
+  Graph g;
+  g.reserve(order.size());
+  for (const auto& np : order) {
+    const auto& n = *np;
+    Node pn;
+    pn.op = n.op.schema().name() + "." + n.op.schema().overload_name();
+    pn.seq = int64_t(n.seq);
+    for (size_t i = 0; i < n.inputs.size(); ++i) {
+      auto ww = std::find_if(n.weak_writes.begin(), n.weak_writes.end(), [&](const auto& w) { return w.arg == i; });
+      if (ww == n.weak_writes.end()) {
+        pn.args.push_back(value(n.inputs[i]));
+      } else if (ww->list) {
+        Value l;
+        l.kind = Value::List;
+        for (const auto& w : ww->views) l.list.push_back(weak(w));
+        pn.args.push_back(std::move(l));
+      } else {
+        pn.args.push_back(weak(ww->views.at(0)));
+      }
+    }
+    const auto& args = n.op.schema().arguments();
+    for (size_t i = 0; i < args.size(); ++i)
+      if (args[i].alias_info() && args[i].alias_info()->isWrite()) pn.writes.push_back(int(i));
+    for (size_t j = 0; j < n.out_meta.size(); ++j) {
+      const auto& m = n.out_meta[j];
+      pn.out_alias.push_back(m.alias_arg);
+      auto so = m.alias_arg < 0 && j < n.outputs.size() ? n.outputs[j].lock() : c10::intrusive_ptr<c10::StorageImpl>();
+      if (!m.defined || !so) {
+        pn.out.emplace_back();
+        continue;
+      }
+      Tensor t;
+      t.sid = id(so.get(), true);
+      t.sizes = m.sizes;
+      t.strides = m.strides;
+      t.dtype = c10::toString(m.dtype);
+      pn.out.emplace_back(std::move(t));
+    }
+    g.push_back(std::move(pn));
+  }
+  return g;
+}
+
+// The planner's graph of captured nodes (xdna_train.lazy_graph_capture JSON,
+// as Python objects): tests plan captured steps without the NPU.
+Graph graph_of(const pybind11::list& nodes) {
+  namespace py = pybind11;
+  std::function<Value(py::handle)> value = [&](py::handle h) {
+    Value v;
+    if (h.is_none()) return v;
+    if (py::isinstance<py::bool_>(h)) {
+      v.kind = Value::Bool;
+      v.b = h.cast<bool>();
+    } else if (py::isinstance<py::int_>(h) || py::isinstance<py::float_>(h)) {
+      v.kind = Value::Scalar;
+      v.num = h.cast<double>();
+    } else if (py::isinstance<py::dict>(h)) {
+      auto d = h.cast<py::dict>();
+      if (!d.contains("s")) return v;
+      v.kind = Value::Tensor_;
+      v.t.sid = d["s"].cast<int64_t>();
+      v.t.sizes = d["sh"].cast<std::vector<int64_t>>();
+      v.t.strides = d["st"].cast<std::vector<int64_t>>();
+      v.t.offset = d.contains("o") ? d["o"].cast<int64_t>() : 0;
+      v.t.dtype = d["dt"].cast<std::string>();
+      v.t.xdna = !d.contains("x") || d["x"].cast<int>() != 0;
+    } else if (py::isinstance<py::list>(h)) {
+      auto l = h.cast<py::list>();
+      bool ints = true, bools = true;
+      for (auto e : l) {
+        ints = ints && py::isinstance<py::int_>(e) && !py::isinstance<py::bool_>(e);
+        bools = bools && py::isinstance<py::bool_>(e);
+      }
+      if (l.size() && bools) {
+        v.kind = Value::Bools;
+        for (auto e : l) v.bools.push_back(e.cast<bool>());
+      } else if (l.size() && ints) {
+        v.kind = Value::Ints;
+        for (auto e : l) v.ints.push_back(e.cast<int64_t>());
+      } else {
+        v.kind = Value::List;
+        for (auto e : l) v.list.push_back(value(e));
+      }
+    }
+    return v;
+  };
+  Graph g;
+  for (auto h : nodes) {
+    auto d = h.cast<py::dict>();
+    Node n;
+    n.op = d["op"].cast<std::string>();
+    n.seq = d["seq"].cast<int64_t>();
+    for (auto a : d["args"].cast<py::list>()) n.args.push_back(value(a));
+    n.writes = d["w"].cast<std::vector<int>>();
+    for (auto o : d["out"].cast<py::list>()) {
+      if (o.is_none()) {
+        n.out.emplace_back();
+        n.out_alias.push_back(-1);
+        continue;
+      }
+      auto od = o.cast<py::dict>();
+      if (od.contains("alias")) {
+        n.out.emplace_back();
+        n.out_alias.push_back(od["alias"].cast<int>());
+        continue;
+      }
+      Tensor t;
+      t.sid = od["s"].cast<int64_t>();
+      t.sizes = od["sh"].cast<std::vector<int64_t>>();
+      t.strides = od["st"].cast<std::vector<int64_t>>();
+      t.dtype = od["dt"].cast<std::string>();
+      n.out.emplace_back(std::move(t));
+      n.out_alias.push_back(-1);
+    }
+    g.push_back(std::move(n));
+  }
+  return g;
+}
+
+// The plan as Python objects: per node its placement; per submission its
+// program, grid, start (record seq) and stages ("kind#seq").
+pybind11::dict describe(const Graph& g, const Plan& p) {
+  namespace py = pybind11;
+  static const char* kinds[] = {"conv", "bn", "act", "add", "epi", "bnb", "sum"};
+  py::list placement, subs;
+  for (size_t i = 0; i < g.size(); ++i) placement.append(py::make_tuple(g[i].seq, g[i].op, p.placement[i]));
+  for (const auto& s : p.subs) {
+    if (s.stages.empty()) continue;
+    py::list st;
+    for (int k : s.stages) {
+      const auto& x = p.stages[size_t(k)];
+      std::string d = std::string(kinds[int(x.kind)]) + "#" + std::to_string(g[size_t(x.node)].seq);
+      if (x.kind == Kind::Epi) d += x.grad == Grad::FromDx ? "/dx" : x.grad == Grad::FromSkip ? "/skip" : "/out";
+      st.append(d);
+    }
+    py::dict o;
+    o["program"] = s.program;
+    o["grid"] = s.grid;
+    o["start"] = g[size_t(s.start)].seq;
+    o["stages"] = st;
+    subs.append(o);
+  }
+  py::dict out;
+  out["placement"] = placement;
+  out["submissions"] = subs;
+  return out;
+}
+}  // namespace step_plan
+
 // --- Plan step 4 (c): matched chains as ONE submission each --------------
 // Each stage's stream (conv3x3w.py --program fwd|bwd) gets every DDR_PATCH
 // moved to argument 0 with an offset into the stage's own buffers (any-BO
@@ -12126,6 +12829,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     std::string out = "[" + c.json + "]";
     c = LazyCapture();
     return out;
+  });
+  // Plan step 4: the step planner over captured nodes (tests, no NPU needed).
+  m.def("plan_step_graph", [](const pybind11::list& nodes) {
+    auto g = step_plan::graph_of(nodes);
+    return step_plan::describe(g, step_plan::plan_step(g));
   });
   // Plan step 4 (c) debug: the forward chains flushes match, without running them.
   m.def("lazy_chain_dry_run", [](bool on) {
