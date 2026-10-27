@@ -10268,6 +10268,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     if (lazy_debug()) std::fprintf(stderr, "lazy chain of %zu stages not run: %s\n", c.stages.size(), why);
     return false;
   };
+  ScopedMappedCpu prep_phase("npu_chain.fwd_prepare");  // includes the submission
   const auto& S = c.stages;
   const size_t n_st = S.size();
   auto node = [&](size_t k) -> DeferredNode& { return *order[S[k].node]; };
@@ -10338,6 +10339,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   HostInputs host;
   std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
   std::vector<std::shared_ptr<Conv3x3wPacked>> out(n_st), stat(n_st), bbuf(n_st), param(n_st), saved(n_st);
+  std::optional<ScopedMappedCpu> phase(std::in_place, "npu_chain.fwd_buffers");
   auto scratch = acquire_npu_out(kScratchBytes);
   for (size_t k = 0; k < n_st; ++k) {
     if (S[k].kind == ChainStage::Conv) out[k] = g.out(g.groups * R::kGroupOutRows);
@@ -10406,6 +10408,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     }
     return s;
   };
+  phase.emplace("npu_chain.fwd_inputs");
   std::vector<std::array<Src, 2>> src(n_st);
   for (size_t k = 0; k < n_st; ++k) {
     const int n_src = S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
@@ -10419,6 +10422,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     if (s.coef) std::memset(o, 0, kObj);  // the coef stage writes it
     else write_prologue_object(o, s.seg ? &*s.seg : nullptr, chunk * R::kKStep, R::kN, g.wp, g.H, g.m_total, 0);
   };
+  phase.emplace("npu_chain.fwd_weights");
   std::vector<uint8_t> wpk(2 * 9 * kObj);
   for (size_t k = 0; k < n_st; ++k) {
     auto& n = node(k);
@@ -10496,8 +10500,10 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       t[2] = {{out[k]->bo, g.margin}};
     }
   }
+  phase.reset();
   submit(*prog, stream, targets, scratch->bo, "npu_chain.fwd");
 
+  phase.emplace("npu_chain.fwd_results");
   for (size_t k = 0; k < n_st; ++k) {
     if (!out[k]) continue;
     auto r = g.rows_tensor(out[k]);
@@ -10606,6 +10612,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     if (lazy_debug()) std::fprintf(stderr, "lazy backward chain of %zu stages not run: %s\n", c.stages.size(), why);
     return false;
   };
+  ScopedMappedCpu prep_phase("npu_chain.bwd_prepare");  // includes the submission
   const auto& S = c.stages;
   const size_t n_st = S.size();
   auto node = [&](size_t k) -> DeferredNode& { return *order[S[k].node]; };
@@ -10685,6 +10692,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     }
   }
 
+  std::optional<ScopedMappedCpu> phase(std::in_place, "npu_chain.bwd_buffers_weights");
   auto scratch = acquire_npu_out(kScratchBytes);
   std::vector<std::shared_ptr<Conv3x3wPacked>> out(n_st), sums(n_st), bbuf(n_st), param(n_st);
   std::vector<uint8_t> wpk(2 * 9 * kObj);
@@ -10776,8 +10784,10 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     if (dot[k]) t[3].push_back(rows_at(*dot[k]));
     t[4] = {{sums[k]->bo, 0}};
   }
+  phase.reset();
   submit(*prog, stream, targets, scratch->bo, "npu_chain.bwd");
   g_chain_bwd_runs.fetch_add(1, std::memory_order_relaxed);
+  phase.emplace("npu_chain.bwd_results");
   for (const auto& st : S) {
     if (st.kind == BackwardStage::Bn || (st.kind == BackwardStage::Epi && st.grad == BackwardStage::FromOutside)) {
       continue;
@@ -10966,6 +10976,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   std::unordered_map<size_t, ForwardChain> chains;
   std::unordered_map<size_t, BackwardChain> bchains;
   if (chain_dry_run().on || chain_exec_enabled()) {
+    ScopedMappedCpu plan_phase("npu_chain.plan");
     const auto g = step_plan::graph_of(order);
     const auto plan = step_plan::plan_step(g);
     for (const auto& sub : plan.subs) {
