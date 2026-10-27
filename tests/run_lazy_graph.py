@@ -168,6 +168,19 @@ if ok:
           and nodes[0]["args"][0]["sh"] == list(a.shape))
 check("capture: ops, out= target and dataflow", ok, str(ops))
 
+# Step 4 (c) matcher: a conv -> BatchNorm -> LeakyReLU -> conv run in one
+# flush is one forward chain of the conv3x3w stage engines.
+from xdna_train.device import _C  # noqa: E402
+cm = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1, bias=False), nn.BatchNorm2d(128), nn.LeakyReLU(0.2),
+                   nn.Conv2d(128, 128, 3, padding=1, bias=False)).to(DEV, torch.bfloat16)
+xc = torch.randn(2, 128, 8, 8).bfloat16().to(DEV)
+_ = cm(xc).cpu()  # first calls run eagerly (they learn the output shapes)
+_C.lazy_chain_dry_run(True)
+_ = cm(xc).cpu()
+found = _C.lazy_chain_dry_run(False)
+kinds = [[s.split("#")[0] for s in c.split()] for c in found]
+check("matcher: conv-BN-act-conv is one chain", kinds == [["conv", "bn", "act", "conv"]], str(found))
+
 d0 = stats()["lazy_graph_dropped"]
 dead = a * 5
 del dead
