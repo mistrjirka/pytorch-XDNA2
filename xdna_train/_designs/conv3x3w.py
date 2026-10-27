@@ -75,6 +75,8 @@ from aie.iron import (Buffer, CompileTime, ExternalFunction, In, ObjectFifo, Out
                       Runtime, Worker, WorkerRuntimeBarrier)
 from aie.iron.controlflow import range_
 from aie.iron.device import Tile
+from aie.dialects.arith import index_cast
+from aie.ir import IndexType
 
 KERNEL_SRC = Path(__file__).resolve().parent / "conv3x3w_kernel.cc"
 
@@ -92,7 +94,7 @@ MAX_WIDTH = 64
 WIN_ROWS = M_CORE + 2 * (MAX_WIDTH + 2) + 2
 GROUP_OUT_ROWS = M_CORE * ROWS * COLS
 GROUP_ROWS = GROUP_OUT_ROWS + WIN_ROWS - M_CORE
-RTP_LEN = 40
+RTP_LEN = 48
 # Tap classes: every input chunk of class c is read with TAPS[c] taps (their
 # row offsets in the RTP).  Class 0 is the dense 3x3; classes 1-4 are the four
 # input phases of a stride-2 conv run on the half grid (1, 2, 2, 4 taps).
@@ -101,14 +103,23 @@ RTP_COUNTS = 1                      # rtp[1 + c]: chunks of class c
 RTP_OFFS = [6 + sum(TAPS[:c]) for c in range(len(TAPS))]  # rtp[RTP_OFFS[c] + t]
 RTP_PRO = RTP_OFFS[-1] + TAPS[-1]   # 1: a prologue object precedes each dense chunk's taps in B
 RTP_MODE = RTP_PRO + 1              # first group pass: 2 both halves (128 channels), 0 the first
-RTP_EXTRA = RTP_PRO + 2             # 1 (narrow): a second group pass fills the second half
+RTP_EXTRA = RTP_PRO + 2             # mode of the second group pass (narrow: 1, the second half)
 RTP_EPI = RTP_PRO + 3               # 1: stage 9 epilogue after each group (see conv3x3w())
 RTP_CORE = RTP_PRO + 4              # the core's first output row within a group
 # Materialize mode (--mat, see conv3x3w()): groups to run (0 = off), 1 if a
 # second chunk fills the C object's second half, the window row of the core's
 # first output pixel (wp + 1).
 RTP_MAT, RTP_MAT2, RTP_MATR = range(RTP_CORE + 1, RTP_CORE + 4)
-assert RTP_MATR < RTP_LEN
+# Per class c: its tap count, its prologue objects per chunk and the RTP index
+# of its first tap offset, so the core walks all classes and taps in runtime
+# loops.  Python-unrolled taps (36 matmul call sites, each with its own lock
+# acquire/release) made the control code 8.1 of the program's 14.2 KB; the
+# loops cut the program to 8.8 KB at the same speed, room for more engines.
+RTP_NTAPS = RTP_MATR + 1
+RTP_NPRO = RTP_NTAPS + len(TAPS)
+RTP_TBASE = RTP_NPRO + len(TAPS)
+RTP_NPASS = RTP_TBASE + len(TAPS)   # group passes (2 when narrow); pass p's mode is rtp[RTP_MODE + p]
+assert RTP_NPASS < RTP_LEN and RTP_MATR < RTP_LEN
 
 
 class ChainFill(DMATask):
@@ -296,11 +307,6 @@ def conv3x3w(
                 est, barrier):
         barrier.wait_for_value(1)
         n_groups = rtp[0]
-        n_class = [rtp[RTP_COUNTS + c] for c in range(len(TAPS))]
-        offs = [[rtp[RTP_OFFS[c] + t] for t in range(TAPS[c])] for c in range(len(TAPS))]
-        n_pro = rtp[RTP_PRO]
-        mode0 = rtp[RTP_MODE]
-        n_extra = rtp[RTP_EXTRA]
         n_epi = rtp[RTP_EPI]
         n_mat, n_mat2, mat_r = rtp[RTP_MAT], rtp[RTP_MAT2], rtp[RTP_MATR]
         # wait_for_value is an acquire-equal and leaves the lock at 1; move it
@@ -314,30 +320,28 @@ def conv3x3w(
         def group_pass(elem, mode):
             # One group's windows and weights into elem (matmul_window: mode 2
             # both halves, 0/1 channels 0-63 into that half).
-            for c in range(len(TAPS)):
-                for _ in range_(n_class[c]):
+            for c in range_(len(TAPS)):
+                for _ in range_(rtp[RTP_COUNTS + c]):
                     win = in_a.acquire(1)
-                    if c == 0:
-                        for _ in range_(n_pro):
-                            es = in_b.acquire(1)
-                            pro(win, es, rtp, state)
-                            in_b.release(1)
-                    for tap in range(TAPS[c]):
+                    for _ in range_(rtp[RTP_NPRO + c]):
+                        es = in_b.acquire(1)
+                        pro(win, es, rtp, state)
+                        in_b.release(1)
+                    for tap in range_(rtp[RTP_NTAPS + c]):
                         eb = in_b.acquire(1)
-                        matmul(win, eb, elem, offs[c][tap], mode)
+                        matmul(win, eb, elem, rtp[index_cast(IndexType.get(), rtp[RTP_TBASE + c]) + tap], mode)
                         in_b.release(1)
                     in_a.release(1)
 
-        # IRON has no runtime branch: the narrow second group is a loop that
-        # runs 0 or 1 times (its mode, half 1, is that count).  n_groups counts
+        # IRON has no runtime branch: a narrow stream runs 2 group passes
+        # (modes 0 then 1, one half each), a wide one 1 (mode 2).  n_groups counts
         # dispatch iterations (pairs when narrow).  A 2-deep L1 fifo of halves
         # would not fit: the lowering allocates depth + 1 buffers.
         for _ in range_(n_groups):
             elem_out = out_c.acquire(1)
             zero(elem_out)
-            group_pass(elem_out, mode0)
-            for _ in range_(n_extra):
-                group_pass(elem_out, n_extra)
+            for ps in range_(rtp[RTP_NPASS]):
+                group_pass(elem_out, rtp[RTP_MODE + ps])
             for _ in range_(n_epi):
                 win = in_a.acquire(1)
                 es = in_b.acquire(1)
@@ -377,8 +381,9 @@ def conv3x3w(
         tile=Tile(col, 2 + row),
         # Measured frames (-fstack-usage, objdump of main): main 320 B, deepest
         # kernel chain (matmul_window + scratch, prologue, epilogue) <= 384 B.
-        # 0xB00 keeps ~2 KB margin; its former 512 B went to the matmul scratch.
-        stack_size=0xB00,
+        # 0xA00 keeps ~1.8 KB margin; 512 B went to the matmul scratch and
+        # 256 B to the larger RTP block (data memory is full).
+        stack_size=0xA00,
     ))
 
     # in_cin > 0 (stage 6, direct input): X is NHWC rows with in_cin channels
@@ -469,6 +474,11 @@ def conv3x3w(
             buf[RTP_MAT] = groups if mat else 0
             buf[RTP_MAT2] = 1 if mat and chunks == 2 else 0
             buf[RTP_MATR] = wp + 1
+            for c in range(len(TAPS)):
+                buf[RTP_NTAPS + c] = TAPS[c]
+                buf[RTP_NPRO + c] = (1 if prologue else 0) if c == 0 else 0
+                buf[RTP_TBASE + c] = RTP_OFFS[c]
+            buf[RTP_NPASS] = 2 if narrow else 1
 
     # Groups in flight.  Each group queues one task per shim channel, and a
     # shim channel's task queue holds 4: more silently drops tasks (hang).
