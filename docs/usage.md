@@ -322,6 +322,9 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
 - With measured placement (the default), each such conv shape also times this direct read against a
   host pack (which can hide behind the NPU) on a few calls and keeps the faster one.
   `XDNA_CONV3X3W_TRACE=1` prints the choice.
+- Channel slices of multi-block conv/dX outputs can feed the next conv prologue from their existing
+  buffer. The slice must fit one 128-channel output block. A whole multi-block tensor still needs
+  packing.
 - Writing the input of a lazy value without reading it first (e.g. an `out=` op on a BatchNorm output that a
   LeakyReLU already used) raises an error instead of returning stale data.
 - `xdna_train.allocator_stats()` counts `lazy_created`, `lazy_consumed` (applied by a consumer),

@@ -3687,7 +3687,9 @@ struct XdnaConv3x3wRuntime {
     // Stage 7: an output a prologue conv can read directly gets the direct
     // layout's margin (buffer row q = padded-grid input row q of the next
     // conv) and a window of slack after the last group.
-    const bool rows_direct = keep_rows && n_blocks == 1 && p.strips == 1 && conv_prologue_enabled();
+    // A channel slice can expose one block of a multi-block output. The
+    // prologue masks border rows, so one global prefix and tail suffice.
+    const bool rows_direct = keep_rows && p.strips == 1 && conv_prologue_enabled();
     const int64_t out_margin = rows_direct ? p.wp + 1 : 0;
     const size_t out_off = static_cast<size_t>(out_margin * ow * 2);
     auto raw = acquire_npu_out(out_off + static_cast<size_t>(slots) * block_bytes +
@@ -5739,6 +5741,9 @@ at::Tensor new_rows_tensor(at::IntArrayRef sizes, const XdnaConvRows& grid, uint
         at::empty({grid.rows * C}, at::TensorOptions().dtype(at::kBFloat16)));
     *base = static_cast<uint16_t*>(storage->data_ptr());
     rows->buffer = std::move(storage);
+    // This storage is not the NPU buffer copied with the source geometry.
+    rows->npu = nullptr;
+    rows->margin = 0;
   }
   rows->base = *base;
   auto out = empty_memory_format(
