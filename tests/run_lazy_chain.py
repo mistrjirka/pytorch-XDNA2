@@ -2,7 +2,9 @@
 """Plan step 4 (c): with the lazy graph on, a forward chain of conv3x3w stage
 engines (conv -> BatchNorm -> LeakyReLU -> conv -> BatchNorm -> residual add
 -> LeakyReLU, style_net's ResBlock) runs as ONE NPU submission on the forward
-program.  Checked against the graph off (every op on its own) in a child
+program, and its backward (activation backward as dX epilogues, BatchNorm
+backward as coef + sum stages, the skip gradient as an identity tap) as ONE
+on the backward program.  Checked against the graph off (every op on its own) in a child
 process and against an FP32 CPU reference: the chain is not bit-equal (its
 BatchNorm coefficients are fp32, eager rounds mean and variance to bf16), so
 it must be as close to FP32 as the graph-off path.  Weights stay frozen (lr
@@ -109,9 +111,12 @@ got = train()
 s1 = xdna_train.allocator_stats()
 chains = s1["lazy_graph_chains"] - s0["lazy_graph_chains"]
 stages = s1["lazy_graph_chain_stages"] - s0["lazy_graph_chain_stages"]
-# Steps 2 and 3: stem conv + 2 blocks = one chain of 15 stages each (step 1
-# records ops while it learns their shapes: a partial chain may run too).
-check("forward chains ran", chains >= STEPS - 1 and stages >= 15 * (STEPS - 1), f"{chains} chains, {stages} stages")
+bwd = s1["lazy_graph_backward_chains"] - s0["lazy_graph_backward_chains"]
+# Steps 2 and 3: stem conv + 2 blocks = one forward chain of 15 stages and
+# one backward chain of 8 (4 epilogue stages, 4 BatchNorm backward) each.
+# Step 1 records ops while it learns their shapes: partial chains may run.
+check("chains ran", chains >= 2 * (STEPS - 1) and bwd >= STEPS - 1 and stages >= 23 * (STEPS - 1),
+      f"{chains} chains ({bwd} backward), {stages} stages")
 # As close to FP32 as the graph-off path (both bf16).  The gradients'
 # absolute errors are larger: LeakyReLU masks flip where the input ~ 0 under
 # the bf16 forward (each flip scales an element by 1 / 0.2).
