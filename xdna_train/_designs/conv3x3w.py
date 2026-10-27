@@ -55,6 +55,20 @@ output straight from that output's rows (no host pack).  The core has only
 two input DMA channels, so the parameters travel in B: one extra (k, N/8)
 object before each dense chunk's taps (layout: conv3x3w_kernel.cc).  Stride-2
 classes have no prologue.
+
+Engines on the same routing, for multi-stage programs (several streams joined
+into one submission, each stage reading the previous stage's buffers):
+  --add N (_aN): sum of N direct-rows sources; with --prologue each source
+     window goes through its own prologue first (BatchNorm backward apply,
+     residual add with the activation of the skip input).
+  --stats 1 (_b): BatchNorm statistics (sum z, z*z per channel) of the conv
+     output, per-core partials into S.
+  --coef N (_kN): BatchNorm coefficients of N chunks from those partials,
+     written straight into the consumer's B buffer; --coef-bwd 1 (_kbN): the
+     backward coefficients from a dX epilogue's sums.
+  --epi-dot R (_dR): a second epilogue phase that sums the gradient against
+     another tensor (residual block: mask from s, product with BN2's input).
+  --program: which phase program's xclbin a build writes (PROGRAM_DROPS).
 """
 
 import argparse
@@ -76,7 +90,7 @@ from aie.iron import (Buffer, CompileTime, ExternalFunction, In, ObjectFifo, Out
 from aie.iron.controlflow import range_
 from aie.iron.device import Tile
 from aie.dialects.arith import index_cast
-from aie.ir import IndexType
+from aie.ir import IndexType, IntegerType
 
 KERNEL_SRC = Path(__file__).resolve().parent / "conv3x3w_kernel.cc"
 
@@ -94,7 +108,7 @@ MAX_WIDTH = 64
 WIN_ROWS = M_CORE + 2 * (MAX_WIDTH + 2) + 2
 GROUP_OUT_ROWS = M_CORE * ROWS * COLS
 GROUP_ROWS = GROUP_OUT_ROWS + WIN_ROWS - M_CORE
-RTP_LEN = 48
+RTP_LEN = 56
 # Tap classes: every input chunk of class c is read with TAPS[c] taps (their
 # row offsets in the RTP).  Class 0 is the dense 3x3; classes 1-4 are the four
 # input phases of a stride-2 conv run on the half grid (1, 2, 2, 4 taps).
@@ -119,7 +133,65 @@ RTP_NTAPS = RTP_MATR + 1
 RTP_NPRO = RTP_NTAPS + len(TAPS)
 RTP_TBASE = RTP_NPRO + len(TAPS)
 RTP_NPASS = RTP_TBASE + len(TAPS)   # group passes (2 when narrow); pass p's mode is rtp[RTP_MODE + p]
-assert RTP_NPASS < RTP_LEN and RTP_MATR < RTP_LEN
+# Materialize / sum mode: windows per output half (1, or n sources summed);
+# prologue objects per window are rtp[RTP_PRO] (materialize 1, sum 0).
+RTP_MSRC = RTP_NPASS + 1
+# B objects the core drops at the end: a sum has no B data, but the sequence
+# needs a B producer (the routing is the conv's), so it sends one object.
+RTP_BDROP = RTP_MSRC + 1
+# Output halves filled from one window: materialize 1 (a half per chunk), sum 2
+# (rows r0.. and r0 + 64.. of one 64-channel plane, so a core uses 128 of its
+# 198 window rows instead of 64: 1.55x read traffic instead of 3.1x).
+RTP_MINNER = RTP_BDROP + 1
+# 1: BatchNorm statistics of the output (stats mode, see conv3x3w()).
+RTP_STAT = RTP_MINNER + 1
+# Coefficient mode (see conv3x3w()): windows the core turns into prologue
+# objects, B parameter objects it reads (1 each, every core).
+RTP_COEF = RTP_STAT + 1
+RTP_COEFB = RTP_COEF + 1
+# Prologue group step in rows (2048 for a conv; 4096 for a sum, whose group is
+# 4096 rows).
+RTP_PSTEP = RTP_COEFB + 1
+# 1: epilogue dot phase (see conv3x3w(), --epi-dot).
+RTP_EPID = RTP_PSTEP + 1
+assert RTP_EPID < RTP_LEN and RTP_MATR < RTP_LEN
+
+# Phase programs (design: split programs when code memory forces it).  All
+# fragments together exceed the 16 KB program memory, so a program leaves the
+# bodies of some out.  Instruction streams do not depend on the program (only
+# the xclbin does), so every program shares the cache dir's streams and has
+# its own xclbin (xclbin_name).  A stream that needs a left-out fragment must
+# not run on that program's xclbin (it would silently compute nothing there).
+# base: what the backend runs today; fwd / bwd: a training step's forward and
+# backward chains with BatchNorm on the NPU (2026-10-27: 14.6 / 15.1 KB).
+# TODO(step 4): the partitioner picks each program's fragments from the
+# captured graph instead of this fixed table.
+PROGRAM_DROPS = {"base": ("stats", "coef"), "fwd": ("epilogue",), "bwd": ("stats",)}
+
+
+def xclbin_name(program="base"):
+    return "conv3x3w.xclbin" if program == "base" else f"conv3x3w-{program}.xclbin"
+
+
+class ChainDrain(DMATask):
+    """One shim drain task whose BDs write `parts` [(rt_data, tap)] in order,
+    so one stream of objects lands in several buffers."""
+
+    def __init__(self, fifo, parts, task_group):
+        DMATask.__init__(self, fifo, parts[0][0], parts[0][1], task_group, wait=True)
+        self._parts = parts
+
+    def resolve(self, loc=None, ip=None):
+        self._task = dma_configure_task_for(self._object_fifo.op, repeat_count=0, issue_token=True)
+        with bds(self._task) as bd:
+            for i, (data, tap) in enumerate(self._parts):
+                with bd[i]:
+                    shim_dma_bd(data.op, tap=tap)
+                    if i + 1 < len(self._parts):
+                        next_bd(bd[i + 1])
+                    else:
+                        EndOp()
+        dma_start_task(self._task)
 
 
 class ChainFill(DMATask):
@@ -145,12 +217,13 @@ class ChainFill(DMATask):
 
 
 def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
-               mat=0, srcs="", out_rs=0):
+               mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
             + ("_s" + srcs.replace(":", "x").replace(",", "-") if srcs else "")
             + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue else "")
             + ("_n" if narrow else "") + (f"_e{epilogue}" if epilogue else "") + ("_m" if mat else "")
-            + (f"_o{out_rs}" if out_rs else ""))
+            + (f"_o{out_rs}" if out_rs else "") + (f"_a{add}" if add else "") + ("_b" if stats else "") + (f"_k{'b' if coef_bwd else ''}{coef}" if coef else "") + (f"s{coef_slot}" if coef and coef_slot != 10 else "")
+            + (f"_d{epi_dot}" if epi_dot else ""))
 
 
 def default_aie_kernels():
@@ -186,6 +259,13 @@ def conv3x3w(
     narrow: CompileTime[int] = 0,
     epilogue: CompileTime[int] = 0,
     mat: CompileTime[int] = 0,
+    add: CompileTime[int] = 0,
+    stats: CompileTime[int] = 0,
+    coef: CompileTime[int] = 0,
+    coef_bwd: CompileTime[int] = 0,
+    coef_slot: CompileTime[int] = 10,
+    program: CompileTime[str] = "base",
+    epi_dot: CompileTime[int] = 0,
     srcs: CompileTime[str] = "",
     out_rs: CompileTime[int] = 0,
 ):
@@ -201,7 +281,18 @@ def conv3x3w(
     # Materialize mode (stage P1): no taps, B carries only the chunks'
     # prologue objects, and each group's act(x * scale + shift) leaves through
     # C as rows: the separate dW program's X without a host pack.
-    assert not mat or (prologue and chunks <= 2 and not classes and not narrow and not epilogue)
+    # Sum mode (add = n >= 2): materialize without prologue, n sources (srcs,
+    # each with all `chunks` 64-channel planes) summed: an elementwise engine
+    # (gradient add) on the same routing as the conv.  An iteration is one
+    # (group of 4096 rows, plane): each core sums 128 rows of 64 channels.
+    # groups counts 4096-row groups here.
+    # prologue: each source window goes through the prologue first (its own
+    # object per source and plane), e.g. the BatchNorm backward
+    # dz = (A g + Cg) + (Bx x + Cx) with per-channel A, Bx, Cg, Cx.
+    if add:
+        assert add >= 2 and srcs
+        mat = 1
+    assert not mat or ((prologue or add) and chunks <= 2 and not classes and not narrow and not epilogue)
     # out_rs (materialize only): row stride of the output rows, so the chunk
     # pairs of a wider input land side by side in one buffer (the host points
     # C at the pair's channel offset).
@@ -219,8 +310,53 @@ def conv3x3w(
     # drained into S.  x cannot have its own input: a core has two input
     # DMA channels (A and B).
     n_ep = 1 if epilogue else 0
+    # epi_dot (row stride of x2's direct rows): per group one more A window,
+    # x2 = Xe region 1 (x stays region 0), for the epilogue's phase 1: the
+    # product sums use x2 (a residual block's BN2 input) while the mask
+    # comes from x.  3 A tasks per group: one group in flight.
+    assert not epi_dot or epilogue
+    drops = PROGRAM_DROPS[program]
+    assert not (epilogue and "epilogue" in drops or stats and "stats" in drops or coef and "coef" in drops), \
+        f"program {program} leaves out a fragment this stream needs"
+    # Stats mode (BatchNorm forward statistics in the producer): after each
+    # group the core sums z and z*z per channel over its valid output pixels
+    # (z = the bf16 output object) into est, emitted per core into S at the
+    # end like the epilogue's sums.  The pixel geometry (wp, (H+2)*wp,
+    # m_total, row0) is shape data, not stream data: one B object before the
+    # first group carries it (prologue object header layout).
+    # TODO: narrow streams (halves are two groups) and the epilogue/stats
+    # combination; revisit when a dX chain needs stats.
+    assert not stats or not (narrow or epilogue or mat)
+    # Coefficient mode (coef = n chunks, 1 or 2: one 128-channel stats block;
+    # BatchNorm between a --stats producer and a --prologue consumer, all on
+    # the NPU).  X = the producer's S (+ one core region of slack), B = one
+    # parameter object (float gamma[256] at 0, beta[256] at 1024, int32
+    # {1/count, eps} (float bits) at 2048, the consumer's prologue header at 3072),
+    # C = the consumer's B buffer (chunk c's prologue object at c * 10
+    # objects), Xe = scratch.  Core (col, row) makes chunk col * 4 + row's
+    # object from the 32 partials (A window: per producer core 8 rows x 48
+    # channels holding its sums of the chunk's half, see coef_chunk); cores past `coef` chunks compute a dummy into scratch (a
+    # core whose fifo is never filled would need its own routing).
+    # TODO: C > 128 (several stats blocks); revisit with the backend.
+    assert not coef or (coef in (1, 2) and not (stats or mat or epilogue or narrow or prologue))
+    # Each core's C object (stream order, see coef_chunk) is cut by a chained
+    # drain.  Forward: [0, 2048) the consumer's prologue object -> C region 0
+    # (chunk c's slot at c * coef_slot objects: 10 for a conv consumer, 2 for
+    # a sum's first source), [2048, 4096) the same again -> C
+    # region 1 (the backward dX epilogue's object, half c at c * 4096 B),
+    # [4096, 4352) mean, invstd -> S (the backward param object, byte
+    # 1024 + 512 c).  coef_bwd: X = the dX epilogue's S, B = the backward
+    # param object, [0, 2048) and [2048, 4352) (with dgamma, dbeta at byte
+    # 4096) -> the sum stream's B slots 2c and 2c + 1.  The rest -> scratch.
+    # Column 0 holds 4 drain BDs per real core + 4 fill + 1 B of its 16.
+    assert not coef_bwd or coef
     assert not (epilogue and narrow)  # TODO: narrow epilogue (halves are two groups)
     K_B += k * n_ep
+    # B objects per group (0 for a sum: its B carries one dummy object, which
+    # the BO type and the sequence's B producer need).
+    if add and prologue:
+        K_B = k * add  # per iteration (group, plane): one object per source
+    n_b = K_B
 
     A_l2_ty = np.ndarray[(ROWS * WIN_ROWS, k), np.dtype[bfloat16]]
     A_l1_ty = np.ndarray[(WIN_ROWS, k), np.dtype[bfloat16]]
@@ -239,15 +375,17 @@ def conv3x3w(
                                      use_chess=False)
     state_ty = np.ndarray[(4,), np.dtype[np.int32]]
     pro_flags = flags + ["-DPROLOGUE_ONLY", f"-DWIN_R={WIN_ROWS}", f"-DGROUP_OUT={GROUP_OUT_ROWS}",
-                         f"-DRTP_CORE={RTP_CORE}"]
+                         f"-DRTP_CORE={RTP_CORE}", f"-DRTP_PSTEP={RTP_PSTEP}"]
     pro_begin = ExternalFunction("prologue_begin", source_file=str(KERNEL_SRC), arg_types=[state_ty],
                                  compile_flags=pro_flags + ["-DPROLOGUE_BEGIN"], use_chess=False)
     est_ty = np.ndarray[(4 + 256,), np.dtype[np.int32]]
     epi_flags = flags + ["-DEPILOGUE_ONLY", f"-DWIN_R={WIN_ROWS}", f"-DGROUP_OUT={GROUP_OUT_ROWS}",
-                         f"-DRTP_CORE={RTP_CORE}"]
+                         f"-DRTP_CORE={RTP_CORE}", f"-DRTP_EPID={RTP_EPID}"]
+    def drop(fragment):  # compile the fragment's body empty in this program
+        return ["-DSTUB_BODY"] if fragment in drops else []
     epi_kernel = ExternalFunction("epilogue_half", source_file=str(KERNEL_SRC),
-                                  arg_types=[A_l1_ty, B_ty_l, C_l1_ty, np.int32, np.int32, rtp_ty, est_ty],
-                                  compile_flags=epi_flags, use_chess=False)
+                                  arg_types=[A_l1_ty, B_ty_l, C_l1_ty, np.int32, np.int32, np.int32, rtp_ty, est_ty],
+                                  compile_flags=epi_flags + drop("epilogue"), use_chess=False)
     epi_begin = ExternalFunction("epilogue_begin", source_file=str(KERNEL_SRC), arg_types=[est_ty],
                                  compile_flags=epi_flags + ["-DEPI_BEGIN"], use_chess=False)
     epi_emit = ExternalFunction("epilogue_emit", source_file=str(KERNEL_SRC), arg_types=[C_l1_ty, est_ty],
@@ -255,9 +393,23 @@ def conv3x3w(
     # Program memory (16 KB) is the limit for more bricks: .text 14.1 KB
     # with this one (2026-10-25); dW mode (dw_union, ~2.2 KB) was removed for it.
     mat_kernel = ExternalFunction("materialize_half", source_file=str(KERNEL_SRC),
-                                  arg_types=[A_l1_ty, C_l1_ty, np.int32, np.int32],
+                                  arg_types=[A_l1_ty, C_l1_ty, np.int32, np.int32, np.int32, np.int32],
                                   compile_flags=flags + ["-DMATERIALIZE_ONLY", f"-DWIN_R={WIN_ROWS}"],
                                   use_chess=False)
+    geo_ty = np.ndarray[(4,), np.dtype[np.int32]]
+    st_flags = flags + ["-DSTATS_ONLY", f"-DGROUP_OUT={GROUP_OUT_ROWS}", f"-DRTP_CORE={RTP_CORE}"]
+    stats_kernel = ExternalFunction("stats_group", source_file=str(KERNEL_SRC),
+                                    arg_types=[C_l1_ty, rtp_ty, est_ty, geo_ty],
+                                    compile_flags=st_flags + drop("stats"), use_chess=False)
+    stats_begin = ExternalFunction("stats_begin", source_file=str(KERNEL_SRC),
+                                   arg_types=[B_ty_l, geo_ty],
+                                   compile_flags=st_flags + ["-DSTATS_BEGIN"] + drop("stats"),
+                                   use_chess=False)
+    coef_kernel = ExternalFunction("coef_chunk", source_file=str(KERNEL_SRC),
+                                   arg_types=[A_l1_ty, B_ty_l, C_l1_ty, rtp_ty],
+                                   compile_flags=flags + ["-DCOEF_ONLY", f"-DWIN_R={WIN_ROWS}",
+                                                          f"-DRTP_CORE={RTP_CORE}", "-Os"] + drop("coef"),
+                                   use_chess=False)
     pro_kernel = ExternalFunction("prologue_window", source_file=str(KERNEL_SRC),
                                   arg_types=[A_l1_ty, B_ty_l, rtp_ty, state_ty],
                                   compile_flags=pro_flags, use_chess=False)
@@ -302,9 +454,11 @@ def conv3x3w(
              for col in range(COLS)] for row in range(ROWS)]
     states = [[Buffer(state_ty, name=f"pst_{col}_{row}", initial_value=np.zeros(4, np.int32))
                for col in range(COLS)] for row in range(ROWS)]
+    geos = [[Buffer(geo_ty, name=f"geo_{col}_{row}", initial_value=np.zeros(4, np.int32))
+             for col in range(COLS)] for row in range(ROWS)]
 
-    def core_fn(in_a, in_b, out_c, zero, matmul, pro, pro0, epi, epi0, epi_out, matk, rtp, state,
-                est, barrier):
+    def core_fn(in_a, in_b, out_c, zero, matmul, pro, pro0, epi, epi0, epi_out, matk, stat, stat0,
+                coefk, rtp, state, est, geo, barrier):
         barrier.wait_for_value(1)
         n_groups = rtp[0]
         n_epi = rtp[RTP_EPI]
@@ -316,6 +470,19 @@ def conv3x3w(
         barrier.release_with_value(1)
         pro0(state)
         epi0(est)
+        for _ in range_(rtp[RTP_STAT]):
+            es = in_b.acquire(1)
+            stat0(es, geo)
+            in_b.release(1)
+        for _ in range_(rtp[RTP_COEFB]):
+            es = in_b.acquire(1)
+            for _ in range_(rtp[RTP_COEF]):
+                elem = out_c.acquire(1)
+                win = in_a.acquire(1)
+                coefk(win, es, elem, rtp)
+                in_a.release(1)
+                out_c.release(1)
+            in_b.release(1)
 
         def group_pass(elem, mode):
             # One group's windows and weights into elem (matmul_window: mode 2
@@ -345,39 +512,52 @@ def conv3x3w(
             for _ in range_(n_epi):
                 win = in_a.acquire(1)
                 es = in_b.acquire(1)
-                epi(win, es, elem_out, 0, 0, rtp, est)
-                epi(win, es, elem_out, 1, WIN_ROWS // 2, rtp, est)
-                in_b.release(1)
+                epi(win, es, elem_out, 0, 0, 0, rtp, est)
+                epi(win, es, elem_out, 1, WIN_ROWS // 2, 0, rtp, est)
                 in_a.release(1)
+                for _ in range_(rtp[RTP_EPID]):
+                    wz = in_a.acquire(1)
+                    epi(wz, es, elem_out, 0, 0, 1, rtp, est)
+                    epi(wz, es, elem_out, 1, WIN_ROWS // 2, 1, rtp, est)
+                    in_a.release(1)
+                in_b.release(1)
+            for _ in range_(rtp[RTP_STAT]):
+                stat(elem_out, rtp, est, geo)
             out_c.release(1)
         for _ in range_(n_epi):
             elem_out = out_c.acquire(1)
             epi_out(elem_out, est)
             out_c.release(1)
+        for _ in range_(rtp[RTP_STAT]):
+            elem_out = out_c.acquire(1)
+            epi_out(elem_out, est)
+            out_c.release(1)
         # Materialize mode: a group's chunks (1 or 2) through the prologue,
         # their central rows into the halves of one C object.
+        # Sum mode: the same with n source windows per half, accumulated.
         for _ in range_(n_mat):
             elem = out_c.acquire(1)
-            win = in_a.acquire(1)
-            es = in_b.acquire(1)
-            pro(win, es, rtp, state)
-            in_b.release(1)
-            matk(win, elem, 0, mat_r)
-            in_a.release(1)
-            for _ in range_(n_mat2):
-                win = in_a.acquire(1)
-                es = in_b.acquire(1)
-                pro(win, es, rtp, state)
-                in_b.release(1)
-                matk(win, elem, 1, mat_r)
-                in_a.release(1)
+            for hh in range_(n_mat2):
+                for sj in range_(rtp[RTP_MSRC]):
+                    win = in_a.acquire(1)
+                    for _ in range_(rtp[RTP_PRO]):
+                        es = in_b.acquire(1)
+                        pro(win, es, rtp, state)
+                        in_b.release(1)
+                    matk(win, elem, index_cast(IntegerType.get_signless(32), hh), mat_r,
+                         index_cast(IntegerType.get_signless(32), sj), rtp[RTP_MINNER])
+                    in_a.release(1)
             out_c.release(1)
+        for _ in range_(rtp[RTP_BDROP]):
+            in_b.acquire(1)
+            in_b.release(1)
 
     workers = Worker.grid(ROWS, COLS, lambda row, col: Worker(
         core_fn,
         [A_l2l1[col][row].cons(), B_l2l1.cons(), C_l1l2[row][col].prod(),
          zero_kernel, matmul_kernel, pro_kernel, pro_begin, epi_kernel, epi_begin, epi_emit, mat_kernel,
-         rtps[row][col], states[row][col], ests[row][col], barriers[row][col]],
+         stats_kernel, stats_begin, coef_kernel,
+         rtps[row][col], states[row][col], ests[row][col], geos[row][col], barriers[row][col]],
         tile=Tile(col, 2 + row),
         # Measured frames (-fstack-usage, objdump of main): main 320 B, deepest
         # kernel chain (matmul_window + scratch, prologue, epilogue) <= 384 B.
@@ -397,24 +577,48 @@ def conv3x3w(
     # channels.  Source j's fills address region j of X (SRC_REGION elements
     # each); the host moves each region's address patches to its tensor.
     src_list = [tuple(int(v) for v in s.split(":")) for s in srcs.split(",")] if srcs else []
-    assert not srcs or (not in_cin and sum(n for n, _ in src_list) == chunks)
+    assert not srcs or (not in_cin and (sum(n for n, _ in src_list) == chunks or
+                                         (add == len(src_list) and all(n == chunks for n, _ in src_list))))
     SRC_REGION = 1 << 27
     if srcs:
         x_elems = SRC_REGION * len(src_list)
+    if coef:
+        x_elems = (GROUP_OUT_ROWS + M_CORE) * N   # S + one core region (the 33rd gather row)
     X_ty = np.ndarray[(x_elems,), np.dtype[bfloat16]]
     xe_elems = (groups * GROUP_OUT_ROWS + WIN_ROWS) * max(epilogue, 1)
+    XE_REGION = 1 << 27  # epi_dot: x2's patches (region 1) go to its own buffer (host)
+    if epi_dot:
+        xe_elems = 2 * XE_REGION
     Xe_ty = np.ndarray[(xe_elems,), np.dtype[bfloat16]]
     s_elems = GROUP_OUT_ROWS * N  # one output object per core
     S_ty = np.ndarray[(s_elems,), np.dtype[bfloat16]]
-    B_ty = np.ndarray[(K_B * N // 8,), np.dtype[v8bfp16ebs8]]
+    b_elems = (max(n_b, k) + (k if stats else 0)) * N // 8   # + the stats geometry object
+    if add and prologue:  # plane c's objects (one per source) at c * add objects
+        b_elems = chunks * n_b * N // 8
+    B_ty = np.ndarray[(b_elems,), np.dtype[v8bfp16ebs8]]
+    B_stat_tap = TensorAccessPattern((b_elems,), max(n_b, k) * N // 8, [1, 1, 1, k * N // 8], [0, 0, 0, 1]) if stats else None
     c_rs = out_rs or N
     c_elems = groups * GROUP_OUT_ROWS * (out_rs or out_w)
+    if add:  # rows of the sources' width, 4096 per group
+        c_rs = NH * chunks
+        c_elems = groups * 2 * GROUP_OUT_ROWS * c_rs
+    OBJ = k * N // 8 * 9 // 2               # one B object in bf16 elements (9216 B)
+    C_REGION = 1 << 27   # forward coef: C region j's patches go to its own buffer (host)
+    if coef:
+        c_elems = coef * 2 * OBJ if coef_bwd else 2 * C_REGION
+        xe_elems = max(xe_elems, ROWS * M_CORE * N)
+        Xe_ty = np.ndarray[(xe_elems,), np.dtype[bfloat16]]
     C_ty = np.ndarray[(c_elems,), np.dtype[bfloat16]]
-    B_tap = TensorTiler2D.group_tiler((1, K_B * N // 8), (1, K_B * N // 8), (1, 1))[0]
+    B_tap = TensorTiler2D.group_tiler((1, max(n_b, k) * N // 8), (1, max(n_b, k) * N // 8), (1, 1))[0]
 
     def c_tap(it, col):
         # The column's object of iteration it, streamed as (core, half) slabs
         # of 64 rows x 64 channels; the leading entry iterates the cores.
+        if add:  # iteration (group, plane): a core's 128 rows, half h = rows 64h..
+            g, pl = divmod(it, chunks)
+            base = (g * 2 * GROUP_OUT_ROWS + col * ROWS * 2 * M_CORE) * c_rs + pl * NH
+            return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
+                                       [2 * M_CORE * c_rs, M_CORE * c_rs, c_rs, 1])
         if narrow:  # half h = group 2it + h, rows 64 channels wide
             base = (2 * it * GROUP_OUT_ROWS + col * ROWS * M_CORE) * NH
             return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
@@ -426,13 +630,16 @@ def conv3x3w(
     def a_taps(grp, col):
         # One BD per input chunk, chained in one task (ChainFill).  A BD
         # per source with its 4th dimension over the chunks hangs.
-        taps = []
-        for j, (n, rs) in enumerate(src_list):
-            for c in range(n):
-                base = SRC_REGION * j + (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE) * rs + c * k
-                taps.append(TensorAccessPattern((x_elems,), base, [1, ROWS, WIN_ROWS, k],
-                                                [0, M_CORE * rs, rs, 1]))
-        return taps
+        def one(j, c):
+            rs = src_list[j][1]
+            base = SRC_REGION * j + (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE) * rs + c * k
+            return TensorAccessPattern((x_elems,), base, [1, ROWS, WIN_ROWS, k], [0, M_CORE * rs, rs, 1])
+        if add:  # iteration grp = (4096-row group, plane): one window per source
+            g, c = divmod(grp, chunks)
+            return [TensorAccessPattern((x_elems,), SRC_REGION * j + (g * 2 * GROUP_OUT_ROWS + col * ROWS * 2 * M_CORE) * rs
+                                        + c * k, [1, ROWS, WIN_ROWS, k], [0, 2 * M_CORE * rs, rs, 1])
+                    for j, (_, rs) in enumerate(src_list)]
+        return [one(j, c) for j, (n, _) in enumerate(src_list) for c in range(n)]
 
     def a_tap(grp, col):
         # One descriptor per (group, column) for all channel chunks: the
@@ -455,6 +662,11 @@ def conv3x3w(
         return TensorAccessPattern((xe_elems,), base, [ROWS, 2, WIN_ROWS // 2, k],
                                    [M_CORE * epilogue, k, epilogue, 1])
 
+    def e2_tap(grp, col):
+        base = XE_REGION + (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE + wp + 1) * epi_dot
+        return TensorAccessPattern((xe_elems,), base, [ROWS, 2, WIN_ROWS // 2, k],
+                                   [M_CORE * epi_dot, k, epi_dot, 1])
+
     def s_tap(col):
         return TensorAccessPattern((s_elems,), col * ROWS * M_CORE * N, [ROWS, 2, M_CORE, NH],
                                    [M_CORE * N, NH, N, 1])
@@ -471,14 +683,33 @@ def conv3x3w(
             for i, v in enumerate(params):
                 buf[i] = v
             buf[RTP_CORE] = (n % COLS) * ROWS * M_CORE + (n // COLS) * M_CORE
-            buf[RTP_MAT] = groups if mat else 0
-            buf[RTP_MAT2] = 1 if mat and chunks == 2 else 0
+            buf[RTP_MAT] = groups * chunks if add else groups if mat else 0   # iterations
+            buf[RTP_MAT2] = 1 if add else chunks if mat else 0   # windows per source and iteration
+            buf[RTP_MINNER] = 2 if add else 1
+            buf[RTP_STAT] = 1 if stats else 0
+            buf[RTP_COEF] = 1 if coef else 0
+            buf[RTP_COEFB] = 1 if coef else 0
+            if coef:
+                buf[0] = 0
+            buf[RTP_MSRC] = add or 1
+            buf[RTP_PSTEP] = GROUP_OUT_ROWS
+            buf[RTP_EPID] = 1 if epi_dot else 0
+            buf[RTP_BDROP] = 0 if n_b else 1
             buf[RTP_MATR] = wp + 1
             for c in range(len(TAPS)):
                 buf[RTP_NTAPS + c] = TAPS[c]
                 buf[RTP_NPRO + c] = (1 if prologue else 0) if c == 0 else 0
                 buf[RTP_TBASE + c] = RTP_OFFS[c]
             buf[RTP_NPASS] = 2 if narrow else 1
+            if add and prologue:
+                # The prologue finds a window's padding rows from row0 +
+                # group * rtp[RTP_PSTEP] + rtp[RTP_CORE], its group counter
+                # stepping every rtp[1] windows.  A sum core's window starts
+                # at row 4096 g + 512 col + 128 row, and group g runs
+                # chunks * add windows (planes outer, sources inner).
+                buf[RTP_CORE] = (n % COLS) * ROWS * 2 * M_CORE + (n // COLS) * 2 * M_CORE
+                buf[RTP_COUNTS] = chunks * add
+                buf[RTP_PSTEP] = 2 * GROUP_OUT_ROWS
 
     # Groups in flight.  Each group queues one task per shim channel, and a
     # shim channel's task queue holds 4: more silently drops tasks (hang).
@@ -493,6 +724,8 @@ def conv3x3w(
     # 3.19 vs 2.97 ms single source).
     if srcs and narrow and 2 * 2 * chunks > 12:
         slots_n = 1
+    if epi_dot:
+        slots_n = 1
     rt = Runtime()
     with rt.sequence(X_ty, B_ty, C_ty, Xe_ty, S_ty) as (x, b, c, xe, sm):
         rt.start(*[w for row in workers for w in row])
@@ -500,6 +733,44 @@ def conv3x3w(
         for row in barriers:
             for bar in row:
                 rt.set_barrier(bar, 1)
+        if coef:
+            tg = rt.task_group()
+            rt.fill(B_l3l2.prod(), b, tap=TensorAccessPattern((b_elems,), 0, [1, 1, 1, k * N // 8], [0, 0, 0, 1]),
+                    task_group=tg, wait=False, tile=Tile(0, 0))
+            # Core r: producer core p's sums of half h = chunk % coef sit in
+            # its S region's rows 0..7, channels 16 h.. (sums) and 32 + 16 h..
+            # (squares): 48 channels from 16 h cover both; 33 x 8 x 48 = one
+            # window (the 33rd region is filler).  3 dimensions: a chained BD
+            # with an iteration count > 1 hangs (see a_taps).
+            for col in range(COLS):
+                taps = [TensorAccessPattern((x_elems,), 16 * ((col * ROWS + r) % coef), [1, 33, 8, 48],
+                                            [0, M_CORE * N, N, 1]) for r in range(ROWS)]
+                rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=tg, wait=False, tile=Tile(col, 0))
+                f = rt._tasks[-1]
+                rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tg)
+            # Per core: the object's first 9216 B into the consumer's B slot
+            # (scratch for cores past coef), the rest into scratch.
+            def seg(buf, total, base, n):
+                return buf, TensorAccessPattern((total,), base, [1, 1, 1, n], [0, 0, 0, 1])
+            parts = []
+            for r in range(ROWS):
+                if r >= coef:
+                    parts.append(seg(xe, xe_elems, 0, 2 * M_CORE * NH))
+                elif coef_bwd:
+                    parts += [seg(c, c_elems, 2 * r * OBJ, 2048), seg(c, c_elems, (2 * r + 1) * OBJ, 2304)]
+                else:
+                    parts += [seg(c, c_elems, r * coef_slot * OBJ, 2048), seg(c, c_elems, C_REGION + r * 2048, 2048),
+                              seg(sm, s_elems, 512 + 256 * r, 256)]
+                if r < coef:
+                    parts.append(seg(xe, xe_elems, 0, 2 * M_CORE * NH - 4352))
+            rt.drain(C_l2l3[0].cons(), c, tap=parts[0][1], task_group=tg, wait=True, tile=Tile(0, 0))
+            f = rt._tasks[-1]
+            rt._tasks[-1] = ChainDrain(f.fifo, parts, tg)
+            for col in range(1, COLS):
+                rt.drain(C_l2l3[col].cons(), xe, tap=TensorAccessPattern(
+                    (xe_elems,), 0, [1, 1, 1, ROWS * 2 * M_CORE * NH], [0, 0, 0, 1]),
+                    task_group=tg, wait=True, tile=Tile(col, 0))
+            rt.finish_task_group(tg)
         tgs = [None] * slots_n
         open_slots = set()
 
@@ -511,7 +782,7 @@ def conv3x3w(
         # One task group per iteration (a narrow one reads two groups: two
         # tasks per input channel, so with 2 slots its queues hold 4).
         per_it = 2 if narrow else 1
-        iters = groups // per_it
+        iters = 0 if coef else groups * chunks if add else groups // per_it
         for it in range(iters):
             si = it % slots_n
             finish(si)
@@ -519,7 +790,14 @@ def conv3x3w(
             tgs[si] = tg
             open_slots.add(si)
             for grp in range(it * per_it, (it + 1) * per_it):
-                rt.fill(B_l3l2.prod(), b, tap=B_tap, task_group=tg, wait=False, tile=Tile(0, 0))
+                if stats and grp == 0:
+                    rt.fill(B_l3l2.prod(), b, tap=B_stat_tap, task_group=tg, wait=False, tile=Tile(0, 0))
+                if n_b or grp == 0:
+                    bt = B_tap
+                    if add and prologue:
+                        bt = TensorAccessPattern((b_elems,), (grp % chunks) * n_b * N // 8,
+                                                 [1, 1, 1, n_b * N // 8], [0, 0, 0, 1])
+                    rt.fill(B_l3l2.prod(), b, tap=bt, task_group=tg, wait=False, tile=Tile(0, 0))
                 for col in range(COLS):
                     if srcs:
                         # Runtime has no chained fill: fill registers the fifo's
@@ -535,12 +813,15 @@ def conv3x3w(
                     if n_ep:
                         rt.fill(A_l3l2[col].prod(), xe, tap=e_tap(grp, col), task_group=tg,
                                 wait=False, tile=Tile(col, 0))
+                    if epi_dot:
+                        rt.fill(A_l3l2[col].prod(), xe, tap=e2_tap(grp, col), task_group=tg,
+                                wait=False, tile=Tile(col, 0))
             for col in range(COLS):
                 rt.drain(C_l2l3[col].cons(), c, tap=c_tap(it, col), task_group=tg,
                          wait=True, tile=Tile(col, 0))
         for i in range(1, slots_n + 1):
             finish((iters + i - 1) % slots_n)
-        if n_ep:
+        if n_ep or stats:
             tg = rt.task_group()
             for col in range(COLS):
                 rt.drain(C_l2l3[col].cons(), sm, tap=s_tap(col), task_group=tg,
@@ -552,10 +833,10 @@ def conv3x3w(
 
 def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
           slots=2, keep_prj=False, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
-          mat=0, srcs="", out_rs=0):
+          mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0, program="base"):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    key = stream_key(groups, wp, chunks, in_cin, classes, prologue, narrow, epilogue, mat, srcs, out_rs)
+    key = stream_key(groups, wp, chunks, in_cin, classes, prologue, narrow, epilogue, mat, srcs, out_rs, add, stats, coef, coef_bwd, coef_slot, epi_dot)
     aie_kernels = aie_kernels or default_aie_kernels()
     tmp_x = out / f".{key}.xclbin.tmp"
     tmp_i = out / f".{key}.bin.tmp"
@@ -565,8 +846,8 @@ def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
     conv3x3w.specialize(groups=groups, wp=wp, chunks=chunks, aie_kernels=aie_kernels,
                         b_l1_depth=b_l1_depth, slots=slots, in_cin=in_cin,
                         classes=classes, prologue=prologue, narrow=narrow, epilogue=epilogue,
-                        mat=mat, srcs=srcs, out_rs=out_rs).compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
-    shared = out / "conv3x3w.xclbin"
+                        mat=mat, srcs=srcs, out_rs=out_rs, add=add, stats=stats, coef=coef, coef_bwd=coef_bwd, coef_slot=coef_slot, epi_dot=epi_dot, program=program).compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
+    shared = out / xclbin_name(program)
     if not shared.exists():
         tmp_x.replace(shared)
     else:
@@ -598,12 +879,20 @@ def main():
     ap.add_argument("--mat", type=int, default=0, help="materialize mode (needs --prologue 1)")
     ap.add_argument("--srcs", default="", help="multi-source input: CHUNKS:ROW_STRIDE,...")
     ap.add_argument("--out-rs", type=int, default=0, help="materialize output row stride")
+    ap.add_argument("--add", type=int, default=0, help="sum mode: number of sources")
+    ap.add_argument("--stats", type=int, default=0, help="BatchNorm statistics of the output")
+    ap.add_argument("--coef", type=int, default=0, help="BatchNorm coefficients: chunks")
+    ap.add_argument("--coef-bwd", type=int, default=0, help="--coef for the BatchNorm backward")
+    ap.add_argument("--coef-slot", type=int, default=10, help="--coef: consumer objects per chunk")
+    ap.add_argument("--epi-dot", type=int, default=0, help="epilogue product sums against a second tensor")
+    ap.add_argument("--program", default="base", choices=sorted(PROGRAM_DROPS),
+                    help="phase program: its xclbin leaves some fragments out (PROGRAM_DROPS)")
     a = ap.parse_args()
     if a.groups is None:
         a.wp, _, a.groups = geometry(a.batch, a.height, a.width)
     print(build(a.out, a.groups, a.wp, a.chunks, a.aie_kernels,
                 a.b_l1_depth, a.slots, a.keep_prj, a.in_cin, a.classes, a.prologue, a.narrow, a.epilogue,
-                a.mat, a.srcs, a.out_rs))
+                a.mat, a.srcs, a.out_rs, a.add, a.stats, a.coef, a.coef_bwd, a.coef_slot, a.epi_dot, a.program))
 
 
 if __name__ == "__main__":

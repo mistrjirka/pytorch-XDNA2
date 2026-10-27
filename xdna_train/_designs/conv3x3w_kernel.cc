@@ -193,7 +193,7 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
   uint32_t pad[(WIN_R + 31) / 32 + 1] = {};
   {
     const int32_t wp = hdr[0], ip = hdr[1], m_total = hdr[2], hp = ip / wp;
-    int32_t q = hdr[5] + group * GROUP_OUT + rtp[RTP_CORE];
+    int32_t q = hdr[5] + group * rtp[RTP_PSTEP] + rtp[RTP_CORE];
     const int32_t t = q % ip;
     int32_t y = t / wp, x = t - (t / wp) * wp;
     int r = 0;
@@ -290,9 +290,15 @@ void epilogue_emit(bfloat16 *__restrict pC, const int32_t *__restrict est) {
   for (int i = 0; i < 256; ++i) o[i] = est[4 + i];
 }
 #else
+// phase 1 (rtp[RTP_EPID], --epi-dot): win is a second tensor x2; the object
+// already holds g (phase 0 ran on this group), so only sum g * x2 (phase 0
+// then skips its g * x sums).
 void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
-                   bfloat16 *__restrict pC, int32_t hf, int32_t row0,
+                   bfloat16 *__restrict pC, int32_t hf, int32_t row0, int32_t phase,
                    const int32_t *__restrict rtp, int32_t *__restrict est) {
+#ifdef STUB_BODY  // left out of this phase program
+  return;
+#endif
   const char *__restrict base = reinterpret_cast<const char *>(pS) + hf * 4096;
   const bfloat16 *__restrict scb = reinterpret_cast<const bfloat16 *>(base);
   const float *__restrict shb = reinterpret_cast<const float *>(base + 1024);
@@ -300,7 +306,9 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
   // Valid rows of this core's 64 output rows as a 64-bit map, built once per
   // group (half 0) by stepping the pixel position (one division).
   uint32_t *__restrict valid = reinterpret_cast<uint32_t *>(est + 1);
-  if (hf == 0) {
+  if (phase) {
+    // the valid map of phase 0 stays
+  } else if (hf == 0) {
     const int32_t wp = hdr[0], ip = hdr[1], m_total = hdr[2], hp = ip / wp;
     int32_t q = hdr[5] + est[0] * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
     const int32_t t = q % ip;
@@ -318,9 +326,11 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
     est[0] += 1;
   }
   const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
-  const uint16_t slope16 = static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
+  // Phase 1: slope 1 keeps g as it is (the loop rewrites the same values).
+  const uint16_t slope16 = phase ? uint16_t(0x3F80u) : static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
   bfloat16 slope;
   __builtin_memcpy(&slope, &slope16, 2);
+  const bool sum_g = phase == 0, sum_gx = phase != 0 || rtp[RTP_EPID] == 0;
   bfloat16 *__restrict c = pC + hf * DIM_M * DIM_N;
   float *__restrict sums = reinterpret_cast<float *>(est + 4);
   const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
@@ -358,8 +368,8 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
     float *__restrict s0 = sums + hf * 64 + j * 8;
     float *__restrict s1 = sums + 128 + hf * 64 + j * 8;
     // est + 4 is only 16-byte aligned: unaligned accesses.
-    aie::store_unaligned_v(s0, aie::add(aie::load_unaligned_v<8>(s0), a8));
-    aie::store_unaligned_v(s1, aie::add(aie::load_unaligned_v<8>(s1), b8));
+    if (sum_g) aie::store_unaligned_v(s0, aie::add(aie::load_unaligned_v<8>(s0), a8));
+    if (sum_gx) aie::store_unaligned_v(s1, aie::add(aie::load_unaligned_v<8>(s1), b8));
   }
   aie::set_rounding(saved_rounding);
 }
@@ -371,13 +381,29 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
 // prologue, i.e. the rows of the core's 64 output pixels (from window row
 // r0 = wp + 1), into half h of the C object in its [h][z][j][r][t] layout,
 // so the C drain writes them as the conv output's rows.
+// Sum mode: acc != 0 adds the rows to the half instead (bf16 sum), and n
+// halves come from one window, half h + i from rows r0 + 64 i.
 void materialize_half(const bfloat16 *__restrict win, bfloat16 *__restrict pC, int32_t h,
-                      int32_t r0) {
-  bfloat16 *__restrict c = pC + h * DIM_M * DIM_N;
-  for (unsigned z = 0; z < 8; ++z)
-    for (unsigned j = 0; j < 8; ++j)
-      aie::store_v(c + (z * 8 + j) * 64,
-                   aie::load_unaligned_v<64>(win + j * WIN_R * 8 + (r0 + z * 8) * 8, 8));
+                      int32_t r0, int32_t acc, int32_t n) {
+  // The default float -> bf16 conversion truncates; torch rounds to nearest
+  // even.  Restore the mode: the conv's matmul runs with the default.
+  const aie::rounding_mode rm = aie::get_rounding();
+  aie::set_rounding(aie::rounding_mode::conv_even);
+  for (int32_t i = 0; i < n; ++i) {
+    bfloat16 *__restrict c = pC + (h + i) * DIM_M * DIM_N;
+    const bfloat16 *__restrict src = win + (r0 + i * DIM_M) * 8;
+    for (unsigned z = 0; z < 8; ++z)
+      for (unsigned j = 0; j < 8; ++j) {
+        bfloat16 *__restrict o = c + (z * 8 + j) * 64;
+        aie::vector<bfloat16, 64> w = aie::load_unaligned_v<64>(src + j * WIN_R * 8 + z * 64, 8);
+        if (acc) {
+          aie::accum<accfloat, 64> a(aie::load_v<64>(o));
+          w = aie::add(a, w).template to_vector<bfloat16>();
+        }
+        aie::store_v(o, w);
+      }
+  }
+  aie::set_rounding(rm);
 }
 #endif
 
@@ -387,3 +413,274 @@ void zero_kernel_bf16(bfloat16 *__restrict c) {
 }
 #endif
 }
+
+#ifdef STATS_ONLY
+// Stats mode (conv3x3w.py --stats): BatchNorm forward statistics of the
+// conv output.  geo = {wp, (H+2)*wp, m_total, row0} from the header of a B
+// object (prologue layout, byte 3072: {wp, (H+2)*wp, m_total, -, -, row0}).
+// est as the epilogue's: {group, -, -, -, float sums[2][128] (z, then z*z)}.
+// C row r of the core's 64 output rows is padded pixel r + wp + 1.
+extern "C" {
+#ifdef STATS_BEGIN
+void stats_begin(const bfp16ebs8 *__restrict pS, int32_t *__restrict geo) {
+#ifdef STUB_BODY  // left out of this phase program
+  return;
+#endif
+  const int32_t *__restrict hdr =
+      reinterpret_cast<const int32_t *>(reinterpret_cast<const char *>(pS) + 3072);
+  geo[0] = hdr[0];
+  geo[1] = hdr[1];
+  geo[2] = hdr[2];
+  geo[3] = hdr[5];
+}
+#else
+static constexpr uint32_t kSpread4s[16] = {
+    0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu, 0x00FF0000u, 0x00FF00FFu,
+    0x00FFFF00u, 0x00FFFFFFu, 0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FFFFu,
+    0xFFFF0000u, 0xFFFF00FFu, 0xFFFFFF00u, 0xFFFFFFFFu};
+void stats_group(const bfloat16 *__restrict pC, const int32_t *__restrict rtp,
+                 int32_t *__restrict est, const int32_t *__restrict geo) {
+#ifdef STUB_BODY  // left out of this phase program
+  return;
+#endif
+  const int32_t wp = geo[0], ip = geo[1], m_total = geo[2], hp = ip / wp;
+  int32_t q = geo[3] + est[0] * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
+  const int32_t t = q % ip;
+  int32_t y = t / wp, x = t - y * wp;
+  uint32_t valid[2] = {0, 0};
+  for (int m = 0; m < 64; ++m, ++q) {
+    if (q < m_total && y > 0 && y < hp - 1 && x > 0 && x < wp - 1) valid[m >> 5] |= 1u << (m & 31);
+    if (++x == wp) {
+      x = 0;
+      if (++y == hp) y = 0;
+    }
+  }
+  est[0] += 1;
+  float *__restrict sums = reinterpret_cast<float *>(est + 4);
+  const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
+  for (int hf = 0; hf < 2; ++hf)
+    for (int j = 0; j < 8; ++j) {
+      aie::accum<accfloat, 64> s1 = aie::zeros<accfloat, 64>(), s2 = aie::zeros<accfloat, 64>();
+      for (int zb = 0; zb < DIM_M / 8; ++zb) {
+        const auto v = aie::load_v<64>(pC + hf * DIM_M * DIM_N + (zb * (DIM_N / 8) + j) * 64);
+        const uint32_t bits = (valid[zb >> 2] >> ((zb & 3) * 8)) & 0xFFu;
+        const auto m = aie::mask<64>::from_uint32(kSpread4s[bits & 15], kSpread4s[bits >> 4]);
+        const auto vz = aie::select(zeros, v, m);
+        s1 = aie::add(s1, vz);
+        s2 = aie::mac(s2, vz, vz);
+      }
+      // Fold the 8 rows of each lane group: lanes are [r][t].
+      auto f1 = s1.template to_vector<float>(), f2 = s2.template to_vector<float>();
+      auto a32 = aie::add(f1.template extract<32>(0), f1.template extract<32>(1));
+      auto b32 = aie::add(f2.template extract<32>(0), f2.template extract<32>(1));
+      auto a16 = aie::add(a32.template extract<16>(0), a32.template extract<16>(1));
+      auto b16 = aie::add(b32.template extract<16>(0), b32.template extract<16>(1));
+      auto a8 = aie::add(a16.template extract<8>(0), a16.template extract<8>(1));
+      auto b8 = aie::add(b16.template extract<8>(0), b16.template extract<8>(1));
+      float *__restrict p1 = sums + hf * 64 + j * 8;
+      float *__restrict p2 = sums + 128 + hf * 64 + j * 8;
+      aie::store_unaligned_v(p1, aie::add(aie::load_unaligned_v<8>(p1), a8));
+      aie::store_unaligned_v(p2, aie::add(aie::load_unaligned_v<8>(p2), b8));
+    }
+}
+#endif
+}
+#endif
+
+#ifdef COEF_ONLY
+// Coefficient mode (conv3x3w.py --coef): chunk c = col * 4 + row of a
+// BatchNorm.  win: the 32 producer cores' per-channel sum pairs, gathered as
+// [p 33][r 8][48] (p < 32 real), stored 8-channel blocked [8][WIN_R][8].  Of
+// producer p's emit (de-blocked), float f of the chunk's half (f < 64) is the
+// bf16 pair at gather channels 8 (f / 32) + 2 (f % 4) + {0, 1}, row
+// (f % 32) / 4; its second sum 32 channels later.
+// Param object: float gamma[256] at 0; forward: float beta[256] at 1024;
+// backward: chunk c's saved float mean[64], invstd[64] at 1024 + 512 c;
+// {1/count, eps (float), backward (int)} at 2048; the header of the objects
+// it writes at 3072.
+// Forward (sums of z, z*z from a --stats conv), C stream elements:
+//   [0, 2048)    prologue object (bf16 scale, float shift per 8-channel
+//                block, each 8 values x 8 rows, header at 1536)
+//   [2048, 4096) the same again (the dX epilogue's half-object)
+//   [4096, 4352) float mean[64], invstd[64]
+// Backward (sums of g, g*x from an --epilogue dX; x = z, the BN input):
+//   dz = gamma invstd (g - mean(g) - xhat mean(g xhat)) = (A g - A mean(g))
+//   + (Bx x - Bx mean), A = gamma invstd, Bx = -A invstd^2 (mean(g x) -
+//   mean mean(g)): a sum stream applies it with one prologue per source.
+//   [0, 2048)    source g's prologue object (scale A, shift -A mean(g))
+//   [2048, 4096) source x's (scale Bx, shift -Bx mean)
+//   [4096, 4352) float dgamma[64], dbeta[64]
+// Stream element e is object index [h][z][j][r][t] of (h, row, col) =
+// (e / 4096, e % 4096 / 64, e % 64).
+// Vector float math only: scalar float would pull in the soft-float library
+// (program memory).  Runs once per BatchNorm: loops stay rolled.
+// TODO: mean(g x) - mean mean(g) and E[z^2] - mean^2 cancel when |mean| >>
+// std; revisit (shifted sums) if a network shows it.
+#define NOUNROLL _Pragma("clang loop unroll(disable)")
+extern "C" {
+// Out of line, unsigned: program memory (signed % calls __modsi3).
+__attribute__((noinline)) static void put_e(uint16_t *__restrict o, unsigned e, uint32_t v) {
+  const unsigned h = e / 4096, row = (e % 4096) / 64, col = e % 64;
+  o[h * 4096 + (row / 8) * 512 + (col / 8) * 64 + (row % 8) * 8 + col % 8] = uint16_t(v);
+}
+// A float's bits as two stream elements.
+__attribute__((noinline)) static void put_w(uint16_t *__restrict o, unsigned e, uint32_t w) {
+  put_e(o, e, w & 0xFFFFu);
+  put_e(o, e + 1, w >> 16);
+}
+// Channel ch's scale u (float bits, rounded to bf16 nearest even) and shift v
+// into the object at stream element base.
+__attribute__((noinline)) static void put_obj(uint16_t *__restrict o, unsigned base, unsigned ch,
+                                              uint32_t u, uint32_t v) {
+  const uint32_t sb = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+  NOUNROLL for (unsigned r = 0; r < 8; ++r) {
+    const unsigned fi = (ch / 8) * 64 + r * 8 + ch % 8;  // [j][r][t] of the 8-row tiles
+    put_e(o, base + fi, sb);
+    put_w(o, base + 512 + 2 * fi, v);
+  }
+}
+__attribute__((noinline)) static void copy16(uint32_t *__restrict d, const uint32_t *__restrict s) {
+  NOUNROLL for (int l = 0; l < 16; ++l) d[l] = s[l];
+}
+using vf16 = aie::vector<float, 16>;
+static inline vf16 ldf(const uint32_t *p) { return aie::vector_cast<float>(aie::load_v<16>(p)); }
+static inline void stf(uint32_t *p, vf16 v) { aie::store_v(reinterpret_cast<float *>(p), v); }
+// The math runs as memory-to-memory ops on 16-float rows: no vector stays
+// live across a call, so no spills.  The stack (0xA00; data memory is full)
+// must hold main + coef_chunk + one op.  Float multiply is emulated (large
+// code): one copy, in vop.
+enum { kMul, kSub, kAdd, kMax };
+__attribute__((noinline)) static void vop(uint32_t *__restrict d, const uint32_t *__restrict a,
+                                          const uint32_t *__restrict b, int op) {
+  const vf16 x = ldf(a), y = ldf(b);
+  vf16 r;
+  if (op == kMul)
+    r = aie::mul(x, y).template to_vector<float>();
+  else if (op == kSub)
+    r = aie::sub(x, y);
+  else if (op == kAdd)
+    r = aie::add(x, y);
+  else
+    r = aie::max(x, y);
+  stf(d, r);
+}
+__attribute__((noinline)) static void vfill(uint32_t *__restrict d, float v) {
+  stf(d, aie::broadcast<float, 16>(v));
+}
+// d = 1 / sqrt(x): bit-trick guess, 4 Newton steps.
+__attribute__((noinline)) static void vrsqrt(uint32_t *__restrict d, const uint32_t *__restrict x) {
+  alignas(64) uint32_t y[16], hx[16], t[16], c[16];
+  stf(y, aie::vector_cast<float>(aie::sub(aie::broadcast<int32_t, 16>(0x5f3759df),
+                                          aie::downshift(aie::load_v<16>(reinterpret_cast<const int32_t *>(x)), 1))));
+  vfill(c, 0.5f);
+  vop(hx, x, c, kMul);
+  vfill(c, 1.5f);
+  NOUNROLL for (int it = 0; it < 4; ++it) {
+    vop(t, y, y, kMul);
+    vop(t, hx, t, kMul);
+    vop(t, c, t, kSub);
+    vop(y, y, t, kMul);
+  }
+  copy16(d, y);
+}
+// The BatchNorm math of 16 channels on io rows (float bits).  In: io[0]
+// sum, io[1] second sum, io[2] gamma, io[3] beta (forward) or mean
+// (backward), io[4] invstd (backward).  Out: io[2..7] (see coef_chunk).
+// io[8..11] are scratch.
+__attribute__((noinline)) static void bn_forward(uint32_t (*__restrict io)[16], const float *__restrict par) {
+  vfill(io[8], par[0]);
+  vop(io[6], io[0], io[8], kMul);   // mean
+  vop(io[9], io[1], io[8], kMul);   // E[z^2]
+  vop(io[10], io[6], io[6], kMul);
+  vop(io[9], io[9], io[10], kSub);
+  vfill(io[10], 0.f);
+  vop(io[9], io[9], io[10], kMax);  // var
+  vfill(io[10], par[1]);
+  vop(io[9], io[9], io[10], kAdd);
+  vrsqrt(io[7], io[9]);             // invstd
+  vop(io[9], io[2], io[7], kMul);   // scale
+  vop(io[10], io[6], io[9], kMul);
+  vop(io[3], io[3], io[10], kSub);  // shift = beta - mean scale
+  copy16(io[2], io[9]);
+  copy16(io[4], io[9]);
+  copy16(io[5], io[3]);
+}
+__attribute__((noinline)) static void bn_backward(uint32_t (*__restrict io)[16], const float *__restrict par) {
+  vfill(io[8], par[0]);
+  vop(io[9], io[2], io[4], kMul);    // A = gamma invstd
+  vop(io[10], io[0], io[8], kMul);   // mean(g)
+  vop(io[11], io[1], io[8], kMul);   // mean(g x)
+  vop(io[8], io[3], io[10], kMul);
+  vop(io[11], io[11], io[8], kSub);  // d = mean(g x) - mean mean(g)
+  vop(io[8], io[4], io[4], kMul);
+  vop(io[11], io[8], io[11], kMul);
+  vop(io[11], io[9], io[11], kMul);  // -Bx = A invstd^2 d
+  vop(io[8], io[3], io[0], kMul);
+  vop(io[8], io[1], io[8], kSub);
+  vop(io[6], io[4], io[8], kMul);    // dgamma = invstd (sum(g x) - mean sum(g))
+  vop(io[8], io[9], io[10], kMul);   // A mean(g)
+  vfill(io[10], 0.f);
+  vop(io[5], io[11], io[3], kMul);   // -Bx mean
+  vop(io[4], io[10], io[11], kSub);  // Bx
+  vop(io[3], io[10], io[8], kSub);   // -A mean(g)
+  copy16(io[7], io[0]);              // dbeta
+  copy16(io[2], io[9]);
+}
+
+void coef_chunk(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
+                bfloat16 *__restrict pC, const int32_t *__restrict rtp) {
+#ifdef STUB_BODY  // left out of this phase program
+  return;
+#endif
+  // Cores past the BatchNorm's chunks compute a dummy (drained to scratch);
+  // chunk & 1 keeps their parameter reads inside the object.
+  const int chunk = (rtp[RTP_CORE] / 64) & 1;
+  const char *__restrict ps = reinterpret_cast<const char *>(pS);
+  const int32_t bwd = reinterpret_cast<const int32_t *>(ps + 2048)[2];
+  const uint32_t *__restrict gamma = reinterpret_cast<const uint32_t *>(ps) + chunk * 64;
+  const uint32_t *__restrict aux = reinterpret_cast<const uint32_t *>(ps + 1024) + chunk * (bwd ? 128 : 64);
+  const float *__restrict par = reinterpret_cast<const float *>(ps + 2048);
+  const uint32_t *__restrict hdr = reinterpret_cast<const uint32_t *>(ps + 3072);
+  const uint16_t *__restrict w16 = reinterpret_cast<const uint16_t *>(win);
+  uint16_t *__restrict o = reinterpret_cast<uint16_t *>(pC);
+  alignas(64) uint32_t t1[16], t2[16], io[12][16];
+  NOUNROLL for (unsigned q = 0; q < 4; ++q) {  // channels 16 q + l, l < 16
+    aie::accum<accfloat, 16> s1 = aie::zeros<accfloat, 16>(), s2 = aie::zeros<accfloat, 16>();
+    NOUNROLL for (unsigned p = 0; p < 32; ++p) {
+      NOUNROLL for (unsigned l = 0; l < 16; ++l) {
+        // f = 16 q + l: row (q % 2) * 4 + l / 4, gather channel 8 (q / 2) + 2 (l % 4).
+        const unsigned e = p * 384 + ((q % 2) * 4 + l / 4) * 48 + 8 * (q / 2) + 2 * (l % 4);
+        const unsigned e2 = e + 32;
+        const unsigned i1 = ((e % 64) / 8) * WIN_R * 8 + (e / 64) * 8 + e % 8;
+        const unsigned i2 = ((e2 % 64) / 8) * WIN_R * 8 + (e2 / 64) * 8 + e2 % 8;
+        t1[l] = uint32_t(w16[i1]) | (uint32_t(w16[i1 + 1]) << 16);
+        t2[l] = uint32_t(w16[i2]) | (uint32_t(w16[i2 + 1]) << 16);
+      }
+      s1 = aie::add(s1, ldf(t1));
+      s2 = aie::add(s2, ldf(t2));
+    }
+    stf(io[0], s1.template to_vector<float>());
+    stf(io[1], s2.template to_vector<float>());
+    copy16(io[2], gamma + 16 * q);
+    copy16(io[3], aux + 16 * q);  // forward beta, backward mean
+    copy16(io[4], aux + 64 + 16 * q);
+    if (bwd)
+      bn_backward(io, par);
+    else
+      bn_forward(io, par);
+    NOUNROLL for (unsigned l = 0; l < 16; ++l) {
+      const unsigned ch = 16 * q + l;
+      put_obj(o, 0, ch, io[2][l], io[3][l]);
+      put_obj(o, 2048, ch, io[4][l], io[5][l]);
+      put_w(o, 4096 + 2 * ch, io[6][l]);
+      put_w(o, 4224 + 2 * ch, io[7][l]);
+    }
+  }
+  NOUNROLL for (unsigned i = 0; i < 16; ++i) {
+    const uint32_t v = (i & 1) ? hdr[i / 2] >> 16 : hdr[i / 2] & 0xFFFFu;
+    put_e(o, 1536 + i, v);
+    put_e(o, 2048 + 1536 + i, v);
+  }
+}
+}
+#endif
