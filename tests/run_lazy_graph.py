@@ -28,6 +28,10 @@ import xdna_train
 
 xdna_train.register_xdna_device()
 DEV = "xdna"
+# Bit-equality with the graph off: no chain execution (its BatchNorm rounds
+# differently, tests/run_lazy_chain.py covers it).
+from xdna_train.device import _C  # noqa: E402
+_C.lazy_chain_exec(False)
 
 
 class Net(nn.Module):
@@ -170,7 +174,6 @@ check("capture: ops, out= target and dataflow", ok, str(ops))
 
 # Step 4 (c) matcher: a conv -> BatchNorm -> LeakyReLU -> conv run in one
 # flush is one forward chain of the conv3x3w stage engines.
-from xdna_train.device import _C  # noqa: E402
 cm = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1, bias=False), nn.BatchNorm2d(128), nn.LeakyReLU(0.2),
                    nn.Conv2d(128, 128, 3, padding=1, bias=False)).to(DEV, torch.bfloat16)
 xc = torch.randn(2, 128, 8, 8).bfloat16().to(DEV)
