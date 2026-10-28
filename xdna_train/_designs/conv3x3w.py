@@ -74,6 +74,9 @@ into one submission, each stage reading the previous stage's buffers):
      --in-cin = input row stride): the full grid's 2x2 phases as standard
      half-grid rows of 4 * cin channels (phase 2a + b at channels
      (2a + b) * cin), with a prologue (the producer's BatchNorm / activation).
+     With --out-rs R: rows of R channels, phase 2a + b at (2a + b) * R / 4
+     (one run per 128-channel input block; the host offsets C by the block's
+     channels, so the blocks of one phase sit side by side).
   --merge H (_yH): depth to space of a stride-2 dX (--groups = batch, --wp =
      W + 2 of the full grid, --chunks = cin / 64): the 4 phase convs' outputs
      (source regions 0-3, half-grid conv output rows, phase (a, b) at row
@@ -239,12 +242,12 @@ class ChainFill(DMATask):
     several sources): a group's input stays one task on the A channel, so any
     number of sources keeps the groups in flight."""
 
-    def __init__(self, fifo, rt_data, taps, task_group):
-        DMATask.__init__(self, fifo, rt_data, taps[0], task_group)
+    def __init__(self, fifo, rt_data, taps, task_group, wait=False):
+        DMATask.__init__(self, fifo, rt_data, taps[0], task_group, wait=wait)
         self._taps = taps
 
     def resolve(self, loc=None, ip=None):
-        self._task = dma_configure_task_for(self._object_fifo.op, repeat_count=0, issue_token=False)
+        self._task = dma_configure_task_for(self._object_fifo.op, repeat_count=0, issue_token=self._wait)
         with bds(self._task) as bd:
             for i, tap in enumerate(self._taps):
                 with bd[i]:
@@ -384,10 +387,10 @@ def conv3x3w(
         m_per = (m_hh + 2) * m_wph
         assert groups * m_hh * m_wh * m_c % MERGE_OBJ == 0, "merge: phase size not a multiple of MERGE_OBJ"
     assert not mat or ((prologue or add) and chunks <= 2 and not classes and not narrow and not epilogue)
-    # out_rs (materialize only): row stride of the output rows, so the chunk
-    # pairs of a wider input land side by side in one buffer (the host points
-    # C at the pair's channel offset).
-    assert not out_rs or (mat and out_rs % N == 0)
+    # out_rs (materialize, phase): row stride of the output rows, so the chunk
+    # pairs (phase: input blocks) of a wider input land side by side in one
+    # buffer (the host points C at their channel offset).
+    assert not out_rs or (mat and out_rs % N == 0) or (phase and out_rs % 4 == 0 and out_rs >= 4 * chunks * k)
     K = 0 if mat else k * sum(n * t for n, t in zip(counts, TAPS))
     # B holds one extra (k, N/8) object per dense chunk when the prologue is on.
     # Prologue windows per group: the chunks of the classes that have one.
@@ -737,8 +740,9 @@ def conv3x3w(
         c_elems = coef * 2 * OBJ if coef_bwd else 2 * C_REGION
         xe_elems = max(xe_elems, ROWS * M_CORE * N)
         Xe_ty = np.ndarray[(xe_elems,), np.dtype[bfloat16]]
-    if phase:  # rows of 4 cin channels, U * 64 half-grid positions
-        c_elems = p_units * M_CORE * 4 * chunks * k
+    p_rs = out_rs or 4 * chunks * k  # phase: output row stride
+    if phase:  # rows of p_rs (4 cin) channels, U * 64 half-grid positions
+        c_elems = p_units * M_CORE * p_rs
     if merge:
         c_elems = groups * m_ip * m_c
     C_ty = np.ndarray[(c_elems,), np.dtype[bfloat16]]
@@ -869,6 +873,18 @@ def conv3x3w(
     # 8 wide ones (C 512 as 4 blocks) in 2 slots exhausted the BDs.
     if srcs and 2 * (2 if narrow else 1) * chunks > 8:
         slots_n = 1
+    # More chunks than A_PART (C 512 + its 1x1 shortcut's dY, 8 sources, 16
+    # chunks: 16 chained BDs + C exhaust a shim tile): the group's chunks go
+    # in parts, each but the last its own task group of B objects and A
+    # chains awaited before the next part reuses their BDs.
+    A_PART = 8
+    a_parts = [(c, min(c + A_PART, chunks)) for c in range(0, chunks, A_PART)] if srcs and not add else [(0, chunks)]
+    assert len(a_parts) == 1 or not (narrow or n_ep or stats or epi_dot), "multi-part input: plain direct convs only"
+    # B objects before chunk c (class order; a chunk's prologue object, then its taps).
+    cls_of = [cl for cl, n in enumerate(counts) for _ in range(n)]
+    b_before = [0]
+    for cl in cls_of:
+        b_before.append(b_before[-1] + TAPS[cl] + (prologue >> cl & 1))
     if epi_dot:
         slots_n = 1
     # A narrow epilogue iteration queues 3 (with epi_dot 4) A tasks.
@@ -939,7 +955,6 @@ def conv3x3w(
                     [m_ip * m_c, 2 * wp * m_c, 2 * m_c, 1]), task_group=tg, wait=True, tile=Tile(col, 0))
             rt.finish_task_group(tg)
         if phase:
-            cin_t = chunks * k
             for ch in range(chunks):
                 for it in range(2 * p_units // 32):
                     tg = rt.task_group()
@@ -957,9 +972,9 @@ def conv3x3w(
                             f = rt._tasks[-1]
                             rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tg)
                     for col in range(COLS):
-                        base = (j_it + col * ROWS) * M_CORE * 4 * cin_t + 2 * a_ph * cin_t + ch * k
+                        base = (j_it + col * ROWS) * M_CORE * p_rs + 2 * a_ph * (p_rs // 4) + ch * k
                         rt.drain(C_l2l3[col].cons(), c, tap=TensorAccessPattern(
-                            (c_elems,), base, [ROWS, 2, M_CORE, k], [M_CORE * 4 * cin_t, cin_t, 4 * cin_t, 1]),
+                            (c_elems,), base, [ROWS, 2, M_CORE, k], [M_CORE * p_rs, p_rs // 4, p_rs, 1]),
                             task_group=tg, wait=True, tile=Tile(col, 0))
                     rt.finish_task_group(tg)
         tgs = [None] * slots_n
@@ -984,7 +999,7 @@ def conv3x3w(
                 last = grp == (it + 1) * per_it - 1
                 if stats and grp == 0 and not narrow:
                     rt.fill(B_l3l2.prod(), b, tap=B_stat_tap, task_group=tg, wait=False, tile=Tile(0, 0))
-                if n_b or grp == 0:
+                if (n_b or grp == 0) and len(a_parts) == 1:
                     bt = B_tap
                     if add and prologue:
                         bt = TensorAccessPattern((b_elems,), (grp % chunks) * n_b * N // 8,
@@ -997,11 +1012,29 @@ def conv3x3w(
                         # geometry object chains into the first (queue depth 4).
                         f = rt._tasks[-1]
                         rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, [B_stat_tap, bt], tg)
+                if len(a_parts) > 1:
+                    # Parts but the last: B objects and A chains awaited; then
+                    # the last part's B objects and A chains in the group.
+                    for c0, c1 in a_parts[:-1]:
+                        tp = rt.task_group()
+                        rt.fill(B_l3l2.prod(), b, tap=TensorAccessPattern(
+                            (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (b_before[c1] - b_before[c0]) * k * N // 8],
+                            [0, 0, 0, 1]), task_group=tp, wait=True, tile=Tile(0, 0))
+                        for col in range(COLS):
+                            taps = a_taps(grp, col)[c0:c1]
+                            rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=tp, wait=True, tile=Tile(col, 0))
+                            f = rt._tasks[-1]
+                            rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tp, wait=True)
+                        rt.finish_task_group(tp)
+                    c0 = a_parts[-1][0]
+                    rt.fill(B_l3l2.prod(), b, tap=TensorAccessPattern(
+                        (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (b_before[chunks] - b_before[c0]) * k * N // 8],
+                        [0, 0, 0, 1]), task_group=tg, wait=False, tile=Tile(0, 0))
                 for col in range(COLS):
                     if srcs:
                         # Runtime has no chained fill: fill registers the fifo's
                         # shim endpoint, then its task becomes the chain.
-                        taps = a_taps(grp, col)
+                        taps = a_taps(grp, col)[a_parts[-1][0]:]
                         rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=tg,
                                 wait=False, tile=Tile(col, 0))
                         f = rt._tasks[-1]

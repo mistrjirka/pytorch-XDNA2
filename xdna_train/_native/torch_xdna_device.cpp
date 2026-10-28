@@ -9381,8 +9381,8 @@ std::string conv_reason(const Node& n) {
     return "conv: padding/dilation/transposed/groups";
   }
   if (n.args[2].kind != Value::None && !per_channel(&n.args[2].t, w->sizes[0])) return "conv: bias not bf16 per channel";
-  // TODO(step 5): a stride-2 input of several blocks (a phase run per block).
-  if (!width_ok(w->sizes[1]) || (s2 && !single_block(w->sizes[1]))) return "conv: cin " + std::to_string(w->sizes[1]);
+  // A stride-2 input of several blocks: a phase run per block.
+  if (!width_ok(w->sizes[1])) return "conv: cin " + std::to_string(w->sizes[1]);
   if (!width_ok(w->sizes[0])) return "conv: cout " + std::to_string(w->sizes[0]);
   if (x->sizes[3] > 64) return "conv: width " + std::to_string(x->sizes[3]) + " (strips)";
   if (!whole(x)) return "conv: input not a whole NPU tensor";
@@ -9395,9 +9395,9 @@ bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2)
 bool conv_bwd_s2_ok(const Node& n) {
   if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
   const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
-  // dY may be 128-channel blocks (the phase convs read them as sources), dX
-  // one block (TODO(step 5): the phase convs and the merge per dX block).
-  return grid_ok(g) && grid_ok(x) && single_block(x->sizes[1]) && x->sizes[0] == g->sizes[0] &&
+  // dY and dX may be 128-channel blocks (the phase convs read dY's blocks as
+  // sources; the phase convs and the merge run per dX block).
+  return grid_ok(g) && grid_ok(x) && x->sizes[0] == g->sizes[0] &&
          x->sizes[2] == 2 * g->sizes[2] && x->sizes[3] == 2 * g->sizes[3] && w && w->sizes.size() == 4 &&
          w->sizes[0] == g->sizes[1] && w->sizes[1] == x->sizes[1] && w->sizes[2] == w->sizes[3] &&
          (w->sizes[2] == 3 || w->sizes[2] == 1) && w->dtype == "BFloat16" && ints_are(n.args[3], 2) &&
@@ -10838,16 +10838,21 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   std::vector<int> pidx(n_st, -1);
   for (size_t k = 0; k < n_st; ++k) {
     if (!s2[k]) continue;
+    // Several blocks: a run per block into rows of 4 cin channels (--out-rs,
+    // block b at channel b * 128 of each phase).
     const auto& x = *tensor_arg(node(k), 0);
-    const auto n = std::to_string(cin[k] / 64), ci = std::to_string(cin[k]);
+    const int64_t bw = Grid::bw(cin[k]);
+    const auto n = std::to_string(bw / 64), ci = std::to_string(bw);
+    const std::string o4 = Grid::blocks(cin[k]) > 1 ? std::to_string(4 * cin[k]) : "";
     const std::string key = "g" + std::to_string(x.size(0)) + "_w" + std::to_string(x.size(3) + 2) + "_c" + n + "_i" + ci +
-                            "_x" + std::to_string(x.size(2));
+                            (o4.empty() ? "" : "_o" + o4) + "_x" + std::to_string(x.size(2));
     for (size_t q = 0; q < pstream.size() && pidx[k] < 0; ++q)
       if (pstream[q].first == key) pidx[k] = int(q);
     if (pidx[k] < 0) {
       pidx[k] = int(pstream.size());
       pstream.emplace_back(key, "--groups " + std::to_string(x.size(0)) + " --wp " + std::to_string(x.size(3) + 2) +
-                                    " --chunks " + n + " --in-cin " + ci + " --phase " + std::to_string(x.size(2)));
+                                    " --chunks " + n + " --in-cin " + ci + (o4.empty() ? "" : " --out-rs " + o4) +
+                                    " --phase " + std::to_string(x.size(2)));
     }
   }
   ChainProgram* pprog = nullptr;
@@ -10860,14 +10865,24 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   // The phase runs: input rows (with their prologue: the producer's
   // BatchNorm / activation) -> rows of 4 cin channels on this grid, all
   // positions written (pads 0), zeros after them.
-  std::vector<std::shared_ptr<Conv3x3wPacked>> phased(pstream.size());
+  // Keyed by the input tensor: two stride-2 convs of one input (resnet's
+  // downsample block) share its phase rows.
+  std::vector<std::shared_ptr<Conv3x3wPacked>> phased(n_st);
   for (size_t k = 0; k < n_st; ++k) {
-    if (!s2[k] || phased[size_t(pidx[k])]) continue;
+    if (!s2[k]) continue;
     const auto& x = *tensor_arg(node(k), 0);
+    bool shared = false;
+    for (size_t j = 0; j < k && !shared; ++j) {
+      if (s2[j] && phased[j] && tensor_arg(node(j), 0)->is_same(x)) {
+        phased[k] = phased[j];
+        shared = true;
+      }
+    }
+    if (shared) continue;
     const Grid gin(x.size(0), x.size(2), x.size(3));
     const auto pp = phase_plan(x.size(0), x.size(2), gin.wp);
     auto o = outside_source(x, gin, cin[k], host, keep, pp.read_rows);
-    if (!o || o->at.size() != 1) return skip("a stride-2 input the phase run cannot read");
+    if (!o || o->at.size() != size_t(Grid::blocks(cin[k]))) return skip("a stride-2 input the phase run cannot read");
     const int64_t c4 = 4 * cin[k];
     const size_t written = static_cast<size_t>(pp.units * 64 * c4 * 2);
     const size_t bytes = std::max(written, static_cast<size_t>(g.read_rows * c4 * 2));
@@ -10877,22 +10892,29 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       TORCH_CHECK(shim_bo_sync_to_device(po->sub(written, bytes - written)) == 0, "failed to sync phase rows: ",
                   shim_last_error());
     }
+    // Per block b: its chunks' prologue objects (the segment's channels from
+    // b * bw), C at channel b * bw of each phase; one submission for all.
+    const int64_t bw = Grid::bw(cin[k]), nb = Grid::blocks(cin[k]);
     auto pb = acquire_packed(static_cast<size_t>(cin[k] / 64) * kObj);
     for (int64_t ch = 0; ch < cin[k] / 64; ++ch) {
       write_prologue_object(static_cast<uint8_t*>(pb->ptr) + static_cast<size_t>(ch) * kObj, o->seg ? &*o->seg : nullptr,
                             ch * R::kKStep, cin_r[k], gin.wp, gin.H, gin.m_total, 0);
     }
     TORCH_CHECK(shim_bo_sync_to_device(pb->bo) == 0, "failed to sync phase parameters: ", shim_last_error());
-    std::vector<Targets> pt(1);
-    pt[0][0] = {o->at[0]};
-    pt[0][1] = {{pb->bo, 0}};
-    pt[0][2] = {{po->bo, 0}};
-    submit(*pprog, StreamList{pstream[size_t(pidx[k])]}, pt, po->bo, "npu_chain.phase");
+    std::vector<Targets> pt(static_cast<size_t>(nb));
+    StreamList runs;
+    for (int64_t b = 0; b < nb; ++b) {
+      pt[size_t(b)][0] = {o->at[size_t(b)]};
+      pt[size_t(b)][1] = {{pb->bo, static_cast<uint64_t>(b * (bw / 64)) * kObj}};
+      pt[size_t(b)][2] = {{po->bo, static_cast<uint64_t>(b * bw * 2)}};
+      runs.push_back(pstream[size_t(pidx[k])]);
+    }
+    submit(*pprog, runs, pt, po->bo, "npu_chain.phase");
     keep.push_back(pb);
-    phased[size_t(pidx[k])] = po;
+    phased[k] = po;
   }
   for (size_t k = 0; k < n_st; ++k)
-    if (s2[k]) src[k][0].at = {{phased[size_t(pidx[k])]->bo, 0}};
+    if (s2[k]) src[k][0].at = {{phased[k]->bo, 0}};
 
   // The prologue object of chunk `chunk` of a c-channel source.
   auto object = [&](uint8_t* o, const Src& s, int64_t chunk, int64_t c) {
@@ -11289,10 +11311,6 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     return Rows{g.block(out[l], cw[l], b), Grid::bw(cw[l])};
   };
   for (size_t k = 0; k < n_st; ++k) {
-    // TODO(step 5): FromDx2 on dX blocks (the phase convs and the merge per block).
-    if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2 && cw[k] > 128) {
-      return skip("a stride-2 dX of more than 128 channels");
-    }
   }
 
   // Outside gradients: their rows (NPU rows, or host rows of a plain tensor).
@@ -11340,7 +11358,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       return out_block(out, size_t(S[k].skip), ob);
     }
     if (S[k].grad == BackwardStage::FromOutside) return rows_block(*outside_rows[k], cw[k], ob);
-    if (S[k].grad == BackwardStage::FromDx2) return Rows{{merged[k]->bo, 0}, cw[k]};
+    if (S[k].grad == BackwardStage::FromDx2) return Rows{{g.block(merged[k], cw[k], ob)}, Grid::bw(cw[k])};
     return std::nullopt;
   };
   // Epi stage k block ob's mask / dot rows.
@@ -11363,9 +11381,13 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   // their lazy BatchNorm / activation, if any, in the phase convs' prologue.
   const Grid gh(g.B, g.H / 2, g.W / 2);
   std::vector<size_t> pre_stream(n_st);
+  // b[ph][ob]: phase ph's weights for dX block ob; out[ph]: its output rows,
+  // block ob at ob * out_block bytes.
   struct PhaseDx {
     OutsideSource dy, dy2;
-    std::array<std::shared_ptr<Conv3x3wPacked>, 4> b, out;
+    std::array<std::vector<std::shared_ptr<Conv3x3wPacked>>, 4> b;
+    std::array<std::shared_ptr<Conv3x3wPacked>, 4> out;
+    size_t out_block = 0;
   };
   std::vector<PhaseDx> pdx(n_st);
   for (size_t k = 0; k < n_st; ++k) {
@@ -11393,8 +11415,10 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2) {
       // With a 1x1 shortcut (conv2): its dX lands on phase (0, 0) only, as
       // more class-1 chunks of phase 0's conv (dY2, the transposed 1x1).
+      // Per dX block: the 4 phase convs, the merge of that block.
       const int64_t cy2 = S[k].conv2 >= 0 ? Grid::pad(tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1)) : 0;
       pre_stream[k] = stream.size();
+      for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
       for (int ph = 0; ph < 4; ++ph) {
         const int64_t n = cdy[k] / 64 + (ph == 0 ? cy2 / 64 : 0);
         const auto ay = std::to_string(n);
@@ -11422,10 +11446,11 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
                             gh.geo(c) + " --chunks " + ay + in_args + " --classes " + arg_cls + " --prologue " + pm +
                                 (Grid::narrow(c) ? " --narrow 1" : ""));
       }
-      stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + std::to_string(c / 64) + "_y" +
+      stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + std::to_string(cb / 64) + "_y" +
                               std::to_string(g.H),
                           "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " +
-                              std::to_string(c / 64) + " --merge " + std::to_string(g.H));
+                              std::to_string(cb / 64) + " --merge " + std::to_string(g.H));
+      }
     }
     for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
       sk[k].push_back(stream.size());
@@ -11446,7 +11471,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         a = cy / 64;
       }
       if (S[k].kind == BackwardStage::Sum || S[k].grad != BackwardStage::FromDx) {  // identity chunks (idn_src)
-        const int64_t rs = S[k].grad == BackwardStage::FromDx2 ? c
+        const int64_t rs = S[k].grad == BackwardStage::FromDx2 ? cb  // the merge's block rows
                          : S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromOutside
                              ? (outside_rows[k]->row_stride == c ? c : 128)
                              : cb;
@@ -11612,7 +11637,8 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     // The 1x1 shortcut: its dY and, as phase (0, 0)'s extra chunks, the
     // centre-tap objects of its transposed weight (a forward conv of dY2).
     const auto* dy2 = &pdx[k].dy2;
-    std::vector<uint8_t> w2pk;
+    const int64_t nob = Grid::blocks(c);
+    std::vector<std::vector<uint8_t>> w2pk(static_cast<size_t>(nob));
     int64_t ay2 = 0;
     if (S[k].conv2 >= 0) {
       auto& cn = *order[size_t(S[k].conv2)];
@@ -11625,10 +11651,13 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       wt2.select(2, 1).select(2, 1).copy_(w2.select(3, 0).select(2, 0).t());
       std::vector<int> c0(static_cast<size_t>(ay2)), tap(static_cast<size_t>(ay2), 4);
       for (int64_t ch = 0; ch < ay2; ++ch) c0[size_t(ch)] = int(ch * R::kKStep);
-      w2pk.resize(size_t(ay2) * kObj);
-      xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt2.const_data_ptr()), w2pk.data(), int(cw_r[k]),
-                                            int(O2), int(ay2), c0.data(), tap.data(), 0);
+      for (int64_t ob = 0; ob < nob; ++ob) {
+        w2pk[size_t(ob)].resize(size_t(ay2) * kObj);
+        xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt2.const_data_ptr()), w2pk[size_t(ob)].data(),
+                                              int(cw_r[k]), int(O2), int(ay2), c0.data(), tap.data(), int(ob));
+      }
     }
+    pdx[k].out_block = static_cast<size_t>(gh.conv_groups(c) * R::kGroupOutRows * Grid::bw(c) * 2);
     for (int ph = 0; ph < 4; ++ph) {
       // Phase (a, b) reads dY at p + (a + cy, b + cx) for its taps (cy, cx):
       // the forward tap (kStride2Kernel[a][2 - a - cy], kStride2Kernel[b][2 - b - cx])
@@ -11647,30 +11676,32 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
             w.select(2, kStride2Kernel[a][2 - a - cy]).select(2, kStride2Kernel[bb][2 - bb - cx]).t());
       }
       const size_t nt = taps.size();
-      std::vector<uint8_t> wpk(c0.size() * kObj);
-      xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(), int(cw_r[k]),
-                                            int(cdy_r[k]),
-                                            int(c0.size()), c0.data(), tap.data(), 0);
-      // B: per chunk its prologue object, then its taps (phase 0: then the
-      // shortcut's chunks, one tap each).
       const int64_t extra = ph == 0 ? ay2 : 0;
-      pdx[k].b[ph] = acquire_packed((static_cast<size_t>(ay) * (nt + 1) + size_t(extra) * 2) * kObj);
-      auto* pb = static_cast<uint8_t*>(pdx[k].b[ph]->ptr);
-      for (int64_t ch = 0; ch < ay; ++ch) {
-        auto* o = pb + static_cast<size_t>(ch) * (nt + 1) * kObj;
-        write_prologue_object(o, dy->seg ? &*dy->seg : nullptr, ch * R::kKStep, cdy_r[k], gh.wp, gh.H, gh.m_total, 0);
-        std::memcpy(o + kObj, wpk.data() + static_cast<size_t>(ch) * nt * kObj, nt * kObj);
+      for (int64_t ob = 0; ob < nob; ++ob) {
+        std::vector<uint8_t> wpk(c0.size() * kObj);
+        xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(), int(cw_r[k]),
+                                              int(cdy_r[k]), int(c0.size()), c0.data(), tap.data(), int(ob));
+        // B: per chunk its prologue object, then its taps (phase 0: then the
+        // shortcut's chunks, one tap each).
+        auto bo = acquire_packed((static_cast<size_t>(ay) * (nt + 1) + size_t(extra) * 2) * kObj);
+        auto* pb = static_cast<uint8_t*>(bo->ptr);
+        for (int64_t ch = 0; ch < ay; ++ch) {
+          auto* o = pb + static_cast<size_t>(ch) * (nt + 1) * kObj;
+          write_prologue_object(o, dy->seg ? &*dy->seg : nullptr, ch * R::kKStep, cdy_r[k], gh.wp, gh.H, gh.m_total, 0);
+          std::memcpy(o + kObj, wpk.data() + static_cast<size_t>(ch) * nt * kObj, nt * kObj);
+        }
+        for (int64_t ch = 0; ch < extra; ++ch) {
+          auto* o = pb + (static_cast<size_t>(ay) * (nt + 1) + size_t(ch) * 2) * kObj;
+          write_prologue_object(o, dy2->seg ? &*dy2->seg : nullptr, ch * R::kKStep,
+                                tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1), gh.wp, gh.H, gh.m_total, 0);
+          std::memcpy(o + kObj, w2pk[size_t(ob)].data() + size_t(ch) * kObj, kObj);
+        }
+        sync(bo);
+        pdx[k].b[ph].push_back(std::move(bo));
       }
-      for (int64_t ch = 0; ch < extra; ++ch) {
-        auto* o = pb + (static_cast<size_t>(ay) * (nt + 1) + size_t(ch) * 2) * kObj;
-        write_prologue_object(o, dy2->seg ? &*dy2->seg : nullptr, ch * R::kKStep,
-                              tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1), gh.wp, gh.H, gh.m_total, 0);
-        std::memcpy(o + kObj, w2pk.data() + size_t(ch) * kObj, kObj);
-      }
-      sync(pdx[k].b[ph]);
       // Output rows from offset 0 (row r = dY grid pixel r + wp + 1): only the
       // merge reads them.
-      pdx[k].out[ph] = acquire_npu_out(static_cast<size_t>(gh.conv_groups(c) * R::kGroupOutRows * c * 2));
+      pdx[k].out[ph] = acquire_npu_out(pdx[k].out_block * size_t(nob));
     }
     merged[k] = g.out(g.conv_groups(c) * R::kGroupOutRows, c);
   }
@@ -11678,15 +11709,17 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   std::vector<Targets> targets(stream.size());
   for (size_t k = 0; k < n_st; ++k) {
     if (!merged[k]) continue;  // FromDx2
-    const size_t s0 = pre_stream[k];
-    for (int ph = 0; ph < 4; ++ph) {
-      targets[s0 + ph][0] = pdx[k].dy.at;
-      if (ph == 0) targets[s0][0].insert(targets[s0][0].end(), pdx[k].dy2.at.begin(), pdx[k].dy2.at.end());
-      targets[s0 + ph][1] = {{pdx[k].b[ph]->bo, 0}};
-      targets[s0 + ph][2] = {{pdx[k].out[ph]->bo, 0}};
+    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
+      const size_t s0 = pre_stream[k] + size_t(ob) * 5, at = size_t(ob) * pdx[k].out_block;
+      for (int ph = 0; ph < 4; ++ph) {
+        targets[s0 + ph][0] = pdx[k].dy.at;
+        if (ph == 0) targets[s0][0].insert(targets[s0][0].end(), pdx[k].dy2.at.begin(), pdx[k].dy2.at.end());
+        targets[s0 + ph][1] = {{pdx[k].b[ph][size_t(ob)]->bo, 0}};
+        targets[s0 + ph][2] = {{pdx[k].out[ph]->bo, at}};
+      }
+      for (int ph = 0; ph < 4; ++ph) targets[s0 + 4][0].push_back({pdx[k].out[ph]->bo, at});
+      targets[s0 + 4][2] = {g.block(merged[k], cw[k], ob, true)};
     }
-    for (int ph = 0; ph < 4; ++ph) targets[s0 + 4][0].push_back({pdx[k].out[ph]->bo, 0});
-    targets[s0 + 4][2] = {{merged[k]->bo, g.margin(cw[k])}};
   }
   for (size_t k = 0; k < n_st; ++k) {
     for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
