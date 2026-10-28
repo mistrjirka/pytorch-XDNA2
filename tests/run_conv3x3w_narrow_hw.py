@@ -10,7 +10,9 @@ Runs with the system Python (pyxrt).
 usage: run_conv3x3w_narrow_hw.py ARTIFACT_DIR
 ARTIFACT_DIR holds conv3x3w.xclbin, conv3x3w-stats+coef.xclbin,
 conv3x3w-coef+epilogue.xclbin and, for B8 16x16 (groups 2, wp 18):
-  g2_w18_c1_i64_n, g2_w18_c1_i64_n_b, g2_w18_c1_i64_n_e64, g2_w18_c1_i64_n_e64_d64
+  g2_w18_c1_i64_n, g2_w18_c1_i64_n_b, g2_w18_c1_i64_n_e64, g2_w18_c1_i64_n_e64_d64,
+  g2_w18_c2_i128_n, g2_w18_c2_i128_n_e64_d64 (128-channel input: a 64 -> 128
+  conv's dX)
 """
 import sys
 from pathlib import Path
@@ -94,10 +96,10 @@ valid = valid.reshape(-1)
 
 
 def direct_rows(t):
-    r = np.zeros((rows, C), np.uint16)
-    g = np.zeros((B, H + 2, wp, C), np.uint16)
+    r = np.zeros((rows, t.shape[1]), np.uint16)
+    g = np.zeros((B, H + 2, wp, t.shape[1]), np.uint16)
     g[:, 1:H + 1, 1:W + 1] = h.bf16_bits(t.transpose(0, 2, 3, 1))
-    r[:m_total] = g.reshape(m_total, C)
+    r[:m_total] = g.reshape(m_total, t.shape[1])
     return r
 
 
@@ -118,7 +120,7 @@ def sums(b):
 
 
 def conv_rows(x, w):
-    xp = np.zeros((B, C, H + 2, W + 2))
+    xp = np.zeros((B, x.shape[1], H + 2, W + 2))
     xp[:, :, 1:-1, 1:-1] = x
     out = np.zeros((B, C, H, W))
     for dy in range(3):
@@ -187,11 +189,19 @@ xg = direct_rows(x)[:m_total].astype(np.uint16)
 xv = h.bf16_value(xg).astype(np.float64)
 x2v = h.bf16_value(direct_rows(x2)[:m_total]).astype(np.float64)
 zz = bf(xv * bf(sc) + sh)  # the core: bf16 scale, fp32 multiply-add, rounded
-for dot in (0, 1):
-    key = f"{G}_e64" + ("_d64" if dot else "")
+for cin, dot in ((64, 0), (64, 1), (128, 1)):
+    Gk = G if cin == 64 else f"g{groups}_w{wp}_c2_i128_n"
+    dzin = dz if cin == 64 else rnd(B, 128, H, W)
+    wk = w if cin == 64 else bf(rng.standard_normal((C, 128, 3, 3), dtype=np.float32) * np.sqrt(2.0 / (9 * 128)))
+    wpk_k = wpk if cin == 64 else h.pack_weights(wk, 2)
+    if cin != 64:
+        dxb = bo(kb, 5, np.zeros(nbytes // 2, np.uint16))
+        run(Gk, "base", {0: [(bo(kb, 3, direct_rows(dzin)), 0)], 1: [(bo(kb, 4, wpk_k), 0)], 2: [(dxb, margin)]})
+        dxc = grid_rows(dxb, nbytes)
+    key = f"{Gk}_e64" + ("_d64" if dot else "")
     gb, sb = bo(ke, 5, np.zeros(nbytes // 2, np.uint16)), bo(ke, 5, np.zeros(s_bytes // 2, np.uint16))
     xe = [(bo(ke, 6, direct_rows(x)), 0)] + ([(bo(ke, 6, direct_rows(x2)), 0)] if dot else [])
-    run(key, "coef+epilogue", {0: [(bo(ke, 3, direct_rows(dz)), 0)], 1: [(bo(ke, 4, np.concatenate([wpk, epi])), 0)],
+    run(key, "coef+epilogue", {0: [(bo(ke, 3, direct_rows(dzin)), 0)], 1: [(bo(ke, 4, np.concatenate([wpk_k, epi])), 0)],
                                2: [(gb, margin)], 3: xe, 4: [(sb, 0)]})
     g = grid_rows(gb, nbytes)
     ref = np.where(zz > 0, dxc, bf(bf(np.float32(SLOPE)) * dxc))
@@ -201,7 +211,7 @@ for dot in (0, 1):
     other = (x2v if dot else xv)[valid]
     e1 = np.abs(s1[:64] - gv.sum(0)).max() / np.abs(gv).sum(0).max()
     e2 = np.abs(s2[:64] - (gv * other).sum(0)).max() / np.abs(gv * other).sum(0).max()
-    check(f"epilogue{' + dot' if dot else ''}: g, sums", eg < 1e-3 and e1 < 1e-3 and e2 < 1e-3 and not s1[64:].any(),
+    check(f"epilogue{' + dot' if dot else ''}, {cin}-ch input: g, sums", eg < 1e-3 and e1 < 1e-3 and e2 < 1e-3 and not s1[64:].any(),
           f"g {100 * eg:.2f} %, sum {e1:.1e}, dot {e2:.1e}")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

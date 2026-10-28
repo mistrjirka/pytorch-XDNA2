@@ -6,7 +6,8 @@ runs as ONE NPU submission on the forward
 program, and its backward (activation backward as dX epilogues, BatchNorm
 backward as coef + sum stages, the skip gradient as an identity tap) as ONE
 on the backward program.  Mixed widths: stem 128 -> 64, a 64-channel block
-(narrow rows), a 64 -> 128 transition conv, a 128-channel block.  Checked against the graph off (every op on its own) in a child
+(narrow rows), a 64 -> 128 transition conv, a 128-channel block; conv
+bias (before a BatchNorm and on the transition) as a ones chunk.  Checked against the graph off (every op on its own) in a child
 process and against an FP32 CPU reference: the chain is not bit-equal (its
 BatchNorm coefficients are fp32, eager rounds mean and variance to bf16), so
 it must be as close to FP32 as the graph-off path.  Weights stay frozen (lr
@@ -41,10 +42,10 @@ class Block(nn.Module):
     """style_net's ResBlock; relu=True: in-place ReLU (resnet's) instead of
     LeakyReLU, whose backward is threshold_backward on the result."""
 
-    def __init__(self, c, relu=False):
+    def __init__(self, c, relu=False, bias=False):
         super().__init__()
         self.act = (lambda v: F.relu(v, inplace=True)) if relu else (lambda v: F.leaky_relu(v, 0.2))
-        self.conv1 = nn.Conv2d(c, c, 3, padding=1, bias=False)
+        self.conv1 = nn.Conv2d(c, c, 3, padding=1, bias=bias)
         self.norm1 = nn.BatchNorm2d(c)
         self.conv2 = nn.Conv2d(c, c, 3, padding=1, bias=False)
         self.norm2 = nn.BatchNorm2d(c)
@@ -56,8 +57,8 @@ class Block(nn.Module):
 
 def model():
     torch.manual_seed(0)
-    net = nn.Sequential(nn.Conv2d(128, 64, 3, padding=1, bias=False), Block(64),
-                        nn.Conv2d(64, 128, 3, padding=1, bias=False), Block(128, relu=True)).bfloat16()
+    net = nn.Sequential(nn.Conv2d(128, 64, 3, padding=1, bias=False), Block(64, bias=True),
+                        nn.Conv2d(64, 128, 3, padding=1, bias=True), Block(128, relu=True)).bfloat16()
     for m in net.modules():  # away from the init (gamma 1, beta 0)
         if isinstance(m, nn.BatchNorm2d):
             m.weight.data = (torch.randn(m.num_features) * 0.3 + 1).bfloat16()
@@ -137,6 +138,9 @@ check("chains ran", chains >= 2 * (STEPS - 1) and bwd >= STEPS - 1 and stages >=
 # left in a steady step (the chain-fused dX are lazy and never read).
 check("no per-op conv dispatch", got["npu_runs"][-1] == 0, f"per step {got['npu_runs']} (graph off {ref['npu_runs']})")
 for k in (k for k in ref if k != "npu_runs"):
+    if fp32[k].abs().max() < 1e-6:  # a bias before a BatchNorm: its gradient is 0 (the BatchNorm cancels it)
+        print(f"{k}: skipped (FP32 gradient 0)")
+        continue
     e, e_ref = rel(got[k], fp32[k]), rel(ref[k], fp32[k])
     check(f"{k} vs fp32", e <= 1.25 * e_ref + (0.005 if k == "y" or "running" in k else 0.02),
           f"chain {100 * e:.2f}% graph off {100 * e_ref:.2f}%")
