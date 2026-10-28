@@ -412,6 +412,101 @@ void materialize_half(const bfloat16 *__restrict win, bfloat16 *__restrict pC, i
 }
 #endif
 
+#ifdef PHASE_ONLY
+#ifndef WIN_R
+#error "WIN_R (window rows) must be defined"
+#endif
+// Phase mode (conv3x3w.py --phase): space to depth for a stride-2 consumer,
+// on the NPU.  Unit u of this core (state[2] counts them; u = n * 32 + core)
+// is 64 consecutive positions Q0.. of the standard half grid (wph = W/2 + 2
+// columns, H/2 + 2 rows per image) of row phase a = u / rtp[RTP_PU], both
+// column phases: object half h holds column phase h.  A real position
+// (b, y, x) is full grid row b (H+2) wp + (2y + a + 1) wp + 2x + h + 1 of the
+// input; pads are 0.  The input arrives as rtp[RTP_PNW] windows of WIN_R rows
+// from the unit's base row (phase_base, as conv3x3w.py computes it), each
+// call copying the positions window w holds; after the last one the
+// prologue (B object: bf16 scale, float shift per 8-channel block; header
+// {wp, (H+2) wp, m_total, slope bits, enable} at byte 3072) applies to the
+// real positions.  Copies are integer moves: no float until the vector
+// affine.
+static constexpr uint32_t kSpread4p[16] = {
+    0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu, 0x00FF0000u, 0x00FF00FFu,
+    0x00FFFF00u, 0x00FFFFFFu, 0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FFFFu,
+    0xFFFF0000u, 0xFFFF00FFu, 0xFFFFFF00u, 0xFFFFFFFFu};
+#define PNOUNROLL _Pragma("clang loop unroll(disable)")
+// Signed arithmetic: shares the division routine prologue_window links.
+void phase_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, bfloat16 *__restrict pC,
+                const int32_t *__restrict rtp, int32_t *__restrict state, int32_t w) {
+#ifdef STUB_BODY  // left out of this program
+  return;
+#endif
+  const char *__restrict base_p = reinterpret_cast<const char *>(pS);
+  const int32_t *__restrict hdr = reinterpret_cast<const int32_t *>(base_p + 3072);
+  const int32_t wp = hdr[0], ip = hdr[1], nb = hdr[2] / ip;
+  const int32_t hh = (ip / wp - 2) / 2, wph = (wp - 2) / 2 + 2, per = (hh + 2) * wph;
+  const int32_t U = rtp[RTP_PU];
+  const int32_t u = state[2] * 32 + rtp[RTP_CORE] / 64;
+  const int32_t a = u / U, q0 = (u - a * U) * 64;
+  const int32_t b0 = q0 / per, yh0 = (q0 - b0 * per) / wph, xh0 = q0 - b0 * per - yh0 * wph;
+  const int32_t first = 2 * yh0 - 1 + a;
+  const int32_t lo = b0 * ip + (first > 0 ? first : 0) * wp + w * WIN_R;
+  uint32_t valid[2] = {0, 0};
+  PNOUNROLL for (int32_t h = 0; h < 2; ++h) {
+    int32_t b = b0, yh = yh0, xh = xh0;
+    PNOUNROLL for (int32_t m = 0; m < 64; ++m) {
+      bfloat16 *__restrict orow = pC + h * 4096 + (m / 8) * 512 + (m % 8) * 8;
+      const bool real = b < nb && yh != 0 && yh != hh + 1 && xh != 0 && xh != wph - 1;
+      const int32_t p = b * ip + (2 * (yh - 1) + a + 1) * wp + 2 * (xh - 1) + h + 1 - lo;
+      if (real) valid[m >> 5] |= 1u << (m & 31);
+      if (real && p >= 0 && p < WIN_R) {
+        const bfloat16 *__restrict irow = win + p * 8;
+        PNOUNROLL for (int32_t j = 0; j < 8; ++j)
+          aie::store_v(orow + j * 64, aie::load_v<8>(irow + j * WIN_R * 8));
+      } else if (!real && w == 0) {
+        PNOUNROLL for (int32_t j = 0; j < 8; ++j) aie::store_v(orow + j * 64, aie::zeros<bfloat16, 8>());
+      }
+      if (++xh == wph) {
+        xh = 0;
+        if (++yh == hh + 2) {
+          yh = 0;
+          ++b;
+        }
+      }
+    }
+  }
+  if (w + 1 != rtp[RTP_PNW]) return;
+  state[2] = state[2] + 1 == rtp[RTP_PIT] ? 0 : state[2] + 1;
+  if (hdr[4] == 0) return;
+  // The prologue's affine and activation on the real positions (as
+  // prologue_window); pads stay 0.
+  const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
+  const bfloat16 *__restrict scb = reinterpret_cast<const bfloat16 *>(base_p);
+  const float *__restrict shb = reinterpret_cast<const float *>(base_p + 1024);
+  const uint16_t slope16 = static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
+  bfloat16 slope;
+  __builtin_memcpy(&slope, &slope16, 2);
+  const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
+  PNOUNROLL for (int32_t j = 0; j < 8; ++j) {
+    const aie::vector<bfloat16, 64> vsc = aie::load_v<64>(scb + j * 64);
+    const aie::vector<float, 64> vsh = aie::load_v<64>(shb + j * 64);
+    PNOUNROLL for (int32_t hz = 0; hz < 16; ++hz) {
+      const int32_t z = hz & 7;
+      bfloat16 *__restrict p = pC + (hz >> 3) * 4096 + z * 512 + j * 64;
+      const auto x = aie::load_v<64>(p);
+      aie::accum<accfloat, 64> acc;
+      acc.from_vector(vsh);
+      acc = aie::mac(acc, x, vsc);
+      const auto y = acc.template to_vector<bfloat16>();
+      const auto av = aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
+      const uint32_t bits = (valid[z >> 2] >> ((z & 3) * 8)) & 0xFFu;
+      const auto mk = aie::mask<64>::from_uint32(kSpread4p[bits & 15], kSpread4p[bits >> 4]);
+      aie::store_v(p, aie::select(zeros, av, mk));
+    }
+  }
+  aie::set_rounding(saved_rounding);
+}
+#endif
+
 #ifdef ZERO_ONLY
 void zero_kernel_bf16(bfloat16 *__restrict c) {
   zero_vectorized<bfloat16, DIM_M, 2 * DIM_N>(c);  // both halves

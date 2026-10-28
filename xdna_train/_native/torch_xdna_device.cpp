@@ -9243,15 +9243,15 @@ namespace step_plan {
 // fragments its submission needs ("stats+coef"); "base" keeps the epilogue
 // and is the per-op convs' own program (no switch), so a submission it
 // covers runs there.  "" when the fragments do not fit the program memory.
-enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4 };
-constexpr const char* kFragmentNames[] = {"stats", "coef", "epilogue"};
-constexpr int64_t kFragmentBytes[] = {1584, 4448, 2160};
+enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4, kPhase = 8 };
+constexpr const char* kFragmentNames[] = {"stats", "coef", "epilogue", "phase"};
+constexpr int64_t kFragmentBytes[] = {1584, 4448, 2160, 2640};
 constexpr int64_t kCoreBytes = 8704, kProgramBytes = 16384;
 std::string program_for(unsigned needs) {
   if ((needs & ~unsigned(kEpilogue)) == 0) return "base";
   int64_t bytes = kCoreBytes;
   std::string name;
-  for (int f = 0; f < 3; ++f)
+  for (int f = 0; f < 4; ++f)
     if (needs & (1u << f)) {
       bytes += kFragmentBytes[f];
       name += (name.empty() ? "" : "+") + std::string(kFragmentNames[f]);
@@ -9357,7 +9357,14 @@ std::string conv_reason(const Node& n) {
   if (w->sizes.size() != 4 || w->sizes[2] != 3 || w->sizes[3] != 3) {
     return "conv: kernel " + (w->sizes.size() == 4 ? std::to_string(w->sizes[2]) + "x" + std::to_string(w->sizes[3]) : "?");
   }
-  if (!ints_are(n.args[3], 1)) return "conv: stride 2";
+  // Stride 2 (3x3, pad 1): its input's 2x2 phases from a phase run before
+  // the submission (conv3x3w --phase), so even sizes and no bias.
+  // TODO(step 5): 1x1 stride 2 (resnet's downsample: phase (0, 0) only), bias.
+  const bool s2 = ints_are(n.args[3], 2);
+  if (!ints_are(n.args[3], 1) && !s2) return "conv: stride";
+  if (s2 && (x->sizes.size() != 4 || x->sizes[2] % 2 || x->sizes[3] % 2 || n.args[2].kind != Value::None)) {
+    return "conv: stride 2 with odd sizes or bias";
+  }
   if (!ints_are(n.args[4], 1) || !ints_are(n.args[5], 1) || num(n.args[6]) != 0 || num(n.args[8]) != 1) {
     return "conv: padding/dilation/transposed/groups";
   }
@@ -9368,6 +9375,7 @@ std::string conv_reason(const Node& n) {
   if (!whole(x)) return "conv: input not a whole NPU tensor";
   return "";
 }
+bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2); }
 bool conv_bwd_ok(const Node& n) {
   if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
   const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
@@ -9613,8 +9621,16 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       why = conv_reason(n);
       if (why.empty()) {
         st.kind = Kind::Conv;
-        st.src = from(i, T(n, 0));
-        if (place(st, "fwd", grid_of(*T(n, 0)), {}) < 0) why = "conv: input not ready for a submission";
+        // A stride-2 conv runs in its output grid's submission; its input is
+        // read (by the phase run) from outside it.
+        const bool s2 = stride2(n);
+        st.src = s2 ? -1 : from(i, T(n, 0));
+        auto gs = grid_of(*T(n, 0));
+        if (s2) {
+          const auto& x = *T(n, 0);
+          gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / 2) + "x" + std::to_string(x.sizes[3] / 2);
+        }
+        if (place(st, "fwd", gs, {}) < 0) why = "conv: input not ready for a submission";
       }
     } else if (n.op == "aten::native_batch_norm.") {
       const bool train = n.args.size() >= 8 && num(n.args[5]) != 0;
@@ -10149,6 +10165,33 @@ void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targ
   run.wait();
 }
 
+// conv3x3w.py phase_plan: units per row phase U (64 half-grid positions
+// each, a multiple of 32) and the input rows the phase run reads (every
+// unit's base + its windows).
+struct PhasePlan {
+  int64_t units = 0, read_rows = 0;
+};
+PhasePlan phase_plan(int64_t batch, int64_t height, int64_t wp) {
+  const int64_t hh = height / 2, wph = (wp - 2) / 2 + 2, ip = (height + 2) * wp, per = (hh + 2) * wph;
+  PhasePlan p;
+  p.units = R::ceil_div(R::ceil_div(batch * per, 64), 32) * 32;
+  int64_t span = 0, max_base = 0;
+  for (int64_t a = 0; a < 2; ++a)
+    for (int64_t j = 0; j < p.units; ++j) {
+      const int64_t q0 = j * 64, b0 = q0 / per, yh0 = (q0 - b0 * per) / wph;
+      const int64_t base = b0 < batch ? b0 * ip + std::max<int64_t>(0, 2 * yh0 - 1 + a) * wp : 0;
+      max_base = std::max(max_base, base);
+      for (int64_t m = 0; m < 64; ++m) {
+        const int64_t q = q0 + m, b = q / per, yh = (q - b * per) / wph, xh = q - b * per - yh * wph;
+        if (b < batch && yh > 0 && yh < hh + 1 && xh > 0 && xh < wph - 1) {
+          span = std::max(span, b * ip + (2 * (yh - 1) + a + 1) * wp + 2 * (xh - 1) + 2 - base + 1);
+        }
+      }
+    }
+  p.read_rows = max_base + R::ceil_div(span, kConv3x3wWinRows) * kConv3x3wWinRows;
+  return p;
+}
+
 // One chain's grid and its rows buffers: every buffer holds what a conv
 // (groups * 2048 rows, even for a narrow one) and a sum (gs * 4096) read
 // from padded grid row 0, plus the window, after the margin (buffer row q =
@@ -10161,6 +10204,8 @@ struct Grid {
     groups = R::ceil_div(m_total, R::kGroupOutRows);
     gs = R::ceil_div(m_total, kSumGroupRows);
     read_rows = std::max(rows_alloc_groups(groups) * R::kGroupOutRows, gs * kSumGroupRows) + kConv3x3wWinRows;
+    // ... and what a phase run reads (a stride-2 consumer of an output).
+    if (H % 2 == 0 && W % 2 == 0) read_rows = std::max(read_rows, phase_plan(B, H, wp).read_rows);
   }
   static bool narrow(int64_t c) { return c <= 64; }
   // Groups of a conv stream writing c channels.
@@ -10197,11 +10242,14 @@ struct Grid {
   }
   // The NPU rows of an outside c-channel tensor the stages can read directly
   // (padded grid row 0 at the returned offset), or nullopt.
-  std::optional<Target> npu_rows(const XdnaConvRows& r, int64_t c) const {
+  // rows: how many it reads (0: read_rows).
+  std::optional<Target> npu_rows(const XdnaConvRows& r, int64_t c, int64_t rows = 0) const {
     if (!r.npu || r.strips != 1 || r.row_stride != c || r.wp != wp || r.rows != m_total) return std::nullopt;
     const size_t row0 = static_cast<size_t>(
         r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr)) * 2;
-    if (r.npu->bytes < row0 + static_cast<size_t>(read_rows) * static_cast<size_t>(c) * 2) return std::nullopt;
+    if (r.npu->bytes < row0 + static_cast<size_t>(rows ? rows : read_rows) * static_cast<size_t>(c) * 2) {
+      return std::nullopt;
+    }
     flush_for_npu_read(*r.npu, "conv chain input");
     return Target{r.npu->bo, row0};
   }
@@ -10291,6 +10339,54 @@ struct HostInputs {
   }
 };
 
+// The rows a stage reads for outside tensor t (c channels, grid g) and the
+// prologue that reads them: NPU rows with their lazy BatchNorm / activation,
+// or host rows of a plain tensor or of one segment of it (the per-op conv
+// packs that input the same way).  rows: how many rows it reads (0: the
+// grid's read_rows).
+struct OutsideSource {
+  Target at{nullptr, 0};
+  std::optional<XdnaLazySegment> seg;
+};
+std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, int64_t c, HostInputs& host,
+                                            std::vector<std::shared_ptr<void>>& keep, int64_t rows = 0) {
+  OutsideSource s;
+  if (auto pro = conv_prologue_input(t)) {
+    auto at = g.npu_rows(*pro->rows, c, rows);
+    if (!at) {
+      if (lazy_debug()) std::fprintf(stderr, "lazy chain input: rows of another grid or too short\n");
+      return std::nullopt;  // TODO: copy into a large enough buffer
+    }
+    s.at = *at;
+    if (pro->seg) s.seg = *pro->seg;
+    keep.push_back(pro->rows);
+    keep.push_back(pro->keep);
+    return s;
+  }
+  const at::Tensor* plain = &t;
+  if (auto v = virtual_value_of(t)) {
+    const XdnaLazySegment* sg = v->rows || v->composite != XdnaVirtualValue::Composite::None ||
+            v->segments.size() != 1 ? nullptr : &v->segments[0];
+    if (!sg || sg->up != 1 || sg->dy || sg->dx || virtual_value_of(sg->source) ||
+        sg->source.sizes() != t.sizes() || !sg->source.is_contiguous()) {
+      if (lazy_debug()) std::fprintf(stderr, "lazy chain input: a lazy value the prologue cannot apply\n");
+      return std::nullopt;  // TODO: other lazy inputs
+    }
+    s.seg = *sg;
+    plain = &sg->source;
+    keep.push_back(v);
+  }
+  if (!rows) {
+    s.at = host.rows(*plain, g);
+  } else {
+    auto hr = host_rows(*plain, g.wp, g.m_total, R::ceil_div(rows, R::kGroupOutRows));
+    flush_for_npu_read(*hr->npu, "conv chain input");
+    s.at = {hr->npu->bo, 0};
+    keep.push_back(hr);
+  }
+  return s;
+}
+
 // Rows of 64 channels, channel 0 one and the rest zero, covering everything
 // a stage of grid g reads: the bias chunk's source (its centre tap times the
 // bias weights adds the bias).  One per size, never written after.
@@ -10375,11 +10471,21 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     if (S[k].kind == ChainStage::Conv) x0 = tensor_arg(node(k), 0);
   // One grid for every stage (stride-1 convs, element-wise rest); per stage
   // its input and output channels (a conv's from its weight).
+  // A stride-2 conv's grid is its output's (its input is read through a
+  // phase run).
   std::vector<int64_t> cin(n_st), cout(n_st);
   std::vector<const at::Tensor*> bias(n_st, nullptr);
+  std::vector<bool> s2(n_st, false);
+  for (size_t k = 0; k < n_st; ++k)
+    s2[k] = S[k].kind == ChainStage::Conv && ints_are(node(k).inputs[3], 2);
+  size_t k0 = 0;  // the first conv (its input is x0)
+  while (k0 < n_st && S[k0].kind != ChainStage::Conv) ++k0;
+  const int64_t f0 = k0 < n_st && s2[k0] ? 2 : 1;
+  const int64_t gh = x0 ? x0->size(2) / f0 : 0, gw = x0 ? x0->size(3) / f0 : 0;
   for (size_t k = 0; k < n_st; ++k) {
     const auto* t = tensor_arg(node(k), 0);
-    if (!t || t->dim() != 4 || t->size(0) != x0->size(0) || t->size(2) != x0->size(2) || t->size(3) != x0->size(3)) {
+    const int64_t f = s2[k] ? 2 : 1;
+    if (!t || t->dim() != 4 || t->size(0) != x0->size(0) || t->size(2) != gh * f || t->size(3) != gw * f) {
       return skip("not one grid");
     }
     if (S[k].kind == ChainStage::Conv && node(k).conv_placement == 2) return skip("a conv placed on the CPU");
@@ -10389,7 +10495,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       bias[k] = &node(k).inputs[2].toTensor();
     }
   }
-  const Grid g(x0->size(0), x0->size(2), x0->size(3));
+  const Grid g(x0->size(0), gh, gw);
   if (g.groups > R::kMaxGroups) return skip("grid too large");
 
   // Readers inside the chain, and for each BatchNorm the one conv / add
@@ -10425,7 +10531,18 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   StreamList stream(n_st);
   for (size_t k = 0; k < n_st; ++k) {
     const auto ch = std::to_string(cin[k] / 64), ci = std::to_string(cin[k]);
-    if (S[k].kind == ChainStage::Conv) {
+    if (s2[k]) {
+      // The 4 phases of the input as one direct-rows input of 4 cin channels,
+      // phase p's chunks in tap class p + 1 (conv3x3w.TAPS).
+      const bool nr = Grid::narrow(cout[k]);
+      const auto c4 = std::to_string(4 * cin[k] / 64), i4 = std::to_string(4 * cin[k]);
+      const std::string cls = "0," + ch + "," + ch + "," + ch + "," + ch;
+      std::string key_cls = cls;
+      for (auto& x : key_cls) x = x == ',' ? '-' : x;
+      stream[k] = {g.tag(cout[k]) + "_c" + c4 + "_i" + i4 + "_t" + key_cls + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
+                   g.geo(cout[k]) + " --chunks " + c4 + " --in-cin " + i4 + " --classes " + cls +
+                       (nr ? " --narrow 1" : "") + (stats[k] ? " --stats 1" : "")};
+    } else if (S[k].kind == ChainStage::Conv) {
       const bool nr = Grid::narrow(cout[k]);
       // A bias is one more input chunk in the 1-tap class: a source of
       // ones (channel 0) times the bias, added inside the matmul.
@@ -10448,6 +10565,30 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   const char* why = nullptr;
   auto* prog = ready_program(rt, c.program, stream, &why);
   if (!prog) return skip(why);
+  // Stride-2 convs: one phase run per input tensor (conv3x3w --phase), on
+  // its own program before the submission (stats, coef and phase overflow
+  // one program: design case A).
+  StreamList pstream;
+  std::vector<int> pidx(n_st, -1);
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!s2[k]) continue;
+    const auto& x = *tensor_arg(node(k), 0);
+    const auto n = std::to_string(cin[k] / 64), ci = std::to_string(cin[k]);
+    const std::string key = "g" + std::to_string(x.size(0)) + "_w" + std::to_string(x.size(3) + 2) + "_c" + n + "_i" + ci +
+                            "_x" + std::to_string(x.size(2));
+    for (size_t q = 0; q < pstream.size() && pidx[k] < 0; ++q)
+      if (pstream[q].first == key) pidx[k] = int(q);
+    if (pidx[k] < 0) {
+      pidx[k] = int(pstream.size());
+      pstream.emplace_back(key, "--groups " + std::to_string(x.size(0)) + " --wp " + std::to_string(x.size(3) + 2) +
+                                    " --chunks " + n + " --in-cin " + ci + " --phase " + std::to_string(x.size(2)));
+    }
+  }
+  ChainProgram* pprog = nullptr;
+  if (!pstream.empty()) {
+    pprog = ready_program(rt, "phase", pstream, &why);
+    if (!pprog) return skip(why);
+  }
 
   HostInputs host;
   std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
@@ -10471,36 +10612,10 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     const int l = i == 0 ? S[k].src : S[k].src2;
     Src s;
     if (l < 0) {
-      const at::Tensor& t = *tensor_arg(node(k), size_t(i));
-      if (auto pro = conv_prologue_input(t)) {
-        auto at = g.npu_rows(*pro->rows, cin[k]);
-        if (!at) {
-          if (lazy_debug()) std::fprintf(stderr, "lazy chain input: rows of another grid or too short\n");
-          return std::nullopt;  // TODO: copy into a large enough buffer
-        }
-        s.at = *at;
-        if (pro->seg) s.seg = *pro->seg;
-        keep.push_back(pro->rows);
-        keep.push_back(pro->keep);
-        return s;
-      }
-      // A plain tensor, or one segment of it (BatchNorm + activation of a
-      // host result): host rows of the tensor, the segment as the prologue.
-      // The per-op conv packs that input the same way.
-      const at::Tensor* plain = &t;
-      if (auto v = virtual_value_of(t)) {
-        const XdnaLazySegment* sg = v->rows || v->composite != XdnaVirtualValue::Composite::None ||
-                v->segments.size() != 1 ? nullptr : &v->segments[0];
-        if (!sg || sg->up != 1 || sg->dy || sg->dx || virtual_value_of(sg->source) ||
-            sg->source.sizes() != t.sizes() || !sg->source.is_contiguous()) {
-          if (lazy_debug()) std::fprintf(stderr, "lazy chain input: a lazy value the prologue cannot apply\n");
-          return std::nullopt;  // TODO: other lazy inputs
-        }
-        s.seg = *sg;
-        plain = &sg->source;
-        keep.push_back(v);
-      }
-      s.at = host.rows(*plain, g);
+      auto o = outside_source(*tensor_arg(node(k), size_t(i)), g, cin[k], host, keep);
+      if (!o) return std::nullopt;
+      s.at = o->at;
+      s.seg = o->seg;
       return s;
     }
     const auto& ls = S[size_t(l)];
@@ -10524,13 +10639,50 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   phase.emplace("npu_chain.fwd_inputs");
   std::vector<std::array<Src, 2>> src(n_st);
   for (size_t k = 0; k < n_st; ++k) {
-    const int n_src = S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
+    const int n_src = s2[k] ? 0 : S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
     for (int i = 0; i < n_src; ++i) {
       auto s = source(k, i);
       if (!s) return skip("an outside input the stages cannot read");
       src[k][size_t(i)] = std::move(*s);
     }
   }
+  // The phase runs: input rows (with their prologue: the producer's
+  // BatchNorm / activation) -> rows of 4 cin channels on this grid, all
+  // positions written (pads 0), zeros after them.
+  std::vector<std::shared_ptr<Conv3x3wPacked>> phased(pstream.size());
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!s2[k] || phased[size_t(pidx[k])]) continue;
+    const auto& x = *tensor_arg(node(k), 0);
+    const Grid gin(x.size(0), x.size(2), x.size(3));
+    const auto pp = phase_plan(x.size(0), x.size(2), gin.wp);
+    auto o = outside_source(x, gin, cin[k], host, keep, pp.read_rows);
+    if (!o) return skip("a stride-2 input the phase run cannot read");
+    const int64_t c4 = 4 * cin[k];
+    const size_t written = static_cast<size_t>(pp.units * 64 * c4 * 2);
+    const size_t bytes = std::max(written, static_cast<size_t>(g.read_rows * c4 * 2));
+    auto po = acquire_npu_out(bytes);
+    if (bytes > written) {
+      std::memset(static_cast<uint8_t*>(po->ptr) + written, 0, bytes - written);
+      TORCH_CHECK(shim_bo_sync_to_device(po->sub(written, bytes - written)) == 0, "failed to sync phase rows: ",
+                  shim_last_error());
+    }
+    auto pb = acquire_packed(static_cast<size_t>(cin[k] / 64) * kObj);
+    for (int64_t ch = 0; ch < cin[k] / 64; ++ch) {
+      write_prologue_object(static_cast<uint8_t*>(pb->ptr) + static_cast<size_t>(ch) * kObj, o->seg ? &*o->seg : nullptr,
+                            ch * R::kKStep, cin[k], gin.wp, gin.H, gin.m_total, 0);
+    }
+    TORCH_CHECK(shim_bo_sync_to_device(pb->bo) == 0, "failed to sync phase parameters: ", shim_last_error());
+    std::vector<Targets> pt(1);
+    pt[0][0] = {o->at};
+    pt[0][1] = {{pb->bo, 0}};
+    pt[0][2] = {{po->bo, 0}};
+    submit(*pprog, StreamList{pstream[size_t(pidx[k])]}, pt, po->bo, "npu_chain.phase");
+    keep.push_back(pb);
+    phased[size_t(pidx[k])] = po;
+  }
+  for (size_t k = 0; k < n_st; ++k)
+    if (s2[k]) src[k][0].at = {phased[size_t(pidx[k])]->bo, 0};
+
   // The prologue object of chunk `chunk` of a c-channel source.
   auto object = [&](uint8_t* o, const Src& s, int64_t chunk, int64_t c) {
     if (s.coef) std::memset(o, 0, kObj);  // the coef stage writes it
@@ -10541,7 +10693,27 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   for (size_t k = 0; k < n_st; ++k) {
     auto& n = node(k);
     const int64_t chunks = cin[k] / 64;
-    if (S[k].kind == ChainStage::Conv) {
+    if (s2[k]) {
+      // B: K in tap-class order (phase, its chunks, its taps; as the per-op
+      // stride-2 conv packs it), then the stats geometry object.
+      std::vector<int> c0, tap;
+      for (int ph = 0; ph < 4; ++ph) {
+        const int a = kStride2Phases[ph][0], b = kStride2Phases[ph][1];
+        for (int64_t ch = 0; ch < chunks; ++ch)
+          for (const auto& [ty, tx] : kStride2Taps[ph]) {
+            c0.push_back(int(ch * R::kKStep));
+            tap.push_back(kStride2Kernel[a][ty] * 3 + kStride2Kernel[b][tx]);
+          }
+      }
+      bbuf[k] = acquire_packed((c0.size() + (stats[k] ? 1 : 0)) * kObj);
+      auto* b = static_cast<uint8_t*>(bbuf[k]->ptr);
+      const auto& weight = *tensor_arg(n, 1);
+      ensure_host_current(weight);
+      const auto w = cpu_alias(weight).contiguous();
+      xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), b, int(cout[k]),
+                                            int(cin[k]), int(c0.size()), c0.data(), tap.data(), 0);
+      if (stats[k]) object(b + c0.size() * kObj, Src{}, 0, cin[k]);
+    } else if (S[k].kind == ChainStage::Conv) {
       // B: per chunk the prologue object, then its 9 taps; the bias chunk's
       // tap; with stats one more object whose header gives the stats engine
       // the geometry.
