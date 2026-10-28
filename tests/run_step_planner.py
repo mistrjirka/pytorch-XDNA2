@@ -69,7 +69,7 @@ subs = plan["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
 fwd = ["conv"] + ["conv", "bn", "act", "conv", "bn", "add", "act"] * 2
 bwd = ["epi", "bnb", "epi", "bnb", "epi", "bnb", "epi", "bnb", "sum"]
-check("one forward submission", [s["program"] for s in subs] == ["fwd", "bwd"] and kinds[0] == fwd, str(kinds[:1]))
+check("one forward submission", [s["program"] for s in subs] == ["stats+coef", "coef+epilogue"] and kinds[0] == fwd, str(kinds[:1]))
 check("one backward submission", len(kinds) > 1 and kinds[1] == bwd, str(kinds[1:]))
 grads = [s.split("/")[-1] for s in subs[1]["stages"] if s.startswith("epi")] if len(subs) > 1 else []
 check("backward gradient sources", grads == ["out", "dx", "skip", "dx"], str(grads))
@@ -80,6 +80,29 @@ allowed = {"aten::add_.Tensor", "aten::_fused_adam_.", "aten::mean.", "aten::pow
 check("only loss, optimizer and counters on the host", host <= allowed, str(sorted(host - allowed)))
 dx = [where for _, op, where in plan["placement"] if op == "aten::convolution_backward_overrideable."]
 check("block conv dX inside the backward submission", sum(w.startswith("dX in") for w in dx) == 4, str(dx))
+# 64-channel handoffs (narrow rows) in the same submissions as 128-channel
+# ones: stem 128 -> 64, a 64-channel block, a 64 -> 128 transition.
+mixed = nn.Sequential(nn.Conv2d(128, 64, 3, padding=1, bias=False), Block(64),
+                      nn.Conv2d(64, 128, 3, padding=1, bias=False), Block(128)).to("xdna", torch.bfloat16)
+mopt = torch.optim.Adam(mixed.parameters(), lr=1e-3)
+
+
+def mstep():
+    mopt.zero_grad(set_to_none=True)
+    loss = mixed(x).float().square().mean()
+    loss.backward()
+    mopt.step()
+    return loss.item()  # the read runs (and so captures) the step
+
+
+mstep()
+with xdna_train.lazy_graph_capture() as nodes:
+    mstep()
+subs = _C.plan_step_graph(nodes)["submissions"]
+kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
+check("mixed widths: one forward submission", kinds[:1] == [["conv"] + fwd[1:8] + ["conv"] + fwd[1:8]], str(kinds[:1]))
+check("mixed widths: one backward submission", kinds[1:] == [["epi", "bnb", "epi", "bnb", "sum"] * 2], str(kinds[1:]))
+
 # Without BatchNorm a forward submission needs no stats / coef fragment: it
 # runs on the base program, the per-op convs' own (no program switch).
 plain = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1, bias=False), nn.LeakyReLU(0.2),

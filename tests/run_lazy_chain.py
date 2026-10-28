@@ -5,7 +5,8 @@ engines (conv -> BatchNorm -> LeakyReLU -> conv -> BatchNorm -> residual add
 runs as ONE NPU submission on the forward
 program, and its backward (activation backward as dX epilogues, BatchNorm
 backward as coef + sum stages, the skip gradient as an identity tap) as ONE
-on the backward program.  Checked against the graph off (every op on its own) in a child
+on the backward program.  Mixed widths: stem 128 -> 64, a 64-channel block
+(narrow rows), a 64 -> 128 transition conv, a 128-channel block.  Checked against the graph off (every op on its own) in a child
 process and against an FP32 CPU reference: the chain is not bit-equal (its
 BatchNorm coefficients are fp32, eager rounds mean and variance to bf16), so
 it must be as close to FP32 as the graph-off path.  Weights stay frozen (lr
@@ -55,11 +56,12 @@ class Block(nn.Module):
 
 def model():
     torch.manual_seed(0)
-    net = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1, bias=False), Block(128), Block(128, relu=True)).bfloat16()
+    net = nn.Sequential(nn.Conv2d(128, 64, 3, padding=1, bias=False), Block(64),
+                        nn.Conv2d(64, 128, 3, padding=1, bias=False), Block(128, relu=True)).bfloat16()
     for m in net.modules():  # away from the init (gamma 1, beta 0)
         if isinstance(m, nn.BatchNorm2d):
-            m.weight.data = (torch.randn(128) * 0.3 + 1).bfloat16()
-            m.bias.data = (torch.randn(128) * 0.3).bfloat16()
+            m.weight.data = (torch.randn(m.num_features) * 0.3 + 1).bfloat16()
+            m.bias.data = (torch.randn(m.num_features) * 0.3).bfloat16()
     return net, torch.randn(8, 128, 16, 16).bfloat16()
 
 
@@ -121,10 +123,12 @@ s1 = xdna_train.allocator_stats()
 chains = s1["lazy_graph_chains"] - s0["lazy_graph_chains"]
 stages = s1["lazy_graph_chain_stages"] - s0["lazy_graph_chain_stages"]
 bwd = s1["lazy_graph_backward_chains"] - s0["lazy_graph_backward_chains"]
-# Steps 2 and 3: stem conv + 2 blocks = one forward chain of 15 stages and
-# one backward chain of 8 (4 epilogue stages, 4 BatchNorm backward) each.
+# Steps 2 and 3: stem + 2 blocks + transition = one forward chain of 16
+# stages and one backward chain of 10 (per block: 2 epilogue stages, 2
+# BatchNorm backward, the input gradient's sum; the transition's dX inside
+# the 64-channel block's first epilogue) each.
 # Step 1 records ops while it learns their shapes: partial chains may run.
-check("chains ran", chains >= 2 * (STEPS - 1) and bwd >= STEPS - 1 and stages >= 23 * (STEPS - 1),
+check("chains ran", chains >= 2 * (STEPS - 1) and bwd >= STEPS - 1 and stages >= 26 * (STEPS - 1),
       f"{chains} chains ({bwd} backward), {stages} stages")
 # As close to FP32 as the graph-off path (both bf16).  The gradients'
 # absolute errors are larger: LeakyReLU masks flip where the input ~ 0 under
