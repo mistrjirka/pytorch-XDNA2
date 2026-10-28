@@ -2,9 +2,9 @@
 """Hardware check of the conv3x3w multi-stage engines (--stats, --coef,
 --coef-bwd, --add with --prologue, --epi-dot, the 1-tap identity skip): 2
 residual blocks (style_net's ResBlock) + a head conv, forward and backward
-(dX), all on the NPU.  Forward = ONE submission on the fwd program's xclbin
-(11 stages), backward = ONE submission on the bwd program's (13 stages): all
-fragments together exceed the 16 KB program memory.
+(dX), all on the NPU.  Forward = ONE submission on the stats+coef program's
+xclbin (11 stages), backward = ONE submission on the coef+epilogue program's
+(13 stages): all fragments together exceed the 16 KB program memory.
 
 Block k (x = lrelu(s_{k-1}); lrelu is never stored: consumers' prologues
 apply it):  z1 = conv1(x) [stats] -> coef BN1 -> z2 = conv2(lrelu(BN1 z1))
@@ -20,8 +20,8 @@ dbeta vs an FP64 reference.
 
 Runs with the system Python (pyxrt).
 usage: run_conv3x3w_res_chain_hw.py ARTIFACT_DIR [B H W]   (default 8 16 16)
-ARTIFACT_DIR holds conv3x3w-fwd.xclbin, conv3x3w-bwd.xclbin (conv3x3w.py
---program fwd|bwd) and these streams (G = groups, W = padded width, GS =
+ARTIFACT_DIR holds conv3x3w-stats+coef.xclbin, conv3x3w-coef+epilogue.xclbin
+(conv3x3w.py --program stats+coef|coef+epilogue) and these streams (G = groups, W = padded width, GS =
 4096-row sum groups; geometry-free coef streams use --groups 1 --wp 18):
   fwd: --in-cin 128 --prologue 1 --stats 1; --in-cin 128 --prologue 1;
        --coef 2; --coef 2 --coef-slot 2; --groups GS --add 2
@@ -49,7 +49,7 @@ REGION = 1 << 28
 dev = pyxrt.device(0)
 progs = {}
 for name in ("f", "b"):
-    xb = pyxrt.xclbin(str(art / f"conv3x3w-{'fwd' if name == 'f' else 'bwd'}.xclbin"))
+    xb = pyxrt.xclbin(str(art / f"conv3x3w-{'stats+coef' if name == 'f' else 'coef+epilogue'}.xclbin"))
     dev.register_xclbin(xb)
     ctx = pyxrt.hw_context(dev, xb.get_uuid())
     progs[name] = (ctx, pyxrt.kernel(ctx, "MLIR_AIE"))

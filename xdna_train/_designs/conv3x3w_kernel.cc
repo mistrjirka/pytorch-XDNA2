@@ -276,6 +276,9 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
 // r + wp + 1.  pS holds per half (at hf * 4096) the prologue's parameter
 // layout: bf16 scale and float shift per 8-channel block, int32 hdr[8] at
 // byte 3072 = {wp, (H+2)*wp, m_total, slope bits, -, row0}.
+// Narrow stream (rtp[RTP_NPASS] == 2): the halves are two consecutive groups
+// of the same 64 channels, so each half has its own valid map, both use the
+// parameters at 0 and sum into channels 0-63.
 static constexpr uint32_t kSpread4e[16] = {
     0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu, 0x00FF0000u, 0x00FF00FFu,
     0x00FFFF00u, 0x00FFFFFFu, 0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FFFFu,
@@ -299,18 +302,21 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
 #ifdef STUB_BODY  // left out of this phase program
   return;
 #endif
-  const char *__restrict base = reinterpret_cast<const char *>(pS) + hf * 4096;
+  const bool narrow = rtp[RTP_NPASS] == 2;
+  const int32_t ph = narrow ? 0 : hf;  // parameter and sum half
+  const char *__restrict base = reinterpret_cast<const char *>(pS) + ph * 4096;
   const bfloat16 *__restrict scb = reinterpret_cast<const bfloat16 *>(base);
   const float *__restrict shb = reinterpret_cast<const float *>(base + 1024);
   const int32_t *__restrict hdr = reinterpret_cast<const int32_t *>(base + 3072);
   // Valid rows of this core's 64 output rows as a 64-bit map, built once per
-  // group (half 0) by stepping the pixel position (one division).
+  // group (wide: half 0; narrow: each half, a group of its own) by stepping
+  // the pixel position (one division).  est[0] counts the groups done.
+  // Phase 1 keeps phase 0's map; narrow rebuilds it (it holds the last half's).
   uint32_t *__restrict valid = reinterpret_cast<uint32_t *>(est + 1);
-  if (phase) {
-    // the valid map of phase 0 stays
-  } else if (hf == 0) {
+  if (phase ? narrow : hf == 0 || narrow) {
+    const int32_t grp = phase ? est[0] - 2 + hf : est[0];
     const int32_t wp = hdr[0], ip = hdr[1], m_total = hdr[2], hp = ip / wp;
-    int32_t q = hdr[5] + est[0] * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
+    int32_t q = hdr[5] + grp * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
     const int32_t t = q % ip;
     int32_t y = t / wp, x = t - y * wp;
     valid[0] = valid[1] = 0;
@@ -322,9 +328,8 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
         if (++y == hp) y = 0;
       }
     }
-  } else {
-    est[0] += 1;
   }
+  if (!phase && (hf == 1 || narrow)) est[0] += 1;
   const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
   // Phase 1: slope 1 keeps g as it is (the loop rewrites the same values).
   const uint16_t slope16 = phase ? uint16_t(0x3F80u) : static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
@@ -365,8 +370,8 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
     auto b16 = aie::add(b32.template extract<16>(0), b32.template extract<16>(1));
     auto a8 = aie::add(a16.template extract<8>(0), a16.template extract<8>(1));
     auto b8 = aie::add(b16.template extract<8>(0), b16.template extract<8>(1));
-    float *__restrict s0 = sums + hf * 64 + j * 8;
-    float *__restrict s1 = sums + 128 + hf * 64 + j * 8;
+    float *__restrict s0 = sums + ph * 64 + j * 8;
+    float *__restrict s1 = sums + 128 + ph * 64 + j * 8;
     // est + 4 is only 16-byte aligned: unaligned accesses.
     if (sum_g) aie::store_unaligned_v(s0, aie::add(aie::load_unaligned_v<8>(s0), a8));
     if (sum_gx) aie::store_unaligned_v(s1, aie::add(aie::load_unaligned_v<8>(s1), b8));
@@ -420,6 +425,8 @@ void zero_kernel_bf16(bfloat16 *__restrict c) {
 // object (prologue layout, byte 3072: {wp, (H+2)*wp, m_total, -, -, row0}).
 // est as the epilogue's: {group, -, -, -, float sums[2][128] (z, then z*z)}.
 // C row r of the core's 64 output rows is padded pixel r + wp + 1.
+// Narrow stream (rtp[RTP_NPASS] == 2): the halves are two consecutive groups
+// of channels 0-63 (own valid maps, sums into channels 0-63).
 extern "C" {
 #ifdef STATS_BEGIN
 void stats_begin(const bfp16ebs8 *__restrict pS, int32_t *__restrict geo) {
@@ -444,21 +451,26 @@ void stats_group(const bfloat16 *__restrict pC, const int32_t *__restrict rtp,
   return;
 #endif
   const int32_t wp = geo[0], ip = geo[1], m_total = geo[2], hp = ip / wp;
-  int32_t q = geo[3] + est[0] * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
-  const int32_t t = q % ip;
-  int32_t y = t / wp, x = t - y * wp;
+  const bool narrow = rtp[RTP_NPASS] == 2;
   uint32_t valid[2] = {0, 0};
-  for (int m = 0; m < 64; ++m, ++q) {
-    if (q < m_total && y > 0 && y < hp - 1 && x > 0 && x < wp - 1) valid[m >> 5] |= 1u << (m & 31);
-    if (++x == wp) {
-      x = 0;
-      if (++y == hp) y = 0;
-    }
-  }
-  est[0] += 1;
   float *__restrict sums = reinterpret_cast<float *>(est + 4);
   const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
-  for (int hf = 0; hf < 2; ++hf)
+  for (int hf = 0; hf < 2; ++hf) {
+    if (hf == 0 || narrow) {  // a new group: est[0] counts the groups done
+      int32_t q = geo[3] + est[0] * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
+      const int32_t t = q % ip;
+      int32_t y = t / wp, x = t - y * wp;
+      valid[0] = valid[1] = 0;
+      for (int m = 0; m < 64; ++m, ++q) {
+        if (q < m_total && y > 0 && y < hp - 1 && x > 0 && x < wp - 1) valid[m >> 5] |= 1u << (m & 31);
+        if (++x == wp) {
+          x = 0;
+          if (++y == hp) y = 0;
+        }
+      }
+      est[0] += 1;
+    }
+    const int32_t ph = narrow ? 0 : hf;
     for (int j = 0; j < 8; ++j) {
       aie::accum<accfloat, 64> s1 = aie::zeros<accfloat, 64>(), s2 = aie::zeros<accfloat, 64>();
       for (int zb = 0; zb < DIM_M / 8; ++zb) {
@@ -477,11 +489,12 @@ void stats_group(const bfloat16 *__restrict pC, const int32_t *__restrict rtp,
       auto b16 = aie::add(b32.template extract<16>(0), b32.template extract<16>(1));
       auto a8 = aie::add(a16.template extract<8>(0), a16.template extract<8>(1));
       auto b8 = aie::add(b16.template extract<8>(0), b16.template extract<8>(1));
-      float *__restrict p1 = sums + hf * 64 + j * 8;
-      float *__restrict p2 = sums + 128 + hf * 64 + j * 8;
+      float *__restrict p1 = sums + ph * 64 + j * 8;
+      float *__restrict p2 = sums + 128 + ph * 64 + j * 8;
       aie::store_unaligned_v(p1, aie::add(aie::load_unaligned_v<8>(p1), a8));
       aie::store_unaligned_v(p2, aie::add(aie::load_unaligned_v<8>(p2), b8));
     }
+  }
 }
 #endif
 }
