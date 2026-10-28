@@ -9357,18 +9357,20 @@ std::string grid_of(const Tensor& t) {
 std::string conv_reason(const Node& n) {
   const auto *x = T(n, 0), *w = T(n, 1);
   if (!x || !w || x->dtype != "BFloat16") return "conv: not bf16";
-  if (w->sizes.size() != 4 || w->sizes[2] != 3 || w->sizes[3] != 3) {
+  // 3x3 (pad 1) or 1x1 (pad 0: the centre tap, tap class 1).
+  const bool k1 = w->sizes.size() == 4 && w->sizes[2] == 1 && w->sizes[3] == 1;
+  if (w->sizes.size() != 4 || ((w->sizes[2] != 3 || w->sizes[3] != 3) && !k1)) {
     return "conv: kernel " + (w->sizes.size() == 4 ? std::to_string(w->sizes[2]) + "x" + std::to_string(w->sizes[3]) : "?");
   }
   // Stride 2 (3x3, pad 1): its input's 2x2 phases from a phase run before
   // the submission (conv3x3w --phase), so even sizes and no bias.
-  // TODO(step 5): 1x1 stride 2 (resnet's downsample: phase (0, 0) only), bias.
+  // TODO(step 5): bias on a stride-2 conv.
   const bool s2 = ints_are(n.args[3], 2);
   if (!ints_are(n.args[3], 1) && !s2) return "conv: stride";
   if (s2 && (x->sizes.size() != 4 || x->sizes[2] % 2 || x->sizes[3] % 2 || n.args[2].kind != Value::None)) {
     return "conv: stride 2 with odd sizes or bias";
   }
-  if (!ints_are(n.args[4], 1) || !ints_are(n.args[5], 1) || num(n.args[6]) != 0 || num(n.args[8]) != 1) {
+  if (!ints_are(n.args[4], k1 ? 0 : 1) || !ints_are(n.args[5], 1) || num(n.args[6]) != 0 || num(n.args[8]) != 1) {
     return "conv: padding/dilation/transposed/groups";
   }
   if (n.args[2].kind != Value::None && !per_channel(&n.args[2].t, w->sizes[0])) return "conv: bias not bf16 per channel";
@@ -10531,9 +10533,13 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   // phase run).
   std::vector<int64_t> cin(n_st), cout(n_st);
   std::vector<const at::Tensor*> bias(n_st, nullptr);
-  std::vector<bool> s2(n_st, false);
-  for (size_t k = 0; k < n_st; ++k)
+  // k1: a 1x1 conv (the centre tap: tap class 1, one tap per chunk; with
+  // stride 2 it reads phase (0, 0) of the phase run's rows).
+  std::vector<bool> s2(n_st, false), k1(n_st, false);
+  for (size_t k = 0; k < n_st; ++k) {
     s2[k] = S[k].kind == ChainStage::Conv && ints_are(node(k).inputs[3], 2);
+    k1[k] = S[k].kind == ChainStage::Conv && tensor_arg(node(k), 1)->size(2) == 1;
+  }
   size_t k0 = 0;  // the first conv (its input is x0)
   while (k0 < n_st && S[k0].kind != ChainStage::Conv) ++k0;
   const int64_t f0 = k0 < n_st && s2[k0] ? 2 : 1;
@@ -10676,8 +10682,9 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     if (s2[k]) {
       // The 4 phases of the input as one direct-rows input of 4 cin channels,
       // phase p's chunks in tap class p + 1 (conv3x3w.TAPS).
-      const auto c4 = std::to_string(4 * cin[k] / 64), i4 = std::to_string(4 * cin[k]);
-      const std::string cls = "0," + ch + "," + ch + "," + ch + "," + ch;
+      // A 1x1 reads only phase (0, 0): the first cin / 64 chunks, class 1.
+      const auto c4 = k1[k] ? ch : std::to_string(4 * cin[k] / 64), i4 = std::to_string(4 * cin[k]);
+      const std::string cls = k1[k] ? "0," + ch + ",0,0,0" : "0," + ch + "," + ch + "," + ch + "," + ch;
       std::string key_cls = cls;
       for (auto& x : key_cls) x = x == ',' ? '-' : x;
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
@@ -10694,9 +10701,20 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       const auto& sr = src[k][0];
       const int64_t per = cin[k] / int64_t(sr.at.size());
       std::string in, in_args;
+      const auto nall = std::to_string(cin[k] / 64 + (bias[k] ? 1 : 0));
+      // 1x1: every chunk (the bias one too) in class 1, each with its prologue.
+      const std::string k1_cls = "_t0-" + nall + "-0-0-0", k1_args = " --classes 0," + nall + ",0,0,0";
       if (sr.at.size() == 1 && !bias[k]) {
-        in = "_c" + ch + "_i" + std::to_string(sr.rs);
-        in_args = " --chunks " + ch + " --in-cin " + std::to_string(sr.rs);
+        in = "_c" + ch + "_i" + std::to_string(sr.rs) + (k1[k] ? k1_cls : "");
+        in_args = " --chunks " + ch + " --in-cin " + std::to_string(sr.rs) + (k1[k] ? k1_args : "");
+      } else if (k1[k]) {
+        std::string ks, as;
+        for (size_t j = 0; j < sr.at.size(); ++j) {
+          ks += (j ? "-" : "") + std::to_string(per / 64) + "x" + std::to_string(sr.rs);
+          as += (j ? "," : "") + std::to_string(per / 64) + ":" + std::to_string(sr.rs);
+        }
+        in = "_c" + nall + "_s" + ks + (bias[k] ? "-1x64" : "") + k1_cls;
+        in_args = " --chunks " + nall + " --srcs " + as + (bias[k] ? ",1:64" : "") + k1_args;
       } else {
         std::string ks, as;
         for (size_t j = 0; j < sr.at.size(); ++j) {
@@ -10709,21 +10727,23 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       }
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
         sk[k].push_back(stream.size());
-        stream.emplace_back(g.tag(cout[k]) + in + "_p" + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
-                            g.geo(cout[k]) + in_args + " --prologue 1" + (nr ? " --narrow 1" : "") +
-                                (stats[k] ? " --stats 1" : ""));
+        stream.emplace_back(g.tag(cout[k]) + in + (k1[k] ? "_p2" : "_p") + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
+                            g.geo(cout[k]) + in_args + (k1[k] ? " --prologue 2" : " --prologue 1") +
+                                (nr ? " --narrow 1" : "") + (stats[k] ? " --stats 1" : ""));
       }
     } else if (S[k].kind == ChainStage::Bn && coef[k].stage >= 0) {
       const size_t u = size_t(coef[k].stage);
       const bool sum = S[u].kind == ChainStage::Add;
+      // A sum's or 1x1 conv's chunk slots are 2 objects apart (a conv's 10).
+      const bool slot2 = sum || k1[u];
       const auto cb = std::to_string(Grid::bw(cin[k]) / 64);
       for (int64_t i = 0; i < Grid::blocks(cin[k]); ++i)
         for (int64_t o = 0; o < (sum ? 1 : Grid::blocks(cout[u])); ++o) {
           // Geometry-free: the consumer's geometry is in the parameter object.
           coef_runs.push_back({k, i, sum ? i : o});
           coef_stream.push_back(stream.size());
-          stream.emplace_back("g1_w18_c" + cb + "_k" + cb + (sum ? "s2" : ""),
-                              "--groups 1 --wp 18 --chunks " + cb + " --coef " + cb + (sum ? " --coef-slot 2" : ""));
+          stream.emplace_back("g1_w18_c" + cb + "_k" + cb + (slot2 ? "s2" : ""),
+                              "--groups 1 --wp 18 --chunks " + cb + " --coef " + cb + (slot2 ? " --coef-slot 2" : ""));
         }
     } else if (S[k].kind == ChainStage::Add) {
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
@@ -10814,9 +10834,50 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     if (S[k].kind == ChainStage::Conv) {
       const auto& weight = *tensor_arg(n, 1);
       ensure_host_current(weight);
-      const auto w = cpu_alias(weight).contiguous();
+      auto w = cpu_alias(weight).contiguous();
+      if (k1[k]) {  // as a 3x3 with only the centre tap
+        auto w3 = at::zeros({w.size(0), w.size(1), 3, 3}, w.options());
+        w3.select(3, 1).select(2, 1).copy_(w.select(3, 0).select(2, 0));
+        w = w3;
+      }
       const auto* wptr = static_cast<const uint16_t*>(w.const_data_ptr());
       for (int64_t ob = 0; ob < Grid::blocks(cout[k]); ++ob) {
+        if (k1[k]) {
+          // B: per chunk [its prologue object (stride 1),] its centre tap; the
+          // bias chunk's [identity prologue,] tap; the stats geometry object.
+          const bool pro = !s2[k];
+          std::vector<int> c0, tap;
+          for (int64_t ch = 0; ch < chunks; ++ch) {
+            c0.push_back(int(ch * R::kKStep));
+            tap.push_back(4);
+          }
+          std::vector<uint8_t> taps(c0.size() * kObj);
+          xdna_conv3x3w_pack_weights_plan_bfp16(wptr, taps.data(), int(cout[k]), int(cin[k]), int(c0.size()), c0.data(),
+                                                tap.data(), int(ob));
+          const size_t per = pro ? 2 : 1, nb = bias[k] ? 1 : 0;
+          auto bb = acquire_packed(((size_t(chunks) + nb) * per + (stats[k] ? 1 : 0)) * kObj);
+          auto* b = static_cast<uint8_t*>(bb->ptr);
+          for (int64_t ch = 0; ch < chunks; ++ch) {
+            if (pro) object(b + size_t(ch) * per * kObj, src[k][0], ch, cin[k]);
+            std::memcpy(b + (size_t(ch) * per + per - 1) * kObj, taps.data() + size_t(ch) * kObj, kObj);
+          }
+          if (bias[k]) {
+            ensure_host_current(*bias[k]);
+            const auto bv = cpu_alias(*bias[k]).contiguous();
+            const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
+            std::vector<uint16_t> wb(static_cast<size_t>(cout[k] * 64 * 9), 0);
+            for (int64_t o = 0; o < cout[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
+            std::vector<uint8_t> packed(9 * kObj);
+            xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout[k]), 64, 1, int(ob));
+            auto* o = b + size_t(chunks) * per * kObj;
+            if (pro) write_prologue_object(o, nullptr, 0, 64, g.wp, g.H, g.m_total, 0);
+            std::memcpy(o + (per - 1) * kObj, packed.data() + 4 * kObj, kObj);
+          }
+          if (stats[k]) object(b + (size_t(chunks) + nb) * per * kObj, Src{}, 0, cin[k]);
+          bbuf[k].push_back(bb);
+          sync(bb);
+          continue;
+        }
         if (s2[k]) {
           // B: K in tap-class order (phase, its chunks, its taps; as the
           // per-op stride-2 conv packs it), then the stats geometry object.
@@ -10931,7 +10992,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     auto& t = targets[coef_stream[q]];
     // Chunk c of this block at the consumer's chunk ib * (bw / 64) + c.
     const uint64_t first = static_cast<uint64_t>(run.blk * (Grid::bw(cin[k]) / 64));
-    const Target dest = S[u].kind == ChainStage::Conv ? Target{bbuf[u][size_t(run.cblk)]->bo, first * 10 * kObj}
+    const Target dest = S[u].kind == ChainStage::Conv ? Target{bbuf[u][size_t(run.cblk)]->bo, first * (k1[u] ? 2 : 10) * kObj}
                                                        : Target{bbuf[u][size_t(run.cblk)]->bo,
                                                                 static_cast<uint64_t>(coef[k].slot) * kObj};
     t[0] = {{stat[size_t(S[k].src)][size_t(run.blk)]->bo, 0}};
