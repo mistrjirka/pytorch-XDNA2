@@ -9337,7 +9337,10 @@ bool whole(const Tensor* t) {
 // Channels a stage handoff can carry: 64 (narrow rows) or 128.
 // TODO(step 5): C > 128 (several 128-channel blocks per stage), C < 64 (the
 // image: a zero-padded chunk); revisit with those networks' census.
-bool width_ok(int64_t c) { return c == 64 || c == 128; }
+// One block of 64 / 128 channels, or C > 128 as 128-channel blocks
+// (Grid::blocks; the stride-2 stages take one block only).
+bool single_block(int64_t c) { return c == 64 || c == 128; }
+bool width_ok(int64_t c) { return single_block(c) || (c % 128 == 0 && c <= 512); }
 bool per_channel(const Tensor* t, int64_t c) {
   return t && t->sizes.size() == 1 && t->sizes[0] == c && t->dtype == "BFloat16" && t->xdna;
 }
@@ -9369,7 +9372,8 @@ std::string conv_reason(const Node& n) {
     return "conv: padding/dilation/transposed/groups";
   }
   if (n.args[2].kind != Value::None && !per_channel(&n.args[2].t, w->sizes[0])) return "conv: bias not bf16 per channel";
-  if (!width_ok(w->sizes[1])) return "conv: cin " + std::to_string(w->sizes[1]);
+  // TODO(step 5): a stride-2 input of several blocks (a phase run per block).
+  if (!width_ok(w->sizes[1]) || (s2 && !single_block(w->sizes[1]))) return "conv: cin " + std::to_string(w->sizes[1]);
   if (!width_ok(w->sizes[0])) return "conv: cout " + std::to_string(w->sizes[0]);
   if (x->sizes[3] > 64) return "conv: width " + std::to_string(x->sizes[3]) + " (strips)";
   if (!whole(x)) return "conv: input not a whole NPU tensor";
@@ -9382,7 +9386,7 @@ bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2)
 bool conv_bwd_s2_ok(const Node& n) {
   if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
   const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
-  return grid_ok(g) && grid_ok(x) && g->sizes.size() == 4 && x->sizes.size() == 4 && x->sizes[0] == g->sizes[0] &&
+  return grid_ok(g) && grid_ok(x) && single_block(g->sizes[1]) && single_block(x->sizes[1]) && x->sizes[0] == g->sizes[0] &&
          x->sizes[2] == 2 * g->sizes[2] && x->sizes[3] == 2 * g->sizes[3] && w && w->sizes.size() == 4 &&
          w->sizes[0] == g->sizes[1] && w->sizes[1] == x->sizes[1] && w->sizes[2] == 3 && w->sizes[3] == 3 &&
          w->dtype == "BFloat16" && ints_are(n.args[3], 2) && ints_are(n.args[4], 1) && ints_are(n.args[5], 1) &&
@@ -9744,7 +9748,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         st.src = from(i, a);
         st.src2 = from(i, b);
         if (n.args.size() < 3 || num(n.args[2]) != 1.0) why = "add: alpha";
-        else if (!grid_ok(a) || !grid_ok(b) || a->sizes != b->sizes) why = "add: not two 64 / 128-ch grids";
+        else if (!grid_ok(a) || !grid_ok(b) || a->sizes != b->sizes) why = "add: not two 64 / 128-ch (blocks) grids";
         else if ((st.src < 0 && st.src2 < 0) || kind_of(st.src) >= int(Kind::Epi) || kind_of(st.src2) >= int(Kind::Epi)) {
           why = "add: no NPU forward input";
         } else if (place(st, "fwd", grid_of(*a), {}) < 0) {
@@ -10234,10 +10238,15 @@ struct Grid {
     if (H % 2 == 0 && W % 2 == 0) read_rows = std::max(read_rows, phase_plan(B, H, wp).read_rows);
   }
   static bool narrow(int64_t c) { return c <= 64; }
+  // A c-channel tensor's rows: one block of c channels (64, 128), or c / 128
+  // blocks of 128 (the per-op multi-block layout: block b at b * block_stride).
+  static int64_t blocks(int64_t c) { return c > 128 ? c / 128 : 1; }
+  static int64_t bw(int64_t c) { return std::min<int64_t>(c, 128); }
   // Groups of a conv stream writing c channels.
   int64_t conv_groups(int64_t c) const { return narrow(c) ? rows_alloc_groups(groups) : groups; }
-  size_t margin(int64_t c) const { return static_cast<size_t>(wp + 1) * static_cast<size_t>(c) * 2; }
-  size_t dbytes(int64_t c) const { return static_cast<size_t>(read_rows) * static_cast<size_t>(c) * 2 + margin(c); }
+  // Per block.
+  size_t margin(int64_t c) const { return static_cast<size_t>(wp + 1) * static_cast<size_t>(bw(c)) * 2; }
+  size_t dbytes(int64_t c) const { return static_cast<size_t>(read_rows) * static_cast<size_t>(bw(c)) * 2 + margin(c); }
   std::string tag(int64_t c) const { return "g" + std::to_string(conv_groups(c)) + "_w" + std::to_string(wp); }
   std::string geo(int64_t c) const {
     return "--groups " + std::to_string(conv_groups(c)) + " --wp " + std::to_string(wp);
@@ -10258,22 +10267,35 @@ struct Grid {
   // rows there, and NaN * 0 would poison sums).
   std::shared_ptr<Conv3x3wPacked> out(int64_t rows, int64_t c) const {
     const size_t bytes = dbytes(c), m = margin(c);
-    auto o = acquire_npu_out(bytes);
-    const size_t written = m + static_cast<size_t>(rows) * static_cast<size_t>(c) * 2;
-    std::memset(o->ptr, 0, m);
-    std::memset(static_cast<uint8_t*>(o->ptr) + written, 0, bytes - written);
-    TORCH_CHECK(shim_bo_sync_to_device(o->sub(0, m)) == 0 && shim_bo_sync_to_device(o->sub(written, bytes - written)) == 0,
-                "failed to sync conv chain margins: ", shim_last_error());
+    auto o = acquire_npu_out(bytes * static_cast<size_t>(blocks(c)));
+    const size_t written = m + static_cast<size_t>(rows) * static_cast<size_t>(bw(c)) * 2;
+    for (int64_t b = 0; b < blocks(c); ++b) {
+      const size_t at = static_cast<size_t>(b) * bytes;
+      std::memset(static_cast<uint8_t*>(o->ptr) + at, 0, m);
+      std::memset(static_cast<uint8_t*>(o->ptr) + at + written, 0, bytes - written);
+      TORCH_CHECK(shim_bo_sync_to_device(o->sub(at, m)) == 0 &&
+                      shim_bo_sync_to_device(o->sub(at + written, bytes - written)) == 0,
+                  "failed to sync conv chain margins: ", shim_last_error());
+    }
     return o;
+  }
+  // Block b of a stage's output buffer.
+  Target block(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c, int64_t b, bool with_margin = false) const {
+    return {o->bo, static_cast<uint64_t>(b) * dbytes(c) + (with_margin ? margin(c) : 0)};
   }
   // The NPU rows of an outside c-channel tensor the stages can read directly
   // (padded grid row 0 at the returned offset), or nullopt.
-  // rows: how many it reads (0: read_rows).
-  std::optional<Target> npu_rows(const XdnaConvRows& r, int64_t c, int64_t rows = 0) const {
-    if (!r.npu || r.strips != 1 || r.row_stride != c || r.wp != wp || r.rows != m_total) return std::nullopt;
-    const size_t row0 = static_cast<size_t>(
-        r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr)) * 2;
-    if (r.npu->bytes < row0 + static_cast<size_t>(rows ? rows : read_rows) * static_cast<size_t>(c) * 2) {
+  // rows: how many it reads (0: read_rows).  blk: block blk of 128-channel
+  // block rows (row stride 128 < c).
+  std::optional<Target> npu_rows(const XdnaConvRows& r, int64_t c, int64_t rows = 0, int64_t blk = 0) const {
+    const bool blocked = r.row_stride != c;
+    if (!r.npu || r.strips != 1 || (blocked && (r.row_stride != 128 || c % 128 || r.block_stride <= 0)) ||
+        r.wp != wp || r.rows != m_total) {
+      return std::nullopt;
+    }
+    const size_t row0 = static_cast<size_t>(r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr) +
+                                            blk * r.block_stride) * 2;
+    if (r.npu->bytes < row0 + static_cast<size_t>(rows ? rows : read_rows) * static_cast<size_t>(r.row_stride) * 2) {
       return std::nullopt;
     }
     flush_for_npu_read(*r.npu, "conv chain input");
@@ -10288,7 +10310,7 @@ struct Grid {
     rows->npu = o.get();
     rows->margin = wp + 1;
     rows->block_stride = static_cast<int64_t>(dbytes(c) / 2);
-    rows->row_stride = c;
+    rows->row_stride = bw(c);
     rows->wp = wp;
     rows->rows = m_total;
     rows->buffer = o;
@@ -10370,20 +10392,26 @@ struct HostInputs {
 // or host rows of a plain tensor or of one segment of it (the per-op conv
 // packs that input the same way).  rows: how many rows it reads (0: the
 // grid's read_rows).
+// Its rows are one buffer of c-channel rows (rs = c) or c / 128 blocks of
+// 128-channel rows (rs = 128), at[b] each.
 struct OutsideSource {
-  Target at{nullptr, 0};
+  std::vector<Target> at;
+  int64_t rs = 0;
   std::optional<XdnaLazySegment> seg;
 };
 std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, int64_t c, HostInputs& host,
                                             std::vector<std::shared_ptr<void>>& keep, int64_t rows = 0) {
   OutsideSource s;
   if (auto pro = conv_prologue_input(t)) {
-    auto at = g.npu_rows(*pro->rows, c, rows);
-    if (!at) {
-      if (lazy_debug()) std::fprintf(stderr, "lazy chain input: rows of another grid or too short\n");
-      return std::nullopt;  // TODO: copy into a large enough buffer
+    s.rs = pro->rows->row_stride;
+    for (int64_t b = 0; b < (s.rs == c ? 1 : c / 128); ++b) {
+      auto at = g.npu_rows(*pro->rows, c, rows, b);
+      if (!at) {
+        if (lazy_debug()) std::fprintf(stderr, "lazy chain input: rows of another grid or too short\n");
+        return std::nullopt;  // TODO: copy into a large enough buffer
+      }
+      s.at.push_back(*at);
     }
-    s.at = *at;
     if (pro->seg) s.seg = *pro->seg;
     keep.push_back(pro->rows);
     keep.push_back(pro->keep);
@@ -10402,12 +10430,13 @@ std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, 
     plain = &sg->source;
     keep.push_back(v);
   }
+  s.rs = (c + 63) / 64 * 64;  // host_rows
   if (!rows) {
-    s.at = host.rows(*plain, g);
+    s.at = {host.rows(*plain, g)};
   } else {
     auto hr = host_rows(*plain, g.wp, g.m_total, R::ceil_div(rows, R::kGroupOutRows));
     flush_for_npu_read(*hr->npu, "conv chain input");
-    s.at = {hr->npu->bo, 0};
+    s.at = {{hr->npu->bo, 0}};
     keep.push_back(hr);
   }
   return s;
@@ -10435,10 +10464,11 @@ Conv3x3wPacked* ones_rows(const Grid& g) {
 // The epilogue object (last B object of an --epilogue stream) of c
 // channels: per 64-channel half, at 4096 h, the prologue layout of the
 // activation's mask parameters (a narrow stream reads half 0 only).
-void write_epilogue_object(uint8_t* o, const XdnaLazySegment& seg, const Grid& g, int64_t c) {
+// c0: the first channel of the stream's block (C > 128: Grid::blocks).
+void write_epilogue_object(uint8_t* o, const XdnaLazySegment& seg, const Grid& g, int64_t c, int64_t c0 = 0) {
   std::memset(o, 0, kObj);
-  for (int64_t hf = 0; hf < c / 64; ++hf)
-    write_prologue_object(o + hf * 4096, &seg, hf * R::kKStep, c, g.wp, g.H, g.m_total, 0);
+  for (int64_t hf = 0; hf < Grid::bw(c) / 64; ++hf)
+    write_prologue_object(o + hf * 4096, &seg, c0 + hf * R::kKStep, c, g.wp, g.H, g.m_total, 0);
 }
 
 // The c-channel identity weights' centre-tap objects (a 1-tap class chunk
@@ -10554,38 +10584,152 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     if (n > 1) return skip("a BatchNorm with several consumers");
   }
 
-  StreamList stream(n_st);
+  // C > 128: a stage runs per 128-channel block (Grid::blocks): a conv one
+  // stream per output block (all input chunks each), a sum one per block, a
+  // BatchNorm one coef run per (its block, consumer block).
+  // TODO(step 5): one coef run per BatchNorm for all blocks and consumer
+  // blocks (design: coef over several S regions + a DMA copy of the prologue
+  // objects); now a BatchNorm of C feeding a conv of cout costs
+  // blocks(C) * blocks(cout) coef runs (~0.35 ms each).  Revisit when the
+  // NPU-resident profile shows them.
+  HostInputs host;
+  std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
+  std::optional<ScopedMappedCpu> phase(std::in_place, "npu_chain.fwd_buffers");
+  std::vector<std::shared_ptr<Conv3x3wPacked>> out(n_st);
+  std::vector<std::vector<std::shared_ptr<Conv3x3wPacked>>> stat(n_st), bbuf(n_st), param(n_st), saved(n_st);
+  for (size_t k = 0; k < n_st; ++k) {
+    if (S[k].kind == ChainStage::Conv) out[k] = g.out(g.conv_groups(cout[k]) * R::kGroupOutRows, cout[k]);
+    if (S[k].kind == ChainStage::Add) out[k] = g.out(g.gs * kSumGroupRows, cout[k]);
+    if (stats[k])
+      for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) stat[k].push_back(acquire_npu_out(kSumBytes));
+  }
+
+  // Source i of stage k: its rows (one buffer of rs-channel rows, or blocks
+  // of 128) and the prologue that reads them (host-written object, or the
+  // coef stage's).
+  struct Src {
+    std::vector<Target> at;
+    int64_t rs = 0;
+    std::optional<XdnaLazySegment> seg;
+    bool coef = false;
+  };
+  auto chain_rows = [&](Src& s, size_t l) {
+    for (int64_t b = 0; b < Grid::blocks(cout[l]); ++b) s.at.push_back(g.block(out[l], cout[l], b));
+    s.rs = Grid::bw(cout[l]);
+  };
+  auto source = [&](size_t k, int i) -> std::optional<Src> {
+    const int l = i == 0 ? S[k].src : S[k].src2;
+    Src s;
+    if (l < 0) {
+      auto o = outside_source(*tensor_arg(node(k), size_t(i)), g, cin[k], host, keep);
+      if (!o) return std::nullopt;
+      s.at = o->at;
+      s.rs = o->rs;
+      s.seg = o->seg;
+      return s;
+    }
+    const auto& ls = S[size_t(l)];
+    if (ls.kind == ChainStage::Conv || ls.kind == ChainStage::Add) {
+      chain_rows(s, size_t(l));
+    } else if (ls.kind == ChainStage::Bn) {
+      chain_rows(s, size_t(ls.src));
+      s.coef = true;
+    } else {  // Act
+      const auto& in = S[size_t(ls.src)];
+      if (in.kind == ChainStage::Bn) {
+        chain_rows(s, size_t(in.src));
+        s.coef = true;
+      } else {
+        chain_rows(s, size_t(ls.src));
+        s.seg = act_segment(act_slope(size_t(l)));
+      }
+    }
+    return s;
+  };
+  phase.emplace("npu_chain.fwd_inputs");
+  std::vector<std::array<Src, 2>> src(n_st);
+  for (size_t k = 0; k < n_st; ++k) {
+    const int n_src = s2[k] ? 0 : S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
+    for (int i = 0; i < n_src; ++i) {
+      auto s = source(k, i);
+      if (!s) return skip("an outside input the stages cannot read");
+      src[k][size_t(i)] = std::move(*s);
+    }
+    // A sum stream reads block b of each source with the block's row stride.
+    if (S[k].kind == ChainStage::Add && Grid::blocks(cin[k]) > 1)
+      for (const auto& sr : src[k])
+        if (sr.rs != 128) return skip("an add of wide host rows");  // TODO: a sum source of rs-channel rows
+  }
+
+  // Streams: per stage its block streams (sk[k]); a BatchNorm's coef runs.
+  struct CoefRun {
+    size_t bn;
+    int64_t blk, cblk;  // its block, the consumer's block
+  };
+  std::vector<CoefRun> coef_runs;
+  StreamList stream;
+  std::vector<std::vector<size_t>> sk(n_st);
+  std::vector<size_t> coef_stream;
   for (size_t k = 0; k < n_st; ++k) {
     const auto ch = std::to_string(cin[k] / 64), ci = std::to_string(cin[k]);
+    const bool nr = Grid::narrow(cout[k]);
     if (s2[k]) {
       // The 4 phases of the input as one direct-rows input of 4 cin channels,
       // phase p's chunks in tap class p + 1 (conv3x3w.TAPS).
-      const bool nr = Grid::narrow(cout[k]);
       const auto c4 = std::to_string(4 * cin[k] / 64), i4 = std::to_string(4 * cin[k]);
       const std::string cls = "0," + ch + "," + ch + "," + ch + "," + ch;
       std::string key_cls = cls;
       for (auto& x : key_cls) x = x == ',' ? '-' : x;
-      stream[k] = {g.tag(cout[k]) + "_c" + c4 + "_i" + i4 + "_t" + key_cls + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
-                   g.geo(cout[k]) + " --chunks " + c4 + " --in-cin " + i4 + " --classes " + cls +
-                       (nr ? " --narrow 1" : "") + (stats[k] ? " --stats 1" : "")};
+      for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
+        sk[k].push_back(stream.size());
+        stream.emplace_back(
+            g.tag(cout[k]) + "_c" + c4 + "_i" + i4 + "_t" + key_cls + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
+            g.geo(cout[k]) + " --chunks " + c4 + " --in-cin " + i4 + " --classes " + cls + (nr ? " --narrow 1" : "") +
+                (stats[k] ? " --stats 1" : ""));
+      }
     } else if (S[k].kind == ChainStage::Conv) {
-      const bool nr = Grid::narrow(cout[k]);
-      // A bias is one more input chunk in the 1-tap class: a source of
-      // ones (channel 0) times the bias, added inside the matmul.
-      const std::string in = bias[k] ? "_c" + std::to_string(cin[k] / 64 + 1) + "_s" + ch + "x" + ci + "-1x64_t" + ch + "-1-0-0-0"
-                                     : "_c" + ch + "_i" + ci;
-      const std::string in_args = bias[k] ? " --chunks " + std::to_string(cin[k] / 64 + 1) + " --srcs " + ch + ":" + ci +
-                                                ",1:64 --classes " + ch + ",1,0,0,0"
-                                          : " --chunks " + ch + " --in-cin " + ci;
-      stream[k] = {g.tag(cout[k]) + in + "_p" + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
-                   g.geo(cout[k]) + in_args + " --prologue 1" + (nr ? " --narrow 1" : "") + (stats[k] ? " --stats 1" : "")};
+      // Input: one direct-rows source, or a source per buffer (blocks); a
+      // bias is one more input chunk in the 1-tap class: a source of ones
+      // (channel 0) times the bias, added inside the matmul.
+      const auto& sr = src[k][0];
+      const int64_t per = cin[k] / int64_t(sr.at.size());
+      std::string in, in_args;
+      if (sr.at.size() == 1 && !bias[k]) {
+        in = "_c" + ch + "_i" + std::to_string(sr.rs);
+        in_args = " --chunks " + ch + " --in-cin " + std::to_string(sr.rs);
+      } else {
+        std::string ks, as;
+        for (size_t j = 0; j < sr.at.size(); ++j) {
+          ks += (j ? "-" : "") + std::to_string(per / 64) + "x" + std::to_string(sr.rs);
+          as += (j ? "," : "") + std::to_string(per / 64) + ":" + std::to_string(sr.rs);
+        }
+        const auto n = std::to_string(cin[k] / 64 + (bias[k] ? 1 : 0));
+        in = "_c" + n + "_s" + ks + (bias[k] ? "-1x64_t" + ch + "-1-0-0-0" : "");
+        in_args = " --chunks " + n + " --srcs " + as + (bias[k] ? ",1:64 --classes " + ch + ",1,0,0,0" : "");
+      }
+      for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
+        sk[k].push_back(stream.size());
+        stream.emplace_back(g.tag(cout[k]) + in + "_p" + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
+                            g.geo(cout[k]) + in_args + " --prologue 1" + (nr ? " --narrow 1" : "") +
+                                (stats[k] ? " --stats 1" : ""));
+      }
     } else if (S[k].kind == ChainStage::Bn && coef[k].stage >= 0) {
-      const bool sum = S[size_t(coef[k].stage)].kind == ChainStage::Add;
-      // Geometry-free: the consumer's geometry is in the parameter object.
-      stream[k] = {"g1_w18_c" + ch + "_k" + ch + (sum ? "s2" : ""),
-                   "--groups 1 --wp 18 --chunks " + ch + " --coef " + ch + (sum ? " --coef-slot 2" : "")};
+      const size_t u = size_t(coef[k].stage);
+      const bool sum = S[u].kind == ChainStage::Add;
+      const auto cb = std::to_string(Grid::bw(cin[k]) / 64);
+      for (int64_t i = 0; i < Grid::blocks(cin[k]); ++i)
+        for (int64_t o = 0; o < (sum ? 1 : Grid::blocks(cout[u])); ++o) {
+          // Geometry-free: the consumer's geometry is in the parameter object.
+          coef_runs.push_back({k, i, sum ? i : o});
+          coef_stream.push_back(stream.size());
+          stream.emplace_back("g1_w18_c" + cb + "_k" + cb + (sum ? "s2" : ""),
+                              "--groups 1 --wp 18 --chunks " + cb + " --coef " + cb + (sum ? " --coef-slot 2" : ""));
+        }
     } else if (S[k].kind == ChainStage::Add) {
-      stream[k] = {g.sum_key(cin[k]), g.sum_args(cin[k])};
+      for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
+        sk[k].push_back(stream.size());
+        stream.emplace_back(g.sum_key(Grid::bw(cin[k])), g.sum_args(Grid::bw(cin[k])));
+      }
     }
   }
   const char* why = nullptr;
@@ -10615,63 +10759,8 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     pprog = ready_program(rt, "phase", pstream, &why);
     if (!pprog) return skip(why);
   }
-
-  HostInputs host;
-  std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
-  std::vector<std::shared_ptr<Conv3x3wPacked>> out(n_st), stat(n_st), bbuf(n_st), param(n_st), saved(n_st);
-  std::optional<ScopedMappedCpu> phase(std::in_place, "npu_chain.fwd_buffers");
   auto scratch = acquire_npu_out(kScratchBytes);
-  for (size_t k = 0; k < n_st; ++k) {
-    if (S[k].kind == ChainStage::Conv) out[k] = g.out(g.conv_groups(cout[k]) * R::kGroupOutRows, cout[k]);
-    if (S[k].kind == ChainStage::Add) out[k] = g.out(g.gs * kSumGroupRows, cout[k]);
-    if (stats[k]) stat[k] = acquire_npu_out(kSumBytes);
-  }
 
-  // Source i of stage k: its rows and the prologue that reads them
-  // (host-written object, or the coef stage's).
-  struct Src {
-    Target at{nullptr, 0};
-    std::optional<XdnaLazySegment> seg;
-    bool coef = false;
-  };
-  auto source = [&](size_t k, int i) -> std::optional<Src> {
-    const int l = i == 0 ? S[k].src : S[k].src2;
-    Src s;
-    if (l < 0) {
-      auto o = outside_source(*tensor_arg(node(k), size_t(i)), g, cin[k], host, keep);
-      if (!o) return std::nullopt;
-      s.at = o->at;
-      s.seg = o->seg;
-      return s;
-    }
-    const auto& ls = S[size_t(l)];
-    if (ls.kind == ChainStage::Conv || ls.kind == ChainStage::Add) {
-      s.at = {out[size_t(l)]->bo, 0};
-    } else if (ls.kind == ChainStage::Bn) {
-      s.at = {out[size_t(ls.src)]->bo, 0};
-      s.coef = true;
-    } else {  // Act
-      const auto& in = S[size_t(ls.src)];
-      if (in.kind == ChainStage::Bn) {
-        s.at = {out[size_t(in.src)]->bo, 0};
-        s.coef = true;
-      } else {
-        s.at = {out[size_t(ls.src)]->bo, 0};
-        s.seg = act_segment(act_slope(size_t(l)));
-      }
-    }
-    return s;
-  };
-  phase.emplace("npu_chain.fwd_inputs");
-  std::vector<std::array<Src, 2>> src(n_st);
-  for (size_t k = 0; k < n_st; ++k) {
-    const int n_src = s2[k] ? 0 : S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
-    for (int i = 0; i < n_src; ++i) {
-      auto s = source(k, i);
-      if (!s) return skip("an outside input the stages cannot read");
-      src[k][size_t(i)] = std::move(*s);
-    }
-  }
   // The phase runs: input rows (with their prologue: the producer's
   // BatchNorm / activation) -> rows of 4 cin channels on this grid, all
   // positions written (pads 0), zeros after them.
@@ -10682,7 +10771,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     const Grid gin(x.size(0), x.size(2), x.size(3));
     const auto pp = phase_plan(x.size(0), x.size(2), gin.wp);
     auto o = outside_source(x, gin, cin[k], host, keep, pp.read_rows);
-    if (!o) return skip("a stride-2 input the phase run cannot read");
+    if (!o || o->at.size() != 1) return skip("a stride-2 input the phase run cannot read");
     const int64_t c4 = 4 * cin[k];
     const size_t written = static_cast<size_t>(pp.units * 64 * c4 * 2);
     const size_t bytes = std::max(written, static_cast<size_t>(g.read_rows * c4 * 2));
@@ -10699,7 +10788,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     }
     TORCH_CHECK(shim_bo_sync_to_device(pb->bo) == 0, "failed to sync phase parameters: ", shim_last_error());
     std::vector<Targets> pt(1);
-    pt[0][0] = {o->at};
+    pt[0][0] = {o->at[0]};
     pt[0][1] = {{pb->bo, 0}};
     pt[0][2] = {{po->bo, 0}};
     submit(*pprog, StreamList{pstream[size_t(pidx[k])]}, pt, po->bo, "npu_chain.phase");
@@ -10707,7 +10796,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     phased[size_t(pidx[k])] = po;
   }
   for (size_t k = 0; k < n_st; ++k)
-    if (s2[k]) src[k][0].at = {phased[size_t(pidx[k])]->bo, 0};
+    if (s2[k]) src[k][0].at = {{phased[size_t(pidx[k])]->bo, 0}};
 
   // The prologue object of chunk `chunk` of a c-channel source.
   auto object = [&](uint8_t* o, const Src& s, int64_t chunk, int64_t c) {
@@ -10716,117 +10805,143 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   };
   phase.emplace("npu_chain.fwd_weights");
   std::vector<uint8_t> wpk;
+  auto sync = [](const std::shared_ptr<Conv3x3wPacked>& bb) {
+    TORCH_CHECK(shim_bo_sync_to_device(bb->bo) == 0, "failed to sync conv chain parameters: ", shim_last_error());
+  };
   for (size_t k = 0; k < n_st; ++k) {
     auto& n = node(k);
     const int64_t chunks = cin[k] / 64;
-    if (s2[k]) {
-      // B: K in tap-class order (phase, its chunks, its taps; as the per-op
-      // stride-2 conv packs it), then the stats geometry object.
-      std::vector<int> c0, tap;
-      for (int ph = 0; ph < 4; ++ph) {
-        const int a = kStride2Phases[ph][0], b = kStride2Phases[ph][1];
-        for (int64_t ch = 0; ch < chunks; ++ch)
-          for (const auto& [ty, tx] : kStride2Taps[ph]) {
-            c0.push_back(int(ch * R::kKStep));
-            tap.push_back(kStride2Kernel[a][ty] * 3 + kStride2Kernel[b][tx]);
+    if (S[k].kind == ChainStage::Conv) {
+      const auto& weight = *tensor_arg(n, 1);
+      ensure_host_current(weight);
+      const auto w = cpu_alias(weight).contiguous();
+      const auto* wptr = static_cast<const uint16_t*>(w.const_data_ptr());
+      for (int64_t ob = 0; ob < Grid::blocks(cout[k]); ++ob) {
+        if (s2[k]) {
+          // B: K in tap-class order (phase, its chunks, its taps; as the
+          // per-op stride-2 conv packs it), then the stats geometry object.
+          std::vector<int> c0, tap;
+          for (int ph = 0; ph < 4; ++ph) {
+            const int a = kStride2Phases[ph][0], bq = kStride2Phases[ph][1];
+            for (int64_t ch = 0; ch < chunks; ++ch)
+              for (const auto& [ty, tx] : kStride2Taps[ph]) {
+                c0.push_back(int(ch * R::kKStep));
+                tap.push_back(kStride2Kernel[a][ty] * 3 + kStride2Kernel[bq][tx]);
+              }
           }
+          auto bb = acquire_packed((c0.size() + (stats[k] ? 1 : 0)) * kObj);
+          auto* b = static_cast<uint8_t*>(bb->ptr);
+          xdna_conv3x3w_pack_weights_plan_bfp16(wptr, b, int(cout[k]), int(cin[k]), int(c0.size()), c0.data(), tap.data(),
+                                                int(ob));
+          if (stats[k]) object(b + c0.size() * kObj, Src{}, 0, cin[k]);
+          bbuf[k].push_back(bb);
+          sync(bb);
+          continue;
+        }
+        // B: per chunk the prologue object, then its 9 taps (output block
+        // ob's); the bias chunk's tap; with stats one more object whose
+        // header gives the stats engine the geometry.
+        const int64_t nb = bias[k] ? 1 : 0;
+        auto bb = acquire_packed(static_cast<size_t>(10 * chunks + nb + (stats[k] ? 1 : 0)) * kObj);
+        auto* b = static_cast<uint8_t*>(bb->ptr);
+        wpk.resize(static_cast<size_t>(chunks) * 9 * kObj);
+        xdna_conv3x3w_pack_weights_bfp16(wptr, wpk.data(), int(cout[k]), int(cin[k]), int(chunks), int(ob));
+        for (int64_t ch = 0; ch < chunks; ++ch) {
+          object(b + static_cast<size_t>(ch * 10) * kObj, src[k][0], ch, cin[k]);
+          std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
+                      9 * kObj);
+        }
+        if (bias[k]) {
+          // Weights [cout][64][3][3]: bias[o] at input channel 0, centre tap.
+          ensure_host_current(*bias[k]);
+          const auto bv = cpu_alias(*bias[k]).contiguous();
+          const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
+          std::vector<uint16_t> wb(static_cast<size_t>(cout[k] * 64 * 9), 0);
+          for (int64_t o = 0; o < cout[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
+          std::vector<uint8_t> packed(9 * kObj);
+          xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout[k]), 64, 1, int(ob));
+          std::memcpy(b + static_cast<size_t>(10 * chunks) * kObj, packed.data() + 4 * kObj, kObj);
+        }
+        if (stats[k]) object(b + static_cast<size_t>(10 * chunks + nb) * kObj, Src{}, 0, cin[k]);
+        bbuf[k].push_back(bb);
+        sync(bb);
       }
-      bbuf[k] = acquire_packed((c0.size() + (stats[k] ? 1 : 0)) * kObj);
-      auto* b = static_cast<uint8_t*>(bbuf[k]->ptr);
-      const auto& weight = *tensor_arg(n, 1);
-      ensure_host_current(weight);
-      const auto w = cpu_alias(weight).contiguous();
-      xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), b, int(cout[k]),
-                                            int(cin[k]), int(c0.size()), c0.data(), tap.data(), 0);
-      if (stats[k]) object(b + c0.size() * kObj, Src{}, 0, cin[k]);
-    } else if (S[k].kind == ChainStage::Conv) {
-      // B: per chunk the prologue object, then its 9 taps; the bias chunk's
-      // tap; with stats one more object whose header gives the stats engine
-      // the geometry.
-      const int64_t nb = bias[k] ? 1 : 0;
-      bbuf[k] = acquire_packed(static_cast<size_t>(10 * chunks + nb + (stats[k] ? 1 : 0)) * kObj);
-      auto* b = static_cast<uint8_t*>(bbuf[k]->ptr);
-      const auto& weight = *tensor_arg(n, 1);
-      ensure_host_current(weight);
-      const auto w = cpu_alias(weight).contiguous();
-      wpk.resize(static_cast<size_t>(chunks) * 9 * kObj);
-      xdna_conv3x3w_pack_weights_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cout[k]),
-                                       int(cin[k]), int(chunks), 0);
-      for (int64_t ch = 0; ch < chunks; ++ch) {
-        object(b + static_cast<size_t>(ch * 10) * kObj, src[k][0], ch, cin[k]);
-        std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
-                    9 * kObj);
-      }
-      if (bias[k]) {
-        // Weights [cout][64][3][3]: bias[o] at input channel 0, centre tap.
-        ensure_host_current(*bias[k]);
-        const auto bv = cpu_alias(*bias[k]).contiguous();
-        const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
-        std::vector<uint16_t> wb(static_cast<size_t>(cout[k] * 64 * 9), 0);
-        for (int64_t o = 0; o < cout[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
-        std::vector<uint8_t> packed(9 * kObj);
-        xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout[k]), 64, 1, 0);
-        std::memcpy(b + static_cast<size_t>(10 * chunks) * kObj, packed.data() + 4 * kObj, kObj);
-      }
-      if (stats[k]) object(b + static_cast<size_t>(10 * chunks + nb) * kObj, Src{}, 0, cin[k]);
     } else if (S[k].kind == ChainStage::Add) {
-      // Chunk c's object of source j at object 2 c + j.
-      bbuf[k] = acquire_packed(static_cast<size_t>(2 * chunks) * kObj);
-      auto* b = static_cast<uint8_t*>(bbuf[k]->ptr);
-      for (int64_t ch = 0; ch < chunks; ++ch)
-        for (size_t j = 0; j < 2; ++j) object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ch, cin[k]);
+      // Per block: chunk c's object of source j at object 2 c + j.
+      const int64_t cb = Grid::bw(cin[k]) / 64;
+      for (int64_t ob = 0; ob < Grid::blocks(cin[k]); ++ob) {
+        auto bb = acquire_packed(static_cast<size_t>(2 * cb) * kObj);
+        auto* b = static_cast<uint8_t*>(bb->ptr);
+        for (int64_t ch = 0; ch < cb; ++ch)
+          for (size_t j = 0; j < 2; ++j) object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, cin[k]);
+        bbuf[k].push_back(bb);
+        sync(bb);
+      }
     } else if (S[k].kind == ChainStage::Bn && coef[k].stage >= 0) {
-      // The coef parameter object (conv3x3w.py --coef): float gamma at 0,
-      // beta at 1024, {1/count, eps} at 2048, backward = 0 at 2056, the
+      // Per block the coef parameter object (conv3x3w.py --coef): float gamma
+      // at 0, beta at 1024, {1/count, eps} at 2048, backward = 0 at 2056, the
       // consumer's prologue header at 3072.
-      param[k] = acquire_packed(kObj);
-      auto* p = static_cast<uint8_t*>(param[k]->ptr);
-      std::memset(p, 0, kObj);
+      const int64_t cbw = Grid::bw(cin[k]);
+      std::array<at::Tensor, 2> f;
       for (int i : {1, 2}) {
         const auto& t = *tensor_arg(n, size_t(i));
         ensure_host_current(t);
-        const auto f = cpu_alias(t).to(at::kFloat).contiguous();
-        std::memcpy(p + (i == 1 ? 0 : 1024), f.const_data_ptr<float>(), static_cast<size_t>(cin[k]) * sizeof(float));
+        f[size_t(i - 1)] = cpu_alias(t).to(at::kFloat).contiguous();
       }
-      const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[7].toDouble())};
-      std::memcpy(p + 2048, hdr_f, sizeof hdr_f);
-      std::vector<uint8_t> o(kObj);
-      Src geo;
-      if (coef[k].slope != 1.f) geo.seg = act_segment(coef[k].slope);
-      object(o.data(), geo, 0, cin[k]);
-      std::memcpy(p + 3072, o.data() + 3072, 32);
-      saved[k] = acquire_npu_out(kObj);  // the backward parameter object it saves mean, invstd into
+      for (int64_t ib = 0; ib < Grid::blocks(cin[k]); ++ib) {
+        auto pp = acquire_packed(kObj);
+        auto* p = static_cast<uint8_t*>(pp->ptr);
+        std::memset(p, 0, kObj);
+        for (size_t i = 0; i < 2; ++i)
+          std::memcpy(p + (i == 0 ? 0 : 1024), f[i].const_data_ptr<float>() + ib * cbw, static_cast<size_t>(cbw) * sizeof(float));
+        const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[7].toDouble())};
+        std::memcpy(p + 2048, hdr_f, sizeof hdr_f);
+        std::vector<uint8_t> o(kObj);
+        Src geo;
+        if (coef[k].slope != 1.f) geo.seg = act_segment(coef[k].slope);
+        object(o.data(), geo, 0, cin[k]);
+        std::memcpy(p + 3072, o.data() + 3072, 32);
+        param[k].push_back(pp);
+        sync(pp);
+        saved[k].push_back(acquire_npu_out(kObj));  // the backward parameter object it saves mean, invstd into
+      }
     }
-    for (auto* bb : {bbuf[k].get(), param[k].get()})
-      if (bb) TORCH_CHECK(shim_bo_sync_to_device(bb->bo) == 0, "failed to sync conv chain parameters: ", shim_last_error());
   }
 
-  std::vector<Targets> targets(n_st);
+  std::vector<Targets> targets(stream.size());
   for (size_t k = 0; k < n_st; ++k) {
-    auto& t = targets[k];
-    if (S[k].kind == ChainStage::Conv) {
-      t[0] = {src[k][0].at};
-      if (bias[k]) t[0].push_back({ones_rows(g)->bo, 0});
-      t[1] = {{bbuf[k]->bo, 0}};
-      t[2] = {{out[k]->bo, g.margin(cout[k])}};
-      if (stats[k]) t[4] = {{stat[k]->bo, 0}};
-    } else if (S[k].kind == ChainStage::Bn && coef[k].stage >= 0) {
-      const auto& ct = coef[k];
-      const size_t u = size_t(ct.stage);
-      const Target dest = S[u].kind == ChainStage::Conv ? Target{bbuf[u]->bo, 0}
-                                                         : Target{bbuf[u]->bo, static_cast<uint64_t>(ct.slot) * kObj};
-      t[0] = {{stat[size_t(S[k].src)]->bo, 0}};
-      t[1] = {{param[k]->bo, 0}};
-      // Region 1: the dX epilogue's copy of the object (unused: the
-      // backward chain writes its own).
-      t[2] = {dest, {scratch->bo, 0}};
-      t[3] = {{scratch->bo, 0}};
-      t[4] = {{saved[k]->bo, 0}};
-    } else if (S[k].kind == ChainStage::Add) {
-      t[0] = {src[k][0].at, src[k][1].at};
-      t[1] = {{bbuf[k]->bo, 0}};
-      t[2] = {{out[k]->bo, g.margin(cout[k])}};
+    for (size_t ob = 0; ob < sk[k].size(); ++ob) {
+      auto& t = targets[sk[k][ob]];
+      if (S[k].kind == ChainStage::Conv) {
+        t[0] = src[k][0].at;
+        if (bias[k]) t[0].push_back({ones_rows(g)->bo, 0});
+        t[1] = {{bbuf[k][ob]->bo, 0}};
+        t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
+        if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
+      } else if (S[k].kind == ChainStage::Add) {
+        t[0] = {src[k][0].at[ob], src[k][1].at[ob]};
+        t[1] = {{bbuf[k][ob]->bo, 0}};
+        t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
+      }
     }
+  }
+  for (size_t q = 0; q < coef_runs.size(); ++q) {
+    const auto& run = coef_runs[q];
+    const size_t k = run.bn, u = size_t(coef[k].stage);
+    auto& t = targets[coef_stream[q]];
+    // Chunk c of this block at the consumer's chunk ib * (bw / 64) + c.
+    const uint64_t first = static_cast<uint64_t>(run.blk * (Grid::bw(cin[k]) / 64));
+    const Target dest = S[u].kind == ChainStage::Conv ? Target{bbuf[u][size_t(run.cblk)]->bo, first * 10 * kObj}
+                                                       : Target{bbuf[u][size_t(run.cblk)]->bo,
+                                                                static_cast<uint64_t>(coef[k].slot) * kObj};
+    t[0] = {{stat[size_t(S[k].src)][size_t(run.blk)]->bo, 0}};
+    t[1] = {{param[k][size_t(run.blk)]->bo, 0}};
+    // Region 1: the dX epilogue's copy of the object (unused: the backward
+    // chain writes its own).
+    t[2] = {dest, {scratch->bo, 0}};
+    t[3] = {{scratch->bo, 0}};
+    t[4] = {run.cblk == (S[u].kind == ChainStage::Conv ? 0 : run.blk) ? Target{saved[k][size_t(run.blk)]->bo, 0}
+                                                                     : Target{scratch->bo, 0}};
   }
   phase.reset();
   submit(*prog, stream, targets, scratch->bo, "npu_chain.fwd");
@@ -10836,21 +10951,31 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     if (!out[k]) continue;
     auto r = g.rows_tensor(out[k], cout[k]);
     std::shared_ptr<XdnaChannelStats> st;
-    if (stat[k]) {
+    if (!stat[k].empty()) {
       st = std::make_shared<XdnaChannelStats>();
-      read_sums(*stat[k], cout[k], st->sum, st->sumsq);
+      const int64_t cbw = Grid::bw(cout[k]);
+      for (size_t ob = 0; ob < stat[k].size(); ++ob) {
+        std::vector<double> a, b2;
+        read_sums(*stat[k][ob], cbw, a, b2);
+        st->sum.insert(st->sum.end(), a.begin(), a.end());
+        st->sumsq.insert(st->sumsq.end(), b2.begin(), b2.end());
+      }
       st->count = double(g.B * g.H * g.W);
       // The coef stage's mean[64], invstd[64] of chunk c at 1024 + 512 c of
-      // the parameter object it saved.
-      for (size_t b = 0; b < n_st; ++b) {
-        if (S[b].kind != ChainStage::Bn || size_t(S[b].src) != k || !saved[b]) continue;
-        TORCH_CHECK(shim_bo_sync_from_device(saved[b]->bo) == 0, "failed to sync conv chain stats: ", shim_last_error());
-        const auto* sp = static_cast<const uint8_t*>(saved[b]->ptr);
+      // the parameter object it saved (per block).
+      for (size_t bn = 0; bn < n_st; ++bn) {
+        if (S[bn].kind != ChainStage::Bn || size_t(S[bn].src) != k || saved[bn].empty()) continue;
         st->coef_mean.resize(size_t(cout[k]));
         st->coef_invstd.resize(size_t(cout[k]));
-        for (int64_t ch = 0; ch < cout[k] / 64; ++ch) {
-          std::memcpy(st->coef_mean.data() + ch * 64, sp + 1024 + 512 * ch, 64 * sizeof(float));
-          std::memcpy(st->coef_invstd.data() + ch * 64, sp + 1024 + 512 * ch + 256, 64 * sizeof(float));
+        for (size_t ib = 0; ib < saved[bn].size(); ++ib) {
+          TORCH_CHECK(shim_bo_sync_from_device(saved[bn][ib]->bo) == 0, "failed to sync conv chain stats: ",
+                      shim_last_error());
+          const auto* sp = static_cast<const uint8_t*>(saved[bn][ib]->ptr);
+          for (int64_t ch = 0; ch < cbw / 64; ++ch) {
+            const size_t at = static_cast<size_t>(int64_t(ib) * cbw + ch * 64);
+            std::memcpy(st->coef_mean.data() + at, sp + 1024 + 512 * ch, 64 * sizeof(float));
+            std::memcpy(st->coef_invstd.data() + at, sp + 1024 + 512 * ch + 256, 64 * sizeof(float));
+          }
         }
       }
     }
@@ -10992,55 +11117,100 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     }
   }
 
-  // Streams: one per Epi stage, two per Bn stage (coef bwd, sum).
+  // C > 128: per 128-channel block (Grid::blocks).  A dX stage runs one
+  // stream per output block (all dY chunks, that block's identity chunks,
+  // mask, dot and sums); a BatchNorm backward one coef bwd + sum per block.
+  // Block b of c-channel rows r: 128-channel block rows, or c-wide rows (host
+  // rows) at channel offset 128 b; with their row stride.
+  struct Rows {
+    Target at{nullptr, 0};
+    int64_t rs = 0;
+  };
+  auto rows_block = [&](const XdnaConvRows& r, int64_t c, int64_t b) -> std::optional<Rows> {
+    const bool wide = r.row_stride == c;
+    auto t = g.npu_rows(r, c, 0, wide ? 0 : b);
+    if (!t) return std::nullopt;
+    if (wide) t->off += static_cast<uint64_t>(b) * 128 * 2;
+    return Rows{*t, wide ? c : 128};
+  };
+  // A stage's output block b.
+  auto out_block = [&](const std::vector<std::shared_ptr<Conv3x3wPacked>>& out, size_t l, int64_t b) {
+    return Rows{g.block(out[l], cw[l], b), Grid::bw(cw[l])};
+  };
+  for (size_t k = 0; k < n_st; ++k) {
+    // TODO(step 5): FromDx2 on blocks (the phase convs and the merge per block).
+    if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2 && (cw[k] > 128 || cdy[k] > 128)) {
+      return skip("a stride-2 dX of more than 128 channels");
+    }
+  }
+
+  // Outside gradients: their rows (NPU rows, or host rows of a plain tensor).
+  std::vector<std::shared_ptr<XdnaConvRows>> outside_rows(n_st);
+  for (size_t k = 0; k < n_st; ++k) {
+    if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromOutside) continue;
+    const auto& gt = *tensor_arg(node(k), 0);
+    if (auto r = rows_of(gt)) {
+      if (!g.npu_rows(*r, cw[k]) || virtual_value_of(gt)->segments.size()) {
+        return skip("an outside gradient the stages cannot read");
+      }
+      outside_rows[k] = r;
+    } else if (!virtual_value_of(gt)) {
+      outside_rows[k] = host_rows(gt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows));
+      flush_for_npu_read(*outside_rows[k]->npu, "conv chain input");
+    } else {
+      return skip("a lazy outside gradient");  // TODO: segments (the per-op path materializes them)
+    }
+    host.keep.push_back(outside_rows[k]);
+  }
+
+  // Per (stage, block) its streams' first index; a Bn block has two (coef
+  // bwd, sum).
   StreamList stream;
-  std::vector<size_t> first_stream(n_st);
-  // A dX stage's input chunks: a = dY chunks (dense, its weights), b = the
-  // c-channel skip / outside gradient chunks (1-tap identity class).  A dY
-  // from a Sum stage (a dX stream itself) holds the border outputs in its
-  // padding rows, where the taps must read zeros: an identity prologue
-  // zeroes them (a BatchNorm backward's sum stream zeroes its own).
+  std::vector<std::vector<size_t>> sk(n_st);
+  // A dX stage's input chunks: a = dY chunks (dense, its weights, from the
+  // dz stage's blocks), the block's c-channel skip / outside gradient chunks
+  // (1-tap identity class).  A dY from a Sum stage (a dX stream itself) holds
+  // the border outputs in its padding rows, where the taps must read zeros:
+  // an identity prologue zeroes them (a BatchNorm backward's sum stream
+  // zeroes its own).
   std::vector<bool> pro(n_st, false);
   for (size_t k = 0; k < n_st; ++k)
     pro[k] = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx &&
              S[size_t(S[k].dz)].kind == BackwardStage::Sum;
-  auto dx_stream = [&](size_t k, int64_t a, int64_t b, bool epilogue) {
-    const int64_t c = cw[k];
-    const bool nr = Grid::narrow(c);
-    const auto sa = std::to_string(a), sb = std::to_string(b), sc = std::to_string(c), sy = std::to_string(cdy[k]);
-    std::string key = g.tag(c) + "_c" + std::to_string(a + b), args = g.geo(c) + " --chunks " + std::to_string(a + b);
-    if (b == 0) {
-      key += "_i" + sy;
-      args += " --in-cin " + sy;
-    } else {
-      const std::string srcs = a ? sa + ":" + sy + "," + sb + ":" + sc : sb + ":" + sc;
-      key += "_s" + (a ? sa + "x" + sy + "-" + sb + "x" + sc : sb + "x" + sc) + "_t" + sa + "-" + sb + "-0-0-0";
-      args += " --srcs " + srcs + " --classes " + sa + "," + sb + ",0,0,0";
-    }
-    if (pro[k]) {
-      key += "_p";
-      args += " --prologue 1";
-    } else if (S[k].grad == BackwardStage::FromDx2) {  // the identity chunks (class 1)
-      key += "_p2";
-      args += " --prologue 2";
-    }
-    if (nr) {
-      key += "_n";
-      args += " --narrow 1";
-    }
-    if (epilogue) {
-      key += "_e" + sc + (dot[k] ? "_d" + sc : "");
-      args += " --epilogue " + sc + (dot[k] ? " --epi-dot " + sc : "");
-    }
-    stream.emplace_back(key, args);
+  std::vector<std::shared_ptr<Conv3x3wPacked>> out(n_st);
+  for (size_t k = 0; k < n_st; ++k)
+    out[k] = S[k].kind == BackwardStage::Bn ? g.out(g.gs * kSumGroupRows, cw[k])
+                                            : g.out(g.conv_groups(cw[k]) * R::kGroupOutRows, cw[k]);
+  // Block ob of stage k's identity chunks' source (FromSkip, Sum: the skip
+  // stage's output; FromOutside: the outside gradient; FromDx2: the merge's).
+  std::vector<std::shared_ptr<Conv3x3wPacked>> merged(n_st);
+  auto idn_src = [&](size_t k, int64_t ob) -> std::optional<Rows> {
+    if (S[k].kind == BackwardStage::Sum || S[k].grad == BackwardStage::FromSkip) return out_block(out, size_t(S[k].skip), ob);
+    if (S[k].grad == BackwardStage::FromOutside) return rows_block(*outside_rows[k], cw[k], ob);
+    if (S[k].grad == BackwardStage::FromDx2) return Rows{{merged[k]->bo, 0}, cw[k]};
+    return std::nullopt;
   };
+  // Epi stage k block ob's mask / dot rows.
+  std::vector<std::vector<Rows>> mrows(n_st), drows(n_st);
+  for (size_t k = 0; k < n_st; ++k) {
+    if (S[k].kind != BackwardStage::Epi) continue;
+    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
+      auto m = rows_block(*mask[k], cw[k], ob);
+      if (!m) return skip("an activation input not in NPU rows");
+      mrows[k].push_back(*m);
+      if (dot[k]) {
+        auto d = rows_block(*dot[k], cw[k], ob);
+        if (!d) return skip("a BatchNorm input not in NPU rows");
+        drows[k].push_back(*d);
+      }
+    }
+  }
   // FromDx2: dY's grid and the first of its 5 streams (4 phases, the merge).
   const Grid gh(g.B, g.H / 2, g.W / 2);
   std::vector<size_t> pre_stream(n_st);
   for (size_t k = 0; k < n_st; ++k) {
-    const int64_t n = cw[k] / 64;
+    const int64_t c = cw[k], cb = Grid::bw(c);
     if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2) {
-      const int64_t c = cw[k];
       const auto ay = std::to_string(cdy[k] / 64), sy = std::to_string(cdy[k]);
       pre_stream[k] = stream.size();
       for (int ph = 0; ph < 4; ++ph) {
@@ -11054,59 +11224,85 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
                             gh.geo(c) + " --chunks " + ay + " --in-cin " + sy + " --classes " + arg_cls + " --prologue " + pm +
                                 (Grid::narrow(c) ? " --narrow 1" : ""));
       }
-      stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + std::to_string(n) + "_y" +
+      stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + std::to_string(c / 64) + "_y" +
                               std::to_string(g.H),
                           "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " +
-                              std::to_string(n) + " --merge " + std::to_string(g.H));
+                              std::to_string(c / 64) + " --merge " + std::to_string(g.H));
     }
-    first_stream[k] = stream.size();
-    if (S[k].kind == BackwardStage::Sum) {
-      dx_stream(k, cdy[k] / 64, n, false);
-      continue;
+    for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
+      sk[k].push_back(stream.size());
+      if (S[k].kind == BackwardStage::Bn) {
+        const auto sn = std::to_string(cb / 64);
+        stream.emplace_back("g1_w18_c" + sn + "_kb" + sn, "--groups 1 --wp 18 --chunks " + sn + " --coef " + sn + " --coef-bwd 1");
+        stream.emplace_back(g.sum_key(cb), g.sum_args(cb));
+        continue;
+      }
+      // Sources: the dz stage's blocks (dense), the identity source.
+      const bool dense = S[k].kind == BackwardStage::Sum || S[k].grad == BackwardStage::FromDx ||
+                         S[k].grad == BackwardStage::FromSkip;
+      std::vector<std::pair<int64_t, int64_t>> srcs;  // (chunks, row stride)
+      int64_t a = 0, b = 0;
+      if (dense) {
+        const int64_t cy = cdy[k], nby = Grid::blocks(cy);
+        for (int64_t i = 0; i < nby; ++i) srcs.emplace_back(Grid::bw(cy) / 64, Grid::bw(cy));
+        a = cy / 64;
+      }
+      if (S[k].kind == BackwardStage::Sum || S[k].grad != BackwardStage::FromDx) {  // identity chunks (idn_src)
+        const int64_t rs = S[k].grad == BackwardStage::FromDx2 ? c
+                         : S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromOutside
+                             ? (outside_rows[k]->row_stride == c ? c : 128)
+                             : cb;
+        srcs.emplace_back(cb / 64, rs);
+        b = cb / 64;
+      }
+      std::string key = g.tag(c) + "_c" + std::to_string(a + b), args = g.geo(c) + " --chunks " + std::to_string(a + b);
+      if (srcs.size() == 1 && b == 0) {
+        key += "_i" + std::to_string(srcs[0].second);
+        args += " --in-cin " + std::to_string(srcs[0].second);
+      } else {
+        std::string ks, as;
+        for (size_t j = 0; j < srcs.size(); ++j) {
+          ks += (j ? "-" : "") + std::to_string(srcs[j].first) + "x" + std::to_string(srcs[j].second);
+          as += (j ? "," : "") + std::to_string(srcs[j].first) + ":" + std::to_string(srcs[j].second);
+        }
+        key += "_s" + ks + (b ? "_t" + std::to_string(a) + "-" + std::to_string(b) + "-0-0-0" : "");
+        args += " --srcs " + as + (b ? " --classes " + std::to_string(a) + "," + std::to_string(b) + ",0,0,0" : "");
+      }
+      if (pro[k]) {
+        key += "_p";
+        args += " --prologue 1";
+      } else if (S[k].grad == BackwardStage::FromDx2) {  // the identity chunks (class 1)
+        key += "_p2";
+        args += " --prologue 2";
+      }
+      if (Grid::narrow(c)) {
+        key += "_n";
+        args += " --narrow 1";
+      }
+      if (S[k].kind == BackwardStage::Epi) {
+        const auto me = std::to_string(mrows[k][size_t(ob)].rs);
+        const auto de = dot[k] ? std::to_string(drows[k][size_t(ob)].rs) : std::string();
+        key += "_e" + me + (dot[k] ? "_d" + de : "");
+        args += " --epilogue " + me + (dot[k] ? " --epi-dot " + de : "");
+      }
+      stream.emplace_back(key, args);
     }
-    if (S[k].kind == BackwardStage::Bn) {
-      const auto sn = std::to_string(n);
-      stream.emplace_back("g1_w18_c" + sn + "_kb" + sn, "--groups 1 --wp 18 --chunks " + sn + " --coef " + sn + " --coef-bwd 1");
-      stream.emplace_back(g.sum_key(cw[k]), g.sum_args(cw[k]));
-      continue;
-    }
-    if (S[k].grad == BackwardStage::FromDx) dx_stream(k, cdy[k] / 64, 0, true);
-    else if (S[k].grad == BackwardStage::FromSkip) dx_stream(k, cdy[k] / 64, n, true);
-    else dx_stream(k, 0, n, true);
   }
   const char* why = nullptr;
   auto* prog = ready_program(rt, c.program, stream, &why);
   if (!prog) return skip(why);
 
-  // Outside gradients: their rows (NPU rows, or host rows of a plain tensor).
-  std::vector<Target> outside(n_st, Target{nullptr, 0});
-  for (size_t k = 0; k < n_st; ++k) {
-    if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromOutside) continue;
-    const auto& gt = *tensor_arg(node(k), 0);
-    if (auto r = rows_of(gt)) {
-      auto at = g.npu_rows(*r, cw[k]);
-      if (!at || virtual_value_of(gt)->segments.size()) return skip("an outside gradient the stages cannot read");
-      outside[k] = *at;
-      host.keep.push_back(r);
-    } else if (!virtual_value_of(gt)) {
-      outside[k] = host.rows(gt, g);
-    } else {
-      return skip("a lazy outside gradient");  // TODO: segments (the per-op path materializes them)
-    }
-  }
-
   std::optional<ScopedMappedCpu> phase(std::in_place, "npu_chain.bwd_buffers_weights");
   auto scratch = acquire_npu_out(kScratchBytes);
-  std::vector<std::shared_ptr<Conv3x3wPacked>> out(n_st), sums(n_st), bbuf(n_st), param(n_st);
+  std::vector<std::vector<std::shared_ptr<Conv3x3wPacked>>> sums(n_st), bbuf(n_st), param(n_st);
+  auto sync = [](const std::shared_ptr<Conv3x3wPacked>& bb) {
+    TORCH_CHECK(shim_bo_sync_to_device(bb->bo) == 0, "failed to sync conv chain parameters: ", shim_last_error());
+  };
   for (size_t k = 0; k < n_st; ++k) {
     auto& n = node(k);
-    const int64_t c = cw[k], nc = c / 64;
+    const int64_t c = cw[k], cb = Grid::bw(c), nc = cb / 64;
     if (S[k].kind != BackwardStage::Bn) {
       const bool epilogue = S[k].kind == BackwardStage::Epi;
-      out[k] = g.out(g.conv_groups(c) * R::kGroupOutRows, c);
-      if (epilogue) sums[k] = acquire_npu_out(kSumBytes);
-      // B: the dX weights (dense chunks), the identity centre taps (skip /
-      // outside gradient chunks), the epilogue object.
       const int64_t ay = cdy[k] / 64;
       const bool idn_only = S[k].grad == BackwardStage::FromOutside || S[k].grad == BackwardStage::FromDx2;
       const size_t dense = epilogue && idn_only ? 0
@@ -11114,46 +11310,52 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       // FromDx2: per identity chunk its prologue object first.
       const size_t idn_pro = S[k].grad == BackwardStage::FromDx2 ? static_cast<size_t>(nc) : 0;
       const size_t idn = epilogue && S[k].grad == BackwardStage::FromDx ? 0 : static_cast<size_t>(nc);
-      bbuf[k] = acquire_packed((dense + idn + idn_pro + (epilogue ? 1 : 0)) * kObj);
-      auto* b = static_cast<uint8_t*>(bbuf[k]->ptr);
+      std::vector<uint8_t> wpk;
+      at::Tensor w;
       if (dense) {
         const auto& weight = *tensor_arg(*order[S[k].conv], 2);
         ensure_host_current(weight);
-        const auto w = cpu_alias(weight).contiguous();
-        if (!pro[k]) {
-          xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), b, int(cdy[k]), int(c),
-                                              int(ay), 0);
-        } else {
-          // Per chunk: the identity prologue object, then its 9 taps.
-          std::vector<uint8_t> wpk(static_cast<size_t>(9 * ay) * kObj);
+        w = cpu_alias(weight).contiguous();
+        wpk.resize(static_cast<size_t>(9 * ay) * kObj);
+      }
+      for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
+        if (epilogue) sums[k].push_back(acquire_npu_out(kSumBytes));
+        // B: the dX weights of output block ob (dense chunks), the identity
+        // centre taps (skip / outside gradient chunks), the epilogue object.
+        auto bb = acquire_packed((dense + idn + idn_pro + (epilogue ? 1 : 0)) * kObj);
+        auto* b = static_cast<uint8_t*>(bb->ptr);
+        if (dense) {
           xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy[k]),
-                                              int(c), int(ay), 0);
-          for (int64_t ch = 0; ch < ay; ++ch) {
-            write_prologue_object(b + static_cast<size_t>(ch * 10) * kObj, nullptr, ch * R::kKStep, cdy[k], g.wp, g.H,
-                                  g.m_total, 0);
-            std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
-                        9 * kObj);
+                                              int(c), int(ay), int(ob));
+          if (!pro[k]) {
+            std::memcpy(b, wpk.data(), dense * kObj);
+          } else {
+            // Per chunk: the identity prologue object, then its 9 taps.
+            for (int64_t ch = 0; ch < ay; ++ch) {
+              write_prologue_object(b + static_cast<size_t>(ch * 10) * kObj, nullptr, ch * R::kKStep, cdy[k], g.wp, g.H,
+                                    g.m_total, 0);
+              std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
+                          9 * kObj);
+            }
           }
         }
-      }
-      if (idn_pro) {
-        for (int64_t ch = 0; ch < nc; ++ch) {
-          write_prologue_object(b + static_cast<size_t>(2 * ch) * kObj, nullptr, ch * R::kKStep, c, g.wp, g.H, g.m_total, 0);
-          std::memcpy(b + static_cast<size_t>(2 * ch + 1) * kObj, identity_objects(c).data() + static_cast<size_t>(ch) * kObj,
-                      kObj);
+        if (idn_pro) {
+          for (int64_t ch = 0; ch < nc; ++ch) {
+            write_prologue_object(b + static_cast<size_t>(2 * ch) * kObj, nullptr, ch * R::kKStep, c, g.wp, g.H, g.m_total, 0);
+            std::memcpy(b + static_cast<size_t>(2 * ch + 1) * kObj,
+                        identity_objects(cb).data() + static_cast<size_t>(ch) * kObj, kObj);
+          }
+        } else if (idn) {
+          std::memcpy(b + dense * kObj, identity_objects(cb).data(), idn * kObj);
         }
-      } else if (idn) {
-        std::memcpy(b + dense * kObj, identity_objects(c).data(), idn * kObj);
+        if (epilogue) write_epilogue_object(b + (dense + idn + idn_pro) * kObj, epi[k], g, c, ob * 128);
+        bbuf[k].push_back(bb);
+        sync(bb);
       }
-      if (epilogue) write_epilogue_object(b + (dense + idn + idn_pro) * kObj, epi[k], g, c);
     } else {
-      out[k] = g.out(g.gs * kSumGroupRows, c);
-      // The coef parameter object, backward: float gamma at 0, chunk c's
-      // saved mean[64], invstd[64] at 1024 + 512 c, {1/count, eps} at 2048,
-      // backward = 1 at 2056, the sum's prologue header at 3072.
-      param[k] = acquire_packed(kObj);
-      auto* p = static_cast<uint8_t*>(param[k]->ptr);
-      std::memset(p, 0, kObj);
+      // Per block the coef parameter object, backward: float gamma at 0,
+      // chunk c's saved mean[64], invstd[64] at 1024 + 512 c, {1/count, eps}
+      // at 2048, backward = 1 at 2056, the sum's prologue header at 3072.
       auto host_f = [&](size_t i) {
         const auto& t = *tensor_arg(n, i);
         ensure_host_current(t);
@@ -11167,24 +11369,30 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         mean = ex->coef_mean.data();
         invstd = ex->coef_invstd.data();
       }
-      std::memcpy(p, gamma.const_data_ptr<float>(), static_cast<size_t>(c) * sizeof(float));
-      for (int64_t ch = 0; ch < nc; ++ch) {
-        std::memcpy(p + 1024 + 512 * ch, mean + ch * 64, 64 * sizeof(float));
-        std::memcpy(p + 1024 + 512 * ch + 256, invstd + ch * 64, 64 * sizeof(float));
+      for (int64_t ib = 0; ib < Grid::blocks(c); ++ib) {
+        auto pp = acquire_packed(kObj);
+        auto* p = static_cast<uint8_t*>(pp->ptr);
+        std::memset(p, 0, kObj);
+        const int64_t c0 = ib * cb;
+        std::memcpy(p, gamma.const_data_ptr<float>() + c0, static_cast<size_t>(cb) * sizeof(float));
+        for (int64_t ch = 0; ch < nc; ++ch) {
+          std::memcpy(p + 1024 + 512 * ch, mean + c0 + ch * 64, 64 * sizeof(float));
+          std::memcpy(p + 1024 + 512 * ch + 256, invstd + c0 + ch * 64, 64 * sizeof(float));
+        }
+        const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[8].toDouble())};
+        std::memcpy(p + 2048, hdr_f, sizeof hdr_f);
+        const int32_t backward = 1;
+        std::memcpy(p + 2056, &backward, sizeof backward);
+        std::vector<uint8_t> o(kObj);
+        write_prologue_object(o.data(), nullptr, 0, cb, g.wp, g.H, g.m_total, 0);
+        std::memcpy(p + 3072, o.data() + 3072, 32);
+        param[k].push_back(pp);
+        sync(pp);
+        // The sum's B: chunk c's objects of g and of z at 2 c, 2 c + 1 (the
+        // coef writes them, and dgamma, dbeta in the second's tail).
+        bbuf[k].push_back(acquire_npu_out(static_cast<size_t>(2 * nc) * kObj));
       }
-      const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[8].toDouble())};
-      std::memcpy(p + 2048, hdr_f, sizeof hdr_f);
-      const int32_t backward = 1;
-      std::memcpy(p + 2056, &backward, sizeof backward);
-      std::vector<uint8_t> o(kObj);
-      write_prologue_object(o.data(), nullptr, 0, c, g.wp, g.H, g.m_total, 0);
-      std::memcpy(p + 3072, o.data() + 3072, 32);
-      // The sum's B: chunk c's objects of g and of z at 2 c, 2 c + 1 (the coef
-      // writes them, and dgamma, dbeta in the second's tail).
-      bbuf[k] = acquire_npu_out(static_cast<size_t>(2 * nc) * kObj);
     }
-    for (auto* bb : {S[k].kind != BackwardStage::Bn ? bbuf[k].get() : nullptr, param[k].get()})
-      if (bb) TORCH_CHECK(shim_bo_sync_to_device(bb->bo) == 0, "failed to sync conv chain parameters: ", shim_last_error());
   }
 
   // FromDx2: dY (with its lazy BatchNorm / activation, if any, in the phase
@@ -11193,15 +11401,14 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   struct PhaseDx {
     Target dy{nullptr, 0};
     std::array<std::shared_ptr<Conv3x3wPacked>, 4> b, out;
-    std::shared_ptr<Conv3x3wPacked> merged;
   };
   std::vector<PhaseDx> pdx(n_st);
   for (size_t k = 0; k < n_st; ++k) {
     if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromDx2) continue;
     const int64_t c = cw[k], O = cdy[k], ay = O / 64;
     auto dy = outside_source(*tensor_arg(*order[S[k].conv], 0), gh, O, host, host.keep);
-    if (!dy) return skip("a stride-2 dY the phase convs cannot read");
-    pdx[k].dy = dy->at;
+    if (!dy || dy->at.size() != 1) return skip("a stride-2 dY the phase convs cannot read");
+    pdx[k].dy = dy->at[0];
     const auto& weight = *tensor_arg(*order[S[k].conv], 2);
     ensure_host_current(weight);
     const auto w = cpu_alias(weight).contiguous();
@@ -11234,19 +11441,17 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         write_prologue_object(o, dy->seg ? &*dy->seg : nullptr, ch * R::kKStep, O, gh.wp, gh.H, gh.m_total, 0);
         std::memcpy(o + kObj, wpk.data() + static_cast<size_t>(ch) * nt * kObj, nt * kObj);
       }
-      TORCH_CHECK(shim_bo_sync_to_device(pdx[k].b[ph]->bo) == 0, "failed to sync stride-2 dX weights: ", shim_last_error());
+      sync(pdx[k].b[ph]);
       // Output rows from offset 0 (row r = dY grid pixel r + wp + 1): only the
       // merge reads them.
       pdx[k].out[ph] = acquire_npu_out(static_cast<size_t>(gh.conv_groups(c) * R::kGroupOutRows * c * 2));
     }
-    pdx[k].merged = g.out(g.conv_groups(c) * R::kGroupOutRows, c);
-    outside[k] = {pdx[k].merged->bo, 0};
+    merged[k] = g.out(g.conv_groups(c) * R::kGroupOutRows, c);
   }
 
   std::vector<Targets> targets(stream.size());
-  auto rows_at = [&](const XdnaConvRows& r, size_t k) { return *g.npu_rows(r, cw[k]); };
   for (size_t k = 0; k < n_st; ++k) {
-    if (!pdx[k].merged) continue;
+    if (!merged[k]) continue;
     const size_t s0 = pre_stream[k];
     for (int ph = 0; ph < 4; ++ph) {
       targets[s0 + ph][0] = {pdx[k].dy};
@@ -11254,37 +11459,37 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       targets[s0 + ph][2] = {{pdx[k].out[ph]->bo, 0}};
     }
     for (int ph = 0; ph < 4; ++ph) targets[s0 + 4][0].push_back({pdx[k].out[ph]->bo, 0});
-    targets[s0 + 4][2] = {{pdx[k].merged->bo, g.margin(cw[k])}};
+    targets[s0 + 4][2] = {{merged[k]->bo, g.margin(cw[k])}};
   }
   for (size_t k = 0; k < n_st; ++k) {
-    const size_t s = first_stream[k];
-    if (S[k].kind == BackwardStage::Bn) {
-      const size_t e = size_t(S[k].src);
-      const auto z = rows_of(*tensor_arg(node(k), 1));
-      targets[s][0] = {{sums[e]->bo, 0}};
-      targets[s][1] = {{param[k]->bo, 0}};
-      targets[s][2] = {{bbuf[k]->bo, 0}};
-      targets[s][3] = {{scratch->bo, 0}};
-      targets[s + 1][0] = {{out[e]->bo, 0}, rows_at(*z, k)};
-      targets[s + 1][1] = {{bbuf[k]->bo, 0}};
-      targets[s + 1][2] = {{out[k]->bo, g.margin(cw[k])}};
-      continue;
+    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
+      const size_t s = sk[k][size_t(ob)];
+      if (S[k].kind == BackwardStage::Bn) {
+        const size_t e = size_t(S[k].src);
+        const auto z = rows_block(*rows_of(*tensor_arg(node(k), 1)), cw[k], ob);
+        if (!z || z->rs != Grid::bw(cw[k])) return skip("a BatchNorm input of wide rows");  // TODO: a sum source of rs rows
+        targets[s][0] = {{sums[e][size_t(ob)]->bo, 0}};
+        targets[s][1] = {{param[k][size_t(ob)]->bo, 0}};
+        targets[s][2] = {{bbuf[k][size_t(ob)]->bo, 0}};
+        targets[s][3] = {{scratch->bo, 0}};
+        targets[s + 1][0] = {out_block(out, e, ob).at, z->at};
+        targets[s + 1][1] = {{bbuf[k][size_t(ob)]->bo, 0}};
+        targets[s + 1][2] = {g.block(out[k], cw[k], ob, true)};
+        continue;
+      }
+      auto& t = targets[s];
+      const bool dense = S[k].kind == BackwardStage::Sum || S[k].grad == BackwardStage::FromDx ||
+                         S[k].grad == BackwardStage::FromSkip;
+      if (dense)
+        for (int64_t i = 0; i < Grid::blocks(cdy[k]); ++i) t[0].push_back(out_block(out, size_t(S[k].dz), i).at);
+      if (auto is = idn_src(k, ob)) t[0].push_back(is->at);
+      t[1] = {{bbuf[k][size_t(ob)]->bo, 0}};
+      t[2] = {g.block(out[k], cw[k], ob, true)};
+      if (S[k].kind == BackwardStage::Sum) continue;
+      t[3] = {mrows[k][size_t(ob)].at};
+      if (dot[k]) t[3].push_back(drows[k][size_t(ob)].at);
+      t[4] = {{sums[k][size_t(ob)]->bo, 0}};
     }
-    auto& t = targets[s];
-    if (S[k].kind == BackwardStage::Sum) {
-      t[0] = {{out[size_t(S[k].dz)]->bo, 0}, {out[size_t(S[k].skip)]->bo, 0}};
-      t[1] = {{bbuf[k]->bo, 0}};
-      t[2] = {{out[k]->bo, g.margin(cw[k])}};
-      continue;
-    }
-    if (S[k].grad == BackwardStage::FromDx) t[0] = {{out[size_t(S[k].dz)]->bo, 0}};
-    else if (S[k].grad == BackwardStage::FromSkip) t[0] = {{out[size_t(S[k].dz)]->bo, 0}, {out[size_t(S[k].skip)]->bo, 0}};
-    else t[0] = {outside[k]};
-    t[1] = {{bbuf[k]->bo, 0}};
-    t[2] = {{out[k]->bo, g.margin(cw[k])}};
-    t[3] = {rows_at(*mask[k], k)};
-    if (dot[k]) t[3].push_back(rows_at(*dot[k], k));
-    t[4] = {{sums[k]->bo, 0}};
   }
   phase.reset();
   submit(*prog, stream, targets, scratch->bo, "npu_chain.bwd");
@@ -11311,7 +11516,12 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       // Sums of g and of g times the BatchNorm input, for a per-op
       // BatchNorm backward (as act_backward_by_epilogue gives them).
       auto st = std::make_shared<XdnaChannelStats>();
-      read_sums(*sums[k], cw[k], st->grad_sum, st->grad_dot);
+      for (const auto& sb : sums[k]) {
+        std::vector<double> a, b2;
+        read_sums(*sb, Grid::bw(cw[k]), a, b2);
+        st->grad_sum.insert(st->grad_sum.end(), a.begin(), a.end());
+        st->grad_dot.insert(st->grad_dot.end(), b2.begin(), b2.end());
+      }
       st->grad_source = (dot[k] ? dot[k] : mask[k])->base;
       st->count = double(g.B * g.H * g.W);
       attach_channel_stats(r, std::move(st));
@@ -11320,19 +11530,23 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       finish_node(n, std::move(res));
       continue;
     }
-    TORCH_CHECK(shim_bo_sync_from_device(bbuf[k]->bo) == 0, "failed to sync conv chain sums: ", shim_last_error());
-    // dgamma[64], dbeta[64] of chunk c at 4096, 4352 of object 2 c + 1.
-    float dg[128], db[128];
-    const auto* bs = static_cast<const uint8_t*>(bbuf[k]->ptr);
-    for (size_t ch = 0; ch < size_t(cw[k] / 64); ++ch) {
-      std::memcpy(dg + 64 * ch, bs + (2 * ch + 1) * kObj + 4096, 64 * sizeof(float));
-      std::memcpy(db + 64 * ch, bs + (2 * ch + 1) * kObj + 4352, 64 * sizeof(float));
+    // dgamma[64], dbeta[64] of chunk c at 4096, 4352 of object 2 c + 1 of
+    // each block's sum B.
+    std::vector<float> dg(size_t(cw[k])), db(size_t(cw[k]));
+    for (size_t ib = 0; ib < bbuf[k].size(); ++ib) {
+      TORCH_CHECK(shim_bo_sync_from_device(bbuf[k][ib]->bo) == 0, "failed to sync conv chain sums: ", shim_last_error());
+      const auto* bs = static_cast<const uint8_t*>(bbuf[k][ib]->ptr);
+      for (size_t ch = 0; ch < size_t(Grid::bw(cw[k]) / 64); ++ch) {
+        const size_t at = ib * size_t(Grid::bw(cw[k])) + 64 * ch;
+        std::memcpy(dg.data() + at, bs + (2 * ch + 1) * kObj + 4096, 64 * sizeof(float));
+        std::memcpy(db.data() + at, bs + (2 * ch + 1) * kObj + 4352, 64 * sizeof(float));
+      }
     }
     std::vector<at::Tensor> res(3);
     res[0] = std::move(r);
     const auto mask_out = n.inputs[9].toBoolList();
-    if (mask_out.get(1) && n.outputs.size() > 1) res[1] = host_result(n.out_meta[1], dg);
-    if (mask_out.get(2) && n.outputs.size() > 2) res[2] = host_result(n.out_meta[2], db);
+    if (mask_out.get(1) && n.outputs.size() > 1) res[1] = host_result(n.out_meta[1], dg.data());
+    if (mask_out.get(2) && n.outputs.size() > 2) res[2] = host_result(n.out_meta[2], db.data());
     finish_node(n, std::move(res));
   }
   g_chain_runs.fetch_add(1, std::memory_order_relaxed);

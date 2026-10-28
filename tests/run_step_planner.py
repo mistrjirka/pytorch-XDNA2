@@ -131,6 +131,28 @@ dx = [where for _, op, where in plan["placement"] if op == "aten::convolution_ba
 check("stride 2: dX inside the backward", grads.count("dx2") == 1 and sum(w.startswith("dX in") for w in dx) == 5,
       f"{grads} {dx}")
 
+# C > 128: stages on 128-channel blocks, still one forward and one backward
+# submission.
+w256 = nn.Sequential(nn.Conv2d(128, 256, 3, padding=1, bias=False), Block(256)).to("xdna", torch.bfloat16)
+w256opt = torch.optim.Adam(w256.parameters(), lr=1e-3)
+
+
+def w256step():
+    w256opt.zero_grad(set_to_none=True)
+    loss = w256(x).float().square().mean()
+    loss.backward()
+    w256opt.step()
+    return loss.item()
+
+
+w256step()
+with xdna_train.lazy_graph_capture() as nodes:
+    w256step()
+subs = _C.plan_step_graph(nodes)["submissions"]
+kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
+check("256 channels: one forward, one backward submission",
+      kinds == [["conv"] + fwd[1:8], ["epi", "bnb", "epi", "bnb", "sum"]], str(kinds))
+
 # Without BatchNorm a forward submission needs no stats / coef fragment: it
 # runs on the base program, the per-op convs' own (no program switch).
 plain = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1, bias=False), nn.LeakyReLU(0.2),

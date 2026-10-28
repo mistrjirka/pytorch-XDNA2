@@ -863,10 +863,11 @@ def conv3x3w(
     # Multi-source: a group's chunks are one chained task (ChainFill), so the
     # groups stay in flight (B16 64x64 256->128, 3 sources: 3.6 ms, the same
     # as one source; a task per source overflowed the queue at 1 slot, 5.1).
-    # But each chunk takes one of a shim tile's 16 BDs: a narrow iteration
-    # chains 2 groups, so 4 chunks fit one slot only (cout 64, 3 sources:
-    # 3.19 vs 2.97 ms single source); 3 chunks in 2 slots exhausted the BDs.
-    if srcs and narrow and 2 * 2 * chunks > 8:
+    # But each chunk takes one of a shim tile's 16 BDs (a narrow iteration
+    # chains 2 groups: 2 per chunk), so at most 4 per slot keep 2 slots
+    # (cout 64, 3 sources: 3.19 vs 2.97 ms single source); 3 narrow chunks or
+    # 8 wide ones (C 512 as 4 blocks) in 2 slots exhausted the BDs.
+    if srcs and 2 * (2 if narrow else 1) * chunks > 8:
         slots_n = 1
     if epi_dot:
         slots_n = 1
