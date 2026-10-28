@@ -580,6 +580,15 @@ __attribute__((noinline)) static void vop(uint32_t *__restrict d, const uint32_t
 __attribute__((noinline)) static void vfill(uint32_t *__restrict d, float v) {
   stf(d, aie::broadcast<float, 16>(v));
 }
+// d = x rounded to bf16 (nearest even, as put_obj writes a scale), as float
+// bits: integer ops only.  A shift computed with the rounded scale makes
+// scale * v + shift remove the mean exactly; with the float scale the
+// prologue would leave (bf16(scale) - scale) * mean in every element, a
+// per-channel offset growing with |mean| (BatchNorm backward: dz biased,
+// visible in the gradients of the layers before it).
+__attribute__((noinline)) static void vround(uint32_t *__restrict d, const uint32_t *__restrict x) {
+  NOUNROLL for (int l = 0; l < 16; ++l) d[l] = (x[l] + 0x7FFFu + ((x[l] >> 16) & 1u)) & 0xFFFF0000u;
+}
 // d = 1 / sqrt(x): bit-trick guess, 4 Newton steps.
 __attribute__((noinline)) static void vrsqrt(uint32_t *__restrict d, const uint32_t *__restrict x) {
   alignas(64) uint32_t y[16], hx[16], t[16], c[16];
@@ -612,6 +621,7 @@ __attribute__((noinline)) static void bn_forward(uint32_t (*__restrict io)[16], 
   vop(io[9], io[9], io[10], kAdd);
   vrsqrt(io[7], io[9]);             // invstd
   vop(io[9], io[2], io[7], kMul);   // scale
+  vround(io[9], io[9]);
   vop(io[10], io[6], io[9], kMul);
   vop(io[3], io[3], io[10], kSub);  // shift = beta - mean scale
   copy16(io[2], io[9]);
@@ -631,6 +641,8 @@ __attribute__((noinline)) static void bn_backward(uint32_t (*__restrict io)[16],
   vop(io[8], io[3], io[0], kMul);
   vop(io[8], io[1], io[8], kSub);
   vop(io[6], io[4], io[8], kMul);    // dgamma = invstd (sum(g x) - mean sum(g))
+  vround(io[9], io[9]);
+  vround(io[11], io[11]);
   vop(io[8], io[9], io[10], kMul);   // A mean(g)
   vfill(io[10], 0.f);
   vop(io[5], io[11], io[3], kMul);   // -Bx mean
