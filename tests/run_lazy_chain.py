@@ -6,8 +6,10 @@ runs as ONE NPU submission on the forward
 program, and its backward (activation backward as dX epilogues, BatchNorm
 backward as coef + sum stages, the skip gradient as an identity tap) as ONE
 on the backward program.  Mixed widths: stem 128 -> 64, a 64-channel block
-(narrow rows), a 64 -> 128 transition conv, a 128-channel block; conv
-bias (before a BatchNorm and on the transition) as a ones chunk.  Checked against the graph off (every op on its own) in a child
+(narrow rows), a 64 -> 128 stride-2 transition conv (forward: phase run +
+direct 4 cin input; backward: phase dX convs + merge + identity epilogue), a
+128-channel block on the half grid; conv bias (before a BatchNorm and on the
+stem) as a ones chunk.  Checked against the graph off (every op on its own) in a child
 process and against an FP32 CPU reference: the chain is not bit-equal (its
 BatchNorm coefficients are fp32, eager rounds mean and variance to bf16), so
 it must be as close to FP32 as the graph-off path.  Weights stay frozen (lr
@@ -57,8 +59,8 @@ class Block(nn.Module):
 
 def model():
     torch.manual_seed(0)
-    net = nn.Sequential(nn.Conv2d(128, 64, 3, padding=1, bias=False), Block(64, bias=True),
-                        nn.Conv2d(64, 128, 3, padding=1, bias=True), Block(128, relu=True)).bfloat16()
+    net = nn.Sequential(nn.Conv2d(128, 64, 3, padding=1, bias=True), Block(64, bias=True),
+                        nn.Conv2d(64, 128, 3, stride=2, padding=1, bias=False), Block(128, relu=True)).bfloat16()
     for m in net.modules():  # away from the init (gamma 1, beta 0)
         if isinstance(m, nn.BatchNorm2d):
             m.weight.data = (torch.randn(m.num_features) * 0.3 + 1).bfloat16()

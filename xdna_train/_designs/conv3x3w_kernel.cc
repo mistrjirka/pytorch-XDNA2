@@ -163,7 +163,7 @@ void matmul_window(const bfloat16 *__restrict pWin,
 // follows from the dispatch's first grid row (row0: a conv split into pieces
 // runs each as its own dispatch over the same stream), the core's first row
 // (rtp[RTP_CORE]) and the group number, which `state` counts (state[0]
-// group, state[1] chunk within the group).
+// group, state[1] prologue window within the group: rtp[RTP_PWIN] each).
 #ifdef PROLOGUE_BEGIN
 void prologue_begin(int32_t *__restrict state) {
   state[0] = 0;
@@ -183,7 +183,7 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
   const float *__restrict shb = reinterpret_cast<const float *>(base + 1024);
   const int32_t *__restrict hdr = reinterpret_cast<const int32_t *>(base + 3072);
   const int32_t group = state[0];
-  if (++state[1] == rtp[1]) {
+  if (++state[1] == rtp[RTP_PWIN]) {
     state[1] = 0;
     state[0] = group + 1;
   }

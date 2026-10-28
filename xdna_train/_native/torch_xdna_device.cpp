@@ -9287,13 +9287,13 @@ struct Node {
 using Graph = std::vector<Node>;
 
 enum class Kind { Conv, Bn, Act, Add, Epi, BnB, Sum };
-enum class Grad { FromDx, FromSkip, FromOutside };
+enum class Grad { FromDx, FromSkip, FromOutside, FromDx2 };
 struct Stage {
   Kind kind = Kind::Conv;
   int node = 0;
   int src = -1, src2 = -1;           // forward links; BnB: its Epi
   Grad grad = Grad::FromOutside;     // Epi
-  int conv = -1, add = -1;           // Epi FromDx / FromSkip, Sum: the conv backward / add node
+  int conv = -1, add = -1;           // Epi FromDx / FromSkip / FromDx2, Sum: the conv backward / add node
   int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
   int consumer = -1;                 // Epi: the BnB stage reading it
   int sub = -1;
@@ -9376,6 +9376,19 @@ std::string conv_reason(const Node& n) {
   return "";
 }
 bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2); }
+// A 3x3 stride-2 conv backward whose dX the chain computes (FromDx2: 4 phase
+// convs on dY's grid, the merge, an identity conv with the epilogue).  The
+// merge moves each phase in MERGE_OBJ (256) element objects.
+bool conv_bwd_s2_ok(const Node& n) {
+  if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
+  const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
+  return grid_ok(g) && grid_ok(x) && g->sizes.size() == 4 && x->sizes.size() == 4 && x->sizes[0] == g->sizes[0] &&
+         x->sizes[2] == 2 * g->sizes[2] && x->sizes[3] == 2 * g->sizes[3] && w && w->sizes.size() == 4 &&
+         w->sizes[0] == g->sizes[1] && w->sizes[1] == x->sizes[1] && w->sizes[2] == 3 && w->sizes[3] == 3 &&
+         w->dtype == "BFloat16" && ints_are(n.args[3], 2) && ints_are(n.args[4], 1) && ints_are(n.args[5], 1) &&
+         num(n.args[6]) == 0 && num(n.args[8]) == 1 && n.args[9].kind == Value::Bools && !n.args[9].bools.empty() &&
+         n.args[9].bools[0] && g->sizes[0] * g->sizes[2] * g->sizes[3] * x->sizes[1] % 256 == 0;
+}
 bool conv_bwd_ok(const Node& n) {
   if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
   const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
@@ -9480,6 +9493,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         r.push_back({st.node, T(n, 1)});
         if (st.grad == Grad::FromOutside) r.push_back({st.node, T(n, 0)});
         else r.push_back({st.conv, T(g[size_t(st.conv)], 2)});
+        if (st.grad == Grad::FromDx2) r.push_back({st.conv, T(g[size_t(st.conv)], 0)});  // dY: from outside
         break;
       case Kind::BnB:
         for (size_t a : {1, 2, 5, 6}) r.push_back({st.node, T(n, a)});
@@ -9506,9 +9520,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         if (*l >= 0 && p.stages[size_t(*l)].sub != k) *l = -1;
       return e;
     };
+    // A FromDx2 stage replaces its conv backward node's dX: the submission
+    // must run before that node (which would read and release its inputs).
+    const int start = st.kind == Kind::Epi && st.grad == Grad::FromDx2 ? std::min(st.node, st.conv) : st.node;
     auto can_join = [&](int k) {
       const auto& sub = p.subs[size_t(k)];
       if (program_for(sub.needs | needs).empty()) return false;  // code memory: case A
+      if (sub.start > start) return false;
       for (int l : must_local)
         if (l < 0 || p.stages[size_t(l)].sub != k) return false;
       const Stage e = local_to(k);
@@ -9549,7 +9567,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         if (r && r->producer < 0 && r->pending) return -1;
       }
       k = int(p.subs.size());
-      p.subs.push_back({family, grid, 0, st.node, {}});
+      p.subs.push_back({family, grid, 0, start, {}});
       open[key] = k;
     }
     st = local_to(k);
@@ -9677,6 +9695,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         } else if (pg >= 0 && skip_add(pg, st)) {
           st.grad = Grad::FromSkip;
           local = {st.dz, st.skip};
+        } else if (dx_of_pg && conv_bwd_s2_ok(g[size_t(pg)])) {
+          // TODO(step 5): a stride-2 dX into a skip sum (resnet's downsample
+          // block: conv1 s2 + the 1x1 s2 shortcut).
+          st.grad = Grad::FromDx2;
+          st.conv = pg;
         }
         const int s = place(st, "bwd", grid_of(*gt), local, kEpilogue);
         if (s < 0 && !local.empty()) {
@@ -9730,7 +9753,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       }
     } else if (n.op == "aten::convolution_backward_overrideable.") {
       // Fused ones get "dX in #k" below; the rest run per op (NPU or CPU).
-      why = conv_bwd_ok(n) ? "conv backward: dX not part of a submission" : "conv backward: outside the stage set";
+      why = conv_bwd_ok(n) || conv_bwd_s2_ok(n) ? "conv backward: dX not part of a submission"
+                                                 : "conv backward: outside the stage set";
     } else {
       auto dot = n.op.find("::");
       why = "no engine (" + n.op.substr(dot == std::string::npos ? 0 : dot + 2) + ")";
@@ -9976,7 +10000,9 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     for (int k : s.stages) {
       const auto& x = p.stages[size_t(k)];
       std::string d = std::string(kinds[int(x.kind)]) + "#" + std::to_string(g[size_t(x.node)].seq);
-      if (x.kind == Kind::Epi) d += x.grad == Grad::FromDx ? "/dx" : x.grad == Grad::FromSkip ? "/skip" : "/out";
+      if (x.kind == Kind::Epi) {
+        d += x.grad == Grad::FromDx ? "/dx" : x.grad == Grad::FromSkip ? "/skip" : x.grad == Grad::FromDx2 ? "/dx2" : "/out";
+      }
       st.append(d);
     }
     py::dict o;
@@ -10860,6 +10886,13 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
 //                result (a residual skip): the dX with the skip added by an
 //                identity centre tap;
 //   FromOutside: any other gradient (the loss): an identity conv.
+//   FromDx2:     its gradient is a stride-2 conv backward's dX, its dY from
+//                outside (dY's grid is half this one): 4 phase convs on dY's
+//                grid (tap classes 1-4, the identity prologue zeroes dY's
+//                padding rows), the merge (conv3x3w --merge, DMA depth to
+//                space), then the identity conv with the epilogue (its own
+//                identity prologue: the merge leaves the padding rows as the
+//                pooled buffer held them).
 // A skip add of such a dX and a chain result that no activation backward
 // reads (the input block's, its sum goes to the stem's dW): the dX with the
 // identity tap and no epilogue (Sum stage, the add node's result).
@@ -10870,9 +10903,9 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
 // TODO: ReLU (threshold_backward reads the activation's result).
 struct BackwardStage {
   enum Kind { Epi, Bn, Sum } kind = Epi;
-  enum Grad { FromDx, FromSkip, FromOutside } grad = FromOutside;
+  enum Grad { FromDx, FromSkip, FromOutside, FromDx2 } grad = FromOutside;
   size_t node = 0;           // the activation / BatchNorm backward node, the Sum's add node
-  size_t conv = 0;           // FromDx, FromSkip: the conv backward node
+  size_t conv = 0;           // FromDx, FromSkip, FromDx2: the conv backward node
   size_t add = 0;            // FromSkip: the add node
   int dz = -1, skip = -1;    // Epi, Sum: the Bn stage of the conv's dY, the skip's Epi stage
   int src = -1;              // Bn: the Epi stage of its gradient
@@ -10987,6 +11020,9 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     if (pro[k]) {
       key += "_p";
       args += " --prologue 1";
+    } else if (S[k].grad == BackwardStage::FromDx2) {  // the identity chunks (class 1)
+      key += "_p2";
+      args += " --prologue 2";
     }
     if (nr) {
       key += "_n";
@@ -10998,9 +11034,32 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     }
     stream.emplace_back(key, args);
   };
+  // FromDx2: dY's grid and the first of its 5 streams (4 phases, the merge).
+  const Grid gh(g.B, g.H / 2, g.W / 2);
+  std::vector<size_t> pre_stream(n_st);
   for (size_t k = 0; k < n_st; ++k) {
-    first_stream[k] = stream.size();
     const int64_t n = cw[k] / 64;
+    if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2) {
+      const int64_t c = cw[k];
+      const auto ay = std::to_string(cdy[k] / 64), sy = std::to_string(cdy[k]);
+      pre_stream[k] = stream.size();
+      for (int ph = 0; ph < 4; ++ph) {
+        std::string key_cls, arg_cls;
+        for (int cl = 0; cl < 5; ++cl) {
+          key_cls += (cl ? "-" : "") + (cl == ph + 1 ? ay : std::string("0"));
+          arg_cls += (cl ? "," : "") + (cl == ph + 1 ? ay : std::string("0"));
+        }
+        const auto pm = std::to_string(2 << ph);
+        stream.emplace_back(gh.tag(c) + "_c" + ay + "_i" + sy + "_t" + key_cls + "_p" + pm + (Grid::narrow(c) ? "_n" : ""),
+                            gh.geo(c) + " --chunks " + ay + " --in-cin " + sy + " --classes " + arg_cls + " --prologue " + pm +
+                                (Grid::narrow(c) ? " --narrow 1" : ""));
+      }
+      stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + std::to_string(n) + "_y" +
+                              std::to_string(g.H),
+                          "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " +
+                              std::to_string(n) + " --merge " + std::to_string(g.H));
+    }
+    first_stream[k] = stream.size();
     if (S[k].kind == BackwardStage::Sum) {
       dx_stream(k, cdy[k] / 64, n, false);
       continue;
@@ -11049,10 +11108,13 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       // B: the dX weights (dense chunks), the identity centre taps (skip /
       // outside gradient chunks), the epilogue object.
       const int64_t ay = cdy[k] / 64;
-      const size_t dense = epilogue && S[k].grad == BackwardStage::FromOutside ? 0
+      const bool idn_only = S[k].grad == BackwardStage::FromOutside || S[k].grad == BackwardStage::FromDx2;
+      const size_t dense = epilogue && idn_only ? 0
                          : static_cast<size_t>((pro[k] ? 10 : 9) * ay);  // + a prologue object per chunk
+      // FromDx2: per identity chunk its prologue object first.
+      const size_t idn_pro = S[k].grad == BackwardStage::FromDx2 ? static_cast<size_t>(nc) : 0;
       const size_t idn = epilogue && S[k].grad == BackwardStage::FromDx ? 0 : static_cast<size_t>(nc);
-      bbuf[k] = acquire_packed((dense + idn + (epilogue ? 1 : 0)) * kObj);
+      bbuf[k] = acquire_packed((dense + idn + idn_pro + (epilogue ? 1 : 0)) * kObj);
       auto* b = static_cast<uint8_t*>(bbuf[k]->ptr);
       if (dense) {
         const auto& weight = *tensor_arg(*order[S[k].conv], 2);
@@ -11074,8 +11136,16 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
           }
         }
       }
-      if (idn) std::memcpy(b + dense * kObj, identity_objects(c).data(), idn * kObj);
-      if (epilogue) write_epilogue_object(b + (dense + idn) * kObj, epi[k], g, c);
+      if (idn_pro) {
+        for (int64_t ch = 0; ch < nc; ++ch) {
+          write_prologue_object(b + static_cast<size_t>(2 * ch) * kObj, nullptr, ch * R::kKStep, c, g.wp, g.H, g.m_total, 0);
+          std::memcpy(b + static_cast<size_t>(2 * ch + 1) * kObj, identity_objects(c).data() + static_cast<size_t>(ch) * kObj,
+                      kObj);
+        }
+      } else if (idn) {
+        std::memcpy(b + dense * kObj, identity_objects(c).data(), idn * kObj);
+      }
+      if (epilogue) write_epilogue_object(b + (dense + idn + idn_pro) * kObj, epi[k], g, c);
     } else {
       out[k] = g.out(g.gs * kSumGroupRows, c);
       // The coef parameter object, backward: float gamma at 0, chunk c's
@@ -11117,8 +11187,75 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       if (bb) TORCH_CHECK(shim_bo_sync_to_device(bb->bo) == 0, "failed to sync conv chain parameters: ", shim_last_error());
   }
 
+  // FromDx2: dY (with its lazy BatchNorm / activation, if any, in the phase
+  // convs' prologue), per phase the weights and output rows, the merge's
+  // output (the identity conv's input).
+  struct PhaseDx {
+    Target dy{nullptr, 0};
+    std::array<std::shared_ptr<Conv3x3wPacked>, 4> b, out;
+    std::shared_ptr<Conv3x3wPacked> merged;
+  };
+  std::vector<PhaseDx> pdx(n_st);
+  for (size_t k = 0; k < n_st; ++k) {
+    if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromDx2) continue;
+    const int64_t c = cw[k], O = cdy[k], ay = O / 64;
+    auto dy = outside_source(*tensor_arg(*order[S[k].conv], 0), gh, O, host, host.keep);
+    if (!dy) return skip("a stride-2 dY the phase convs cannot read");
+    pdx[k].dy = dy->at;
+    const auto& weight = *tensor_arg(*order[S[k].conv], 2);
+    ensure_host_current(weight);
+    const auto w = cpu_alias(weight).contiguous();
+    for (int ph = 0; ph < 4; ++ph) {
+      // Phase (a, b) reads dY at p + (a + cy, b + cx) for its taps (cy, cx):
+      // the forward tap (kStride2Kernel[a][2 - a - cy], kStride2Kernel[b][2 - b - cx])
+      // (stride2_input_grad_phases), as a forward conv of dY.
+      const int a = kStride2Phases[ph][0], bb = kStride2Phases[ph][1];
+      const auto& taps = kStride2Taps[ph];
+      auto wt = at::zeros({c, O, 3, 3}, w.options());
+      std::vector<int> c0, tap;
+      for (int64_t ch = 0; ch < ay; ++ch)
+        for (const auto& [cy, cx] : taps) {
+          c0.push_back(int(ch * R::kKStep));
+          tap.push_back(cy * 3 + cx);
+        }
+      for (const auto& [cy, cx] : taps) {
+        wt.select(2, cy).select(2, cx).copy_(
+            w.select(2, kStride2Kernel[a][2 - a - cy]).select(2, kStride2Kernel[bb][2 - bb - cx]).t());
+      }
+      const size_t nt = taps.size();
+      std::vector<uint8_t> wpk(c0.size() * kObj);
+      xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(), int(c), int(O),
+                                            int(c0.size()), c0.data(), tap.data(), 0);
+      // B: per chunk its prologue object, then its taps.
+      pdx[k].b[ph] = acquire_packed(static_cast<size_t>(ay) * (nt + 1) * kObj);
+      auto* pb = static_cast<uint8_t*>(pdx[k].b[ph]->ptr);
+      for (int64_t ch = 0; ch < ay; ++ch) {
+        auto* o = pb + static_cast<size_t>(ch) * (nt + 1) * kObj;
+        write_prologue_object(o, dy->seg ? &*dy->seg : nullptr, ch * R::kKStep, O, gh.wp, gh.H, gh.m_total, 0);
+        std::memcpy(o + kObj, wpk.data() + static_cast<size_t>(ch) * nt * kObj, nt * kObj);
+      }
+      TORCH_CHECK(shim_bo_sync_to_device(pdx[k].b[ph]->bo) == 0, "failed to sync stride-2 dX weights: ", shim_last_error());
+      // Output rows from offset 0 (row r = dY grid pixel r + wp + 1): only the
+      // merge reads them.
+      pdx[k].out[ph] = acquire_npu_out(static_cast<size_t>(gh.conv_groups(c) * R::kGroupOutRows * c * 2));
+    }
+    pdx[k].merged = g.out(g.conv_groups(c) * R::kGroupOutRows, c);
+    outside[k] = {pdx[k].merged->bo, 0};
+  }
+
   std::vector<Targets> targets(stream.size());
   auto rows_at = [&](const XdnaConvRows& r, size_t k) { return *g.npu_rows(r, cw[k]); };
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!pdx[k].merged) continue;
+    const size_t s0 = pre_stream[k];
+    for (int ph = 0; ph < 4; ++ph) {
+      targets[s0 + ph][0] = {pdx[k].dy};
+      targets[s0 + ph][1] = {{pdx[k].b[ph]->bo, 0}};
+      targets[s0 + ph][2] = {{pdx[k].out[ph]->bo, 0}};
+    }
+    for (int ph = 0; ph < 4; ++ph) targets[s0 + 4][0].push_back({pdx[k].out[ph]->bo, 0});
+    targets[s0 + 4][2] = {{pdx[k].merged->bo, g.margin(cw[k])}};
+  }
   for (size_t k = 0; k < n_st; ++k) {
     const size_t s = first_stream[k];
     if (S[k].kind == BackwardStage::Bn) {
@@ -11233,7 +11370,7 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
     BackwardStage bs;
     bs.kind = st.kind == Kind::Epi ? BackwardStage::Epi : st.kind == Kind::BnB ? BackwardStage::Bn : BackwardStage::Sum;
     bs.grad = st.grad == Grad::FromDx ? BackwardStage::FromDx : st.grad == Grad::FromSkip ? BackwardStage::FromSkip
-            : BackwardStage::FromOutside;
+            : st.grad == Grad::FromDx2 ? BackwardStage::FromDx2 : BackwardStage::FromOutside;
     bs.node = size_t(st.node);
     if (st.conv >= 0) bs.conv = size_t(st.conv);
     if (st.add >= 0) bs.add = size_t(st.add);
@@ -11335,9 +11472,9 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
             [](const auto& a, const auto& b) { return a->seq < b->seq; });
   if (order.empty()) return;
   g_lg_flushes.fetch_add(1, std::memory_order_relaxed);
-  // The step plan's submissions, each run where its first stage's node is
-  // (the planner put everything it reads before that); their conv and add
-  // nodes are then done.
+  // The step plan's submissions, each run at its start node (its first
+  // stage's, or a FromDx2 stage's conv backward before it; the planner put
+  // everything it reads before that); their conv and add nodes are then done.
   std::unordered_map<size_t, ForwardChain> chains;
   std::unordered_map<size_t, BackwardChain> bchains;
   if (chain_dry_run().on || chain_exec_enabled()) {
@@ -11349,10 +11486,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       if (chain_dry_run().on) chain_dry_run().found.push_back(step_plan::describe_submission(g, plan, sub));
       if (plan.stages[size_t(sub.stages[0])].kind < step_plan::Kind::Epi) {
         auto c = step_plan::forward_chain(plan, sub);
-        chains.emplace(c.stages.front().node, std::move(c));
+        chains.emplace(size_t(sub.start), std::move(c));
       } else {
         auto c = step_plan::backward_chain(plan, sub);
-        bchains.emplace(c.stages.front().node, std::move(c));
+        bchains.emplace(size_t(sub.start), std::move(c));
       }
     }
   }

@@ -103,6 +103,34 @@ kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
 check("mixed widths: one forward submission", kinds[:1] == [["conv"] + fwd[1:8] + ["conv"] + fwd[1:8]], str(kinds[:1]))
 check("mixed widths: one backward submission", kinds[1:] == [["epi", "bnb", "epi", "bnb", "sum"] * 2], str(kinds[1:]))
 
+# A stride-2 transition: its forward runs in the half grid's submission (the
+# phase run reads its input), its dX in the full grid's backward submission
+# (FromDx2: phase convs + merge + identity epilogue).
+s2net = nn.Sequential(nn.Conv2d(128, 64, 3, padding=1, bias=False), Block(64),
+                      nn.Conv2d(64, 128, 3, stride=2, padding=1, bias=False), Block(128)).to("xdna", torch.bfloat16)
+s2opt = torch.optim.Adam(s2net.parameters(), lr=1e-3)
+
+
+def s2step():
+    s2opt.zero_grad(set_to_none=True)
+    loss = s2net(x).float().square().mean()
+    loss.backward()
+    s2opt.step()
+    return loss.item()
+
+
+s2step()
+with xdna_train.lazy_graph_capture() as nodes:
+    s2step()
+plan = _C.plan_step_graph(nodes)
+subs = plan["submissions"]
+kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
+check("stride 2: forward per grid", kinds[:2] == [["conv"] + fwd[1:8], ["conv"] + fwd[1:8]], str(kinds[:2]))
+grads = [s.split("/")[-1] for sub in subs for s in sub["stages"] if s.startswith("epi")]
+dx = [where for _, op, where in plan["placement"] if op == "aten::convolution_backward_overrideable."]
+check("stride 2: dX inside the backward", grads.count("dx2") == 1 and sum(w.startswith("dX in") for w in dx) == 5,
+      f"{grads} {dx}")
+
 # Without BatchNorm a forward submission needs no stats / coef fragment: it
 # runs on the base program, the per-op convs' own (no program switch).
 plain = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1, bias=False), nn.LeakyReLU(0.2),
