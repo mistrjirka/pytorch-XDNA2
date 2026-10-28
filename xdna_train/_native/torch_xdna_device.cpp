@@ -5229,11 +5229,12 @@ std::optional<ConvPrologueInput> conv_prologue_input(const at::Tensor& x) {
 // Direct rows (whole 64-channel chunks, buffer row q = padded grid row q,
 // padding zero) of a plain NCHW tensor, read as is.  The buffer keeps its
 // zeros between calls of the same shape: only real pixels are rewritten.
+// rs: the row stride (0: whole 64-channel chunks; chains pass Grid::pad).
 std::shared_ptr<XdnaConvRows> host_rows(const at::Tensor& t, int64_t wp, int64_t m_total,
-                                        int64_t groups) {
+                                        int64_t groups, int64_t rs = 0) {
   ScopedMappedCpu phase("npu_conv3x3w.src_rows");
   const int64_t B = t.size(0), C = t.size(1), H = t.size(2), W = t.size(3);
-  const int64_t kRs = (C + 63) / 64 * 64;
+  const int64_t kRs = rs ? rs : (C + 63) / 64 * 64;
   const size_t bytes = static_cast<size_t>(groups * 2048 + kConv3x3wWinRows) * kRs * 2;
   auto buf = acquire_packed(bytes);
   const std::array<int64_t, 5> tag = {B, C, H, W, -kRs};  // never a pack shape (chunks > 0)
@@ -9344,8 +9345,9 @@ bool whole(const Tensor* t) {
 // image: a zero-padded chunk); revisit with those networks' census.
 // One block of 64 / 128 channels, or C > 128 as 128-channel blocks
 // (Grid::blocks; the stride-2 stages take one block only).
-bool single_block(int64_t c) { return c == 64 || c == 128; }
-bool width_ok(int64_t c) { return single_block(c) || (c % 128 == 0 && c <= 512); }
+// Other counts are padded (Grid::pad: zero channels up to 64 / 128 / blocks).
+bool single_block(int64_t c) { return c >= 1 && c <= 128; }
+bool width_ok(int64_t c) { return c >= 1 && (c <= 128 || (c + 127) / 128 * 128 <= 512); }
 bool per_channel(const Tensor* t, int64_t c) {
   return t && t->sizes.size() == 1 && t->sizes[0] == c && t->dtype == "BFloat16" && t->xdna;
 }
@@ -10297,10 +10299,12 @@ struct Grid {
     if (H % 2 == 0 && W % 2 == 0) read_rows = std::max(read_rows, phase_plan(B, H, wp).read_rows);
   }
   static bool narrow(int64_t c) { return c <= 64; }
-  // A c-channel tensor's rows: one block of c channels (64, 128), or c / 128
-  // blocks of 128 (the per-op multi-block layout: block b at b * block_stride).
-  static int64_t blocks(int64_t c) { return c > 128 ? c / 128 : 1; }
-  static int64_t bw(int64_t c) { return std::min<int64_t>(c, 128); }
+  // A c-channel tensor's rows: one block of 64 or 128 channels, or
+  // ceil(c / 128) blocks of 128 (the per-op multi-block layout: block b at b *
+  // block_stride); channels past c are zero (host_rows pads the same way).
+  static int64_t pad(int64_t c) { return c <= 64 ? 64 : c <= 128 ? 128 : (c + 127) / 128 * 128; }
+  static int64_t blocks(int64_t c) { return pad(c) > 128 ? pad(c) / 128 : 1; }
+  static int64_t bw(int64_t c) { return std::min<int64_t>(pad(c), 128); }
   // Groups of a conv stream writing c channels.
   int64_t conv_groups(int64_t c) const { return narrow(c) ? rows_alloc_groups(groups) : groups; }
   // Per block.
@@ -10369,7 +10373,7 @@ struct Grid {
     rows->npu = o.get();
     rows->margin = wp + 1;
     rows->block_stride = static_cast<int64_t>(dbytes(c) / 2);
-    rows->row_stride = bw(c);
+    rows->row_stride = bw(c);  // c: the tensor's channels (the layout pads them)
     rows->wp = wp;
     rows->rows = m_total;
     rows->buffer = o;
@@ -10437,7 +10441,7 @@ struct HostInputs {
   Target rows(const at::Tensor& t, const Grid& g) {
     auto& a = at[t.storage().unsafeGetStorageImpl()];
     if (!a.bo) {
-      auto r = host_rows(t, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows));
+      auto r = host_rows(t, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(t.size(1)));
       flush_for_npu_read(*r->npu, "conv chain input");
       a = {r->npu->bo, 0};
       keep.push_back(r);
@@ -10462,11 +10466,12 @@ std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, 
                                             std::vector<std::shared_ptr<void>>& keep, int64_t rows = 0) {
   OutsideSource s;
   auto pro = conv_prologue_input(t);
-  if (!pro && c > 128 && c % 128 == 0) {
-    // 128-channel block rows (a chain's or the per-op multi-block output):
-    // conv_prologue_input takes only rows with every channel in one row.
+  if (!pro) {
+    // Padded rows (Grid::pad: a chain's or the per-op multi-block output, or
+    // channels short of a 64-chunk): conv_prologue_input takes only rows
+    // with whole chunks and every channel in one row.
     auto op = rows_operand(t);
-    if (op && op->rows->npu && op->rows->strips == 1 && op->rows->row_stride == 128 &&
+    if (op && op->rows->npu && op->rows->strips == 1 && op->rows->row_stride == Grid::bw(t.size(1)) &&
         (!op->seg || (op->seg->up == 1 && !(op->seg->act == XdnaAct::Leaky && op->seg->slope > 1.f)))) {
       pro = ConvPrologueInput{op->rows, op->seg, op->keep};
     }
@@ -10499,11 +10504,11 @@ std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, 
     plain = &sg->source;
     keep.push_back(v);
   }
-  s.rs = (c + 63) / 64 * 64;  // host_rows
+  s.rs = Grid::pad(t.size(1));  // host_rows
   if (!rows) {
     s.at = {host.rows(*plain, g)};
   } else {
-    auto hr = host_rows(*plain, g.wp, g.m_total, R::ceil_div(rows, R::kGroupOutRows));
+    auto hr = host_rows(*plain, g.wp, g.m_total, R::ceil_div(rows, R::kGroupOutRows), Grid::pad(plain->size(1)));
     flush_for_npu_read(*hr->npu, "conv chain input");
     s.at = {{hr->npu->bo, 0}};
     keep.push_back(hr);
@@ -10598,7 +10603,9 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   // its input and output channels (a conv's from its weight).
   // A stride-2 conv's grid is its output's (its input is read through a
   // phase run).
-  std::vector<int64_t> cin(n_st), cout(n_st);
+  // cin / cout: the padded widths the streams and buffers use (Grid::pad);
+  // cin_r / cout_r: the tensors' channels (weights, parameters, results).
+  std::vector<int64_t> cin(n_st), cout(n_st), cin_r(n_st), cout_r(n_st);
   std::vector<const at::Tensor*> bias(n_st, nullptr);
   // k1: a 1x1 conv (the centre tap: tap class 1, one tap per chunk; with
   // stride 2 it reads phase (0, 0) of the phase run's rows).
@@ -10618,8 +10625,10 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       return skip("not one grid");
     }
     if (S[k].kind == ChainStage::Conv && node(k).conv_placement == 2) return skip("a conv placed on the CPU");
-    cin[k] = t->size(1);
-    cout[k] = S[k].kind == ChainStage::Conv ? tensor_arg(node(k), 1)->size(0) : cin[k];
+    cin_r[k] = t->size(1);
+    cout_r[k] = S[k].kind == ChainStage::Conv ? tensor_arg(node(k), 1)->size(0) : cin_r[k];
+    cin[k] = Grid::pad(cin_r[k]);
+    cout[k] = Grid::pad(cout_r[k]);
     if (S[k].kind == ChainStage::Conv && node(k).inputs[2].isTensor() && node(k).inputs[2].toTensor().defined()) {
       bias[k] = &node(k).inputs[2].toTensor();
     }
@@ -10871,7 +10880,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     auto pb = acquire_packed(static_cast<size_t>(cin[k] / 64) * kObj);
     for (int64_t ch = 0; ch < cin[k] / 64; ++ch) {
       write_prologue_object(static_cast<uint8_t*>(pb->ptr) + static_cast<size_t>(ch) * kObj, o->seg ? &*o->seg : nullptr,
-                            ch * R::kKStep, cin[k], gin.wp, gin.H, gin.m_total, 0);
+                            ch * R::kKStep, cin_r[k], gin.wp, gin.H, gin.m_total, 0);
     }
     TORCH_CHECK(shim_bo_sync_to_device(pb->bo) == 0, "failed to sync phase parameters: ", shim_last_error());
     std::vector<Targets> pt(1);
@@ -10919,23 +10928,23 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
             tap.push_back(4);
           }
           std::vector<uint8_t> taps(c0.size() * kObj);
-          xdna_conv3x3w_pack_weights_plan_bfp16(wptr, taps.data(), int(cout[k]), int(cin[k]), int(c0.size()), c0.data(),
+          xdna_conv3x3w_pack_weights_plan_bfp16(wptr, taps.data(), int(cout_r[k]), int(cin_r[k]), int(c0.size()), c0.data(),
                                                 tap.data(), int(ob));
           const size_t per = pro ? 2 : 1, nb = bias[k] ? 1 : 0;
           auto bb = acquire_packed(((size_t(chunks) + nb) * per + (stats[k] ? 1 : 0)) * kObj);
           auto* b = static_cast<uint8_t*>(bb->ptr);
           for (int64_t ch = 0; ch < chunks; ++ch) {
-            if (pro) object(b + size_t(ch) * per * kObj, src[k][0], ch, cin[k]);
+            if (pro) object(b + size_t(ch) * per * kObj, src[k][0], ch, cin_r[k]);
             std::memcpy(b + (size_t(ch) * per + per - 1) * kObj, taps.data() + size_t(ch) * kObj, kObj);
           }
           if (bias[k]) {
             ensure_host_current(*bias[k]);
             const auto bv = cpu_alias(*bias[k]).contiguous();
             const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
-            std::vector<uint16_t> wb(static_cast<size_t>(cout[k] * 64 * 9), 0);
-            for (int64_t o = 0; o < cout[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
+            std::vector<uint16_t> wb(static_cast<size_t>(cout_r[k] * 64 * 9), 0);
+            for (int64_t o = 0; o < cout_r[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
             std::vector<uint8_t> packed(9 * kObj);
-            xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout[k]), 64, 1, int(ob));
+            xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout_r[k]), 64, 1, int(ob));
             auto* o = b + size_t(chunks) * per * kObj;
             if (pro) write_prologue_object(o, nullptr, 0, 64, g.wp, g.H, g.m_total, 0);
             std::memcpy(o + (per - 1) * kObj, packed.data() + 4 * kObj, kObj);
@@ -10959,7 +10968,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
           }
           auto bb = acquire_packed((c0.size() + (stats[k] ? 1 : 0)) * kObj);
           auto* b = static_cast<uint8_t*>(bb->ptr);
-          xdna_conv3x3w_pack_weights_plan_bfp16(wptr, b, int(cout[k]), int(cin[k]), int(c0.size()), c0.data(), tap.data(),
+          xdna_conv3x3w_pack_weights_plan_bfp16(wptr, b, int(cout_r[k]), int(cin_r[k]), int(c0.size()), c0.data(), tap.data(),
                                                 int(ob));
           if (stats[k]) object(b + c0.size() * kObj, Src{}, 0, cin[k]);
           bbuf[k].push_back(bb);
@@ -10973,9 +10982,9 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         auto bb = acquire_packed(static_cast<size_t>(10 * chunks + nb + (stats[k] ? 1 : 0)) * kObj);
         auto* b = static_cast<uint8_t*>(bb->ptr);
         wpk.resize(static_cast<size_t>(chunks) * 9 * kObj);
-        xdna_conv3x3w_pack_weights_bfp16(wptr, wpk.data(), int(cout[k]), int(cin[k]), int(chunks), int(ob));
+        xdna_conv3x3w_pack_weights_bfp16(wptr, wpk.data(), int(cout_r[k]), int(cin_r[k]), int(chunks), int(ob));
         for (int64_t ch = 0; ch < chunks; ++ch) {
-          object(b + static_cast<size_t>(ch * 10) * kObj, src[k][0], ch, cin[k]);
+          object(b + static_cast<size_t>(ch * 10) * kObj, src[k][0], ch, cin_r[k]);
           std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
                       9 * kObj);
         }
@@ -10984,10 +10993,10 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
           ensure_host_current(*bias[k]);
           const auto bv = cpu_alias(*bias[k]).contiguous();
           const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
-          std::vector<uint16_t> wb(static_cast<size_t>(cout[k] * 64 * 9), 0);
-          for (int64_t o = 0; o < cout[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
+          std::vector<uint16_t> wb(static_cast<size_t>(cout_r[k] * 64 * 9), 0);
+          for (int64_t o = 0; o < cout_r[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
           std::vector<uint8_t> packed(9 * kObj);
-          xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout[k]), 64, 1, int(ob));
+          xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout_r[k]), 64, 1, int(ob));
           std::memcpy(b + static_cast<size_t>(10 * chunks) * kObj, packed.data() + 4 * kObj, kObj);
         }
         if (stats[k]) object(b + static_cast<size_t>(10 * chunks + nb) * kObj, Src{}, 0, cin[k]);
@@ -11001,7 +11010,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         auto bb = acquire_packed(static_cast<size_t>(2 * cb) * kObj);
         auto* b = static_cast<uint8_t*>(bb->ptr);
         for (int64_t ch = 0; ch < cb; ++ch)
-          for (size_t j = 0; j < 2; ++j) object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, cin[k]);
+          for (size_t j = 0; j < 2; ++j) object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, cin_r[k]);
         bbuf[k].push_back(bb);
         sync(bb);
       }
@@ -11021,7 +11030,8 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         auto* p = static_cast<uint8_t*>(pp->ptr);
         std::memset(p, 0, kObj);
         for (size_t i = 0; i < 2; ++i)
-          std::memcpy(p + (i == 0 ? 0 : 1024), f[i].const_data_ptr<float>() + ib * cbw, static_cast<size_t>(cbw) * sizeof(float));
+          std::memcpy(p + (i == 0 ? 0 : 1024), f[i].const_data_ptr<float>() + ib * cbw,
+                      static_cast<size_t>(std::clamp<int64_t>(cin_r[k] - ib * cbw, 0, cbw)) * sizeof(float));
         const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[7].toDouble())};
         std::memcpy(p + 2048, hdr_f, sizeof hdr_f);
         std::vector<uint8_t> o(kObj);
@@ -11077,7 +11087,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   phase.emplace("npu_chain.fwd_results");
   for (size_t k = 0; k < n_st; ++k) {
     if (!out[k]) continue;
-    auto r = g.rows_tensor(out[k], cout[k]);
+    auto r = g.rows_tensor(out[k], cout_r[k]);
     std::shared_ptr<XdnaChannelStats> st;
     if (!stat[k].empty()) {
       st = std::make_shared<XdnaChannelStats>();
@@ -11088,6 +11098,8 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         st->sum.insert(st->sum.end(), a.begin(), a.end());
         st->sumsq.insert(st->sumsq.end(), b2.begin(), b2.end());
       }
+      st->sum.resize(size_t(cout_r[k]));
+      st->sumsq.resize(size_t(cout_r[k]));
       st->count = double(g.B * g.H * g.W);
       // The coef stage's mean[64], invstd[64] of chunk c at 1024 + 512 c of
       // the parameter object it saved (per block).
@@ -11105,6 +11117,8 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
             std::memcpy(st->coef_invstd.data() + at, sp + 1024 + 512 * ch + 256, 64 * sizeof(float));
           }
         }
+        st->coef_mean.resize(size_t(cout_r[k]));
+        st->coef_invstd.resize(size_t(cout_r[k]));
       }
     }
     if (!node(k).out_meta.empty() && node(k).out_meta[0].alias_arg == 0) {
@@ -11197,16 +11211,20 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   const auto& x0 = *tensor_arg(node(0), 1);
   // Per stage the channels it writes (its tensors') and a dX stage's dY
   // channels (the conv backward's grad_output).
-  std::vector<int64_t> cw(n_st), cdy(n_st, 0);
+  // cw / cdy: the padded widths the streams and buffers use (Grid::pad);
+  // cw_r / cdy_r: the tensors' channels (weights, parameters, results).
+  std::vector<int64_t> cw(n_st), cdy(n_st, 0), cw_r(n_st), cdy_r(n_st, 0);
   for (size_t k = 0; k < n_st; ++k) {
     const auto& t = *tensor_arg(node(k), 1);
     if (t.dim() != 4 || t.size(0) != x0.size(0) || t.size(2) != x0.size(2) || t.size(3) != x0.size(3)) {
       return skip("not one grid");
     }
-    cw[k] = t.size(1);
+    cw_r[k] = t.size(1);
+    cw[k] = Grid::pad(cw_r[k]);
     const bool dx = S[k].kind == BackwardStage::Sum || (S[k].kind == BackwardStage::Epi && S[k].grad != BackwardStage::FromOutside &&
                                                         S[k].grad != BackwardStage::FromEpi);
-    if (dx) cdy[k] = tensor_arg(*order[S[k].conv], 0)->size(1);
+    if (dx) cdy_r[k] = tensor_arg(*order[S[k].conv], 0)->size(1);
+    cdy[k] = cdy_r[k] ? Grid::pad(cdy_r[k]) : 0;
   }
   const Grid g(x0.size(0), x0.size(2), x0.size(3));
   if (g.groups > R::kMaxGroups) return skip("grid too large");
@@ -11233,7 +11251,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     } else if (!virtual_value_of(xt) && xt.is_contiguous()) {
       // Written out already (a host reader, e.g. the loss read the net's
       // output): its sign is the mask, read from host rows of it.
-      mask[k] = host_rows(xt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows));
+      mask[k] = host_rows(xt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(xt.size(1)));
       flush_for_npu_read(*mask[k]->npu, "conv chain mask");
       host.keep.push_back(mask[k]);
     } else {
@@ -11288,7 +11306,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       }
       outside_rows[k] = r;
     } else if (!virtual_value_of(gt)) {
-      outside_rows[k] = host_rows(gt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows));
+      outside_rows[k] = host_rows(gt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(gt.size(1)));
       flush_for_npu_read(*outside_rows[k]->npu, "conv chain input");
     } else {
       return skip("a lazy outside gradient");  // TODO: segments (the per-op path materializes them)
@@ -11365,7 +11383,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     std::vector<std::pair<int64_t, int64_t>> v;
     for (const OutsideSource* o : {&pdx[k].dy, with2 ? &pdx[k].dy2 : nullptr}) {
       if (!o || o->at.empty()) continue;
-      const int64_t c = (o == &pdx[k].dy ? cdy[k] : tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1));
+      const int64_t c = o == &pdx[k].dy ? cdy[k] : Grid::pad(tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1));
       for (size_t j = 0; j < o->at.size(); ++j) v.emplace_back(c / int64_t(o->at.size()) / 64, o->rs);
     }
     return v;
@@ -11375,7 +11393,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2) {
       // With a 1x1 shortcut (conv2): its dX lands on phase (0, 0) only, as
       // more class-1 chunks of phase 0's conv (dY2, the transposed 1x1).
-      const int64_t cy2 = S[k].conv2 >= 0 ? tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1) : 0;
+      const int64_t cy2 = S[k].conv2 >= 0 ? Grid::pad(tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1)) : 0;
       pre_stream[k] = stream.size();
       for (int ph = 0; ph < 4; ++ph) {
         const int64_t n = cdy[k] / 64 + (ph == 0 ? cy2 / 64 : 0);
@@ -11506,14 +11524,14 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         auto bb = acquire_packed((dense + idn + idn_pro + (epilogue ? 1 : 0)) * kObj);
         auto* b = static_cast<uint8_t*>(bb->ptr);
         if (dense) {
-          xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy[k]),
-                                              int(c), int(ay), int(ob));
+          xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
+                                              int(cw_r[k]), int(ay), int(ob));
           if (!pro[k]) {
             std::memcpy(b, wpk.data(), dense * kObj);
           } else {
             // Per chunk: the identity prologue object, then its 9 taps.
             for (int64_t ch = 0; ch < ay; ++ch) {
-              write_prologue_object(b + static_cast<size_t>(ch * 10) * kObj, nullptr, ch * R::kKStep, cdy[k], g.wp, g.H,
+              write_prologue_object(b + static_cast<size_t>(ch * 10) * kObj, nullptr, ch * R::kKStep, cdy_r[k], g.wp, g.H,
                                     g.m_total, 0);
               std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
                           9 * kObj);
@@ -11522,14 +11540,15 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         }
         if (idn_pro) {
           for (int64_t ch = 0; ch < nc; ++ch) {
-            write_prologue_object(b + static_cast<size_t>(2 * ch) * kObj, nullptr, ch * R::kKStep, c, g.wp, g.H, g.m_total, 0);
+            write_prologue_object(b + static_cast<size_t>(2 * ch) * kObj, nullptr, ch * R::kKStep, cw_r[k], g.wp, g.H,
+                                  g.m_total, 0);
             std::memcpy(b + static_cast<size_t>(2 * ch + 1) * kObj,
                         identity_objects(cb).data() + static_cast<size_t>(ch) * kObj, kObj);
           }
         } else if (idn) {
           std::memcpy(b + dense * kObj, identity_objects(cb).data(), idn * kObj);
         }
-        if (epilogue) write_epilogue_object(b + (dense + idn + idn_pro) * kObj, epi[k], g, c, ob * 128);
+        if (epilogue) write_epilogue_object(b + (dense + idn + idn_pro) * kObj, epi[k], g, cw_r[k], ob * 128);
         bbuf[k].push_back(bb);
         sync(bb);
       }
@@ -11542,23 +11561,28 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         ensure_host_current(t);
         return cpu_alias(t).to(at::kFloat).contiguous();
       };
-      const auto gamma = host_f(2), mean_t = host_f(5), invstd_t = host_f(6);
-      const float* mean = mean_t.const_data_ptr<float>();
-      const float* invstd = invstd_t.const_data_ptr<float>();
+      const auto gamma_t = host_f(2), mean_t = host_f(5), invstd_t = host_f(6);
+      const float* mean_r = mean_t.const_data_ptr<float>();
+      const float* invstd_r = invstd_t.const_data_ptr<float>();
       // The forward chain's exact values, if its BatchNorm left them.
-      if (auto ex = channel_stats_of(*tensor_arg(n, 5)); ex && ex->coef_mean.size() == size_t(c)) {
-        mean = ex->coef_mean.data();
-        invstd = ex->coef_invstd.data();
+      if (auto ex = channel_stats_of(*tensor_arg(n, 5)); ex && ex->coef_mean.size() == size_t(cw_r[k])) {
+        mean_r = ex->coef_mean.data();
+        invstd_r = ex->coef_invstd.data();
       }
+      // Padded to c channels (zero past the tensor's).
+      std::vector<float> gamma(size_t(c), 0.f), mean(size_t(c), 0.f), invstd(size_t(c), 0.f);
+      std::copy_n(gamma_t.const_data_ptr<float>(), cw_r[k], gamma.begin());
+      std::copy_n(mean_r, cw_r[k], mean.begin());
+      std::copy_n(invstd_r, cw_r[k], invstd.begin());
       for (int64_t ib = 0; ib < Grid::blocks(c); ++ib) {
         auto pp = acquire_packed(kObj);
         auto* p = static_cast<uint8_t*>(pp->ptr);
         std::memset(p, 0, kObj);
         const int64_t c0 = ib * cb;
-        std::memcpy(p, gamma.const_data_ptr<float>() + c0, static_cast<size_t>(cb) * sizeof(float));
+        std::memcpy(p, gamma.data() + c0, static_cast<size_t>(cb) * sizeof(float));
         for (int64_t ch = 0; ch < nc; ++ch) {
-          std::memcpy(p + 1024 + 512 * ch, mean + c0 + ch * 64, 64 * sizeof(float));
-          std::memcpy(p + 1024 + 512 * ch + 256, invstd + c0 + ch * 64, 64 * sizeof(float));
+          std::memcpy(p + 1024 + 512 * ch, mean.data() + c0 + ch * 64, 64 * sizeof(float));
+          std::memcpy(p + 1024 + 512 * ch + 256, invstd.data() + c0 + ch * 64, 64 * sizeof(float));
         }
         const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[8].toDouble())};
         std::memcpy(p + 2048, hdr_f, sizeof hdr_f);
@@ -11593,16 +11617,16 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     if (S[k].conv2 >= 0) {
       auto& cn = *order[size_t(S[k].conv2)];
       const int64_t O2 = tensor_arg(cn, 0)->size(1);
-      ay2 = O2 / 64;
+      ay2 = Grid::pad(O2) / 64;
       const auto& w2t = *tensor_arg(cn, 2);
       ensure_host_current(w2t);
       const auto w2 = cpu_alias(w2t).contiguous();
-      auto wt2 = at::zeros({c, O2, 3, 3}, w2.options());
+      auto wt2 = at::zeros({cw_r[k], O2, 3, 3}, w2.options());
       wt2.select(2, 1).select(2, 1).copy_(w2.select(3, 0).select(2, 0).t());
       std::vector<int> c0(static_cast<size_t>(ay2)), tap(static_cast<size_t>(ay2), 4);
       for (int64_t ch = 0; ch < ay2; ++ch) c0[size_t(ch)] = int(ch * R::kKStep);
       w2pk.resize(size_t(ay2) * kObj);
-      xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt2.const_data_ptr()), w2pk.data(), int(c),
+      xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt2.const_data_ptr()), w2pk.data(), int(cw_r[k]),
                                             int(O2), int(ay2), c0.data(), tap.data(), 0);
     }
     for (int ph = 0; ph < 4; ++ph) {
@@ -11611,7 +11635,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       // (stride2_input_grad_phases), as a forward conv of dY.
       const int a = kStride2Phases[ph][0], bb = kStride2Phases[ph][1];
       const auto& taps = kStride2Taps[ph];
-      auto wt = at::zeros({c, O, 3, 3}, w.options());
+      auto wt = at::zeros({cw_r[k], cdy_r[k], 3, 3}, w.options());
       std::vector<int> c0, tap;
       for (int64_t ch = 0; ch < ay; ++ch)
         for (const auto& [cy, cx] : taps) {
@@ -11624,7 +11648,8 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       }
       const size_t nt = taps.size();
       std::vector<uint8_t> wpk(c0.size() * kObj);
-      xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(), int(c), int(O),
+      xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(), int(cw_r[k]),
+                                            int(cdy_r[k]),
                                             int(c0.size()), c0.data(), tap.data(), 0);
       // B: per chunk its prologue object, then its taps (phase 0: then the
       // shortcut's chunks, one tap each).
@@ -11633,12 +11658,13 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       auto* pb = static_cast<uint8_t*>(pdx[k].b[ph]->ptr);
       for (int64_t ch = 0; ch < ay; ++ch) {
         auto* o = pb + static_cast<size_t>(ch) * (nt + 1) * kObj;
-        write_prologue_object(o, dy->seg ? &*dy->seg : nullptr, ch * R::kKStep, O, gh.wp, gh.H, gh.m_total, 0);
+        write_prologue_object(o, dy->seg ? &*dy->seg : nullptr, ch * R::kKStep, cdy_r[k], gh.wp, gh.H, gh.m_total, 0);
         std::memcpy(o + kObj, wpk.data() + static_cast<size_t>(ch) * nt * kObj, nt * kObj);
       }
       for (int64_t ch = 0; ch < extra; ++ch) {
         auto* o = pb + (static_cast<size_t>(ay) * (nt + 1) + size_t(ch) * 2) * kObj;
-        write_prologue_object(o, dy2->seg ? &*dy2->seg : nullptr, ch * R::kKStep, ay2 * 64, gh.wp, gh.H, gh.m_total, 0);
+        write_prologue_object(o, dy2->seg ? &*dy2->seg : nullptr, ch * R::kKStep,
+                              tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1), gh.wp, gh.H, gh.m_total, 0);
         std::memcpy(o + kObj, w2pk.data() + size_t(ch) * kObj, kObj);
       }
       sync(pdx[k].b[ph]);
@@ -11709,7 +11735,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   for (size_t k = 0; k < n_st; ++k) {
     if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromEpi) continue;  // no node of its own
     auto& n = node(k);
-    auto r = g.rows_tensor(out[k], cw[k]);
+    auto r = g.rows_tensor(out[k], cw_r[k]);
     if (S[k].kind == BackwardStage::Sum) {
       std::vector<at::Tensor> res;
       res.push_back(std::move(r));
@@ -11726,6 +11752,8 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         st->grad_sum.insert(st->grad_sum.end(), a.begin(), a.end());
         st->grad_dot.insert(st->grad_dot.end(), b2.begin(), b2.end());
       }
+      st->grad_sum.resize(size_t(cw_r[k]));
+      st->grad_dot.resize(size_t(cw_r[k]));
       st->grad_source = (dot[k] ? dot[k] : mask[k])->base;
       st->count = double(g.B * g.H * g.W);
       attach_channel_stats(r, std::move(st));
@@ -11746,6 +11774,8 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         std::memcpy(db.data() + at, bs + (2 * ch + 1) * kObj + 4352, 64 * sizeof(float));
       }
     }
+    dg.resize(size_t(cw_r[k]));
+    db.resize(size_t(cw_r[k]));
     std::vector<at::Tensor> res(3);
     res[0] = std::move(r);
     const auto mask_out = n.inputs[9].toBoolList();
