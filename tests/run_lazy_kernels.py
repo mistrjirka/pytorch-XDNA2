@@ -168,8 +168,9 @@ def rel(a, b):
 # enc: 32x32 c1 (im2col) + act (2), 16x16 c2 (phase run) + act (2), 8x8 c3 +
 # act + head (3); its backward per op (TODO: the 4x4 dX).
 # auto: Enc's 3 (6), 16x16 t1 + act (2), 32x32 t2 + act (2), 64x64 t3 (1);
-# backward: c3's and c2's dX with the act backward (FromDx2, 2).
-MIN = {"resnet": (1, 1, 9), "style": (1, 1, 5), "enc": (3, 0, 7), "auto": (6, 2, 13)}
+# backward: t3, t2, t1 (FromDxT: the split, the _f4 conv), c3, c2 (FromDx2),
+# each a dX with the act backward, 5.
+MIN = {"resnet": (1, 1, 9), "style": (1, 1, 5), "enc": (3, 0, 7), "auto": (6, 5, 16)}
 for name in NETS:
     # The reference first: while this process holds NPU contexts, a second
     # process may not get its own.
