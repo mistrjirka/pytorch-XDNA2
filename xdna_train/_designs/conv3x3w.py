@@ -119,9 +119,13 @@ K_STEP = 64          # channels per window chunk / K step
 # Widest supported image (window rows = 64 + 2*(W+2) + 2).  64 makes the
 # window 198 x 64 bf16 (24.75 KB); with B (2 x 9 KB), C (16 KB), the stack and
 # the matmul's bfp16 scratch (1.1 KB) the 64 KB core memory is full.  Wider
-# images run as strips.
+# images (direct input only; the per-op path runs them as strips) read the
+# same 198 rows as 3 segments of SEG_ROWS (the rows above, at and below the
+# core's 64 output rows: tap (dy, dx) of output row i at dy * SEG_ROWS + i +
+# dx, as in a 66-wide window), cut by the shim pattern; see `wide`.
 MAX_WIDTH = 64
 WIN_ROWS = M_CORE + 2 * (MAX_WIDTH + 2) + 2
+SEG_ROWS = WIN_ROWS // 3
 GROUP_OUT_ROWS = M_CORE * ROWS * COLS
 GROUP_ROWS = GROUP_OUT_ROWS + WIN_ROWS - M_CORE
 RTP_LEN = 64
@@ -175,7 +179,9 @@ RTP_EPID = RTP_PSTEP + 1
 RTP_PCH, RTP_PIT, RTP_PNW, RTP_PU = range(RTP_EPID + 1, RTP_EPID + 5)
 # Prologue windows per group (the prologue's group counter steps after them).
 RTP_PWIN = RTP_PU + 1
-assert RTP_PWIN < RTP_LEN and RTP_MATR < RTP_LEN
+# Wide grid: the window's segment stride in grid rows (wp), 0 = one window.
+RTP_SEG = RTP_PWIN + 1
+assert RTP_SEG < RTP_LEN and RTP_MATR < RTP_LEN
 # Merge mode's object (shim -> memtile -> shim): the xclbin is shared by all
 # streams, so a fixed size; a merge's phase transfer must be a multiple.
 MERGE_OBJ = 256
@@ -348,7 +354,20 @@ def conv3x3w(
     # offsets of the stride-2 classes come from wp of the half grid.
     counts = [int(v) for v in classes.split(",")] if classes else [chunks, 0, 0, 0, 0]
     assert len(counts) == len(TAPS) and sum(counts) == chunks
-    assert 3 <= wp <= MAX_WIDTH + 2 and groups >= 1 and chunks >= 1
+    assert 3 <= wp and groups >= 1 and chunks >= 1
+    # Wide grid (wp > 66): every window as 3 segments (see SEG_ROWS), so one
+    # shim BD per core and chunk (4 per chunk).  A sum (add) or a merge reads
+    # rows without taps (one window, or none); phase / materialize: TODO
+    # (revisit with a wide stride-2 network).
+    wide = wp > MAX_WIDTH + 2 and not add and not merge
+    assert not wide or ((in_cin or srcs) and not (phase or mat)), "wide grid: direct-input convs only"
+    # A sum reads 128 rows of each window from the core's first output pixel,
+    # window row wp + 1: past the 198 rows when wide, so its windows start at
+    # that pixel instead (RTP_MATR 0, the prologue's rows from RTP_CORE + wp + 1).
+    add_shift = wp + 1 if add and wp > MAX_WIDTH + 2 else 0
+    # Rows a window spans past its first row (the buffers' tail after the groups;
+    # the host's conv_win_span).
+    win_span = max(2 * wp + SEG_ROWS, wp + 1 + WIN_ROWS) if wp > MAX_WIDTH + 2 else WIN_ROWS
     assert not narrow or groups % 2 == 0
     out_w = NH if narrow else N  # channels per host output row
     r, s, t = 8, 8, 8
@@ -476,7 +495,8 @@ def conv3x3w(
                                      use_chess=False)
     state_ty = np.ndarray[(4,), np.dtype[np.int32]]
     pro_flags = flags + ["-DPROLOGUE_ONLY", f"-DWIN_R={WIN_ROWS}", f"-DGROUP_OUT={GROUP_OUT_ROWS}",
-                         f"-DRTP_CORE={RTP_CORE}", f"-DRTP_PSTEP={RTP_PSTEP}", f"-DRTP_PWIN={RTP_PWIN}"]
+                         f"-DRTP_CORE={RTP_CORE}", f"-DRTP_PSTEP={RTP_PSTEP}", f"-DRTP_PWIN={RTP_PWIN}",
+                         f"-DRTP_SEG={RTP_SEG}"]
     pro_begin = ExternalFunction("prologue_begin", source_file=str(KERNEL_SRC), arg_types=[state_ty],
                                  compile_flags=pro_flags + ["-DPROLOGUE_BEGIN"], use_chess=False)
     est_ty = np.ndarray[(4 + 256,), np.dtype[np.int32]]
@@ -696,7 +716,7 @@ def conv3x3w(
     # per row where buffer row q is padded-grid input row q, so windows overlap
     # in place instead of each group carrying its own halo copy.  The host
     # keeps every padding position zero.
-    x_elems = (groups * GROUP_OUT_ROWS + WIN_ROWS) * in_cin if in_cin else \
+    x_elems = (groups * GROUP_OUT_ROWS + win_span) * in_cin if in_cin else \
         groups * chunks * GROUP_ROWS * k
     # srcs "n0:rs0,n1:rs1,..": the input chunks come from several direct-rows
     # tensors (a channel cat), source j's n_j chunks from rows of rs_j
@@ -715,7 +735,7 @@ def conv3x3w(
     if merge:
         x_elems = 4 * SRC_REGION
     X_ty = np.ndarray[(x_elems,), np.dtype[bfloat16]]
-    xe_elems = (groups * GROUP_OUT_ROWS + WIN_ROWS) * max(epilogue, 1)
+    xe_elems = (groups * GROUP_OUT_ROWS + win_span) * max(epilogue, 1)
     XE_REGION = 1 << 27  # epi_dot: x2's patches (region 1) go to its own buffer (host)
     if epi_dot:
         xe_elems = 2 * XE_REGION
@@ -771,11 +791,20 @@ def conv3x3w(
             rs = src_list[j][1]
             base = SRC_REGION * j + (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE) * rs + c * k
             return TensorAccessPattern((x_elems,), base, [1, ROWS, WIN_ROWS, k], [0, M_CORE * rs, rs, 1])
+
+        def segs(j, c):  # wide: a BD per core (chained BDs cannot iterate)
+            rs = src_list[j][1]
+            base = SRC_REGION * j + (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE) * rs + c * k
+            return [TensorAccessPattern((x_elems,), base + row * M_CORE * rs, [1, 3, SEG_ROWS, k], [0, wp * rs, rs, 1])
+                    for row in range(ROWS)]
         if add:  # iteration grp = (4096-row group, plane): one window per source
             g, c = divmod(grp, chunks)
-            return [TensorAccessPattern((x_elems,), SRC_REGION * j + (g * 2 * GROUP_OUT_ROWS + col * ROWS * 2 * M_CORE) * rs
+            return [TensorAccessPattern((x_elems,), SRC_REGION * j + (g * 2 * GROUP_OUT_ROWS + col * ROWS * 2 * M_CORE
+                                                                      + add_shift) * rs
                                         + c * k, [1, ROWS, WIN_ROWS, k], [0, 2 * M_CORE * rs, rs, 1])
                     for j, (_, rs) in enumerate(src_list)]
+        if wide:
+            return [t for j, (n, _) in enumerate(src_list) for c in range(n) for t in segs(j, c)]
         return [one(j, c) for j, (n, _) in enumerate(src_list) for c in range(n)]
 
     def a_tap(grp, col):
@@ -784,6 +813,10 @@ def conv3x3w(
         # entries; with 3 the compiler moves the core dimension into the
         # iteration slot (wrong data).  One task per group keeps the shim
         # channel's task queue (depth 4) from overflowing.
+        if in_cin and wide:  # per chunk: the cores as the BD iteration, the 3 segments
+            base = (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE) * in_cin
+            return [TensorAccessPattern((x_elems,), base + c * k, [ROWS, 3, SEG_ROWS, k],
+                                        [M_CORE * in_cin, wp * in_cin, in_cin, 1]) for c in range(chunks)]
         if in_cin:
             base = (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE) * in_cin
             return TensorAccessPattern((x_elems,), base, [chunks, ROWS, WIN_ROWS, k],
@@ -791,6 +824,11 @@ def conv3x3w(
         base = grp * chunks * GROUP_ROWS * k + col * ROWS * M_CORE * k
         return TensorAccessPattern((x_elems,), base, [chunks, ROWS, WIN_ROWS, k],
                                    [GROUP_ROWS * k, M_CORE * k, k, 1])
+
+    def a_chain(grp, col):  # wide, one source, chained: a BD per chunk and core
+        base = (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE) * in_cin
+        return [TensorAccessPattern((x_elems,), base + c * k + row * M_CORE * in_cin, [1, 3, SEG_ROWS, k],
+                                    [0, wp * in_cin, in_cin, 1]) for c in range(chunks) for row in range(ROWS)]
 
     def e_tap(grp, col, region=0, rs=epilogue):
         # C row r is padded pixel r + wp + 1 (direct rows: buffer row = padded
@@ -810,7 +848,8 @@ def conv3x3w(
 
     half = [(1, 1)], [(1, 0), (1, 1)], [(0, 1), (1, 1)], [(0, 0), (0, 1), (1, 0), (1, 1)]
     taps = [[(dy, dx) for dy in range(3) for dx in range(3)]] + list(half)
-    params = ([0 if mat else groups // 2 if narrow else groups] + counts + [ty * wp + tx for tl in taps for ty, tx in tl]
+    params = ([0 if mat else groups // 2 if narrow else groups] + counts
+              + [ty * (SEG_ROWS if wide else wp) + tx for tl in taps for ty, tx in tl]
               + [1 if prologue else 0, 0 if narrow else 2, 1 if narrow else 0, n_ep])
     assert len(params) == RTP_CORE and RTP_CORE < RTP_LEN
 
@@ -832,13 +871,14 @@ def conv3x3w(
             buf[RTP_PSTEP] = GROUP_OUT_ROWS
             buf[RTP_EPID] = 1 if epi_dot else 0
             buf[RTP_BDROP] = 0 if n_b else 1
-            buf[RTP_MATR] = wp + 1
+            buf[RTP_MATR] = wp + 1 - add_shift
             for c in range(len(TAPS)):
                 buf[RTP_NTAPS + c] = TAPS[c]
                 buf[RTP_NPRO + c] = prologue >> c & 1
                 buf[RTP_TBASE + c] = RTP_OFFS[c]
             buf[RTP_NPASS] = 2 if narrow else 1
             buf[RTP_PWIN] = p_win
+            buf[RTP_SEG] = wp if wide else 0
             if merge:
                 buf[0] = 0
                 buf[RTP_BDROP] = 0
@@ -855,7 +895,7 @@ def conv3x3w(
                 # stepping every rtp[RTP_PWIN] windows.  A sum core's window starts
                 # at row 4096 g + 512 col + 128 row, and group g runs
                 # chunks * add windows (planes outer, sources inner).
-                buf[RTP_CORE] = (n % COLS) * ROWS * 2 * M_CORE + (n // COLS) * 2 * M_CORE
+                buf[RTP_CORE] = (n % COLS) * ROWS * 2 * M_CORE + (n // COLS) * 2 * M_CORE + add_shift
                 buf[RTP_PWIN] = chunks * add
                 buf[RTP_PSTEP] = 2 * GROUP_OUT_ROWS
 
@@ -871,13 +911,30 @@ def conv3x3w(
     # chains 2 groups: 2 per chunk), so at most 4 per slot keep 2 slots
     # (cout 64, 3 sources: 3.19 vs 2.97 ms single source); 3 narrow chunks or
     # 8 wide ones (C 512 as 4 blocks) in 2 slots exhausted the BDs.
-    if srcs and 2 * (2 if narrow else 1) * chunks > 8:
+    if srcs and 2 * (2 if narrow else 1) * chunks * (ROWS if wide else 1) > 8:
         slots_n = 1
+    # Wide, one source: a task per chunk (the cores as its BD iteration) while
+    # a slot's A tasks fit the queue, else a chain of a BD per core and chunk.
+    n_ep_tasks = (1 + (1 if epi_dot else 0)) if n_ep else 0
+    wide_tasks = wide and not srcs and (2 if narrow else 1) * chunks + n_ep_tasks <= 4
+    # Narrow wide chains (a BD per core and chunk, 2 groups per iteration)
+    # beyond 8 BDs: see gtg below.
+    split_grp = wide and narrow and not wide_tasks and 2 * chunks * ROWS > 8
+    assert not split_grp or chunks * ROWS <= 8, "wide grid: too many chunks per group"
+    if split_grp:
+        slots_n = 1
+    if wide and not srcs:
+        if wide_tasks:
+            slots_n = min(slots_n, 4 // ((2 if narrow else 1) * chunks + n_ep_tasks))
+        else:
+            slots_n = 1
+            assert chunks * ROWS <= 8, "wide grid: too many chunks per group"
     # More chunks than A_PART (C 512 + its 1x1 shortcut's dY, 8 sources, 16
     # chunks: 16 chained BDs + C exhaust a shim tile): the group's chunks go
     # in parts, each but the last its own task group of B objects and A
     # chains awaited before the next part reuses their BDs.
-    A_PART = 8
+    bpc = ROWS if wide else 1  # BDs per chunk
+    A_PART = 8 // ROWS if wide else 8  # chunks (a wide chunk takes a BD per core)
     a_parts = [(c, min(c + A_PART, chunks)) for c in range(0, chunks, A_PART)] if srcs and not add else [(0, chunks)]
     assert len(a_parts) == 1 or not (narrow or n_ep or stats or epi_dot), "multi-part input: plain direct convs only"
     # B objects before chunk c (class order; a chunk's prologue object, then its taps).
@@ -997,8 +1054,11 @@ def conv3x3w(
             open_slots.add(si)
             for grp in range(it * per_it, (it + 1) * per_it):
                 last = grp == (it + 1) * per_it - 1
+                # Split groups: the iteration's first group in an awaited task
+                # group of its own (its BDs free before the second group's).
+                gtg, gw = (rt.task_group(), True) if split_grp and not last else (tg, False)
                 if stats and grp == 0 and not narrow:
-                    rt.fill(B_l3l2.prod(), b, tap=B_stat_tap, task_group=tg, wait=False, tile=Tile(0, 0))
+                    rt.fill(B_l3l2.prod(), b, tap=B_stat_tap, task_group=gtg, wait=gw, tile=Tile(0, 0))
                 if (n_b or grp == 0) and len(a_parts) == 1:
                     bt = B_tap
                     if add and prologue:
@@ -1006,12 +1066,12 @@ def conv3x3w(
                                                  [1, 1, 1, n_b * N // 8], [0, 0, 0, 1])
                     if narrow and n_ep and not last:  # the epilogue object follows the second group
                         bt = TensorAccessPattern((b_elems,), 0, [1, 1, 1, (n_b - k) * N // 8], [0, 0, 0, 1])
-                    rt.fill(B_l3l2.prod(), b, tap=bt, task_group=tg, wait=False, tile=Tile(0, 0))
+                    rt.fill(B_l3l2.prod(), b, tap=bt, task_group=gtg, wait=gw, tile=Tile(0, 0))
                     if stats and grp == 0 and narrow:
                         # A narrow iteration queues 2 B tasks per slot: the
                         # geometry object chains into the first (queue depth 4).
                         f = rt._tasks[-1]
-                        rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, [B_stat_tap, bt], tg)
+                        rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, [B_stat_tap, bt], gtg, wait=gw)
                 if len(a_parts) > 1:
                     # Parts but the last: B objects and A chains awaited; then
                     # the last part's B objects and A chains in the group.
@@ -1021,7 +1081,7 @@ def conv3x3w(
                             (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (b_before[c1] - b_before[c0]) * k * N // 8],
                             [0, 0, 0, 1]), task_group=tp, wait=True, tile=Tile(0, 0))
                         for col in range(COLS):
-                            taps = a_taps(grp, col)[c0:c1]
+                            taps = a_taps(grp, col)[c0 * bpc:c1 * bpc]
                             rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=tp, wait=True, tile=Tile(col, 0))
                             f = rt._tasks[-1]
                             rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tp, wait=True)
@@ -1029,19 +1089,27 @@ def conv3x3w(
                     c0 = a_parts[-1][0]
                     rt.fill(B_l3l2.prod(), b, tap=TensorAccessPattern(
                         (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (b_before[chunks] - b_before[c0]) * k * N // 8],
-                        [0, 0, 0, 1]), task_group=tg, wait=False, tile=Tile(0, 0))
+                        [0, 0, 0, 1]), task_group=gtg, wait=gw, tile=Tile(0, 0))
                 for col in range(COLS):
                     if srcs:
                         # Runtime has no chained fill: fill registers the fifo's
                         # shim endpoint, then its task becomes the chain.
-                        taps = a_taps(grp, col)[a_parts[-1][0]:]
-                        rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=tg,
-                                wait=False, tile=Tile(col, 0))
+                        taps = a_taps(grp, col)[a_parts[-1][0] * bpc:]
+                        rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=gtg,
+                                wait=gw, tile=Tile(col, 0))
                         f = rt._tasks[-1]
-                        rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tg)
+                        rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, gtg, wait=gw)
+                    elif wide_tasks:  # a task per chunk
+                        for t in a_tap(grp, col):
+                            rt.fill(A_l3l2[col].prod(), x, tap=t, task_group=gtg, wait=gw, tile=Tile(col, 0))
+                    elif wide:
+                        taps = a_chain(grp, col)
+                        rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=gtg, wait=gw, tile=Tile(col, 0))
+                        f = rt._tasks[-1]
+                        rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, gtg, wait=gw)
                     else:
-                        rt.fill(A_l3l2[col].prod(), x, tap=a_tap(grp, col), task_group=tg,
-                                wait=False, tile=Tile(col, 0))
+                        rt.fill(A_l3l2[col].prod(), x, tap=a_tap(grp, col), task_group=gtg,
+                                wait=gw, tile=Tile(col, 0))
                     first = it * per_it
                     if n_ep and last:
                         rt.fill(A_l3l2[col].prod(), xe, tap=e_tap(first, col), task_group=tg,
@@ -1049,6 +1117,8 @@ def conv3x3w(
                     if epi_dot and last:
                         rt.fill(A_l3l2[col].prod(), xe, tap=e2_tap(first, col), task_group=tg,
                                 wait=False, tile=Tile(col, 0))
+                if gtg is not tg:
+                    rt.finish_task_group(gtg)
             for col in range(COLS):
                 rt.drain(C_l2l3[col].cons(), c, tap=c_tap(it, col), task_group=tg,
                          wait=True, tile=Tile(col, 0))
@@ -1077,15 +1147,27 @@ def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
     from aie.iron.device import from_name
     from aie.utils.hostruntime import set_current_device
     set_current_device(from_name("npu2", n_cols=None))
-    conv3x3w.specialize(groups=groups, wp=wp, chunks=chunks, aie_kernels=aie_kernels,
-                        b_l1_depth=b_l1_depth, slots=slots, in_cin=in_cin,
-                        classes=classes, prologue=prologue, narrow=narrow, epilogue=epilogue,
-                        mat=mat, srcs=srcs, out_rs=out_rs, add=add, stats=stats, coef=coef, coef_bwd=coef_bwd, coef_slot=coef_slot, epi_dot=epi_dot, program=program, phase=phase, merge=merge).compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
+    design = conv3x3w.specialize(groups=groups, wp=wp, chunks=chunks, aie_kernels=aie_kernels,
+                                 b_l1_depth=b_l1_depth, slots=slots, in_cin=in_cin,
+                                 classes=classes, prologue=prologue, narrow=narrow, epilogue=epilogue,
+                                 mat=mat, srcs=srcs, out_rs=out_rs, add=add, stats=stats, coef=coef, coef_bwd=coef_bwd,
+                                 coef_slot=coef_slot, epi_dot=epi_dot, program=program, phase=phase, merge=merge)
     shared = out / xclbin_name(program)
-    if not shared.exists():
-        tmp_x.replace(shared)
+    if shared.exists():
+        # Every stream of a program shares its cores and static configuration
+        # (the xclbin), so only this stream's runtime sequence is lowered: no
+        # core compile or link (23 vs ~60 s, the .bin byte-identical).
+        from aie.utils.compile.utils import compile_mlir_module
+        work = out / f".{key}.xclbin.prj"
+        work.mkdir(parents=True, exist_ok=True)
+        compile_mlir_module(design.compilable.generate_mlir(), insts_path=str(tmp_i), work_dir=str(work),
+                            options=["--no-compile", "--no-link"])
     else:
-        tmp_x.unlink()
+        design.compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
+        if not shared.exists():
+            tmp_x.replace(shared)
+        else:
+            tmp_x.unlink()
     if not keep_prj:
         shutil.rmtree(out / f".{key}.xclbin.prj", ignore_errors=True)
     tmp_i.replace(out / f"{key}.bin")

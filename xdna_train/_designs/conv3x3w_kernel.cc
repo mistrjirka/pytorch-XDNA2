@@ -190,17 +190,22 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
   if (hdr[4] == 0) return;
   // Padding rows of this window as a bitmap.  They come in runs (a whole
   // top/bottom image row, or one border column), so jump from run to run.
+  // A wide grid's window (rtp[RTP_SEG] = wp > 66) is 3 segments of WIN_R / 3
+  // rows, segment s from grid row s * wp of the window (the host's shim
+  // pattern): walk each from its own position.
   uint32_t pad[(WIN_R + 31) / 32 + 1] = {};
-  {
+  const int nseg = rtp[RTP_SEG] ? 3 : 1;
+  for (int sg = 0; sg < nseg; ++sg) {
     const int32_t wp = hdr[0], ip = hdr[1], m_total = hdr[2], hp = ip / wp;
-    int32_t q = hdr[5] + group * rtp[RTP_PSTEP] + rtp[RTP_CORE];
+    const int end = (sg + 1) * (WIN_R / nseg);
+    int32_t q = hdr[5] + group * rtp[RTP_PSTEP] + rtp[RTP_CORE] + sg * rtp[RTP_SEG];
     const int32_t t = q % ip;
     int32_t y = t / wp, x = t - (t / wp) * wp;
-    int r = 0;
-    while (r < WIN_R) {
+    int r = sg * (WIN_R / nseg);
+    while (r < end) {
       int run;
       if (q >= m_total) {
-        run = WIN_R - r;
+        run = end - r;
       } else if (y == 0 || y == hp - 1) {
         run = wp - x;
       } else if (x == 0 || x == wp - 1) {
@@ -212,7 +217,7 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
         x = wp - 1;
         continue;
       }
-      if (run > WIN_R - r) run = WIN_R - r;
+      if (run > end - r) run = end - r;
       for (int k = r; k < r + run; ++k) pad[k >> 5] |= 1u << (k & 31);
       r += run;
       q += run;

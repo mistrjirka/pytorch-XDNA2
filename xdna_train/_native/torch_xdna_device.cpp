@@ -2713,6 +2713,13 @@ constexpr int64_t kConv3x3wMaxStrip = 62;
 // Rows of one core's input window (conv3x3w.WIN_ROWS): a direct read of rows
 // group g reads buffer rows [g * 2048, g * 2048 + 2048 + this - 64).
 constexpr int64_t kConv3x3wWinRows = 64 + 2 * (kConv3x3wMaxWidth + 2) + 2;
+// Rows a conv window spans past its first row: a wide grid (wp > 66, chains
+// only) reads 3 segments of 66 rows at stride wp, a sum its window from the
+// core's first output pixel (conv3x3w.py `wide`, `add_shift`).
+int64_t conv_win_span(int64_t wp) {
+  return wp > kConv3x3wMaxWidth + 2 ? std::max(2 * wp + kConv3x3wWinRows / 3, wp + 1 + kConv3x3wWinRows)
+                                    : kConv3x3wWinRows;
+}
 
 struct Conv3x3wStrips {
   int64_t s = 1, so = 0, wg = 0;  // strips, output columns per strip, grid data width
@@ -5235,7 +5242,7 @@ std::shared_ptr<XdnaConvRows> host_rows(const at::Tensor& t, int64_t wp, int64_t
   ScopedMappedCpu phase("npu_conv3x3w.src_rows");
   const int64_t B = t.size(0), C = t.size(1), H = t.size(2), W = t.size(3);
   const int64_t kRs = rs ? rs : (C + 63) / 64 * 64;
-  const size_t bytes = static_cast<size_t>(groups * 2048 + kConv3x3wWinRows) * kRs * 2;
+  const size_t bytes = static_cast<size_t>(groups * 2048 + conv_win_span(wp)) * kRs * 2;
   auto buf = acquire_packed(bytes);
   const std::array<int64_t, 5> tag = {B, C, H, W, -kRs};  // never a pack shape (chunks > 0)
   if (buf->shape != tag) {
@@ -9351,7 +9358,8 @@ bool width_ok(int64_t c) { return c >= 1 && (c <= 128 || (c + 127) / 128 * 128 <
 bool per_channel(const Tensor* t, int64_t c) {
   return t && t->sizes.size() == 1 && t->sizes[0] == c && t->dtype == "BFloat16" && t->xdna;
 }
-bool grid_ok(const Tensor* t) { return whole(t) && width_ok(t->sizes[1]) && t->sizes[3] <= 64; }
+// Any width: a grid wider than 64 reads its windows as 3 segments (conv_win_span).
+bool grid_ok(const Tensor* t) { return whole(t) && width_ok(t->sizes[1]); }
 bool same_grid(const Tensor& a, const Tensor& b) {
   return a.sizes.size() == 4 && b.sizes.size() == 4 && a.sizes[0] == b.sizes[0] && a.sizes[2] == b.sizes[2] &&
          a.sizes[3] == b.sizes[3];
@@ -9384,7 +9392,8 @@ std::string conv_reason(const Node& n) {
   // A stride-2 input of several blocks: a phase run per block.
   if (!width_ok(w->sizes[1])) return "conv: cin " + std::to_string(w->sizes[1]);
   if (!width_ok(w->sizes[0])) return "conv: cout " + std::to_string(w->sizes[0]);
-  if (x->sizes[3] > 64) return "conv: width " + std::to_string(x->sizes[3]) + " (strips)";
+  // TODO(step 5): the phase run of a wide input (its windows; conv3x3w `wide`).
+  if (s2 && x->sizes[3] > 64) return "conv: stride 2 on width " + std::to_string(x->sizes[3]);
   if (!whole(x)) return "conv: input not a whole NPU tensor";
   return "";
 }
@@ -10294,7 +10303,7 @@ struct Grid {
     m_total = B * (H + 2) * wp;
     groups = R::ceil_div(m_total, R::kGroupOutRows);
     gs = R::ceil_div(m_total, kSumGroupRows);
-    read_rows = std::max(rows_alloc_groups(groups) * R::kGroupOutRows, gs * kSumGroupRows) + kConv3x3wWinRows;
+    read_rows = std::max(rows_alloc_groups(groups) * R::kGroupOutRows, gs * kSumGroupRows) + conv_win_span(wp);
     // ... and what a phase run reads (a stride-2 consumer of an output).
     if (H % 2 == 0 && W % 2 == 0) read_rows = std::max(read_rows, phase_plan(B, H, wp).read_rows);
   }
@@ -10476,23 +10485,35 @@ std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, 
       pro = ConvPrologueInput{op->rows, op->seg, op->keep};
     }
   }
+  bool host_pass = false;
   if (pro) {
     s.rs = pro->rows->row_stride;
-    for (int64_t b = 0; b < (s.rs == c ? 1 : c / 128); ++b) {
+    for (int64_t b = 0; b < (s.rs == c ? 1 : c / 128) && !host_pass; ++b) {
       auto at = g.npu_rows(*pro->rows, c, rows, b);
+      if (!at && !pro->seg) {
+        // Plain rows of another layout (the per-op path's strips, W > 64):
+        // through the host.  TODO: one host pack per use; gone once its
+        // producer is a chain stage (revisit if the census shows it).
+        host_pass = true;
+        s.at.clear();
+        break;
+      }
       if (!at) {
         if (lazy_debug()) std::fprintf(stderr, "lazy chain input: rows of another grid or too short\n");
         return std::nullopt;  // TODO: copy into a large enough buffer
       }
       s.at.push_back(*at);
     }
-    if (pro->seg) s.seg = *pro->seg;
-    keep.push_back(pro->rows);
-    keep.push_back(pro->keep);
-    return s;
+    if (!host_pass) {
+      if (pro->seg) s.seg = *pro->seg;
+      keep.push_back(pro->rows);
+      keep.push_back(pro->keep);
+      return s;
+    }
+    ensure_host_current(t);
   }
   const at::Tensor* plain = &t;
-  if (auto v = virtual_value_of(t)) {
+  if (auto v = host_pass ? nullptr : virtual_value_of(t)) {
     const XdnaLazySegment* sg = v->rows || v->composite != XdnaVirtualValue::Composite::None ||
             v->segments.size() != 1 ? nullptr : &v->segments[0];
     if (!sg || sg->up != 1 || sg->dy || sg->dx || virtual_value_of(sg->source) ||
@@ -11265,12 +11286,17 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     const auto& xt = *tensor_arg(node(k), 1);
     const auto m = rows_operand(xt, false);
     const XdnaAct want = relu ? XdnaAct::Relu : XdnaAct::None;
-    if (m) {
+    // Rows of another layout without a pending pointwise (the per-op path's
+    // strips, W > 64): through host rows.  TODO: one host pack, gone once
+    // their producer is a chain stage.
+    const bool other = m && !m->seg && !relu && !g.npu_rows(*m->rows, cw[k]);
+    if (other) ensure_host_current(xt);
+    if (m && !other) {
       if (!g.npu_rows(*m->rows, cw[k]) || (relu && !m->seg) || (m->seg && (m->seg->up != 1 || m->seg->act != want))) {
         return skip("an activation input not in NPU rows");
       }
       mask[k] = m->rows;
-    } else if (!virtual_value_of(xt) && xt.is_contiguous()) {
+    } else if (other || (!virtual_value_of(xt) && xt.is_contiguous())) {
       // Written out already (a host reader, e.g. the loss read the net's
       // output): its sign is the mask, read from host rows of it.
       mask[k] = host_rows(xt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(xt.size(1)));
@@ -11279,7 +11305,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     } else {
       return skip("an activation input in another lazy form");
     }
-    epi[k] = m && m->seg ? *m->seg : XdnaLazySegment();
+    epi[k] = m && m->seg && !other ? *m->seg : XdnaLazySegment();
     epi[k].act = relu ? XdnaAct::Relu : XdnaAct::Leaky;
     // FromEpi: no activation (slope 1), the mask input is the BatchNorm's z.
     epi[k].slope = S[k].grad == BackwardStage::FromEpi ? 1.f : relu ? 0.f : float(node(k).inputs[2].toScalar().toDouble());
@@ -11318,12 +11344,14 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   for (size_t k = 0; k < n_st; ++k) {
     if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromOutside) continue;
     const auto& gt = *tensor_arg(node(k), 0);
-    if (auto r = rows_of(gt)) {
-      if (!g.npu_rows(*r, cw[k]) || virtual_value_of(gt)->segments.size()) {
-        return skip("an outside gradient the stages cannot read");
-      }
+    auto r = rows_of(gt);
+    if (r && virtual_value_of(gt)->segments.size()) return skip("an outside gradient the stages cannot read");
+    if (r && g.npu_rows(*r, cw[k])) {
       outside_rows[k] = r;
-    } else if (!virtual_value_of(gt)) {
+    } else if (r || !virtual_value_of(gt)) {
+      // Plain, or rows of another layout (the per-op path's strips, W > 64:
+      // TODO one host pack, gone once their producer is a chain stage).
+      if (r) ensure_host_current(gt);
       outside_rows[k] = host_rows(gt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(gt.size(1)));
       flush_for_npu_read(*outside_rows[k]->npu, "conv chain input");
     } else {
