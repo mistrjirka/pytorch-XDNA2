@@ -7947,6 +7947,42 @@ at::Tensor convolution_cpu_xdna(
 // only: the backward runs as the 3x3 conv it is.  The im2col is a lazy
 // value of 9 shifted segments of the input: the conv pack builds it while
 // writing its rows, and it is written only if something else reads it.
+// A KxK conv of few input channels (a 7x7 / 9x9 stem; a chain stage, see
+// step_plan::im2col_node) as a 1x1 conv of its im2col at the output grid
+// (stride folded in): channel c * K * K + ky * K + kx (at::im2col's order)
+// holds x[c] at (s y + ky - p, s x + kx - p), so the weight is a plain
+// reshape.  The input comes from the host (the image), so the im2col (fewer
+// bytes than the 64-channel padded image rows at stride 2) replaces that pack.
+// Not on the per-op path: its cost model declines small 1x1 convs, and the
+// im2col would be host work for nothing.
+// TODO: at::im2col then the rows pack are two host passes; one gather into
+// the rows, as the 3x3 stem's lazy segments.  Its dW (a 1x1 dW: a matmul)
+// still runs on the CPU, as every 1x1 dW: the dense engine of the loss / fc
+// catalogue entry.
+std::pair<at::Tensor, at::Tensor> im2col_operands(const at::Tensor& input, const at::Tensor& weight,
+                                                  c10::SymIntArrayRef stride, c10::SymIntArrayRef padding) {
+  ScopedMappedCpu phase("aten::convolution.im2col");
+  ensure_host_current(input);
+  ensure_host_current(weight);
+  const int64_t B = input.size(0), C = input.size(1), K = weight.size(2);
+  const int64_t s0 = stride[0].expect_int(), s1 = stride[1].expect_int();
+  const int64_t p0 = padding[0].expect_int(), p1 = padding[1].expect_int();
+  const int64_t Ho = (input.size(2) + 2 * p0 - K) / s0 + 1, Wo = (input.size(3) + 2 * p1 - K) / s1 + 1;
+  // Inference tensors: the conv's weight cache keys on the tensor and is off
+  // for these, so a fresh one at a reused address cannot hit a stale encoding.
+  c10::InferenceMode no_cache;
+  auto cols = xdna_empty_like_shape({c10::SymInt(B), c10::SymInt(C * K * K), c10::SymInt(Ho), c10::SymInt(Wo)},
+                                    input.scalar_type());
+  cpu_alias(cols).view({B, C * K * K, Ho * Wo}).copy_(
+      at::im2col(cpu_alias(input).contiguous(), {K, K}, {1, 1}, {p0, p1}, {s0, s1}));
+  mark_host_dirty(cols);
+  auto w1 = xdna_empty_like_shape({c10::SymInt(weight.size(0)), c10::SymInt(C * K * K), c10::SymInt(1), c10::SymInt(1)},
+                                  weight.scalar_type());
+  cpu_alias(w1).copy_(cpu_alias(weight).reshape({weight.size(0), C * K * K, 1, 1}));
+  mark_host_dirty(w1);
+  return {cols, w1};
+}
+
 std::optional<std::pair<at::Tensor, at::Tensor>> stem_im2col(
     const at::Tensor& input, const at::Tensor& weight, c10::SymIntArrayRef stride,
     c10::SymIntArrayRef padding, c10::SymIntArrayRef dilation, bool transposed,
@@ -9215,6 +9251,7 @@ struct ChainStage {
   enum Kind { Conv, Bn, Act, Add, Pool } kind;
   size_t node = 0;          // index into the flush's order
   int src = -1, src2 = -1;  // stages feeding it (-1: a tensor from outside)
+  bool im2col = false;      // Conv: a 1x1 conv of its input's im2col (im2col_operands)
 };
 struct ForwardChain {
   std::vector<ChainStage> stages;
@@ -9370,6 +9407,7 @@ struct Stage {
   int up = -1;                       // FromUp: the upsample backward
   int64_t c0 = 0;                    // FromDx, FromUp, FromSlice: the first dX channel of the gradient
   bool dx_rows = false;              // FromUp, Up: its dX a Dx stage's rows
+  bool im2col = false;               // Conv: a KxK conv of an outside input as a 1x1 conv of its im2col
   int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
   int consumer = -1;                 // Epi: the BnB stage reading it
   int sub = -1;
@@ -9431,10 +9469,34 @@ std::string grid_of(const Tensor& t) {
   return std::to_string(t.sizes[0]) + "x" + std::to_string(t.sizes[2]) + "x" + std::to_string(t.sizes[3]);
 }
 
+// A KxK conv of few input channels (a stem): a 1x1 conv of its im2col at
+// the output grid (im2col_operands), input from outside.
+bool im2col_node(const Node& n) {
+  const auto *x = T(n, 0), *w = T(n, 1);
+  if (!x || !w || x->dtype != "BFloat16" || w->dtype != "BFloat16" || x->sizes.size() != 4 || w->sizes.size() != 4 ||
+      n.args.size() < 9 || num(n.args[6]) != 0 || num(n.args[8]) != 1 || !ints_are(n.args[5], 1)) {
+    return false;
+  }
+  const int64_t k = w->sizes[2];
+  return w->sizes[3] == k && k != 1 && k != 3 && x->sizes[1] == w->sizes[1] && x->sizes[1] * k * k <= 512 &&
+         n.args[3].kind == Value::Ints && n.args[3].ints.size() == 2 && n.args[4].kind == Value::Ints &&
+         n.args[4].ints.size() == 2 && whole(x) && width_ok(w->sizes[0]) &&
+         (n.args[2].kind == Value::None || per_channel(&n.args[2].t, w->sizes[0]));
+}
+// Its output grid.
+std::string im2col_grid(const Node& n) {
+  const auto &x = *T(n, 0), &w = *T(n, 1);
+  const auto &s = n.args[3].ints, &pd = n.args[4].ints;
+  const int64_t k = w.sizes[2];
+  return std::to_string(x.sizes[0]) + "x" + std::to_string((x.sizes[2] + 2 * pd[0] - k) / s[0] + 1) + "x" +
+         std::to_string((x.sizes[3] + 2 * pd[1] - k) / s[1] + 1);
+}
+
 // Why the conv3x3w stages do not take forward conv n ("" when they do).
 std::string conv_reason(const Node& n) {
   const auto *x = T(n, 0), *w = T(n, 1);
   if (!x || !w || x->dtype != "BFloat16") return "conv: not bf16";
+  if (im2col_node(n)) return "";
   // 3x3 (pad 1) or 1x1 (pad 0: the centre tap, tap class 1).
   const bool k1 = w->sizes.size() == 4 && w->sizes[2] == 1 && w->sizes[3] == 1;
   if (w->sizes.size() != 4 || ((w->sizes[2] != 3 || w->sizes[3] != 3) && !k1)) {
@@ -9867,15 +9929,18 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       if (why.empty()) {
         st.kind = Kind::Conv;
         // A stride-2 conv runs in its output grid's submission; its input is
-        // read (by the phase run) from outside it.
-        const bool s2 = stride2(n);
+        // read (by the phase run) from outside it.  An im2col conv reads its
+        // input from the host (im2col_operands).
+        st.im2col = im2col_node(n);
+        const bool s2 = stride2(n) && !st.im2col;
         st.src = s2 ? -1 : from(i, T(n, 0));
-        auto gs = grid_of(*T(n, 0));
+        if (st.im2col && st.src >= 0) why = "conv: KxK of a stage's output";  // TODO: an NPU im2col (phase-run style)
+        auto gs = st.im2col ? im2col_grid(n) : grid_of(*T(n, 0));
         if (s2) {
           const auto& x = *T(n, 0);
           gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / 2) + "x" + std::to_string(x.sizes[3] / 2);
         }
-        if (place(st, "fwd", gs, {}) < 0) why = "conv: input not ready for a submission";
+        if (why.empty() && place(st, "fwd", gs, {}) < 0) why = "conv: input not ready for a submission";
       }
     } else if (n.op == "aten::max_pool2d_with_indices.") {
       why = pool_reason(n);
@@ -10965,9 +11030,20 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     const auto& name = n.op.schema().name();
     return name == "aten::relu" || name == "aten::relu_" ? 0.f : float(n.inputs[1].toScalar().toDouble());
   };
+  // An im2col conv (a KxK stem): a 1x1 conv of these host operands.
+  std::vector<std::optional<std::pair<at::Tensor, at::Tensor>>> ic(n_st);
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!S[k].im2col) continue;
+    const auto& n = node(k);
+    const auto st = n.inputs[3].toIntVector(), pd = n.inputs[4].toIntVector();
+    const std::vector<c10::SymInt> sv(st.begin(), st.end()), pv(pd.begin(), pd.end());
+    ic[k] = im2col_operands(*tensor_arg(n, 0), *tensor_arg(n, 1), sv, pv);
+  }
+  auto conv_x = [&](size_t k) { return ic[k] ? &ic[k]->first : tensor_arg(node(k), 0); };
+  auto conv_w = [&](size_t k) { return ic[k] ? &ic[k]->second : tensor_arg(node(k), 1); };
   const at::Tensor* x0 = nullptr;
   for (size_t k = 0; k < n_st && !x0; ++k)
-    if (S[k].kind == ChainStage::Conv) x0 = tensor_arg(node(k), 0);
+    if (S[k].kind == ChainStage::Conv) x0 = conv_x(k);
   // One grid for every stage (stride-1 convs, element-wise rest); per stage
   // its input and output channels (a conv's from its weight).
   // A stride-2 conv's grid is its output's (its input is read through a
@@ -10982,15 +11058,15 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   std::vector<bool> s2(n_st, false), k1(n_st, false), pool(n_st, false);
   for (size_t k = 0; k < n_st; ++k) {
     pool[k] = S[k].kind == ChainStage::Pool;
-    s2[k] = S[k].kind == ChainStage::Conv && ints_are(node(k).inputs[3], 2);
-    k1[k] = S[k].kind == ChainStage::Conv && tensor_arg(node(k), 1)->size(2) == 1;
+    s2[k] = S[k].kind == ChainStage::Conv && !ic[k] && ints_are(node(k).inputs[3], 2);
+    k1[k] = S[k].kind == ChainStage::Conv && conv_w(k)->size(2) == 1;
   }
   size_t k0 = 0;  // the first conv (its input is x0)
   while (k0 < n_st && S[k0].kind != ChainStage::Conv) ++k0;
   const int64_t f0 = k0 < n_st && s2[k0] ? 2 : 1;
   const int64_t gh = x0 ? x0->size(2) / f0 : 0, gw = x0 ? x0->size(3) / f0 : 0;
   for (size_t k = 0; k < n_st; ++k) {
-    const auto* t = tensor_arg(node(k), 0);
+    const auto* t = S[k].kind == ChainStage::Conv ? conv_x(k) : tensor_arg(node(k), 0);
     const int64_t f = s2[k] || pool[k] ? 2 : 1;
     if (!t || t->dim() != 4 || t->size(0) != x0->size(0) || t->size(2) != gh * f || t->size(3) != gw * f) {
       return skip("not one grid");
@@ -11092,7 +11168,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     const int l = i == 0 ? S[k].src : S[k].src2;
     Src s;
     if (l < 0) {
-      auto o = outside_source(*tensor_arg(node(k), size_t(i)), g, cin[k], host, keep);
+      auto o = outside_source(i == 0 && ic[k] ? ic[k]->first : *tensor_arg(node(k), size_t(i)), g, cin[k], host, keep);
       if (!o) return std::nullopt;
       s.at = o->at;
       s.rs = o->rs;
@@ -11450,7 +11526,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       object(o, src[k][0], ch, cin_r[k]);
     };
     if (S[k].kind == ChainStage::Conv) {
-      const auto& weight = *tensor_arg(n, 1);
+      const auto& weight = *conv_w(k);
       ensure_host_current(weight);
       auto w = cpu_alias(weight).contiguous();
       int64_t wcin = cin_r[k];
@@ -12841,6 +12917,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.node = size_t(st.node);
     cs.src = local_index(sub, st.src);
     cs.src2 = local_index(sub, st.src2);
+    cs.im2col = st.im2col;
     c.stages.push_back(cs);
   }
   return c;
