@@ -7,8 +7,14 @@ within 1 bf16 ulp, most bit-exact; without weight decay a zero gradient
 keeps zero moments zero (sqrt(0) must not give NaN).
 
 Runs with the system Python (pyxrt).
-usage: run_adam_hw.py ARTIFACT_DIR [CHUNKS]   (holds adam.xclbin and
-n<CHUNKS>.bin: adam.py --chunks CHUNKS, default 64)
+Then the pack stage: a 3x3 weight's state in its chunk
+order, one step, and every forward and dX weight object in F and D
+byte-equal to the host packer's (conv_pack.cpp, ported below) of the NPU's
+updated weights, prologue slots and the block's extra object untouched.
+
+usage: run_adam_hw.py ARTIFACT_DIR [CHUNKS CIN COUT]   (holds adam.xclbin and
+the stream: adam.py --chunks CHUNKS --cin CIN --cout COUT --f-obs F --d-obs D
+with F = 10 CIN / 64 + 1, D = 10 COUT / 64 + 1; default 608 256 256)
 """
 import sys
 import time
@@ -18,8 +24,18 @@ import numpy as np
 import pyxrt
 
 art = Path(sys.argv[1])
-CHUNKS, CHUNK = int(sys.argv[2]) if len(sys.argv) > 2 else 64, 1024
+CHUNKS, CIN, COUT = (int(v) for v in sys.argv[2:5]) if len(sys.argv) > 4 else (608, 256, 256)
+CHUNK = 1024
 N = CHUNKS * CHUNK
+OBJ, SLOT, ROWS, OUT_OBJ, IN_OBJ = 9216, 10, 4, 3 * 1024, 5 * 1024
+F_OBS, D_OBS = SLOT * CIN // 64 + 1, SLOT * COUT // 64 + 1
+KEY = f"n{CHUNKS}_i{CIN}_o{COUT}_f{F_OBS}_d{D_OBS}"
+# adam.py's buffer sizes: P = the scalars' copies + staging (per column the
+# largest kind's 18 steps x 4 rows per group of 4 pairs).
+gf, gd = -(-(COUT // 128) * (CIN // 64) // 4), -(-(CIN // 128) * (COUT // 64) // 4)
+PER_COL = 18 * max(-(-gf // 8), -(-gd // 8))
+P_ELEMS = ROWS * IN_OBJ + 8 * PER_COL * ROWS * OUT_OBJ
+F_BYTES, D_BYTES = COUT // 128 * F_OBS * OBJ, CIN // 128 * D_OBS * OBJ
 dev = pyxrt.device(0)
 xb = pyxrt.xclbin(str(art / "adam.xclbin"))
 dev.register_xclbin(xb)
@@ -47,7 +63,7 @@ def bo(nbytes, gid, data=None, instr=False):
 
 
 def state(g, p, m, v):
-    s = np.zeros((CHUNKS, 5 * CHUNK), np.uint16)
+    s = np.zeros((CHUNKS, IN_OBJ), np.uint16)
     s[:, :2 * CHUNK] = g.astype(np.float32).reshape(CHUNKS, CHUNK).view(np.uint16)
     for i, a in enumerate((p, m, v)):
         s[:, (2 + i) * CHUNK:(3 + i) * CHUNK] = a.reshape(CHUNKS, CHUNK)
@@ -69,7 +85,21 @@ def reference(g, p, m, v, lr, b1, b2, eps, wd, step, adamw):
     return bf16(p), bf16(m), bf16(v)
 
 
-ins = np.fromfile(art / f"n{CHUNKS}.bin", dtype=np.uint32)
+def pack_objects(w, cout, cin):
+    """conv_pack.cpp xdna_conv3x3w_pack_weights_plan_bfp16 for every (output
+    block, input chunk, tap): w [cout][cin][9] bf16 bits -> [ob][ch][t][9216] bytes."""
+    nob, nch = cout // 128, cin // 64
+    # [ob][n16 8][two 2][nl 8] x [ch][k8 8][kl 8] x [t]
+    v = w.reshape(nob, 8, 2, 8, nch, 8, 8, 9).transpose(0, 4, 7, 1, 5, 2, 3, 6)  # ob ch t n16 k8 two nl kl
+    e = ((v >> 7) & 0xFF).astype(np.int64)
+    mx = e.max(axis=-1)
+    f = f32(v).astype(np.float64) * np.exp2(133.0 - mx)[..., None]
+    q = np.clip(np.rint(f), -128, 127).astype(np.int8).view(np.uint8)
+    out = np.concatenate([mx.astype(np.uint8)[..., None], q], axis=-1)  # [.., 9]
+    return out.reshape(nob, nch, 9, OBJ)
+
+
+ins = np.fromfile(art / f"{KEY}.bin", dtype=np.uint32)
 ibo = bo(ins.nbytes, 1, ins, instr=True)
 rng = np.random.default_rng(0)
 p = bf16(rng.standard_normal(N) * 0.05)
@@ -83,13 +113,22 @@ for step, (wd, adamw) in enumerate(((0.0, False), (0.01, False), (0.01, True)), 
     g = (rng.standard_normal(N) * 1e-2).astype(np.float32)
     g[::97] = 0
     s = state(g, p, m, v)
-    sbo = bo(s.nbytes, 3, s)
-    obo = bo(s.nbytes, 5, s)
+    # S and O one buffer (in place, as the backend runs it: the pack stage
+    # reads the updated P from S).
+    sbo = obo = bo(s.nbytes, 3, s)
     prm = np.array([-lr / (1 - b1 ** step), 1 / np.sqrt(1 - b2 ** step), eps, 1 - b1, b2, 1 - b2,
                     0.0 if adamw else wd, 1 - lr * wd if adamw else 1.0], np.float32)
-    pbo = bo(prm.nbytes, 4, prm)
+    pv = np.zeros(P_ELEMS, np.uint16)
+    for r in range(ROWS):
+        pv[r * IN_OBJ:r * IN_OBJ + 16] = prm.view(np.uint16)
+    pbo = bo(pv.nbytes, 4, pv)
+    fbo = bo(F_BYTES, 6, np.full(F_BYTES, 0xA5, np.uint8))
+    dbo = bo(D_BYTES, 7, np.full(D_BYTES, 0xA5, np.uint8))
     t0 = time.perf_counter()
-    k(3, ibo, len(ins), sbo, pbo, obo).wait(20000)
+    state_ = k(3, ibo, len(ins), sbo, pbo, obo, fbo, dbo).wait(20000)
+    if state_ != pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
+        print(f"step {step}: run {state_}")
+        failures.append(f"{step} run")
     ms = 1e3 * (time.perf_counter() - t0)
     obo.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
     o = np.frombuffer(obo.read(s.nbytes, 0), np.uint16).reshape(CHUNKS, 5 * CHUNK)
@@ -107,5 +146,24 @@ for step, (wd, adamw) in enumerate(((0.0, False), (0.01, False), (0.01, True)), 
         failures.append(f"{step} zero moments")
         print(f"step {step}: zero moments FAIL")
     p, m, v = got
+    nob, nch = COUT // 128, CIN // 64
+    real = nob * nch * 72 * CHUNK
+    # state chunk ((ob nch + ch) 9 + t) 8 + 2 rowc + half, inside [cib][cob][a][e]
+    w = got[0][:real].reshape(nob, nch, 9, 4, 2, 4, 4, 8, 8)  # ob ch t rowc half cib cob a e
+    w = w.transpose(0, 3, 6, 8, 1, 4, 5, 7, 2).reshape(COUT, CIN, 9)  # co = (ob rowc cob e), ci = (ch half cib a)
+    for name, wt, bo_, nbytes, obs in (("forward", w, fbo, F_BYTES, F_OBS),
+                                       ("dX", w.transpose(1, 0, 2)[:, :, ::-1].copy(), dbo, D_BYTES, D_OBS)):
+        bo_.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
+        got_b = np.frombuffer(bo_.read(nbytes, 0), np.uint8).reshape(-1, obs, OBJ)
+        ref_b = pack_objects(wt, wt.shape[0], wt.shape[1])
+        nc = wt.shape[1] // 64
+        taps = got_b[:, :SLOT * nc].reshape(-1, nc, SLOT, OBJ)
+        ok_taps = np.array_equal(taps[:, :, 1:], ref_b)
+        ok_slots = np.all(taps[:, :, 0] == 0xA5) and np.all(got_b[:, SLOT * nc:] == 0xA5)
+        bad = int(np.sum(np.any(taps[:, :, 1:] != ref_b, axis=-1)))
+        print(f"step {step} pack {name}: {'OK' if ok_taps and ok_slots else 'FAIL'} "
+              f"({bad} of {ref_b.shape[0] * ref_b.shape[1] * 9} objects differ, slots kept {ok_slots})")
+        if not (ok_taps and ok_slots):
+            failures.append(f"{step} pack {name}")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

@@ -74,8 +74,79 @@ static inline vf recip(vf x) {
   return y;
 }
 
+// bfp16ebs8 group of 8 bf16 values (bits v[0], v[st], ..): one exponent
+// byte (the largest biased exponent e_max), then 8 int8 mantissas
+// RNE(f 2^(133 - e_max)) clamped to [-128, 127], as conv_pack.cpp's
+// xdna_conv3x3w_pack_weights_plan_bfp16.  With M the significand with its
+// hidden bit (value M 2^(max(e, 1) - 134)), that is M >> (e_max + 1 -
+// max(e, 1)) rounded to nearest even: integer ops only.
+static inline void quantize8(const uint16_t *__restrict v, int st, uint8_t *__restrict o) {
+  int mx = 0;
+  for (int l = 0; l < 8; ++l) {
+    const int e = (v[l * st] >> 7) & 0xFF;
+    mx = e > mx ? e : mx;
+  }
+  o[0] = uint8_t(mx);
+  for (int l = 0; l < 8; ++l) {
+    const uint16_t b = v[l * st];
+    const int e = (b >> 7) & 0xFF;
+    const int m = (e ? 0x80 : 0) | (b & 0x7F);
+    int sh = mx + 1 - (e ? e : 1);
+    sh = sh > 15 ? 15 : sh;
+    int q = m;
+    if (sh > 0) {
+      const int r = m >> sh, rem = m & ((1 << sh) - 1), half = 1 << (sh - 1);
+      q = r + ((rem > half || (rem == half && (r & 1))) ? 1 : 0);
+    }
+    if (b & 0x8000) q = -q;
+    q = q > 127 ? 127 : (q < -128 ? -128 : q);
+    o[1 + l] = uint8_t(int8_t(q));
+  }
+}
+
 extern "C" {
 
+// Half a conv weight object (4 n16 blocks: 64 output x 64 input channels,
+// 4608 B, layout [n16][k8][2][8 n][1 + 8 k]) from 4 state chunks (adam.py:
+// [2 co slices rl][2 ci halves h], each [4 ci blk][4 co blk][8 ci][8 co]).
+//   mode 0, forward object (n = co, k = ci): n16 = 2 rl + co blk / 2,
+//     k8 = 4 h + ci blk.
+//   mode 1, dX object W'[ci][co] (n = ci, k = co): n16 = 2 h + ci blk / 2,
+//     k8 = 4 rl + co blk.
+// in holds a 5th chunk's worth of filler (the Adam stage's object size).
+// Each ExternalFunction compiles this file on its own: one function each.
+#ifdef PACK_ONLY
+void pack_half(const bfloat16 *__restrict in, bfloat16 *__restrict out, int32_t mode) {
+  const uint16_t *v = reinterpret_cast<const uint16_t *>(in);
+  uint8_t *ob = reinterpret_cast<uint8_t *>(out);
+  for (int n16 = 0; n16 < 4; ++n16)
+    for (int k8 = 0; k8 < 8; ++k8)
+      for (int two = 0; two < 2; ++two)
+        for (int nl = 0; nl < 8; ++nl) {
+          uint8_t *o = ob + (((n16 * 8 + k8) * 2 + two) * 8 + nl) * 9;
+          const int nb = (n16 & 1) * 2 + two, kb = k8 & 3;  // n block, k block in their chunk
+          if (mode == 0) {  // chunk (rl = n16 / 2, h = k8 / 4), [kb ci blk][nb co blk][a = k][e = nl]
+            const int c = (n16 >> 1) * 2 + (k8 >> 2);
+            quantize8(v + c * 1024 + ((kb * 4 + nb) * 8) * 8 + nl, 8, o);
+          } else {  // chunk (rl = k8 / 4, h = n16 / 2), [nb ci blk][kb co blk][a = nl][e = k]
+            const int c = (k8 >> 2) * 2 + (n16 >> 1);
+            quantize8(v + c * 1024 + ((nb * 4 + kb) * 8 + nl) * 8, 1, o);
+          }
+        }
+}
+
+#endif
+
+#ifdef PARAMS_ONLY
+// The step's scalars from the first object of the dispatch (adam.py).
+void adam_params(const bfloat16 *__restrict in, float *__restrict prm) {
+  const float *f = reinterpret_cast<const float *>(in);
+  for (int i = 0; i < 8; ++i) prm[i] = f[i];
+}
+
+#endif
+
+#ifdef ADAM_ONLY
 void adam_chunk(const bfloat16 *__restrict in, bfloat16 *__restrict out, const float *__restrict prm) {
   const vf nstep = bcast(prm[PRM_NSTEP]), ibc2 = bcast(prm[PRM_IBC2]), eps = bcast(prm[PRM_EPS]);
   const vf c1 = bcast(prm[PRM_C1]), b2 = bcast(prm[PRM_B2]), c2 = bcast(prm[PRM_C2]);
@@ -102,4 +173,5 @@ void adam_chunk(const bfloat16 *__restrict in, bfloat16 *__restrict out, const f
   }
 }
 
+#endif
 }  // extern "C"
