@@ -8,9 +8,9 @@ Phase output against numpy bit for bit; the conv against FP64.
 
 Runs with the system Python (pyxrt).
 usage: run_conv3x3w_phase_hw.py ARTIFACT_DIR [B H W C]   (default 8 16 16 128)
-ARTIFACT_DIR holds conv3x3w-phase.xclbin, conv3x3w.xclbin and, for B8 16x16
+ARTIFACT_DIR holds conv3x3w-phase+pool.xclbin, conv3x3w.xclbin and, for B8 16x16
 C128: g8_w18_c2_i128_x16 (--groups 8 --wp 18 --chunks 2 --in-cin 128
---phase 16 --program phase) and the stride-2 conv (128 outputs)
+--phase 16 --program phase+pool) and the stride-2 conv (128 outputs)
 g1_w10_c8_i512_t0-2-2-2-2 (--groups 1 --wp 10 --chunks 8 --in-cin 512
 --classes 0,2,2,2,2).
 """
@@ -105,10 +105,10 @@ g[:, 0], g[:, :, 0] = 0x7fc0, 0x7fc0  # NaN in pads: the stage must not read the
 rows[:m_total] = g.reshape(m_total, C)
 pro = np.concatenate([h.prologue_object(sc[c * 64:(c + 1) * 64], sh[c * 64:(c + 1) * 64], SLOPE, B, H, W)
                       for c in range(C // 64)])
-kp = kernel("phase")
+kp = kernel("phase+pool")
 out_rows = U * 64
 ob = bo(kp, 5, np.full(out_rows * 4 * C, 0x7fc0, np.uint16))
-run(f"g{B}_w{wp}_c{C // 64}_i{C}_x{H}", "phase", {0: [(bo(kp, 3, rows), 0)], 1: [(bo(kp, 4, pro), 0)], 2: [(ob, 0)]})
+run(f"g{B}_w{wp}_c{C // 64}_i{C}_x{H}", "phase+pool", {0: [(bo(kp, 3, rows), 0)], 1: [(bo(kp, 4, pro), 0)], 2: [(ob, 0)]})
 got = get(ob, out_rows * 4 * C * 2).reshape(out_rows, 4 * C)[:m_half]
 
 # Reference: act(bf16(x * bf16(scale) + shift)) per phase, standard half grid.

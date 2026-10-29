@@ -280,7 +280,9 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
 // bits[2], -, float sums[2][128] (g, then g*x)}.  C row r is padded pixel
 // r + wp + 1.  pS holds per half (at hf * 4096) the prologue's parameter
 // layout: bf16 scale and float shift per 8-channel block, int32 hdr[8] at
-// byte 3072 = {wp, (H+2)*wp, m_total, slope bits, -, row0}.
+// byte 3072 = {wp, (H+2)*wp, m_total, slope bits, -, row0, eq}.
+// eq != 0 (the max pool backward's select): g = z == 0 ? dz : 0, x being
+// the pool's index rows and shift -p for phase p (scale 1).
 // Narrow stream (rtp[RTP_NPASS] == 2): the halves are two consecutive groups
 // of the same 64 channels, so each half has its own valid map, both use the
 // parameters at 0 and sum into channels 0-63.
@@ -341,6 +343,7 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
   bfloat16 slope;
   __builtin_memcpy(&slope, &slope16, 2);
   const bool sum_g = phase == 0, sum_gx = phase != 0 || rtp[RTP_EPID] == 0;
+  const auto eqm = aie::mask<64>::from_uint32(hdr[6] ? ~0u : 0u, hdr[6] ? ~0u : 0u);
   bfloat16 *__restrict c = pC + hf * DIM_M * DIM_N;
   float *__restrict sums = reinterpret_cast<float *>(est + 4);
   const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
@@ -359,7 +362,8 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
       bfloat16 *__restrict pc = c + (zb * (DIM_N / 8) + j) * 64;
       const auto dz = aie::load_v<64>(pc);
       const auto ds = aie::mul(dz, slope).template to_vector<bfloat16>();
-      const auto g = aie::select(ds, dz, aie::gt(z, zeros));
+      // Both masks and a lane mask pick one: a branch here would copy the loop.
+      const auto g = aie::select(ds, dz, (aie::eq(z, zeros) & eqm) | (aie::gt(z, zeros) & ~eqm));
       aie::store_v(pc, g);
       const uint32_t bits = (valid[zb >> 2] >> ((zb & 3) * 8)) & 0xFFu;
       const auto m = aie::mask<64>::from_uint32(kSpread4e[bits & 15], kSpread4e[bits >> 4]);
@@ -445,6 +449,7 @@ void phase_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, 
 #ifdef STUB_BODY  // left out of this program
   return;
 #endif
+  if (rtp[RTP_QCH]) return;  // pool mode (pool_unit)
   const char *__restrict base_p = reinterpret_cast<const char *>(pS);
   const int32_t *__restrict hdr = reinterpret_cast<const int32_t *>(base_p + 3072);
   const int32_t wp = hdr[0], ip = hdr[1], nb = hdr[2] / ip;
@@ -509,6 +514,119 @@ void phase_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, 
     }
   }
   aie::set_rounding(saved_rounding);
+}
+#endif
+
+#ifdef POOL_ONLY
+#ifndef WIN_R
+#error "WIN_R (window rows) must be defined"
+#endif
+#ifndef PNOUNROLL
+#define PNOUNROLL _Pragma("clang loop unroll(disable)")
+#endif
+// Pool mode (conv3x3w.py --pool): 2x2 stride-2 max pool on the NPU.  Unit u
+// of this core (state[2] counts them; u = n * 32 + core) is 64 consecutive
+// positions q0.. of the standard half grid (wph = W/2 + 2 columns, H/2 + 2
+// rows per image).  A real position (b, yh, xh) pools the full grid pixels
+// p, p + 1, p + wp, p + wp + 1, p = b ip + (2 yh - 1) wp + 2 xh - 1.  The
+// input arrives as rtp[RTP_PNW] windows of WIN_R rows, window w from the
+// unit's base (the row of its first real p) + w S, S = 2 wp (WIN_R / 2 wp):
+// whole row pairs, so a position's 4 pixels lie in the window holding p
+// (conv3x3w.py pool_plan; a window the unit does not need holds nothing).
+// Each pixel goes through the prologue first (B object, prologue_window's
+// layout and rounding; its padding mask is not needed: no real position
+// reads a pad).  Half 0 of the object gets the max, half 1 the first max's
+// index (0-3, torch's scan order: strict >, dy then dx) as bf16; padding
+// positions 0.  Lanes: 16-lane loads of 2 rows (the parameters' first 16
+// lanes are the same 8 channels twice); lane l < 8 is channel l of the first.
+// TODO: 8 positions per vector (filter_even of 16 rows) if pools show up
+// in the NPU-resident profile.
+void pool_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, bfloat16 *__restrict pC,
+               const int32_t *__restrict rtp, int32_t *__restrict state, int32_t w) {
+#ifdef STUB_BODY  // left out of this program
+  return;
+#endif
+  if (!rtp[RTP_QCH]) return;  // phase mode (phase_unit)
+  const char *__restrict base_p = reinterpret_cast<const char *>(pS);
+  const bfloat16 *__restrict scb = reinterpret_cast<const bfloat16 *>(base_p);
+  const float *__restrict shb = reinterpret_cast<const float *>(base_p + 1024);
+  const int32_t *__restrict hdr = reinterpret_cast<const int32_t *>(base_p + 3072);
+  const int32_t wp = hdr[0], ip = hdr[1], nb = hdr[2] / ip;
+  const int32_t hh = (ip / wp - 2) / 2, wph = (wp - 2) / 2 + 2, per = (hh + 2) * wph;
+  const int32_t S = 2 * wp * (WIN_R / (2 * wp));
+  const int32_t q0 = (state[2] * 32 + rtp[RTP_CORE] / 64) * 64;
+  int32_t b0 = q0 / per, yh0 = (q0 - b0 * per) / wph, xh0 = q0 - b0 * per - yh0 * wph;
+  // The unit's base: the row of its first real position.
+  int32_t base = 0;
+  {
+    int32_t b = b0, yh = yh0, xh = xh0;
+    PNOUNROLL for (int32_t m = 0; m < 64; ++m) {
+      if (b < nb && yh != 0 && yh != hh + 1 && xh != 0 && xh != wph - 1) {
+        base = b * ip + (2 * yh - 1) * wp;
+        break;
+      }
+      if (++xh == wph) {
+        xh = 0;
+        if (++yh == hh + 2) {
+          yh = 0;
+          ++b;
+        }
+      }
+    }
+  }
+  const int32_t lo = base + w * S;
+  const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
+  const uint16_t slope16 = static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
+  bfloat16 slope;
+  __builtin_memcpy(&slope, &slope16, 2);
+  const bool on = hdr[4] != 0;
+  const aie::vector<bfloat16, 16> i0 = aie::zeros<bfloat16, 16>();
+  const aie::vector<bfloat16, 16> i1 = aie::broadcast<bfloat16, 16>(1.0f);
+  const aie::vector<bfloat16, 16> i2 = aie::broadcast<bfloat16, 16>(2.0f);
+  const aie::vector<bfloat16, 16> i3 = aie::broadcast<bfloat16, 16>(3.0f);
+  int32_t b = b0, yh = yh0, xh = xh0;
+  PNOUNROLL for (int32_t m = 0; m < 64; ++m) {
+    bfloat16 *__restrict orow = pC + (m / 8) * 512 + (m % 8) * 8;
+    const bool real = b < nb && yh != 0 && yh != hh + 1 && xh != 0 && xh != wph - 1;
+    const int32_t p = b * ip + (2 * yh - 1) * wp + 2 * xh - 1 - lo;
+    if (real && p >= 0 && p < S) {
+      PNOUNROLL for (int32_t j = 0; j < 8; ++j) {
+        const bfloat16 *__restrict r0 = win + j * WIN_R * 8 + p * 8;
+        const aie::vector<bfloat16, 16> vsc = aie::load_v<16>(scb + j * 64);
+        const aie::vector<float, 16> vsh = aie::load_v<16>(shb + j * 64);
+        auto act = [&](const bfloat16 *__restrict q) {
+          const auto x = aie::load_unaligned_v<16>(q, 8);
+          if (!on) return x;
+          aie::accum<accfloat, 16> acc;
+          acc.from_vector(vsh);
+          acc = aie::mac(acc, x, vsc);
+          const auto y = acc.template to_vector<bfloat16>();
+          return aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
+        };
+        const auto va = act(r0), vb = act(r0 + 8), vc = act(r0 + wp * 8), vd = act(r0 + wp * 8 + 8);
+        const auto mx = aie::max(aie::max(va, vc), aie::max(vb, vd));
+        auto idx = aie::select(i3, i2, aie::eq(vc, mx));
+        idx = aie::select(idx, i1, aie::eq(vb, mx));
+        idx = aie::select(idx, i0, aie::eq(va, mx));
+        aie::store_v(orow + j * 64, mx.template extract<8>(0));
+        aie::store_v(orow + 4096 + j * 64, idx.template extract<8>(0));
+      }
+    } else if (!real && w == 0) {
+      PNOUNROLL for (int32_t j = 0; j < 8; ++j) {
+        aie::store_v(orow + j * 64, aie::zeros<bfloat16, 8>());
+        aie::store_v(orow + 4096 + j * 64, aie::zeros<bfloat16, 8>());
+      }
+    }
+    if (++xh == wph) {
+      xh = 0;
+      if (++yh == hh + 2) {
+        yh = 0;
+        ++b;
+      }
+    }
+  }
+  aie::set_rounding(saved_rounding);
+  if (w + 1 == rtp[RTP_PNW]) state[2] = state[2] + 1 == rtp[RTP_PIT] ? 0 : state[2] + 1;
 }
 #endif
 

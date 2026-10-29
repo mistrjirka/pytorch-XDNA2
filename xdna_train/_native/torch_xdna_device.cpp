@@ -792,6 +792,8 @@ struct XdnaAllocation {
   std::mutex virtual_mutex;
   std::shared_ptr<XdnaVirtualValue> virtual_value;
   std::shared_ptr<XdnaChannelStats> channel_stats;
+  // A chain pool's indices: its index rows (struct XdnaPoolIndex).
+  std::shared_ptr<struct XdnaPoolIndex> pool_index;
   std::vector<c10::weak_intrusive_ptr<c10::StorageImpl>> dependents;
 
   // Lazy graph: recorded nodes that read or write this storage.
@@ -1259,6 +1261,32 @@ void attach_channel_stats(const at::Tensor& t, std::shared_ptr<XdnaChannelStats>
   stats->storage_offset = t.storage_offset();
   std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
   allocation->channel_stats = std::move(stats);
+}
+
+// The index rows a chain max pool wrote (conv3x3w --pool: rows of rs
+// channels, the first max's phase 0-3 at channel c0 + ch, standard half
+// grid), attached to its indices tensor, whose values they are: the
+// backward's select reads them, a host reader converts them (a pending host
+// write).  weak: the pending write and the pool's output hold the buffer.
+struct XdnaPoolIndex {
+  std::weak_ptr<Conv3x3wPacked> rows;
+  int64_t rs = 0, c0 = 0;
+  uint64_t epoch = 0;
+};
+void attach_pool_index(const at::Tensor& t, std::shared_ptr<XdnaPoolIndex> index) {
+  auto* allocation = allocation_from_tensor(t);
+  index->epoch = allocation->write_epoch.load();
+  std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+  allocation->pool_index = std::move(index);
+}
+bool is_xdna(const at::Tensor& t);
+std::shared_ptr<XdnaPoolIndex> pool_index_of(const at::Tensor& t) {
+  if (!is_xdna(t)) return nullptr;
+  auto* allocation = allocation_from_tensor(t);
+  std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+  auto index = allocation->pool_index;
+  if (!index || index->epoch != allocation->write_epoch.load() || index->rows.expired()) return nullptr;
+  return index;
 }
 
 // The statistics attached to t, if they still describe its values.
@@ -9184,7 +9212,7 @@ void execute_node(DeferredNode& n) {
 // prologue per source).  src links point at the stage that produced an
 // input; an input with no link comes from outside the chain.
 struct ChainStage {
-  enum Kind { Conv, Bn, Act, Add } kind;
+  enum Kind { Conv, Bn, Act, Add, Pool } kind;
   size_t node = 0;          // index into the flush's order
   int src = -1, src2 = -1;  // stages feeding it (-1: a tensor from outside)
 };
@@ -9251,15 +9279,16 @@ namespace step_plan {
 // fragments its submission needs ("stats+coef"); "base" keeps the epilogue
 // and is the per-op convs' own program (no switch), so a submission it
 // covers runs there.  "" when the fragments do not fit the program memory.
-enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4, kPhase = 8 };
-constexpr const char* kFragmentNames[] = {"stats", "coef", "epilogue", "phase"};
-constexpr int64_t kFragmentBytes[] = {1584, 4448, 2160, 2640};
-constexpr int64_t kCoreBytes = 8704, kProgramBytes = 16384;
+enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4, kPhase = 8, kPool = 16 };
+constexpr const char* kFragmentNames[] = {"stats", "coef", "epilogue", "phase", "pool"};
+constexpr int64_t kFragmentBytes[] = {1584, 4736, 2080, 2016, 2096};
+constexpr int kFragments = 5;
+constexpr int64_t kCoreBytes = 9552, kProgramBytes = 16384;
 std::string program_for(unsigned needs) {
   if ((needs & ~unsigned(kEpilogue)) == 0) return "base";
   int64_t bytes = kCoreBytes;
   std::string name;
-  for (int f = 0; f < 4; ++f)
+  for (int f = 0; f < kFragments; ++f)
     if (needs & (1u << f)) {
       bytes += kFragmentBytes[f];
       name += (name.empty() ? "" : "+") + std::string(kFragmentNames[f]);
@@ -9294,18 +9323,25 @@ struct Node {
 };
 using Graph = std::vector<Node>;
 
-enum class Kind { Conv, Bn, Act, Add, Epi, BnB, Sum };
+// Pool: a 2x2 max pool, its output grid's stage (a pool run before the
+// submission reads its input, as a stride-2 conv's phase run does).  Forward
+// kinds come before Epi (forward_chain vs backward_chain).
+enum class Kind { Conv, Bn, Act, Add, Pool, Epi, BnB, Sum };
 // FromEpi: a second BatchNorm backward of an Epi stage's gradient (resnet's
 // downsample: bn2 and the shortcut's BatchNorm read the same g): an identity
 // conv of that g whose epilogue sums g and g z for this BatchNorm's input z.
 // TODO(step 5): a second dot phase in the epilogue instead (saves a pass).
-enum class Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi };
+// FromPool: its gradient is a 2x2 max pool backward's (conv: that node),
+// alone or added to an outside gradient (add: that add): per phase an
+// identity conv of dY keeping it where the forward pool's index is that
+// phase, the merge, then the identity conv with the epilogue (as FromDx2).
+enum class Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi, FromPool };
 struct Stage {
   Kind kind = Kind::Conv;
   int node = 0;
   int src = -1, src2 = -1;           // forward links; BnB: its Epi
   Grad grad = Grad::FromOutside;     // Epi
-  int conv = -1, add = -1;           // Epi FromDx / FromSkip / FromDx2, Sum: the conv backward / add node
+  int conv = -1, add = -1;           // Epi FromDx / FromSkip / FromDx2 / FromPool, Sum: the conv / pool backward, add node
   int conv2 = -1;                    // FromDx2: the second stride-2 conv backward of the add (a 1x1)
   int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
   int consumer = -1;                 // Epi: the BnB stage reading it
@@ -9424,6 +9460,31 @@ bool conv_bwd_ok(const Node& n) {
          n.args[9].bools[0];
 }
 
+// Why the pool stage does not take max pool node n ("" when it does): 2x2
+// stride 2 without padding on even sizes (conv3x3w --pool).
+// TODO(step 5): 3x3 stride 2 pad 1 (resnet's stem pool: the window max over
+// the phase taps), widths past 96 (segment windows), C > 128 (a run per block).
+std::string pool_reason(const Node& n) {
+  const auto* x = T(n, 0);
+  if (n.args.size() < 6 || !ints_are(n.args[1], 2) || !(n.args[2].ints.empty() || ints_are(n.args[2], 2)) ||
+      !ints_are(n.args[3], 0) || !ints_are(n.args[4], 1) || num(n.args[5]) != 0) {
+    return "pool: not 2x2 stride 2";
+  }
+  if (!whole(x) || x->sizes[2] % 2 || x->sizes[3] % 2) return "pool: input not a whole even NPU grid";
+  if (x->sizes[3] > 96) return "pool: width " + std::to_string(x->sizes[3]);
+  if (!single_block(x->sizes[1])) return "pool: channels " + std::to_string(x->sizes[1]);
+  return "";
+}
+// The max pool backward of the forward pool stage's indices.
+bool pool_bwd_ok(const Node& n) {
+  if (n.op != "aten::max_pool2d_with_indices_backward." || n.args.size() < 8) return false;
+  const auto *gy = T(n, 0), *x = T(n, 1);
+  return grid_ok(gy) && grid_ok(x) && single_block(x->sizes[1]) && gy->sizes[1] == x->sizes[1] &&
+         x->sizes[0] == gy->sizes[0] && x->sizes[2] == 2 * gy->sizes[2] && x->sizes[3] == 2 * gy->sizes[3] &&
+         x->sizes[3] <= 96 && ints_are(n.args[2], 2) && (n.args[3].ints.empty() || ints_are(n.args[3], 2)) &&
+         ints_are(n.args[4], 0) && ints_are(n.args[5], 1) && num(n.args[6]) == 0;
+}
+
 Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
   Plan p;
   const int nn = int(g.size());
@@ -9514,9 +9575,22 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         break;
       case Kind::Act:
         break;
+      case Kind::Pool:
+        r.push_back({st.node, T(n, 0)});
+        break;
       case Kind::Epi:
         r.push_back({st.node, T(n, 1)});
         if (st.grad == Grad::FromEpi) break;
+        if (st.grad == Grad::FromPool) {
+          const auto& pn = g[size_t(st.conv)];
+          for (size_t a : {0, 7}) r.push_back({st.conv, T(pn, a)});  // dY, indices
+          if (st.add >= 0) {  // the outside gradient added to it
+            const auto& an = g[size_t(st.add)];
+            for (size_t u : {0, 1})
+              if (T(an, u) && !(pn.out.size() && pn.out[0] && T(an, u)->sid == pn.out[0]->sid)) r.push_back({st.add, T(an, u)});
+          }
+          break;
+        }
         if (st.grad == Grad::FromOutside) r.push_back({st.node, T(n, 0)});
         else r.push_back({st.conv, T(g[size_t(st.conv)], 2)});
         for (int cv : {st.grad == Grad::FromDx2 ? st.conv : -1, st.conv2}) {  // dY, weight: from outside
@@ -9552,8 +9626,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     };
     // A FromDx2 stage replaces its conv backward node's dX: the submission
     // must run before that node (which would read and release its inputs).
+    // FromPool likewise: before its pool backward and add nodes.
     const int start = st.kind == Kind::Epi && st.grad == Grad::FromDx2
                           ? std::min({st.node, st.conv, st.conv2 < 0 ? st.conv : st.conv2})
+                      : st.kind == Kind::Epi && st.grad == Grad::FromPool
+                          ? std::min({st.node, st.conv, st.add < 0 ? st.conv : st.add})
                           : st.node;
     auto can_join = [&](int k) {
       const auto& sub = p.subs[size_t(k)];
@@ -9710,6 +9787,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         }
         if (place(st, "fwd", gs, {}) < 0) why = "conv: input not ready for a submission";
       }
+    } else if (n.op == "aten::max_pool2d_with_indices.") {
+      why = pool_reason(n);
+      if (why.empty()) {
+        st.kind = Kind::Pool;
+        const auto& x = *T(n, 0);
+        const auto gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / 2) + "x" + std::to_string(x.sizes[3] / 2);
+        if (place(st, "fwd", gs, {}) < 0) why = "pool: input not ready for a submission";
+      }
     } else if (n.op == "aten::native_batch_norm.") {
       const bool train = n.args.size() >= 8 && num(n.args[5]) != 0;
       st.kind = Kind::Bn;
@@ -9728,8 +9813,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       st.kind = Kind::Act;
       st.src = from(i, T(n, 0));
       if (n.op.rfind("aten::leaky_relu", 0) == 0 && num(n.args[1]) > 1.0) why = "act: slope > 1";
-      else if (st.src < 0 || kind_of(st.src) == int(Kind::Act) || kind_of(st.src) >= int(Kind::Epi)) {
-        why = "act: input not an NPU stage";
+      else if (st.src < 0 || kind_of(st.src) == int(Kind::Act) || kind_of(st.src) >= int(Kind::Pool)) {
+        why = "act: input not an NPU conv / BN / add stage";
       } else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}) < 0) {
         why = "act: input in another submission";
       }
@@ -9760,6 +9845,38 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           st.conv = pg;
         } else if (s2_dx_pair(pg, st)) {
           st.grad = Grad::FromDx2;  // resnet's downsample block: conv1 + the 1x1 shortcut
+        } else if (pg >= 0 && [&] {
+                     // A pool backward's result, alone or added to another
+                     // gradient (unet: the skip's cat slice).
+                     auto fresh_of = [&](int r, const Tensor* t) {
+                       const int c = producer_of(r, t);
+                       return c >= 0 && pool_bwd_ok(g[size_t(c)]) && !g[size_t(c)].out.empty() && g[size_t(c)].out[0] &&
+                              g[size_t(c)].out[0]->sid == t->sid ? c : -1;
+                     };
+                     if (dx_of_pg && pool_bwd_ok(g[size_t(pg)])) {
+                       st.conv = pg;
+                       return true;
+                     }
+                     const auto& an = g[size_t(pg)];
+                     const bool inplace = an.op == "aten::add_.Tensor";
+                     if ((an.op != "aten::add.Tensor" && !inplace) || an.args.size() < 3 || num(an.args[2]) != 1.0) return false;
+                     // In place (autograd accumulating into the other gradient):
+                     // the chain does not write self, so nothing else may read it.
+                     if (inplace && T(an, 0))
+                       for (int j = pg + 1; j < nn; ++j)
+                         if (j != i && read_of(j, T(an, 0))) return false;
+                     for (size_t u : {0, 1}) {
+                       const auto* other = T(an, 1 - u);
+                       if (int c = whole(T(an, u)) ? fresh_of(pg, T(an, u)) : -1; c >= 0 && other &&
+                           other->sizes == T(an, u)->sizes) {
+                         st.conv = c;
+                         st.add = pg;
+                         return true;
+                       }
+                     }
+                     return false;
+                   }()) {
+          st.grad = Grad::FromPool;
         }
         const int s = place(st, "bwd", grid_of(*gt), local, kEpilogue);
         if (s < 0 && !local.empty()) {
@@ -9770,7 +9887,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           if (place(o, "bwd", grid_of(*gt), {}, kEpilogue) < 0) why = "act backward: gradient not ready";
         } else if (s < 0) {
           why = "act backward: gradient not ready";
-        } else if (st.grad == Grad::FromSkip || st.grad == Grad::FromDx2) {
+        } else if (st.grad == Grad::FromSkip || st.grad == Grad::FromDx2 || st.grad == Grad::FromPool) {
           if (st.add >= 0) fused_adds.insert(st.add);
         }
       }
@@ -9817,6 +9934,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         st.src2 = from(i, b);
         if (n.args.size() < 3 || num(n.args[2]) != 1.0) why = "add: alpha";
         else if (!grid_ok(a) || !grid_ok(b) || a->sizes != b->sizes) why = "add: not two 64 / 128-ch (blocks) grids";
+        // A pool's rows (max, index) are not a sum source: read from outside.
+        // TODO: sum sources of rs-channel rows.
+        else if (kind_of(st.src) == int(Kind::Pool) || kind_of(st.src2) == int(Kind::Pool)) why = "add: of a pool's output";
         else if ((st.src < 0 && st.src2 < 0) || kind_of(st.src) >= int(Kind::Epi) || kind_of(st.src2) >= int(Kind::Epi)) {
           why = "add: no NPU forward input";
         } else if (place(st, "fwd", grid_of(*a), {}) < 0) {
@@ -9852,15 +9972,19 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     sub.stages.clear();
   }
   for (auto& sub : p.subs) sub.program = program_for(sub.needs);
-  static const char* kinds[] = {"conv", "bn", "act", "add", "epi", "bnb", "sum"};
+  static const char* kinds[] = {"conv", "bn", "act", "add", "pool", "epi", "bnb", "sum"};
   for (const auto& st : p.stages) {
     if (st.dropped) continue;
     p.placement[size_t(st.node)] = p.subs[size_t(st.sub)].program + " #" + std::to_string(st.sub) +
                                    " " + kinds[int(st.kind)];
     if (st.kind == Kind::Sum || (st.kind == Kind::Epi && st.grad != Grad::FromOutside && st.grad != Grad::FromEpi)) {
       for (int cv : {st.conv, st.conv2})
-        if (cv >= 0) p.placement[size_t(cv)] = "dX in #" + std::to_string(st.sub) + " (dW per op)";
-      if (st.kind == Kind::Epi && st.add >= 0 && (st.grad == Grad::FromSkip || st.grad == Grad::FromDx2)) {
+        if (cv >= 0) {
+          p.placement[size_t(cv)] = st.grad == Grad::FromPool && st.kind == Kind::Epi
+                                        ? "pool backward in #" + std::to_string(st.sub) + " (lazy)"
+                                        : "dX in #" + std::to_string(st.sub) + " (dW per op)";
+        }
+      if (st.kind == Kind::Epi && st.add >= 0 && (st.grad == Grad::FromSkip || st.grad == Grad::FromDx2 || st.grad == Grad::FromPool)) {
         p.placement[size_t(st.add)] = "skip sum in #" + std::to_string(st.sub) + " (lazy)";
       }
     }
@@ -10064,7 +10188,7 @@ Graph graph_of(const pybind11::list& nodes) {
 // program, grid, start (record seq) and stages ("kind#seq").
 pybind11::dict describe(const Graph& g, const Plan& p) {
   namespace py = pybind11;
-  static const char* kinds[] = {"conv", "bn", "act", "add", "epi", "bnb", "sum"};
+  static const char* kinds[] = {"conv", "bn", "act", "add", "pool", "epi", "bnb", "sum"};
   py::list placement, subs;
   for (size_t i = 0; i < g.size(); ++i) placement.append(py::make_tuple(g[i].seq, g[i].op, p.placement[i]));
   for (const auto& s : p.subs) {
@@ -10075,7 +10199,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
       std::string d = std::string(kinds[int(x.kind)]) + "#" + std::to_string(g[size_t(x.node)].seq);
       if (x.kind == Kind::Epi) {
         d += x.grad == Grad::FromDx ? "/dx" : x.grad == Grad::FromSkip ? "/skip" : x.grad == Grad::FromDx2 ? "/dx2"
-           : x.grad == Grad::FromEpi ? "/epi" : "/out";
+           : x.grad == Grad::FromPool ? "/pool" : x.grad == Grad::FromEpi ? "/epi" : "/out";
       }
       st.append(d);
     }
@@ -10292,6 +10416,37 @@ PhasePlan phase_plan(int64_t batch, int64_t height, int64_t wp) {
   return p;
 }
 
+// conv3x3w.py pool_plan: units (64 half-grid positions each, a multiple of
+// 32) and the input rows the pool run reads (the last window start + one
+// window; a window a unit does not need re-reads its base).
+struct PoolPlan {
+  int64_t units = 0, read_rows = 0;
+};
+PoolPlan pool_plan(int64_t batch, int64_t height, int64_t wp) {
+  const int64_t hh = height / 2, wph = (wp - 2) / 2 + 2, ip = (height + 2) * wp, per = (hh + 2) * wph;
+  const int64_t S = 2 * wp * std::max<int64_t>(1, kConv3x3wWinRows / (2 * wp));
+  PoolPlan p;
+  p.units = R::ceil_div(R::ceil_div(batch * per, 64), 32) * 32;
+  int64_t nwin = 1, last_start = 0;
+  std::vector<std::pair<int64_t, int64_t>> span(static_cast<size_t>(p.units), {-1, -1});
+  for (int64_t j = 0; j < p.units; ++j)
+    for (int64_t m = 0; m < 64; ++m) {
+      const int64_t q = j * 64 + m, b = q / per, yh = (q - b * per) / wph, xh = q - b * per - yh * wph;
+      if (b < batch && yh > 0 && yh < hh + 1 && xh > 0 && xh < wph - 1) {
+        auto& [first, last] = span[size_t(j)];
+        if (first < 0) first = b * ip + (2 * yh - 1) * wp;
+        last = b * ip + (2 * yh - 1) * wp + 2 * xh - 1;
+      }
+    }
+  for (const auto& [first, last] : span)
+    if (first >= 0) nwin = std::max(nwin, R::ceil_div(last - first + 1, S));
+  for (const auto& [first, last] : span)
+    for (int64_t w = 0; w < nwin && first >= 0; ++w)
+      if (first + w * S <= last) last_start = std::max(last_start, first + w * S);
+  p.read_rows = last_start + kConv3x3wWinRows;
+  return p;
+}
+
 // One chain's grid and its rows buffers: every buffer holds what a conv
 // (groups * 2048 rows, even for a narrow one) and a sum (gs * 4096) read
 // from padded grid row 0, plus the window, after the margin (buffer row q =
@@ -10306,6 +10461,7 @@ struct Grid {
     read_rows = std::max(rows_alloc_groups(groups) * R::kGroupOutRows, gs * kSumGroupRows) + conv_win_span(wp);
     // ... and what a phase run reads (a stride-2 consumer of an output).
     if (H % 2 == 0 && W % 2 == 0) read_rows = std::max(read_rows, phase_plan(B, H, wp).read_rows);
+    if (H % 2 == 0 && W % 2 == 0 && 2 * wp <= kConv3x3wWinRows) read_rows = std::max(read_rows, pool_plan(B, H, wp).read_rows);
   }
   static bool narrow(int64_t c) { return c <= 64; }
   // A c-channel tensor's rows: one block of 64 or 128 channels, or
@@ -10374,15 +10530,17 @@ struct Grid {
     return Target{r.npu->bo, row0};
   }
   // A stage's output buffer (c-channel rows) as the rows of a new tensor.
-  at::Tensor rows_tensor(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c) const {
+  // rs: rows of rs channels from padded grid row 0 at offset 0 instead (a
+  // pool's: max, then index).
+  at::Tensor rows_tensor(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c, int64_t rs = 0) const {
     TORCH_CHECK(shim_bo_sync_from_device(o->bo) == 0, "failed to sync conv chain output: ", shim_last_error());
     o->host_dirty = false;
     auto rows = std::make_shared<XdnaConvRows>();
-    rows->base = static_cast<const uint16_t*>(o->ptr) + margin(c) / 2;
+    rows->base = static_cast<const uint16_t*>(o->ptr) + (rs ? (wp + 1) * rs : int64_t(margin(c) / 2));
     rows->npu = o.get();
     rows->margin = wp + 1;
     rows->block_stride = static_cast<int64_t>(dbytes(c) / 2);
-    rows->row_stride = bw(c);  // c: the tensor's channels (the layout pads them)
+    rows->row_stride = rs ? rs : bw(c);  // c: the tensor's channels (the layout pads them)
     rows->wp = wp;
     rows->rows = m_total;
     rows->buffer = o;
@@ -10630,8 +10788,10 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   std::vector<const at::Tensor*> bias(n_st, nullptr);
   // k1: a 1x1 conv (the centre tap: tap class 1, one tap per chunk; with
   // stride 2 it reads phase (0, 0) of the phase run's rows).
-  std::vector<bool> s2(n_st, false), k1(n_st, false);
+  // pool: a 2x2 max pool, its input (the full grid) read by a pool run.
+  std::vector<bool> s2(n_st, false), k1(n_st, false), pool(n_st, false);
   for (size_t k = 0; k < n_st; ++k) {
+    pool[k] = S[k].kind == ChainStage::Pool;
     s2[k] = S[k].kind == ChainStage::Conv && ints_are(node(k).inputs[3], 2);
     k1[k] = S[k].kind == ChainStage::Conv && tensor_arg(node(k), 1)->size(2) == 1;
   }
@@ -10641,7 +10801,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   const int64_t gh = x0 ? x0->size(2) / f0 : 0, gw = x0 ? x0->size(3) / f0 : 0;
   for (size_t k = 0; k < n_st; ++k) {
     const auto* t = tensor_arg(node(k), 0);
-    const int64_t f = s2[k] ? 2 : 1;
+    const int64_t f = s2[k] || pool[k] ? 2 : 1;
     if (!t || t->dim() != 4 || t->size(0) != x0->size(0) || t->size(2) != gh * f || t->size(3) != gw * f) {
       return skip("not one grid");
     }
@@ -10703,6 +10863,19 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   for (size_t k = 0; k < n_st; ++k) {
     if (S[k].kind == ChainStage::Conv) out[k] = g.out(g.conv_groups(cout[k]) * R::kGroupOutRows, cout[k]);
     if (S[k].kind == ChainStage::Add) out[k] = g.out(g.gs * kSumGroupRows, cout[k]);
+    if (pool[k]) {
+      // Rows of 2 c channels (max, index) from padded grid row 0, what every
+      // reader reads; past the pool's units zero.
+      const int64_t rs = 2 * cout[k];
+      const size_t written = static_cast<size_t>(pool_plan(g.B, 2 * g.H, 2 * g.W + 2).units * 64 * rs * 2);
+      const size_t bytes = std::max(written, static_cast<size_t>(g.read_rows * rs * 2));
+      out[k] = acquire_npu_out(bytes);
+      if (bytes > written) {
+        std::memset(static_cast<uint8_t*>(out[k]->ptr) + written, 0, bytes - written);
+        TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(written, bytes - written)) == 0, "failed to sync pool rows: ",
+                    shim_last_error());
+      }
+    }
     if (stats[k])
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) stat[k].push_back(acquire_npu_out(kSumBytes));
   }
@@ -10717,6 +10890,11 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     bool coef = false;
   };
   auto chain_rows = [&](Src& s, size_t l) {
+    if (pool[l]) {  // the max at channels 0..c of rows of 2 c
+      s.at = {{out[l]->bo, 0}};
+      s.rs = 2 * cout[l];
+      return;
+    }
     for (int64_t b = 0; b < Grid::blocks(cout[l]); ++b) s.at.push_back(g.block(out[l], cout[l], b));
     s.rs = Grid::bw(cout[l]);
   };
@@ -10732,7 +10910,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       return s;
     }
     const auto& ls = S[size_t(l)];
-    if (ls.kind == ChainStage::Conv || ls.kind == ChainStage::Add) {
+    if (ls.kind == ChainStage::Conv || ls.kind == ChainStage::Add || ls.kind == ChainStage::Pool) {
       chain_rows(s, size_t(l));
     } else if (ls.kind == ChainStage::Bn) {
       chain_rows(s, size_t(ls.src));
@@ -10876,9 +11054,25 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
                                     " --phase " + std::to_string(x.size(2)));
     }
   }
+  // Pool runs (conv3x3w --pool): input rows of bw channels, one block.
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!pool[k]) continue;
+    const auto& x = *tensor_arg(node(k), 0);
+    const int64_t bw = Grid::bw(cin[k]);
+    const auto n = std::to_string(bw / 64), ci = std::to_string(bw);
+    const std::string key = "g" + std::to_string(x.size(0)) + "_w" + std::to_string(x.size(3) + 2) + "_c" + n + "_i" + ci +
+                            "_v" + std::to_string(x.size(2));
+    for (size_t q = 0; q < pstream.size() && pidx[k] < 0; ++q)
+      if (pstream[q].first == key) pidx[k] = int(q);
+    if (pidx[k] < 0) {
+      pidx[k] = int(pstream.size());
+      pstream.emplace_back(key, "--groups " + std::to_string(x.size(0)) + " --wp " + std::to_string(x.size(3) + 2) +
+                                    " --chunks " + n + " --in-cin " + ci + " --pool " + std::to_string(x.size(2)));
+    }
+  }
   ChainProgram* pprog = nullptr;
   if (!pstream.empty()) {
-    pprog = ready_program(rt, "phase", pstream, &why);
+    pprog = ready_program(rt, "phase+pool", pstream, &why);
     if (!pprog) return skip(why);
   }
   auto scratch = acquire_npu_out(kScratchBytes);
@@ -10936,6 +11130,27 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   }
   for (size_t k = 0; k < n_st; ++k)
     if (s2[k]) src[k][0].at = {{phased[k]->bo, 0}};
+  // The pool runs: input rows (with their prologue: the producer's
+  // BatchNorm / activation, before the max) -> out[k], max and index.
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!pool[k]) continue;
+    const auto& x = *tensor_arg(node(k), 0);
+    const Grid gin(x.size(0), x.size(2), x.size(3));
+    auto o = outside_source(x, gin, cin[k], host, keep, pool_plan(gin.B, gin.H, gin.wp).read_rows);
+    if (!o || o->at.size() != 1 || o->rs != Grid::bw(cin[k])) return skip("a pool input the pool run cannot read");
+    auto pb = acquire_packed(static_cast<size_t>(cin[k] / 64) * kObj);
+    for (int64_t ch = 0; ch < cin[k] / 64; ++ch) {
+      write_prologue_object(static_cast<uint8_t*>(pb->ptr) + static_cast<size_t>(ch) * kObj, o->seg ? &*o->seg : nullptr,
+                            ch * R::kKStep, cin_r[k], gin.wp, gin.H, gin.m_total, 0);
+    }
+    TORCH_CHECK(shim_bo_sync_to_device(pb->bo) == 0, "failed to sync pool parameters: ", shim_last_error());
+    std::vector<Targets> pt(1);
+    pt[0][0] = {o->at[0]};
+    pt[0][1] = {{pb->bo, 0}};
+    pt[0][2] = {{out[k]->bo, 0}};
+    submit(*pprog, {pstream[size_t(pidx[k])]}, pt, out[k]->bo, "npu_chain.pool");
+    keep.push_back(pb);
+  }
 
   // The prologue object of chunk `chunk` of a c-channel source.
   auto object = [&](uint8_t* o, const Src& s, int64_t chunk, int64_t c) {
@@ -11130,6 +11345,45 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   phase.emplace("npu_chain.fwd_results");
   for (size_t k = 0; k < n_st; ++k) {
     if (!out[k]) continue;
+    if (pool[k]) {
+      // The max as rows of 2 c (the per-op path reads them through the
+      // host: row stride != its width); the indices as a pending host write
+      // converting the index rows (torch's flat input index), and the rows
+      // attached for the backward's select.
+      const int64_t c = cout[k], cr = cout_r[k];
+      auto y = g.rows_tensor(out[k], cr, 2 * c);
+      const auto& x = *tensor_arg(node(k), 0);
+      auto gi = empty_memory_format({c10::SymInt(g.B), c10::SymInt(cr), c10::SymInt(g.H), c10::SymInt(g.W)}, at::kLong,
+                                    at::Layout::Strided, c10::Device(kXdnaType, 0), false, at::MemoryFormat::Contiguous);
+      auto dst = cpu_alias_unchecked(gi);
+      const auto buf = out[k];
+      const int64_t B = g.B, H = g.H, W = g.W, wph = g.wp, W2 = x.size(3);
+      auto job = std::make_shared<DeferredHostJob>([dst, buf, B, H, W, wph, W2, c, cr]() mutable {
+        TORCH_CHECK(shim_bo_sync_from_device(buf->bo) == 0, "failed to sync pool index rows: ", shim_last_error());
+        const auto* rows = static_cast<const uint16_t*>(buf->ptr);
+        auto* o = dst.data_ptr<int64_t>();
+        for (int64_t b = 0; b < B; ++b)
+          for (int64_t yy = 0; yy < H; ++yy)
+            for (int64_t xx = 0; xx < W; ++xx) {
+              const uint16_t* r = rows + ((b * (H + 2) + yy + 1) * wph + xx + 1) * 2 * c + c;
+              for (int64_t ch = 0; ch < cr; ++ch) {
+                const int ph = int(float(c10::BFloat16(r[ch], c10::BFloat16::from_bits())));
+                o[((b * cr + ch) * H + yy) * W + xx] = (2 * yy + ph / 2) * W2 + 2 * xx + ph % 2;
+              }
+            }
+      });
+      set_pending_host_write(gi, job);
+      auto index = std::make_shared<XdnaPoolIndex>();
+      index->rows = out[k];
+      index->rs = 2 * c;
+      index->c0 = c;
+      attach_pool_index(gi, std::move(index));
+      std::vector<at::Tensor> res;
+      res.push_back(std::move(y));
+      res.push_back(std::move(gi));
+      finish_node(node(k), std::move(res));
+      continue;
+    }
     auto r = g.rows_tensor(out[k], cout_r[k]);
     std::shared_ptr<XdnaChannelStats> st;
     if (!stat[k].empty()) {
@@ -11203,6 +11457,12 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
 //                space), then the identity conv with the epilogue (its own
 //                identity prologue: the merge leaves the padding rows as the
 //                pooled buffer held them).
+//   FromPool:    its gradient is a 2x2 max pool backward's (plus, through
+//                an add, an outside gradient), dY from outside: as FromDx2,
+//                but each phase conv is an identity conv of dY whose
+//                epilogue (eq mode, conv3x3w_kernel.cc) keeps it where the
+//                forward pool's index rows hold that phase; the outside
+//                gradient is a second identity source of the last conv.
 // A skip add of such a dX and a chain result that no activation backward
 // reads (the input block's, its sum goes to the stem's dW): the dX with the
 // identity tap and no epilogue (Sum stage, the add node's result).
@@ -11215,9 +11475,10 @@ struct BackwardStage {
   enum Kind { Epi, Bn, Sum } kind = Epi;
   // FromEpi (step_plan::Grad::FromEpi): node is its BatchNorm backward, skip
   // the Epi stage whose gradient it sums against that BatchNorm's input.
-  enum Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi } grad = FromOutside;
+  enum Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi, FromPool } grad = FromOutside;
   size_t node = 0;           // the activation / BatchNorm backward node, the Sum's add node
-  size_t conv = 0;           // FromDx, FromSkip, FromDx2: the conv backward node
+  size_t conv = 0;           // FromDx, FromSkip, FromDx2: the conv backward node; FromPool: the pool backward
+  int padd = -1;             // FromPool: the add of the pool's and an outside gradient
   int conv2 = -1;            // FromDx2: the 1x1 stride-2 conv backward added to it (add: that add)
   size_t add = 0;            // FromSkip: the add node
   int dz = -1, skip = -1;    // Epi, Sum: the Bn stage of the conv's dY, the skip's Epi stage
@@ -11233,7 +11494,8 @@ struct BackwardChain {
 // its activation backward nodes (NPU rows with the epilogue's channel sums)
 // and BatchNorm backward nodes (dz rows, dgamma, dbeta) their results.  The
 // BatchNorm backward reads mean and invstd as the forward saved them.
-enum class LazyResult { ConvDx, Add };
+// PoolDx: a max pool backward (its result has its input's shape).
+enum class LazyResult { ConvDx, Add, PoolDx };
 bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order,
                         std::unordered_map<size_t, LazyResult>& lazy) {
   using namespace chain_match;
@@ -11386,7 +11648,9 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       return out_block(out, size_t(S[k].skip), ob);
     }
     if (S[k].grad == BackwardStage::FromOutside) return rows_block(*outside_rows[k], cw[k], ob);
-    if (S[k].grad == BackwardStage::FromDx2) return Rows{{g.block(merged[k], cw[k], ob)}, Grid::bw(cw[k])};
+    if (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool) {
+      return Rows{{g.block(merged[k], cw[k], ob)}, Grid::bw(cw[k])};
+    }
     return std::nullopt;
   };
   // Epi stage k block ob's mask / dot rows.
@@ -11418,6 +11682,47 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     size_t out_block = 0;
   };
   std::vector<PhaseDx> pdx(n_st);
+  // FromPool: the forward pool's index rows (rows of rs channels, the
+  // index at channel c0), the outside gradient added to the pool's.
+  std::vector<std::optional<Rows>> pidx_rows(n_st);
+  std::vector<std::shared_ptr<XdnaConvRows>> pool_extra(n_st);
+  for (size_t k = 0; k < n_st; ++k) {
+    if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromPool) continue;
+    auto& pn = *order[S[k].conv];
+    const auto& t = *tensor_arg(pn, 0);
+    auto o = outside_source(t, gh, t.size(1), host, host.keep);
+    if (!o || o->at.size() != 1) return skip("a pool dY the select convs cannot read");
+    pdx[k].dy = std::move(*o);
+    auto ix = pool_index_of(*tensor_arg(pn, 7));
+    auto buf = ix ? ix->rows.lock() : nullptr;
+    if (!buf) return skip("pool indices not from a chain pool");
+    host.keep.push_back(buf);
+    pidx_rows[k] = Rows{{buf->bo, static_cast<uint64_t>(ix->c0) * 2}, ix->rs};
+    if (S[k].padd >= 0) {
+      // The add's other operand: NPU rows of this grid, else host rows.
+      auto& an = *order[size_t(S[k].padd)];
+      // Of the two, the one the pool backward does not write (its marker).
+      const at::Tensor* ot = nullptr;
+      for (size_t u : {0, 1}) {
+        const auto* tu = tensor_arg(an, u);
+        auto* m = marker_of(tu->storage().unsafeGetStorageImpl());
+        if (!(m && m->node.get() == &pn)) ot = tu;
+      }
+      if (!ot) return skip("a pool gradient add without an outside operand");
+      auto r = rows_of(*ot);
+      if (r && virtual_value_of(*ot)->segments.size()) return skip("a lazy gradient added to a pool's");
+      if (r && g.npu_rows(*r, cw[k]) && ot->storage_offset() == 0 && ot->is_contiguous()) {
+        pool_extra[k] = r;
+      } else {
+        // TODO: a channel slice (unet: the skip's part of a cat's dX) packs
+        // on the host; gone once the cat is a chain stage.
+        if (r) ensure_host_current(*ot);
+        pool_extra[k] = host_rows(*ot, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(ot->size(1)));
+        flush_for_npu_read(*pool_extra[k]->npu, "conv chain input");
+      }
+      host.keep.push_back(pool_extra[k]);
+    }
+  }
   for (size_t k = 0; k < n_st; ++k) {
     if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromDx2) continue;
     for (int cv : {int(S[k].conv), S[k].conv2}) {
@@ -11440,6 +11745,21 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   };
   for (size_t k = 0; k < n_st; ++k) {
     const int64_t c = cw[k], cb = Grid::bw(c);
+    if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromPool) {
+      // Per phase the select (identity conv of dY, identity prologue on its
+      // class-1 chunks, eq epilogue on the index rows), then the merge.
+      pre_stream[k] = stream.size();
+      const auto ay = std::to_string(cb / 64), ri = std::to_string(pidx_rows[k]->rs);
+      for (int ph = 0; ph < 4; ++ph) {
+        stream.emplace_back(gh.tag(c) + "_c" + ay + "_i" + std::to_string(pdx[k].dy.rs) + "_t0-" + ay + "-0-0-0_p2" +
+                                (Grid::narrow(c) ? "_n" : "") + "_e" + ri,
+                            gh.geo(c) + " --chunks " + ay + " --in-cin " + std::to_string(pdx[k].dy.rs) + " --classes 0," +
+                                ay + ",0,0,0 --prologue 2" + (Grid::narrow(c) ? " --narrow 1" : "") + " --epilogue " + ri);
+      }
+      stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + ay + "_y" + std::to_string(g.H),
+                          "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " + ay +
+                              " --merge " + std::to_string(g.H));
+    }
     if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2) {
       // With a 1x1 shortcut (conv2): its dX lands on phase (0, 0) only, as
       // more class-1 chunks of phase 0's conv (dY2, the transposed 1x1).
@@ -11505,6 +11825,10 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
                              : cb;
         srcs.emplace_back(cb / 64, rs);
         b = cb / 64;
+        if (pool_extra[k]) {  // FromPool: the outside gradient, more identity chunks
+          srcs.emplace_back(cb / 64, pool_extra[k]->row_stride);
+          b += cb / 64;
+        }
       }
       std::string key = g.tag(c) + "_c" + std::to_string(a + b), args = g.geo(c) + " --chunks " + std::to_string(a + b);
       if (srcs.size() == 1 && b == 0) {
@@ -11522,7 +11846,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       if (pro[k]) {
         key += "_p";
         args += " --prologue 1";
-      } else if (S[k].grad == BackwardStage::FromDx2) {  // the identity chunks (class 1)
+      } else if (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool) {  // the identity chunks (class 1)
         key += "_p2";
         args += " --prologue 2";
       }
@@ -11556,11 +11880,13 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       const bool epilogue = S[k].kind == BackwardStage::Epi;
       const int64_t ay = cdy[k] / 64;
       const bool idn_only = S[k].grad == BackwardStage::FromOutside || S[k].grad == BackwardStage::FromDx2 ||
-                            S[k].grad == BackwardStage::FromEpi;
+                            S[k].grad == BackwardStage::FromEpi || S[k].grad == BackwardStage::FromPool;
       const size_t dense = epilogue && idn_only ? 0
                          : static_cast<size_t>((pro[k] ? 10 : 9) * ay);  // + a prologue object per chunk
-      // FromDx2: per identity chunk its prologue object first.
-      const size_t idn_pro = S[k].grad == BackwardStage::FromDx2 ? static_cast<size_t>(nc) : 0;
+      // FromDx2, FromPool: per identity chunk its prologue object first
+      // (FromPool's outside gradient: as many chunks again).
+      const size_t idn_pro = S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool
+                                 ? static_cast<size_t>(nc * (pool_extra[k] ? 2 : 1)) : 0;
       const size_t idn = epilogue && S[k].grad == BackwardStage::FromDx ? 0 : static_cast<size_t>(nc);
       std::vector<uint8_t> wpk;
       at::Tensor w;
@@ -11574,7 +11900,9 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         if (epilogue) sums[k].push_back(acquire_npu_out(kSumBytes));
         // B: the dX weights of output block ob (dense chunks), the identity
         // centre taps (skip / outside gradient chunks), the epilogue object.
-        auto bb = acquire_packed((dense + idn + idn_pro + (epilogue ? 1 : 0)) * kObj);
+        // Identity objects: idn taps, or with prologues idn_pro (prologue, tap) pairs.
+        const size_t idn_objs = idn_pro ? 2 * idn_pro : idn;
+        auto bb = acquire_packed((dense + idn_objs + (epilogue ? 1 : 0)) * kObj);
         auto* b = static_cast<uint8_t*>(bb->ptr);
         if (dense) {
           xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
@@ -11592,16 +11920,17 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
           }
         }
         if (idn_pro) {
-          for (int64_t ch = 0; ch < nc; ++ch) {
-            write_prologue_object(b + static_cast<size_t>(2 * ch) * kObj, nullptr, ch * R::kKStep, cw_r[k], g.wp, g.H,
+          for (int64_t j = 0; j < int64_t(idn_pro); ++j) {
+            const int64_t ch = j % nc;
+            write_prologue_object(b + static_cast<size_t>(2 * j) * kObj, nullptr, ch * R::kKStep, cw_r[k], g.wp, g.H,
                                   g.m_total, 0);
-            std::memcpy(b + static_cast<size_t>(2 * ch + 1) * kObj,
+            std::memcpy(b + static_cast<size_t>(2 * j + 1) * kObj,
                         identity_objects(cb).data() + static_cast<size_t>(ch) * kObj, kObj);
           }
         } else if (idn) {
           std::memcpy(b + dense * kObj, identity_objects(cb).data(), idn * kObj);
         }
-        if (epilogue) write_epilogue_object(b + (dense + idn + idn_pro) * kObj, epi[k], g, cw_r[k], ob * 128);
+        if (epilogue) write_epilogue_object(b + (dense + idn_objs) * kObj, epi[k], g, cw_r[k], ob * 128);
         bbuf[k].push_back(bb);
         sync(bb);
       }
@@ -11653,6 +11982,45 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     }
   }
 
+  // FromPool: per phase the select's B (per dY chunk its prologue object and
+  // identity tap, then the eq epilogue object: index - ph == 0) and output
+  // rows, the merge's output; the selects' sums (unused) in one buffer.
+  std::vector<std::shared_ptr<Conv3x3wPacked>> pool_sums(n_st);
+  for (size_t k = 0; k < n_st; ++k) {
+    if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromPool) continue;
+    const int64_t c = cw[k], nc = Grid::bw(c) / 64;
+    const auto* dy = &pdx[k].dy;
+    for (int ph = 0; ph < 4; ++ph) {
+      auto bo = acquire_packed(static_cast<size_t>(2 * nc + 1) * kObj);
+      auto* pb = static_cast<uint8_t*>(bo->ptr);
+      for (int64_t ch = 0; ch < nc; ++ch) {
+        write_prologue_object(pb + static_cast<size_t>(2 * ch) * kObj, dy->seg ? &*dy->seg : nullptr, ch * R::kKStep,
+                              cdy_r[k], gh.wp, gh.H, gh.m_total, 0);
+        std::memcpy(pb + static_cast<size_t>(2 * ch + 1) * kObj, identity_objects(Grid::bw(c)).data() + size_t(ch) * kObj,
+                    kObj);
+      }
+      XdnaLazySegment sel;
+      sel.scale.assign(size_t(c), 1.f);
+      sel.shift.assign(size_t(c), -float(ph));
+      sel.act = XdnaAct::Relu;  // slope 0: off the mask g = 0
+      auto* eo = pb + static_cast<size_t>(2 * nc) * kObj;
+      std::memset(eo, 0, kObj);
+      for (int64_t hf = 0; hf < nc; ++hf) {
+        write_prologue_object(eo + hf * 4096, &sel, hf * R::kKStep, cw_r[k], gh.wp, gh.H, gh.m_total, 0);
+        const int32_t eq = 1;
+        std::memcpy(eo + hf * 4096 + 3072 + 24, &eq, sizeof eq);
+      }
+      sync(bo);
+      pdx[k].b[ph].push_back(std::move(bo));
+      // The merge reads phase (a, b) from row a (W/2 + 2) + b (where a phase
+      // dX conv writes it): the select writes there (pool_shift), so the
+      // block holds those rows more.
+      pdx[k].out_block = static_cast<size_t>((gh.conv_groups(c) * R::kGroupOutRows + gh.wp + 1) * Grid::bw(c) * 2);
+      pdx[k].out[ph] = acquire_npu_out(pdx[k].out_block);
+    }
+    pool_sums[k] = acquire_npu_out(kSumBytes);
+    merged[k] = g.out(g.conv_groups(c) * R::kGroupOutRows, c);
+  }
   // FromDx2: per phase the weights and output rows, the merge's output (the
   // identity conv's input).
   for (size_t k = 0; k < n_st; ++k) {
@@ -11744,6 +12112,13 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         if (ph == 0) targets[s0][0].insert(targets[s0][0].end(), pdx[k].dy2.at.begin(), pdx[k].dy2.at.end());
         targets[s0 + ph][1] = {{pdx[k].b[ph][size_t(ob)]->bo, 0}};
         targets[s0 + ph][2] = {{pdx[k].out[ph]->bo, at}};
+        if (pool_sums[k]) {  // FromPool: the output at the merge's phase offset, the index rows, the sums
+          const size_t pool_shift =
+              static_cast<size_t>(kStride2Phases[ph][0] * gh.wp + kStride2Phases[ph][1]) * size_t(Grid::bw(cw[k])) * 2;
+          targets[s0 + ph][2] = {{pdx[k].out[ph]->bo, at + pool_shift}};
+          targets[s0 + ph][3] = {pidx_rows[k]->at};
+          targets[s0 + ph][4] = {{pool_sums[k]->bo, 0}};
+        }
       }
       for (int ph = 0; ph < 4; ++ph) targets[s0 + 4][0].push_back({pdx[k].out[ph]->bo, at});
       targets[s0 + 4][2] = {g.block(merged[k], cw[k], ob, true)};
@@ -11771,6 +12146,11 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       if (dense)
         for (int64_t i = 0; i < Grid::blocks(cdy[k]); ++i) t[0].push_back(out_block(out, size_t(S[k].dz), i).at);
       if (auto is = idn_src(k, ob)) t[0].push_back(is->at);
+      if (pool_extra[k]) {
+        auto r = rows_block(*pool_extra[k], cw[k], ob);
+        if (!r) return skip("a gradient added to a pool's not in NPU rows");
+        t[0].push_back(r->at);
+      }
       t[1] = {{bbuf[k][size_t(ob)]->bo, 0}};
       t[2] = {g.block(out[k], cw[k], ob, true)};
       if (S[k].kind == BackwardStage::Sum) continue;
@@ -11786,6 +12166,11 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   for (const auto& st : S) {
     if (st.kind == BackwardStage::Bn ||
         (st.kind == BackwardStage::Epi && (st.grad == BackwardStage::FromOutside || st.grad == BackwardStage::FromEpi))) {
+      continue;
+    }
+    if (st.kind == BackwardStage::Epi && st.grad == BackwardStage::FromPool) {
+      lazy[st.conv] = LazyResult::PoolDx;
+      if (st.padd >= 0) lazy[size_t(st.padd)] = LazyResult::Add;
       continue;
     }
     lazy[st.conv] = LazyResult::ConvDx;
@@ -11863,7 +12248,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     const auto& st = p.stages[size_t(k)];
     ChainStage cs;
     cs.kind = st.kind == Kind::Conv ? ChainStage::Conv : st.kind == Kind::Bn ? ChainStage::Bn
-            : st.kind == Kind::Act ? ChainStage::Act : ChainStage::Add;
+            : st.kind == Kind::Act ? ChainStage::Act : st.kind == Kind::Pool ? ChainStage::Pool : ChainStage::Add;
     cs.node = size_t(st.node);
     cs.src = local_index(sub, st.src);
     cs.src2 = local_index(sub, st.src2);
@@ -11879,9 +12264,10 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
     BackwardStage bs;
     bs.kind = st.kind == Kind::Epi ? BackwardStage::Epi : st.kind == Kind::BnB ? BackwardStage::Bn : BackwardStage::Sum;
     bs.grad = st.grad == Grad::FromDx ? BackwardStage::FromDx : st.grad == Grad::FromSkip ? BackwardStage::FromSkip
-            : st.grad == Grad::FromDx2 ? BackwardStage::FromDx2
+            : st.grad == Grad::FromDx2 ? BackwardStage::FromDx2 : st.grad == Grad::FromPool ? BackwardStage::FromPool
             : st.grad == Grad::FromEpi ? BackwardStage::FromEpi : BackwardStage::FromOutside;
     bs.conv2 = st.conv2;
+    if (st.grad == Grad::FromPool) bs.padd = st.add;
     bs.node = size_t(st.node);
     if (st.conv >= 0) bs.conv = size_t(st.conv);
     if (st.add >= 0) bs.add = size_t(st.add);
@@ -11895,7 +12281,7 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
 }
 // "kind#seq ..." (lazy_chain_dry_run).
 std::string describe_submission(const Graph& g, const Plan& p, const Submission& sub) {
-  static const char* kinds[] = {"conv", "bn", "act", "add", "epi", "bnb", "sum"};
+  static const char* kinds[] = {"conv", "bn", "act", "add", "pool", "epi", "bnb", "sum"};
   std::string o;
   for (int k : sub.stages) {
     const auto& st = p.stages[size_t(k)];
@@ -11926,6 +12312,7 @@ void run_lazy_result(DeferredNode& n, LazyResult kind) {
     args[9] = c10::IValue(c10::List<bool>({true, false, false}));
     ref = args[1].toTensor();  // dX has the input's shape
   }
+  if (kind == LazyResult::PoolDx) ref = args[1].toTensor();
   auto gi = empty_memory_format(ref.sym_sizes(), ref.scalar_type(), at::Layout::Strided, c10::Device(kXdnaType, 0),
                                 false, at::MemoryFormat::Contiguous);
   auto dst = cpu_alias_unchecked(gi);
@@ -11995,6 +12382,9 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     for (const auto& sub : plan.subs) {
       if (sub.stages.empty()) continue;
       if (chain_dry_run().on) chain_dry_run().found.push_back(step_plan::describe_submission(g, plan, sub));
+      if (lazy_debug()) {
+        std::fprintf(stderr, "lazy plan: %s %s\n", sub.program.c_str(), step_plan::describe_submission(g, plan, sub).c_str());
+      }
       if (plan.stages[size_t(sub.stages[0])].kind < step_plan::Kind::Epi) {
         auto c = step_plan::forward_chain(plan, sub);
         chains.emplace(size_t(sub.start), std::move(c));
