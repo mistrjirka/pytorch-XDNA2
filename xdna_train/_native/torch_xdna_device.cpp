@@ -4694,6 +4694,7 @@ std::unique_ptr<XdnaAdamRuntime>& adam_runtime_slot() {
 }
 std::atomic<uint64_t> g_npu_adam_params{0};  // parameters stepped on the NPU
 std::atomic<uint64_t> g_npu_adam_g_state{0};  // of them with the dW's G as it lay
+std::atomic<uint64_t> g_npu_adam_host_fills{0};  // parameter / moment tensors filled from S (host reads)
 
 namespace adam_engine {
 // adam.py's constants.
@@ -4735,6 +4736,11 @@ struct Param {
   // their B (they write only the prologue / bias / stats objects).
   uint64_t f_epoch = 0;
   std::vector<std::shared_ptr<Conv3x3wPacked>> f_views, d_views;  // D: per dX (input channel) block
+  // P, M, V of S are the parameter's and its moments' values while those
+  // tensors are the allocations and write epochs the last step left (their
+  // host bytes are then pending host writes filled from S if read).
+  std::array<const XdnaAllocation*, 3> pmv_alloc{};
+  std::array<uint64_t, 3> pmv_epoch{};
 };
 
 std::unordered_map<const c10::StorageImpl*, Param>& params() {
@@ -4905,6 +4911,14 @@ std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, in
   return views[size_t(ob)];
 }
 
+// True when npu_adam_b will give every block of this weight (the chain need
+// not read the weight on the host: it is a pending fill from S).
+bool npu_adam_current(const at::Tensor& weight, bool dx, int64_t slot) {
+  if (!adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return false;
+  auto* q = adam_engine::find_param(weight);
+  return q && q->f_epoch && write_epoch_of(weight) == q->f_epoch && (!dx || slot == q->d_slot);
+}
+
 bool npu_adam_weight(const at::Tensor& weight) {
   if (!adam_runtime_slot() || g_npu_mode.load(std::memory_order_relaxed) < 2 ||
       !adam_engine::eligible(weight, weight, weight, weight))
@@ -4944,18 +4958,29 @@ void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const
     q.g_job->run_or_wait();
     g_npu_adam_g_state.fetch_add(1, std::memory_order_relaxed);
   }
-  uint16_t *pp = host(param), *gp = g_in_state ? nullptr : host(grad), *mp = host(m), *vp = host(v);
+  // P, M, V current in S (the last step's values, nobody wrote the tensors
+  // since): their unread fills are dropped (new ones follow the run); else
+  // packed from the host (the first step, a state_dict load, a manual edit).
+  const std::array<const at::Tensor*, 3> pmv{&param, &m, &v};
+  std::array<uint16_t*, 3> hp{};
+  for (size_t i = 0; i < 3; ++i) {
+    auto* a = allocation_from_tensor(*pmv[i]);
+    if (q.pmv_alloc[i] == a && q.pmv_epoch[i] && write_epoch_of(*pmv[i]) == q.pmv_epoch[i])
+      release_pending_host_write(a);
+    else
+      hp[i] = host(*pmv[i]);
+  }
+  uint16_t* gp = g_in_state ? nullptr : host(grad);
   auto* st = static_cast<uint16_t*>(q.s->ptr);
-  {
-    ScopedMappedCpu pack("npu_adam.host_pack");  // TODO(d4)
+  if (gp || hp[0] || hp[1] || hp[2]) {
+    ScopedMappedCpu pack("npu_adam.host_pack");
     for_each_value(q, [&](int64_t base, int64_t j, int64_t w) {
       if (gp) {
         st[base + 2 * j] = 0;  // G fp32 = the bf16 gradient, exact
         st[base + 2 * j + 1] = gp[w];
       }
-      st[base + 2 * kChunk + j] = pp[w];
-      st[base + 3 * kChunk + j] = mp[w];
-      st[base + 4 * kChunk + j] = vp[w];
+      for (size_t i = 0; i < 3; ++i)
+        if (hp[i]) st[base + (2 + int64_t(i)) * kChunk + j] = hp[i][w];
     });
   }
   q.g_job = nullptr;  // G consumed
@@ -4974,16 +4999,28 @@ void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const
                 shim_last_error());
     TORCH_CHECK(shim_bo_sync_from_device(q.s->bo) == 0, "failed to sync the adam state: ", shim_last_error());
   }
-  {
-    ScopedMappedCpu unpack("npu_adam.host_unpack");  // TODO(d4)
-    for_each_value(q, [&](int64_t base, int64_t j, int64_t w) {
-      pp[w] = st[base + 2 * kChunk + j];
-      mp[w] = st[base + 3 * kChunk + j];
-      vp[w] = st[base + 4 * kChunk + j];
-    });
+  // The tensors' host bytes: filled from S only if read (S's P / M / V
+  // TODO: a conv whose dX runs per op (dY from outside the chains: the
+  // planner's "Dx of an outside dY") packs its weight from the host, so
+  // its fill runs every step; the per-op runtime reading D removes it.
+  // lines are clean on the host after the invalidate above, and the NPU
+  // rewrites them only at the next step, which drops unread fills first).
+  for (size_t i = 0; i < 3; ++i) {
+    Param geo;
+    geo.cin = q.cin;
+    geo.cout = q.cout;
+    auto* dst = static_cast<uint16_t*>(cpu_alias(*pmv[i]).data_ptr());
+    release_pending_host_write(allocation_from_tensor(*pmv[i]));  // a finished job keeps the slot
+    set_pending_host_write(*pmv[i], std::make_shared<DeferredHostJob>([geo, s = q.s, dst, i]() {
+      ScopedMappedCpu fill("npu_adam.host_fill");
+      const auto* st = static_cast<const uint16_t*>(s->ptr);
+      for_each_value(geo, [&](int64_t base, int64_t j, int64_t w) { dst[w] = st[base + (2 + int64_t(i)) * kChunk + j]; });
+      g_npu_adam_host_fills.fetch_add(1, std::memory_order_relaxed);
+    }));
+    q.pmv_alloc[i] = allocation_from_tensor(*pmv[i]);
+    q.pmv_epoch[i] = write_epoch_of(*pmv[i]);
   }
-  for (const auto* x : {&param, &m, &v}) mark_host_dirty(*x);
-  q.f_epoch = write_epoch_of(param);
+  q.f_epoch = q.pmv_epoch[0];
   g_npu_adam_params.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -12460,8 +12497,14 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     }
     if (S[k].kind == ChainStage::Conv) {
       const auto& weight = *conv_w(k);
-      ensure_host_current(weight);
-      auto w = cpu_alias(weight).contiguous();
+      // Every block's taps from F (plain branch below): no host weight.
+      const bool w_on_npu = parts[k].empty() && !k1[k] && !s2[k] && chunks == weight.size(1) / 64 &&
+                            npu_adam_current(weight, false, 10);
+      at::Tensor w;
+      if (!w_on_npu) {
+        ensure_host_current(weight);
+        w = cpu_alias(weight).contiguous();
+      }
       int64_t wcin = cin_r[k];
       if (!parts[k].empty()) {
         // Part p's channels at chunk ch0 * 64 (zero channels to the next chunk).
@@ -12479,7 +12522,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         w3.select(3, 1).select(2, 1).copy_(w.select(3, 0).select(2, 0));
         w = w3;
       }
-      const auto* wptr = static_cast<const uint16_t*>(w.const_data_ptr());
+      const auto* wptr = w_on_npu ? nullptr : static_cast<const uint16_t*>(w.const_data_ptr());
       for (int64_t ob = 0; ob < Grid::blocks(cout[k]); ++ob) {
         if (k1[k]) {
           // B: per chunk [its prologue object (stride 1),] its centre tap; the
@@ -12580,6 +12623,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         // stepped this weight last; only the non-weight objects written.
         auto bb = parts[k].empty() && chunks == weight.size(1) / 64 ? npu_adam_b(weight, false, ob, b_bytes, 10) : nullptr;
         const bool taps_ready = bb != nullptr;
+        TORCH_CHECK(taps_ready || !w_on_npu, "conv chain: the optimizer engine's F does not fit the stage");
         if (!bb) bb = acquire_packed(b_bytes);
         auto* b = static_cast<uint8_t*>(bb->ptr);
         if (!taps_ready) {
@@ -13576,14 +13620,15 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
                              ? static_cast<size_t>(nc * (extra[k] ? 2 : 1)) : 0;
       std::vector<uint8_t> wpk;
       at::Tensor w;
-      if (dense) {
-        const auto& weight = *tensor_arg(*order[S[k].conv], 2);
-        ensure_host_current(weight);
-        w = cpu_alias(weight).contiguous();
-        wpk.resize(static_cast<size_t>(9 * ay) * kObj);
-      }
       const at::Tensor* dx_weight = dense ? &*tensor_arg(*order[S[k].conv], 2) : nullptr;
       if (dense) adam_engine::note_dx_layout(*dx_weight, pro[k] ? 10 : 9);
+      // Every block's taps from D: no host weight.
+      const bool w_on_npu = dense && ay == dx_weight->size(0) / 64 && npu_adam_current(*dx_weight, true, pro[k] ? 10 : 9);
+      if (dense && !w_on_npu) {
+        ensure_host_current(*dx_weight);
+        w = cpu_alias(*dx_weight).contiguous();
+        wpk.resize(static_cast<size_t>(9 * ay) * kObj);
+      }
       for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
         if (epilogue) sums[k].push_back(acquire_npu_out(kSumBytes));
         // B: the dX weights of output block ob (dense chunks), the identity
@@ -13597,6 +13642,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
                       ? npu_adam_b(*dx_weight, true, S[k].c0 / 128 + ob, b_bytes, pro[k] ? 10 : 9)
                       : nullptr;
         const bool taps_ready = bb != nullptr;
+        TORCH_CHECK(taps_ready || !w_on_npu, "conv chain: the optimizer engine's D does not fit the stage");
         if (!bb) bb = acquire_packed(b_bytes);
         auto* b = static_cast<uint8_t*>(bb->ptr);
         if (dense) {
@@ -15889,6 +15935,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["npu_adam_g_state"] = pybind11::int_(g_npu_adam_g_state.load());
     out["npu_adam_f_reads"] = pybind11::int_(g_npu_adam_f_reads.load());
     out["npu_adam_d_reads"] = pybind11::int_(g_npu_adam_d_reads.load());
+    out["npu_adam_host_fills"] = pybind11::int_(g_npu_adam_host_fills.load());
     out["lazy_graph_dropped"] = pybind11::int_(g_lg_dropped.load());
     out["lazy_graph_flushes"] = pybind11::int_(g_lg_flushes.load());
     out["lazy_graph_eager"] = pybind11::int_(g_lg_eager.load());

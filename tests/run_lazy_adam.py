@@ -123,22 +123,43 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
         snap = {"state": {k: v.detach().cpu().clone() for k, v in net.state_dict().items()},
                 "opt": {n: [t.detach().cpu().clone() for t in (p, opt.state[p]["exp_avg"], opt.state[p]["exp_avg_sq"],
                                                                  opt.state[p]["step"])] for n, p in params.items()}}
+    if not clip:
+        # Steady training (no host reads but the loss): parameters and
+        # moments stay on the NPU, their tensors unfilled; a read fills one.
+        # Except c3's weight: its dX (dY = the loss gradient, from outside
+        # the chains) runs per op and packs the weight from the host: one
+        # fill per step (TODO in the backend).
+        # (A warm-up step first: the snapshot reads above left the tensors filled.)
+        for i in range(4):
+            if i == 1:
+                h0 = xdna_train.allocator_stats()["npu_adam_host_fills"]
+            opt.zero_grad(set_to_none=True)
+            loss = net(x).float().square().mean()
+            loss.backward()
+            opt.step()
+            loss.item()
+        h1 = xdna_train.allocator_stats()["npu_adam_host_fills"]
+        w1 = params["c1.weight"].detach().cpu()
+        h2 = xdna_train.allocator_stats()["npu_adam_host_fills"]
+        check(f"{opt_name}: steady steps leave the tensors on the NPU", h1 - h0 == 3 and h2 == h1 + 1 and
+              bool(torch.isfinite(w1.float()).all()), f"fills {h1 - h0} in 3 steps (c3), {h2 - h1} for one read")
     stepped = xdna_train.allocator_stats()["npu_adam_params"] - n0
     g_state = xdna_train.allocator_stats()["npu_adam_g_state"] - g0
     f_reads = xdna_train.allocator_stats()["npu_adam_f_reads"] - f0
     d_reads = xdna_train.allocator_stats()["npu_adam_d_reads"] - d0
-    check(f"{opt_name}: eligible weights on the NPU", stepped == 4 * STEPS, f"{stepped} parameter steps (4 x {STEPS})")
+    n_steps = STEPS + (0 if clip else 4)
+    check(f"{opt_name}: eligible weights on the NPU", stepped == 4 * n_steps, f"{stepped} parameter steps (4 x {n_steps})")
     # The dW program wrote G into the state; the host read of the gradient
     # filled the tensor from there.  From step 2: the state exists once the
     # optimizer has stepped the weight.
-    want = 0 if clip else 4 * (STEPS - 1)
+    want = 0 if clip else 4 * (n_steps - 1)
     check(f"{opt_name}: the dW's G used as it lay" + (" (none: clipped)" if clip else ""), g_state == want,
           f"{g_state} of {stepped}")
     # The chains' B buffers are the engine's packed weights: forward (F, 5
     # output blocks) from step 2, dX (D, 3 input blocks) from step 3 (step 2's
     # backward told the state its layout).  The gradient checks ran on them.
     # Clipped: the clip's host read splits the step's graph (fewer chains).
-    want_f, want_d = 5 * (STEPS - 1), 3 * (STEPS - 2)
+    want_f, want_d = 5 * (n_steps - 1), 3 * (n_steps - 2)
     check(f"{opt_name}: forward weights read from F", f_reads > 0 if clip else f_reads == want_f, f"{f_reads} B buffers")
     check(f"{opt_name}: dX weights read from D", d_reads > 0 if clip else d_reads == want_d, f"{d_reads} B buffers")
     for (n, tag), (u, bad) in sorted(worst.items()):
