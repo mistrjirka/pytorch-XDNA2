@@ -2598,7 +2598,68 @@ std::multimap<size_t, Conv3x3wPacked*>& packed_pool() {
   return *pool;
 }
 
+// Replay (step 4, increment 4): a flush of a graph seen before takes its
+// buffers in the same order as last time, so the k-th buffer it acquires is
+// the one its k-th acquire got then (same addresses: its submissions'
+// patched streams repeat, ReplayArena::Instr).  A buffer is reused only if
+// nothing else holds it any more (a result tensor kept from last step gets a
+// fresh one; its submission is then patched again).
+// A graph gets an arena from its second flush on (the first steps learn
+// shapes: each a new graph), and at most kReplayArenas are kept (least
+// recently used freed: buffers and streams).
+struct ReplayArena {
+  struct Buf {
+    bool out = false;  // acquire_npu_out (else acquire_packed)
+    std::shared_ptr<Conv3x3wPacked> p;
+  };
+  std::vector<Buf> bufs;
+  size_t next = 0;
+  // Per submission of the flush (in order): its program, the signature of
+  // its stream keys and target addresses, its uploaded stream.
+  struct Instr {
+    std::string program;
+    std::vector<uint64_t> sig;
+    ShimBo* bo = nullptr;
+    size_t bytes = 0, words = 0;
+  };
+  std::vector<Instr> instr;
+  size_t next_instr = 0;
+
+  void clear() {
+    for (auto& in : instr)
+      if (in.bo) shim_bo_free(in.bo);
+    instr.clear();
+    bufs.clear();
+  }
+  ~ReplayArena() { clear(); }
+
+  template <class Fresh>
+  std::shared_ptr<Conv3x3wPacked> take(bool out, size_t bytes, Fresh fresh) {
+    const size_t i = next++;
+    if (i < bufs.size() && bufs[i].out == out && bufs[i].p && bufs[i].p->bytes == bytes && bufs[i].p.use_count() == 1) {
+      if (out) bufs[i].p->host_dirty = false;  // as acquire_npu_out's pool reuse
+      return bufs[i].p;
+    }
+    auto p = fresh();
+    if (i >= bufs.size()) bufs.resize(i + 1);
+    bufs[i] = {out, p};
+    return p;
+  }
+};
+thread_local ReplayArena* g_replay = nullptr;
+
+std::shared_ptr<Conv3x3wPacked> acquire_packed_fresh(size_t bytes);
+std::shared_ptr<Conv3x3wPacked> acquire_npu_out_fresh(size_t bytes);
 std::shared_ptr<Conv3x3wPacked> acquire_packed(size_t bytes) {
+  if (g_replay) return g_replay->take(false, bytes, [&] { return acquire_packed_fresh(bytes); });
+  return acquire_packed_fresh(bytes);
+}
+std::shared_ptr<Conv3x3wPacked> acquire_npu_out(size_t bytes) {
+  if (g_replay) return g_replay->take(true, bytes, [&] { return acquire_npu_out_fresh(bytes); });
+  return acquire_npu_out_fresh(bytes);
+}
+
+std::shared_ptr<Conv3x3wPacked> acquire_packed_fresh(size_t bytes) {
   Conv3x3wPacked* buf = nullptr;
   {
     std::lock_guard<std::mutex> lock(packed_pool_mutex());
@@ -2639,7 +2700,7 @@ std::multimap<size_t, Conv3x3wPacked*>& out_pool() {
 // recycled tensor) can be written back after the NPU wrote it, silently
 // replacing its result.  So outputs never come from the tensor allocator, and
 // a new buffer is flushed once.
-std::shared_ptr<Conv3x3wPacked> acquire_npu_out(size_t bytes) {
+std::shared_ptr<Conv3x3wPacked> acquire_npu_out_fresh(size_t bytes) {
   Conv3x3wPacked* buf = nullptr;
   {
     std::lock_guard<std::mutex> lock(out_pool_mutex());
@@ -10466,6 +10527,66 @@ Plan plan_step(const Graph& g) {
 }  // namespace step_plan
 
 namespace step_plan {
+// A graph's structure (everything plan_step reads: ops, argument values,
+// tensor ids and metadata, writes, outputs; not the record's seq), the
+// replay key.
+std::string structure_key(const Graph& g) {
+  std::string k;
+  std::function<void(const Value&)> val = [&](const Value& v) {
+    k += char('A' + int(v.kind));
+    switch (v.kind) {
+      case Value::Tensor_: {
+        const auto& t = v.t;
+        k += std::to_string(t.sid) + ":" + t.dtype + (t.xdna ? "x" : "c") + (t.pending ? "p" : "") + "@" +
+             std::to_string(t.offset);
+        for (auto e : t.sizes) k += "," + std::to_string(e);
+        k += "/";
+        for (auto e : t.strides) k += "," + std::to_string(e);
+        break;
+      }
+      case Value::Scalar: {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%.17g", v.num);
+        k += buf;
+        break;
+      }
+      case Value::Bool: k += v.b ? "1" : "0"; break;
+      case Value::Ints:
+        for (auto e : v.ints) k += "," + std::to_string(e);
+        break;
+      case Value::Bools:
+        for (bool e : v.bools) k += e ? "1" : "0";
+        break;
+      case Value::List:
+        for (const auto& e : v.list) val(e);
+        k += ")";
+        break;
+      case Value::None: break;
+    }
+    k += ";";
+  };
+  for (const auto& n : g) {
+    k += n.op + "(";
+    for (const auto& a : n.args) val(a);
+    k += "w";
+    for (int w : n.writes) k += std::to_string(w) + ",";
+    k += "o";
+    for (size_t i = 0; i < n.out.size(); ++i) {
+      if (n.out[i]) {
+        Value v;
+        v.kind = Value::Tensor_;
+        v.t = *n.out[i];
+        val(v);
+      }
+      k += std::to_string(i < n.out_alias.size() ? n.out_alias[i] : -1) + ",";
+    }
+    k += ")\n";
+  }
+  return k;
+}
+}  // namespace step_plan
+
+namespace step_plan {
 // The planner's graph of a flush's nodes (as capture_node records them:
 // storage ids, a fresh output always a new id).
 Graph graph_of(const std::vector<std::shared_ptr<DeferredNode>>& order) {
@@ -10689,12 +10810,14 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
 // TODO(d): weights are packed and streams joined at every run; cache them per
 // structure key when the replay lands.
 std::atomic<uint64_t> g_chain_runs{0}, g_chain_stages{0}, g_chain_bwd_runs{0};
+std::atomic<uint64_t> g_chain_replays{0};  // submissions run from their cached stream (ReplayArena)
 bool& chain_exec_enabled() {
   static bool on = true;  // lazy_chain_exec (tests compare the graph bit for bit with it off)
   return on;
 }
 
 struct ChainProgram {
+  std::string name;              // step_plan::program_for's
   ShimKernel* kernel = nullptr;  // conv3x3w-<program>.xclbin
   std::map<std::string, std::vector<uint32_t>> words;
   ShimBo* instr = nullptr;
@@ -10767,6 +10890,7 @@ XdnaLazySegment act_segment(float slope) {
 ChainProgram* ready_program(R* rt, const std::string& program, StreamList& stream, const char** why) {
   static auto* programs = new std::map<std::string, ChainProgram>();  // process lifetime
   auto& prog = (*programs)[program];
+  prog.name = program;
   bool ready = true;
   for (auto& [key, args] : stream) {
     if (key.empty()) continue;
@@ -10820,6 +10944,33 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
 // no stream) and runs them as one submission.
 void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets, ShimBo* base,
             const char* phase) {
+  // Replay: the same keys and target addresses as this submission had last
+  // time => its uploaded stream as it is (no join, patch or upload).
+  ReplayArena::Instr* cached = nullptr;
+  std::vector<uint64_t> sig;
+  if (g_replay) {
+    const size_t i = g_replay->next_instr++;
+    if (i >= g_replay->instr.size()) g_replay->instr.resize(i + 1);
+    cached = &g_replay->instr[i];
+    sig.push_back(shim_bo_address(base));
+    for (size_t k = 0; k < stream.size(); ++k) {
+      sig.push_back(std::hash<std::string>{}(stream[k].first));
+      for (const auto& [arg, ts] : targets[k]) {
+        sig.push_back(arg);
+        for (const auto& t : ts) sig.push_back(shim_bo_address(t.bo) + t.off);
+      }
+    }
+    if (cached->bo && cached->program == prog.name && cached->sig == sig) {
+      ScopedMappedCpu run_phase(phase);
+      ShimBo* data[5] = {base, base, base, base, base};
+      Conv3x3wRun run;
+      run.r = shim_run_kernel_start(prog.kernel, 3, cached->bo, cached->words, data, 5);
+      TORCH_CHECK(run.r, "conv chain dispatch failed: ", shim_last_error());
+      run.wait();
+      g_chain_replays.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  }
   std::vector<uint32_t> joined;
   {
     ScopedMappedCpu prep_phase("npu_chain.join_upload");
@@ -10830,19 +10981,29 @@ void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targ
       join(joined, w);
   }
     const size_t bytes = joined.size() * 4;
-    if (bytes > prog.instr_bytes) {
-      if (prog.instr) shim_bo_free(prog.instr);
-      prog.instr = shim_bo_alloc(xdna_device(), prog.kernel, bytes, 1, shim_kernel_group_id(prog.kernel, 1));
-      TORCH_CHECK(prog.instr, "failed to allocate the conv chain stream: ", shim_last_error());
-      prog.instr_bytes = bytes;
-  }
-    TORCH_CHECK(shim_bo_write(prog.instr, joined.data(), bytes, 0) == 0 && shim_bo_sync_to_device(prog.instr) == 0,
+    // A replayed flush keeps a stream per submission (its own BO), else the
+    // program's one.
+    ShimBo** bo = cached ? &cached->bo : &prog.instr;
+    size_t* have = cached ? &cached->bytes : &prog.instr_bytes;
+    if (cached && cached->program != prog.name) *have = 0;  // another program's kernel group
+    if (bytes > *have) {
+      if (*bo) shim_bo_free(*bo);
+      *bo = shim_bo_alloc(xdna_device(), prog.kernel, bytes, 1, shim_kernel_group_id(prog.kernel, 1));
+      TORCH_CHECK(*bo, "failed to allocate the conv chain stream: ", shim_last_error());
+      *have = bytes;
+    }
+    TORCH_CHECK(shim_bo_write(*bo, joined.data(), bytes, 0) == 0 && shim_bo_sync_to_device(*bo) == 0,
                 "failed to upload the conv chain stream: ", shim_last_error());
+    if (cached) {
+      cached->program = prog.name;
+      cached->sig = std::move(sig);
+      cached->words = joined.size();
+    }
   }
   ScopedMappedCpu run_phase(phase);  // dispatch and NPU wait
   ShimBo* data[5] = {base, base, base, base, base};
   Conv3x3wRun run;
-  run.r = shim_run_kernel_start(prog.kernel, 3, prog.instr, joined.size(), data, 5);
+  run.r = shim_run_kernel_start(prog.kernel, 3, cached ? cached->bo : prog.instr, joined.size(), data, 5);
   TORCH_CHECK(run.r, "conv chain dispatch failed: ", shim_last_error());
   run.wait();
 }
@@ -13546,10 +13707,51 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // everything it reads before that); their conv and add nodes are then done.
   std::unordered_map<size_t, ForwardChain> chains;
   std::unordered_map<size_t, BackwardChain> bchains;
+  // Replay: per graph structure its plan and buffers (ReplayArena).
+  struct ReplayEntry {
+    step_plan::Plan plan;
+    std::unique_ptr<ReplayArena> arena;  // from its second flush
+    uint64_t flushes = 0, last = 0;
+  };
+  constexpr size_t kReplayPlans = 64, kReplayArenas = 4;
+  static auto* replays = new std::unordered_map<std::string, ReplayEntry>();  // process lifetime
+  static uint64_t clock = 0;
+  ReplayArena* arena = nullptr;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");
     const auto g = step_plan::graph_of(order);
-    const auto plan = step_plan::plan_step(g);
+    auto key = step_plan::structure_key(g);
+    auto it = replays->find(key);
+    if (it == replays->end()) {
+      if (replays->size() >= kReplayPlans) {  // the least recently used one out
+        auto lru = replays->begin();
+        for (auto j = replays->begin(); j != replays->end(); ++j)
+          if (j->second.last < lru->second.last) lru = j;
+        replays->erase(lru);
+      }
+      it = replays->emplace(std::move(key), ReplayEntry{step_plan::plan_step(g), nullptr, 0, 0}).first;
+    }
+    auto& entry = it->second;
+    entry.last = ++clock;
+    // Only a flush with submissions needs an arena (the small flushes of host
+    // reads would push the step's out).
+    const bool runs = std::any_of(entry.plan.subs.begin(), entry.plan.subs.end(),
+                                  [](const step_plan::Submission& sub) { return !sub.stages.empty(); });
+    if (chain_exec_enabled() && runs && ++entry.flushes >= 2) {
+      if (!entry.arena) {
+        size_t n = 0;
+        auto lru = replays->end();
+        for (auto j = replays->begin(); j != replays->end(); ++j) {
+          if (!j->second.arena) continue;
+          ++n;
+          if (lru == replays->end() || j->second.last < lru->second.last) lru = j;
+        }
+        if (n >= kReplayArenas) lru->second.arena.reset();
+        entry.arena = std::make_unique<ReplayArena>();
+      }
+      arena = entry.arena.get();
+    }
+    const auto& plan = entry.plan;
     for (const auto& sub : plan.subs) {
       if (sub.stages.empty()) continue;
       if (chain_dry_run().on) chain_dry_run().found.push_back(step_plan::describe_submission(g, plan, sub));
@@ -13565,6 +13767,16 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
     }
   }
+  // This flush's acquires and submissions in the arena (a nested flush has
+  // its own; the outer one's resumes after it).
+  struct Arena {
+    ReplayArena* was = g_replay;
+    explicit Arena(ReplayArena* a) {
+      if (a) a->next = a->next_instr = 0;
+      g_replay = a;
+    }
+    ~Arena() { g_replay = was; }
+  } arena_scope(arena);
   // A flush inside a chain's preparation (a read of a pending input the
   // planner missed) runs its nodes per op, never a chain again.
   thread_local bool in_chain = false;
@@ -15182,6 +15394,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_chains"] = pybind11::int_(g_chain_runs.load());
     out["lazy_graph_chain_stages"] = pybind11::int_(g_chain_stages.load());
     out["lazy_graph_backward_chains"] = pybind11::int_(g_chain_bwd_runs.load());
+    out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());
     out["lazy_graph_dropped"] = pybind11::int_(g_lg_dropped.load());
     out["lazy_graph_flushes"] = pybind11::int_(g_lg_flushes.load());
     out["lazy_graph_eager"] = pybind11::int_(g_lg_eager.load());
