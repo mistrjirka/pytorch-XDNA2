@@ -132,9 +132,43 @@ extern "C" {
 // object holds both halves' channels.  mode 2: channels [0, 64) to the first
 // half and [64, 128) to the second; mode 0/1: channels [0, 64) to that half
 // (a narrow stream, cout <= 64, whose halves are two groups).
+#ifdef MAX_BODY
+// Max mode (mode 3, fragment "max": a pool as a window reduce over the
+// stream's taps): half 0 of the output object keeps the max of the 64
+// channels over the taps seen so far, half 1 the window index of that max
+// (bf16).  pB, per tap: int32 at 0 = 1 for the first tap of a group (the
+// output starts there), bf16[64] at byte 64 = the tap's window index (ky K
+// + kx).  Ties: the smallest index (torch's scan order, strict >), so the
+// taps may arrive in any order (classes run phase by phase).
+static void max_window(const bfloat16 *__restrict w, const bfp16ebs8 *__restrict pB, bfloat16 *__restrict pC) {
+  const char *__restrict b = reinterpret_cast<const char *>(pB);
+  const bool first = *reinterpret_cast<const int32_t *>(b) != 0;
+  const aie::vector<bfloat16, 64> t = aie::load_v<64>(reinterpret_cast<const bfloat16 *>(b + 64));
+  for (int rb = 0; rb < DIM_M / 8; ++rb)
+    for (int j = 0; j < 8; ++j) {
+      const auto x = aie::load_unaligned_v<64>(w + j * WIN_R * 8 + rb * 64, 8);
+      bfloat16 *__restrict o = pC + rb * 512 + j * 64;
+      if (first) {
+        aie::store_v(o, x);
+        aie::store_v(o + DIM_M * DIM_N, t);
+        continue;
+      }
+      const auto m = aie::load_v<64>(o), i = aie::load_v<64>(o + DIM_M * DIM_N);
+      const auto take = aie::gt(x, m) | (aie::eq(x, m) & aie::lt(t, i));
+      aie::store_v(o, aie::select(m, x, take));
+      aie::store_v(o + DIM_M * DIM_N, aie::select(i, t, take));
+    }
+}
+#endif
 void matmul_window(const bfloat16 *__restrict pWin,
                    const bfp16ebs8 *__restrict pB,
                    bfloat16 *__restrict pC, int32_t tap_rows, int32_t mode) {
+#ifdef MAX_BODY
+  if (mode == 3) {
+    max_window(pWin + tap_rows * 8, pB, pC);
+    return;
+  }
+#endif
   const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
   constexpr unsigned r = 8, s = 8, t = 8;
   static_assert(DIM_M % 16 == 0 && DIM_K == 64 && DIM_N % 16 == 0);
@@ -159,7 +193,9 @@ void matmul_window(const bfloat16 *__restrict pWin,
 // converts nothing itself): per 8-channel block i, bf16 scale[64] at
 // i*64 elements and float shift[64] at byte 1024 + i*256, each its 8 channels
 // repeated for 8 rows; int32 hdr[8] at byte 3072 = {wp, image rows (H+2)*wp,
-// m_total, slope bits, enable, row0}.  A row's place in the padded grid
+// m_total, slope bits, enable, row0, pad}.  pad: the bf16 bits padding rows
+// get (0; a max pool's -inf), read only in programs with the max fragment
+// (PRO_PAD: elsewhere every pad is 0).  A row's place in the padded grid
 // follows from the dispatch's first grid row (row0: a conv split into pieces
 // runs each as its own dispatch over the same stream), the core's first row
 // (rtp[RTP_CORE]) and the group number, which `state` counts (state[0]
@@ -234,7 +270,14 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
   bfloat16 slope;
   __builtin_memcpy(&slope, &slope16, 2);
   constexpr int full = WIN_R / 8 * 8;
+#ifdef PRO_PAD
+  bfloat16 padv;
+  const uint16_t pad16 = static_cast<uint16_t>(hdr[6]);
+  __builtin_memcpy(&padv, &pad16, 2);
+  const aie::vector<bfloat16, 64> zeros = aie::broadcast<bfloat16, 64>(padv);
+#else
   const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
+#endif
   for (int i = 0; i < 8; ++i) {
     const aie::vector<bfloat16, 64> vsc = aie::load_v<64>(scb + i * 64);
     const aie::vector<float, 64> vsh = aie::load_v<64>(shb + i * 64);

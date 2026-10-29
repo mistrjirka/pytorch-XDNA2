@@ -10102,10 +10102,10 @@ namespace step_plan {
 // fragments its submission needs ("stats+coef"); "base" keeps the epilogue
 // and is the per-op convs' own program (no switch), so a submission it
 // covers runs there.  "" when the fragments do not fit the program memory.
-enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4, kPhase = 8, kPool = 16 };
-constexpr const char* kFragmentNames[] = {"stats", "coef", "epilogue", "phase", "pool"};
-constexpr int64_t kFragmentBytes[] = {1584, 4736, 2080, 2016, 2096};
-constexpr int kFragments = 5;
+enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4, kPhase = 8, kPool = 16, kMax = 32 };
+constexpr const char* kFragmentNames[] = {"stats", "coef", "epilogue", "phase", "pool", "max"};
+constexpr int64_t kFragmentBytes[] = {1584, 4736, 2080, 2016, 2096, 496};
+constexpr int kFragments = 6;
 constexpr int64_t kCoreBytes = 9552, kProgramBytes = 16384;
 std::string program_for(unsigned needs) {
   if ((needs & ~unsigned(kEpilogue)) == 0) return "base";
@@ -10377,19 +10377,50 @@ bool conv_bwd_ok(const Node& n) {
          n.args[9].bools[0];
 }
 
-// Why the pool stage does not take max pool node n ("" when it does): 2x2
-// stride 2 without padding on even sizes (conv3x3w --pool).
-// TODO(step 5): 3x3 stride 2 pad 1 (resnet's stem pool: the window max over
-// the phase taps), widths past 96 (segment windows), C > 128 (a run per block).
-std::string pool_reason(const Node& n) {
-  const auto* x = T(n, 0);
-  if (n.args.size() < 6 || !ints_are(n.args[1], 2) || !(n.args[2].ints.empty() || ints_are(n.args[2], 2)) ||
-      !ints_are(n.args[3], 0) || !ints_are(n.args[4], 1) || num(n.args[5]) != 0) {
-    return "pool: not 2x2 stride 2";
+// A max pool's window (kernel k, stride, padding), from its node's arguments.
+struct PoolShape {
+  int64_t k = 0, s = 0, p = 0;
+};
+std::optional<PoolShape> pool_shape(const std::vector<Value>& a) {
+  if (a.size() < 6 || a[1].ints.size() != 2 || a[1].ints[0] != a[1].ints[1] || !ints_are(a[4], 1) || num(a[5]) != 0) {
+    return std::nullopt;
   }
+  PoolShape ps{a[1].ints[0], a[1].ints[0], 0};
+  if (!a[2].ints.empty()) {
+    if (a[2].ints.size() != 2 || a[2].ints[0] != a[2].ints[1]) return std::nullopt;
+    ps.s = a[2].ints[0];
+  }
+  if (a[3].ints.size() != 2 || a[3].ints[0] != a[3].ints[1]) return std::nullopt;
+  ps.p = a[3].ints[0];
+  return ps;
+}
+// The max mode's pools (conv3x3w --max: a window reduce over the conv's
+// taps, in the submission's program): 2x2 stride 2, 3x3 stride 2 pad 1 on
+// the split's phase rows, 3x3 stride 1 pad 1 on the rows themselves.
+bool max_mode_shape(const PoolShape& ps) {
+  return (ps.k == 2 && ps.s == 2 && ps.p == 0) || (ps.k == 3 && ps.s == 2 && ps.p == 1) ||
+         (ps.k == 3 && ps.s == 1 && ps.p == 1);
+}
+// Whether the split moves a stride-2 input of batch b, h x w, c channels (its
+// DMA moves 256-element pieces of each phase block).
+bool split_fits(int64_t b, int64_t h, int64_t w, int64_t c) {
+  return b * (h / 2) * (w / 2) * std::min<int64_t>(c <= 64 ? 64 : (c + 127) / 128 * 128, 128) % 256 == 0;
+}
+// Why the pool stage does not take max pool node n ("" when it does); *max:
+// whether it runs as the max mode (else the 2x2 pool run, conv3x3w --pool,
+// on its own program).
+// TODO(step 5): 4x4 / other windows (tap tables), widths past 96 (segment
+// windows), C > 128 (per block: the split's --out-rs, a stream per chunk).
+std::string pool_reason(const Node& n, bool* max = nullptr) {
+  const auto* x = T(n, 0);
+  const auto ps = pool_shape(n.args);
+  if (!ps || !max_mode_shape(*ps)) return "pool: window";
   if (!whole(x) || x->sizes[2] % 2 || x->sizes[3] % 2) return "pool: input not a whole even NPU grid";
   if (x->sizes[3] > 96) return "pool: width " + std::to_string(x->sizes[3]);
   if (!single_block(x->sizes[1])) return "pool: channels " + std::to_string(x->sizes[1]);
+  const bool by_max = ps->s == 1 || split_fits(x->sizes[0], x->sizes[2], x->sizes[3], x->sizes[1]);
+  if (!by_max && ps->k != 2) return "pool: sizes the split cannot move";
+  if (max) *max = by_max;
   return "";
 }
 // t as channels [c0, c0 + c) of a whole contiguous 4-D tensor of its
@@ -10420,8 +10451,9 @@ bool pool_bwd_ok(const Node& n) {
   const auto *gy = T(n, 0), *x = T(n, 1);
   return grid_ok(gy) && grid_ok(x) && single_block(x->sizes[1]) && gy->sizes[1] == x->sizes[1] &&
          x->sizes[0] == gy->sizes[0] && x->sizes[2] == 2 * gy->sizes[2] && x->sizes[3] == 2 * gy->sizes[3] &&
-         x->sizes[3] <= 96 && ints_are(n.args[2], 2) && (n.args[3].ints.empty() || ints_are(n.args[3], 2)) &&
-         ints_are(n.args[4], 0) && ints_are(n.args[5], 1) && num(n.args[6]) == 0;
+         x->sizes[3] <= 96 && ints_are(n.args[5], 1) && num(n.args[6]) == 0 &&
+         ((ints_are(n.args[2], 2) && (n.args[3].ints.empty() || ints_are(n.args[3], 2)) && ints_are(n.args[4], 0)) ||
+          (ints_are(n.args[2], 3) && ints_are(n.args[3], 2) && ints_are(n.args[4], 1)));
 }
 
 Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
@@ -10782,12 +10814,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         if (why.empty() && place(st, "fwd", gs, {}) < 0) why = "conv: input not ready for a submission";
       }
     } else if (n.op == "aten::max_pool2d_with_indices.") {
-      why = pool_reason(n);
+      bool by_max = false;
+      why = pool_reason(n, &by_max);
       if (why.empty()) {
         st.kind = Kind::Pool;
         const auto& x = *T(n, 0);
-        const auto gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / 2) + "x" + std::to_string(x.sizes[3] / 2);
-        if (place(st, "fwd", gs, {}) < 0) why = "pool: input not ready for a submission";
+        const int64_t f = pool_shape(n.args)->s;
+        const auto gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / f) + "x" + std::to_string(x.sizes[3] / f);
+        if (place(st, "fwd", gs, {}, by_max ? unsigned(kMax) : 0u) < 0) why = "pool: input not ready for a submission";
       }
     } else if (n.op == "aten::native_batch_norm.") {
       const bool train = n.args.size() >= 8 && num(n.args[5]) != 0;
@@ -11001,9 +11035,6 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         st.src2 = from(i, b);
         if (n.args.size() < 3 || num(n.args[2]) != 1.0) why = "add: alpha";
         else if (!grid_ok(a) || !grid_ok(b) || a->sizes != b->sizes) why = "add: not two 64 / 128-ch (blocks) grids";
-        // A pool's rows (max, index) are not a sum source: read from outside.
-        // TODO: sum sources of rs-channel rows.
-        else if (kind_of(st.src) == int(Kind::Pool) || kind_of(st.src2) == int(Kind::Pool)) why = "add: of a pool's output";
         else if ((st.src < 0 && st.src2 < 0) || kind_of(st.src) >= int(Kind::Epi) || kind_of(st.src2) >= int(Kind::Epi)) {
           why = "add: no NPU forward input";
         } else if (place(st, "fwd", grid_of(*a), {}) < 0) {
@@ -11075,6 +11106,21 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       p.dropped.push_back(p.stages[size_t(s)].node);
     }
     sub.stages.clear();
+  }
+  // Consecutive submissions share one program while the union of their
+  // fragments fits program memory: another xclbin is a program switch even
+  // when it holds a subset (a pool's max fragment beside stats + coef).
+  std::vector<size_t> run_order;
+  for (size_t k = 0; k < p.subs.size(); ++k)
+    if (!p.subs[k].stages.empty()) run_order.push_back(k);
+  std::stable_sort(run_order.begin(), run_order.end(),
+                   [&](size_t a, size_t b) { return p.subs[a].start < p.subs[b].start; });
+  for (size_t i = 0; i < run_order.size();) {
+    unsigned all = p.subs[run_order[i]].needs;
+    size_t j = i + 1;
+    while (j < run_order.size() && !program_for(all | p.subs[run_order[j]].needs).empty()) all |= p.subs[run_order[j++]].needs;
+    for (size_t q = i; q < j; ++q) p.subs[run_order[q]].needs = all;
+    i = j;
   }
   for (auto& sub : p.subs) sub.program = program_for(sub.needs);
   static const char* kinds[] = {"conv", "bn", "act", "add", "pool", "epi", "bnb", "sum", "dx", "up"};
@@ -11685,15 +11731,17 @@ struct Grid {
     return "--groups " + std::to_string(conv_groups(c)) + " --wp " + std::to_string(wp);
   }
   // The sum stage of two c-channel sources, a prologue each.
-  std::string sum_key(int64_t c) const {
-    const auto n = std::to_string(c / 64), w = std::to_string(c);
-    return "g" + std::to_string(gs) + "_w" + std::to_string(wp) + "_c" + n + "_s" + n + "x" + w + "-" + n + "x" + w +
+  // Sources of rows rs0 / rs1 channels wide (0: c; a pool's rows are 2 c:
+  // max, index).
+  std::string sum_key(int64_t c, int64_t rs0 = 0, int64_t rs1 = 0) const {
+    const auto n = std::to_string(c / 64), w0 = std::to_string(rs0 ? rs0 : c), w1 = std::to_string(rs1 ? rs1 : c);
+    return "g" + std::to_string(gs) + "_w" + std::to_string(wp) + "_c" + n + "_s" + n + "x" + w0 + "-" + n + "x" + w1 +
            "_p_a2";
   }
-  std::string sum_args(int64_t c) const {
-    const auto n = std::to_string(c / 64), w = std::to_string(c);
+  std::string sum_args(int64_t c, int64_t rs0 = 0, int64_t rs1 = 0) const {
+    const auto n = std::to_string(c / 64), w0 = std::to_string(rs0 ? rs0 : c), w1 = std::to_string(rs1 ? rs1 : c);
     return "--groups " + std::to_string(gs) + " --wp " + std::to_string(wp) + " --chunks " + n + " --srcs " + n +
-           ":" + w + "," + n + ":" + w + " --prologue 1 --add 2";
+           ":" + w0 + "," + n + ":" + w1 + " --prologue 1 --add 2";
   }
   // An output buffer of c-channel rows a stage writes `rows` rows of after
   // the margin; zero what it leaves (a pooled buffer holds another layout's
@@ -12044,6 +12092,18 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     s2[k] = S[k].kind == ChainStage::Conv && !ic[k] && !tc[k] && ints_are(node(k).inputs[3], 2);
     k1[k] = S[k].kind == ChainStage::Conv && conv_w(k)->size(2) == 1;
   }
+  // A pool's window; mx: it runs as the max mode (conv3x3w --max, as the
+  // planner's pool_reason chose), else as the 2x2 pool run.
+  std::vector<step_plan::PoolShape> psh(n_st);
+  std::vector<bool> mx(n_st, false);
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!pool[k]) continue;
+    const auto& in = node(k).inputs;
+    const auto kk = in[1].toIntVector(), st = in[2].toIntVector(), pd = in[3].toIntVector();
+    psh[k] = {kk[0], st.empty() ? kk[0] : st[0], pd[0]};
+    const auto& x = *tensor_arg(node(k), 0);
+    mx[k] = psh[k].s == 1 || step_plan::split_fits(x.size(0), x.size(2), x.size(3), x.size(1));
+  }
   size_t k0 = 0;  // the first conv (its input is x0)
   while (k0 < n_st && S[k0].kind != ChainStage::Conv) ++k0;
   const int64_t f0 = k0 < n_st && s2[k0] ? 2 : 1;
@@ -12051,7 +12111,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   const int64_t gh = x0 ? (up0 ? 2 * x0->size(2) : x0->size(2) / f0) : 0, gw = x0 ? (up0 ? 2 * x0->size(3) : x0->size(3) / f0) : 0;
   for (size_t k = 0; k < n_st; ++k) {
     const auto* t = S[k].kind == ChainStage::Conv ? conv_x(k) : tensor_arg(node(k), 0);
-    const int64_t f = s2[k] || pool[k] ? 2 : 1;
+    const int64_t f = s2[k] || (pool[k] && psh[k].s == 2) ? 2 : 1;
     if (!t || t->dim() != 4 || t->size(0) != x0->size(0) ||
         (tc[k] ? 2 * t->size(2) != gh || 2 * t->size(3) != gw : t->size(2) != gh * f || t->size(3) != gw * f)) {
       return skip("not one grid");
@@ -12117,11 +12177,19 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     if (S[k].kind == ChainStage::Add) out[k] = g.out(g.gs * kSumGroupRows, cout[k]);
     if (pool[k]) {
       // Rows of 2 c channels (max, index) from padded grid row 0, what every
-      // reader reads; past the pool's units zero.
+      // reader reads; past what the pool writes zero (the max mode writes
+      // conv output rows: from padded pixel wp + 1, its groups' rows; the
+      // rows before them zero too).
       const int64_t rs = 2 * cout[k];
-      const size_t written = static_cast<size_t>(pool_plan(g.B, 2 * g.H, 2 * g.W + 2).units * 64 * rs * 2);
+      const size_t lead = mx[k] ? static_cast<size_t>((g.wp + 1) * rs * 2) : 0;
+      const size_t written = mx[k] ? lead + static_cast<size_t>(g.groups * R::kGroupOutRows * rs * 2)
+                                   : static_cast<size_t>(pool_plan(g.B, 2 * g.H, 2 * g.W + 2).units * 64 * rs * 2);
       const size_t bytes = std::max(written, static_cast<size_t>(g.read_rows * rs * 2));
       out[k] = acquire_npu_out(bytes);
+      if (lead) {
+        std::memset(out[k]->ptr, 0, lead);
+        TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(0, lead)) == 0, "failed to sync pool rows: ", shim_last_error());
+      }
       if (bytes > written) {
         std::memset(static_cast<uint8_t*>(out[k]->ptr) + written, 0, bytes - written);
         TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(written, bytes - written)) == 0, "failed to sync pool rows: ",
@@ -12287,8 +12355,17 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   std::vector<int> split_of(n_st, -1);
   std::vector<std::optional<OutsideSource>> split_src(n_st);
   const Grid gfull(g.B, 2 * g.H, 2 * g.W);  // a stride-2 conv's input grid
+  // A stride-2 max pool reads the split's rows too (one split per input);
+  // a stride-1 one its input's rows (mx_src).
+  std::vector<std::optional<OutsideSource>> mx_src(n_st);
   for (size_t k = 0; k < n_st; ++k) {
-    if (!s2[k] || (g.B * g.H * g.W * Grid::bw(cin[k])) % 256) continue;
+    if (!(pool[k] && mx[k] && psh[k].s == 1)) continue;
+    auto o = outside_source(*tensor_arg(node(k), 0), g, cin[k], host, keep);
+    if (!o || o->at.size() != 1 || o->rs != Grid::bw(cin[k])) return skip("a pool input the max mode cannot read");
+    mx_src[k] = std::move(o);
+  }
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!(s2[k] || (pool[k] && mx[k] && psh[k].s == 2)) || (g.B * g.H * g.W * Grid::bw(cin[k])) % 256) continue;
     const auto& x = *tensor_arg(node(k), 0);
     for (size_t j = 0; j < k && split_of[k] < 0; ++j)
       if (split_of[j] == int(j) && tensor_arg(node(j), 0)->is_same(x)) split_of[k] = int(j);
@@ -12321,7 +12398,22 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   StreamList stream;
   std::vector<std::vector<size_t>> sk(n_st);
   std::vector<size_t> split_st(n_st, 0);  // a split_of[k] == k stage's first split stream
+  std::vector<size_t> mx_st(n_st, 0);     // a max-mode pool's first stream (one per 64-channel chunk)
   std::vector<size_t> coef_stream;
+  // Stage k's split runs (split_of[k] == k), one per input block: rows of 4
+  // cin channels, block b at channel b * 128 of each phase.
+  auto emit_split = [&](size_t k) {
+    if (split_of[k] != int(k)) return;
+    const auto& sx = *tensor_arg(node(k), 0);
+    const auto sc = std::to_string(Grid::bw(cin[k]) / 64), srs = std::to_string(split_src[k]->rs);
+    const std::string o4 = Grid::blocks(cin[k]) > 1 ? std::to_string(4 * cin[k]) : "";
+    const auto sb = std::to_string(sx.size(0)), sw = std::to_string(gfull.wp), sh = std::to_string(sx.size(2));
+    split_st[k] = stream.size();
+    for (int64_t b = 0; b < Grid::blocks(cin[k]); ++b)
+      stream.emplace_back("g" + sb + "_w" + sw + "_c" + sc + "_i" + srs + (o4.empty() ? "" : "_o" + o4) + "_u" + sh,
+                          "--groups " + sb + " --wp " + sw + " --chunks " + sc + " --in-cin " + srs +
+                              (o4.empty() ? "" : " --out-rs " + o4) + " --split " + sh);
+  };
   for (size_t k = 0; k < n_st; ++k) {
     const auto ch = std::to_string(cin[k] / 64), ci = std::to_string(cin[k]);
     const bool nr = Grid::narrow(cout[k]);
@@ -12360,17 +12452,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       // at channel b * 128 of each phase), then every phase chunk with the
       // input's prologue (a 1x1: phase (0, 0), class 1).
       const std::string pm = split_of[k] < 0 ? "" : k1[k] ? "2" : "30";
-      if (split_of[k] == int(k)) {
-        const auto& sx = *tensor_arg(node(k), 0);
-        const auto sc = std::to_string(Grid::bw(cin[k]) / 64), srs = std::to_string(split_src[k]->rs);
-        const std::string o4 = Grid::blocks(cin[k]) > 1 ? std::to_string(4 * cin[k]) : "";
-        const auto sb = std::to_string(sx.size(0)), sw = std::to_string(gfull.wp), sh = std::to_string(sx.size(2));
-        split_st[k] = stream.size();
-        for (int64_t b = 0; b < Grid::blocks(cin[k]); ++b)
-          stream.emplace_back("g" + sb + "_w" + sw + "_c" + sc + "_i" + srs + (o4.empty() ? "" : "_o" + o4) + "_u" + sh,
-                              "--groups " + sb + " --wp " + sw + " --chunks " + sc + " --in-cin " + srs +
-                                  (o4.empty() ? "" : " --out-rs " + o4) + " --split " + sh);
-      }
+      emit_split(k);
       std::string in = "_c" + c4 + "_i" + i4, in_args = " --chunks " + c4 + " --in-cin " + i4;
       if (bias[k]) {
         in = "_c" + c4 + "_s" + nn + "x" + i4 + "-1x64" + (k1[k] ? "" : "-" + std::to_string(3 * n) + "x" + i4);
@@ -12383,6 +12465,30 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
                 (k4[k] ? "_f4" : ""),
             g.geo(cout[k]) + in_args + " --classes " + cls + (pm.empty() ? "" : " --prologue " + pm) +
                 (nr ? " --narrow 1" : "") + (stats[k] ? " --stats 1" : "") + (k4[k] ? " --kernel 4" : ""));
+      }
+    } else if (pool[k] && mx[k]) {
+      // Max mode: [its split,] per 64-channel chunk a window reduce over the
+      // taps (stride 2: the phase classes of the split's rows, sources at
+      // phase p's chunk; stride 1: class 0 of the input's rows), into rows
+      // of 2 cin (max, index).
+      emit_split(k);
+      const auto o2 = cin[k] > 64 ? std::to_string(2 * cin[k]) : "";
+      const std::string tail = (o2.empty() ? "" : "_o" + o2) + (psh[k].s == 2 && psh[k].k == 2 ? "_f2" : "") + "_r";
+      const std::string targs = (o2.empty() ? "" : " --out-rs " + o2) +
+                                (psh[k].s == 2 && psh[k].k == 2 ? " --kernel 2" : "") + " --max 1";
+      const auto G = "g" + std::to_string(g.groups) + "_w" + std::to_string(g.wp);
+      const auto Ga = "--groups " + std::to_string(g.groups) + " --wp " + std::to_string(g.wp);
+      mx_st[k] = stream.size();
+      for (int64_t ch = 0; ch < cin[k] / 64; ++ch) {
+        if (psh[k].s == 2) {
+          const auto r4 = std::to_string(4 * cin[k]);
+          stream.emplace_back(G + "_c4_s1x" + r4 + "-1x" + r4 + "-1x" + r4 + "-1x" + r4 + "_t0-1-1-1-1_p30" + tail,
+                              Ga + " --chunks 4 --srcs 1:" + r4 + ",1:" + r4 + ",1:" + r4 + ",1:" + r4 +
+                                  " --classes 0,1,1,1,1 --prologue 30" + targs);
+        } else {
+          const auto rs = std::to_string(mx_src[k]->rs);
+          stream.emplace_back(G + "_c1_i" + rs + "_p" + tail, Ga + " --chunks 1 --in-cin " + rs + " --prologue 1" + targs);
+        }
       }
     } else if (S[k].kind == ChainStage::Conv && !parts[k].empty()) {
       // A cat / upsample input: its merges, then the conv over every part's
@@ -12464,7 +12570,8 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     } else if (S[k].kind == ChainStage::Add) {
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
         sk[k].push_back(stream.size());
-        stream.emplace_back(g.sum_key(Grid::bw(cin[k])), g.sum_args(Grid::bw(cin[k])));
+        const int64_t bw = Grid::bw(cin[k]);
+        stream.emplace_back(g.sum_key(bw, src[k][0].rs, src[k][1].rs), g.sum_args(bw, src[k][0].rs, src[k][1].rs));
       }
     }
   }
@@ -12497,7 +12604,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   }
   // Pool runs (conv3x3w --pool): input rows of bw channels, one block.
   for (size_t k = 0; k < n_st; ++k) {
-    if (!pool[k]) continue;
+    if (!pool[k] || mx[k]) continue;
     const auto& x = *tensor_arg(node(k), 0);
     const int64_t bw = Grid::bw(cin[k]);
     const auto n = std::to_string(bw / 64), ci = std::to_string(bw);
@@ -12525,12 +12632,12 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   // downsample block) share its phase rows.
   std::vector<std::shared_ptr<Conv3x3wPacked>> phased(n_st);
   for (size_t k = 0; k < n_st; ++k) {
-    if (!s2[k]) continue;
     if (split_of[k] >= 0) {  // the split's rows (from padded half-grid row 0)
       const size_t j = size_t(split_of[k]);
       phased[k] = j == k ? acquire_npu_out(static_cast<size_t>(g.read_rows * 4 * cin[k] * 2)) : phased[j];
       continue;
     }
+    if (!s2[k]) continue;
     const auto& x = *tensor_arg(node(k), 0);
     bool shared = false;
     for (size_t j = 0; j < k && !shared; ++j) {
@@ -12576,10 +12683,10 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   }
   for (size_t k = 0; k < n_st; ++k)
     if (s2[k]) src[k][0].at = {{phased[k]->bo, 0}};
-  // The pool runs: input rows (with their prologue: the producer's
+  // The pool runs (not the max mode): input rows (with their prologue: the producer's
   // BatchNorm / activation, before the max) -> out[k], max and index.
   for (size_t k = 0; k < n_st; ++k) {
-    if (!pool[k]) continue;
+    if (!pool[k] || mx[k]) continue;
     const auto& x = *tensor_arg(node(k), 0);
     const Grid gin(x.size(0), x.size(2), x.size(3));
     auto o = outside_source(x, gin, cin[k], host, keep, pool_plan(gin.B, gin.H, gin.wp).read_rows);
@@ -12929,6 +13036,62 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       t[2] = {{phased[k]->bo, static_cast<uint64_t>(b * Grid::bw(cin[k]) * 2 + (g.wp + 1) * 4 * cin[k] * 2)}};
     }
   }
+  // Max-mode pools.  B per chunk stream: per class chunk the input's
+  // prologue object (pad -inf: a pad never wins the max), then per tap
+  // {int32 first tap of the group, bf16[64] window index at byte 64}
+  // (conv3x3w_kernel.cc max_window).  Stride 2: phase (a, b)'s half-grid tap
+  // (ty, tx) is window (2 ty - 1 + a, 2 tx - 1 + b) of a 3x3 (kStride2Kernel),
+  // (a, b) of a 2x2; stride 1: class 0's taps (dy, dx).
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!(pool[k] && mx[k])) continue;
+    const auto& in = psh[k].s == 2 ? *split_src[size_t(split_of[k])] : *mx_src[k];
+    const XdnaLazySegment* seg = in.seg ? &*in.seg : nullptr;
+    const int64_t K = psh[k].k, n = cin[k] / 64;
+    std::vector<std::pair<int, int>> taps;  // (class chunk, window index) in stream order
+    if (psh[k].s == 2) {
+      for (int ph = 0; ph < 4; ++ph) {
+        const int a = kStride2Phases[ph][0], b = kStride2Phases[ph][1];
+        if (K == 2) taps.push_back({ph, 2 * a + b});
+        else
+          for (const auto& [ty, tx] : kStride2Taps[ph]) taps.push_back({ph, kStride2Kernel[a][ty] * 3 + kStride2Kernel[b][tx]});
+      }
+    } else {
+      for (int t = 0; t < 9; ++t) taps.push_back({0, t});
+    }
+    const int nchunks = psh[k].s == 2 ? 4 : 1;
+    const uint16_t neg_inf = 0xFF80;
+    for (int64_t ch = 0; ch < n; ++ch) {
+      auto bb = acquire_packed((size_t(nchunks) + taps.size()) * kObj);
+      auto* b = static_cast<uint8_t*>(bb->ptr);
+      std::memset(b, 0, bb->bytes);
+      int cur = -1;
+      for (size_t j = 0; j < taps.size(); ++j) {
+        if (taps[j].first != cur) {  // the class chunk's prologue object
+          cur = taps[j].first;
+          write_prologue_object(b, seg, ch * R::kKStep, cin_r[k], g.wp, g.H, g.m_total, 0);
+          const int32_t pad = neg_inf;
+          std::memcpy(b + 3072 + 6 * sizeof(int32_t), &pad, sizeof pad);
+          b += kObj;
+        }
+        const int32_t first = j == 0 ? 1 : 0;
+        std::memcpy(b, &first, sizeof first);
+        const uint16_t t = c10::BFloat16(float(taps[j].second)).x;
+        for (int l = 0; l < 64; ++l) std::memcpy(b + 64 + 2 * l, &t, 2);
+        b += kObj;
+      }
+      TORCH_CHECK(shim_bo_sync_to_device(bb->bo) == 0, "failed to sync pool parameters: ", shim_last_error());
+      auto& t = targets[mx_st[k] + size_t(ch)];
+      if (psh[k].s == 2) {
+        for (int64_t ph = 0; ph < 4; ++ph)
+          t[0].push_back({phased[k]->bo, static_cast<uint64_t>((ph * cin[k] + ch * 64) * 2)});
+      } else {
+        t[0] = {{in.at[0].bo, in.at[0].off + static_cast<uint64_t>(ch * 64 * 2)}};
+      }
+      t[1] = {{bb->bo, 0}};
+      t[2] = {{out[k]->bo, static_cast<uint64_t>(((g.wp + 1) * 2 * cin[k] + ch * 64) * 2)}};
+      keep.push_back(bb);
+    }
+  }
   for (size_t k = 0; k < n_st; ++k) {
     if (!tc[k]) continue;
     const auto& o = *tcr[k].x;
@@ -12992,7 +13155,8 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       auto dst = cpu_alias_unchecked(gi);
       const auto buf = out[k];
       const int64_t B = g.B, H = g.H, W = g.W, wph = g.wp, W2 = x.size(3);
-      auto job = std::make_shared<DeferredHostJob>([dst, buf, B, H, W, wph, W2, c, cr]() mutable {
+      const int64_t K = psh[k].k, ps = psh[k].s, pp = psh[k].p;
+      auto job = std::make_shared<DeferredHostJob>([dst, buf, B, H, W, wph, W2, c, cr, K, ps, pp]() mutable {
         TORCH_CHECK(shim_bo_sync_from_device(buf->bo) == 0, "failed to sync pool index rows: ", shim_last_error());
         const auto* rows = static_cast<const uint16_t*>(buf->ptr);
         auto* o = dst.data_ptr<int64_t>();
@@ -13001,8 +13165,9 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
             for (int64_t xx = 0; xx < W; ++xx) {
               const uint16_t* r = rows + ((b * (H + 2) + yy + 1) * wph + xx + 1) * 2 * c + c;
               for (int64_t ch = 0; ch < cr; ++ch) {
-                const int ph = int(float(c10::BFloat16(r[ch], c10::BFloat16::from_bits())));
-                o[((b * cr + ch) * H + yy) * W + xx] = (2 * yy + ph / 2) * W2 + 2 * xx + ph % 2;
+                // The window index ky K + kx (the 2x2 pool run's phase 2 a + b is one).
+                const int t = int(float(c10::BFloat16(r[ch], c10::BFloat16::from_bits())));
+                o[((b * cr + ch) * H + yy) * W + xx] = (ps * yy - pp + t / K) * W2 + ps * xx - pp + t % K;
               }
             }
       });
@@ -13461,6 +13626,25 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     dxt_x[k] = {r->npu->bo, static_cast<uint64_t>((r->base - static_cast<const uint16_t*>(r->npu->ptr)) * 2)};
     dxt_rows[k] = acquire_npu_out(static_cast<size_t>(g.read_rows * 4 * cyb * 2));
   }
+  // FromPool of a 3x3 stride-2 pad-1 pool (pool3): output (i, j) covers rows
+  // 2 i - 1 + ky, so dX phase (a, b) at (y, x) sums M_t (dY where the index
+  // is t = 3 ky + kx) at (y + dy, x + dx) over its terms: rows a = 0 {ky 1,
+  // dy 0}, a = 1 {ky 2, dy 0; ky 0, dy 1}, columns alike.
+  struct Pool3Term {
+    int t, dy, dx;
+  };
+  auto pool3_terms = [](int a, int b) {
+    std::vector<std::pair<int, int>> ra = a ? std::vector<std::pair<int, int>>{{2, 0}, {0, 1}} : std::vector<std::pair<int, int>>{{1, 0}};
+    std::vector<std::pair<int, int>> rb = b ? std::vector<std::pair<int, int>>{{2, 0}, {0, 1}} : std::vector<std::pair<int, int>>{{1, 0}};
+    std::vector<Pool3Term> v;
+    for (auto [ky, dy] : ra)
+      for (auto [kx, dx] : rb) v.push_back({3 * ky + kx, dy, dx});
+    return v;
+  };
+  std::vector<bool> pool3(n_st, false);
+  for (size_t k = 0; k < n_st; ++k)
+    pool3[k] = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromPool &&
+               ints_are(order[S[k].conv]->inputs[2], 3);
   // FromPool: the forward pool's index rows (rows of rs channels, the
   // index at channel c0), the outside gradient added to the pool's.
   std::vector<std::optional<Rows>> pidx_rows(n_st);
@@ -13576,11 +13760,24 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       // class-1 chunks, eq epilogue on the index rows), then the merge.
       pre_stream[k] = stream.size();
       const auto ay = std::to_string(cb / 64), ri = std::to_string(pidx_rows[k]->rs);
-      for (int ph = 0; ph < 4; ++ph) {
+      // pool3: a select per window index t (9), then the sums of phases 1-3.
+      for (int ph = 0; ph < (pool3[k] ? 9 : 4); ++ph) {
         stream.emplace_back(gh.tag(c) + "_c" + ay + "_i" + std::to_string(pdx[k].dy.rs) + "_t0-" + ay + "-0-0-0_p2" +
                                 (Grid::narrow(c) ? "_n" : "") + "_e" + ri,
                             gh.geo(c) + " --chunks " + ay + " --in-cin " + std::to_string(pdx[k].dy.rs) + " --classes 0," +
                                 ay + ",0,0,0 --prologue 2" + (Grid::narrow(c) ? " --narrow 1" : "") + " --epilogue " + ri);
+      }
+      for (int ph = 1; ph < 4 && pool3[k]; ++ph) {
+        const auto terms = pool3_terms(kStride2Phases[ph][0], kStride2Phases[ph][1]);
+        const auto n = std::to_string(terms.size() * size_t(cb / 64)), w = std::to_string(cb);
+        std::string ks, as;
+        for (size_t i = 0; i < terms.size(); ++i) {
+          ks += (i ? "-" : "") + ay + "x" + w;
+          as += (i ? "," : "") + ay + ":" + w;
+        }
+        stream.emplace_back(gh.tag(c) + "_c" + n + "_s" + ks + "_t0-" + n + "-0-0-0_p2" + (Grid::narrow(c) ? "_n" : ""),
+                            gh.geo(c) + " --chunks " + n + " --srcs " + as + " --classes 0," + n + ",0,0,0 --prologue 2" +
+                                (Grid::narrow(c) ? " --narrow 1" : ""));
       }
       stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + ay + "_y" + std::to_string(g.H),
                           "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " + ay +
@@ -13940,11 +14137,16 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   // identity tap, then the eq epilogue object: index - ph == 0) and output
   // rows, the merge's output; the selects' sums (unused) in one buffer.
   std::vector<std::shared_ptr<Conv3x3wPacked>> pool_sums(n_st);
+  std::vector<std::array<std::shared_ptr<Conv3x3wPacked>, 9>> p3sel(n_st), p3m(n_st);
+  std::vector<std::array<std::shared_ptr<Conv3x3wPacked>, 3>> p3sum(n_st);
   for (size_t k = 0; k < n_st; ++k) {
     if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromPool) continue;
     const int64_t c = cw[k], nc = Grid::bw(c) / 64;
     const auto* dy = &pdx[k].dy;
-    for (int ph = 0; ph < 4; ++ph) {
+    // pool3: selects of every window index t, into M_t (t = 4: phase 0's
+    // rows directly); then per phase 1-3 its sum's B (per term chunk the
+    // identity prologue, zeroing M_t's pads, and identity tap).
+    for (int ph = 0; ph < (pool3[k] ? 9 : 4); ++ph) {
       auto bo = acquire_packed(static_cast<size_t>(2 * nc + 1) * kObj);
       auto* pb = static_cast<uint8_t*>(bo->ptr);
       for (int64_t ch = 0; ch < nc; ++ch) {
@@ -13965,11 +14167,34 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         std::memcpy(eo + hf * 4096 + 3072 + 24, &eq, sizeof eq);
       }
       sync(bo);
-      pdx[k].b[ph].push_back(std::move(bo));
       // The merge reads phase (a, b) from row a (W/2 + 2) + b (where a phase
       // dX conv writes it): the select writes there (pool_shift), so the
       // block holds those rows more.
       pdx[k].out_block = static_cast<size_t>((gh.conv_groups(c) * R::kGroupOutRows + gh.wp + 1) * Grid::bw(c) * 2);
+      if (!pool3[k]) {
+        pdx[k].b[ph].push_back(std::move(bo));
+        pdx[k].out[ph] = acquire_npu_out(pdx[k].out_block);
+        continue;
+      }
+      p3sel[k][size_t(ph)] = std::move(bo);
+      if (ph == 4) {
+        pdx[k].out[0] = acquire_npu_out(pdx[k].out_block);
+      } else {  // M_t from padded pixel 0, room for the sums' shifted reads
+        p3m[k][size_t(ph)] = acquire_npu_out(static_cast<size_t>((gh.read_rows + 2 * gh.wp + 2) * Grid::bw(c) * 2));
+      }
+    }
+    for (int ph = 1; ph < 4 && pool3[k]; ++ph) {
+      const auto terms = pool3_terms(kStride2Phases[ph][0], kStride2Phases[ph][1]);
+      auto bo = acquire_packed(terms.size() * static_cast<size_t>(2 * nc) * kObj);
+      auto* pb = static_cast<uint8_t*>(bo->ptr);
+      for (size_t i = 0; i < terms.size(); ++i)
+        for (int64_t ch = 0; ch < nc; ++ch) {
+          auto* o = pb + (i * size_t(nc) + size_t(ch)) * 2 * kObj;
+          write_prologue_object(o, nullptr, ch * R::kKStep, cw_r[k], gh.wp, gh.H, gh.m_total, 0);
+          std::memcpy(o + kObj, identity_objects(Grid::bw(c)).data() + size_t(ch) * kObj, kObj);
+        }
+      sync(bo);
+      p3sum[k][size_t(ph - 1)] = std::move(bo);
       pdx[k].out[ph] = acquire_npu_out(pdx[k].out_block);
     }
     pool_sums[k] = acquire_npu_out(kSumBytes);
@@ -14118,7 +14343,32 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     targets[s0][2] = {{up_rows[k]->bo, static_cast<uint64_t>((g.wp + 1) * 4 * Grid::bw(cw[k]) * 2)}};
   }
   for (size_t k = 0; k < n_st; ++k) {
-    if (!merged[k]) continue;  // FromDx2
+    if (!pool3[k]) continue;
+    // Selects (t = 4 into phase 0's rows at the merge's offset 0, the rest
+    // into M_t from padded pixel 0), the phase sums (M_t shifted by its
+    // term's (dy, dx)), the merge.  One block (pool_bwd_ok).
+    const size_t s0 = pre_stream[k], bw = size_t(Grid::bw(cw[k]));
+    for (int t = 0; t < 9; ++t) {
+      auto& tt = targets[s0 + size_t(t)];
+      tt[0] = pdx[k].dy.at;
+      tt[1] = {{p3sel[k][size_t(t)]->bo, 0}};
+      tt[2] = {t == 4 ? Target{pdx[k].out[0]->bo, 0} : Target{p3m[k][size_t(t)]->bo, (size_t(gh.wp) + 1) * bw * 2}};
+      tt[3] = {pidx_rows[k]->at};
+      tt[4] = {{pool_sums[k]->bo, 0}};
+    }
+    for (int ph = 1; ph < 4; ++ph) {
+      auto& tt = targets[s0 + 8 + size_t(ph)];
+      for (const auto& tm : pool3_terms(kStride2Phases[ph][0], kStride2Phases[ph][1]))
+        tt[0].push_back({p3m[k][size_t(tm.t)]->bo, (size_t(tm.dy) * size_t(gh.wp) + size_t(tm.dx)) * bw * 2});
+      tt[1] = {{p3sum[k][size_t(ph - 1)]->bo, 0}};
+      const size_t pool_shift = static_cast<size_t>(kStride2Phases[ph][0] * gh.wp + kStride2Phases[ph][1]) * bw * 2;
+      tt[2] = {{pdx[k].out[size_t(ph)]->bo, pool_shift}};
+    }
+    for (int ph = 0; ph < 4; ++ph) targets[s0 + 12][0].push_back({pdx[k].out[size_t(ph)]->bo, 0});
+    targets[s0 + 12][2] = {g.block(merged[k], cw[k], 0, true)};
+  }
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!merged[k] || pool3[k]) continue;  // FromDx2, FromPool 2x2
     for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
       const size_t s0 = pre_stream[k] + size_t(ob) * 5, at = size_t(ob) * pdx[k].out_block;
       for (int ph = 0; ph < 4; ++ph) {

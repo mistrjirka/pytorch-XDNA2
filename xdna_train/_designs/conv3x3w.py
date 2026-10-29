@@ -104,6 +104,14 @@ into one submission, each stage reading the previous stage's buffers):
      input's phases (TAPS4: classes 1-4 four taps each, class 0 the centre
      tap for a bias chunk).  Stream only: the core reads tap counts and
      offsets from the RTP.
+  --kernel 2 (_f2): one centre tap per class (a 2x2 stride-2 window on the
+     phases: the max mode's 2x2 pool).
+  --max 1 (_r, fragment "max"): a max pool as a window reduce over the
+     stream's taps instead of the matmul: output half 0 the max, half 1 the
+     window index (ky K + kx, from each tap's B object), a prologue first
+     (its pad value: -inf).  Stride 2: classes 1-4 on the split's phase rows
+     (3x3: the stride-2 conv's taps; --kernel 2 / 4: 2x2 / 4x4), stride 1:
+     class 0.  One 64-channel chunk per class; --out-rs 2 c for c > 64.
   --program: which program's xclbin a build writes (the fragments it keeps,
      program_keeps).
 """
@@ -169,6 +177,8 @@ def tap_table(kernel):
     half = [(1, 1)], [(1, 0), (1, 1)], [(0, 1), (1, 1)], [(0, 0), (0, 1), (1, 0), (1, 1)]
     if kernel == 4:
         lists = [[(1, 1)]] + [[(ty, tx) for ty in R4[a] for tx in R4[b]] for a in range(2) for b in range(2)]
+    elif kernel == 2:  # a 2x2 stride-2 window: one tap per phase, none shifted
+        lists = [[(1, 1)]] * 5
     else:
         lists = [[(dy, dx) for dy in range(3) for dx in range(3)]] + list(half)
     n = tuple(len(tl) for tl in lists)
@@ -242,13 +252,14 @@ MERGE_COLS = (1, 2, 3, 4)  # column 0's memtile channels are all in use (B)
 # The step planner picks the set a submission needs (torch_xdna_device.cpp
 # step_plan, which mirrors FRAGMENTS and FRAGMENT_BYTES).  Not every set
 # fits the 16 KB program memory (below).
-FRAGMENTS = ("stats", "coef", "epilogue", "phase", "pool")
+FRAGMENTS = ("stats", "coef", "epilogue", "phase", "pool", "max")
 # .text bytes per fragment body and the core without any (2026-10-29, with
 # wide grids and the pool mode; from the .text of 10 programs, e.g. core =
 # phase + pool - (phase+pool)): the planner's code-memory check (design case
 # A).  The sums are exact for every set measured; coef + epilogue = 16368 B
-# (16 B left), stats + coef + pool overflows.
-FRAGMENT_BYTES = {"core": 9552, "stats": 1584, "coef": 4736, "epilogue": 2080, "phase": 2016, "pool": 2096}
+# (16 B left), stats + coef + pool overflows.  max (2026-10-29): stats +
+# coef + max = 16368 B.
+FRAGMENT_BYTES = {"core": 9552, "stats": 1584, "coef": 4736, "epilogue": 2080, "phase": 2016, "pool": 2096, "max": 496}
 PROGRAM_BYTES = 16384
 
 
@@ -310,14 +321,14 @@ class ChainFill(DMATask):
 
 def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
                mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0, phase=0,
-               merge=0, pool=0, split=0, kernel=0):
+               merge=0, pool=0, split=0, kernel=0, maxp=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
             + ("_s" + srcs.replace(":", "x").replace(",", "-") if srcs else "")
             + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue == 1 else f"_p{prologue}" if prologue else "")
             + ("_n" if narrow else "") + (f"_e{epilogue}" if epilogue else "") + ("_m" if mat else "")
             + (f"_o{out_rs}" if out_rs else "") + (f"_a{add}" if add else "") + ("_b" if stats else "") + (f"_k{'b' if coef_bwd else ''}{coef}" if coef else "") + (f"s{coef_slot}" if coef and coef_slot != 10 else "")
             + (f"_d{epi_dot}" if epi_dot else "") + (f"_x{phase}" if phase else "") + (f"_y{merge}" if merge else "") + (f"_v{pool}" if pool else "")
-            + (f"_u{split}" if split else "") + (f"_f{kernel}" if kernel else ""))
+            + (f"_u{split}" if split else "") + (f"_f{kernel}" if kernel else "") + ("_r" if maxp else ""))
 
 
 def phase_plan(batch, height, wp):
@@ -432,6 +443,7 @@ def conv3x3w(
     pool: CompileTime[int] = 0,
     split: CompileTime[int] = 0,
     kernel: CompileTime[int] = 0,
+    maxp: CompileTime[int] = 0,
     srcs: CompileTime[str] = "",
     out_rs: CompileTime[int] = 0,
 ):
@@ -439,7 +451,7 @@ def conv3x3w(
     # offsets of the stride-2 classes come from wp of the half grid.
     counts = [int(v) for v in classes.split(",")] if classes else [chunks, 0, 0, 0, 0]
     assert len(counts) == len(TAPS) and sum(counts) == chunks
-    assert kernel in (0, 4)
+    assert kernel in (0, 2, 4)
     ntaps, tbase, tap_lists = tap_table(kernel)
     assert sum(ntaps) <= RTP_PRO - RTP_OFFS[0]
     assert 3 <= wp and groups >= 1 and chunks >= 1
@@ -516,8 +528,18 @@ def conv3x3w(
     # out_rs (materialize, phase): row stride of the output rows, so the chunk
     # pairs (phase: input blocks) of a wider input land side by side in one
     # buffer (the host points C at their channel offset).
-    assert not out_rs or (mat and out_rs % N == 0) or ((phase or split) and out_rs % 4 == 0 and out_rs >= 4 * chunks * k)
+    assert not out_rs or (mat and out_rs % N == 0) or ((phase or split) and out_rs % 4 == 0 and out_rs >= 4 * chunks * k) \
+        or maxp
     assert not kernel or not (mat or add or phase or pool or merge or split), "--kernel: a conv's taps"
+    # Max mode (--max 1, _r): a max pool as a window reduce over the taps
+    # (stride 2 on the split's phase rows, classes 1-4; stride 1 class 0),
+    # one 64-channel chunk per class: output half 0 the max, half 1 the window
+    # index (conv3x3w_kernel.cc max_window; each tap's B object carries it).
+    # --out-rs R: rows of R = 2 c channels (max at 0.., index at R / 2..: the
+    # host offsets C by the chunk's channels).
+    assert not maxp or (all(n <= 1 for n in counts) and not (narrow or epilogue or mat or add or stats or coef or phase
+                                                              or pool or merge or split))
+    assert not (maxp and out_rs) or out_rs % 128 == 0
     K = 0 if mat else k * sum(n * t for n, t in zip(counts, ntaps))
     # B holds one extra (k, N/8) object per dense chunk when the prologue is on.
     # Prologue windows per group: the chunks of the classes that have one.
@@ -540,6 +562,7 @@ def conv3x3w(
     assert not epi_dot or epilogue
     drops = tuple(f for f in FRAGMENTS if f not in program_keeps(program))
     assert not (phase and "phase" in drops), f"program {program} leaves out the phase fragment"
+    assert not (maxp and "max" in drops), f"program {program} leaves out the max fragment"
     assert not (pool and "pool" in drops), f"program {program} leaves out the pool fragment"
     assert not (epilogue and "epilogue" in drops or stats and "stats" in drops or coef and "coef" in drops), \
         f"program {program} leaves out a fragment this stream needs"
@@ -600,7 +623,8 @@ def conv3x3w(
                                    use_chess=False)
     matmul_kernel = ExternalFunction("matmul_window", source_file=str(KERNEL_SRC),
                                      arg_types=[A_l1_ty, B_ty_l, C_l1_ty, np.int32, np.int32],
-                                     compile_flags=flags + ["-DWINDOW_ONLY", f"-DWIN_R={WIN_ROWS}"],
+                                     compile_flags=flags + ["-DWINDOW_ONLY", f"-DWIN_R={WIN_ROWS}"]
+                                     + ([] if "max" in drops else ["-DMAX_BODY"]),
                                      use_chess=False)
     state_ty = np.ndarray[(4,), np.dtype[np.int32]]
     pro_flags = flags + ["-DPROLOGUE_ONLY", f"-DWIN_R={WIN_ROWS}", f"-DGROUP_OUT={GROUP_OUT_ROWS}",
@@ -643,7 +667,7 @@ def conv3x3w(
                                    use_chess=False)
     pro_kernel = ExternalFunction("prologue_window", source_file=str(KERNEL_SRC),
                                   arg_types=[A_l1_ty, B_ty_l, rtp_ty, state_ty],
-                                  compile_flags=pro_flags, use_chess=False)
+                                  compile_flags=pro_flags + ([] if "max" in drops else ["-DPRO_PAD"]), use_chess=False)
     phase_kernel = ExternalFunction("phase_unit", source_file=str(KERNEL_SRC),
                                     arg_types=[A_l1_ty, B_ty_l, C_l1_ty, rtp_ty, state_ty, np.int32],
                                     compile_flags=flags + ["-DPHASE_ONLY", f"-DWIN_R={WIN_ROWS}",
@@ -911,7 +935,7 @@ def conv3x3w(
                                        [M_CORE * NH, GROUP_OUT_ROWS * NH, NH, 1])
         base = (it * GROUP_OUT_ROWS + col * ROWS * M_CORE) * c_rs  # half h = channels 64h..
         return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
-                                   [M_CORE * c_rs, NH, c_rs, 1])
+                                   [M_CORE * c_rs, c_rs // 2 if maxp and out_rs else NH, c_rs, 1])
 
     def a_taps(grp, col):
         # One BD per input chunk, chained in one task (ChainFill).  A BD
@@ -978,7 +1002,7 @@ def conv3x3w(
     offs = [ty * (SEG_ROWS if wide else wp) + tx for tl in tap_lists for ty, tx in tl]
     params = ([0 if mat else groups // 2 if narrow else groups] + counts
               + offs + [0] * (RTP_PRO - RTP_OFFS[0] - len(offs))
-              + [1 if prologue else 0, 0 if narrow else 2, 1 if narrow else 0, n_ep])
+              + [1 if prologue else 0, 0 if narrow else 3 if maxp else 2, 1 if narrow else 0, n_ep])
     assert len(params) == RTP_CORE and RTP_CORE < RTP_LEN
 
     def write_params(*bufs):
@@ -1311,10 +1335,10 @@ def conv3x3w(
 def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
           slots=2, keep_prj=False, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
           mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0, program="base",
-          phase=0, merge=0, pool=0, split=0, kernel=0):
+          phase=0, merge=0, pool=0, split=0, kernel=0, maxp=0):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    key = stream_key(groups, wp, chunks, in_cin, classes, prologue, narrow, epilogue, mat, srcs, out_rs, add, stats, coef, coef_bwd, coef_slot, epi_dot, phase, merge, pool, split, kernel)
+    key = stream_key(groups, wp, chunks, in_cin, classes, prologue, narrow, epilogue, mat, srcs, out_rs, add, stats, coef, coef_bwd, coef_slot, epi_dot, phase, merge, pool, split, kernel, maxp)
     aie_kernels = aie_kernels or default_aie_kernels()
     tmp_x = out / f".{key}.xclbin.tmp"
     tmp_i = out / f".{key}.bin.tmp"
@@ -1326,7 +1350,7 @@ def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
                                  classes=classes, prologue=prologue, narrow=narrow, epilogue=epilogue,
                                  mat=mat, srcs=srcs, out_rs=out_rs, add=add, stats=stats, coef=coef, coef_bwd=coef_bwd,
                                  coef_slot=coef_slot, epi_dot=epi_dot, program=program, phase=phase, merge=merge, pool=pool,
-                                 split=split, kernel=kernel)
+                                 split=split, kernel=kernel, maxp=maxp)
     shared = out / xclbin_name(program)
     if shared.exists():
         # Every stream of a program shares its cores and static configuration
@@ -1380,7 +1404,8 @@ def main():
     ap.add_argument("--merge", type=int, default=0, help="depth to space of a stride-2 dX: image height")
     ap.add_argument("--pool", type=int, default=0, help="2x2 stride-2 max pool: image height")
     ap.add_argument("--split", type=int, default=0, help="space to depth for an upsample backward: image height")
-    ap.add_argument("--kernel", type=int, default=0, help="4: the 4x4 stride-2 tap table (TAPS4)")
+    ap.add_argument("--kernel", type=int, default=0, help="4: the 4x4 stride-2 tap table (TAPS4); 2: 2x2 stride 2")
+    ap.add_argument("--max", type=int, default=0, help="max mode: a max pool over the taps (fragment max)")
     ap.add_argument("--program", default="base",
                     help="base, or the kept fragments joined by + (program_keeps)")
     a = ap.parse_args()
@@ -1389,7 +1414,7 @@ def main():
     print(build(a.out, a.groups, a.wp, a.chunks, a.aie_kernels,
                 a.b_l1_depth, a.slots, a.keep_prj, a.in_cin, a.classes, a.prologue, a.narrow, a.epilogue,
                 a.mat, a.srcs, a.out_rs, a.add, a.stats, a.coef, a.coef_bwd, a.coef_slot, a.epi_dot, a.program,
-                a.phase, a.merge, a.pool, a.split, a.kernel))
+                a.phase, a.merge, a.pool, a.split, a.kernel, a.max))
 
 
 if __name__ == "__main__":
