@@ -4712,7 +4712,11 @@ int64_t p_elems(int64_t cin, int64_t cout) {  // adam.py P: the scalars' copies 
 }
 
 struct Param {
+  // The parameter's storage: the maps are keyed by its address, which a new
+  // tensor can reuse once it dies (its state must not be taken over).
+  c10::weak_intrusive_ptr<c10::StorageImpl> owner{c10::intrusive_ptr<c10::StorageImpl>()};
   int64_t cin = 0, cout = 0, chunks = 0, f_obs = 0, d_obs = 0;
+  int64_t d_slot = kSlot;  // D's objects per dY chunk: 10 (prologue slot + taps) or 9 (taps only)
   std::shared_ptr<Conv3x3wPacked> s, p, f, d;
   std::string key, args;
   // The step's dW, written into G by the dW program (g_job), and the
@@ -4725,10 +4729,30 @@ struct Param {
   std::shared_ptr<DeferredHostJob> g_job, g_read;
   const XdnaAllocation* g_grad = nullptr;
   uint64_t g_epoch = 0;
+  // F holds the weight's forward objects while the weight is what the engine
+  // last wrote (its write epoch then; 0 = never stepped).  f_views: per
+  // output block a buffer over F's slice, bound by the chain stages as
+  // their B (they write only the prologue / bias / stats objects).
+  uint64_t f_epoch = 0;
+  std::vector<std::shared_ptr<Conv3x3wPacked>> f_views, d_views;  // D: per dX (input channel) block
 };
+
 std::unordered_map<const c10::StorageImpl*, Param>& params() {
   static auto* m = new std::unordered_map<const c10::StorageImpl*, Param>();  // process lifetime
   return *m;
+}
+
+// The state of a live parameter, or null.  Drops a dead one's state (the
+// address reused by another tensor).
+Param* find_param(const at::Tensor& p) {
+  auto& m = params();
+  auto it = m.find(p.storage().unsafeGetStorageImpl());
+  if (it == m.end()) return nullptr;
+  if (it->second.owner.expired()) {
+    m.erase(it);
+    return nullptr;
+  }
+  return &it->second;
 }
 
 // A buffer the parameter owns (not the replay arena's: it lives across steps).
@@ -4767,26 +4791,45 @@ bool eligible(const at::Tensor& p, const at::Tensor& g, const at::Tensor& m, con
          p.size(0) % 128 == 0 && p.size(1) % 128 == 0 && !p.is_neg() && !g.is_neg();
 }
 
+// D's layout (and the stream packing it): d_slot objects per dY chunk, then
+// 6 spare objects (identity taps, the epilogue object).
+void set_d_layout(Param& q, int64_t d_slot) {
+  q.d_slot = d_slot;
+  q.d_obs = d_slot * q.cout / 64 + 6;
+  q.d = own_buffer(static_cast<size_t>(q.cin / 128 * q.d_obs * kObj));
+  q.d_views.clear();
+  const auto n = [](int64_t v) { return std::to_string(v); };
+  q.key = "n" + n(q.chunks) + "_i" + n(q.cin) + "_o" + n(q.cout) + "_f" + n(q.f_obs) + "_d" + n(q.d_obs) +
+          (q.d_slot == kSlot ? "" : "_s" + n(q.d_slot));
+  q.args = "--chunks " + n(q.chunks) + " --cin " + n(q.cin) + " --cout " + n(q.cout) + " --f-obs " + n(q.f_obs) +
+           " --d-obs " + n(q.d_obs) + " --d-slot " + n(q.d_slot);
+}
+
 Param& state_of(const at::Tensor& p) {
-  auto& q = params()[p.storage().unsafeGetStorageImpl()];
-  if (!q.s) {
-    q.cout = p.size(0);
-    q.cin = p.size(1);
-    q.chunks = state_chunks(q.cin, q.cout);
-    // TODO(d3): the chain stages' B layouts (stats / bias / identity /
-    // epilogue objects after the taps); slack for them until then.
-    q.f_obs = kSlot * q.cin / 64 + 2;
-    q.d_obs = kSlot * q.cout / 64 + 6;
-    q.s = own_buffer(static_cast<size_t>(q.chunks * kInObj * 2));
-    q.p = own_buffer(static_cast<size_t>(p_elems(q.cin, q.cout) * 2));
-    q.f = own_buffer(static_cast<size_t>(q.cout / 128 * q.f_obs * kObj));
-    q.d = own_buffer(static_cast<size_t>(q.cin / 128 * q.d_obs * kObj));
-    const auto n = [](int64_t v) { return std::to_string(v); };
-    q.key = "n" + n(q.chunks) + "_i" + n(q.cin) + "_o" + n(q.cout) + "_f" + n(q.f_obs) + "_d" + n(q.d_obs);
-    q.args = "--chunks " + n(q.chunks) + " --cin " + n(q.cin) + " --cout " + n(q.cout) + " --f-obs " + n(q.f_obs) +
-             " --d-obs " + n(q.d_obs);
-  }
+  if (auto* q = find_param(p)) return *q;
+  auto& m = params();
+  for (auto it = m.begin(); it != m.end();) it = it->second.owner.expired() ? m.erase(it) : std::next(it);
+  auto& q = m[p.storage().unsafeGetStorageImpl()];
+  q.owner = p.storage().getWeakStorageImpl();
+  q.cout = p.size(0);
+  q.cin = p.size(1);
+  q.chunks = state_chunks(q.cin, q.cout);
+  q.f_obs = kSlot * q.cin / 64 + 2;
+  q.s = own_buffer(static_cast<size_t>(q.chunks * kInObj * 2));
+  q.p = own_buffer(static_cast<size_t>(p_elems(q.cin, q.cout) * 2));
+  q.f = own_buffer(static_cast<size_t>(q.cout / 128 * q.f_obs * kObj));
+  set_d_layout(q, kSlot);  // until a backward chain stage reads the dX (note_dx_layout)
   return q;
+}
+
+// The backward chain reads this weight's dX B with d_slot objects per dY
+// chunk: D follows from the next optimizer step (the engine rewrites all of
+// D each step; it is stale until then: f_epoch reset).
+void note_dx_layout(const at::Tensor& weight, int64_t d_slot) {
+  auto* q = find_param(weight);
+  if (!q || q->d_slot == d_slot) return;
+  set_d_layout(*q, d_slot);
+  q->f_epoch = 0;
 }
 
 // The stream and the program, or null (queues a missing build; until it
@@ -4828,12 +4871,45 @@ void unpack_g(Param& q, uint16_t* gw) {
 
 // Only a weight the engine has stepped (its state exists): an eligible shape
 // alone says nothing about the optimizer (none, SGD, a CPU one).
+std::atomic<uint64_t> g_npu_adam_f_reads{0};  // chain B buffers bound to F (no weight pack)
+
+std::atomic<uint64_t> g_npu_adam_d_reads{0};  // backward chain B buffers bound to D
+
+// Block ob's B buffer over the weight's packed weights, or null when they are
+// not the weight's current value or not in the layout the stage reads.
+// Forward (F): per output block, per input chunk the prologue slot + 9 taps,
+// then 2 spare objects (bias, stats).  dX (D, `slot` objects per dY chunk):
+// per input-channel block, then 6 spare objects (identity taps, epilogue).
+std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, int64_t ob, size_t bytes, int64_t slot) {
+  if (!adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return nullptr;
+  auto* qp = adam_engine::find_param(weight);
+  if (!qp) return nullptr;
+  auto& q = *qp;
+  if (!q.f_epoch || write_epoch_of(weight) != q.f_epoch || (dx && slot != q.d_slot)) return nullptr;
+  const auto& buf = dx ? q.d : q.f;
+  const int64_t nb = dx ? q.cin / 128 : q.cout / 128;
+  const size_t block = static_cast<size_t>(dx ? q.d_obs : q.f_obs) * adam_engine::kObj;
+  if (bytes > block || ob >= nb) return nullptr;
+  auto& views = dx ? q.d_views : q.f_views;
+  if (views.empty()) {
+    for (int64_t b = 0; b < nb; ++b) {
+      auto v = std::make_shared<Conv3x3wPacked>();  // a view: not pooled, the buffer outlives it
+      v->bo = buf->sub(size_t(b) * block, block);
+      v->ptr = static_cast<uint8_t*>(buf->ptr) + size_t(b) * block;
+      v->bytes = block;
+      v->host_dirty = false;
+      views.push_back(std::move(v));
+    }
+  }
+  (dx ? g_npu_adam_d_reads : g_npu_adam_f_reads).fetch_add(1, std::memory_order_relaxed);
+  return views[size_t(ob)];
+}
+
 bool npu_adam_weight(const at::Tensor& weight) {
   if (!adam_runtime_slot() || g_npu_mode.load(std::memory_order_relaxed) < 2 ||
       !adam_engine::eligible(weight, weight, weight, weight))
     return false;
-  const auto& m = adam_engine::params();
-  return m.count(weight.storage().unsafeGetStorageImpl()) != 0;
+  return adam_engine::find_param(weight) != nullptr;
 }
 
 namespace adam_engine {
@@ -4907,6 +4983,7 @@ void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const
     });
   }
   for (const auto* x : {&param, &m, &v}) mark_host_dirty(*x);
+  q.f_epoch = write_epoch_of(param);
   g_npu_adam_params.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -12498,14 +12575,22 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         // ob's); the bias chunk's tap; with stats one more object whose
         // header gives the stats engine the geometry.
         const int64_t nb = bias[k] ? 1 : 0;
-        auto bb = acquire_packed(static_cast<size_t>(10 * chunks + nb + (stats[k] ? 1 : 0)) * kObj);
+        const size_t b_bytes = static_cast<size_t>(10 * chunks + nb + (stats[k] ? 1 : 0)) * kObj;
+        // Plan step 5: the optimizer engine's packed weights (F) when it
+        // stepped this weight last; only the non-weight objects written.
+        auto bb = parts[k].empty() && chunks == weight.size(1) / 64 ? npu_adam_b(weight, false, ob, b_bytes, 10) : nullptr;
+        const bool taps_ready = bb != nullptr;
+        if (!bb) bb = acquire_packed(b_bytes);
         auto* b = static_cast<uint8_t*>(bb->ptr);
-        wpk.resize(static_cast<size_t>(chunks) * 9 * kObj);
-        xdna_conv3x3w_pack_weights_bfp16(wptr, wpk.data(), int(cout_r[k]), int(wcin), int(chunks), int(ob));
+        if (!taps_ready) {
+          wpk.resize(static_cast<size_t>(chunks) * 9 * kObj);
+          xdna_conv3x3w_pack_weights_bfp16(wptr, wpk.data(), int(cout_r[k]), int(wcin), int(chunks), int(ob));
+        }
         for (int64_t ch = 0; ch < chunks; ++ch) {
           chunk_object(b + static_cast<size_t>(ch * 10) * kObj, ch);
-          std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
-                      9 * kObj);
+          if (!taps_ready)
+            std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
+                        9 * kObj);
         }
         if (bias[k]) {
           // Weights [cout][64][3][3]: bias[o] at input channel 0, centre tap.
@@ -13497,27 +13582,38 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         w = cpu_alias(weight).contiguous();
         wpk.resize(static_cast<size_t>(9 * ay) * kObj);
       }
+      const at::Tensor* dx_weight = dense ? &*tensor_arg(*order[S[k].conv], 2) : nullptr;
+      if (dense) adam_engine::note_dx_layout(*dx_weight, pro[k] ? 10 : 9);
       for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
         if (epilogue) sums[k].push_back(acquire_npu_out(kSumBytes));
         // B: the dX weights of output block ob (dense chunks), the identity
         // centre taps (skip / outside gradient chunks), the epilogue object.
         // Identity objects: idn taps, or with prologues idn_pro (prologue, tap) pairs.
         const size_t idn_objs = idn_pro ? 2 * idn_pro : idn;
-        auto bb = acquire_packed((dense + idn_objs + (epilogue ? 1 : 0)) * kObj);
+        const size_t b_bytes = (dense + idn_objs + (epilogue ? 1 : 0)) * kObj;
+        // Plan step 5: the optimizer engine's packed dX weights (D) when it
+        // stepped this weight last and packed them in this stage's layout.
+        auto bb = dense && ay == dx_weight->size(0) / 64
+                      ? npu_adam_b(*dx_weight, true, S[k].c0 / 128 + ob, b_bytes, pro[k] ? 10 : 9)
+                      : nullptr;
+        const bool taps_ready = bb != nullptr;
+        if (!bb) bb = acquire_packed(b_bytes);
         auto* b = static_cast<uint8_t*>(bb->ptr);
         if (dense) {
           // A slice's gradient (c0): dX block c0 / 128 + ob of the conv's input channels.
-          xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
-                                              int(cdx_r[k]), int(ay), int(S[k].c0 / 128 + ob));
+          if (!taps_ready)
+            xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
+                                                int(cdx_r[k]), int(ay), int(S[k].c0 / 128 + ob));
           if (!pro[k]) {
-            std::memcpy(b, wpk.data(), dense * kObj);
+            if (!taps_ready) std::memcpy(b, wpk.data(), dense * kObj);
           } else {
             // Per chunk: the identity prologue object, then its 9 taps.
             for (int64_t ch = 0; ch < ay; ++ch) {
               write_prologue_object(b + static_cast<size_t>(ch * 10) * kObj, nullptr, ch * R::kKStep, cdy_r[k], g.wp, g.H,
                                     g.m_total, 0);
-              std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
-                          9 * kObj);
+              if (!taps_ready)
+                std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
+                            9 * kObj);
             }
           }
         }
@@ -15791,6 +15887,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());
     out["npu_adam_params"] = pybind11::int_(g_npu_adam_params.load());
     out["npu_adam_g_state"] = pybind11::int_(g_npu_adam_g_state.load());
+    out["npu_adam_f_reads"] = pybind11::int_(g_npu_adam_f_reads.load());
+    out["npu_adam_d_reads"] = pybind11::int_(g_npu_adam_d_reads.load());
     out["lazy_graph_dropped"] = pybind11::int_(g_lg_dropped.load());
     out["lazy_graph_flushes"] = pybind11::int_(g_lg_flushes.load());
     out["lazy_graph_eager"] = pybind11::int_(g_lg_eager.load());

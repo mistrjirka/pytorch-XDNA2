@@ -45,14 +45,24 @@ def ulps(a, b):
 
 
 class Net(nn.Module):
+    """Every conv eligible; the BNs take the CPU fallback.  Forward one chain
+    (the skip leaves from relu(add), as in resnet blocks: a BatchNorm output
+    with two readers would keep the chain off, a planner TODO).  The
+    backward chain reads c1's dX with the skip gradient (dX B taps only: D 9
+    objects per chunk) and c2's with dY = BN2's dz (a prologue slot per
+    chunk: D 10)."""
     def __init__(self):
         super().__init__()
-        self.c1 = nn.Conv2d(128, 256, 3, padding=1, bias=False)  # eligible
-        self.c2 = nn.Conv2d(256, 128, 3, padding=1, bias=False)  # eligible
-        self.bn = nn.BatchNorm2d(256)                           # host fallback
+        self.c0 = nn.Conv2d(128, 128, 3, padding=1, bias=False)
+        self.c1 = nn.Conv2d(128, 256, 3, padding=1, bias=False)
+        self.c2 = nn.Conv2d(256, 128, 3, padding=1, bias=False)
+        self.c3 = nn.Conv2d(128, 128, 3, padding=1, bias=False)
+        self.bn0, self.bn1, self.bn2 = nn.BatchNorm2d(128), nn.BatchNorm2d(256), nn.BatchNorm2d(128)
 
     def forward(self, x):
-        return self.c2(F.relu(self.bn(self.c1(x))))
+        a = F.relu(self.bn0(self.c0(x)) + x)
+        h = F.relu(self.bn1(self.c1(a)))
+        return self.c3(F.relu(self.bn2(self.c2(h)) + a))
 
 
 # clip: the gradients scaled in place on the host before the step (G in the
@@ -66,56 +76,71 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
     params = dict(net.named_parameters())
     n0 = xdna_train.allocator_stats()["npu_adam_params"]
     g0 = xdna_train.allocator_stats()["npu_adam_g_state"]
+    f0 = xdna_train.allocator_stats()["npu_adam_f_reads"]
+    d0 = xdna_train.allocator_stats()["npu_adam_d_reads"]
     worst = {}
+    # Host reads only after loss.item() (one flush per step, as training
+    # runs: a read inside the step splits the graph and changes what the
+    # chains cover).  The snapshot then holds the next step's inputs.
+    snap = None
     for step in range(STEPS):
         opt.zero_grad(set_to_none=True)
-        net(x).float().square().mean().backward()
+        loss = net(x).float().square().mean()
+        loss.backward()
         if clip:
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1e-4)
-        if step <= 1 and not clip:
-            # The gradient itself (the per-step check below reads it from the
-            # same place the engine does): conv weights vs FP32 on the CPU.
-            # c1 lies before BN + ReLU: bf16 mask flips give 8-13 % with the
-            # graph off too; a wrong G gave ~100 %.
-            ref = Net().float()
-            ref.load_state_dict({k: v.detach().cpu().float() for k, v in net.state_dict().items()})
-            ref(x.cpu().float()).square().mean().backward()
-            for n, tol in (("c1.weight", 0.25), ("c2.weight", 0.05)):
-                g, r = params[n].grad.detach().cpu().float(), dict(ref.named_parameters())[n].grad
-                rel = ((g - r).norm() / r.norm()).item()
-                check(f"{opt_name}: {n} grad step {step} vs fp32", rel < tol, f"rel {rel:.4f}")
-        if step == 0:  # the state exists from the first step on
-            opt.step()
-            continue
-        before = {}
-        for n, p in params.items():
-            s = opt.state[p]
-            before[n] = [t.detach().cpu().clone() for t in (p, p.grad, s["exp_avg"], s["exp_avg_sq"], s["step"])]
         opt.step()
-        for n, p in params.items():
-            pc, gc, mc, vc, sc = before[n]
-            sc = sc + 1  # the optimizer increments the step before the fused kernel
-            fn = torch._fused_adamw_ if cls is torch.optim.AdamW else torch._fused_adam_
-            fn([pc], [gc], [mc], [vc], [], [sc], lr=1e-3, beta1=0.9, beta2=0.999, weight_decay=wd, eps=1e-8,
-               amsgrad=False, maximize=False)
-            s = opt.state[p]
-            for tag, got, ref in (("param", p, pc), ("exp_avg", s["exp_avg"], mc), ("exp_avg_sq", s["exp_avg_sq"], vc)):
-                g_, r_ = got.detach().cpu().double(), ref.double()
-                atol = 2.0 ** -16 * r_.square().mean().sqrt().item()
-                uu = ulps(g_, r_)
-                bad = ((uu > 1) & ((g_ - r_).abs() > atol)).sum().item()
-                u = uu[(g_ - r_).abs() > atol].max().item() if bad else min(1.0, uu.max().item())
-                w = worst.get((n, tag), (0, 0))
-                worst[(n, tag)] = (max(w[0], u), w[1] + bad)
+        loss.item()
+        if snap is not None:
+            if not clip:
+                # The gradient (the engine's input, read from G): conv weights
+                # vs FP32 on the CPU from the step's weights.  Convs before BN +
+                # ReLU: bf16 mask flips give 8-13 % with the graph off too
+                # (deeper: more); a wrong G gave ~100 %.
+                ref = Net().float()
+                ref.load_state_dict({k: v.float() for k, v in snap["state"].items()})
+                ref(x.cpu().float()).square().mean().backward()
+                for n, tol in (("c0.weight", 0.3), ("c1.weight", 0.3), ("c2.weight", 0.3), ("c3.weight", 0.05)):
+                    g, r = params[n].grad.detach().cpu().float(), dict(ref.named_parameters())[n].grad
+                    rel = ((g - r).norm() / r.norm()).item()
+                    check(f"{opt_name}: {n} grad step {step} vs fp32", rel < tol, f"rel {rel:.4f}")
+            for n, p in params.items():
+                pc, mc, vc, sc = (t.clone() for t in snap["opt"][n])
+                gc = p.grad.detach().cpu().clone()
+                sc = sc + 1  # the optimizer increments the step before the fused kernel
+                fn = torch._fused_adamw_ if cls is torch.optim.AdamW else torch._fused_adam_
+                fn([pc], [gc], [mc], [vc], [], [sc], lr=1e-3, beta1=0.9, beta2=0.999, weight_decay=wd, eps=1e-8,
+                   amsgrad=False, maximize=False)
+                s = opt.state[p]
+                for tag, got, ref_t in (("param", p, pc), ("exp_avg", s["exp_avg"], mc), ("exp_avg_sq", s["exp_avg_sq"], vc)):
+                    g_, r_ = got.detach().cpu().double(), ref_t.double()
+                    atol = 2.0 ** -16 * r_.square().mean().sqrt().item()
+                    uu = ulps(g_, r_)
+                    bad = ((uu > 1) & ((g_ - r_).abs() > atol)).sum().item()
+                    u = uu[(g_ - r_).abs() > atol].max().item() if bad else min(1.0, uu.max().item())
+                    w = worst.get((n, tag), (0, 0))
+                    worst[(n, tag)] = (max(w[0], u), w[1] + bad)
+        snap = {"state": {k: v.detach().cpu().clone() for k, v in net.state_dict().items()},
+                "opt": {n: [t.detach().cpu().clone() for t in (p, opt.state[p]["exp_avg"], opt.state[p]["exp_avg_sq"],
+                                                                 opt.state[p]["step"])] for n, p in params.items()}}
     stepped = xdna_train.allocator_stats()["npu_adam_params"] - n0
     g_state = xdna_train.allocator_stats()["npu_adam_g_state"] - g0
-    check(f"{opt_name}: eligible weights on the NPU", stepped == 2 * STEPS, f"{stepped} parameter steps (2 x {STEPS})")
+    f_reads = xdna_train.allocator_stats()["npu_adam_f_reads"] - f0
+    d_reads = xdna_train.allocator_stats()["npu_adam_d_reads"] - d0
+    check(f"{opt_name}: eligible weights on the NPU", stepped == 4 * STEPS, f"{stepped} parameter steps (4 x {STEPS})")
     # The dW program wrote G into the state; the host read of the gradient
-    # (the reference's copy) filled the tensor from there.  From step 2: the
-    # state exists once the optimizer has stepped the weight.
-    want = 0 if clip else 2 * (STEPS - 1)
+    # filled the tensor from there.  From step 2: the state exists once the
+    # optimizer has stepped the weight.
+    want = 0 if clip else 4 * (STEPS - 1)
     check(f"{opt_name}: the dW's G used as it lay" + (" (none: clipped)" if clip else ""), g_state == want,
           f"{g_state} of {stepped}")
+    # The chains' B buffers are the engine's packed weights: forward (F, 5
+    # output blocks) from step 2, dX (D, 3 input blocks) from step 3 (step 2's
+    # backward told the state its layout).  The gradient checks ran on them.
+    # Clipped: the clip's host read splits the step's graph (fewer chains).
+    want_f, want_d = 5 * (STEPS - 1), 3 * (STEPS - 2)
+    check(f"{opt_name}: forward weights read from F", f_reads > 0 if clip else f_reads == want_f, f"{f_reads} B buffers")
+    check(f"{opt_name}: dX weights read from D", d_reads > 0 if clip else d_reads == want_d, f"{d_reads} B buffers")
     for (n, tag), (u, bad) in sorted(worst.items()):
         check(f"{opt_name}: {n} {tag} vs torch fused", bad == 0, f"max {u:.0f} ulp, {bad} values off, steps 2-{STEPS}")
 print("ALL OK" if not failures else f"FAILED: {failures}")
