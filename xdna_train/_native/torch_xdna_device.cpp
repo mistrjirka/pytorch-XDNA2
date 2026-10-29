@@ -10363,6 +10363,10 @@ bool conv_bwd_s2_ok(const Node& n) {
          num(n.args[6]) == 0 && num(n.args[8]) == 1 && n.args[9].kind == Value::Bools && !n.args[9].bools.empty() &&
          n.args[9].bools[0] && g->sizes[0] * g->sizes[2] * g->sizes[3] * x->sizes[1] % 256 == 0;
 }
+// A stride-2 dX the phase convs compute alone (FromDx2): a 1x1 only as
+// the shortcut beside a 3x3 (s2_dx_pair), the phase weights take its
+// centre tap there.  TODO: a lone 1x1 (phase (0, 0) only, the others 0).
+bool conv_bwd_s2_alone_ok(const Node& n) { return conv_bwd_s2_ok(n) && T(n, 2)->sizes[2] != 1; }
 bool conv_bwd_ok(const Node& n) {
   if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
   const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
@@ -10867,7 +10871,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         } else if (pg >= 0 && skip_add(pg, st)) {
           st.grad = Grad::FromSkip;
           local = {st.dz, st.skip};
-        } else if (dx_of_pg && conv_bwd_s2_ok(g[size_t(pg)])) {
+        } else if (dx_of_pg && conv_bwd_s2_alone_ok(g[size_t(pg)])) {
           st.grad = Grad::FromDx2;
           st.conv = pg;
         } else if (dx_of_pg && tconv_bwd_ok(g[size_t(pg)])) {
@@ -10924,7 +10928,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                        const int c = producer_of(pg, t);
                        auto ft = fresh.find(t->sid);
                        if (c >= 0 && whole(t) && ft != fresh.end() && ft->second == std::make_pair(c, 0) &&
-                           conv_bwd_s2_ok(g[size_t(c)])) {
+                           conv_bwd_s2_alone_ok(g[size_t(c)])) {
                          st.conv = c;
                          st.add = pg;
                          st.grad = Grad::FromDx2;
@@ -12272,6 +12276,35 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     tcr[k].x = outside_source(*tensor_arg(node(k), 0), gup, cin[k], host, keep);
     if (!tcr[k].x || tcr[k].x->at.size() != 1) return skip("a transposed conv input the phase convs cannot read");
   }
+  // A stride-2 conv's input phases: the split (conv3x3w --split: DMA only,
+  // in every program) as stages of this submission, the conv applying the
+  // producer's BatchNorm / activation as its prologue (which also zeroes the
+  // pads the split leaves unwritten).  The phase run (its own program: a
+  // switch there and one back per stride-2 layer) only where the split's
+  // sizes do not fit (its DMA moves MERGE_OBJ = 256-element pieces).
+  // split_of[k]: the stage whose split rows k reads (two stride-2 convs of
+  // one input share them: resnet's downsample), split_src its input.
+  std::vector<int> split_of(n_st, -1);
+  std::vector<std::optional<OutsideSource>> split_src(n_st);
+  const Grid gfull(g.B, 2 * g.H, 2 * g.W);  // a stride-2 conv's input grid
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!s2[k] || (g.B * g.H * g.W * Grid::bw(cin[k])) % 256) continue;
+    const auto& x = *tensor_arg(node(k), 0);
+    for (size_t j = 0; j < k && split_of[k] < 0; ++j)
+      if (split_of[j] == int(j) && tensor_arg(node(j), 0)->is_same(x)) split_of[k] = int(j);
+    if (split_of[k] >= 0) {
+      src[k][0].seg = split_src[size_t(split_of[k])]->seg;
+      continue;
+    }
+    // The split reads from conv output row 0 (padded pixel wp + 1).
+    auto o = outside_source(x, gfull, cin[k], host, keep, gfull.m_total + gfull.wp + 1);
+    if (!o || o->at.size() != size_t(Grid::blocks(cin[k])) || o->rs != Grid::bw(cin[k])) {
+      return skip("a stride-2 input the split cannot read");
+    }
+    split_of[k] = int(k);
+    src[k][0].seg = o->seg;
+    split_src[k] = std::move(o);
+  }
 
   // Streams: per stage its block streams (sk[k]); a BatchNorm's coef runs.
   struct CoefRun {
@@ -12287,6 +12320,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   std::vector<MergeRun> merge_runs;
   StreamList stream;
   std::vector<std::vector<size_t>> sk(n_st);
+  std::vector<size_t> split_st(n_st, 0);  // a split_of[k] == k stage's first split stream
   std::vector<size_t> coef_stream;
   for (size_t k = 0; k < n_st; ++k) {
     const auto ch = std::to_string(cin[k] / 64), ci = std::to_string(cin[k]);
@@ -12322,6 +12356,21 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       const std::string cls = "0," + std::to_string(n + nb) + rest;
       std::string key_cls = cls;
       for (auto& x : key_cls) x = x == ',' ? '-' : x;
+      // Its split runs (one per input block, rows of 4 cin channels: block b
+      // at channel b * 128 of each phase), then every phase chunk with the
+      // input's prologue (a 1x1: phase (0, 0), class 1).
+      const std::string pm = split_of[k] < 0 ? "" : k1[k] ? "2" : "30";
+      if (split_of[k] == int(k)) {
+        const auto& sx = *tensor_arg(node(k), 0);
+        const auto sc = std::to_string(Grid::bw(cin[k]) / 64), srs = std::to_string(split_src[k]->rs);
+        const std::string o4 = Grid::blocks(cin[k]) > 1 ? std::to_string(4 * cin[k]) : "";
+        const auto sb = std::to_string(sx.size(0)), sw = std::to_string(gfull.wp), sh = std::to_string(sx.size(2));
+        split_st[k] = stream.size();
+        for (int64_t b = 0; b < Grid::blocks(cin[k]); ++b)
+          stream.emplace_back("g" + sb + "_w" + sw + "_c" + sc + "_i" + srs + (o4.empty() ? "" : "_o" + o4) + "_u" + sh,
+                              "--groups " + sb + " --wp " + sw + " --chunks " + sc + " --in-cin " + srs +
+                                  (o4.empty() ? "" : " --out-rs " + o4) + " --split " + sh);
+      }
       std::string in = "_c" + c4 + "_i" + i4, in_args = " --chunks " + c4 + " --in-cin " + i4;
       if (bias[k]) {
         in = "_c" + c4 + "_s" + nn + "x" + i4 + "-1x64" + (k1[k] ? "" : "-" + std::to_string(3 * n) + "x" + i4);
@@ -12330,9 +12379,10 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
         sk[k].push_back(stream.size());
         stream.emplace_back(
-            g.tag(cout[k]) + in + "_t" + key_cls + (nr ? "_n" : "") + (stats[k] ? "_b" : "") + (k4[k] ? "_f4" : ""),
-            g.geo(cout[k]) + in_args + " --classes " + cls + (nr ? " --narrow 1" : "") + (stats[k] ? " --stats 1" : "") +
-                (k4[k] ? " --kernel 4" : ""));
+            g.tag(cout[k]) + in + "_t" + key_cls + (pm.empty() ? "" : "_p" + pm) + (nr ? "_n" : "") + (stats[k] ? "_b" : "") +
+                (k4[k] ? "_f4" : ""),
+            g.geo(cout[k]) + in_args + " --classes " + cls + (pm.empty() ? "" : " --prologue " + pm) +
+                (nr ? " --narrow 1" : "") + (stats[k] ? " --stats 1" : "") + (k4[k] ? " --kernel 4" : ""));
       }
     } else if (S[k].kind == ChainStage::Conv && !parts[k].empty()) {
       // A cat / upsample input: its merges, then the conv over every part's
@@ -12421,13 +12471,13 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   const char* why = nullptr;
   auto* prog = ready_program(rt, c.program, stream, &why);
   if (!prog) return skip(why);
-  // Stride-2 convs: one phase run per input tensor (conv3x3w --phase), on
-  // its own program before the submission (stats, coef and phase overflow
-  // one program: design case A).
+  // Stride-2 convs without the split (split_of < 0): one phase run per input
+  // tensor (conv3x3w --phase), on its own program before the submission
+  // (stats, coef and phase overflow one program: design case A).
   StreamList pstream;
   std::vector<int> pidx(n_st, -1);
   for (size_t k = 0; k < n_st; ++k) {
-    if (!s2[k]) continue;
+    if (!s2[k] || split_of[k] >= 0) continue;
     // Several blocks: a run per block into rows of 4 cin channels (--out-rs,
     // block b at channel b * 128 of each phase).
     const auto& x = *tensor_arg(node(k), 0);
@@ -12476,10 +12526,15 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   std::vector<std::shared_ptr<Conv3x3wPacked>> phased(n_st);
   for (size_t k = 0; k < n_st; ++k) {
     if (!s2[k]) continue;
+    if (split_of[k] >= 0) {  // the split's rows (from padded half-grid row 0)
+      const size_t j = size_t(split_of[k]);
+      phased[k] = j == k ? acquire_npu_out(static_cast<size_t>(g.read_rows * 4 * cin[k] * 2)) : phased[j];
+      continue;
+    }
     const auto& x = *tensor_arg(node(k), 0);
     bool shared = false;
     for (size_t j = 0; j < k && !shared; ++j) {
-      if (s2[j] && phased[j] && tensor_arg(node(j), 0)->is_same(x)) {
+      if (s2[j] && split_of[j] < 0 && phased[j] && tensor_arg(node(j), 0)->is_same(x)) {
         phased[k] = phased[j];
         shared = true;
       }
@@ -12646,7 +12701,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         if (k1[k]) {
           // B: per chunk [its prologue object (stride 1),] its centre tap; the
           // bias chunk's [identity prologue,] tap; the stats geometry object.
-          const bool pro = !s2[k];
+          const bool pro = !s2[k] || split_of[k] >= 0;
           std::vector<int> c0, tap;
           for (int64_t ch = 0; ch < chunks; ++ch) {
             c0.push_back(int(ch * R::kKStep));
@@ -12710,10 +12765,27 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
           xdna_conv3x3w_pack_weights_plan_bfp16(k4[k] ? static_cast<const uint16_t*>(wq.const_data_ptr()) : wptr, wk.data(),
                                                 int(cout_r[k]), int(k4[k] ? 4 * cin[k] : cin_r[k]), int(c0.size()), c0.data(),
                                                 tap.data(), int(ob));
-          const size_t nbias = bias[k] ? taps[0].size() : 0, ph0 = size_t(chunks) * taps[0].size();
-          auto bb = acquire_packed((c0.size() + nbias + (stats[k] ? 1 : 0)) * kObj);
+          // With the split: each chunk's prologue object before its taps (the
+          // bias chunk's an identity: it zeroes pads of the ones only).
+          const bool pro = split_of[k] >= 0;
+          const size_t nbias = bias[k] ? taps[0].size() : 0;
+          auto bb = acquire_packed((c0.size() + nbias + (stats[k] ? 1 : 0) + (pro ? size_t(4 * chunks) + (bias[k] ? 1 : 0) : 0)) *
+                                   kObj);
           auto* b = static_cast<uint8_t*>(bb->ptr);
-          std::memcpy(b, wk.data(), ph0 * kObj);
+          size_t done = 0;  // objects of wk written
+          auto put_phase = [&](int ph) {
+            for (int64_t ch = 0; ch < chunks; ++ch) {
+              if (pro) {
+                object(b, src[k][0], ch, cin_r[k]);
+                b += kObj;
+              }
+              const size_t nt = taps[size_t(ph)].size();
+              std::memcpy(b, wk.data() + done * kObj, nt * kObj);
+              b += nt * kObj;
+              done += nt;
+            }
+          };
+          put_phase(0);
           if (bias[k]) {
             ensure_host_current(*bias[k]);
             const auto bv = cpu_alias(*bias[k]).contiguous();
@@ -12722,13 +12794,18 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
             for (int64_t o = 0; o < cout_r[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
             std::vector<uint8_t> packed(9 * kObj);
             xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout_r[k]), 64, 1, int(ob));
+            if (pro) {
+              write_prologue_object(b, nullptr, 0, 64, g.wp, g.H, g.m_total, 0);
+              b += kObj;
+            }
             for (size_t j = 0; j < nbias; ++j) {
               const bool centre = taps[0][j] == std::pair<int, int>{1, 1};
-              std::memcpy(b + (ph0 + j) * kObj, packed.data() + (centre ? 4 : 0) * kObj, kObj);
+              std::memcpy(b, packed.data() + (centre ? 4 : 0) * kObj, kObj);
+              b += kObj;
             }
           }
-          std::memcpy(b + (ph0 + nbias) * kObj, wk.data() + ph0 * kObj, (c0.size() - ph0) * kObj);
-          if (stats[k]) object(b + (c0.size() + nbias) * kObj, Src{}, 0, cin[k]);
+          for (int ph = 1; ph < 4; ++ph) put_phase(ph);
+          if (stats[k]) object(b, Src{}, 0, cin[k]);
           bbuf[k].push_back(bb);
           sync(bb);
           continue;
@@ -12837,6 +12914,19 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         t[1] = {{bbuf[k][ob]->bo, 0}};
         t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
       }
+    }
+  }
+  for (size_t k = 0; k < n_st; ++k) {
+    if (split_of[k] != int(k)) continue;
+    // Input from conv output row 0; output from padded half-grid row 0
+    // (the split writes row r = padded pixel r + wp + 1), block b at its
+    // channels of each phase.
+    const auto& o = *split_src[k];
+    for (int64_t b = 0; b < Grid::blocks(cin[k]); ++b) {
+      auto& t = targets[split_st[k] + size_t(b)];
+      const auto& in = o.at[size_t(b)];
+      t[0] = {{in.bo, in.off + static_cast<uint64_t>((gfull.wp + 1) * o.rs * 2)}};
+      t[2] = {{phased[k]->bo, static_cast<uint64_t>(b * Grid::bw(cin[k]) * 2 + (g.wp + 1) * 4 * cin[k] * 2)}};
     }
   }
   for (size_t k = 0; k < n_st; ++k) {

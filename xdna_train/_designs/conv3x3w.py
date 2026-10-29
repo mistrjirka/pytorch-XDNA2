@@ -96,7 +96,10 @@ into one submission, each stage reading the previous stage's buffers):
      chunks * 64 channels, phase (a, b) at channel (2a + b) chunks * 64, row r
      = padded half-grid pixel r + W/2 + 3 (the identity conv summing the
      phases reads them as direct rows).  The merge's FIFOs and inverse
-     patterns: DMA only; padding rows unwritten.
+     patterns: DMA only; padding rows unwritten.  Also a stride-2 conv's
+     input (the conv applies the producer's prologue, masking those pads),
+     in every program, so no phase-run program switch; with --out-rs R: rows
+     of R channels, phase (a, b) at (2a + b) R / 4 (as --phase).
   --kernel 4 (_f4): the tap table of a 4x4 stride-2 pad-1 conv on its
      input's phases (TAPS4: classes 1-4 four taps each, class 0 the centre
      tap for a bias chunk).  Stream only: the core reads tap counts and
@@ -513,7 +516,7 @@ def conv3x3w(
     # out_rs (materialize, phase): row stride of the output rows, so the chunk
     # pairs (phase: input blocks) of a wider input land side by side in one
     # buffer (the host points C at their channel offset).
-    assert not out_rs or (mat and out_rs % N == 0) or (phase and out_rs % 4 == 0 and out_rs >= 4 * chunks * k)
+    assert not out_rs or (mat and out_rs % N == 0) or ((phase or split) and out_rs % 4 == 0 and out_rs >= 4 * chunks * k)
     assert not kernel or not (mat or add or phase or pool or merge or split), "--kernel: a conv's taps"
     K = 0 if mat else k * sum(n * t for n, t in zip(counts, ntaps))
     # B holds one extra (k, N/8) object per dense chunk when the prologue is on.
@@ -889,8 +892,8 @@ def conv3x3w(
         c_elems = q_units * M_CORE * q_rs
     if merge:
         c_elems = groups * m_ip * m_c
-    if split:
-        c_elems = groups * u_per * 4 * u_c
+    if split:  # rows of p_rs (4 channels) channels
+        c_elems = groups * u_per * p_rs
     C_ty = np.ndarray[(c_elems,), np.dtype[bfloat16]]
     B_tap = TensorTiler2D.group_tiler((1, max(n_b, k) * N // 8), (1, max(n_b, k) * N // 8), (1, 1))[0]
 
@@ -1158,8 +1161,8 @@ def conv3x3w(
                     (x_elems,), (pa * wp + pb) * in_cin, [groups, u_hh, u_wh, u_c],
                     [u_ip * in_cin, 2 * wp * in_cin, 2 * in_cin, 1]), task_group=tg, wait=False, tile=Tile(col, 0))
                 rt.drain(m_out[col], c, tap=TensorAccessPattern(
-                    (c_elems,), ph * u_c, [groups, u_hh, u_wh, u_c],
-                    [u_per * 4 * u_c, u_wph * 4 * u_c, 4 * u_c, 1]), task_group=tg, wait=True, tile=Tile(col, 0))
+                    (c_elems,), ph * (p_rs // 4), [groups, u_hh, u_wh, u_c],
+                    [u_per * p_rs, u_wph * p_rs, p_rs, 1]), task_group=tg, wait=True, tile=Tile(col, 0))
             rt.finish_task_group(tg)
         if phase:
             for ch in range(chunks):
