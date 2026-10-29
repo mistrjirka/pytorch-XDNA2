@@ -9335,7 +9335,14 @@ enum class Kind { Conv, Bn, Act, Add, Pool, Epi, BnB, Sum };
 // alone or added to an outside gradient (add: that add): per phase an
 // identity conv of dY keeping it where the forward pool's index is that
 // phase, the merge, then the identity conv with the epilogue (as FromDx2).
-enum class Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi, FromPool };
+// FromUp: its gradient is a nearest 2x upsample's backward of a conv
+// backward's dX (conv: that node, up: the upsample backward; either may be
+// read as a channel slice, a cat's backward): that dX block on the full
+// grid (dY from outside), the split (conv3x3w --split: its 4 phases as rows
+// of 4 c channels), then an identity conv summing the phases with the
+// epilogue.  c0: the first dX channel it reads (FromDx too: its gradient a
+// slice of the dX), a multiple of 128.
+enum class Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi, FromPool, FromUp };
 struct Stage {
   Kind kind = Kind::Conv;
   int node = 0;
@@ -9343,6 +9350,8 @@ struct Stage {
   Grad grad = Grad::FromOutside;     // Epi
   int conv = -1, add = -1;           // Epi FromDx / FromSkip / FromDx2 / FromPool, Sum: the conv / pool backward, add node
   int conv2 = -1;                    // FromDx2: the second stride-2 conv backward of the add (a 1x1)
+  int up = -1;                       // FromUp: the upsample backward
+  int64_t c0 = 0;                    // FromDx, FromUp: the first dX channel of the gradient
   int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
   int consumer = -1;                 // Epi: the BnB stage reading it
   int sub = -1;
@@ -9475,6 +9484,28 @@ std::string pool_reason(const Node& n) {
   if (!single_block(x->sizes[1])) return "pool: channels " + std::to_string(x->sizes[1]);
   return "";
 }
+// t as channels [c0, c0 + c) of a whole contiguous 4-D tensor of its
+// storage (a cat's backward slices its gradient so): c0, or -1.
+int64_t channel_slice(const Tensor* t) {
+  if (!t || t->sizes.size() != 4 || t->dtype != "BFloat16" || !t->xdna) return -1;
+  const int64_t hw = t->sizes[2] * t->sizes[3];
+  if (hw == 0 || t->strides[3] != 1 || t->strides[2] != t->sizes[3] || t->strides[1] != hw || t->strides[0] % hw ||
+      t->offset % hw) {
+    return -1;
+  }
+  const int64_t c0 = t->offset / hw;
+  return c0 + t->sizes[1] <= t->strides[0] / hw ? c0 : -1;
+}
+// A nearest 2x upsample's backward (scales 2 or none).
+bool up_bwd_ok(const Node& n) {
+  if (n.op != "aten::upsample_nearest2d_backward." || n.args.size() < 5) return false;
+  const auto& o = n.args[1];
+  const auto& i = n.args[2];
+  auto scale_ok = [&](const Value& v) { return v.kind == Value::None || num(v) == 2.0; };
+  return o.kind == Value::Ints && i.kind == Value::Ints && o.ints.size() == 2 && i.ints.size() == 4 &&
+         o.ints[0] == 2 * i.ints[2] && o.ints[1] == 2 * i.ints[3] && scale_ok(n.args[3]) && scale_ok(n.args[4]);
+}
+
 // The max pool backward of the forward pool stage's indices.
 bool pool_bwd_ok(const Node& n) {
   if (n.op != "aten::max_pool2d_with_indices_backward." || n.args.size() < 8) return false;
@@ -9593,7 +9624,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         }
         if (st.grad == Grad::FromOutside) r.push_back({st.node, T(n, 0)});
         else r.push_back({st.conv, T(g[size_t(st.conv)], 2)});
-        for (int cv : {st.grad == Grad::FromDx2 ? st.conv : -1, st.conv2}) {  // dY, weight: from outside
+        for (int cv : {st.grad == Grad::FromDx2 || st.grad == Grad::FromUp ? st.conv : -1, st.conv2}) {  // dY, weight: from outside
           if (cv < 0) continue;
           r.push_back({cv, T(g[size_t(cv)], 0)});
           r.push_back({cv, T(g[size_t(cv)], 2)});
@@ -9631,6 +9662,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                           ? std::min({st.node, st.conv, st.conv2 < 0 ? st.conv : st.conv2})
                       : st.kind == Kind::Epi && st.grad == Grad::FromPool
                           ? std::min({st.node, st.conv, st.add < 0 ? st.conv : st.add})
+                      : st.kind == Kind::Epi && st.grad == Grad::FromUp ? std::min({st.node, st.conv, st.up})
                           : st.node;
     auto can_join = [&](int k) {
       const auto& sub = p.subs[size_t(k)];
@@ -9826,17 +9858,45 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       if (relu ? num(n.args[2]) != 0 : num(n.args[3]) != 0 || num(n.args[2]) > 1.0) {
         why = "act backward: result form / slope / threshold";
       }
-      else if (!grid_ok(gt) || !x || x->sizes != gt->sizes || x->dtype != "BFloat16") why = "act backward: not a 64 / 128-ch grid";
-      else {
+      // A channel slice (a cat's backward) of a dX or an upsample backward
+      // (FromDx, FromUp only).
+      const int64_t gc0 = whole(gt) ? 0 : channel_slice(gt);
+      const bool sliced = gc0 > 0 || !whole(gt);
+      if (why.empty() && (gc0 < 0 || (sliced ? !single_block(gt->sizes[1]) : !grid_ok(gt)) || !x ||
+                          x->sizes != gt->sizes || x->dtype != "BFloat16")) {
+        why = "act backward: not a 64 / 128-ch grid";
+      }
+      if (why.empty()) {
         std::vector<int> local;
         const int pg = producer_of(i, gt);
         auto fg = fresh.find(gt->sid);
         const bool dx_of_pg = pg >= 0 && fg != fresh.end() && fg->second == std::make_pair(pg, 0);
-        if (int b = dx_of_pg ? dz_of(pg) : -1; b >= 0) {
+        // FromUp: pg the upsample backward of (a slice of) conv cv's dX.
+        auto from_up = [&] {
+          if (!dx_of_pg || !up_bwd_ok(g[size_t(pg)])) return false;
+          const auto* u = T(g[size_t(pg)], 0);
+          const int cv = producer_of(pg, u);
+          auto fu = u ? fresh.find(u->sid) : fresh.end();
+          const int64_t uc0 = channel_slice(u);
+          if (cv < 0 || uc0 < 0 || fu == fresh.end() || fu->second != std::make_pair(cv, 0) || !conv_bwd_ok(g[size_t(cv)]) ||
+              u->sizes[2] != 2 * gt->sizes[2] || u->sizes[3] != 2 * gt->sizes[3] || (gc0 + uc0) % 128) {
+            return false;
+          }
+          st.conv = cv;
+          st.up = pg;
+          st.c0 = gc0 + uc0;
+          return true;
+        };
+        if (int b = dx_of_pg && gc0 % 128 == 0 ? dz_of(pg) : -1; b >= 0) {
           st.grad = Grad::FromDx;
           st.conv = pg;
+          st.c0 = gc0;
           st.dz = b;
           local = {b};
+        } else if (from_up()) {
+          st.grad = Grad::FromUp;
+        } else if (sliced) {
+          why = "act backward: a channel slice of another gradient";
         } else if (pg >= 0 && skip_add(pg, st)) {
           st.grad = Grad::FromSkip;
           local = {st.dz, st.skip};
@@ -9878,8 +9938,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                    }()) {
           st.grad = Grad::FromPool;
         }
-        const int s = place(st, "bwd", grid_of(*gt), local, kEpilogue);
-        if (s < 0 && !local.empty()) {
+        const int s = why.empty() ? place(st, "bwd", grid_of(*gt), local, kEpilogue) : -1;
+        if (!why.empty() || (s < 0 && sliced)) {
+          // A slice is no outside gradient (an identity conv of whole rows).
+          if (why.empty()) why = "act backward: gradient not ready";
+        } else if (s < 0 && !local.empty()) {
           // Its dX in another submission: the gradient as an outside input.
           Stage o;
           o.kind = Kind::Epi;
@@ -9978,6 +10041,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     p.placement[size_t(st.node)] = p.subs[size_t(st.sub)].program + " #" + std::to_string(st.sub) +
                                    " " + kinds[int(st.kind)];
     if (st.kind == Kind::Sum || (st.kind == Kind::Epi && st.grad != Grad::FromOutside && st.grad != Grad::FromEpi)) {
+      if (st.up >= 0) p.placement[size_t(st.up)] = "upsample backward in #" + std::to_string(st.sub) + " (lazy)";
       for (int cv : {st.conv, st.conv2})
         if (cv >= 0) {
           p.placement[size_t(cv)] = st.grad == Grad::FromPool && st.kind == Kind::Epi
@@ -10928,8 +10992,64 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     return s;
   };
   phase.emplace("npu_chain.fwd_inputs");
+  // A conv input that is a channel concatenation and / or a nearest 2x
+  // upsample (lazy segments: lazy_cat, lazy_upsample2x): a source part per
+  // segment, read with that segment's affine / activation as its prologue;
+  // an upsampled part first becomes full-grid rows by a merge run in this
+  // submission (conv3x3w --merge, its 4 phase regions on the half-grid
+  // source rows: phase (a, b) reads pixel (y, x)).  The parts' chunks follow
+  // each other, each part padded to whole chunks (zero weights there).
+  // The merge leaves the padding rows as the pooled buffer held them: the
+  // prologue zeroes them.
+  struct Part {
+    Src src;                   // full-grid rows (upsampled: the merge's output)
+    int64_t c = 0, ch0 = 0;    // its channels, its first chunk
+    std::vector<Target> half;  // upsampled: the source's rows (per block)
+    std::shared_ptr<Conv3x3wPacked> merged;
+    int64_t cm = 0;            // the merged rows' width (Grid::out)
+  };
+  std::vector<std::vector<Part>> parts(n_st);
+  std::vector<int64_t> part_chunks(n_st, 0);
+  const Grid ghalf(g.B, g.H / 2, g.W / 2);
+  auto cat_parts = [&](size_t k) -> bool {
+    auto v = consumable_value_of(*tensor_arg(node(k), 0));
+    if (!v || v->rows || v->composite != XdnaVirtualValue::Composite::None) return true;  // not a cat / upsample
+    bool cat = v->segments.size() > 1;
+    for (const auto& sg : v->segments) cat = cat || sg.up != 1;
+    if (!cat) return true;
+    // TODO(step 5): a 1x1 or stride-2 conv of a cat / upsample (not in the
+    // benchmark set's census).
+    if (k1[k] || s2[k]) return false;
+    keep.push_back(v);
+    for (const auto& sg : v->segments) {
+      if (sg.dy || sg.dx || (sg.up != 1 && sg.up != 2) || (sg.up == 2 && (g.H % 2 || g.W % 2))) return false;
+      Part pt;
+      pt.c = sg.source.size(1);
+      pt.ch0 = part_chunks[k];
+      auto o = outside_source(sg.source, sg.up == 2 ? ghalf : g, Grid::pad(pt.c), host, keep);
+      if (!o || o->seg) return false;
+      if (!sg.scale.empty() || sg.act != XdnaAct::None) pt.src.seg = sg;
+      pt.src.rs = o->rs;
+      if (sg.up == 1) {
+        pt.src.at = o->at;
+      } else {
+        if ((o->rs != 64 && o->rs != 128) || g.B * ghalf.H * ghalf.W * o->rs % 256) return false;  // conv3x3w MERGE_OBJ
+        pt.half = o->at;
+        pt.cm = o->at.size() > 1 ? Grid::pad(pt.c) : o->rs;
+        pt.merged = g.out(g.m_total, pt.cm);
+        for (size_t b = 0; b < o->at.size(); ++b) pt.src.at.push_back(g.block(pt.merged, pt.cm, int64_t(b)));
+      }
+      part_chunks[k] += Grid::pad(pt.c) / 64;
+      parts[k].push_back(std::move(pt));
+    }
+    return true;
+  };
   std::vector<std::array<Src, 2>> src(n_st);
   for (size_t k = 0; k < n_st; ++k) {
+    if (S[k].kind == ChainStage::Conv && S[k].src < 0) {
+      if (!cat_parts(k)) return skip("a cat / upsample input the parts cannot read");
+      if (!parts[k].empty()) continue;
+    }
     const int n_src = s2[k] ? 0 : S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
     for (int i = 0; i < n_src; ++i) {
       auto s = source(k, i);
@@ -10948,6 +11068,12 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     int64_t blk, cblk;  // its block, the consumer's block
   };
   std::vector<CoefRun> coef_runs;
+  // An upsampled part's merge run (block b of its rows), its stream index.
+  struct MergeRun {
+    const Part* part;
+    size_t b, stream;
+  };
+  std::vector<MergeRun> merge_runs;
   StreamList stream;
   std::vector<std::vector<size_t>> sk(n_st);
   std::vector<size_t> coef_stream;
@@ -10968,6 +11094,32 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
             g.tag(cout[k]) + "_c" + c4 + "_i" + i4 + "_t" + key_cls + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
             g.geo(cout[k]) + " --chunks " + c4 + " --in-cin " + i4 + " --classes " + cls + (nr ? " --narrow 1" : "") +
                 (stats[k] ? " --stats 1" : ""));
+      }
+    } else if (S[k].kind == ChainStage::Conv && !parts[k].empty()) {
+      // A cat / upsample input: its merges, then the conv over every part's
+      // buffers (and the bias chunk).
+      std::string ks, as;
+      for (auto& pt : parts[k]) {
+        const int64_t per = Grid::pad(pt.c) / 64 / int64_t(pt.src.at.size());
+        for (size_t b = 0; b < pt.src.at.size(); ++b) {
+          ks += (ks.empty() ? "" : "-") + std::to_string(per) + "x" + std::to_string(pt.src.rs);
+          as += (as.empty() ? "" : ",") + std::to_string(per) + ":" + std::to_string(pt.src.rs);
+          if (!pt.merged) continue;
+          merge_runs.push_back({&pt, b, stream.size()});
+          const auto mc = std::to_string(pt.src.rs / 64);
+          stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + mc + "_y" + std::to_string(g.H),
+                              "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " + mc +
+                                  " --merge " + std::to_string(g.H));
+        }
+      }
+      const auto n = std::to_string(part_chunks[k]), nall = std::to_string(part_chunks[k] + (bias[k] ? 1 : 0));
+      const std::string in = "_c" + nall + "_s" + ks + (bias[k] ? "-1x64_t" + n + "-1-0-0-0" : "");
+      const std::string in_args = " --chunks " + nall + " --srcs " + as + (bias[k] ? ",1:64 --classes " + n + ",1,0,0,0" : "");
+      for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
+        sk[k].push_back(stream.size());
+        stream.emplace_back(g.tag(cout[k]) + in + "_p" + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
+                            g.geo(cout[k]) + in_args + " --prologue 1" + (nr ? " --narrow 1" : "") +
+                                (stats[k] ? " --stats 1" : ""));
       }
     } else if (S[k].kind == ChainStage::Conv) {
       // Input: one direct-rows source, or a source per buffer (blocks); a
@@ -11164,11 +11316,29 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   };
   for (size_t k = 0; k < n_st; ++k) {
     auto& n = node(k);
-    const int64_t chunks = cin[k] / 64;
+    const int64_t chunks = parts[k].empty() ? cin[k] / 64 : part_chunks[k];
+    // Chunk ch's prologue object: of the input, or of its part.
+    auto chunk_object = [&](uint8_t* o, int64_t ch) {
+      for (const auto& pt : parts[k])
+        if (ch < pt.ch0 + Grid::pad(pt.c) / 64) return object(o, pt.src, ch - pt.ch0, pt.c);
+      object(o, src[k][0], ch, cin_r[k]);
+    };
     if (S[k].kind == ChainStage::Conv) {
       const auto& weight = *tensor_arg(n, 1);
       ensure_host_current(weight);
       auto w = cpu_alias(weight).contiguous();
+      int64_t wcin = cin_r[k];
+      if (!parts[k].empty()) {
+        // Part p's channels at chunk ch0 * 64 (zero channels to the next chunk).
+        auto wc = at::zeros({w.size(0), chunks * 64, w.size(2), w.size(3)}, w.options());
+        int64_t c0 = 0;
+        for (const auto& pt : parts[k]) {
+          wc.narrow(1, pt.ch0 * 64, pt.c).copy_(w.narrow(1, c0, pt.c));
+          c0 += pt.c;
+        }
+        w = wc;
+        wcin = chunks * 64;
+      }
       if (k1[k]) {  // as a 3x3 with only the centre tap
         auto w3 = at::zeros({w.size(0), w.size(1), 3, 3}, w.options());
         w3.select(3, 1).select(2, 1).copy_(w.select(3, 0).select(2, 0));
@@ -11240,9 +11410,9 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         auto bb = acquire_packed(static_cast<size_t>(10 * chunks + nb + (stats[k] ? 1 : 0)) * kObj);
         auto* b = static_cast<uint8_t*>(bb->ptr);
         wpk.resize(static_cast<size_t>(chunks) * 9 * kObj);
-        xdna_conv3x3w_pack_weights_bfp16(wptr, wpk.data(), int(cout_r[k]), int(cin_r[k]), int(chunks), int(ob));
+        xdna_conv3x3w_pack_weights_bfp16(wptr, wpk.data(), int(cout_r[k]), int(wcin), int(chunks), int(ob));
         for (int64_t ch = 0; ch < chunks; ++ch) {
-          object(b + static_cast<size_t>(ch * 10) * kObj, src[k][0], ch, cin_r[k]);
+          chunk_object(b + static_cast<size_t>(ch * 10) * kObj, ch);
           std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
                       9 * kObj);
         }
@@ -11310,6 +11480,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       auto& t = targets[sk[k][ob]];
       if (S[k].kind == ChainStage::Conv) {
         t[0] = src[k][0].at;
+        for (const auto& pt : parts[k]) t[0].insert(t[0].end(), pt.src.at.begin(), pt.src.at.end());
         if (bias[k]) t[0].push_back({ones_rows(g)->bo, 0});
         t[1] = {{bbuf[k][ob]->bo, 0}};
         t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
@@ -11320,6 +11491,16 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
       }
     }
+  }
+  for (const auto& m : merge_runs) {
+    // Phase (a, b)'s region: where the merge reads pixel (y, x) of the
+    // half-grid rows from a (W/2 + 2) + b (conv3x3w --merge).
+    auto& t = targets[m.stream];
+    const auto& h = m.part->half[m.b];
+    for (int a = 0; a < 2; ++a)
+      for (int b = 0; b < 2; ++b)
+        t[0].push_back({h.bo, h.off + static_cast<uint64_t>(((1 - a) * ghalf.wp + 1 - b) * m.part->src.rs * 2)});
+    t[2] = {g.block(m.part->merged, m.part->cm, int64_t(m.b), true)};
   }
   for (size_t q = 0; q < coef_runs.size(); ++q) {
     const auto& run = coef_runs[q];
@@ -11463,6 +11644,14 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
 //                epilogue (eq mode, conv3x3w_kernel.cc) keeps it where the
 //                forward pool's index rows hold that phase; the outside
 //                gradient is a second identity source of the last conv.
+//   FromUp:      its gradient is a nearest 2x upsample's backward of a conv
+//                backward's dX on the full grid (each maybe read as a
+//                channel slice: a cat's backward), dY from outside: that dX
+//                block (identity prologue on dY), the split (conv3x3w
+//                --split, its 4 phases as half-grid rows of 4 c), then the
+//                identity conv summing them ([I I I I], class 1, identity
+//                prologue: the split leaves the padding rows) with the
+//                epilogue.
 // A skip add of such a dX and a chain result that no activation backward
 // reads (the input block's, its sum goes to the stem's dW): the dX with the
 // identity tap and no epilogue (Sum stage, the add node's result).
@@ -11475,11 +11664,13 @@ struct BackwardStage {
   enum Kind { Epi, Bn, Sum } kind = Epi;
   // FromEpi (step_plan::Grad::FromEpi): node is its BatchNorm backward, skip
   // the Epi stage whose gradient it sums against that BatchNorm's input.
-  enum Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi, FromPool } grad = FromOutside;
+  enum Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi, FromPool, FromUp } grad = FromOutside;
   size_t node = 0;           // the activation / BatchNorm backward node, the Sum's add node
   size_t conv = 0;           // FromDx, FromSkip, FromDx2: the conv backward node; FromPool: the pool backward
   int padd = -1;             // FromPool: the add of the pool's and an outside gradient
   int conv2 = -1;            // FromDx2: the 1x1 stride-2 conv backward added to it (add: that add)
+  int up = -1;               // FromUp: the upsample backward
+  int64_t c0 = 0;            // FromDx, FromUp: the first dX channel its gradient reads (step_plan::Stage::c0)
   size_t add = 0;            // FromSkip: the add node
   int dz = -1, skip = -1;    // Epi, Sum: the Bn stage of the conv's dY, the skip's Epi stage
   int src = -1;              // Bn: the Epi stage of its gradient
@@ -11494,8 +11685,9 @@ struct BackwardChain {
 // its activation backward nodes (NPU rows with the epilogue's channel sums)
 // and BatchNorm backward nodes (dz rows, dgamma, dbeta) their results.  The
 // BatchNorm backward reads mean and invstd as the forward saved them.
-// PoolDx: a max pool backward (its result has its input's shape).
-enum class LazyResult { ConvDx, Add, PoolDx };
+// PoolDx: a max pool backward (its result has its input's shape); Op: any
+// node of one result (the shape it recorded).
+enum class LazyResult { ConvDx, Add, PoolDx, Op };
 bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order,
                         std::unordered_map<size_t, LazyResult>& lazy) {
   using namespace chain_match;
@@ -11518,7 +11710,9 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   // channels (the conv backward's grad_output).
   // cw / cdy: the padded widths the streams and buffers use (Grid::pad);
   // cw_r / cdy_r: the tensors' channels (weights, parameters, results).
-  std::vector<int64_t> cw(n_st), cdy(n_st, 0), cw_r(n_st), cdy_r(n_st, 0);
+  // cdx_r: a dX stage's dX channels (the conv input's; more than cw_r when
+  // its gradient is a channel slice, from channel c0).
+  std::vector<int64_t> cw(n_st), cdy(n_st, 0), cw_r(n_st), cdy_r(n_st, 0), cdx_r(n_st, 0);
   for (size_t k = 0; k < n_st; ++k) {
     const auto& t = *tensor_arg(node(k), 1);
     if (t.dim() != 4 || t.size(0) != x0.size(0) || t.size(2) != x0.size(2) || t.size(3) != x0.size(3)) {
@@ -11529,6 +11723,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     const bool dx = S[k].kind == BackwardStage::Sum || (S[k].kind == BackwardStage::Epi && S[k].grad != BackwardStage::FromOutside &&
                                                         S[k].grad != BackwardStage::FromEpi);
     if (dx) cdy_r[k] = tensor_arg(*order[S[k].conv], 0)->size(1);
+    if (dx) cdx_r[k] = tensor_arg(*order[S[k].conv], 1)->size(1);
     cdy[k] = cdy_r[k] ? Grid::pad(cdy_r[k]) : 0;
   }
   const Grid g(x0.size(0), x0.size(2), x0.size(3));
@@ -11642,7 +11837,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
                                             : g.out(g.conv_groups(cw[k]) * R::kGroupOutRows, cw[k]);
   // Block ob of stage k's identity chunks' source (FromSkip, Sum: the skip
   // stage's output; FromOutside: the outside gradient; FromDx2: the merge's).
-  std::vector<std::shared_ptr<Conv3x3wPacked>> merged(n_st);
+  std::vector<std::shared_ptr<Conv3x3wPacked>> merged(n_st), up_rows(n_st);  // up_rows: FromUp's split output
   auto idn_src = [&](size_t k, int64_t ob) -> std::optional<Rows> {
     if (S[k].kind == BackwardStage::Sum || S[k].grad == BackwardStage::FromSkip || S[k].grad == BackwardStage::FromEpi) {
       return out_block(out, size_t(S[k].skip), ob);
@@ -11651,6 +11846,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     if (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool) {
       return Rows{{g.block(merged[k], cw[k], ob)}, Grid::bw(cw[k])};
     }
+    if (S[k].grad == BackwardStage::FromUp) return Rows{{up_rows[k]->bo, 0}, 4 * Grid::bw(cw[k])};
     return std::nullopt;
   };
   // Epi stage k block ob's mask / dot rows.
@@ -11682,6 +11878,22 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     size_t out_block = 0;
   };
   std::vector<PhaseDx> pdx(n_st);
+  // FromUp: dY on the full grid, the dX block's B and rows (full grid,
+  // width xbw), the split's rows (this grid, 4 cw channels).
+  const Grid gf(g.B, 2 * g.H, 2 * g.W);
+  std::vector<OutsideSource> up_dy(n_st);
+  std::vector<int64_t> xbw(n_st, 0);
+  std::vector<std::shared_ptr<Conv3x3wPacked>> up_dxb(n_st), up_dx(n_st);
+  for (size_t k = 0; k < n_st; ++k) {
+    if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromUp) continue;
+    const auto& t = *tensor_arg(*order[S[k].conv], 0);
+    auto o = outside_source(t, gf, cdy[k], host, host.keep);
+    if (!o) return skip("an upsample's dY the dX conv cannot read");
+    up_dy[k] = std::move(*o);
+    xbw[k] = Grid::bw(Grid::pad(cdx_r[k]));
+    if (gf.groups > R::kMaxGroups) return skip("grid too large");
+    if (g.B * g.H * g.W * cw[k] % 256) return skip("an upsample's phase size");  // conv3x3w MERGE_OBJ
+  }
   // FromPool: the forward pool's index rows (rows of rs channels, the
   // index at channel c0), the outside gradient added to the pool's.
   std::vector<std::optional<Rows>> pidx_rows(n_st);
@@ -11715,9 +11927,11 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         pool_extra[k] = r;
       } else {
         // TODO: a channel slice (unet: the skip's part of a cat's dX) packs
-        // on the host; gone once the cat is a chain stage.
-        if (r) ensure_host_current(*ot);
-        pool_extra[k] = host_rows(*ot, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(ot->size(1)));
+        // on the host (a contiguous copy first: host_rows reads NCHW); gone
+        // once that dX is a chain stage's rows.
+        const at::Tensor src = ot->contiguous();
+        ensure_host_current(src);
+        pool_extra[k] = host_rows(src, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(ot->size(1)));
         flush_for_npu_read(*pool_extra[k]->npu, "conv chain input");
       }
       host.keep.push_back(pool_extra[k]);
@@ -11743,8 +11957,39 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     }
     return v;
   };
+  // dY's buffers as (chunks, row stride) input args and key.
+  auto src_spec = [](const OutsideSource& o, int64_t c, std::string& key, std::string& args) {
+    if (o.at.size() == 1) {
+      key += "_i" + std::to_string(o.rs);
+      args += " --in-cin " + std::to_string(o.rs);
+      return;
+    }
+    std::string ks, as;
+    for (size_t j = 0; j < o.at.size(); ++j) {
+      const auto n = std::to_string(c / int64_t(o.at.size()) / 64), rs = std::to_string(o.rs);
+      ks += (j ? "-" : "") + n + "x" + rs;
+      as += (j ? "," : "") + n + ":" + rs;
+    }
+    key += "_s" + ks;
+    args += " --srcs " + as;
+  };
   for (size_t k = 0; k < n_st; ++k) {
     const int64_t c = cw[k], cb = Grid::bw(c);
+    if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromUp) {
+      // The dX block on the full grid (identity or dY's prologue on its
+      // chunks), then the split of its first c channels.
+      pre_stream[k] = stream.size();
+      const int64_t xb = xbw[k];
+      const auto ay = std::to_string(cdy[k] / 64);
+      std::string key = gf.tag(xb) + "_c" + ay, args = gf.geo(xb) + " --chunks " + ay;
+      src_spec(up_dy[k], cdy[k], key, args);
+      stream.emplace_back(key + "_p" + (Grid::narrow(xb) ? "_n" : ""),
+                          args + " --prologue 1" + (Grid::narrow(xb) ? " --narrow 1" : ""));
+      stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(gf.wp) + "_c" + std::to_string(cb / 64) + "_i" +
+                              std::to_string(xb) + "_u" + std::to_string(gf.H),
+                          "--groups " + std::to_string(g.B) + " --wp " + std::to_string(gf.wp) + " --chunks " +
+                              std::to_string(cb / 64) + " --in-cin " + std::to_string(xb) + " --split " + std::to_string(gf.H));
+    }
     if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromPool) {
       // Per phase the select (identity conv of dY, identity prologue on its
       // class-1 chunks, eq epilogue on the index rows), then the merge.
@@ -11823,8 +12068,10 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
                          : S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromOutside
                              ? (outside_rows[k]->row_stride == c ? c : 128)
                              : cb;
-        srcs.emplace_back(cb / 64, rs);
-        b = cb / 64;
+        // FromUp: the split's 4 phases, c channels each.
+        const int64_t nph = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromUp ? 4 : 1;
+        srcs.emplace_back(nph * cb / 64, nph * rs);
+        b = nph * cb / 64;
         if (pool_extra[k]) {  // FromPool: the outside gradient, more identity chunks
           srcs.emplace_back(cb / 64, pool_extra[k]->row_stride);
           b += cb / 64;
@@ -11846,7 +12093,8 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       if (pro[k]) {
         key += "_p";
         args += " --prologue 1";
-      } else if (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool) {  // the identity chunks (class 1)
+      } else if (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool ||
+                 S[k].grad == BackwardStage::FromUp) {  // the identity chunks (class 1)
         key += "_p2";
         args += " --prologue 2";
       }
@@ -11880,13 +12128,17 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       const bool epilogue = S[k].kind == BackwardStage::Epi;
       const int64_t ay = cdy[k] / 64;
       const bool idn_only = S[k].grad == BackwardStage::FromOutside || S[k].grad == BackwardStage::FromDx2 ||
-                            S[k].grad == BackwardStage::FromEpi || S[k].grad == BackwardStage::FromPool;
+                            S[k].grad == BackwardStage::FromEpi || S[k].grad == BackwardStage::FromPool ||
+                            S[k].grad == BackwardStage::FromUp;
       const size_t dense = epilogue && idn_only ? 0
                          : static_cast<size_t>((pro[k] ? 10 : 9) * ay);  // + a prologue object per chunk
       // FromDx2, FromPool: per identity chunk its prologue object first
       // (FromPool's outside gradient: as many chunks again).
+      // FromUp: the 4 phases' chunks.
       const size_t idn_pro = S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool
-                                 ? static_cast<size_t>(nc * (pool_extra[k] ? 2 : 1)) : 0;
+                                 ? static_cast<size_t>(nc * (pool_extra[k] ? 2 : 1))
+                             : S[k].grad == BackwardStage::FromUp && S[k].kind == BackwardStage::Epi ? static_cast<size_t>(4 * nc)
+                                                                                                    : 0;
       const size_t idn = epilogue && S[k].grad == BackwardStage::FromDx ? 0 : static_cast<size_t>(nc);
       std::vector<uint8_t> wpk;
       at::Tensor w;
@@ -11905,8 +12157,9 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         auto bb = acquire_packed((dense + idn_objs + (epilogue ? 1 : 0)) * kObj);
         auto* b = static_cast<uint8_t*>(bb->ptr);
         if (dense) {
+          // A slice's gradient (c0): dX block c0 / 128 + ob of the conv's input channels.
           xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
-                                              int(cw_r[k]), int(ay), int(ob));
+                                              int(cdx_r[k]), int(ay), int(S[k].c0 / 128 + ob));
           if (!pro[k]) {
             std::memcpy(b, wpk.data(), dense * kObj);
           } else {
@@ -12101,8 +12354,41 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     }
     merged[k] = g.out(g.conv_groups(c) * R::kGroupOutRows, c);
   }
+  // FromUp: the dX block's B (per dY chunk its prologue object, then its 9
+  // taps), its rows, the split's rows (read from padded row 0: the identity
+  // conv's whole read).
+  for (size_t k = 0; k < n_st; ++k) {
+    if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromUp) continue;
+    const int64_t ay = cdy[k] / 64, xb = xbw[k];
+    const auto& weight = *tensor_arg(*order[S[k].conv], 2);
+    ensure_host_current(weight);
+    const auto w = cpu_alias(weight).contiguous();
+    std::vector<uint8_t> wpk(static_cast<size_t>(9 * ay) * kObj);
+    xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
+                                        int(cdx_r[k]), int(ay), int(S[k].c0 / 128));
+    auto bo = acquire_packed(static_cast<size_t>(10 * ay) * kObj);
+    auto* pb = static_cast<uint8_t*>(bo->ptr);
+    const auto* sg = up_dy[k].seg ? &*up_dy[k].seg : nullptr;
+    for (int64_t ch = 0; ch < ay; ++ch) {
+      write_prologue_object(pb + static_cast<size_t>(ch * 10) * kObj, sg, ch * R::kKStep, cdy_r[k], gf.wp, gf.H, gf.m_total, 0);
+      std::memcpy(pb + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj, 9 * kObj);
+    }
+    sync(bo);
+    up_dxb[k] = std::move(bo);
+    up_dx[k] = gf.out(gf.conv_groups(xb) * R::kGroupOutRows, xb);
+    up_rows[k] = acquire_npu_out(static_cast<size_t>(g.read_rows * 4 * Grid::bw(cw[k]) * 2));
+  }
 
   std::vector<Targets> targets(stream.size());
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!up_dx[k]) continue;  // FromUp
+    const size_t s0 = pre_stream[k];
+    targets[s0][0] = up_dy[k].at;
+    targets[s0][1] = {{up_dxb[k]->bo, 0}};
+    targets[s0][2] = {gf.block(up_dx[k], xbw[k], 0, true)};
+    targets[s0 + 1][0] = {gf.block(up_dx[k], xbw[k], 0, true)};  // conv output rows: row r = padded pixel r + wp + 1
+    targets[s0 + 1][2] = {{up_rows[k]->bo, static_cast<uint64_t>((g.wp + 1) * 4 * Grid::bw(cw[k]) * 2)}};
+  }
   for (size_t k = 0; k < n_st; ++k) {
     if (!merged[k]) continue;  // FromDx2
     for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
@@ -12175,6 +12461,7 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     }
     lazy[st.conv] = LazyResult::ConvDx;
     if (st.conv2 >= 0) lazy[size_t(st.conv2)] = LazyResult::ConvDx;
+    if (st.up >= 0) lazy[size_t(st.up)] = LazyResult::Op;
     if (st.kind == BackwardStage::Epi && (st.grad == BackwardStage::FromSkip || st.conv2 >= 0)) lazy[st.add] = LazyResult::Add;
   }
 
@@ -12265,9 +12552,12 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
     bs.kind = st.kind == Kind::Epi ? BackwardStage::Epi : st.kind == Kind::BnB ? BackwardStage::Bn : BackwardStage::Sum;
     bs.grad = st.grad == Grad::FromDx ? BackwardStage::FromDx : st.grad == Grad::FromSkip ? BackwardStage::FromSkip
             : st.grad == Grad::FromDx2 ? BackwardStage::FromDx2 : st.grad == Grad::FromPool ? BackwardStage::FromPool
+            : st.grad == Grad::FromUp ? BackwardStage::FromUp
             : st.grad == Grad::FromEpi ? BackwardStage::FromEpi : BackwardStage::FromOutside;
     bs.conv2 = st.conv2;
     if (st.grad == Grad::FromPool) bs.padd = st.add;
+    bs.up = st.up;
+    bs.c0 = st.c0;
     bs.node = size_t(st.node);
     if (st.conv >= 0) bs.conv = size_t(st.conv);
     if (st.add >= 0) bs.add = size_t(st.add);
@@ -12313,8 +12603,14 @@ void run_lazy_result(DeferredNode& n, LazyResult kind) {
     ref = args[1].toTensor();  // dX has the input's shape
   }
   if (kind == LazyResult::PoolDx) ref = args[1].toTensor();
-  auto gi = empty_memory_format(ref.sym_sizes(), ref.scalar_type(), at::Layout::Strided, c10::Device(kXdnaType, 0),
-                                false, at::MemoryFormat::Contiguous);
+  std::vector<c10::SymInt> sizes(ref.sym_sizes().begin(), ref.sym_sizes().end());
+  auto dtype = ref.scalar_type();
+  if (kind == LazyResult::Op) {
+    sizes.assign(n.out_meta[0].sizes.begin(), n.out_meta[0].sizes.end());
+    dtype = n.out_meta[0].dtype;
+  }
+  auto gi = empty_memory_format(sizes, dtype, at::Layout::Strided, c10::Device(kXdnaType, 0), false,
+                                at::MemoryFormat::Contiguous);
   auto dst = cpu_alias_unchecked(gi);
   auto job = std::make_shared<DeferredHostJob>([op, args, dst]() mutable {
     torch::jit::Stack stack(args.begin(), args.end());
