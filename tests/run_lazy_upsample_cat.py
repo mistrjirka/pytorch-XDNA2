@@ -2,12 +2,15 @@
 """Plan step 4: nearest 2x upsample and channel cat in the chains.  Forward:
 a conv reading a cat and / or upsample (lazy segments) runs in its chain, one
 source per part with that part's prologue, an upsampled part first written
-as full-grid rows by a merge run.  Backward: an activation backward whose
-gradient is an upsample's backward of a conv's dX (FromUp: that dX block,
-the split, the identity sum with the epilogue) or a channel slice of a dX
-(the cat's backward, FromDx from that block).  Two nets: "unet" (upsample
-then cat, its skip also pooled; a second cat without upsample), "style"
-(cat then upsample, style_net's decoder).  Checked as tests/run_lazy_chain.py:
+as full-grid rows by a merge run.  Backward: a dX read as channel slices
+(the cat's backward) is a Dx stage, its rows the conv's result; an
+upsample's backward read as slices an Up stage (split + identity sum); an
+activation backward reads its block of those (FromSlice), or is an
+upsample's backward of a dX (FromUp: the split of the Dx rows, the identity
+sum with the epilogue), or an add of a slice and another gradient (one more
+identity source: FromDx2 of a stride-2 conv, FromOutside).  Two nets:
+"unet" (upsample then cat, its skip also pooled; a second cat without
+upsample), "style" (cat then upsample, style_net's decoder and skips).  Checked as tests/run_lazy_chain.py:
 the chains ran, and every result is as close to FP32 as the graph-off path.
 
 Run with the hardware Python: PYTHONPATH=<repo> python tests/run_lazy_upsample_cat.py
@@ -51,18 +54,25 @@ class Unet(nn.Module):
 
 
 class Style(nn.Module):
+    """style_net's skips: encoder e1 (stride-2 conv after it) and e2 feed the
+    decoder's cats, so each one's gradient is an add of a slice of the
+    decoder's cat gradient and an encoder conv's dX."""
+
     def __init__(self):
         super().__init__()
-        self.stem, self.conv1, self.conv2, self.head = cv(128, 128), cv(128, 128), cv(256, 128), cv(128, 128)
-        self.bn = nn.ModuleList(nn.BatchNorm2d(128) for _ in range(2))
+        self.c1, self.c2 = cv(128, 64), nn.Conv2d(64, 128, 3, stride=2, padding=1, bias=False)
+        self.c3, self.c4, self.c5, self.head = cv(128, 128), cv(256, 128), cv(192, 64), cv(64, 128)
+        self.bn = nn.ModuleList(nn.BatchNorm2d(c) for c in (64, 128, 128, 128, 64))
 
     def forward(self, x):
-        s = self.stem(x)
-        a = act(self.bn[0](self.conv1(s)))
-        return self.head(act(self.bn[1](self.conv2(up(torch.cat([a, s], 1))))))
+        e1 = act(self.bn[0](self.c1(x)))
+        e2 = act(self.bn[1](self.c2(e1)))
+        a = act(self.bn[2](self.c3(e2)))
+        u = act(self.bn[3](self.c4(up(torch.cat([a, e2], 1)))))
+        return self.head(act(self.bn[4](self.c5(torch.cat([u, e1], 1)))))
 
 
-NETS = {"unet": (Unet, (8, 128, 16, 16)), "style": (Style, (8, 128, 8, 8))}
+NETS = {"unet": (Unet, (8, 128, 16, 16)), "style": (Style, (8, 128, 16, 16))}
 
 
 def train(name, dev="xdna", dtype=torch.bfloat16):
@@ -109,12 +119,16 @@ def rel(a, b):
 # Per steady step (steps 2, 3): forward chains, backward chains, stages.
 # unet: 16x16 stem / conv1 (4 stages), pool + 8x8 conv2 (4), 16x16 conv3
 # (cat with an upsample: after the per-op upsample and cat, its own
-# submission, 3), conv4 (cat) + head (4); backward: 16x16 conv4's act
-# (FromDx of a slice) and conv3's, 8x8 conv2's act (FromUp), 16x16 conv1's
-# (pool + cat slice), 8 stages.  style: 8x8 stem / conv1 (4), 16x16 conv2
-# (upsampled cat) + head (4); backward: 16x16 conv2's act, 8x8 conv1's act
-# (FromUp of a slice), 4 stages.
-MIN = {"unet": (4, 3, 23), "style": (2, 2, 12)}
+# submission, 3), conv4 (cat) + head (4); backward: 16x16 conv4's act,
+# conv4's dX (Dx: read as two slices), conv3's act (FromSlice), conv3's dX
+# (Dx), 8x8 conv2's act (FromUp of the Dx rows), 16x16 conv1's (pool + cat
+# slice), 10 stages.  style: 16x16 c1 (3), 8x8 c2 (stride 2) + c3 (6), 16x16
+# c4 (upsampled cat, 3), c5 (cat) + head (4); backward: 16x16 the head
+# conv's act, bn4, c5's dX (Dx), u's act (FromSlice), bn3 (5), 8x8 the
+# upsample backward (Up), a's act (FromSlice), bn2 (3), e2's act (an add of
+# the Up slice and c3's dX: FromOutside, 2), 16x16 e1's act (an add of the Dx
+# slice and c2's stride-2 dX: FromDx2, 2).
+MIN = {"unet": (4, 3, 25), "style": (4, 4, 28)}
 for name in NETS:
     # The reference first: while this process holds NPU contexts, a second
     # process may not get its own.
