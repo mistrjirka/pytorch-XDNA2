@@ -8322,6 +8322,134 @@ std::optional<at::Tensor> stride2_input_grad(
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
 convolution_backward_overrideable_xdna(
+    const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& weight, c10::SymIntArrayRef stride,
+    c10::SymIntArrayRef padding, c10::SymIntArrayRef dilation, bool transposed, c10::SymIntArrayRef output_padding,
+    c10::SymInt groups, std::array<bool, 3> output_mask);
+
+// x's 2x2 phases as channels (B, 4 C, H / 2, W / 2): channel ph C + c is
+// x[c] at (2 i + a, 2 j + b), ph = 2 a + b (a host tensor).
+at::Tensor phase_channels(const at::Tensor& x) {
+  ensure_host_current(x);
+  const auto xc = cpu_alias(x).contiguous();
+  const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+  c10::InferenceMode no_cache;  // see im2col_operands
+  auto out = xdna_empty_like_shape({c10::SymInt(B), c10::SymInt(4 * C), c10::SymInt(H / 2), c10::SymInt(W / 2)},
+                                   x.scalar_type());
+  cpu_alias(out).copy_(xc.view({B, C, H / 2, 2, W / 2, 2}).permute({0, 3, 5, 1, 2, 4}).reshape({B, 4 * C, H / 2, W / 2}));
+  mark_host_dirty(out);
+  return out;
+}
+
+// The dW of a 1x1, 4x4 stride-2 (also transposed) or im2col conv on the NPU
+// dW program, as the 3x3 dW of operands transformed on the host: a 1x1 its
+// centre tap (stride 2: the 3x3 stride-2 dW, whose centre reads x[2 o]); an
+// im2col conv the 1x1 dW of its im2col; a 4x4 stride 2 the 3x3 stride-1 dW of
+// its input's phase channels against dY on the half grid, phase (a, b)'s tap
+// (ty, tx) its kernel index (2 ty - 1 + a, 2 tx - 1 + b) (16 of the 36); a
+// transposed 4x4 that of the 4x4 conv of dY_T to X_T (W_T's layout).  The
+// dW program is bound by its X stream, so the unused taps cost compute the
+// stream hides.  The result is a pending host write remapping the deferred
+// 3x3 dW, so nothing waits on the dW program before its batch runs.
+// nullopt (the caller's path) when the dW program would not take it.
+// TODO: the host phase split / im2col packs X (a phase / im2col run on the
+// NPU, or the dW reading the chain's rows); dB a host sum of dY.
+std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
+    const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& weight, c10::SymIntArrayRef stride,
+    c10::SymIntArrayRef padding, c10::SymIntArrayRef dilation, bool transposed, c10::SymIntArrayRef output_padding,
+    const c10::SymInt& groups, std::array<bool, 3> output_mask) {
+  auto& dw_slot = conv3x3w_dw_runtime_slot();
+  if (!output_mask[1] || output_mask[0] || !dw_slot || g_npu_mode.load(std::memory_order_relaxed) < 2 || groups != 1 ||
+      weight.dim() != 4 || input.dim() != 4 || grad_output.dim() != 4 || weight.size(2) != weight.size(3) ||
+      weight.scalar_type() != at::ScalarType::BFloat16 || dilation.size() != 2 || dilation[0] != 1 || dilation[1] != 1 ||
+      stride.size() != 2 || stride[0] != stride[1] || padding.size() != 2 || padding[0] != padding[1]) {
+    return std::nullopt;
+  }
+  const int64_t K = weight.size(2), s = stride[0].expect_int(), pd = padding[0].expect_int();
+  enum class Kind { K1, Im2col, K4, K4T } kind;
+  if (!transposed && K == 1 && pd == 0 && (s == 1 || s == 2)) {
+    kind = Kind::K1;
+  } else if (!transposed && K == 4 && s == 2 && pd == 1) {
+    kind = Kind::K4;
+  } else if (transposed && K == 4 && s == 2 && pd == 1 && output_padding.size() == 2 && output_padding[0] == 0 &&
+             output_padding[1] == 0) {
+    kind = Kind::K4T;
+  } else if (!transposed && K != 3 && input.size(1) * K * K <= 512) {
+    kind = Kind::Im2col;
+  } else {
+    return std::nullopt;
+  }
+  // The 3x3 dW's operands: x3, dy3 (its grad_output), its stride.
+  at::Tensor x3, dy3;
+  int64_t s3 = 1;
+  if (kind == Kind::K1) {
+    x3 = input;
+    dy3 = grad_output;
+    s3 = s;
+  } else if (kind == Kind::Im2col) {
+    x3 = im2col_operands(input, weight, stride, padding).first;
+    dy3 = grad_output;
+  } else if (kind == Kind::K4) {
+    if (input.size(2) % 2 || input.size(3) % 2) return std::nullopt;
+    x3 = phase_channels(input);
+    dy3 = grad_output;
+  } else {
+    if (grad_output.size(2) % 2 || grad_output.size(3) % 2) return std::nullopt;
+    x3 = phase_channels(grad_output);
+    dy3 = input;
+  }
+  const int64_t co = dy3.size(1), ci = x3.size(1);
+  auto w3 = xdna_empty_like_shape({c10::SymInt(co), c10::SymInt(ci), c10::SymInt(3), c10::SymInt(3)}, weight.scalar_type());
+  const std::vector<c10::SymInt> st3 = {s3, s3}, one = {1, 1}, zero = {0, 0};
+  // No size floor (min_macs): these kernels have no other NPU path, and the
+  // deferred dW runs in the dW program's batch after the last dX, so a small
+  // one adds its run, not a program switch.
+  struct DwNpu {
+    bool was = g_conv_dw_npu;
+    DwNpu() { g_conv_dw_npu = true; }
+    ~DwNpu() { g_conv_dw_npu = was; }
+  } dw_npu;
+  auto plan = dw_slot->plan(x3, dy3, w3, st3, one, one, false, zero, 1);
+  if (!plan || !dw_slot->ready(*plan)) return std::nullopt;
+  auto gw3 = std::get<1>(convolution_backward_overrideable_xdna(dy3, x3, w3, st3, one, one, false, zero, 1,
+                                                                 {false, true, false}));
+  // The weight's dW from the 3x3 one (cpu tensors).
+  const int64_t C = weight.size(1);  // a transposed conv's weight is (cin, cout, 4, 4): C = cout
+  auto gw = xdna_empty_like_shape(weight.sym_sizes(), weight.scalar_type());
+  auto dst = cpu_alias_unchecked(gw);
+  auto job = std::make_shared<DeferredHostJob>([gw3, dst, kind, K, C]() mutable {
+    ensure_host_current(gw3);
+    const auto src = cpu_alias(gw3);  // (co, ci, 3, 3)
+    if (kind == Kind::K1) {
+      dst.copy_(src.narrow(2, 1, 1).narrow(3, 1, 1));
+    } else if (kind == Kind::Im2col) {
+      dst.copy_(src.select(3, 1).select(2, 1).reshape(dst.sizes()));
+    } else {
+      // (co, ph C + c, ty, tx) -> (co, c, 2 ty - 1 + a, 2 tx - 1 + b), the
+      // taps of R4 = {{1, 2}, {0, 1}} (conv3x3w.TAPS4).
+      static constexpr int R4[2][2] = {{1, 2}, {0, 1}};
+      for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 2; ++b) {
+          const auto ph = src.narrow(1, (2 * a + b) * C, C);
+          for (int ty : R4[a])
+            for (int tx : R4[b]) dst.select(3, 2 * tx - 1 + b).select(2, 2 * ty - 1 + a).copy_(ph.select(3, tx).select(2, ty));
+        }
+    }
+  });
+  set_pending_host_write(gw, job);
+  at::Tensor gb;
+  if (output_mask[2]) {
+    // The bias is over the output channels of the conv (a transposed conv's
+    // too): grad_output's.
+    ensure_host_current(grad_output);
+    gb = xdna_empty_like_shape({c10::SymInt(grad_output.size(1))}, weight.scalar_type());
+    cpu_alias(gb).copy_(cpu_alias(grad_output).sum(at::IntArrayRef{0, 2, 3}));
+    mark_host_dirty(gb);
+  }
+  return std::make_tuple(at::Tensor(), gw, gb);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+convolution_backward_overrideable_xdna(
     const at::Tensor& grad_output,
     const at::Tensor& input,
     const at::Tensor& weight,
@@ -8332,6 +8460,10 @@ convolution_backward_overrideable_xdna(
     c10::SymIntArrayRef output_padding,
     c10::SymInt groups,
     std::array<bool, 3> output_mask) {
+  if (auto r = dw_by_3x3(grad_output, input, weight, stride, padding, dilation, transposed, output_padding, groups,
+                         output_mask)) {
+    return *r;
+  }
   at::Tensor gi;
   at::Tensor gw;
   at::Tensor gb;
