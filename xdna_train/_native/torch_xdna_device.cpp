@@ -4367,6 +4367,18 @@ constexpr int kDwStride2Cols[6][2] = {{0, 1}, {1, 1}, {2, 0}, {2, 1}, {3, 0}, {3
 
 bool npu_adam_weight(const at::Tensor& weight);  // adam_engine: its optimizer state is on the NPU already
 
+// Stream joining (defined with the chain executor; the dW program joins its
+// passes the same way).
+namespace chain_exec {
+struct Target {
+  ShimBo* bo;
+  uint64_t off;
+};
+using Targets = std::map<uint32_t, std::vector<Target>>;
+void patch_targets(std::vector<uint32_t>& w, const Targets& t, ShimBo* base);
+void join(std::vector<uint32_t>& out, const std::vector<uint32_t>& s);
+}  // namespace chain_exec
+
 struct XdnaConv3x3wDwRuntime {
   static constexpr int64_t kKStep = 64;
   static constexpr int64_t kGroupOutRows = 2048;
@@ -4652,23 +4664,43 @@ struct XdnaConv3x3wDwRuntime {
     if (job.x_mat) job.x_mat->wait();
     ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
+    // Every pass in one submission: each pass's buffer patches moved onto
+    // x_bo (any-BO patching, as the chains), its ops after the previous
+    // pass's drains.  One dispatch per weight instead of one per pass.
+    std::vector<uint32_t> joined;
+    const chain_exec::Targets t{{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}};
     for (const auto& pass : p.passes) {
       const auto key = pass.first + "_g";
-      auto it = streams.find(key);
-      if (it == streams.end()) {
+      auto it = state_words.find(key);
+      if (it == state_words.end()) {
         auto blob = XdnaGemmRuntime::read_file(builder.path(key).string());
-        auto* instr = shim_bo_alloc(xdna_device(), kernel, blob.size(), 1, shim_kernel_group_id(kernel, 1));
-        TORCH_CHECK(instr && shim_bo_write(instr, blob.data(), blob.size(), 0) == 0 && shim_bo_sync_to_device(instr) == 0,
-                    "failed to upload conv3x3w_dw stream: ", shim_last_error());
-        it = streams.emplace(key, std::make_pair(instr, blob.size() / 4)).first;
+        TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "conv3x3w_dw stream is not word aligned: ", key);
+        std::vector<uint32_t> w(blob.size() / 4);
+        std::memcpy(w.data(), blob.data(), blob.size());
+        it = state_words.emplace(key, std::move(w)).first;
       }
-      ScopedMappedCpu run_phase("npu_conv3x3w.dw.run");
-      ShimBo* data[3] = {x_bo, d_bo, s};
-      note_dispatch(kernel, "dW");
-      TORCH_CHECK(shim_run_kernel(kernel, 3, it->second.first, it->second.second, data, 3) == 0,
-                  "conv3x3w_dw dispatch failed: ", shim_last_error());
+      auto w = it->second;
+      chain_exec::patch_targets(w, t, x_bo);
+      chain_exec::join(joined, w);
     }
+    const size_t bytes = joined.size() * 4;
+    if (bytes > joined_bytes) {
+      if (joined_bo) shim_bo_free(joined_bo);
+      joined_bo = shim_bo_alloc(xdna_device(), kernel, bytes, 1, shim_kernel_group_id(kernel, 1));
+      TORCH_CHECK(joined_bo, "failed to allocate the conv3x3w_dw stream: ", shim_last_error());
+      joined_bytes = bytes;
+    }
+    TORCH_CHECK(shim_bo_write(joined_bo, joined.data(), bytes, 0) == 0 && shim_bo_sync_to_device(joined_bo) == 0,
+                "failed to upload the conv3x3w_dw stream: ", shim_last_error());
+    ScopedMappedCpu run_phase("npu_conv3x3w.dw.run");
+    ShimBo* data[3] = {x_bo, x_bo, x_bo};
+    note_dispatch(kernel, "dW");
+    TORCH_CHECK(shim_run_kernel(kernel, 3, joined_bo, joined.size(), data, 3) == 0, "conv3x3w_dw dispatch failed: ",
+                shim_last_error());
   }
+  std::map<std::string, std::vector<uint32_t>> state_words;  // the _g streams' words (guarded by mutex)
+  ShimBo* joined_bo = nullptr;  // their joined submission (guarded by mutex)
+  size_t joined_bytes = 0;
 
   // w[co][ci][dy][dx] is the phase conv's weight at the one (phase, tap)
   // that reads kernel index (dy, dx).
@@ -4706,7 +4738,9 @@ struct XdnaAdamRuntime {
   IronStreamBuilder builder;
   std::mutex mutex;
   ShimKernel* kernel = nullptr;
-  std::map<std::string, std::pair<ShimBo*, size_t>> streams;  // instr, words
+  std::map<std::string, std::vector<uint32_t>> words;  // per stream key
+  ShimBo* joined = nullptr;  // the step's joined submission
+  size_t joined_bytes = 0;
 };
 std::unique_ptr<XdnaAdamRuntime>& adam_runtime_slot() {
   static auto* slot = new std::unique_ptr<XdnaAdamRuntime>();
@@ -4859,25 +4893,56 @@ void note_dx_layout(const at::Tensor& weight, int64_t d_slot) {
   q->f_epoch = 0;
 }
 
-// The stream and the program, or null (queues a missing build; until it
-// exists the parameter takes the CPU fallback).
-std::pair<ShimBo*, size_t> stream(XdnaAdamRuntime& rt, const Param& q) {
-  if (!rt.builder.ready(q.key, q.args)) return {nullptr, 0};
+// The parameter's stream words once it and the program exist, else null
+// (queues a missing build; until it exists the parameter takes the CPU
+// fallback).
+const std::vector<uint32_t>* stream(XdnaAdamRuntime& rt, const Param& q) {
+  if (!rt.builder.ready(q.key, q.args)) return nullptr;
   std::lock_guard<std::mutex> lock(rt.mutex);
   if (!rt.kernel) {
     const auto xclbin = std::filesystem::path(rt.builder.dir) / rt.builder.xclbin;
     rt.kernel = shim_kernel_load(xdna_device(), xclbin.c_str(), nullptr, QOS_PRIORITY_NONE);
     TORCH_CHECK(rt.kernel, "failed to load adam.xclbin: ", shim_last_error());
   }
-  auto it = rt.streams.find(q.key);
-  if (it == rt.streams.end()) {
+  auto it = rt.words.find(q.key);
+  if (it == rt.words.end()) {
     auto blob = XdnaGemmRuntime::read_file(rt.builder.path(q.key).string());
-    auto* instr = shim_bo_alloc(xdna_device(), rt.kernel, blob.size(), 1, shim_kernel_group_id(rt.kernel, 1));
-    TORCH_CHECK(instr && shim_bo_write(instr, blob.data(), blob.size(), 0) == 0 && shim_bo_sync_to_device(instr) == 0,
-                "failed to upload the adam stream: ", shim_last_error());
-    it = rt.streams.emplace(q.key, std::make_pair(instr, blob.size() / 4)).first;
+    TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "adam stream is not word aligned: ", q.key);
+    std::vector<uint32_t> w(blob.size() / 4);
+    std::memcpy(w.data(), blob.data(), blob.size());
+    it = rt.words.emplace(q.key, std::move(w)).first;
   }
-  return it->second;
+  return &it->second;
+}
+
+// The parameters' streams (each patched to its own S, P, F, D) as one
+// submission on the Adam program.
+void run_joined(XdnaAdamRuntime& rt, const std::vector<std::pair<Param*, const std::vector<uint32_t>*>>& runs) {
+  if (runs.empty()) return;
+  ScopedMappedCpu run("npu_adam.run");
+  std::lock_guard<std::mutex> lock(rt.mutex);
+  ShimBo* base = runs[0].first->s->bo;
+  std::vector<uint32_t> joined;
+  for (const auto& [q, w0] : runs) {
+    auto w = *w0;
+    chain_exec::patch_targets(
+        w, {{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}},
+        base);
+    chain_exec::join(joined, w);
+  }
+  const size_t bytes = joined.size() * 4;
+  if (bytes > rt.joined_bytes) {
+    if (rt.joined) shim_bo_free(rt.joined);
+    rt.joined = shim_bo_alloc(xdna_device(), rt.kernel, bytes, 1, shim_kernel_group_id(rt.kernel, 1));
+    TORCH_CHECK(rt.joined, "failed to allocate the adam stream: ", shim_last_error());
+    rt.joined_bytes = bytes;
+  }
+  TORCH_CHECK(shim_bo_write(rt.joined, joined.data(), bytes, 0) == 0 && shim_bo_sync_to_device(rt.joined) == 0,
+              "failed to upload the adam stream: ", shim_last_error());
+  ShimBo* data[5] = {base, base, base, base, base};
+  note_dispatch(rt.kernel, "adam");
+  TORCH_CHECK(shim_run_kernel(rt.kernel, 3, rt.joined, joined.size(), data, 5) == 0, "adam dispatch failed: ",
+              shim_last_error());
 }
 
 // The gradient tensor [cout][cin][3][3] bf16 from G (round to nearest even,
@@ -4977,10 +5042,11 @@ bool take_g(Param& q, const at::Tensor& grad) {
   return g_in_state;
 }
 
-void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const at::Tensor& param, const at::Tensor& grad,
-          const at::Tensor& m, const at::Tensor& v, double lr, double b1, double b2, double wd, double eps, double t,
-          bool adamw, bool g_in_state) {
-  ScopedMappedCpu phase("npu_adam.step");
+// A step of parameter q before the joined run (torch's fused Adam semantics,
+// adam.py): its state in S current, its scalars in P, both flushed.
+void step_prepare(Param& q, const at::Tensor& param, const at::Tensor& grad, const at::Tensor& m, const at::Tensor& v,
+                  double lr, double b1, double b2, double wd, double eps, double t, bool adamw, bool g_in_state) {
+  ScopedMappedCpu phase("npu_adam.prepare");
   auto host = [](const at::Tensor& x) {
     ensure_host_current(x);
     return static_cast<uint16_t*>(cpu_alias(x).data_ptr());
@@ -5021,24 +5087,21 @@ void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const
     TORCH_CHECK(shim_bo_sync_to_device(q.s->bo) == 0 && shim_bo_sync_to_device(q.p->sub(0, kRows * kInObj * 2)) == 0,
                 "failed to sync the adam state: ", shim_last_error());
   }
-  {
-    ScopedMappedCpu run("npu_adam.run");
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    ShimBo* data[5] = {q.s->bo, q.p->bo, q.s->bo, q.f->bo, q.d->bo};
-    note_dispatch(rt.kernel, "adam");
-    TORCH_CHECK(shim_run_kernel(rt.kernel, 3, instr.first, instr.second, data, 5) == 0, "adam dispatch failed: ",
-                shim_last_error());
-  }
+}
+
+// After the joined run: the tensors' host bytes are filled from S only if
+// read (S's P / M / V lines are clean on the host after the invalidate
+// below, and the NPU rewrites them only at the next step, which drops
+// unread fills first).
+// TODO: a conv whose dX runs per op (dY from outside the chains: the
+// planner's "Dx of an outside dY") packs its weight from the host, so its
+// fill runs every step; the per-op runtime reading D removes it.
+void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const at::Tensor& v) {
   {
     ScopedMappedCpu sync_out("npu_adam.sync_out");
     TORCH_CHECK(shim_bo_sync_from_device(q.s->bo) == 0, "failed to sync the adam state: ", shim_last_error());
   }
-  // The tensors' host bytes: filled from S only if read (S's P / M / V
-  // TODO: a conv whose dX runs per op (dY from outside the chains: the
-  // planner's "Dx of an outside dY") packs its weight from the host, so
-  // its fill runs every step; the per-op runtime reading D removes it.
-  // lines are clean on the host after the invalidate above, and the NPU
-  // rewrites them only at the next step, which drops unread fills first).
+  const std::array<const at::Tensor*, 3> pmv{&param, &m, &v};
   for (size_t i = 0; i < 3; ++i) {
     Param geo;
     geo.cin = q.cin;
@@ -5077,14 +5140,13 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   auto ps = arg(0).toTensorVector(), gs = arg(1).toTensorVector(), ms = arg(2).toTensorVector(),
        vs = arg(3).toTensorVector(), ss = arg(5).toTensorVector();
   std::vector<bool> done(ps.size(), false);
-  std::vector<std::pair<Param*, std::pair<ShimBo*, size_t>>> npu(ps.size(), {nullptr, {nullptr, 0}});
+  std::vector<std::pair<Param*, const std::vector<uint32_t>*>> npu(ps.size(), {nullptr, nullptr});
   size_t left = 0;
   for (size_t i = 0; i < ps.size(); ++i) {
     if (eligible(ps[i], gs[i], ms[i], vs[i])) {
       auto& q = state_of(ps[i]);
-      auto instr = stream(*slot, q);
-      if (instr.first) {
-        npu[i] = {&q, instr};
+      if (const auto* words = stream(*slot, q)) {
+        npu[i] = {&q, words};
         done[i] = true;
         continue;
       }
@@ -5095,7 +5157,8 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   // the Adam program each run as one batch (one program switch, not one per
   // parameter: plan step 5).  The fallback's gradients are read here too
   // (it would read them after the NPU steps: one more switch back).
-  // TODO: the passes and the Adam streams as one joined submission each.
+  // Each runs as one joined submission (a weight's dW passes, every NPU
+  // parameter's Adam stream).
   std::vector<bool> g_in_state(ps.size(), false);
   {
     ScopedMappedCpu grads("npu_adam.gradients");
@@ -5105,12 +5168,17 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       if (!npu[i].first || !(g_in_state[i] = take_g(*npu[i].first, gs[i]))) ensure_host_current(gs[i]);
     }
   }
+  std::vector<std::pair<Param*, const std::vector<uint32_t>*>> runs;
   for (size_t i = 0; i < ps.size(); ++i) {
     if (!npu[i].first) continue;
     ensure_host_current(ss[i]);
     const double t = cpu_alias(ss[i]).item<double>();
-    step(*slot, *npu[i].first, npu[i].second, ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw, g_in_state[i]);
+    step_prepare(*npu[i].first, ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw, g_in_state[i]);
+    runs.push_back(npu[i]);
   }
+  run_joined(*slot, runs);
+  for (size_t i = 0; i < ps.size(); ++i)
+    if (npu[i].first) step_finish(*npu[i].first, ps[i], ms[i], vs[i]);
   if (left == ps.size()) return false;
   if (!left) {
     torch::jit::drop(*stack, n_args);
@@ -11352,11 +11420,6 @@ constexpr uint64_t kRegion = uint64_t(1) << 28;  // conv3x3w.SRC_REGION elements
 constexpr size_t kSumBytes = static_cast<size_t>(R::kGroupOutRows + 64) * R::kN * 2;
 constexpr size_t kScratchBytes = 4 * 64 * 128 * 2 * 2;
 
-struct Target {
-  ShimBo* bo;
-  uint64_t off;
-};
-using Targets = std::map<uint32_t, std::vector<Target>>;
 using StreamList = std::vector<std::pair<std::string, std::string>>;  // key, build args
 
 // DDR_PATCH (12 words): opcode 0x81, size 48, argument at +8, 64-bit byte
