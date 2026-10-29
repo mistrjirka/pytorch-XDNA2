@@ -4707,8 +4707,9 @@ int64_t state_chunks(int64_t cin, int64_t cout) {  // adam.state_chunks
 }
 int64_t p_elems(int64_t cin, int64_t cout) {  // adam.py P: the scalars' copies + staging
   auto cd = [](int64_t a, int64_t b) { return (a + b - 1) / b; };
-  const int64_t gf = cd(cout / 128 * (cin / 64), 4), gd = cd(cin / 128 * (cout / 64), 4);
-  const int64_t per_col = 18 * std::max(cd(gf, kCols), cd(gd, kCols));
+  // adam.pack_steps: per kind the cheaper of the pair and tap schemes.
+  auto steps = [&](int64_t pairs) { return std::min(18 * cd(cd(pairs, kRows), kCols), 2 * cd(3 * pairs, kCols)); };
+  const int64_t per_col = std::max(steps(cout / 128 * (cin / 64)), steps(cin / 128 * (cout / 64)));
   return kRows * kInObj + kCols * per_col * kRows * kOutObj;
 }
 
@@ -4989,14 +4990,20 @@ void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const
   for (int64_t r = 0; r < kRows; ++r) std::memcpy(static_cast<uint16_t*>(q.p->ptr) + r * kInObj, prm, sizeof prm);
   // Flush the host-written P, M, V (and G when packed here); G the NPU wrote
   // has no dirty lines on the host (it is only read after an invalidate).
-  TORCH_CHECK(shim_bo_sync_to_device(q.s->bo) == 0 && shim_bo_sync_to_device(q.p->sub(0, kRows * kInObj * 2)) == 0,
-              "failed to sync the adam state: ", shim_last_error());
+  {
+    ScopedMappedCpu sync_in("npu_adam.sync_in");
+    TORCH_CHECK(shim_bo_sync_to_device(q.s->bo) == 0 && shim_bo_sync_to_device(q.p->sub(0, kRows * kInObj * 2)) == 0,
+                "failed to sync the adam state: ", shim_last_error());
+  }
   {
     ScopedMappedCpu run("npu_adam.run");
     std::lock_guard<std::mutex> lock(rt.mutex);
     ShimBo* data[5] = {q.s->bo, q.p->bo, q.s->bo, q.f->bo, q.d->bo};
     TORCH_CHECK(shim_run_kernel(rt.kernel, 3, instr.first, instr.second, data, 5) == 0, "adam dispatch failed: ",
                 shim_last_error());
+  }
+  {
+    ScopedMappedCpu sync_out("npu_adam.sync_out");
     TORCH_CHECK(shim_bo_sync_from_device(q.s->bo) == 0, "failed to sync the adam state: ", shim_last_error());
   }
   // The tensors' host bytes: filled from S only if read (S's P / M / V

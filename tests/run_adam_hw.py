@@ -33,9 +33,16 @@ D_SLOT = int(sys.argv[5]) if len(sys.argv) > 5 else SLOT  # 9: dX taps back to b
 F_OBS, D_OBS = SLOT * CIN // 64 + 1, D_SLOT * COUT // 64 + 1
 KEY = f"n{CHUNKS}_i{CIN}_o{COUT}_f{F_OBS}_d{D_OBS}" + ("" if D_SLOT == SLOT else f"_s{D_SLOT}")
 # adam.py's buffer sizes: P = the scalars' copies + staging (per column the
-# largest kind's 18 steps x 4 rows per group of 4 pairs).
-gf, gd = -(-(COUT // 128) * (CIN // 64) // 4), -(-(CIN // 128) * (COUT // 64) // 4)
-PER_COL = 18 * max(-(-gf // 8), -(-gd // 8))
+# largest kind's steps x 4 rows: adam.pack_steps, the cheaper scheme).
+def cdiv(a, b):
+    return -(-a // b)
+
+
+def steps(pairs):
+    return min(18 * cdiv(cdiv(pairs, 4), 8), 2 * cdiv(3 * pairs, 8))
+
+
+PER_COL = max(steps((COUT // 128) * (CIN // 64)), steps((CIN // 128) * (COUT // 64)))
 P_ELEMS = ROWS * IN_OBJ + 8 * PER_COL * ROWS * OUT_OBJ
 F_BYTES, D_BYTES = COUT // 128 * F_OBS * OBJ, CIN // 128 * D_OBS * OBJ
 dev = pyxrt.device(0)

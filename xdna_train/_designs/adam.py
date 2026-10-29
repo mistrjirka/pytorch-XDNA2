@@ -78,29 +78,63 @@ def stream_key(chunks, cin, cout, f_obs, d_obs, d_slot=SLOT):
     return f"n{chunks}_i{cin}_o{cout}_f{f_obs}_d{d_obs}" + ("" if d_slot == SLOT else f"_s{d_slot}")
 
 
+def cdiv(a, b):
+    return -(-a // b)
+
+
+def pack_steps(pairs):
+    """Steps per column of a pack stage over `pairs` (block, chunk) pairs:
+    (pair scheme, tap scheme), see pack_rows.  The backend sizes P from it."""
+    return 18 * cdiv(cdiv(pairs, ROWS), COLS), 2 * cdiv(3 * pairs, COLS)
+
+
 def pack_rows(cin, cout, f_obs, d_obs, d_slot=SLOT):
-    """Per pack stage (fwd, dx): the 4-row groups, each row (state chunk of
-    its pair's tap 0, half 0, or None for a padded row; byte offset of the
-    pair's tap 0 object in F / D).  fwd pair p = ob nch + ch; dx pair
-    p = ch' nob' + ob' (ob' fastest: consecutive rows read state 144 chunks
-    apart and write a block apart)."""
+    """Per pack stage (fwd, dx): the 4-row groups.  A group: rows (state
+    chunk or None for a padded row, byte offset of its first object in F /
+    D), nt, and offs[h][j]: the state chunk offset of step (h, j) from a
+    row's chunk (the step's half object goes to the row's offset + h HALF
+    + j OBJ).  Two schemes, the one with fewer steps per column:
+      pairs: a row = one (block, chunk) pair, its 9 taps x 2 halves as 18
+        steps; fwd pair p = ob nch + ch, dx pair p = ch' nob' + ob' (ob'
+        fastest: consecutive rows read state 144 chunks apart);
+      taps (few pairs: a small weight would keep most cores idle): a row =
+        one tap of a pair, its 2 halves as 2 steps; a group = 4 taps of one
+        pair (dx rows in descending object tap: state chunks ascend).
+    A dx object tap t' is the state's tap 8 - t'."""
     nch, nob = cin // 64, cout // 128
     out = {}
     for kind in ("fwd", "dx"):
         na, nb, obs = (nob, nch, f_obs) if kind == "fwd" else (cin // 128, cout // 64, d_obs)
         slot = SLOT if kind == "fwd" else d_slot  # objects per chunk; the taps after a prologue slot if 10
         real = na * nb
-        rows = []
-        for q in range(-(-real // 4) * 4):
-            if q >= real:
-                rows.append((None, 0))
-            elif kind == "fwd":
+        pairs = []  # (state chunk of tap 0 half 0, offset of object tap 0)
+        for q in range(real):
+            if kind == "fwd":
                 ob, ch = divmod(q, nch)
-                rows.append(((ob * nch + ch) * 72, ob * obs * OBJ + (ch * slot + slot - 9) * OBJ))
+                pairs.append(((ob * nch + ch) * 72, ob * obs * OBJ + (ch * slot + slot - 9) * OBJ))
             else:
                 chp, obp = divmod(q, na)  # dX object (ob', ch'): co slices 2 (ch' % 2) + {0, 1} of block ch' / 2
-                rows.append((((chp // 2) * nch + 2 * obp) * 72 + 4 * (chp % 2), obp * obs * OBJ + (chp * slot + slot - 9) * OBJ))
-        out[kind] = [rows[g:g + 4] for g in range(0, len(rows), 4)]
+                pairs.append((((chp // 2) * nch + 2 * obp) * 72 + 4 * (chp % 2), obp * obs * OBJ + (chp * slot + slot - 9) * OBJ))
+        hstep = 4 if kind == "fwd" else 72  # fwd: co slices 2h, 2h + 1 (chunks 4h ..); dx: input chunk + h
+        groups = []
+        if pack_steps(real)[1] < pack_steps(real)[0]:
+            for b, addr in pairs:
+                for i in range(3):
+                    rows = []
+                    for r in range(ROWS):
+                        if kind == "fwd":
+                            t = 4 * i + r
+                            rows.append((b + 8 * t, addr + t * OBJ) if t < 9 else (None, 0))
+                        else:
+                            tp = 4 * i + 3 - r
+                            rows.append((b + 8 * (8 - tp), addr + tp * OBJ) if tp < 9 else (None, 0))
+                    groups.append({"rows": rows, "nt": 1, "offs": [[hstep * h] for h in range(2)]})
+        else:
+            padded = pairs + [(None, 0)] * (-len(pairs) % 4)
+            offs = [[hstep * h + 8 * (t if kind == "fwd" else 8 - t) for t in range(9)] for h in range(2)]
+            for g in range(0, len(padded), 4):
+                groups.append({"rows": padded[g:g + 4], "nt": 9, "offs": offs})
+        out[kind] = groups
     out["F"], out["D"] = nob * f_obs * OBJ, (cin // 128) * d_obs * OBJ
     return out
 
@@ -127,7 +161,8 @@ def adam(S: In, P: In, O: Out, F: Out, D: Out, *, chunks: CompileTime[int] = 608
     rounds = chunks // CORES
     plan = pack_rows(cin, cout, f_obs, d_obs, d_slot)
     groups = {kind: [plan[kind][c::COLS] for c in range(COLS)] for kind in ("fwd", "dx")}  # per column
-    steps = {kind: 18 * max((len(g) for g in groups[kind]), default=0) for kind in groups}  # per column, at most
+    col_steps = {kind: [sum(2 * g["nt"] for g in groups[kind][c]) for c in range(COLS)] for kind in groups}
+    steps = {kind: max(col_steps[kind]) for kind in groups}  # per column, at most
     STAGE = COLS * max(steps.values(), default=0) * ROWS * OUT_OBJ  # staging elements after the scalars
 
     in_l2_ty = np.ndarray[(ROWS * IN_OBJ,), np.dtype[bfloat16]]
@@ -212,8 +247,8 @@ def adam(S: In, P: In, O: Out, F: Out, D: Out, *, chunks: CompileTime[int] = 608
         for i, buf in enumerate(bufs):  # rtps order: [col][row]
             col = i // ROWS
             buf[0] = rounds
-            buf[1] = 18 * len(groups["fwd"][col])
-            buf[2] = 18 * len(groups["dx"][col])
+            buf[1] = col_steps["fwd"][col]
+            buf[2] = col_steps["dx"][col]
 
     def affine(vals):
         if None in vals:
@@ -251,48 +286,50 @@ def adam(S: In, P: In, O: Out, F: Out, D: Out, *, chunks: CompileTime[int] = 608
             prev = tg
         rt.finish_task_group(prev)
 
-        # Pack stage, per kind and group: the staging drain (per column 18
-        # steps x 4 rows of Adam output objects, in order) first, then step
-        # (h, t) gives each row the 4 chunks of its pair's half h of tap t
-        # (+ 1 filler chunk); then the copy of each real row's 18 halves to
-        # its pair's objects.  dx steps run t' = 8 - t ascending, so staging
-        # holds every pair's halves in object order (no negative strides).
-        # A shim queue holds 4 tasks: per-row fills keep one step in flight.
+        # Pack stage, per kind and group: the staging drain (per column the
+        # group's 2 nt steps x 4 rows of Adam output objects, in order)
+        # first, then step (h, j) gives each row the 4 chunks of its half
+        # object (+ 1 filler chunk, pack_rows offs); then the copy of each
+        # real row's 2 nt halves to its objects.  dx steps run in object tap
+        # order, so staging holds every row's halves in object order (no
+        # negative strides).  A shim queue holds 4 tasks: per-row fills keep
+        # one step in flight.
         P0 = 2 * CHUNK  # P inside a chunk
         per_col = max(steps.values(), default=0)
 
-        def staging(col, gi):
-            return ROWS * IN_OBJ + (col * per_col + 18 * gi) * ROWS * OUT_OBJ
+        def staging(col, kind, gi):
+            before = sum(2 * g["nt"] for g in groups[kind][col][:gi])
+            return ROWS * IN_OBJ + (col * per_col + before) * ROWS * OUT_OBJ
 
         for kind, buf, n_buf in (("fwd", f, plan["F"]), ("dx", d, plan["D"])):
             for gi in range(max((len(g) for g in groups[kind]), default=0)):
                 cols = [col for col in range(COLS) if gi < len(groups[kind][col])]
-                aff = {col: affine([b for b, _ in groups[kind][col][gi]]) for col in cols}
+                aff = {col: affine([b for b, _ in groups[kind][col][gi]["rows"]]) for col in cols}
+                nt = groups[kind][cols[0]][gi]["nt"]  # one scheme per kind
                 tg_out = rt.task_group()
                 for col in cols:
                     rt.drain(o_l3[col].cons(), p, tap=TensorAccessPattern(
-                        (p_elems,), staging(col, gi), [1, 18, ROWS * OUT_OBJ // CHUNK, CHUNK],
+                        (p_elems,), staging(col, kind, gi), [1, 2 * nt, ROWS * OUT_OBJ // CHUNK, CHUNK],
                         [0, ROWS * OUT_OBJ, CHUNK, 1]), task_group=tg_out, wait=True, tile=Tile(col, 0))
                 one = any(not aff[col][0] for col in cols)  # per-row fills: one step in flight
                 prev = None
                 for h in range(2):
-                    # fwd: co slices 2h, 2h + 1 (chunks 4h ..); dx: input chunk + h (a pair: 72 chunks)
-                    hoff = 4 * h if kind == "fwd" else 72 * h
-                    for t in (range(9) if kind == "fwd" else range(8, -1, -1)):
+                    for j in range(nt):
                         if prev is not None and one:
                             rt.finish_task_group(prev)
                             prev = None
                         tg = rt.task_group()
                         for col in cols:
                             grp = groups[kind][col][gi]
+                            step_off = grp["offs"][h][j]
                             fa, fs = aff[col]
                             if fa:
                                 rt.fill(s_l3[col].prod(), s, tap=TensorAccessPattern(
-                                    (s_elems,), (grp[0][0] + hoff + 8 * t) * IN_OBJ + P0, [1, ROWS, 5, CHUNK],
+                                    (s_elems,), (grp["rows"][0][0] + step_off) * IN_OBJ + P0, [1, ROWS, 5, CHUNK],
                                     [0, fs * IN_OBJ, IN_OBJ, 1]), task_group=tg, wait=True, tile=Tile(col, 0))
                                 continue
-                            for b, _ in grp:
-                                off = 0 if b is None else (b + hoff + 8 * t) * IN_OBJ
+                            for b, _ in grp["rows"]:
+                                off = 0 if b is None else (b + step_off) * IN_OBJ
                                 rt.fill(s_l3[col].prod(), s, tap=TensorAccessPattern(
                                     (s_elems,), off + P0, [1, 1, 5, CHUNK], [0, 0, IN_OBJ, 1]),
                                     task_group=tg, wait=True, tile=Tile(col, 0))
@@ -301,20 +338,20 @@ def adam(S: In, P: In, O: Out, F: Out, D: Out, *, chunks: CompileTime[int] = 608
                         prev = tg
                 rt.finish_task_group(prev)
                 rt.finish_task_group(tg_out)
-                # The copy: staging [h][t][row][6144 B] (4608 used) -> half h
-                # of the pair's tap objects ([h][t][2][2304 B]: the inner run
+                # The copy: staging [h][j][row][6144 B] (4608 used) -> half h
+                # of the row's objects j ([h][j][2][2304 B]: the inner run
                 # must stay below 1024 words).
                 tg = rt.task_group()
                 for col in cols:
-                    for row, (b, addr) in enumerate(groups[kind][col][gi]):
+                    for row, (b, addr) in enumerate(groups[kind][col][gi]["rows"]):
                         if b is None:
                             continue
                         rt.fill(c_in[col], p, tap=TensorAccessPattern(
-                            (p_elems,), staging(col, gi) + row * OUT_OBJ, [2, 9, 2, HALF // 4],
-                            [9 * ROWS * OUT_OBJ, ROWS * OUT_OBJ, HALF // 4, 1]), task_group=tg, wait=False,
+                            (p_elems,), staging(col, kind, gi) + row * OUT_OBJ, [2, nt, 2, HALF // 4],
+                            [nt * ROWS * OUT_OBJ, ROWS * OUT_OBJ, HALF // 4, 1]), task_group=tg, wait=False,
                             tile=Tile(col, 0))
                         rt.drain(c_out[col], buf, tap=TensorAccessPattern(
-                            (n_buf,), addr, [2, 9, 2, HALF // 2], [HALF, OBJ, HALF // 2, 1]),
+                            (n_buf,), addr, [2, nt, 2, HALF // 2], [HALF, OBJ, HALF // 2, 1]),
                             task_group=tg, wait=True, tile=Tile(col, 0))
                 rt.finish_task_group(tg)
         tg = rt.task_group()
