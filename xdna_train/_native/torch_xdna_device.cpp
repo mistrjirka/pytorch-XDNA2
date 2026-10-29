@@ -4631,6 +4631,227 @@ std::unique_ptr<XdnaConv3x3wDwRuntime>& conv3x3w_dw_runtime_slot() {
   return *slot;
 }
 
+// ---- Optimizer engine (plan step 5; xdna_train/_designs/adam.py) ----
+// A 3x3 conv weight [cout][cin][3][3] (cin, cout multiples of 128) keeps its
+// optimizer state on the NPU: S = chunks of 1024 values [G fp32 | P | M | V
+// bf16] in adam.py's order, F / D its forward / dX weight objects (written by
+// the engine's pack stage).  The engine runs at the optimizer's
+// _fused_adam_ / _fused_adamw_ for these parameters; the others take the
+// CPU fallback.
+// TODO(d2-d4): the gradient is still converted into G and P, M, V back into
+// the tensors on the host each step (correct, not yet cheaper): next the dW
+// writes G (conv3x3w_dw --g-state), the chains read F / D, the tensors'
+// host views become lazy.
+struct XdnaAdamRuntime {
+  IronStreamBuilder builder;
+  std::mutex mutex;
+  ShimKernel* kernel = nullptr;
+  std::map<std::string, std::pair<ShimBo*, size_t>> streams;  // instr, words
+};
+std::unique_ptr<XdnaAdamRuntime>& adam_runtime_slot() {
+  static auto* slot = new std::unique_ptr<XdnaAdamRuntime>();
+  return *slot;
+}
+std::atomic<uint64_t> g_npu_adam_params{0};  // parameters stepped on the NPU
+
+namespace adam_engine {
+// adam.py's constants.
+constexpr int64_t kChunk = 1024, kInObj = 5 * kChunk, kOutObj = 3 * kChunk, kCores = 32, kRows = 4, kCols = 8;
+constexpr int64_t kSlot = 10, kObj = 9216;
+
+int64_t state_chunks(int64_t cin, int64_t cout) {  // adam.state_chunks
+  const int64_t real = cout / 128 * cin / 64 * 72;
+  return (real + 1 + kCores - 1) / kCores * kCores;
+}
+int64_t p_elems(int64_t cin, int64_t cout) {  // adam.py P: the scalars' copies + staging
+  auto cd = [](int64_t a, int64_t b) { return (a + b - 1) / b; };
+  const int64_t gf = cd(cout / 128 * (cin / 64), 4), gd = cd(cin / 128 * (cout / 64), 4);
+  const int64_t per_col = 18 * std::max(cd(gf, kCols), cd(gd, kCols));
+  return kRows * kInObj + kCols * per_col * kRows * kOutObj;
+}
+
+struct Param {
+  int64_t cin = 0, cout = 0, chunks = 0, f_obs = 0, d_obs = 0;
+  std::shared_ptr<Conv3x3wPacked> s, p, f, d;
+  std::string key, args;
+};
+std::unordered_map<const c10::StorageImpl*, Param>& params() {
+  static auto* m = new std::unordered_map<const c10::StorageImpl*, Param>();  // process lifetime
+  return *m;
+}
+
+// A buffer the parameter owns (not the replay arena's: it lives across steps).
+std::shared_ptr<Conv3x3wPacked> own_buffer(size_t bytes) {
+  auto b = acquire_packed_fresh(bytes);
+  std::memset(b->ptr, 0, b->bytes);
+  return b;
+}
+
+// State element offsets (uint16 units) of value (co, ci, t): chunk ((ob nch
+// + ch) 9 + t) 8 + 2 rowc + half, inside [cib][cob][a][e].
+template <class F>
+void for_each_value(const Param& q, F f) {
+  const int64_t nch = q.cin / 64, real = q.cout / 128 * nch * 72;
+#pragma omp parallel for schedule(static)
+  for (int64_t c = 0; c < real; ++c) {
+    const int64_t half = c % 2, rowc = c / 2 % 4, t = c / 8 % 9, pair = c / 72;
+    const int64_t ch = pair % nch, ob = pair / nch;
+    for (int64_t j = 0; j < kChunk; ++j) {
+      const int64_t cib = j / 256, cob = j / 64 % 4, a = j / 8 % 8, e = j % 8;
+      const int64_t co = 128 * ob + 32 * rowc + 8 * cob + e, ci = 64 * ch + 32 * half + 8 * cib + a;
+      f(c * kInObj, j, (co * q.cin + ci) * 9 + t);
+    }
+  }
+}
+
+bool eligible(const at::Tensor& p, const at::Tensor& g, const at::Tensor& m, const at::Tensor& v) {
+  auto ok = [&](const at::Tensor& t) {
+    return t.defined() && t.device().type() == kXdnaType && t.scalar_type() == at::ScalarType::BFloat16 &&
+           t.is_contiguous() && t.sizes() == p.sizes() && t.storage_offset() == 0;
+  };
+  return ok(p) && ok(g) && ok(m) && ok(v) && p.dim() == 4 && p.size(2) == 3 && p.size(3) == 3 &&
+         p.size(0) % 128 == 0 && p.size(1) % 128 == 0 && !p.is_neg() && !g.is_neg();
+}
+
+Param& state_of(const at::Tensor& p) {
+  auto& q = params()[p.storage().unsafeGetStorageImpl()];
+  if (!q.s) {
+    q.cout = p.size(0);
+    q.cin = p.size(1);
+    q.chunks = state_chunks(q.cin, q.cout);
+    // TODO(d3): the chain stages' B layouts (stats / bias / identity /
+    // epilogue objects after the taps); slack for them until then.
+    q.f_obs = kSlot * q.cin / 64 + 2;
+    q.d_obs = kSlot * q.cout / 64 + 6;
+    q.s = own_buffer(static_cast<size_t>(q.chunks * kInObj * 2));
+    q.p = own_buffer(static_cast<size_t>(p_elems(q.cin, q.cout) * 2));
+    q.f = own_buffer(static_cast<size_t>(q.cout / 128 * q.f_obs * kObj));
+    q.d = own_buffer(static_cast<size_t>(q.cin / 128 * q.d_obs * kObj));
+    const auto n = [](int64_t v) { return std::to_string(v); };
+    q.key = "n" + n(q.chunks) + "_i" + n(q.cin) + "_o" + n(q.cout) + "_f" + n(q.f_obs) + "_d" + n(q.d_obs);
+    q.args = "--chunks " + n(q.chunks) + " --cin " + n(q.cin) + " --cout " + n(q.cout) + " --f-obs " + n(q.f_obs) +
+             " --d-obs " + n(q.d_obs);
+  }
+  return q;
+}
+
+// The stream and the program, or null (queues a missing build; until it
+// exists the parameter takes the CPU fallback).
+std::pair<ShimBo*, size_t> stream(XdnaAdamRuntime& rt, const Param& q) {
+  if (!rt.builder.ready(q.key, q.args)) return {nullptr, 0};
+  std::lock_guard<std::mutex> lock(rt.mutex);
+  if (!rt.kernel) {
+    const auto xclbin = std::filesystem::path(rt.builder.dir) / rt.builder.xclbin;
+    rt.kernel = shim_kernel_load(xdna_device(), xclbin.c_str(), nullptr, QOS_PRIORITY_NONE);
+    TORCH_CHECK(rt.kernel, "failed to load adam.xclbin: ", shim_last_error());
+  }
+  auto it = rt.streams.find(q.key);
+  if (it == rt.streams.end()) {
+    auto blob = XdnaGemmRuntime::read_file(rt.builder.path(q.key).string());
+    auto* instr = shim_bo_alloc(xdna_device(), rt.kernel, blob.size(), 1, shim_kernel_group_id(rt.kernel, 1));
+    TORCH_CHECK(instr && shim_bo_write(instr, blob.data(), blob.size(), 0) == 0 && shim_bo_sync_to_device(instr) == 0,
+                "failed to upload the adam stream: ", shim_last_error());
+    it = rt.streams.emplace(q.key, std::make_pair(instr, blob.size() / 4)).first;
+  }
+  return it->second;
+}
+
+// One step of parameter i on the NPU (torch's fused Adam semantics, adam.py).
+void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const at::Tensor& param, const at::Tensor& grad,
+          const at::Tensor& m, const at::Tensor& v, double lr, double b1, double b2, double wd, double eps, double t,
+          bool adamw) {
+  ScopedMappedCpu phase("npu_adam.step");
+  auto host = [](const at::Tensor& x) {
+    ensure_host_current(x);
+    return static_cast<uint16_t*>(cpu_alias(x).data_ptr());
+  };
+  uint16_t *pp = host(param), *gp = host(grad), *mp = host(m), *vp = host(v);
+  auto* st = static_cast<uint16_t*>(q.s->ptr);
+  {
+    ScopedMappedCpu pack("npu_adam.host_pack");  // TODO(d2, d4)
+    for_each_value(q, [&](int64_t base, int64_t j, int64_t w) {
+      st[base + 2 * j] = 0;  // G fp32 = the bf16 gradient, exact
+      st[base + 2 * j + 1] = gp[w];
+      st[base + 2 * kChunk + j] = pp[w];
+      st[base + 3 * kChunk + j] = mp[w];
+      st[base + 4 * kChunk + j] = vp[w];
+    });
+  }
+  const float prm[8] = {float(-lr / (1 - std::pow(b1, t))), float(1 / std::sqrt(1 - std::pow(b2, t))), float(eps),
+                        float(1 - b1), float(b2), float(1 - b2), float(adamw ? 0.0 : wd), float(adamw ? 1 - lr * wd : 1.0)};
+  for (int64_t r = 0; r < kRows; ++r) std::memcpy(static_cast<uint16_t*>(q.p->ptr) + r * kInObj, prm, sizeof prm);
+  TORCH_CHECK(shim_bo_sync_to_device(q.s->bo) == 0 && shim_bo_sync_to_device(q.p->sub(0, kRows * kInObj * 2)) == 0,
+              "failed to sync the adam state: ", shim_last_error());
+  {
+    ScopedMappedCpu run("npu_adam.run");
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    ShimBo* data[5] = {q.s->bo, q.p->bo, q.s->bo, q.f->bo, q.d->bo};
+    TORCH_CHECK(shim_run_kernel(rt.kernel, 3, instr.first, instr.second, data, 5) == 0, "adam dispatch failed: ",
+                shim_last_error());
+    TORCH_CHECK(shim_bo_sync_from_device(q.s->bo) == 0, "failed to sync the adam state: ", shim_last_error());
+  }
+  {
+    ScopedMappedCpu unpack("npu_adam.host_unpack");  // TODO(d4)
+    for_each_value(q, [&](int64_t base, int64_t j, int64_t w) {
+      pp[w] = st[base + 2 * kChunk + j];
+      mp[w] = st[base + 3 * kChunk + j];
+      vp[w] = st[base + 4 * kChunk + j];
+    });
+  }
+  for (const auto* x : {&param, &m, &v}) mark_host_dirty(*x);
+  g_npu_adam_params.fetch_add(1, std::memory_order_relaxed);
+}
+
+// _fused_adam_ / _fused_adamw_ (float lr): the eligible parameters on the NPU,
+// removed from the stack's lists; true when none is left for the fallback
+// (the stack then holds no arguments).
+bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
+  const auto& name = op.schema().name();
+  const bool adamw = name == "aten::_fused_adamw_";
+  if ((name != "aten::_fused_adam_" && !adamw) || !op.schema().overload_name().empty()) return false;
+  auto& slot = adam_runtime_slot();
+  if (!slot || g_npu_mode.load(std::memory_order_relaxed) < 2) return false;
+  const size_t n_args = op.schema().arguments().size(), base = stack->size() - n_args;
+  auto arg = [&](size_t i) -> c10::IValue& { return (*stack)[base + i]; };
+  // self, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, state_steps, lr,
+  // beta1, beta2, weight_decay, eps, amsgrad, maximize, grad_scale, found_inf
+  if (arg(11).toBool() || arg(12).toBool() || !arg(13).isNone() || !arg(14).isNone()) return false;
+  const double lr = arg(6).toDouble(), b1 = arg(7).toDouble(), b2 = arg(8).toDouble(), wd = arg(9).toDouble(),
+               eps = arg(10).toDouble();
+  auto ps = arg(0).toTensorVector(), gs = arg(1).toTensorVector(), ms = arg(2).toTensorVector(),
+       vs = arg(3).toTensorVector(), ss = arg(5).toTensorVector();
+  std::vector<bool> done(ps.size(), false);
+  size_t left = 0;
+  for (size_t i = 0; i < ps.size(); ++i) {
+    if (eligible(ps[i], gs[i], ms[i], vs[i])) {
+      auto& q = state_of(ps[i]);
+      auto instr = stream(*slot, q);
+      if (instr.first) {
+        ensure_host_current(ss[i]);
+        const double t = cpu_alias(ss[i]).item<double>();
+        step(*slot, q, instr, ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw);
+        done[i] = true;
+        continue;
+      }
+    }
+    ++left;
+  }
+  if (left == ps.size()) return false;
+  if (!left) {
+    torch::jit::drop(*stack, n_args);
+    return true;
+  }
+  for (size_t a : {0, 1, 2, 3, 5}) {
+    auto all = arg(a).toTensorVector();
+    std::vector<at::Tensor> rest;
+    for (size_t i = 0; i < all.size(); ++i)
+      if (!done[i]) rest.push_back(all[i]);
+    arg(a) = c10::IValue(rest);
+  }
+  return false;
+}
+}  // namespace adam_engine
+
 
 bool conv3x3w_dw_wants(int64_t batch, int64_t cin, int64_t cout, int64_t h, int64_t w) {
   auto& rt = conv3x3w_dw_runtime_slot();
@@ -14919,6 +15140,7 @@ void xdna_cpu_fallback_run(
     const c10::OperatorHandle& op,
     torch::jit::Stack* stack) {
   sync_host_threads();
+  if (adam_engine::run_fused(op, stack)) return;
   // Name the op for record_lazy_write while it runs.
   std::string phase_name;
   const char* prev_phase = g_mapped_phase;
@@ -15049,6 +15271,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       },
       py::arg("dir"), py::arg("build_cmd"), py::arg("min_macs") = 0,
       py::arg("sync_build") = false);
+  m.def(
+      "configure_adam",
+      [](const std::string& dir, const std::string& build_cmd, int64_t, bool sync_build) {
+        auto runtime = std::make_unique<XdnaAdamRuntime>();
+        runtime->builder.dir = dir;
+        runtime->builder.cmd = build_cmd;
+        runtime->builder.xclbin = "adam.xclbin";
+        runtime->builder.sync = sync_build;
+        adam_runtime_slot() = std::move(runtime);
+      },
+      py::arg("dir"), py::arg("build_cmd"), py::arg("min_macs") = 0, py::arg("sync_build") = false);
   m.def(
       "configure_conv3x3w_dw",
       [](const std::string& dir,
@@ -15428,6 +15661,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_chain_stages"] = pybind11::int_(g_chain_stages.load());
     out["lazy_graph_backward_chains"] = pybind11::int_(g_chain_bwd_runs.load());
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());
+    out["npu_adam_params"] = pybind11::int_(g_npu_adam_params.load());
     out["lazy_graph_dropped"] = pybind11::int_(g_lg_dropped.load());
     out["lazy_graph_flushes"] = pybind11::int_(g_lg_flushes.load());
     out["lazy_graph_eager"] = pybind11::int_(g_lg_eager.load());

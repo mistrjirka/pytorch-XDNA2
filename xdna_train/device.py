@@ -286,6 +286,9 @@ def register_xdna_device() -> None:
         # with its dW on the NPU (docs/fusion-analysis.md stage 6).
         if os.environ.get("XDNA_CONV3X3W_DW", "1") == "1":
             _configure_iron_family("conv3x3w_dw", _C.configure_conv3x3w_dw, 2_000_000_000)
+        # The optimizer engine (plan step 5): Adam / AdamW of eligible 3x3
+        # conv weights with their state on the NPU.
+        _configure_iron_family("adam", _C.configure_adam, 0)
 
     # Full-frame (B4, 584x564) families.  Each has a kill switch for A/B runs and
     # an artifact-directory override.  Weights stay resident in the "fast" q4

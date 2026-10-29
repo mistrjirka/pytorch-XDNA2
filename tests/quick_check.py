@@ -100,7 +100,16 @@ def script(name):
     return r.returncode == 0
 
 
-ok = training_matches_cpu()
+if "--train" in sys.argv:  # part 1, in its own process
+    sys.exit(0 if training_matches_cpu() else 1)
+# Part 1 runs in a child too: a process holding NPU hardware contexts (one per
+# program: convs, dW, optimizer) while the scripts' processes need theirs
+# runs the firmware out of contexts ("create context failed").
+r = subprocess.run([sys.executable, __file__, "--train"], capture_output=True, text=True)
+print((r.stdout.strip().splitlines() or ["training vs CPU: (no output)"])[-1])
+if r.returncode != 0:
+    print(r.stdout[-2000:], r.stderr[-2000:], sep="\n")
+ok = r.returncode == 0
 for name in ("run_view_safety.py", "run_gemm_safety.py", "run_tensor_semantics.py",
              "run_deferred_dw.py", "run_import_scope.py", "run_cpu_islands.py",
              "run_conv3x3w_pack.py", "run_coherency_lifetime.py", "run_conv_rows_views.py",

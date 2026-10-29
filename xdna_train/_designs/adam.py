@@ -32,9 +32,11 @@ taps x 2 halves), a column's 4 rows 4 consecutive pairs (pairs padded to a
 multiple of 4: padded rows read chunk 0 and are not copied).
 Scope: cin, cout multiples of 128.
 
-Every stream runs both stages: the shim DMA channels a stream's compile
-assigns follow the FIFOs its runtime uses, and all streams share one xclbin
-(a stream without the copy FIFO hung on a pack stream's xclbin).
+Every stream uses every FIFO of every column: the shim DMA channels a
+stream's compile assigns follow the FIFOs its runtime uses, and all streams
+share one xclbin (a stream packing in columns its xclbin's stream left
+idle hung: ERT timeout).  So each stream ends with a copy of the scalars'
+first object onto itself in every column (the same bytes).
 
 Build: python adam.py --out DIR --chunks N --cin I --cout O --f-obs F --d-obs D
 (writes DIR/adam.xclbin + DIR/<key>.bin)
@@ -311,6 +313,13 @@ def adam(S: In, P: In, O: Out, F: Out, D: Out, *, chunks: CompileTime[int] = 608
                             (n_buf,), addr, [2, 9, 2, HALF // 2], [HALF, OBJ, HALF // 2, 1]),
                             task_group=tg, wait=True, tile=Tile(col, 0))
                 rt.finish_task_group(tg)
+        tg = rt.task_group()
+        for col in range(COLS):  # every column's copy FIFO (see the docstring)
+            rt.fill(c_in[col], p, tap=TensorAccessPattern((p_elems,), 0, [1, 1, 2, HALF // 4], [0, 0, HALF // 4, 1]),
+                    task_group=tg, wait=False, tile=Tile(col, 0))
+            rt.drain(c_out[col], p, tap=TensorAccessPattern((p_elems,), 0, [1, 1, 2, HALF // 4], [0, 0, HALF // 4, 1]),
+                     task_group=tg, wait=True, tile=Tile(col, 0))
+        rt.finish_task_group(tg)
 
     return Program(iron.get_current_device(), rt).resolve_program()
 
