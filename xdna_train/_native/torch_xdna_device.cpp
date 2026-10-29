@@ -2847,6 +2847,13 @@ constexpr int kStride2Phases[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
 const std::vector<std::pair<int, int>> kStride2Taps[4] = {
     {{1, 1}}, {{1, 0}, {1, 1}}, {{0, 1}, {1, 1}}, {{0, 0}, {0, 1}, {1, 0}, {1, 1}}};
 constexpr int kStride2Kernel[2][2] = {{-1, 1}, {0, 2}};
+// A 4x4 stride-2 pad-1 conv's phases (conv3x3w.TAPS4 classes 1-4): phase
+// (a, b) meets half-grid rows {1, 2} when a is 0, else {0, 1} (kernel row
+// 2 ty - 1 + a), columns alike.
+const std::vector<std::pair<int, int>> kStride2Taps4[4] = {{{1, 1}, {1, 2}, {2, 1}, {2, 2}},
+                                                           {{1, 0}, {1, 1}, {2, 0}, {2, 1}},
+                                                           {{0, 1}, {0, 2}, {1, 1}, {1, 2}},
+                                                           {{0, 0}, {0, 1}, {1, 0}, {1, 1}}};
 
 struct Conv3x3wPlan {
   int64_t batch = 0, cin = 0, cout = 0, h = 0, w = 0;  // the real tensor
@@ -9492,24 +9499,23 @@ std::string im2col_grid(const Node& n) {
          std::to_string((x.sizes[3] + 2 * pd[1] - k) / s[1] + 1);
 }
 
-// Why the conv3x3w stages do not take forward conv n ("" when they do).
-std::string conv_reason(const Node& n) {
+// Why the conv3x3w stages do not take forward conv n natively, without
+// the im2col ("" when they do).
+std::string native_conv_reason(const Node& n) {
   const auto *x = T(n, 0), *w = T(n, 1);
   if (!x || !w || x->dtype != "BFloat16") return "conv: not bf16";
-  if (im2col_node(n)) return "";
-  // 3x3 (pad 1) or 1x1 (pad 0: the centre tap, tap class 1).
+  // 3x3 (pad 1), 1x1 (pad 0: the centre tap, tap class 1), or 4x4 stride 2
+  // pad 1 (conv3x3w --kernel 4: its phases' 2x2 taps).
   const bool k1 = w->sizes.size() == 4 && w->sizes[2] == 1 && w->sizes[3] == 1;
-  if (w->sizes.size() != 4 || ((w->sizes[2] != 3 || w->sizes[3] != 3) && !k1)) {
+  const bool k4 = w->sizes.size() == 4 && w->sizes[2] == 4 && w->sizes[3] == 4 && ints_are(n.args[3], 2);
+  if (w->sizes.size() != 4 || ((w->sizes[2] != 3 || w->sizes[3] != 3) && !k1 && !k4)) {
     return "conv: kernel " + (w->sizes.size() == 4 ? std::to_string(w->sizes[2]) + "x" + std::to_string(w->sizes[3]) : "?");
   }
-  // Stride 2 (3x3, pad 1): its input's 2x2 phases from a phase run before
-  // the submission (conv3x3w --phase), so even sizes and no bias.
-  // TODO(step 5): bias on a stride-2 conv.
+  // Stride 2: its input's 2x2 phases from a phase run before the submission
+  // (conv3x3w --phase), so even sizes.
   const bool s2 = ints_are(n.args[3], 2);
   if (!ints_are(n.args[3], 1) && !s2) return "conv: stride";
-  if (s2 && (x->sizes.size() != 4 || x->sizes[2] % 2 || x->sizes[3] % 2 || n.args[2].kind != Value::None)) {
-    return "conv: stride 2 with odd sizes or bias";
-  }
+  if (s2 && (x->sizes.size() != 4 || x->sizes[2] % 2 || x->sizes[3] % 2)) return "conv: stride 2 with odd sizes";
   if (!ints_are(n.args[4], k1 ? 0 : 1) || !ints_are(n.args[5], 1) || num(n.args[6]) != 0 || num(n.args[8]) != 1) {
     return "conv: padding/dilation/transposed/groups";
   }
@@ -9521,6 +9527,12 @@ std::string conv_reason(const Node& n) {
   if (s2 && x->sizes[3] > 64) return "conv: stride 2 on width " + std::to_string(x->sizes[3]);
   if (!whole(x)) return "conv: input not a whole NPU tensor";
   return "";
+}
+// Why the stages do not take forward conv n ("" when they do: natively, or
+// as the 1x1 conv of its im2col).
+std::string conv_reason(const Node& n) {
+  auto why = native_conv_reason(n);
+  return why.empty() || im2col_node(n) ? "" : why;
 }
 bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2); }
 // A 3x3 stride-2 conv backward whose dX the chain computes (FromDx2: 4 phase
@@ -9930,8 +9942,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         st.kind = Kind::Conv;
         // A stride-2 conv runs in its output grid's submission; its input is
         // read (by the phase run) from outside it.  An im2col conv reads its
-        // input from the host (im2col_operands).
-        st.im2col = im2col_node(n);
+        // input from the host (im2col_operands): an outside input (the image:
+        // far fewer channels than the native taps read), or a kernel the
+        // native taps do not have.
+        st.im2col = im2col_node(n) && (from(i, T(n, 0)) < 0 || !native_conv_reason(n).empty());
         const bool s2 = stride2(n) && !st.im2col;
         st.src = s2 ? -1 : from(i, T(n, 0));
         if (st.im2col && st.src >= 0) why = "conv: KxK of a stage's output";  // TODO: an NPU im2col (phase-run style)
@@ -11055,9 +11069,11 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   // k1: a 1x1 conv (the centre tap: tap class 1, one tap per chunk; with
   // stride 2 it reads phase (0, 0) of the phase run's rows).
   // pool: a 2x2 max pool, its input (the full grid) read by a pool run.
-  std::vector<bool> s2(n_st, false), k1(n_st, false), pool(n_st, false);
+  // k4: a 4x4 stride-2 conv (s2 too; conv3x3w --kernel 4, TAPS4).
+  std::vector<bool> s2(n_st, false), k1(n_st, false), k4(n_st, false), pool(n_st, false);
   for (size_t k = 0; k < n_st; ++k) {
     pool[k] = S[k].kind == ChainStage::Pool;
+    k4[k] = S[k].kind == ChainStage::Conv && !ic[k] && conv_w(k)->size(2) == 4;
     s2[k] = S[k].kind == ChainStage::Conv && !ic[k] && ints_are(node(k).inputs[3], 2);
     k1[k] = S[k].kind == ChainStage::Conv && conv_w(k)->size(2) == 1;
   }
@@ -11284,18 +11300,28 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     const bool nr = Grid::narrow(cout[k]);
     if (s2[k]) {
       // The 4 phases of the input as one direct-rows input of 4 cin channels,
-      // phase p's chunks in tap class p + 1 (conv3x3w.TAPS).
+      // phase p's chunks in tap class p + 1 (conv3x3w.TAPS; a 4x4 TAPS4).
       // A 1x1 reads only phase (0, 0): the first cin / 64 chunks, class 1.
-      const auto c4 = k1[k] ? ch : std::to_string(4 * cin[k] / 64), i4 = std::to_string(4 * cin[k]);
-      const std::string cls = k1[k] ? "0," + ch + ",0,0,0" : "0," + ch + "," + ch + "," + ch + "," + ch;
+      // A bias: one more class-1 chunk (phase (0, 0) holds the centre tap)
+      // reading ones (ones_rows), so the input is 2-3 sources: phase (0, 0)'s
+      // chunks, the ones, the other phases' chunks (s2_targets).
+      const int64_t n = cin[k] / 64, nb = bias[k] ? 1 : 0;
+      const auto c4 = std::to_string((k1[k] ? n : 4 * n) + nb), i4 = std::to_string(4 * cin[k]), nn = std::to_string(n);
+      const std::string rest = k1[k] ? ",0,0,0" : "," + ch + "," + ch + "," + ch;
+      const std::string cls = "0," + std::to_string(n + nb) + rest;
       std::string key_cls = cls;
       for (auto& x : key_cls) x = x == ',' ? '-' : x;
+      std::string in = "_c" + c4 + "_i" + i4, in_args = " --chunks " + c4 + " --in-cin " + i4;
+      if (bias[k]) {
+        in = "_c" + c4 + "_s" + nn + "x" + i4 + "-1x64" + (k1[k] ? "" : "-" + std::to_string(3 * n) + "x" + i4);
+        in_args = " --chunks " + c4 + " --srcs " + nn + ":" + i4 + ",1:64" + (k1[k] ? "" : "," + std::to_string(3 * n) + ":" + i4);
+      }
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
         sk[k].push_back(stream.size());
         stream.emplace_back(
-            g.tag(cout[k]) + "_c" + c4 + "_i" + i4 + "_t" + key_cls + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
-            g.geo(cout[k]) + " --chunks " + c4 + " --in-cin " + i4 + " --classes " + cls + (nr ? " --narrow 1" : "") +
-                (stats[k] ? " --stats 1" : ""));
+            g.tag(cout[k]) + in + "_t" + key_cls + (nr ? "_n" : "") + (stats[k] ? "_b" : "") + (k4[k] ? "_f4" : ""),
+            g.geo(cout[k]) + in_args + " --classes " + cls + (nr ? " --narrow 1" : "") + (stats[k] ? " --stats 1" : "") +
+                (k4[k] ? " --kernel 4" : ""));
       }
     } else if (S[k].kind == ChainStage::Conv && !parts[k].empty()) {
       // A cat / upsample input: its merges, then the conv over every part's
@@ -11587,20 +11613,53 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         if (s2[k]) {
           // B: K in tap-class order (phase, its chunks, its taps; as the
           // per-op stride-2 conv packs it), then the stats geometry object.
+          // A 4x4 packs from its phase weight wq (3x3 taps of 4 phase blocks
+          // of cin channels: phase (a, b)'s tap (ty, tx) is kernel index
+          // (2 ty - 1 + a, 2 tx - 1 + b), conv3x3w.TAPS4).  A bias chunk
+          // after phase (0, 0)'s chunks: the bias at the centre tap, zero at
+          // the class's other taps.
+          const auto& taps = k4[k] ? kStride2Taps4 : kStride2Taps;
+          at::Tensor wq;
+          if (k4[k]) {
+            wq = at::zeros({w.size(0), 4 * cin[k], 3, 3}, w.options());
+            for (int ph = 0; ph < 4; ++ph) {
+              const int a = kStride2Phases[ph][0], bq = kStride2Phases[ph][1];
+              for (const auto& [ty, tx] : taps[ph])
+                wq.narrow(1, ph * cin[k], cin_r[k]).select(3, tx).select(2, ty).copy_(w.select(3, 2 * tx - 1 + bq).select(2, 2 * ty - 1 + a));
+            }
+          }
           std::vector<int> c0, tap;
           for (int ph = 0; ph < 4; ++ph) {
             const int a = kStride2Phases[ph][0], bq = kStride2Phases[ph][1];
             for (int64_t ch = 0; ch < chunks; ++ch)
-              for (const auto& [ty, tx] : kStride2Taps[ph]) {
-                c0.push_back(int(ch * R::kKStep));
-                tap.push_back(kStride2Kernel[a][ty] * 3 + kStride2Kernel[bq][tx]);
+              for (const auto& [ty, tx] : taps[ph]) {
+                c0.push_back(int(k4[k] ? ph * cin[k] + ch * R::kKStep : ch * R::kKStep));
+                tap.push_back(k4[k] ? ty * 3 + tx : kStride2Kernel[a][ty] * 3 + kStride2Kernel[bq][tx]);
               }
           }
-          auto bb = acquire_packed((c0.size() + (stats[k] ? 1 : 0)) * kObj);
+          std::vector<uint8_t> wk(c0.size() * kObj);
+          xdna_conv3x3w_pack_weights_plan_bfp16(k4[k] ? static_cast<const uint16_t*>(wq.const_data_ptr()) : wptr, wk.data(),
+                                                int(cout_r[k]), int(k4[k] ? 4 * cin[k] : cin_r[k]), int(c0.size()), c0.data(),
+                                                tap.data(), int(ob));
+          const size_t nbias = bias[k] ? taps[0].size() : 0, ph0 = size_t(chunks) * taps[0].size();
+          auto bb = acquire_packed((c0.size() + nbias + (stats[k] ? 1 : 0)) * kObj);
           auto* b = static_cast<uint8_t*>(bb->ptr);
-          xdna_conv3x3w_pack_weights_plan_bfp16(wptr, b, int(cout_r[k]), int(cin_r[k]), int(c0.size()), c0.data(), tap.data(),
-                                                int(ob));
-          if (stats[k]) object(b + c0.size() * kObj, Src{}, 0, cin[k]);
+          std::memcpy(b, wk.data(), ph0 * kObj);
+          if (bias[k]) {
+            ensure_host_current(*bias[k]);
+            const auto bv = cpu_alias(*bias[k]).contiguous();
+            const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
+            std::vector<uint16_t> wb(static_cast<size_t>(cout_r[k] * 64 * 9), 0);
+            for (int64_t o = 0; o < cout_r[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
+            std::vector<uint8_t> packed(9 * kObj);
+            xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout_r[k]), 64, 1, int(ob));
+            for (size_t j = 0; j < nbias; ++j) {
+              const bool centre = taps[0][j] == std::pair<int, int>{1, 1};
+              std::memcpy(b + (ph0 + j) * kObj, packed.data() + (centre ? 4 : 0) * kObj, kObj);
+            }
+          }
+          std::memcpy(b + (ph0 + nbias) * kObj, wk.data() + ph0 * kObj, (c0.size() - ph0) * kObj);
+          if (stats[k]) object(b + (c0.size() + nbias) * kObj, Src{}, 0, cin[k]);
           bbuf[k].push_back(bb);
           sync(bb);
           continue;
@@ -11680,7 +11739,15 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   for (size_t k = 0; k < n_st; ++k) {
     for (size_t ob = 0; ob < sk[k].size(); ++ob) {
       auto& t = targets[sk[k][ob]];
-      if (S[k].kind == ChainStage::Conv) {
+      if (S[k].kind == ChainStage::Conv && s2[k] && bias[k]) {
+        // The stream key's sources: phase (0, 0)'s chunks, the ones, the rest.
+        const auto& ph = src[k][0].at[0];
+        t[0] = {ph, {ones_rows(g)->bo, 0}};
+        if (!k1[k]) t[0].push_back({ph.bo, ph.off + static_cast<uint64_t>(cin[k] * 2)});
+        t[1] = {{bbuf[k][ob]->bo, 0}};
+        t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
+        if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
+      } else if (S[k].kind == ChainStage::Conv) {
         t[0] = src[k][0].at;
         for (const auto& pt : parts[k]) t[0].insert(t[0].end(), pt.src.at.begin(), pt.src.at.end());
         if (bias[k]) t[0].push_back({ones_rows(g)->bo, 0});

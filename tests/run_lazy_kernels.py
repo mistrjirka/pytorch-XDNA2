@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Plan step 4: convs of other kernel sizes in the chains.  A KxK conv of an
 outside input with few channels (a 7x7 / 9x9 stem) is a 1x1 conv of its
-im2col at the output grid (host rows, as any outside input).  Checked as
+im2col at the output grid (host rows, as any outside input).  A 4x4
+stride-2 pad-1 conv reads its input's phase rows (a phase run) with the 4x4
+tap table (conv3x3w --kernel 4); a stride-2 bias is a chunk of ones.  Checked as
 tests/run_lazy_chain.py: the chains ran, and every result is as close to FP32
 as the graph-off path.
 
@@ -55,7 +57,43 @@ class Style(nn.Module):
         return self.conv1(act(self.bn(self.stem(x))))
 
 
-NETS = {"resnet": (Resnet, (8, 3, 32, 32)), "style": (Style, (8, 3, 16, 16))}
+class Enc(nn.Module):
+    """conv_autoencoder's encoder: 4x4 stride-2 pad-1 convs with bias (the
+    first one of the image: an im2col stem), LeakyReLU, then a 3x3 head."""
+
+    def __init__(self):
+        super().__init__()
+        self.c1, self.c2, self.c3 = nn.Conv2d(3, 32, 4, 2, 1), nn.Conv2d(32, 64, 4, 2, 1), nn.Conv2d(64, 128, 4, 2, 1)
+        self.head = cv(128, 128)
+
+    def forward(self, x):
+        return self.head(act(self.c3(act(self.c2(act(self.c1(x)))))))
+
+
+NETS = {"resnet": (Resnet, (8, 3, 32, 32)), "style": (Style, (8, 3, 16, 16)), "enc": (Enc, (8, 3, 64, 64))}
+# The output's tolerance over graph off: graph off runs the 4x4 convs on the
+# CPU (bf16 only), the chain on the NPU (bfp16 inputs, ~1 % per conv), so
+# enc's output is checked with more room, and each of its convs against FP32
+# from its own chain input (stage_check).
+Y_TOL = {"resnet": 0.005, "style": 0.005, "enc": 0.015}
+
+
+def stage_check(name):
+    """Every conv of enc against FP32 from its own (chain) input."""
+    torch.manual_seed(0)
+    net = NETS[name][0]().bfloat16()
+    x = torch.randn(*NETS[name][1]).bfloat16()
+    nd, xd = net.to("xdna"), x.to("xdna")
+    convs = [nd.c1, nd.c2, nd.c3]
+    for step in range(STEPS):
+        e = [xd]
+        for m in convs:
+            e.append(act(m(e[-1])))
+        e[-1].float().square().mean().item()
+    for i, m in enumerate(convs):
+        ref = act(F.conv2d(e[i].cpu().float(), m.weight.cpu().float(), m.bias.cpu().float(), 2, 1))
+        err = rel(e[i + 1].cpu(), ref)
+        check(f"{name}: c{i + 1} vs fp32 from its own input", err < 0.02, f"{100 * err:.2f}%")
 
 
 def train(name, dev="xdna", dtype=torch.bfloat16):
@@ -103,7 +141,9 @@ def rel(a, b):
 # resnet: stem + BN + ReLU + conv1 + BN + ReLU + conv2 (7); backward: the
 # last conv's act and BN (2) up to the stem (its dW per op), 4 stages.
 # style: stem + BN + act + conv1 (4); backward: the act's stage + BN (2).
-MIN = {"resnet": (1, 1, 9), "style": (1, 1, 5)}
+# enc: 32x32 c1 (im2col) + act (2), 16x16 c2 (phase run) + act (2), 8x8 c3 +
+# act + head (3); its backward per op (TODO: the 4x4 dX).
+MIN = {"resnet": (1, 1, 9), "style": (1, 1, 5), "enc": (3, 0, 7)}
 for name in NETS:
     # The reference first: while this process holds NPU contexts, a second
     # process may not get its own.
@@ -130,7 +170,8 @@ for name in NETS:
         if fp32[k].abs().max() < 1e-6:
             continue
         e, e_ref = rel(got[k], fp32[k]), rel(ref[k], fp32[k])
-        check(f"{name}: {k} vs fp32", e <= 1.25 * e_ref + (0.005 if k == "y" else 0.02),
+        check(f"{name}: {k} vs fp32", e <= 1.25 * e_ref + (Y_TOL[name] if k == "y" else 0.02),
               f"chain {100 * e:.2f}% graph off {100 * e_ref:.2f}%")
+stage_check("enc")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)
