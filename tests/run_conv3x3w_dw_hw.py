@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Hardware check of conv3x3w_dw (weight gradient) against an FP32 reference.
 
-System python with pyxrt.  usage: run_conv3x3w_dw_hw.py ART_DIR [B,H,W,Cin,Cout ...]
+System python with pyxrt.  usage: run_conv3x3w_dw_hw.py ART_DIR [B,H,W,Cin,Cout[,g] ...]
 ART_DIR holds conv3x3w_dw.xclbin and the per-pass streams
-(xdna_train/_designs/conv3x3w_dw.py stream_key).
+(xdna_train/_designs/conv3x3w_dw.py stream_key).  A shape ending in ",g"
+runs the --g-state streams: every pass writes into one optimizer state
+buffer (adam.py's chunk order, G slots), read back from there; the other
+slots must stay untouched.
 """
 import sys
 import time
@@ -47,7 +50,7 @@ def unpack_pass(c, dw, ci_pass, co_pass, Cin, Cout):
 
 def main():
     art = Path(sys.argv[1])
-    shapes = [tuple(int(v) for v in s.split(",")) for s in sys.argv[2:]] or [(40, 36, 36, 256, 128)]
+    shapes = [tuple(s.split(",")) for s in sys.argv[2:]] or [("40", "36", "36", "256", "128")]
     dev = pyxrt.device(0)
     xclbin = pyxrt.xclbin(str(art / "conv3x3w_dw.xclbin"))
     dev.register_xclbin(xclbin)
@@ -55,7 +58,9 @@ def main():
     kern = pyxrt.kernel(ctx, "MLIR_AIE")
     rng = np.random.default_rng(0)
     ok = True
-    for (B, H, W, Cin, Cout) in shapes:
+    for shape in shapes:
+        B, H, W, Cin, Cout = (int(v) for v in shape[:5])
+        g_state = len(shape) > 5 and shape[5] == "g"
         wp, _, groups = h.geometry(B, H, W)
         chunks, cochunks = -(-Cin // 64), -(-Cout // 64)
         x = rng.standard_normal((B, Cin, H, W), dtype=np.float32)
@@ -64,7 +69,12 @@ def main():
         xs, ds = h.pack_input(xb, chunks), h.pack_input(db, cochunks)
         bo_x = pyxrt.bo(dev, xs.nbytes, pyxrt.bo.host_only, kern.group_id(3))
         bo_d = pyxrt.bo(dev, ds.nbytes, pyxrt.bo.host_only, kern.group_id(4))
-        bo_c = pyxrt.bo(dev, 6 * 4 * ACC * 4, pyxrt.bo.host_only, kern.group_id(5))
+        n_state = (-(-(Cout // 128 * Cin // 64 * 72 + 1) // 32) * 32) * 2560  # floats (conv3x3w_dw.state_chunks)
+        c_bytes = n_state * 4 if g_state else 6 * 4 * ACC * 4
+        bo_c = pyxrt.bo(dev, c_bytes, pyxrt.bo.host_only, kern.group_id(5))
+        if g_state:  # every non-G slot holds a sentinel
+            bo_c.write(np.full(c_bytes, 0x5A, np.uint8).tobytes(), 0)
+            bo_c.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
         bo_x.write(xs.tobytes(), 0)
         bo_d.write(ds.tobytes(), 0)
         for bo in (bo_x, bo_d):
@@ -74,7 +84,7 @@ def main():
         state = None
         for p in range(-(-chunks // 2)):
             for q in range(-(-cochunks // 2)):
-                key = f"g{groups}_w{wp}_c{chunks}_d{cochunks}_p{p}_q{q}"
+                key = f"g{groups}_w{wp}_c{chunks}_d{cochunks}_p{p}_q{q}" + ("_g" if g_state else "")
                 instr = np.fromfile(art / f"{key}.bin", dtype=np.uint32)
                 bo_i = pyxrt.bo(dev, instr.nbytes, pyxrt.bo.cacheable, kern.group_id(1))
                 bo_i.write(instr.tobytes(), 0)
@@ -85,16 +95,28 @@ def main():
                     state = kern(3, bo_i, len(instr), bo_x, bo_d, bo_c).wait()
                     times.append(time.perf_counter() - t0)
                 total += np.median(times[1:] if len(times) > 1 else times)
+                if g_state:
+                    continue
                 bo_c.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
                 c = np.frombuffer(bo_c.read(6 * 4 * ACC * 4, 0), dtype=np.float32)
                 unpack_pass(c, dw, p, q, Cin, Cout)
+        kept = True
+        if g_state:
+            bo_c.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
+            st = np.frombuffer(bo_c.read(c_bytes, 0), np.uint8).reshape(-1, 10240)
+            real = Cout // 128 * Cin // 64 * 72
+            g = st[:real, :4096].copy().view(np.float32).reshape(Cout // 128, Cin // 64, 9, 4, 2, 4, 4, 8, 8)
+            # ob ch t rowc half cib cob a e -> co (ob rowc cob e), ci (ch half cib a), t
+            dw = g.transpose(0, 3, 6, 8, 1, 4, 5, 7, 2).reshape(Cout, Cin, 3, 3)
+            kept = bool(np.all(st[:real, 4096:] == 0x5A) and np.all(st[real:] == 0x5A))
         ref = dw_ref(xb, db)
         err = np.sqrt(((dw - ref) ** 2).mean() / (ref ** 2).mean())
-        good = state == pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED and err < 2e-2  # bfp16 operands: ~9.4e-3 on this data
+        good = state == pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED and err < 2e-2 and kept  # bfp16 operands: ~9.4e-3 on this data
         ok &= good
         gf = 2 * B * H * W * 9 * Cin * Cout / 1e9
         print(f"dW B{B} {H}x{W} Cin{Cin} Cout{Cout}: {1e3 * total:.2f} ms "
-              f"({gf / total / 1e3:.2f} TF/s useful) rel RMS {err:.2e} {'OK' if good else 'FAIL'}",
+              f"({gf / total / 1e3:.2f} TF/s useful) rel RMS {err:.2e}{' state' if g_state else ''}"
+              f"{'' if kept else ' OTHER SLOTS WRITTEN'} {'OK' if good else 'FAIL'}",
               flush=True)
     sys.exit(0 if ok else 1)
 

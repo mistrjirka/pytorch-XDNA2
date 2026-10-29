@@ -28,6 +28,13 @@ so the 6 columns hold exactly the needed (phase, dy) windows, S2_COLS.  The
 plain mapping streams every (chunk, dy) window of the 4R phase chunks: twice
 the passes and the X traffic (the dW is X-stream bound).
 
+--g-state 1 (stream key suffix _g; stride 1, cin and cout multiples of
+128): C is a parameter's optimizer state (adam.py): each core's tile goes
+to the G slot of its chunks (chunk ((ob nch + ch) 9 + t) 8 + 2 rowc + half,
+ob = co pass, rowc = core row, t = 3 dy + dx, half = ci block / 4), so the
+optimizer reads the gradient where it lies and the passes of a step need no
+host step between them.
+
 Build: python conv3x3w_dw.py --out DIR --groups G --wp W+2 --chunks C --cochunks D
        --ci-pass P --co-pass Q   (writes DIR/conv3x3w_dw.xclbin + DIR/<key>.bin)
 """
@@ -67,9 +74,21 @@ RTP_LEN = 4
 S2_COLS = [(0, 1), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)]
 
 
-def stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs=0, d_rs=0, s2=0):
+def stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs=0, d_rs=0, s2=0, g_state=0):
     return (f"g{groups}_w{wp}_c{chunks}_d{cochunks}_p{ci_pass}_q{co_pass}"
-            + (f"_xr{x_rs}" if x_rs else "") + (f"_dr{d_rs}" if d_rs else "") + ("_s" if s2 else ""))
+            + (f"_xr{x_rs}" if x_rs else "") + (f"_dr{d_rs}" if d_rs else "") + ("_s" if s2 else "")
+            + ("_g" if g_state else ""))
+
+
+# adam.py's state: chunks of 1024 values, 10 KB each, G (fp32) first.
+STATE_CHUNK_F32 = 2560
+STATE_CORES = 32
+
+
+def state_chunks(cin, cout):
+    """adam.state_chunks (the IRON-free copy the dW needs)."""
+    real = cout // 128 * cin // 64 * 72
+    return -(-(real + 1) // STATE_CORES) * STATE_CORES
 
 
 def default_aie_kernels():
@@ -94,6 +113,7 @@ def conv3x3w_dw(
     x_rs: CompileTime[int] = 0,
     d_rs: CompileTime[int] = 0,
     s2: CompileTime[int] = 0,
+    g_state: CompileTime[int] = 0,
 ):
     # A group reads rows up to 2048 + 2 * wp + 2 of its GROUP_ROWS.
     assert 3 <= wp <= (GROUP_ROWS - GROUP_OUT_ROWS - 2) // 2 and groups >= 1
@@ -169,7 +189,9 @@ def conv3x3w_dw(
         groups * cochunks * GROUP_ROWS * K_STEP
     X_ty = np.ndarray[(x_elems,), np.dtype[bfloat16]]
     D_ty = np.ndarray[(d_elems,), np.dtype[bfloat16]]
-    C_ty = np.ndarray[(COLS * ROWS * ACC,), np.dtype[np.float32]]
+    assert not g_state or (not s2 and chunks % 2 == 0 and cochunks % 2 == 0)
+    c_elems = state_chunks(64 * chunks, 64 * cochunks) * STATE_CHUNK_F32 if g_state else COLS * ROWS * ACC
+    C_ty = np.ndarray[(c_elems,), np.dtype[np.float32]]
 
     def x_tap(col, g0, ng):
         if s2:
@@ -227,8 +249,18 @@ def conv3x3w_dw(
             prev = tg
         tg = rt.task_group()
         for c in range(COLS):
-            tap = TensorAccessPattern((COLS * ROWS * ACC,), c * ROWS * ACC, [1, 1, 1, ROWS * ACC],
-                                      [0, 0, 0, 1])
+            if g_state:
+                # Per row (core) its [dx][half][1024] to chunks dx 8, half 1
+                # apart (row r: chunks 2 r on); a task per row, the 1024 as
+                # 2 x 512 (a BD dimension holds at most 1023 words).
+                ch, dy = 2 * ci_pass + c // 3, c % 3
+                first = ((co_pass * chunks + ch) * 9 + 3 * dy) * 8
+                for r in range(ROWS):
+                    rt.drain(C_l2[c].cons(), cc, tap=TensorAccessPattern(
+                        (c_elems,), (first + 2 * r) * STATE_CHUNK_F32, [3, 2, 2, 512],
+                        [8 * STATE_CHUNK_F32, STATE_CHUNK_F32, 512, 1]), task_group=tg, wait=True, tile=Tile(c, 0))
+                continue
+            tap = TensorAccessPattern((c_elems,), c * ROWS * ACC, [1, 1, 1, ROWS * ACC], [0, 0, 0, 1])
             rt.drain(C_l2[c].cons(), cc, tap=tap, task_group=tg, wait=True, tile=Tile(c, 0))
         rt.finish_task_group(prev)
         rt.finish_task_group(tg)
@@ -237,10 +269,10 @@ def conv3x3w_dw(
 
 
 def build(out_dir, groups, wp, chunks, cochunks, ci_pass, co_pass, aie_kernels=None,
-          keep_prj=False, debug_flags="", x_rs=0, d_rs=0, s2=0):
+          keep_prj=False, debug_flags="", x_rs=0, d_rs=0, s2=0, g_state=0):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    key = stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs, d_rs, s2)
+    key = stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs, d_rs, s2, g_state)
     tmp_x = out / f".{key}.xclbin.tmp"
     tmp_i = out / f".{key}.bin.tmp"
     from aie.iron.device import from_name
@@ -249,7 +281,7 @@ def build(out_dir, groups, wp, chunks, cochunks, ci_pass, co_pass, aie_kernels=N
     conv3x3w_dw.specialize(groups=groups, wp=wp, chunks=chunks, cochunks=cochunks,
                            ci_pass=ci_pass, co_pass=co_pass,
                            aie_kernels=aie_kernels or default_aie_kernels(),
-                           debug_flags=debug_flags, x_rs=x_rs, d_rs=d_rs, s2=s2).compile(
+                           debug_flags=debug_flags, x_rs=x_rs, d_rs=d_rs, s2=s2, g_state=g_state).compile(
         xclbin_path=str(tmp_x), inst_path=str(tmp_i))
     shared = out / "conv3x3w_dw.xclbin"
     if not shared.exists():
@@ -273,9 +305,10 @@ def main():
     ap.add_argument("--x-rs", type=int, default=0)
     ap.add_argument("--d-rs", type=int, default=0)
     ap.add_argument("--s2", type=int, default=0)
+    ap.add_argument("--g-state", type=int, default=0)
     a = ap.parse_args()
     print(build(a.out, a.groups, a.wp, a.chunks, a.cochunks, a.ci_pass, a.co_pass,
-                a.aie_kernels, a.keep_prj, a.debug_flags, a.x_rs, a.d_rs, a.s2))
+                a.aie_kernels, a.keep_prj, a.debug_flags, a.x_rs, a.d_rs, a.s2, a.g_state))
 
 
 if __name__ == "__main__":
