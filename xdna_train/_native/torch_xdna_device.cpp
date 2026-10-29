@@ -9259,6 +9259,7 @@ struct ChainStage {
   size_t node = 0;          // index into the flush's order
   int src = -1, src2 = -1;  // stages feeding it (-1: a tensor from outside)
   bool im2col = false;      // Conv: a 1x1 conv of its input's im2col (im2col_operands)
+  bool tconv = false;       // Conv: a 4x4 stride-2 transposed conv (step_plan::tconv_node)
 };
 struct ForwardChain {
   std::vector<ChainStage> stages;
@@ -9415,6 +9416,7 @@ struct Stage {
   int64_t c0 = 0;                    // FromDx, FromUp, FromSlice: the first dX channel of the gradient
   bool dx_rows = false;              // FromUp, Up: its dX a Dx stage's rows
   bool im2col = false;               // Conv: a KxK conv of an outside input as a 1x1 conv of its im2col
+  bool tconv = false;                // Conv: a transposed conv (tconv_node)
   int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
   int consumer = -1;                 // Epi: the BnB stage reading it
   int sub = -1;
@@ -9490,6 +9492,19 @@ bool im2col_node(const Node& n) {
          n.args[4].ints.size() == 2 && whole(x) && width_ok(w->sizes[0]) &&
          (n.args[2].kind == Value::None || per_channel(&n.args[2].t, w->sizes[0]));
 }
+// A 4x4 stride-2 pad-1 transposed conv (the autoencoder's decoder): on its
+// output grid, the 4 output phases as convs of its input (class 4: the
+// stride-2 dX's phase convs, W_T as their weight), then the merge.
+// TODO(step 5): an input of several blocks (a phase conv source per block),
+// a BatchNorm after it (stats over the merged rows).
+bool tconv_node(const Node& n) {
+  const auto *x = T(n, 0), *w = T(n, 1);
+  return x && w && x->dtype == "BFloat16" && w->dtype == "BFloat16" && w->sizes.size() == 4 && w->sizes[2] == 4 &&
+         w->sizes[3] == 4 && n.args.size() >= 9 && num(n.args[6]) != 0 && ints_are(n.args[3], 2) &&
+         ints_are(n.args[4], 1) && ints_are(n.args[5], 1) && ints_are(n.args[7], 0) && num(n.args[8]) == 1 && whole(x) &&
+         x->sizes[1] == w->sizes[0] && single_block(w->sizes[0]) && width_ok(w->sizes[1]) &&
+         (n.args[2].kind == Value::None || per_channel(&n.args[2].t, w->sizes[1]));
+}
 // Its output grid.
 std::string im2col_grid(const Node& n) {
   const auto &x = *T(n, 0), &w = *T(n, 1);
@@ -9531,13 +9546,15 @@ std::string native_conv_reason(const Node& n) {
 // Why the stages do not take forward conv n ("" when they do: natively, or
 // as the 1x1 conv of its im2col).
 std::string conv_reason(const Node& n) {
+  if (tconv_node(n)) return "";
   auto why = native_conv_reason(n);
   return why.empty() || im2col_node(n) ? "" : why;
 }
 bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2); }
-// A 3x3 stride-2 conv backward whose dX the chain computes (FromDx2: 4 phase
-// convs on dY's grid, the merge, an identity conv with the epilogue).  The
-// merge moves each phase in MERGE_OBJ (256) element objects.
+// A 3x3 / 1x1 / 4x4 (pad 1) stride-2 conv backward whose dX the chain
+// computes (FromDx2: 4 phase convs on dY's grid, the merge, an identity conv
+// with the epilogue).  The merge moves each phase in MERGE_OBJ (256) element
+// objects.
 bool conv_bwd_s2_ok(const Node& n) {
   if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
   const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
@@ -9546,8 +9563,8 @@ bool conv_bwd_s2_ok(const Node& n) {
   return grid_ok(g) && grid_ok(x) && x->sizes[0] == g->sizes[0] &&
          x->sizes[2] == 2 * g->sizes[2] && x->sizes[3] == 2 * g->sizes[3] && w && w->sizes.size() == 4 &&
          w->sizes[0] == g->sizes[1] && w->sizes[1] == x->sizes[1] && w->sizes[2] == w->sizes[3] &&
-         (w->sizes[2] == 3 || w->sizes[2] == 1) && w->dtype == "BFloat16" && ints_are(n.args[3], 2) &&
-         ints_are(n.args[4], w->sizes[2] == 3 ? 1 : 0) && ints_are(n.args[5], 1) &&
+         (w->sizes[2] == 3 || w->sizes[2] == 1 || w->sizes[2] == 4) && w->dtype == "BFloat16" && ints_are(n.args[3], 2) &&
+         ints_are(n.args[4], w->sizes[2] == 1 ? 0 : 1) && ints_are(n.args[5], 1) &&
          num(n.args[6]) == 0 && num(n.args[8]) == 1 && n.args[9].kind == Value::Bools && !n.args[9].bools.empty() &&
          n.args[9].bools[0] && g->sizes[0] * g->sizes[2] * g->sizes[3] * x->sizes[1] % 256 == 0;
 }
@@ -9946,10 +9963,17 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         // far fewer channels than the native taps read), or a kernel the
         // native taps do not have.
         st.im2col = im2col_node(n) && (from(i, T(n, 0)) < 0 || !native_conv_reason(n).empty());
-        const bool s2 = stride2(n) && !st.im2col;
-        st.src = s2 ? -1 : from(i, T(n, 0));
+        // A transposed conv runs in its output grid's submission too, its
+        // input read (by the phase convs) from outside it.
+        st.tconv = tconv_node(n);
+        const bool s2 = stride2(n) && !st.im2col && !st.tconv;
+        st.src = s2 || st.tconv ? -1 : from(i, T(n, 0));
         if (st.im2col && st.src >= 0) why = "conv: KxK of a stage's output";  // TODO: an NPU im2col (phase-run style)
         auto gs = st.im2col ? im2col_grid(n) : grid_of(*T(n, 0));
+        if (st.tconv) {
+          const auto& x = *T(n, 0);
+          gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] * 2) + "x" + std::to_string(x.sizes[3] * 2);
+        }
         if (s2) {
           const auto& x = *T(n, 0);
           gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / 2) + "x" + std::to_string(x.sizes[3] / 2);
@@ -9974,6 +9998,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                !per_channel(T(n, 4), c)) {
         why = "BN: parameters not bf16 per channel";
       } else if (kind_of(st.src) != int(Kind::Conv)) why = "BN: input not an NPU conv stage";
+      else if (p.stages[size_t(st.src)].tconv) why = "BN: of a transposed conv";  // TODO: stats over the merged rows
       else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}, kStats | kCoef) < 0) why = "BN: its conv in another submission";
     } else if (n.op == "aten::leaky_relu." || n.op == "aten::relu." || n.op == "aten::leaky_relu_." ||
                n.op == "aten::relu_.") {
@@ -10220,15 +10245,27 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
   }
 
   // A submission without an engine runs nothing worth a dispatch: its nodes
-  // go back to per-op execution.
+  // go back to per-op execution; so does one of a single stage, which the
+  // per-op path runs the same, unless that stage is a conv's dX with the act
+  // backward as its epilogue (no BatchNorm to chain with, e.g. the
+  // autoencoder's stride-2 layers, each on its own grid): per op that act
+  // backward is a host pass, and a 4x4 dX has no per-op NPU path; nor do a
+  // transposed, 4x4 or im2col conv (the autoencoder's last layer, alone
+  // before the host sigmoid).
   for (size_t k = 0; k < p.subs.size(); ++k) {
     auto& sub = p.subs[k];
-    bool engine = false;
+    bool engine = false, lone_ok = false;
     for (int s : sub.stages) {
-      const auto kd = p.stages[size_t(s)].kind;
-      engine = engine || kd == Kind::Conv || kd == Kind::BnB || kd == Kind::Dx || kd == Kind::Up;
+      const auto& st = p.stages[size_t(s)];
+      const auto kd = st.kind;
+      const bool dx = kd == Kind::Dx || kd == Kind::Up ||
+                      (kd == Kind::Epi && (st.grad == Grad::FromDx || st.grad == Grad::FromSkip || st.grad == Grad::FromDx2 ||
+                                           st.grad == Grad::FromPool || st.grad == Grad::FromUp));
+      const bool cpu_per_op = kd == Kind::Conv && (st.tconv || st.im2col || T(g[size_t(st.node)], 1)->sizes[2] == 4);
+      engine = engine || kd == Kind::Conv || kd == Kind::BnB || dx;
+      lone_ok = lone_ok || dx || cpu_per_op;
     }
-    if (engine && sub.stages.size() >= 2) continue;
+    if (engine && (sub.stages.size() >= 2 || lone_ok)) continue;
     for (int s : sub.stages) {
       p.stages[size_t(s)].dropped = true;
       p.dropped.push_back(p.stages[size_t(s)].node);
@@ -11070,26 +11107,32 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   // stride 2 it reads phase (0, 0) of the phase run's rows).
   // pool: a 2x2 max pool, its input (the full grid) read by a pool run.
   // k4: a 4x4 stride-2 conv (s2 too; conv3x3w --kernel 4, TAPS4).
-  std::vector<bool> s2(n_st, false), k1(n_st, false), k4(n_st, false), pool(n_st, false);
+  // tc: a 4x4 stride-2 transposed conv (its input on the half grid; phase
+  // convs and the merge, TConvRuns).
+  std::vector<bool> s2(n_st, false), k1(n_st, false), k4(n_st, false), pool(n_st, false), tc(n_st, false);
   for (size_t k = 0; k < n_st; ++k) {
     pool[k] = S[k].kind == ChainStage::Pool;
-    k4[k] = S[k].kind == ChainStage::Conv && !ic[k] && conv_w(k)->size(2) == 4;
-    s2[k] = S[k].kind == ChainStage::Conv && !ic[k] && ints_are(node(k).inputs[3], 2);
+    tc[k] = S[k].kind == ChainStage::Conv && S[k].tconv;
+    k4[k] = S[k].kind == ChainStage::Conv && !ic[k] && !tc[k] && conv_w(k)->size(2) == 4;
+    s2[k] = S[k].kind == ChainStage::Conv && !ic[k] && !tc[k] && ints_are(node(k).inputs[3], 2);
     k1[k] = S[k].kind == ChainStage::Conv && conv_w(k)->size(2) == 1;
   }
   size_t k0 = 0;  // the first conv (its input is x0)
   while (k0 < n_st && S[k0].kind != ChainStage::Conv) ++k0;
   const int64_t f0 = k0 < n_st && s2[k0] ? 2 : 1;
-  const int64_t gh = x0 ? x0->size(2) / f0 : 0, gw = x0 ? x0->size(3) / f0 : 0;
+  const bool up0 = k0 < n_st && tc[k0];
+  const int64_t gh = x0 ? (up0 ? 2 * x0->size(2) : x0->size(2) / f0) : 0, gw = x0 ? (up0 ? 2 * x0->size(3) : x0->size(3) / f0) : 0;
   for (size_t k = 0; k < n_st; ++k) {
     const auto* t = S[k].kind == ChainStage::Conv ? conv_x(k) : tensor_arg(node(k), 0);
     const int64_t f = s2[k] || pool[k] ? 2 : 1;
-    if (!t || t->dim() != 4 || t->size(0) != x0->size(0) || t->size(2) != gh * f || t->size(3) != gw * f) {
+    if (!t || t->dim() != 4 || t->size(0) != x0->size(0) ||
+        (tc[k] ? 2 * t->size(2) != gh || 2 * t->size(3) != gw : t->size(2) != gh * f || t->size(3) != gw * f)) {
       return skip("not one grid");
     }
     if (S[k].kind == ChainStage::Conv && node(k).conv_placement == 2) return skip("a conv placed on the CPU");
     cin_r[k] = t->size(1);
-    cout_r[k] = S[k].kind == ChainStage::Conv ? tensor_arg(node(k), 1)->size(0) : cin_r[k];
+    // A transposed conv's weight is (cin, cout, 4, 4).
+    cout_r[k] = S[k].kind == ChainStage::Conv ? tensor_arg(node(k), 1)->size(tc[k] ? 1 : 0) : cin_r[k];
     cin[k] = Grid::pad(cin_r[k]);
     cout[k] = Grid::pad(cout_r[k]);
     if (S[k].kind == ChainStage::Conv && node(k).inputs[2].isTensor() && node(k).inputs[2].toTensor().defined()) {
@@ -11237,7 +11280,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     if (!cat) return true;
     // TODO(step 5): a 1x1 or stride-2 conv of a cat / upsample (not in the
     // benchmark set's census).
-    if (k1[k] || s2[k]) return false;
+    if (k1[k] || s2[k] || tc[k]) return false;
     keep.push_back(v);
     for (const auto& sg : v->segments) {
       if (sg.dy || sg.dx || (sg.up != 1 && sg.up != 2) || (sg.up == 2 && (g.H % 2 || g.W % 2))) return false;
@@ -11268,7 +11311,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       if (!cat_parts(k)) return skip("a cat / upsample input the parts cannot read");
       if (!parts[k].empty()) continue;
     }
-    const int n_src = s2[k] ? 0 : S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
+    const int n_src = s2[k] || tc[k] ? 0 : S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
     for (int i = 0; i < n_src; ++i) {
       auto s = source(k, i);
       if (!s) return skip("an outside input the stages cannot read");
@@ -11278,6 +11321,26 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     if (S[k].kind == ChainStage::Add && Grid::blocks(cin[k]) > 1)
       for (const auto& sr : src[k])
         if (sr.rs != 128) return skip("an add of wide host rows");  // TODO: a sum source of rs-channel rows
+  }
+
+  // Transposed convs: output phase (a, b) is a conv of the input (half-grid
+  // rows, with its producer's prologue) in class 4, read from p + (a, b) by
+  // the merge (as the stride-2 dX's phase convs, W_T their weight: kernel
+  // index 3 - a - 2 cy); its bias a class-0 chunk of ones (the _f4 centre
+  // tap; the ones its own source, first).  Per output block 4 phase convs
+  // and the merge into the stage's rows.
+  struct TConvRuns {
+    std::optional<OutsideSource> x;
+    size_t s0 = 0, out_block = 0;
+    std::array<std::shared_ptr<Conv3x3wPacked>, 4> out;
+    std::vector<std::array<std::shared_ptr<Conv3x3wPacked>, 4>> b;  // per output block
+  };
+  std::vector<TConvRuns> tcr(n_st);
+  const Grid gup(g.B, g.H / 2, g.W / 2);  // a transposed conv's input grid
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!tc[k]) continue;
+    tcr[k].x = outside_source(*tensor_arg(node(k), 0), gup, cin[k], host, keep);
+    if (!tcr[k].x || tcr[k].x->at.size() != 1) return skip("a transposed conv input the phase convs cannot read");
   }
 
   // Streams: per stage its block streams (sk[k]); a BatchNorm's coef runs.
@@ -11298,7 +11361,25 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   for (size_t k = 0; k < n_st; ++k) {
     const auto ch = std::to_string(cin[k] / 64), ci = std::to_string(cin[k]);
     const bool nr = Grid::narrow(cout[k]);
-    if (s2[k]) {
+    if (tc[k]) {
+      const auto rs = std::to_string(tcr[k].x->rs), nb = std::to_string(bias[k] ? 1 : 0);
+      const auto c = std::to_string(cin[k] / 64 + (bias[k] ? 1 : 0));
+      const std::string in = bias[k] ? "_s1x64-" + ch + "x" + rs : "_i" + rs;
+      const std::string in_args = bias[k] ? " --srcs 1:64," + ch + ":" + rs : " --in-cin " + rs;
+      const std::string f4 = bias[k] ? "_f4" : "", f4_args = bias[k] ? " --kernel 4" : "";
+      const auto mc = std::to_string(Grid::bw(cout[k]) / 64);
+      tcr[k].s0 = stream.size();
+      for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
+        for (int ph = 0; ph < 4; ++ph) {
+          stream.emplace_back(gup.tag(cout[k]) + "_c" + c + in + "_t" + nb + "-0-0-0-" + ch + "_p16" + (nr ? "_n" : "") + f4,
+                              gup.geo(cout[k]) + " --chunks " + c + in_args + " --classes " + nb + ",0,0,0," + ch +
+                                  " --prologue 16" + (nr ? " --narrow 1" : "") + f4_args);
+        }
+        stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + mc + "_y" + std::to_string(g.H),
+                            "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " + mc +
+                                " --merge " + std::to_string(g.H));
+      }
+    } else if (s2[k]) {
       // The 4 phases of the input as one direct-rows input of 4 cin channels,
       // phase p's chunks in tap class p + 1 (conv3x3w.TAPS; a 4x4 TAPS4).
       // A 1x1 reads only phase (0, 0): the first cin / 64 chunks, class 1.
@@ -11551,6 +11632,58 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         if (ch < pt.ch0 + Grid::pad(pt.c) / 64) return object(o, pt.src, ch - pt.ch0, pt.c);
       object(o, src[k][0], ch, cin_r[k]);
     };
+    if (tc[k]) {
+      const auto& o = *tcr[k].x;
+      const auto& weight = *conv_w(k);
+      ensure_host_current(weight);
+      const auto w = cpu_alias(weight).contiguous();
+      const int64_t n = cin[k] / 64, nob = Grid::blocks(cout[k]), nb = bias[k] ? 1 : 0;
+      const auto& taps = kStride2Taps[3];
+      tcr[k].out_block = static_cast<size_t>(gup.conv_groups(cout[k]) * R::kGroupOutRows * Grid::bw(cout[k]) * 2);
+      tcr[k].b.resize(size_t(nob));
+      std::vector<uint8_t> bpk;
+      if (bias[k]) {  // bias[o] at input channel 0, centre tap (object 4 of its 9)
+        ensure_host_current(*bias[k]);
+        const auto bv = cpu_alias(*bias[k]).contiguous();
+        const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
+        std::vector<uint16_t> wb(static_cast<size_t>(cout_r[k] * 64 * 9), 0);
+        for (int64_t q = 0; q < cout_r[k]; ++q) wb[static_cast<size_t>(q * 64 * 9 + 4)] = bp[q];
+        bpk.resize(size_t(nob) * 9 * kObj);
+        for (int64_t ob = 0; ob < nob; ++ob)
+          xdna_conv3x3w_pack_weights_bfp16(wb.data(), bpk.data() + size_t(ob) * 9 * kObj, int(cout_r[k]), 64, 1, int(ob));
+      }
+      for (int ph = 0; ph < 4; ++ph) {
+        const int a = kStride2Phases[ph][0], bq = kStride2Phases[ph][1];
+        auto wt = at::zeros({cout_r[k], cin_r[k], 3, 3}, w.options());
+        for (const auto& [cy, cx] : taps) wt.select(2, cy).select(2, cx).copy_(w.select(2, 3 - a - 2 * cy).select(2, 3 - bq - 2 * cx).t());
+        std::vector<int> c0, tap;
+        for (int64_t ch = 0; ch < n; ++ch)
+          for (const auto& [cy, cx] : taps) {
+            c0.push_back(int(ch * R::kKStep));
+            tap.push_back(cy * 3 + cx);
+          }
+        const size_t nt = taps.size();
+        for (int64_t ob = 0; ob < nob; ++ob) {
+          std::vector<uint8_t> wpk(c0.size() * kObj);
+          xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(), int(cout_r[k]),
+                                                int(cin_r[k]), int(c0.size()), c0.data(), tap.data(), int(ob));
+          // B: [the bias chunk's tap,] per chunk its prologue object, its taps.
+          auto bb = acquire_packed((size_t(nb) + size_t(n) * (nt + 1)) * kObj);
+          auto* pb = static_cast<uint8_t*>(bb->ptr);
+          if (nb) std::memcpy(pb, bpk.data() + (size_t(ob) * 9 + 4) * kObj, kObj);
+          for (int64_t ch = 0; ch < n; ++ch) {
+            auto* q = pb + (size_t(nb) + size_t(ch) * (nt + 1)) * kObj;
+            write_prologue_object(q, o.seg ? &*o.seg : nullptr, ch * R::kKStep, cin_r[k], gup.wp, gup.H, gup.m_total, 0);
+            std::memcpy(q + kObj, wpk.data() + size_t(ch) * nt * kObj, nt * kObj);
+          }
+          sync(bb);
+          tcr[k].b[size_t(ob)][size_t(ph)] = std::move(bb);
+        }
+        // Rows from offset 0 (row r = input grid pixel r + wp + 1): only the merge reads them.
+        tcr[k].out[size_t(ph)] = acquire_npu_out(tcr[k].out_block * size_t(nob));
+      }
+      continue;
+    }
     if (S[k].kind == ChainStage::Conv) {
       const auto& weight = *conv_w(k);
       ensure_host_current(weight);
@@ -11759,6 +11892,22 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
         t[1] = {{bbuf[k][ob]->bo, 0}};
         t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
       }
+    }
+  }
+  for (size_t k = 0; k < n_st; ++k) {
+    if (!tc[k]) continue;
+    const auto& o = *tcr[k].x;
+    for (int64_t ob = 0; ob < Grid::blocks(cout[k]); ++ob) {
+      const size_t s0 = tcr[k].s0 + size_t(ob) * 5, at = size_t(ob) * tcr[k].out_block;
+      for (size_t ph = 0; ph < 4; ++ph) {
+        auto& t = targets[s0 + ph];
+        t[0] = {o.at[0]};
+        if (bias[k]) t[0].insert(t[0].begin(), Target{ones_rows(gup)->bo, 0});
+        t[1] = {{tcr[k].b[size_t(ob)][ph]->bo, 0}};
+        t[2] = {{tcr[k].out[ph]->bo, at}};
+        targets[s0 + 4][0].push_back({tcr[k].out[ph]->bo, at});
+      }
+      targets[s0 + 4][2] = {g.block(out[k], cout[k], ob, true)};
     }
   }
   for (const auto& m : merge_runs) {
@@ -12187,6 +12336,11 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   // their lazy BatchNorm / activation, if any, in the phase convs' prologue.
   const Grid gh(g.B, g.H / 2, g.W / 2);
   std::vector<size_t> pre_stream(n_st);
+  // FromDx2 of a 4x4 conv (its phases all of class 4).
+  auto dx_k4 = [&](size_t k) {
+    return S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2 &&
+           tensor_arg(*order[S[k].conv], 2)->size(2) == 4;
+  };
   // b[ph][ob]: phase ph's weights for dX block ob; out[ph]: its output rows,
   // block ob at ob * out_block bytes.
   struct PhaseDx {
@@ -12375,12 +12529,14 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       for (int ph = 0; ph < 4; ++ph) {
         const int64_t n = cdy[k] / 64 + (ph == 0 ? cy2 / 64 : 0);
         const auto ay = std::to_string(n);
+        // A 4x4: every phase the 2x2 taps of class 4 (dx_phase_taps).
+        const int cls = dx_k4(k) ? 4 : ph + 1;
         std::string key_cls, arg_cls;
         for (int cl = 0; cl < 5; ++cl) {
-          key_cls += (cl ? "-" : "") + (cl == ph + 1 ? ay : std::string("0"));
-          arg_cls += (cl ? "," : "") + (cl == ph + 1 ? ay : std::string("0"));
+          key_cls += (cl ? "-" : "") + (cl == cls ? ay : std::string("0"));
+          arg_cls += (cl ? "," : "") + (cl == cls ? ay : std::string("0"));
         }
-        const auto pm = std::to_string(2 << ph);
+        const auto pm = std::to_string(1 << cls);
         const auto srcs = dy_srcs(k, ph == 0);
         std::string in, in_args;
         if (srcs.size() == 1) {
@@ -12714,9 +12870,12 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     for (int ph = 0; ph < 4; ++ph) {
       // Phase (a, b) reads dY at p + (a + cy, b + cx) for its taps (cy, cx):
       // the forward tap (kStride2Kernel[a][2 - a - cy], kStride2Kernel[b][2 - b - cx])
-      // (stride2_input_grad_phases), as a forward conv of dY.
+      // (stride2_input_grad_phases), as a forward conv of dY.  A 4x4: every
+      // phase's taps are class 4's (cy, cx in {0, 1}), dY offset a + cy - 1,
+      // so kernel row 3 - a - 2 cy (2 o - 1 + ky = 2 i + a).
       const int a = kStride2Phases[ph][0], bb = kStride2Phases[ph][1];
-      const auto& taps = kStride2Taps[ph];
+      const bool f4 = dx_k4(k);
+      const auto& taps = kStride2Taps[f4 ? 3 : ph];
       auto wt = at::zeros({cw_r[k], cdy_r[k], 3, 3}, w.options());
       std::vector<int> c0, tap;
       for (int64_t ch = 0; ch < ay; ++ch)
@@ -12726,7 +12885,8 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
         }
       for (const auto& [cy, cx] : taps) {
         wt.select(2, cy).select(2, cx).copy_(
-            w.select(2, kStride2Kernel[a][2 - a - cy]).select(2, kStride2Kernel[bb][2 - bb - cx]).t());
+            f4 ? w.select(2, 3 - a - 2 * cy).select(2, 3 - bb - 2 * cx).t()
+               : w.select(2, kStride2Kernel[a][2 - a - cy]).select(2, kStride2Kernel[bb][2 - bb - cx]).t());
       }
       const size_t nt = taps.size();
       const int64_t extra = ph == 0 ? ay2 : 0;
@@ -12985,6 +13145,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.src = local_index(sub, st.src);
     cs.src2 = local_index(sub, st.src2);
     cs.im2col = st.im2col;
+    cs.tconv = st.tconv;
     c.stages.push_back(cs);
   }
   return c;
