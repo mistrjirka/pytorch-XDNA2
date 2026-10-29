@@ -8,7 +8,7 @@ parameter and moment after opt.step() equals torch's CPU fused Adam within
 2^-16 of the tensor's RMS: where m + (1 - b1) (g - m) or p - update cancels
 to a remainder near zero, both are fp32 rounding at the inputs' scale
 (seen: -1e-13 vs 0 for inputs ~5e-5); and the eligible weights were
-stepped on the NPU.
+stepped on the NPU, with the gradient the dW program wrote into their state.
 
 Run with the hardware Python: PYTHONPATH=<repo> python tests/run_lazy_adam.py
 """
@@ -55,17 +55,35 @@ class Net(nn.Module):
         return self.c2(F.relu(self.bn(self.c1(x))))
 
 
-for opt_name, cls, wd in (("Adam", torch.optim.Adam, 0.0), ("AdamW", torch.optim.AdamW, 0.01)):
+# clip: the gradients scaled in place on the host before the step (G in the
+# state is then stale: the engine must repack it from the tensors).
+for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW", torch.optim.AdamW, 0.01, False),
+                                ("Adam + clip", torch.optim.Adam, 0.0, True)):
     torch.manual_seed(0)
     net = Net().bfloat16().to("xdna")
     x = torch.randn(8, 128, 8, 8).bfloat16().to("xdna")
     opt = cls(net.parameters(), lr=1e-3, weight_decay=wd)
     params = dict(net.named_parameters())
     n0 = xdna_train.allocator_stats()["npu_adam_params"]
+    g0 = xdna_train.allocator_stats()["npu_adam_g_state"]
     worst = {}
     for step in range(STEPS):
         opt.zero_grad(set_to_none=True)
         net(x).float().square().mean().backward()
+        if clip:
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1e-4)
+        if step <= 1 and not clip:
+            # The gradient itself (the per-step check below reads it from the
+            # same place the engine does): conv weights vs FP32 on the CPU.
+            # c1 lies before BN + ReLU: bf16 mask flips give 8-13 % with the
+            # graph off too; a wrong G gave ~100 %.
+            ref = Net().float()
+            ref.load_state_dict({k: v.detach().cpu().float() for k, v in net.state_dict().items()})
+            ref(x.cpu().float()).square().mean().backward()
+            for n, tol in (("c1.weight", 0.25), ("c2.weight", 0.05)):
+                g, r = params[n].grad.detach().cpu().float(), dict(ref.named_parameters())[n].grad
+                rel = ((g - r).norm() / r.norm()).item()
+                check(f"{opt_name}: {n} grad step {step} vs fp32", rel < tol, f"rel {rel:.4f}")
         if step == 0:  # the state exists from the first step on
             opt.step()
             continue
@@ -90,7 +108,14 @@ for opt_name, cls, wd in (("Adam", torch.optim.Adam, 0.0), ("AdamW", torch.optim
                 w = worst.get((n, tag), (0, 0))
                 worst[(n, tag)] = (max(w[0], u), w[1] + bad)
     stepped = xdna_train.allocator_stats()["npu_adam_params"] - n0
+    g_state = xdna_train.allocator_stats()["npu_adam_g_state"] - g0
     check(f"{opt_name}: eligible weights on the NPU", stepped == 2 * STEPS, f"{stepped} parameter steps (2 x {STEPS})")
+    # The dW program wrote G into the state; the host read of the gradient
+    # (the reference's copy) filled the tensor from there.  From step 2: the
+    # state exists once the optimizer has stepped the weight.
+    want = 0 if clip else 2 * (STEPS - 1)
+    check(f"{opt_name}: the dW's G used as it lay" + (" (none: clipped)" if clip else ""), g_state == want,
+          f"{g_state} of {stepped}")
     for (n, tag), (u, bad) in sorted(worst.items()):
         check(f"{opt_name}: {n} {tag} vs torch fused", bad == 0, f"max {u:.0f} ulp, {bad} values off, steps 2-{STEPS}")
 print("ALL OK" if not failures else f"FAILED: {failures}")

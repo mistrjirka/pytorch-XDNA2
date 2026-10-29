@@ -4347,6 +4347,8 @@ struct Conv3x3wDwPlan {
 // conv3x3w_dw.S2_COLS: dW column -> (phase, kernel row on the half grid).
 constexpr int kDwStride2Cols[6][2] = {{0, 1}, {1, 1}, {2, 0}, {2, 1}, {3, 0}, {3, 1}};
 
+bool npu_adam_weight(const at::Tensor& weight);  // adam_engine: its optimizer state is on the NPU already
+
 struct XdnaConv3x3wDwRuntime {
   static constexpr int64_t kKStep = 64;
   static constexpr int64_t kGroupOutRows = 2048;
@@ -4408,7 +4410,11 @@ struct XdnaConv3x3wDwRuntime {
         p.w < 1) {
       return std::nullopt;
     }
-    if (p.batch * p.h * p.w * p.real_cin * p.cout * 9 < min_macs && !g_conv_dw_npu) return std::nullopt;
+    // No floor for a weight the optimizer engine steps: its dW on the CPU
+    // would cross the host twice (the gradient into G), the floor's overlap
+    // with the NPU dX chain does not pay that.
+    if (p.batch * p.h * p.w * p.real_cin * p.cout * 9 < min_macs && !g_conv_dw_npu && !npu_adam_weight(weight))
+      return std::nullopt;
     const auto tiles = conv3x3w_strips(p.w);
     p.strips = tiles.s; p.strip_out = tiles.so; p.grid_w = tiles.wg;
     p.wp = p.grid_w + 2;
@@ -4610,6 +4616,40 @@ struct XdnaConv3x3wDwRuntime {
     if (p.stride2) stride2_taps(gw_out, gw, p);
   }
 
+  // The passes' _g streams (conv3x3w_dw --g-state): the dW written into the
+  // G slots of a parameter's optimizer state s (adam.py's order), no
+  // output sync or unpack.
+  bool state_ready(const Conv3x3wDwPlan& p) {
+    bool ok = !p.stride2 && p.chunks % 2 == 0 && p.cochunks % 2 == 0;
+    for (const auto& [key, args] : p.passes) ok = ok && builder.ready(key + "_g", args + " --g-state 1");
+    return ok;
+  }
+  void compute_state(ShimBo* s, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
+    {
+      std::lock_guard<std::mutex> guard(mutex);
+      load_kernel();
+    }
+    std::lock_guard<std::mutex> guard(mutex);
+    if (job.x_mat) job.x_mat->wait();
+    ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
+    ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
+    for (const auto& pass : p.passes) {
+      const auto key = pass.first + "_g";
+      auto it = streams.find(key);
+      if (it == streams.end()) {
+        auto blob = XdnaGemmRuntime::read_file(builder.path(key).string());
+        auto* instr = shim_bo_alloc(xdna_device(), kernel, blob.size(), 1, shim_kernel_group_id(kernel, 1));
+        TORCH_CHECK(instr && shim_bo_write(instr, blob.data(), blob.size(), 0) == 0 && shim_bo_sync_to_device(instr) == 0,
+                    "failed to upload conv3x3w_dw stream: ", shim_last_error());
+        it = streams.emplace(key, std::make_pair(instr, blob.size() / 4)).first;
+      }
+      ScopedMappedCpu run_phase("npu_conv3x3w.dw.run");
+      ShimBo* data[3] = {x_bo, d_bo, s};
+      TORCH_CHECK(shim_run_kernel(kernel, 3, it->second.first, it->second.second, data, 3) == 0,
+                  "conv3x3w_dw dispatch failed: ", shim_last_error());
+    }
+  }
+
   // w[co][ci][dy][dx] is the phase conv's weight at the one (phase, tap)
   // that reads kernel index (dy, dx).
   static void stride2_taps(uint16_t* gw_out, const uint16_t* gw, const Conv3x3wDwPlan& p) {
@@ -4653,6 +4693,7 @@ std::unique_ptr<XdnaAdamRuntime>& adam_runtime_slot() {
   return *slot;
 }
 std::atomic<uint64_t> g_npu_adam_params{0};  // parameters stepped on the NPU
+std::atomic<uint64_t> g_npu_adam_g_state{0};  // of them with the dW's G as it lay
 
 namespace adam_engine {
 // adam.py's constants.
@@ -4674,6 +4715,16 @@ struct Param {
   int64_t cin = 0, cout = 0, chunks = 0, f_obs = 0, d_obs = 0;
   std::shared_ptr<Conv3x3wPacked> s, p, f, d;
   std::string key, args;
+  // The step's dW, written into G by the dW program (g_job), and the
+  // gradient tensor's pending host write filling it from G (g_read).  The
+  // engine takes G as it lies if the optimizer's gradient is that tensor
+  // unchanged since (g_grad, g_epoch); else (gradient accumulation, a
+  // host-modified gradient) it repacks G from the tensor.  The tensor is
+  // known by its allocation: the lazy graph adopts a node's result into the
+  // storage the caller holds, the allocation moves with it.
+  std::shared_ptr<DeferredHostJob> g_job, g_read;
+  const XdnaAllocation* g_grad = nullptr;
+  uint64_t g_epoch = 0;
 };
 std::unordered_map<const c10::StorageImpl*, Param>& params() {
   static auto* m = new std::unordered_map<const c10::StorageImpl*, Param>();  // process lifetime
@@ -4681,9 +4732,12 @@ std::unordered_map<const c10::StorageImpl*, Param>& params() {
 }
 
 // A buffer the parameter owns (not the replay arena's: it lives across steps).
+// Zeroed and flushed: dirty host lines left by the memset would later be
+// written back over what the NPU writes (the dW's G).
 std::shared_ptr<Conv3x3wPacked> own_buffer(size_t bytes) {
   auto b = acquire_packed_fresh(bytes);
   std::memset(b->ptr, 0, b->bytes);
+  TORCH_CHECK(shim_bo_sync_to_device(b->bo) == 0, "failed to sync an adam buffer: ", shim_last_error());
   return b;
 }
 
@@ -4756,6 +4810,46 @@ std::pair<ShimBo*, size_t> stream(XdnaAdamRuntime& rt, const Param& q) {
   return it->second;
 }
 
+// The gradient tensor [cout][cin][3][3] bf16 from G (round to nearest even,
+// as the dW program's host unpack).
+void unpack_g(Param& q, uint16_t* gw) {
+  ScopedMappedCpu phase("npu_adam.grad_read");
+  TORCH_CHECK(shim_bo_sync_from_device(q.s->bo) == 0, "failed to sync the adam state: ", shim_last_error());
+  const auto* st = static_cast<const uint16_t*>(q.s->ptr);
+  for_each_value(q, [&](int64_t base, int64_t j, int64_t w) {
+    float f;
+    const uint32_t u = uint32_t(st[base + 2 * j]) | uint32_t(st[base + 2 * j + 1]) << 16;
+    std::memcpy(&f, &u, sizeof f);
+    gw[w] = c10::BFloat16(f).x;
+  });
+}
+
+}  // namespace adam_engine
+
+// Only a weight the engine has stepped (its state exists): an eligible shape
+// alone says nothing about the optimizer (none, SGD, a CPU one).
+bool npu_adam_weight(const at::Tensor& weight) {
+  if (!adam_runtime_slot() || g_npu_mode.load(std::memory_order_relaxed) < 2 ||
+      !adam_engine::eligible(weight, weight, weight, weight))
+    return false;
+  const auto& m = adam_engine::params();
+  return m.count(weight.storage().unsafeGetStorageImpl()) != 0;
+}
+
+namespace adam_engine {
+// The state a deferred dW of `weight` writes its G into, or null (the
+// optimizer engine is off, the weight or plan not eligible, or the _g
+// streams not built yet: queued).
+Param* dw_target(const at::Tensor& weight, const Conv3x3wDwPlan& plan, XdnaConv3x3wDwRuntime& rt) {
+  if (!adam_runtime_slot() || g_npu_mode.load(std::memory_order_relaxed) < 2) return nullptr;
+  if (!npu_adam_weight(weight) || !rt.state_ready(plan)) return nullptr;
+  auto& q = state_of(weight);
+  // The last step's gradient may still be unread: fill it before G is
+  // overwritten (its tensor alive: gradient accumulation, a later read).
+  if (q.g_read) q.g_read->run_or_wait();
+  return &q;
+}
+
 // One step of parameter i on the NPU (torch's fused Adam semantics, adam.py).
 void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const at::Tensor& param, const at::Tensor& grad,
           const at::Tensor& m, const at::Tensor& v, double lr, double b1, double b2, double wd, double eps, double t,
@@ -4765,21 +4859,35 @@ void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const
     ensure_host_current(x);
     return static_cast<uint16_t*>(cpu_alias(x).data_ptr());
   };
-  uint16_t *pp = host(param), *gp = host(grad), *mp = host(m), *vp = host(v);
+  const bool g_in_state = q.g_job && allocation_from_tensor(grad) == q.g_grad &&
+                          write_epoch_of(grad) == q.g_epoch;
+  if (g_in_state) {
+    // The engine consumes the dW (as its first reader would: the async dW
+    // epoch ends).
+    if (!q.g_read->consumed.exchange(true) && q.g_read->ends_dw_epoch) async_dw_epoch_end();
+    q.g_job->run_or_wait();
+    g_npu_adam_g_state.fetch_add(1, std::memory_order_relaxed);
+  }
+  uint16_t *pp = host(param), *gp = g_in_state ? nullptr : host(grad), *mp = host(m), *vp = host(v);
   auto* st = static_cast<uint16_t*>(q.s->ptr);
   {
-    ScopedMappedCpu pack("npu_adam.host_pack");  // TODO(d2, d4)
+    ScopedMappedCpu pack("npu_adam.host_pack");  // TODO(d4)
     for_each_value(q, [&](int64_t base, int64_t j, int64_t w) {
-      st[base + 2 * j] = 0;  // G fp32 = the bf16 gradient, exact
-      st[base + 2 * j + 1] = gp[w];
+      if (gp) {
+        st[base + 2 * j] = 0;  // G fp32 = the bf16 gradient, exact
+        st[base + 2 * j + 1] = gp[w];
+      }
       st[base + 2 * kChunk + j] = pp[w];
       st[base + 3 * kChunk + j] = mp[w];
       st[base + 4 * kChunk + j] = vp[w];
     });
   }
+  q.g_job = nullptr;  // G consumed
   const float prm[8] = {float(-lr / (1 - std::pow(b1, t))), float(1 / std::sqrt(1 - std::pow(b2, t))), float(eps),
                         float(1 - b1), float(b2), float(1 - b2), float(adamw ? 0.0 : wd), float(adamw ? 1 - lr * wd : 1.0)};
   for (int64_t r = 0; r < kRows; ++r) std::memcpy(static_cast<uint16_t*>(q.p->ptr) + r * kInObj, prm, sizeof prm);
+  // Flush the host-written P, M, V (and G when packed here); G the NPU wrote
+  // has no dirty lines on the host (it is only read after an invalidate).
   TORCH_CHECK(shim_bo_sync_to_device(q.s->bo) == 0 && shim_bo_sync_to_device(q.p->sub(0, kRows * kInObj * 2)) == 0,
               "failed to sync the adam state: ", shim_last_error());
   {
@@ -8977,14 +9085,34 @@ convolution_backward_overrideable_xdna(
     w3_dw_slot->pack_operands(input, grad_output, *w3_dw_plan, *w3_dw_job);
     auto* gw_ptr = static_cast<uint16_t*>(cpu_alias(gw).data_ptr());
     auto* rt = w3_dw_slot.get();
-    auto host_job = std::make_shared<DeferredHostJob>(
-        [job = w3_dw_job, gw_ptr, rt, plan = *w3_dw_plan]() {
-          rt->compute(gw_ptr, plan, *job);
-          *job = Conv3x3wDwJob();
-        });
-    set_pending_host_write(gw, host_job);
-    if (async_dw_enabled()) {
-      DeferredJobLauncher::instance().add(host_job);
+    if (auto* q = adam_engine::dw_target(weight, *w3_dw_plan, *rt)) {
+      // Plan step 5: the dW into the weight's optimizer state (G); the
+      // gradient tensor is filled from there only if something reads it.
+      auto into_state = std::make_shared<DeferredHostJob>([job = w3_dw_job, rt, plan = *w3_dw_plan, s = q->s]() {
+        rt->compute_state(s->bo, plan, *job);
+        *job = Conv3x3wDwJob();
+      });
+      into_state->ends_dw_epoch = false;  // its reader (g_read or the engine) ends it
+      auto read = std::make_shared<DeferredHostJob>([into_state, q, gw_ptr]() {
+        into_state->run_or_wait();
+        adam_engine::unpack_g(*q, gw_ptr);
+      });
+      set_pending_host_write(gw, read);
+      q->g_job = into_state;
+      q->g_read = read;
+      q->g_grad = allocation_from_tensor(gw);
+      q->g_epoch = write_epoch_of(gw);
+      if (async_dw_enabled()) DeferredJobLauncher::instance().add(into_state);
+    } else {
+      auto host_job = std::make_shared<DeferredHostJob>(
+          [job = w3_dw_job, gw_ptr, rt, plan = *w3_dw_plan]() {
+            rt->compute(gw_ptr, plan, *job);
+            *job = Conv3x3wDwJob();
+          });
+      set_pending_host_write(gw, host_job);
+      if (async_dw_enabled()) {
+        DeferredJobLauncher::instance().add(host_job);
+      }
     }
   }
   async_dw_maybe_kick();
@@ -15662,6 +15790,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_backward_chains"] = pybind11::int_(g_chain_bwd_runs.load());
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());
     out["npu_adam_params"] = pybind11::int_(g_npu_adam_params.load());
+    out["npu_adam_g_state"] = pybind11::int_(g_npu_adam_g_state.load());
     out["lazy_graph_dropped"] = pybind11::int_(g_lg_dropped.load());
     out["lazy_graph_flushes"] = pybind11::int_(g_lg_flushes.load());
     out["lazy_graph_eager"] = pybind11::int_(g_lg_eager.load());
