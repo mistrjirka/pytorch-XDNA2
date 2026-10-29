@@ -11236,6 +11236,32 @@ struct HostInputs {
     }
     return a;
   }
+  // A plain tensor of more than 128 channels as 128-channel blocks (Grid::out's
+  // layout: block b at b * dbytes(128)), what a sum stage reads.
+  // TODO: one CPU copy per block (the channel slice made contiguous); a
+  // strided converter would read t once (revisit if src_rows shows it).
+  std::vector<Target> blocks(const at::Tensor& t, const Grid& g) {
+    const int64_t nb = Grid::blocks(t.size(1));
+    const size_t per = g.dbytes(128);
+    auto buf = acquire_packed(per * static_cast<size_t>(nb));
+    {
+      ScopedMappedCpu phase("npu_conv3x3w.src_rows");
+      std::memset(buf->ptr, 0, buf->bytes);
+      ensure_host_current(t);
+      const auto src = cpu_alias_unchecked(t);
+      for (int64_t b = 0; b < nb; ++b) {
+        const auto part = src.narrow(1, 128 * b, std::min<int64_t>(128, t.size(1) - 128 * b)).contiguous();
+        xdna_nchw_to_rows_bf16(static_cast<const uint16_t*>(part.const_data_ptr()),
+                               reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(buf->ptr) + b * per), int(g.B),
+                               int(part.size(1)), int(g.H), int(g.W), 128);
+      }
+      TORCH_CHECK(shim_bo_sync_to_device(buf->bo) == 0, "failed to sync conv chain input: ", shim_last_error());
+    }
+    std::vector<Target> at;
+    for (int64_t b = 0; b < nb; ++b) at.push_back({buf->bo, static_cast<uint64_t>(b) * per});
+    keep.push_back(buf);
+    return at;
+  }
 };
 
 // The rows a stage reads for outside tensor t (c channels, grid g) and the
@@ -11542,11 +11568,18 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     const int l = i == 0 ? S[k].src : S[k].src2;
     Src s;
     if (l < 0) {
-      auto o = outside_source(i == 0 && ic[k] ? ic[k]->first : *tensor_arg(node(k), size_t(i)), g, cin[k], host, keep);
+      const auto& t = i == 0 && ic[k] ? ic[k]->first : *tensor_arg(node(k), size_t(i));
+      auto o = outside_source(t, g, cin[k], host, keep);
       if (!o) return std::nullopt;
       s.at = o->at;
       s.rs = o->rs;
       s.seg = o->seg;
+      // A sum stream reads 128-channel blocks: wider rows of a plain tensor
+      // become those (resnet's first block of a stage after a host op).
+      if (S[k].kind == ChainStage::Add && Grid::blocks(cin[k]) > 1 && s.rs != 128 && !s.seg && !virtual_value_of(t)) {
+        s.at = host.blocks(t, g);
+        s.rs = 128;
+      }
       return s;
     }
     const auto& ls = S[size_t(l)];

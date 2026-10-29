@@ -1068,7 +1068,12 @@ def conv3x3w(
     bpc = ROWS if wide else 1  # BDs per chunk
     A_PART = 8 // ROWS if wide else 8  # chunks (a wide chunk takes a BD per core)
     a_parts = [(c, min(c + A_PART, chunks)) for c in range(0, chunks, A_PART)] if srcs and not add else [(0, chunks)]
-    assert len(a_parts) == 1 or not (narrow or n_ep or stats or epi_dot), "multi-part input: plain direct convs only"
+    # The core never sees the parts (it reads the same B objects and windows
+    # in the same order), so an epilogue only needs its object in the last
+    # part's B fill and its x window beside the last part (resnet layer4's
+    # dX: 8 dY chunks + 2 skip chunks).
+    # TODO: narrow and stats streams with parts (no network in the census).
+    assert len(a_parts) == 1 or not (narrow or stats), "multi-part input: no narrow or stats streams"
     # B objects before chunk c (class order; a chunk's prologue object, then its taps).
     cls_of = [cl for cl, n in enumerate(counts) for _ in range(n)]
     b_before = [0]
@@ -1252,9 +1257,9 @@ def conv3x3w(
                             f = rt._tasks[-1]
                             rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tp, wait=True)
                         rt.finish_task_group(tp)
-                    c0 = a_parts[-1][0]
+                    c0 = a_parts[-1][0]  # its B fill ends with the epilogue object (n_b)
                     rt.fill(B_l3l2.prod(), b, tap=TensorAccessPattern(
-                        (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (b_before[chunks] - b_before[c0]) * k * N // 8],
+                        (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (n_b - b_before[c0] * k) * N // 8],
                         [0, 0, 0, 1]), task_group=gtg, wait=gw, tile=Tile(0, 0))
                 for col in range(COLS):
                     if srcs:
