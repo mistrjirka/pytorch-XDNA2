@@ -300,6 +300,21 @@ int conv_measured_choice(const at::Tensor& input, const at::Tensor& weight, c10:
   const auto* m = conv_measure(*k);
   return m->state == ConvMeasure::kDecided ? (m->npu ? 1 : 2) : 0;
 }
+// Program switches: consecutive dispatches on different hardware contexts
+// (one per xclbin) make the firmware swap the array's configuration (~3 ms
+// each, measured in plan step 4).  Counted per "from->to" for the stats.
+std::mutex g_switch_mutex;
+const void* g_last_kernel = nullptr;
+std::string g_last_label;
+std::map<std::string, uint64_t> g_switches;
+void note_dispatch(const void* kernel, const std::string& label) {
+  std::lock_guard<std::mutex> lock(g_switch_mutex);
+  if (kernel != g_last_kernel) {
+    if (g_last_kernel) ++g_switches[g_last_label + "->" + label];
+    g_last_kernel = kernel;
+    g_last_label = label;
+  }
+}
 std::atomic<int64_t> g_conv3x3w_npu_runs{0};
 std::atomic<int64_t> g_conv_epilogue_runs{0};  // stage 9: dX runs with the epilogue
 std::atomic<int64_t> g_conv3x3w_prologue_runs{0};  // of those, with the stage 7 prologue
@@ -2117,6 +2132,7 @@ struct XdnaGemmRuntime {
     auto* c = allocation_from_tensor(out);
     {
       std::lock_guard<std::mutex> guard(mutex);
+      note_dispatch(kernel, "gemm");
       TORCH_CHECK(
           shim_run_matmul8(
               kernel,
@@ -3495,6 +3511,7 @@ struct XdnaConv3x3wRuntime {
       // Pair pr's 128 channels at channel 128 pr of the out_rs-wide rows.
       ShimBo* c_bo = raw->sub(out_off + pr * kN * 2, c_bytes - pr * kN * 2);
       ShimBo* data[5] = {x_bo, b->bo, c_bo, c_bo, c_bo};  // Xe, S unused
+      note_dispatch(kernel, "conv");
       auto* run = shim_run_kernel_start(kernel, 3, instr, mi ? ms[pr]->words.size() : ms[pr]->instr_words,
                                         data, 5);
       TORCH_CHECK(run, "conv3x3w materialize dispatch failed: ", shim_last_error());
@@ -4057,6 +4074,7 @@ struct XdnaConv3x3wRuntime {
       // Xe and S are unused without the epilogue (any buffer will do).
       ShimBo* data[5] = {x_sub(pc), b_bo, c_bo, epi ? xe_sub(t) : c_bo, epi ? s_sub(t) : c_bo};
       ShimBo* instr = multi ? patched_instr(*pc.stream, data[0], pc.g0, *multi) : pc.stream->instr;
+      note_dispatch(kernel, "conv");
       run.r = shim_run_kernel_start(kernel, 3, instr, pc.stream->instr_words, data, 5);
       TORCH_CHECK(run.r, "conv3x3w dispatch failed: ", shim_last_error());
     };
@@ -4566,6 +4584,7 @@ struct XdnaConv3x3wDwRuntime {
         ScopedMappedCpu run_phase("npu_conv3x3w.dw.run");
         const auto t0 = std::chrono::steady_clock::now();
         ShimBo* data[3] = {x_bo, d_bo, c};
+        note_dispatch(kernel, "dW");
         TORCH_CHECK(shim_run_kernel(kernel, 3, it->second.first, it->second.second, data, 3) == 0,
                     "conv3x3w_dw dispatch failed: ", shim_last_error());
         TORCH_CHECK(shim_bo_sync_from_device(c) == 0,
@@ -4645,6 +4664,7 @@ struct XdnaConv3x3wDwRuntime {
       }
       ScopedMappedCpu run_phase("npu_conv3x3w.dw.run");
       ShimBo* data[3] = {x_bo, d_bo, s};
+      note_dispatch(kernel, "dW");
       TORCH_CHECK(shim_run_kernel(kernel, 3, it->second.first, it->second.second, data, 3) == 0,
                   "conv3x3w_dw dispatch failed: ", shim_last_error());
     }
@@ -4942,16 +4962,11 @@ Param* dw_target(const at::Tensor& weight, const Conv3x3wDwPlan& plan, XdnaConv3
 }
 
 // One step of parameter i on the NPU (torch's fused Adam semantics, adam.py).
-void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const at::Tensor& param, const at::Tensor& grad,
-          const at::Tensor& m, const at::Tensor& v, double lr, double b1, double b2, double wd, double eps, double t,
-          bool adamw) {
-  ScopedMappedCpu phase("npu_adam.step");
-  auto host = [](const at::Tensor& x) {
-    ensure_host_current(x);
-    return static_cast<uint16_t*>(cpu_alias(x).data_ptr());
-  };
-  const bool g_in_state = q.g_job && allocation_from_tensor(grad) == q.g_grad &&
-                          write_epoch_of(grad) == q.g_epoch;
+// The step's gradient of parameter q: true when it is the dW's G in the state
+// (its passes run now, on the dW program), false when the step packs it from
+// the tensor.
+bool take_g(Param& q, const at::Tensor& grad) {
+  const bool g_in_state = q.g_job && allocation_from_tensor(grad) == q.g_grad && write_epoch_of(grad) == q.g_epoch;
   if (g_in_state) {
     // The engine consumes the dW (as its first reader would: the async dW
     // epoch ends).
@@ -4959,6 +4974,17 @@ void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const
     q.g_job->run_or_wait();
     g_npu_adam_g_state.fetch_add(1, std::memory_order_relaxed);
   }
+  return g_in_state;
+}
+
+void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const at::Tensor& param, const at::Tensor& grad,
+          const at::Tensor& m, const at::Tensor& v, double lr, double b1, double b2, double wd, double eps, double t,
+          bool adamw, bool g_in_state) {
+  ScopedMappedCpu phase("npu_adam.step");
+  auto host = [](const at::Tensor& x) {
+    ensure_host_current(x);
+    return static_cast<uint16_t*>(cpu_alias(x).data_ptr());
+  };
   // P, M, V current in S (the last step's values, nobody wrote the tensors
   // since): their unread fills are dropped (new ones follow the run); else
   // packed from the host (the first step, a state_dict load, a manual edit).
@@ -4999,6 +5025,7 @@ void step(XdnaAdamRuntime& rt, Param& q, std::pair<ShimBo*, size_t> instr, const
     ScopedMappedCpu run("npu_adam.run");
     std::lock_guard<std::mutex> lock(rt.mutex);
     ShimBo* data[5] = {q.s->bo, q.p->bo, q.s->bo, q.f->bo, q.d->bo};
+    note_dispatch(rt.kernel, "adam");
     TORCH_CHECK(shim_run_kernel(rt.kernel, 3, instr.first, instr.second, data, 5) == 0, "adam dispatch failed: ",
                 shim_last_error());
   }
@@ -5050,20 +5077,39 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   auto ps = arg(0).toTensorVector(), gs = arg(1).toTensorVector(), ms = arg(2).toTensorVector(),
        vs = arg(3).toTensorVector(), ss = arg(5).toTensorVector();
   std::vector<bool> done(ps.size(), false);
+  std::vector<std::pair<Param*, std::pair<ShimBo*, size_t>>> npu(ps.size(), {nullptr, {nullptr, 0}});
   size_t left = 0;
   for (size_t i = 0; i < ps.size(); ++i) {
     if (eligible(ps[i], gs[i], ms[i], vs[i])) {
       auto& q = state_of(ps[i]);
       auto instr = stream(*slot, q);
       if (instr.first) {
-        ensure_host_current(ss[i]);
-        const double t = cpu_alias(ss[i]).item<double>();
-        step(*slot, q, instr, ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw);
+        npu[i] = {&q, instr};
         done[i] = true;
         continue;
       }
     }
     ++left;
+  }
+  // Every gradient first, then every NPU step: the dW program's passes and
+  // the Adam program each run as one batch (one program switch, not one per
+  // parameter: plan step 5).  The fallback's gradients are read here too
+  // (it would read them after the NPU steps: one more switch back).
+  // TODO: the passes and the Adam streams as one joined submission each.
+  std::vector<bool> g_in_state(ps.size(), false);
+  {
+    ScopedMappedCpu grads("npu_adam.gradients");
+    for (size_t i = 0; i < ps.size(); ++i) {
+      // A gradient the step packs from the tensor (not the dW's G) is
+      // read here too: its dW job would otherwise run between NPU steps.
+      if (!npu[i].first || !(g_in_state[i] = take_g(*npu[i].first, gs[i]))) ensure_host_current(gs[i]);
+    }
+  }
+  for (size_t i = 0; i < ps.size(); ++i) {
+    if (!npu[i].first) continue;
+    ensure_host_current(ss[i]);
+    const double t = cpu_alias(ss[i]).item<double>();
+    step(*slot, *npu[i].first, npu[i].second, ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw, g_in_state[i]);
   }
   if (left == ps.size()) return false;
   if (!left) {
@@ -5399,6 +5445,7 @@ struct XdnaFullFrameConvRuntime {
         c10::Device(kXdnaType, 0),
         false,
         at::MemoryFormat::Contiguous);
+    note_dispatch(kernel, "gemm");
     prepare_npu_output(raw);
     auto* out = allocation_from_tensor(raw);
     TORCH_CHECK(
@@ -11434,6 +11481,7 @@ void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targ
       ScopedMappedCpu run_phase(phase);
       ShimBo* data[5] = {base, base, base, base, base};
       Conv3x3wRun run;
+      note_dispatch(prog.kernel, prog.name);
       run.r = shim_run_kernel_start(prog.kernel, 3, cached->bo, cached->words, data, 5);
       TORCH_CHECK(run.r, "conv chain dispatch failed: ", shim_last_error());
       run.wait();
@@ -11473,6 +11521,7 @@ void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targ
   ScopedMappedCpu run_phase(phase);  // dispatch and NPU wait
   ShimBo* data[5] = {base, base, base, base, base};
   Conv3x3wRun run;
+  note_dispatch(prog.kernel, prog.name);
   run.r = shim_run_kernel_start(prog.kernel, 3, cached ? cached->bo : prog.instr, joined.size(), data, 5);
   TORCH_CHECK(run.r, "conv chain dispatch failed: ", shim_last_error());
   run.wait();
@@ -15943,6 +15992,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["npu_adam_f_reads"] = pybind11::int_(g_npu_adam_f_reads.load());
     out["npu_adam_d_reads"] = pybind11::int_(g_npu_adam_d_reads.load());
     out["npu_adam_host_fills"] = pybind11::int_(g_npu_adam_host_fills.load());
+    {
+      std::lock_guard<std::mutex> lock(g_switch_mutex);
+      for (const auto& [k, n] : g_switches) out[pybind11::str("npu_switch:" + k)] = pybind11::int_(n);
+    }
     out["lazy_graph_dropped"] = pybind11::int_(g_lg_dropped.load());
     out["lazy_graph_flushes"] = pybind11::int_(g_lg_flushes.load());
     out["lazy_graph_eager"] = pybind11::int_(g_lg_eager.load());
