@@ -809,6 +809,8 @@ struct XdnaAllocation {
   std::shared_ptr<XdnaChannelStats> channel_stats;
   // A chain pool's indices: its index rows (struct XdnaPoolIndex).
   std::shared_ptr<struct XdnaPoolIndex> pool_index;
+  // A stem conv's input rows (struct XdnaStemRows), for its dW.
+  std::shared_ptr<struct XdnaStemRows> stem_rows;
   std::vector<c10::weak_intrusive_ptr<c10::StorageImpl>> dependents;
 
   // Lazy graph: recorded nodes that read or write this storage.
@@ -1302,6 +1304,47 @@ std::shared_ptr<XdnaPoolIndex> pool_index_of(const at::Tensor& t) {
   auto index = allocation->pool_index;
   if (!index || index->epoch != allocation->write_epoch.load() || index->rows.expired()) return nullptr;
   return index;
+}
+
+// A KxK stride-s pad-p stem conv's input as the 3x3 conv's rows
+// (chain_exec::stem_shift_operands), attached to the input it was made
+// from: its dW is the 3x3 dW of those rows (dw_by_3x3), no host im2col.
+struct XdnaStemRows {
+  at::Tensor rows;
+  int64_t k = 0, s = 0, p = 0;
+  uint64_t epoch = 0;
+};
+void attach_stem_rows(const at::Tensor& t, std::shared_ptr<XdnaStemRows> sr) {
+  auto* allocation = allocation_from_tensor(t);
+  sr->epoch = allocation->write_epoch.load();
+  std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+  allocation->stem_rows = std::move(sr);
+}
+std::shared_ptr<XdnaStemRows> stem_rows_of(const at::Tensor& t, int64_t k, int64_t s, int64_t p) {
+  if (!is_xdna(t)) return nullptr;
+  auto* allocation = allocation_from_tensor(t);
+  std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+  auto sr = allocation->stem_rows;
+  if (!sr || sr->epoch != allocation->write_epoch.load() || sr->k != k || sr->s != s || sr->p != p) return nullptr;
+  return sr;
+}
+// stem_shift_operands' tap geometry: kernel row s d + a + p meets input row
+// s (i + d) + a; 3x3 tap ty of shift group gy has d = ty - 1 + shift(gy),
+// shift(gy) = dmin + 3 gy + 1; groups per axis G.  Calls f(channel of (gy,
+// gx, a, b) at c = 0, ty, tx, ky, kx) for every pair inside the kernel.
+template <typename F>
+void stem_shift_taps(int64_t K, int64_t s, int64_t p, int64_t C, F&& f) {
+  auto fdiv = [](int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+  const int64_t dmin = fdiv(-p, s), G = (fdiv(K - 1 - p, s) - dmin + 3) / 3;
+  for (int64_t gy = 0; gy < G; ++gy)
+    for (int64_t gx = 0; gx < G; ++gx)
+      for (int64_t a = 0; a < s; ++a)
+        for (int64_t b = 0; b < s; ++b)
+          for (int64_t ty = 0; ty < 3; ++ty)
+            for (int64_t tx = 0; tx < 3; ++tx) {
+              const int64_t ky = s * (ty - 1 + dmin + 3 * gy + 1) + a + p, kx = s * (tx - 1 + dmin + 3 * gx + 1) + b + p;
+              if (ky >= 0 && ky < K && kx >= 0 && kx < K) f((((gy * G + gx) * s + a) * s + b) * C, ty, tx, ky, kx);
+            }
 }
 
 // The statistics attached to t, if they still describe its values.
@@ -8991,7 +9034,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     return std::nullopt;
   }
   const int64_t K = weight.size(2), s = stride[0].expect_int(), pd = padding[0].expect_int();
-  enum class Kind { K1, Im2col, K4, K4T } kind;
+  enum class Kind { K1, Im2col, K4, K4T, Stem } kind;
   if (!transposed && K == 1 && pd == 0 && (s == 1 || s == 2)) {
     kind = Kind::K1;
   } else if (!transposed && K == 4 && s == 2 && pd == 1) {
@@ -9012,7 +9055,15 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     dy3 = grad_output;
     s3 = s;
   } else if (kind == Kind::Im2col) {
-    x3 = im2col_operands(input, weight, stride, padding).first;
+    // The forward's stem rows when it made them (their pad ring is data: only
+    // the dW's direct read, never a host pack, may take them).
+    auto sr = s == stride[1].expect_int() && pd == padding[1].expect_int() ? stem_rows_of(input, K, s, pd) : nullptr;
+    if (sr && conv_direct_input(sr->rows) && conv3x3w_strips(sr->rows.size(3)).s == 1) {
+      kind = Kind::Stem;
+      x3 = sr->rows;
+    } else {
+      x3 = im2col_operands(input, weight, stride, padding).first;
+    }
     dy3 = grad_output;
   } else if (kind == Kind::K4) {
     if (input.size(2) % 2 || input.size(3) % 2) return std::nullopt;
@@ -9042,10 +9093,14 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
   const int64_t C = weight.size(1);  // a transposed conv's weight is (cin, cout, 4, 4): C = cout
   auto gw = xdna_empty_like_shape(weight.sym_sizes(), weight.scalar_type());
   auto dst = cpu_alias_unchecked(gw);
-  auto job = std::make_shared<DeferredHostJob>([gw3, dst, kind, K, C]() mutable {
+  auto job = std::make_shared<DeferredHostJob>([gw3, dst, kind, K, C, s, pd]() mutable {
     ensure_host_current(gw3);
     const auto src = cpu_alias(gw3);  // (co, ci, 3, 3)
-    if (kind == Kind::K1) {
+    if (kind == Kind::Stem) {
+      stem_shift_taps(K, s, pd, C, [&](int64_t ch0, int64_t ty, int64_t tx, int64_t ky, int64_t kx) {
+        dst.select(3, kx).select(2, ky).copy_(src.narrow(1, ch0, C).select(3, tx).select(2, ty));
+      });
+    } else if (kind == Kind::K1) {
       dst.copy_(src.narrow(2, 1, 1).narrow(3, 1, 1));
     } else if (kind == Kind::Im2col) {
       dst.copy_(src.select(3, 1).select(2, 1).reshape(dst.sizes()));
@@ -12024,6 +12079,79 @@ const std::vector<uint8_t>& identity_objects(int64_t c) {
   }
   return o;
 }
+// A KxK stride-s pad-p conv of an outside input of few channels (a stem) as
+// a 3x3 stride-1 conv at its output grid g: input row s (i + d) + a meets
+// kernel row s d + a + p, d in [dmin, dmax] (dmin = floor(-p / s)); the 3x3
+// taps cover d in groups of 3 (group gy's tap ty: d = ty - 1 + shift, shift
+// = dmin + 3 gy + 1), so channel ((gy G + gx) s^2 + a s + b) C + c of padded
+// output pixel (i', j') holds x[c] at (s (i' - 1 + shift_y) + a, s (j' - 1 +
+// shift_x) + b), zero outside the image.  The pad ring holds those values
+// too (a tap reads it), so the rows are written here (padded pixel 0 on),
+// one host pass from the NCHW input: the boundary pack the image needs
+// anyway, replacing at::im2col and the pack of its K K C channels.  The
+// weight is W3[co][channel][ty][tx] = W[co][c][s d + a + p][s d' + b + p] (0
+// past the kernel; stem_shift_taps).  The NPU runs 9 taps of one chunk
+// instead of the im2col's 1 tap of ceil(K K C / 64).  The rows are attached
+// to the input: its dW reads them (dw_by_3x3).  nullopt: more than 64
+// channels.  TODO: more channels (chunks).
+std::optional<std::pair<at::Tensor, at::Tensor>> stem_shift_operands(const at::Tensor& input, const at::Tensor& weight,
+                                                                    int64_t s, int64_t p, const Grid& g) {
+  const int64_t B = input.size(0), C = input.size(1), H = input.size(2), W = input.size(3), K = weight.size(2);
+  auto fdiv = [](int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+  const int64_t dmin = fdiv(-p, s), dmax = fdiv(K - 1 - p, s), G = (dmax - dmin + 3) / 3;
+  const int64_t n = G * G * s * s * C;
+  if (n > 64 || weight.size(3) != K || g.B != B || !is_xdna(input)) return std::nullopt;
+  ScopedMappedCpu phase("npu_chain.stem_pack");
+  ensure_host_current(input);
+  ensure_host_current(weight);
+  const auto x = cpu_alias(input).contiguous();
+  const auto* xp = static_cast<const uint16_t*>(x.const_data_ptr());
+  auto o = g.out(g.conv_groups(64) * R::kGroupOutRows, 64);
+  auto* rows = static_cast<uint16_t*>(o->ptr);
+  const int64_t per = (g.H + 2) * g.wp;
+  at::parallel_for(0, B * (g.H + 2), 1, [&](int64_t lo, int64_t hi) {
+    for (int64_t r = lo; r < hi; ++r) {
+      const int64_t b = r / (g.H + 2), i = r % (g.H + 2);
+      for (int64_t j = 0; j < g.wp; ++j) {
+        uint16_t* q = rows + ((b * per + i * g.wp + j) * 64);
+        std::memset(q, 0, 64 * 2);
+        for (int64_t gy = 0; gy < G; ++gy)
+          for (int64_t gx = 0; gx < G; ++gx)
+            for (int64_t a = 0; a < s; ++a)
+              for (int64_t bb = 0; bb < s; ++bb) {
+                const int64_t y = s * (i - 1 + dmin + 3 * gy + 1) + a, xx = s * (j - 1 + dmin + 3 * gx + 1) + bb;
+                if (y < 0 || y >= H || xx < 0 || xx >= W) continue;
+                const int64_t ch0 = (((gy * G + gx) * s + a) * s + bb) * C;
+                for (int64_t c = 0; c < C; ++c) q[ch0 + c] = xp[((b * C + c) * H + y) * W + xx];
+              }
+      }
+    }
+  });
+  TORCH_CHECK(shim_bo_sync_to_device(o->sub(0, static_cast<size_t>(B * per * 64 * 2))) == 0,
+              "failed to sync stem rows: ", shim_last_error());
+  // 64 channels (the rest zero): whole chunks, so the dW reads the rows
+  // directly (conv_direct_input) instead of packing a host copy without the ring.
+  const auto w = cpu_alias(weight).contiguous();
+  auto w3c = at::zeros({weight.size(0), 64, 3, 3}, w.options());
+  stem_shift_taps(K, s, p, C, [&](int64_t ch0, int64_t ty, int64_t tx, int64_t ky, int64_t kx) {
+    w3c.narrow(1, ch0, C).select(3, tx).select(2, ty).copy_(w.select(3, kx).select(2, ky));
+  });
+  c10::InferenceMode no_cache;  // see im2col_operands
+  auto w3 = xdna_empty_like_shape({c10::SymInt(weight.size(0)), c10::SymInt(64), c10::SymInt(3), c10::SymInt(3)},
+                                  weight.scalar_type());
+  cpu_alias(w3).copy_(w3c);
+  mark_host_dirty(w3);
+  auto rt = g.rows_tensor(o, 64);
+  virtual_value_of(rt)->rows->block_stride = 128;  // one block: the per-op rows' value (conv_direct_input)
+  auto sr = std::make_shared<XdnaStemRows>();
+  sr->rows = rt;
+  sr->k = K;
+  sr->s = s;
+  sr->p = p;
+  attach_stem_rows(input, std::move(sr));
+  return std::make_pair(rt, w3);
+}
+
 }  // namespace chain_exec
 
 // Runs chain c of order as one submission on the forward program, and gives
@@ -12058,12 +12186,18 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   };
   // An im2col conv (a KxK stem): a 1x1 conv of these host operands.
   std::vector<std::optional<std::pair<at::Tensor, at::Tensor>>> ic(n_st);
+  std::vector<bool> stem_shift(n_st, false);  // ic: stem_shift_operands' rows (their pad ring is data)
   for (size_t k = 0; k < n_st; ++k) {
     if (!S[k].im2col) continue;
     const auto& n = node(k);
     const auto st = n.inputs[3].toIntVector(), pd = n.inputs[4].toIntVector();
     const std::vector<c10::SymInt> sv(st.begin(), st.end()), pv(pd.begin(), pd.end());
-    ic[k] = im2col_operands(*tensor_arg(n, 0), *tensor_arg(n, 1), sv, pv);
+    const auto& x = *tensor_arg(n, 0);
+    const auto& w = *tensor_arg(n, 1);
+    const int64_t Ho = (x.size(2) + 2 * pd[0] - w.size(2)) / st[0] + 1, Wo = (x.size(3) + 2 * pd[1] - w.size(3)) / st[1] + 1;
+    if (st[0] == st[1] && pd[0] == pd[1]) ic[k] = stem_shift_operands(x, w, st[0], pd[0], Grid(x.size(0), Ho, Wo));
+    stem_shift[k] = ic[k].has_value();
+    if (!ic[k]) ic[k] = im2col_operands(x, w, sv, pv);
   }
   auto conv_x = [&](size_t k) { return ic[k] ? &ic[k]->first : tensor_arg(node(k), 0); };
   auto conv_w = [&](size_t k) { return ic[k] ? &ic[k]->second : tensor_arg(node(k), 1); };
@@ -12208,6 +12342,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     int64_t rs = 0;
     std::optional<XdnaLazySegment> seg;
     bool coef = false;
+    bool raw = false;  // no prologue at all: its pad rows are data (stem_shift_operands)
   };
   auto chain_rows = [&](Src& s, size_t l) {
     if (pool[l]) {  // the max at channels 0..c of rows of 2 c
@@ -12319,6 +12454,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       if (!s) return skip("an outside input the stages cannot read");
       src[k][size_t(i)] = std::move(*s);
     }
+    if (stem_shift[k]) src[k][0].raw = true;
     // A sum stream reads block b of each source with the block's row stride.
     if (S[k].kind == ChainStage::Add && Grid::blocks(cin[k]) > 1)
       for (const auto& sr : src[k])
@@ -12707,7 +12843,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
 
   // The prologue object of chunk `chunk` of a c-channel source.
   auto object = [&](uint8_t* o, const Src& s, int64_t chunk, int64_t c) {
-    if (s.coef) std::memset(o, 0, kObj);  // the coef stage writes it
+    if (s.coef || s.raw) std::memset(o, 0, kObj);  // the coef stage writes it; raw: enable 0, the core skips it
     else write_prologue_object(o, s.seg ? &*s.seg : nullptr, chunk * R::kKStep, c, g.wp, g.H, g.m_total, 0);
   };
   phase.emplace("npu_chain.fwd_weights");
