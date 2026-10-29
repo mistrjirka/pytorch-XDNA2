@@ -74,33 +74,53 @@ static inline vf recip(vf x) {
   return y;
 }
 
-// bfp16ebs8 group of 8 bf16 values (bits v[0], v[st], ..): one exponent
-// byte (the largest biased exponent e_max), then 8 int8 mantissas
-// RNE(f 2^(133 - e_max)) clamped to [-128, 127], as conv_pack.cpp's
+// bfp16ebs8 groups of 8 bf16 values: one exponent byte (the largest
+// biased exponent e_max), then 8 int8 mantissas RNE(f 2^(133 - e_max))
+// clamped to [-128, 127], as conv_pack.cpp's
 // xdna_conv3x3w_pack_weights_plan_bfp16.  With M the significand with its
 // hidden bit (value M 2^(max(e, 1) - 134)), that is M >> (e_max + 1 -
-// max(e, 1)) rounded to nearest even: integer ops only.
-static inline void quantize8(const uint16_t *__restrict v, int st, uint8_t *__restrict o) {
-  int mx = 0;
-  for (int l = 0; l < 8; ++l) {
-    const int e = (v[l * st] >> 7) & 0xFF;
-    mx = e > mx ? e : mx;
+// max(e, 1)) rounded to nearest even: integer ops only (no rounding-mode
+// dependence, bf16 subnormals as the host packer).  16 groups at once, one
+// per lane: rows[l] holds value l of each group.  AIE2P has no per-lane
+// variable shift: the shift is 4 selects of constant shifts (8, 4, 2, 1).
+static inline vi widen(aie::vector<int16_t, 16> x) { return aie::unpack(x); }
+static inline aie::vector<int16_t, 16> narrow(vi x) {
+  aie::accum<acc32, 16> a;
+  a.from_vector(x);
+  return a.template to_vector<int16_t>(0);
+}
+// x >> s per lane, s in [0, 15].
+static inline vi shift_right_lanes(vi x, vi s) {
+  for (int k = 8; k > 0; k >>= 1) {
+    const auto take = aie::ge(s, ibcast(k));
+    x = aie::select(x, aie::downshift(x, k), take);
+    s = aie::select(s, aie::sub(s, ibcast(k)), take);
   }
-  o[0] = uint8_t(mx);
+  return x;
+}
+// The 15 magnitude bits of a sign-extended bf16 pattern (b & 0x7FFF).
+static inline vi magnitude(vi b) { return aie::sub(b, aie::upshift(aie::downshift(b, 15), 15)); }
+
+// q[0] = the exponent bytes, q[1 + l] = the mantissas of value l (int16 lanes).
+static inline void quantize16(const aie::vector<int16_t, 16> *rows, int16_t (*q)[16]) {
+  vi emax = ibcast(0);
+  for (int l = 0; l < 8; ++l) emax = aie::max(emax, aie::downshift(magnitude(widen(rows[l])), 7));
+  aie::store_v(q[0], narrow(emax));
+  const vi emax1 = aie::add(emax, ibcast(1));
   for (int l = 0; l < 8; ++l) {
-    const uint16_t b = v[l * st];
-    const int e = (b >> 7) & 0xFF;
-    const int m = (e ? 0x80 : 0) | (b & 0x7F);
-    int sh = mx + 1 - (e ? e : 1);
-    sh = sh > 15 ? 15 : sh;
-    int q = m;
-    if (sh > 0) {
-      const int r = m >> sh, rem = m & ((1 << sh) - 1), half = 1 << (sh - 1);
-      q = r + ((rem > half || (rem == half && (r & 1))) ? 1 : 0);
-    }
-    if (b & 0x8000) q = -q;
-    q = q > 127 ? 127 : (q < -128 ? -128 : q);
-    o[1 + l] = uint8_t(int8_t(q));
+    const vi b = widen(rows[l]);
+    const vi a = magnitude(b);
+    const vi e = aie::downshift(a, 7);
+    const auto normal = aie::gt(e, ibcast(0));
+    const vi m = aie::add(aie::sub(a, aie::upshift(e, 7)), aie::select(ibcast(0), ibcast(0x80), normal));
+    const vi sh = aie::min(aie::sub(emax1, aie::max(e, ibcast(1))), ibcast(15));
+    // M with 16 fraction bits, shifted, then rounded as round_bits.
+    const vi x = shift_right_lanes(aie::upshift(m, 16), sh);
+    const vi h = aie::downshift(x, 16);
+    const vi lsb = aie::sub(h, aie::upshift(aie::downshift(h, 1), 1));
+    vi r = aie::downshift(aie::add(aie::add(x, ibcast(0x7fff)), lsb), 16);
+    r = aie::select(r, aie::sub(ibcast(0), r), aie::lt(b, ibcast(0)));
+    aie::store_v(q[1 + l], narrow(aie::max(aie::min(r, ibcast(127)), ibcast(-128))));
   }
 }
 
@@ -117,22 +137,41 @@ extern "C" {
 // Each ExternalFunction compiles this file on its own: one function each.
 #ifdef PACK_ONLY
 void pack_half(const bfloat16 *__restrict in, bfloat16 *__restrict out, int32_t mode) {
-  const uint16_t *v = reinterpret_cast<const uint16_t *>(in);
+  const int16_t *v = reinterpret_cast<const int16_t *>(in);
   uint8_t *ob = reinterpret_cast<uint8_t *>(out);
+  alignas(64) int16_t q[9][16];
+  alignas(64) int16_t t[8][16];
+  // 16 records per (n16, k8): lane two * 8 + nl.  Their 8 x 8 blocks as [l][nl]:
+  // the forward chunk holds [a = l][e = nl], the dX chunk [a = nl][e = l].
   for (int n16 = 0; n16 < 4; ++n16)
-    for (int k8 = 0; k8 < 8; ++k8)
-      for (int two = 0; two < 2; ++two)
-        for (int nl = 0; nl < 8; ++nl) {
-          uint8_t *o = ob + (((n16 * 8 + k8) * 2 + two) * 8 + nl) * 9;
-          const int nb = (n16 & 1) * 2 + two, kb = k8 & 3;  // n block, k block in their chunk
-          if (mode == 0) {  // chunk (rl = n16 / 2, h = k8 / 4), [kb ci blk][nb co blk][a = k][e = nl]
-            const int c = (n16 >> 1) * 2 + (k8 >> 2);
-            quantize8(v + c * 1024 + ((kb * 4 + nb) * 8) * 8 + nl, 8, o);
-          } else {  // chunk (rl = k8 / 4, h = n16 / 2), [nb ci blk][kb co blk][a = nl][e = k]
-            const int c = (k8 >> 2) * 2 + (n16 >> 1);
-            quantize8(v + c * 1024 + ((nb * 4 + kb) * 8 + nl) * 8, 1, o);
-          }
-        }
+    for (int k8 = 0; k8 < 8; ++k8) {
+      const int kb = k8 & 3;
+      // n block in its chunk: (n16 & 1) * 2 + two
+      const int nb = (n16 & 1) * 2;
+      aie::vector<int16_t, 64> b0, b1;
+      if (mode == 0) {  // chunk (rl = n16 / 2, h = k8 / 4), [kb ci blk][nb co blk]
+        const int16_t *c = v + ((n16 >> 1) * 2 + (k8 >> 2)) * 1024 + (kb * 4 + nb) * 64;
+        b0 = aie::load_v<64>(c);
+        b1 = aie::load_v<64>(c + 64);
+      } else {  // chunk (rl = k8 / 4, h = n16 / 2), [nb ci blk][kb co blk]
+        const int16_t *c = v + ((k8 >> 2) * 2 + (n16 >> 1)) * 1024 + (nb * 4 + kb) * 64;
+        b0 = aie::transpose(aie::load_v<64>(c), 8, 8);
+        b1 = aie::transpose(aie::load_v<64>(c + 256), 8, 8);
+      }
+      // Rows through memory: Peano miscompiles aie::concat of two 8-lane
+      // int16 halves (both halves become the second; seen on hardware).
+      for (int l = 0; l < 8; ++l) {
+        aie::store_v(t[l], b0.extract<8>(l));
+        aie::store_v(t[l] + 8, b1.extract<8>(l));
+      }
+      aie::vector<int16_t, 16> rows[8];
+      for (int l = 0; l < 8; ++l) rows[l] = aie::load_v<16>(t[l]);
+      quantize16(rows, q);
+      // Records [1 + 8 k] of 9 B: byte stores (not word aligned).
+      uint8_t *o = ob + (n16 * 8 + k8) * 16 * 9;
+      for (int j = 0; j < 16; ++j)
+        for (int s = 0; s < 9; ++s) o[j * 9 + s] = uint8_t(q[s][j]);
+    }
 }
 
 #endif
