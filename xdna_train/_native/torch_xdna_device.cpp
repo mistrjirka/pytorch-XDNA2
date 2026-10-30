@@ -11710,6 +11710,80 @@ constexpr size_t kScratchBytes = 4 * 64 * 128 * 2 * 2;
 
 using StreamList = std::vector<std::pair<std::string, std::string>>;  // key, build args
 
+// One stream of the window design (conv3x3w.py): its build arguments as
+// data.  key() is conv3x3w.stream_key's name for them, which prebuild.py
+// parses back; args() the matching command line.  Every chain stage names its
+// streams through this, so a stage's stream follows from its fields alone.
+struct WindowStream {
+  int64_t groups = 0, wp = 0, chunks = 0;
+  int64_t in_cin = 0;                             // _i: one direct-rows source this wide
+  std::vector<std::pair<int64_t, int64_t>> srcs;  // _s: (chunks, row width) per source
+  std::vector<int64_t> classes;                   // _t: chunks per tap class
+  int64_t prologue = 0;                           // _p: bitmask of prologue chunk kinds (1: "_p")
+  bool narrow = false;
+  int64_t epilogue = 0;                           // _e
+  bool mat = false;
+  int64_t out_rs = 0, add = 0;                    // _o, _a
+  bool stats = false;                             // _b
+  int64_t coef = 0, coef_slot = 10;               // _k[b]N[sS]
+  bool coef_bwd = false;
+  int64_t epi_dot = 0, phase = 0, merge = 0, pool = 0, split = 0, kernel = 0;  // _d _x _y _v _u _f
+  bool max = false;                               // _r
+  int64_t fold = 0, unfold = 0;                   // _h _j
+
+  std::string key() const {
+    auto n = [](int64_t v) { return std::to_string(v); };
+    std::string k = "g" + n(groups) + "_w" + n(wp) + "_c" + n(chunks);
+    if (in_cin) k += "_i" + n(in_cin);
+    for (size_t j = 0; j < srcs.size(); ++j) k += (j ? "-" : "_s") + n(srcs[j].first) + "x" + n(srcs[j].second);
+    for (size_t j = 0; j < classes.size(); ++j) k += (j ? "-" : "_t") + n(classes[j]);
+    if (prologue) k += prologue == 1 ? "_p" : "_p" + n(prologue);
+    if (narrow) k += "_n";
+    if (epilogue) k += "_e" + n(epilogue);
+    if (mat) k += "_m";
+    if (out_rs) k += "_o" + n(out_rs);
+    if (add) k += "_a" + n(add);
+    if (stats) k += "_b";
+    if (coef) k += "_k" + std::string(coef_bwd ? "b" : "") + n(coef) + (coef_slot != 10 ? "s" + n(coef_slot) : "");
+    if (epi_dot) k += "_d" + n(epi_dot);
+    if (phase) k += "_x" + n(phase);
+    if (merge) k += "_y" + n(merge);
+    if (pool) k += "_v" + n(pool);
+    if (split) k += "_u" + n(split);
+    if (kernel) k += "_f" + n(kernel);
+    if (max) k += "_r";
+    if (fold) k += "_h" + n(fold);
+    if (unfold) k += "_j" + n(unfold);
+    return k;
+  }
+  std::string args() const {
+    auto n = [](int64_t v) { return std::to_string(v); };
+    std::string a = "--groups " + n(groups) + " --wp " + n(wp) + " --chunks " + n(chunks);
+    if (in_cin) a += " --in-cin " + n(in_cin);
+    for (size_t j = 0; j < srcs.size(); ++j) a += (j ? "," : " --srcs ") + n(srcs[j].first) + ":" + n(srcs[j].second);
+    for (size_t j = 0; j < classes.size(); ++j) a += (j ? "," : " --classes ") + n(classes[j]);
+    if (prologue) a += " --prologue " + n(prologue);
+    if (narrow) a += " --narrow 1";
+    if (epilogue) a += " --epilogue " + n(epilogue);
+    if (mat) a += " --mat 1";
+    if (out_rs) a += " --out-rs " + n(out_rs);
+    if (add) a += " --add " + n(add);
+    if (stats) a += " --stats 1";
+    if (coef) a += " --coef " + n(coef) + (coef_bwd ? " --coef-bwd 1" : "") + (coef_slot != 10 ? " --coef-slot " + n(coef_slot) : "");
+    if (epi_dot) a += " --epi-dot " + n(epi_dot);
+    if (phase) a += " --phase " + n(phase);
+    if (merge) a += " --merge " + n(merge);
+    if (pool) a += " --pool " + n(pool);
+    if (split) a += " --split " + n(split);
+    if (kernel) a += " --kernel " + n(kernel);
+    if (max) a += " --max 1";
+    if (fold) a += " --fold " + n(fold);
+    if (unfold) a += " --unfold " + n(unfold);
+    return a;
+  }
+};
+void add_stream(StreamList& list, const WindowStream& s) { list.emplace_back(s.key(), s.args()); }
+
 // DDR_PATCH (12 words): opcode 0x81, size 48, argument at +8, 64-bit byte
 // offset at +10.  Patches of the arguments in t move to argument 0 (base):
 // old offset o in region j -> t[arg][j] + o - j * kRegion.
@@ -11808,10 +11882,44 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
   return &prog;
 }
 
+// Address-free fingerprints of the submissions (record_submissions): the
+// executor refactor (plan B3) must give every submission the same program,
+// streams and buffer bindings.  A buffer is its first-use ordinal and size.
+struct SubmissionLog {
+  std::mutex mutex;
+  bool on = false;
+  std::vector<std::string> entries;
+};
+SubmissionLog& submission_log() {
+  static auto* log = new SubmissionLog();
+  return *log;
+}
+void log_submission(const ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets,
+                    ShimBo* base, const char* phase) {
+  auto& log = submission_log();
+  std::lock_guard<std::mutex> lock(log.mutex);
+  if (!log.on) return;
+  std::map<ShimBo*, size_t> ids;
+  auto id = [&](ShimBo* bo) {
+    auto [it, fresh] = ids.emplace(bo, ids.size());
+    return "b" + std::to_string(it->second) + ":" + std::to_string(shim_bo_size(bo));
+  };
+  std::string s = std::string(phase) + " " + prog.name + " base=" + id(base);
+  for (size_t k = 0; k < stream.size(); ++k) {
+    s += "\n  " + (stream[k].first.empty() ? std::string("-") : stream[k].first);
+    for (const auto& [arg, ts] : targets[k]) {
+      s += " a" + std::to_string(arg) + "=";
+      for (const auto& t : ts) s += id(t.bo) + "+" + std::to_string(t.off) + ",";
+    }
+  }
+  log.entries.push_back(std::move(s));
+}
+
 // Patches and joins the stages' streams (stream[k], targets[k]; empty key:
 // no stream) and runs them as one submission.
 void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets, ShimBo* base,
             const char* phase) {
+  log_submission(prog, stream, targets, base, phase);
   // Replay: the same keys and target addresses as this submission had last
   // time => its uploaded stream as it is (no join, patch or upload).
   ReplayArena::Instr* cached = nullptr;
@@ -11964,22 +12072,35 @@ struct Grid {
   // Per block.
   size_t margin(int64_t c) const { return static_cast<size_t>(wp + 1) * static_cast<size_t>(bw(c)) * 2; }
   size_t dbytes(int64_t c) const { return static_cast<size_t>(read_rows) * static_cast<size_t>(bw(c)) * 2 + margin(c); }
-  std::string tag(int64_t c) const { return "g" + std::to_string(conv_groups(c)) + "_w" + std::to_string(wp); }
-  std::string geo(int64_t c) const {
-    return "--groups " + std::to_string(conv_groups(c)) + " --wp " + std::to_string(wp);
+  // A conv stream on this grid writing c channels (its geometry only).
+  WindowStream conv(int64_t c) const {
+    WindowStream s;
+    s.groups = conv_groups(c);
+    s.wp = wp;
+    return s;
   }
   // The sum stage of two c-channel sources, a prologue each.
   // Sources of rows rs0 / rs1 channels wide (0: c; a pool's rows are 2 c:
   // max, index).
-  std::string sum_key(int64_t c, int64_t rs0 = 0, int64_t rs1 = 0) const {
-    const auto n = std::to_string(c / 64), w0 = std::to_string(rs0 ? rs0 : c), w1 = std::to_string(rs1 ? rs1 : c);
-    return "g" + std::to_string(gs) + "_w" + std::to_string(wp) + "_c" + n + "_s" + n + "x" + w0 + "-" + n + "x" + w1 +
-           "_p_a2";
+  WindowStream sum(int64_t c, int64_t rs0 = 0, int64_t rs1 = 0) const {
+    WindowStream s;
+    s.groups = gs;
+    s.wp = wp;
+    s.chunks = c / 64;
+    s.srcs = {{c / 64, rs0 ? rs0 : c}, {c / 64, rs1 ? rs1 : c}};
+    s.prologue = 1;
+    s.add = 2;
+    return s;
   }
-  std::string sum_args(int64_t c, int64_t rs0 = 0, int64_t rs1 = 0) const {
-    const auto n = std::to_string(c / 64), w0 = std::to_string(rs0 ? rs0 : c), w1 = std::to_string(rs1 ? rs1 : c);
-    return "--groups " + std::to_string(gs) + " --wp " + std::to_string(wp) + " --chunks " + n + " --srcs " + n +
-           ":" + w0 + "," + n + ":" + w1 + " --prologue 1 --add 2";
+  // The merge (DMA only): 4 phase regions of half-grid rows -> rows on this
+  // grid, `chunks` 64-channel chunks wide.
+  WindowStream merge(int64_t chunks) const {
+    WindowStream s;
+    s.groups = B;
+    s.wp = wp;
+    s.chunks = chunks;
+    s.merge = H;
+    return s;
   }
   // An output buffer of c-channel rows a stage writes `rows` rows of after
   // the margin; zero what it leaves (a pooled buffer holds another layout's
@@ -12726,35 +12847,33 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
   auto emit_split = [&](size_t k) {
     if (split_of[k] != int(k)) return;
     const auto& sx = *tensor_arg(node(k), 0);
-    const auto sc = std::to_string(Grid::bw(cin[k]) / 64), srs = std::to_string(split_src[k]->rs);
-    const std::string o4 = Grid::blocks(cin[k]) > 1 ? std::to_string(4 * cin[k]) : "";
-    const auto sb = std::to_string(sx.size(0)), sw = std::to_string(gfull.wp), sh = std::to_string(sx.size(2));
+    WindowStream s;
+    s.groups = sx.size(0);
+    s.wp = gfull.wp;
+    s.chunks = Grid::bw(cin[k]) / 64;
+    s.in_cin = split_src[k]->rs;
+    s.out_rs = Grid::blocks(cin[k]) > 1 ? 4 * cin[k] : 0;
+    s.split = sx.size(2);
     split_st[k] = stream.size();
-    for (int64_t b = 0; b < Grid::blocks(cin[k]); ++b)
-      stream.emplace_back("g" + sb + "_w" + sw + "_c" + sc + "_i" + srs + (o4.empty() ? "" : "_o" + o4) + "_u" + sh,
-                          "--groups " + sb + " --wp " + sw + " --chunks " + sc + " --in-cin " + srs +
-                              (o4.empty() ? "" : " --out-rs " + o4) + " --split " + sh);
+    for (int64_t b = 0; b < Grid::blocks(cin[k]); ++b) add_stream(stream, s);
   };
   for (size_t k = 0; k < n_st; ++k) {
     const auto ch = std::to_string(cin[k] / 64), ci = std::to_string(cin[k]);
     const bool nr = Grid::narrow(cout[k]);
     if (tc[k]) {
-      const auto rs = std::to_string(tcr[k].x->rs), nb = std::to_string(bias[k] ? 1 : 0);
-      const auto c = std::to_string(cin[k] / 64 + (bias[k] ? 1 : 0));
-      const std::string in = bias[k] ? "_s1x64-" + ch + "x" + rs : "_i" + rs;
-      const std::string in_args = bias[k] ? " --srcs 1:64," + ch + ":" + rs : " --in-cin " + rs;
-      const std::string f4 = bias[k] ? "_f4" : "", f4_args = bias[k] ? " --kernel 4" : "";
-      const auto mc = std::to_string(Grid::bw(cout[k]) / 64);
+      const int64_t nb = bias[k] ? 1 : 0, n = cin[k] / 64;
+      auto s = gup.conv(cout[k]);
+      s.chunks = n + nb;
+      if (bias[k]) s.srcs = {{1, 64}, {n, tcr[k].x->rs}};
+      else s.in_cin = tcr[k].x->rs;
+      s.classes = {nb, 0, 0, 0, n};
+      s.prologue = 16;
+      s.narrow = nr;
+      s.kernel = bias[k] ? 4 : 0;
       tcr[k].s0 = stream.size();
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
-        for (int ph = 0; ph < 4; ++ph) {
-          stream.emplace_back(gup.tag(cout[k]) + "_c" + c + in + "_t" + nb + "-0-0-0-" + ch + "_p16" + (nr ? "_n" : "") + f4,
-                              gup.geo(cout[k]) + " --chunks " + c + in_args + " --classes " + nb + ",0,0,0," + ch +
-                                  " --prologue 16" + (nr ? " --narrow 1" : "") + f4_args);
-        }
-        stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + mc + "_y" + std::to_string(g.H),
-                            "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " + mc +
-                                " --merge " + std::to_string(g.H));
+        for (int ph = 0; ph < 4; ++ph) add_stream(stream, s);
+        add_stream(stream, g.merge(Grid::bw(cout[k]) / 64));
       }
     } else if (s2[k]) {
       // The 4 phases of the input as one direct-rows input of 4 cin channels,
@@ -12763,29 +12882,24 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       // A bias: one more class-1 chunk (phase (0, 0) holds the centre tap)
       // reading ones (ones_rows), so the input is 2-3 sources: phase (0, 0)'s
       // chunks, the ones, the other phases' chunks (s2_targets).
-      const int64_t n = cin[k] / 64, nb = bias[k] ? 1 : 0;
-      const auto c4 = std::to_string((k1[k] ? n : 4 * n) + nb), i4 = std::to_string(4 * cin[k]), nn = std::to_string(n);
-      const std::string rest = k1[k] ? ",0,0,0" : "," + ch + "," + ch + "," + ch;
-      const std::string cls = "0," + std::to_string(n + nb) + rest;
-      std::string key_cls = cls;
-      for (auto& x : key_cls) x = x == ',' ? '-' : x;
+      const int64_t n = cin[k] / 64, nb = bias[k] ? 1 : 0, i4 = 4 * cin[k], r = k1[k] ? 0 : n;
       // Its split runs (one per input block, rows of 4 cin channels: block b
       // at channel b * 128 of each phase), then every phase chunk with the
       // input's prologue (a 1x1: phase (0, 0), class 1).
-      const std::string pm = split_of[k] < 0 ? "" : k1[k] ? "2" : "30";
       emit_split(k);
-      std::string in = "_c" + c4 + "_i" + i4, in_args = " --chunks " + c4 + " --in-cin " + i4;
-      if (bias[k]) {
-        in = "_c" + c4 + "_s" + nn + "x" + i4 + "-1x64" + (k1[k] ? "" : "-" + std::to_string(3 * n) + "x" + i4);
-        in_args = " --chunks " + c4 + " --srcs " + nn + ":" + i4 + ",1:64" + (k1[k] ? "" : "," + std::to_string(3 * n) + ":" + i4);
-      }
+      auto s = g.conv(cout[k]);
+      s.chunks = (k1[k] ? n : 4 * n) + nb;
+      if (!bias[k]) s.in_cin = i4;
+      else if (k1[k]) s.srcs = {{n, i4}, {1, 64}};
+      else s.srcs = {{n, i4}, {1, 64}, {3 * n, i4}};
+      s.classes = {0, n + nb, r, r, r};
+      s.prologue = split_of[k] < 0 ? 0 : k1[k] ? 2 : 30;
+      s.narrow = nr;
+      s.stats = stats[k];
+      s.kernel = k4[k] ? 4 : 0;
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
         sk[k].push_back(stream.size());
-        stream.emplace_back(
-            g.tag(cout[k]) + in + "_t" + key_cls + (pm.empty() ? "" : "_p" + pm) + (nr ? "_n" : "") + (stats[k] ? "_b" : "") +
-                (k4[k] ? "_f4" : ""),
-            g.geo(cout[k]) + in_args + " --classes " + cls + (pm.empty() ? "" : " --prologue " + pm) +
-                (nr ? " --narrow 1" : "") + (stats[k] ? " --stats 1" : "") + (k4[k] ? " --kernel 4" : ""));
+        add_stream(stream, s);
       }
     } else if (pool[k] && mx[k]) {
       // Max mode: [its split,] per 64-channel chunk a window reduce over the
@@ -12793,106 +12907,95 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
       // phase p's chunk; stride 1: class 0 of the input's rows), into rows
       // of 2 cin (max, index).
       emit_split(k);
-      const auto o2 = cin[k] > 64 ? std::to_string(2 * cin[k]) : "";
-      const std::string tail = (o2.empty() ? "" : "_o" + o2) + (psh[k].s == 2 && psh[k].k == 2 ? "_f2" : "") + "_r";
-      const std::string targs = (o2.empty() ? "" : " --out-rs " + o2) +
-                                (psh[k].s == 2 && psh[k].k == 2 ? " --kernel 2" : "") + " --max 1";
-      const auto G = "g" + std::to_string(g.groups) + "_w" + std::to_string(g.wp);
-      const auto Ga = "--groups " + std::to_string(g.groups) + " --wp " + std::to_string(g.wp);
-      mx_st[k] = stream.size();
-      for (int64_t ch = 0; ch < cin[k] / 64; ++ch) {
-        if (psh[k].s == 2) {
-          const auto r4 = std::to_string(4 * cin[k]);
-          stream.emplace_back(G + "_c4_s1x" + r4 + "-1x" + r4 + "-1x" + r4 + "-1x" + r4 + "_t0-1-1-1-1_p30" + tail,
-                              Ga + " --chunks 4 --srcs 1:" + r4 + ",1:" + r4 + ",1:" + r4 + ",1:" + r4 +
-                                  " --classes 0,1,1,1,1 --prologue 30" + targs);
-        } else {
-          const auto rs = std::to_string(mx_src[k]->rs);
-          stream.emplace_back(G + "_c1_i" + rs + "_p" + tail, Ga + " --chunks 1 --in-cin " + rs + " --prologue 1" + targs);
-        }
+      WindowStream s;
+      s.groups = g.groups;
+      s.wp = g.wp;
+      s.out_rs = cin[k] > 64 ? 2 * cin[k] : 0;
+      s.kernel = psh[k].s == 2 && psh[k].k == 2 ? 2 : 0;
+      s.max = true;
+      if (psh[k].s == 2) {
+        const int64_t r4 = 4 * cin[k];
+        s.chunks = 4;
+        s.srcs = {{1, r4}, {1, r4}, {1, r4}, {1, r4}};
+        s.classes = {0, 1, 1, 1, 1};
+        s.prologue = 30;
+      } else {
+        s.chunks = 1;
+        s.in_cin = mx_src[k]->rs;
+        s.prologue = 1;
       }
+      mx_st[k] = stream.size();
+      for (int64_t ch = 0; ch < cin[k] / 64; ++ch) add_stream(stream, s);
     } else if (S[k].kind == ChainStage::Conv && !parts[k].empty()) {
       // A cat / upsample input: its merges, then the conv over every part's
       // buffers (and the bias chunk).
-      std::string ks, as;
+      auto s = g.conv(cout[k]);
       for (auto& pt : parts[k]) {
         const int64_t per = Grid::pad(pt.c) / 64 / int64_t(pt.src.at.size());
         for (size_t b = 0; b < pt.src.at.size(); ++b) {
-          ks += (ks.empty() ? "" : "-") + std::to_string(per) + "x" + std::to_string(pt.src.rs);
-          as += (as.empty() ? "" : ",") + std::to_string(per) + ":" + std::to_string(pt.src.rs);
+          s.srcs.emplace_back(per, pt.src.rs);
           if (!pt.merged) continue;
           merge_runs.push_back({&pt, b, stream.size()});
-          const auto mc = std::to_string(pt.src.rs / 64);
-          stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + mc + "_y" + std::to_string(g.H),
-                              "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " + mc +
-                                  " --merge " + std::to_string(g.H));
+          add_stream(stream, g.merge(pt.src.rs / 64));
         }
       }
-      const auto n = std::to_string(part_chunks[k]), nall = std::to_string(part_chunks[k] + (bias[k] ? 1 : 0));
-      const std::string in = "_c" + nall + "_s" + ks + (bias[k] ? "-1x64_t" + n + "-1-0-0-0" : "");
-      const std::string in_args = " --chunks " + nall + " --srcs " + as + (bias[k] ? ",1:64 --classes " + n + ",1,0,0,0" : "");
+      s.chunks = part_chunks[k] + (bias[k] ? 1 : 0);
+      if (bias[k]) {
+        s.srcs.emplace_back(1, 64);
+        s.classes = {part_chunks[k], 1, 0, 0, 0};
+      }
+      s.prologue = 1;
+      s.narrow = nr;
+      s.stats = stats[k];
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
         sk[k].push_back(stream.size());
-        stream.emplace_back(g.tag(cout[k]) + in + "_p" + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
-                            g.geo(cout[k]) + in_args + " --prologue 1" + (nr ? " --narrow 1" : "") +
-                                (stats[k] ? " --stats 1" : ""));
+        add_stream(stream, s);
       }
     } else if (S[k].kind == ChainStage::Conv) {
       // Input: one direct-rows source, or a source per buffer (blocks); a
       // bias is one more input chunk in the 1-tap class: a source of ones
       // (channel 0) times the bias, added inside the matmul.
       const auto& sr = src[k][0];
-      const int64_t per = cin[k] / int64_t(sr.at.size());
-      std::string in, in_args;
-      const auto nall = std::to_string(cin[k] / 64 + (bias[k] ? 1 : 0));
-      // 1x1: every chunk (the bias one too) in class 1, each with its prologue.
-      const std::string k1_cls = "_t0-" + nall + "-0-0-0", k1_args = " --classes 0," + nall + ",0,0,0";
+      const int64_t per = cin[k] / int64_t(sr.at.size()), n = cin[k] / 64, nall = n + (bias[k] ? 1 : 0);
+      auto s = g.conv(cout[k]);
+      s.chunks = nall;
       if (sr.at.size() == 1 && !bias[k]) {
-        in = "_c" + ch + "_i" + std::to_string(sr.rs) + (k1[k] ? k1_cls : "");
-        in_args = " --chunks " + ch + " --in-cin " + std::to_string(sr.rs) + (k1[k] ? k1_args : "");
-      } else if (k1[k]) {
-        std::string ks, as;
-        for (size_t j = 0; j < sr.at.size(); ++j) {
-          ks += (j ? "-" : "") + std::to_string(per / 64) + "x" + std::to_string(sr.rs);
-          as += (j ? "," : "") + std::to_string(per / 64) + ":" + std::to_string(sr.rs);
-        }
-        in = "_c" + nall + "_s" + ks + (bias[k] ? "-1x64" : "") + k1_cls;
-        in_args = " --chunks " + nall + " --srcs " + as + (bias[k] ? ",1:64" : "") + k1_args;
+        s.in_cin = sr.rs;
       } else {
-        std::string ks, as;
-        for (size_t j = 0; j < sr.at.size(); ++j) {
-          ks += (j ? "-" : "") + std::to_string(per / 64) + "x" + std::to_string(sr.rs);
-          as += (j ? "," : "") + std::to_string(per / 64) + ":" + std::to_string(sr.rs);
-        }
-        const auto n = std::to_string(cin[k] / 64 + (bias[k] ? 1 : 0));
-        in = "_c" + n + "_s" + ks + (bias[k] ? "-1x64_t" + ch + "-1-0-0-0" : "");
-        in_args = " --chunks " + n + " --srcs " + as + (bias[k] ? ",1:64 --classes " + ch + ",1,0,0,0" : "");
+        for (size_t j = 0; j < sr.at.size(); ++j) s.srcs.emplace_back(per / 64, sr.rs);
+        if (bias[k]) s.srcs.emplace_back(1, 64);
       }
+      // 1x1: every chunk (the bias one too) in class 1, each with its prologue.
+      if (k1[k]) s.classes = {0, nall, 0, 0, 0};
+      else if (bias[k]) s.classes = {n, 1, 0, 0, 0};
+      s.prologue = k1[k] ? 2 : 1;
+      s.narrow = nr;
+      s.stats = stats[k];
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
         sk[k].push_back(stream.size());
-        stream.emplace_back(g.tag(cout[k]) + in + (k1[k] ? "_p2" : "_p") + (nr ? "_n" : "") + (stats[k] ? "_b" : ""),
-                            g.geo(cout[k]) + in_args + (k1[k] ? " --prologue 2" : " --prologue 1") +
-                                (nr ? " --narrow 1" : "") + (stats[k] ? " --stats 1" : ""));
+        add_stream(stream, s);
       }
     } else if (S[k].kind == ChainStage::Bn && coef[k].stage >= 0) {
       const size_t u = size_t(coef[k].stage);
       const bool sum = S[u].kind == ChainStage::Add;
       // A sum's or 1x1 conv's chunk slots are 2 objects apart (a conv's 10).
       const bool slot2 = sum || k1[u];
-      const auto cb = std::to_string(Grid::bw(cin[k]) / 64);
+      // Geometry-free: the consumer's geometry is in the parameter object.
+      WindowStream s;
+      s.groups = 1;
+      s.wp = 18;
+      s.chunks = s.coef = Grid::bw(cin[k]) / 64;
+      s.coef_slot = slot2 ? 2 : 10;
       for (int64_t i = 0; i < Grid::blocks(cin[k]); ++i)
         for (int64_t o = 0; o < (sum ? 1 : Grid::blocks(cout[u])); ++o) {
-          // Geometry-free: the consumer's geometry is in the parameter object.
           coef_runs.push_back({k, i, sum ? i : o});
           coef_stream.push_back(stream.size());
-          stream.emplace_back("g1_w18_c" + cb + "_k" + cb + (slot2 ? "s2" : ""),
-                              "--groups 1 --wp 18 --chunks " + cb + " --coef " + cb + (slot2 ? " --coef-slot 2" : ""));
+          add_stream(stream, s);
         }
     } else if (S[k].kind == ChainStage::Add) {
       for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
         sk[k].push_back(stream.size());
-        const int64_t bw = Grid::bw(cin[k]);
-        stream.emplace_back(g.sum_key(bw, src[k][0].rs, src[k][1].rs), g.sum_args(bw, src[k][0].rs, src[k][1].rs));
+        add_stream(stream, g.sum(Grid::bw(cin[k]), src[k][0].rs, src[k][1].rs));
       }
     }
   }
@@ -12909,34 +13012,37 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     // Several blocks: a run per block into rows of 4 cin channels (--out-rs,
     // block b at channel b * 128 of each phase).
     const auto& x = *tensor_arg(node(k), 0);
-    const int64_t bw = Grid::bw(cin[k]);
-    const auto n = std::to_string(bw / 64), ci = std::to_string(bw);
-    const std::string o4 = Grid::blocks(cin[k]) > 1 ? std::to_string(4 * cin[k]) : "";
-    const std::string key = "g" + std::to_string(x.size(0)) + "_w" + std::to_string(x.size(3) + 2) + "_c" + n + "_i" + ci +
-                            (o4.empty() ? "" : "_o" + o4) + "_x" + std::to_string(x.size(2));
+    WindowStream s;
+    s.groups = x.size(0);
+    s.wp = x.size(3) + 2;
+    s.chunks = Grid::bw(cin[k]) / 64;
+    s.in_cin = Grid::bw(cin[k]);
+    s.out_rs = Grid::blocks(cin[k]) > 1 ? 4 * cin[k] : 0;
+    s.phase = x.size(2);
+    const auto key = s.key();
     for (size_t q = 0; q < pstream.size() && pidx[k] < 0; ++q)
       if (pstream[q].first == key) pidx[k] = int(q);
     if (pidx[k] < 0) {
       pidx[k] = int(pstream.size());
-      pstream.emplace_back(key, "--groups " + std::to_string(x.size(0)) + " --wp " + std::to_string(x.size(3) + 2) +
-                                    " --chunks " + n + " --in-cin " + ci + (o4.empty() ? "" : " --out-rs " + o4) +
-                                    " --phase " + std::to_string(x.size(2)));
+      add_stream(pstream, s);
     }
   }
   // Pool runs (conv3x3w --pool): input rows of bw channels, one block.
   for (size_t k = 0; k < n_st; ++k) {
     if (!pool[k] || mx[k]) continue;
     const auto& x = *tensor_arg(node(k), 0);
-    const int64_t bw = Grid::bw(cin[k]);
-    const auto n = std::to_string(bw / 64), ci = std::to_string(bw);
-    const std::string key = "g" + std::to_string(x.size(0)) + "_w" + std::to_string(x.size(3) + 2) + "_c" + n + "_i" + ci +
-                            "_v" + std::to_string(x.size(2));
+    WindowStream s;
+    s.groups = x.size(0);
+    s.wp = x.size(3) + 2;
+    s.chunks = Grid::bw(cin[k]) / 64;
+    s.in_cin = Grid::bw(cin[k]);
+    s.pool = x.size(2);
+    const auto key = s.key();
     for (size_t q = 0; q < pstream.size() && pidx[k] < 0; ++q)
       if (pstream[q].first == key) pidx[k] = int(q);
     if (pidx[k] < 0) {
       pidx[k] = int(pstream.size());
-      pstream.emplace_back(key, "--groups " + std::to_string(x.size(0)) + " --wp " + std::to_string(x.size(3) + 2) +
-                                    " --chunks " + n + " --in-cin " + ci + " --pool " + std::to_string(x.size(2)));
+      add_stream(pstream, s);
     }
   }
   ChainProgram* pprog = nullptr;
@@ -14023,21 +14129,34 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     }
     return v;
   };
-  // dY's buffers as (chunks, row stride) input args and key.
-  auto src_spec = [](const OutsideSource& o, int64_t c, std::string& key, std::string& args) {
+  // dY's buffers as the stream's input: one direct-rows source, or one per
+  // buffer.
+  auto src_spec = [](const OutsideSource& o, int64_t c, WindowStream& s) {
     if (o.at.size() == 1) {
-      key += "_i" + std::to_string(o.rs);
-      args += " --in-cin " + std::to_string(o.rs);
+      s.in_cin = o.rs;
       return;
     }
-    std::string ks, as;
-    for (size_t j = 0; j < o.at.size(); ++j) {
-      const auto n = std::to_string(c / int64_t(o.at.size()) / 64), rs = std::to_string(o.rs);
-      ks += (j ? "-" : "") + n + "x" + rs;
-      as += (j ? "," : "") + n + ":" + rs;
-    }
-    key += "_s" + ks;
-    args += " --srcs " + as;
+    for (size_t j = 0; j < o.at.size(); ++j) s.srcs.emplace_back(c / int64_t(o.at.size()) / 64, o.rs);
+  };
+  // The dX of an upsample's or FromUp's dY on the full grid (identity or dY's
+  // prologue on its chunks) and the split of its first channels.
+  auto emit_up_dx = [&](size_t k) {
+    const int64_t xb = xbw[k];
+    auto s = gf.conv(xb);
+    s.chunks = cdy[k] / 64;
+    src_spec(up_dy[k], cdy[k], s);
+    s.prologue = 1;
+    s.narrow = Grid::narrow(xb);
+    add_stream(stream, s);
+  };
+  auto split = [&](const Grid& gs, int64_t chunks, int64_t in_rs) {
+    WindowStream s;
+    s.groups = gs.B;
+    s.wp = gs.wp;
+    s.chunks = chunks;
+    s.in_cin = in_rs;
+    s.split = gs.H;
+    add_stream(stream, s);
   };
   // Up: per block [the dX conv,] the split, the identity sum (sk[k][b]);
   // up_pre[k][b] its block's first stream.
@@ -14045,26 +14164,19 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
   for (size_t k = 0; k < n_st; ++k) {
     const int64_t c = cw[k], cb = Grid::bw(c);
     if (S[k].kind == BackwardStage::Up) {
-      const auto n4 = std::to_string(4 * cb / 64), r4 = std::to_string(4 * cb);
+      const int64_t n4 = 4 * cb / 64;
+      auto s = g.conv(c);
+      s.chunks = n4;
+      s.srcs = {{n4, 4 * cb}};
+      s.classes = {0, n4, 0, 0, 0};
+      s.prologue = 2;
+      s.narrow = Grid::narrow(c);
       for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
         up_pre[k].push_back(stream.size());
-        if (!S[k].dx_rows) {
-          const int64_t xb = xbw[k];
-          const auto ay = std::to_string(cdy[k] / 64);
-          std::string key = gf.tag(xb) + "_c" + ay, args = gf.geo(xb) + " --chunks " + ay;
-          src_spec(up_dy[k], cdy[k], key, args);
-          stream.emplace_back(key + "_p" + (Grid::narrow(xb) ? "_n" : ""),
-                              args + " --prologue 1" + (Grid::narrow(xb) ? " --narrow 1" : ""));
-        }
-        const auto xrs = std::to_string(up_xrs[k]);
-        stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(gf.wp) + "_c" + std::to_string(cb / 64) + "_i" +
-                                xrs + "_u" + std::to_string(gf.H),
-                            "--groups " + std::to_string(g.B) + " --wp " + std::to_string(gf.wp) + " --chunks " +
-                                std::to_string(cb / 64) + " --in-cin " + xrs + " --split " + std::to_string(gf.H));
+        if (!S[k].dx_rows) emit_up_dx(k);
+        split(gf, cb / 64, up_xrs[k]);
         sk[k].push_back(stream.size());
-        stream.emplace_back(g.tag(c) + "_c" + n4 + "_s" + n4 + "x" + r4 + "_t0-" + n4 + "-0-0-0_p2" + (Grid::narrow(c) ? "_n" : ""),
-                            g.geo(c) + " --chunks " + n4 + " --srcs " + n4 + ":" + r4 + " --classes 0," + n4 +
-                                ",0,0,0 --prologue 2" + (Grid::narrow(c) ? " --narrow 1" : ""));
+        add_stream(stream, s);
       }
       continue;
     }
@@ -14072,55 +14184,39 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       // The dX block on the full grid (identity or dY's prologue on its
       // chunks), then the split of its first c channels.
       pre_stream[k] = stream.size();
-      if (!S[k].dx_rows) {
-        const int64_t xb = xbw[k];
-        const auto ay = std::to_string(cdy[k] / 64);
-        std::string key = gf.tag(xb) + "_c" + ay, args = gf.geo(xb) + " --chunks " + ay;
-        src_spec(up_dy[k], cdy[k], key, args);
-        stream.emplace_back(key + "_p" + (Grid::narrow(xb) ? "_n" : ""),
-                            args + " --prologue 1" + (Grid::narrow(xb) ? " --narrow 1" : ""));
-      }
-      const auto xrs = std::to_string(up_xrs[k]);
-      stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(gf.wp) + "_c" + std::to_string(cb / 64) + "_i" +
-                              xrs + "_u" + std::to_string(gf.H),
-                          "--groups " + std::to_string(g.B) + " --wp " + std::to_string(gf.wp) + " --chunks " +
-                              std::to_string(cb / 64) + " --in-cin " + xrs + " --split " + std::to_string(gf.H));
+      if (!S[k].dx_rows) emit_up_dx(k);
+      split(gf, cb / 64, up_xrs[k]);
     }
     if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromPool) {
       // Per phase the select (identity conv of dY, identity prologue on its
       // class-1 chunks, eq epilogue on the index rows), then the merge.
       pre_stream[k] = stream.size();
-      const auto ay = std::to_string(cb / 64), ri = std::to_string(pidx_rows[k]->rs);
+      const int64_t ay = cb / 64;
+      auto s = gh.conv(c);
+      s.chunks = ay;
+      s.in_cin = pdx[k].dy.rs;
+      s.classes = {0, ay, 0, 0, 0};
+      s.prologue = 2;
+      s.narrow = Grid::narrow(c);
+      s.epilogue = pidx_rows[k]->rs;
       // pool3: a select per window index t (9), then the sums of phases 1-3.
-      for (int ph = 0; ph < (pool3[k] ? 9 : 4); ++ph) {
-        stream.emplace_back(gh.tag(c) + "_c" + ay + "_i" + std::to_string(pdx[k].dy.rs) + "_t0-" + ay + "-0-0-0_p2" +
-                                (Grid::narrow(c) ? "_n" : "") + "_e" + ri,
-                            gh.geo(c) + " --chunks " + ay + " --in-cin " + std::to_string(pdx[k].dy.rs) + " --classes 0," +
-                                ay + ",0,0,0 --prologue 2" + (Grid::narrow(c) ? " --narrow 1" : "") + " --epilogue " + ri);
-      }
+      for (int ph = 0; ph < (pool3[k] ? 9 : 4); ++ph) add_stream(stream, s);
       for (int ph = 1; ph < 4 && pool3[k]; ++ph) {
         const auto terms = pool3_terms(kStride2Phases[ph][0], kStride2Phases[ph][1]);
-        const auto n = std::to_string(terms.size() * size_t(cb / 64)), w = std::to_string(cb);
-        std::string ks, as;
-        for (size_t i = 0; i < terms.size(); ++i) {
-          ks += (i ? "-" : "") + ay + "x" + w;
-          as += (i ? "," : "") + ay + ":" + w;
-        }
-        stream.emplace_back(gh.tag(c) + "_c" + n + "_s" + ks + "_t0-" + n + "-0-0-0_p2" + (Grid::narrow(c) ? "_n" : ""),
-                            gh.geo(c) + " --chunks " + n + " --srcs " + as + " --classes 0," + n + ",0,0,0 --prologue 2" +
-                                (Grid::narrow(c) ? " --narrow 1" : ""));
+        const int64_t n = int64_t(terms.size()) * ay;
+        auto sm = gh.conv(c);
+        sm.chunks = n;
+        sm.srcs.assign(terms.size(), {ay, cb});
+        sm.classes = {0, n, 0, 0, 0};
+        sm.prologue = 2;
+        sm.narrow = Grid::narrow(c);
+        add_stream(stream, sm);
       }
-      stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + ay + "_y" + std::to_string(g.H),
-                          "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " + ay +
-                              " --merge " + std::to_string(g.H));
+      add_stream(stream, g.merge(ay));
     }
     if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT) {
-      const auto cyb = std::to_string(Grid::bw(cdy[k]) / 64);
       pre_stream[k] = stream.size();
-      stream.emplace_back("g" + std::to_string(gf.B) + "_w" + std::to_string(gf.wp) + "_c" + cyb + "_i" +
-                              std::to_string(dxt_rs[k]) + "_u" + std::to_string(gf.H),
-                          "--groups " + std::to_string(gf.B) + " --wp " + std::to_string(gf.wp) + " --chunks " + cyb +
-                              " --in-cin " + std::to_string(dxt_rs[k]) + " --split " + std::to_string(gf.H));
+      split(gf, Grid::bw(cdy[k]) / 64, dxt_rs[k]);
     }
     if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2) {
       // With a 1x1 shortcut (conv2): its dX lands on phase (0, 0) only, as
@@ -14131,61 +14227,51 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
       for (int ph = 0; ph < 4; ++ph) {
         const int64_t n = cdy[k] / 64 + (ph == 0 ? cy2 / 64 : 0);
-        const auto ay = std::to_string(n);
         // A 4x4: every phase the 2x2 taps of class 4 (dx_phase_taps).
         const int cls = dx_k4(k) ? 4 : ph + 1;
-        std::string key_cls, arg_cls;
-        for (int cl = 0; cl < 5; ++cl) {
-          key_cls += (cl ? "-" : "") + (cl == cls ? ay : std::string("0"));
-          arg_cls += (cl ? "," : "") + (cl == cls ? ay : std::string("0"));
-        }
-        const auto pm = std::to_string(1 << cls);
+        auto s = gh.conv(c);
+        s.chunks = n;
+        s.classes.assign(5, 0);
+        s.classes[size_t(cls)] = n;
+        s.prologue = int64_t(1) << cls;
         const auto srcs = dy_srcs(k, ph == 0);
-        std::string in, in_args;
-        if (srcs.size() == 1) {
-          in = "_i" + std::to_string(srcs[0].second);
-          in_args = " --in-cin " + std::to_string(srcs[0].second);
-        } else {
-          std::string ks, as;
-          for (size_t j = 0; j < srcs.size(); ++j) {
-            ks += (j ? "-" : "") + std::to_string(srcs[j].first) + "x" + std::to_string(srcs[j].second);
-            as += (j ? "," : "") + std::to_string(srcs[j].first) + ":" + std::to_string(srcs[j].second);
-          }
-          in = "_s" + ks;
-          in_args = " --srcs " + as;
-        }
-        stream.emplace_back(gh.tag(c) + "_c" + ay + in + "_t" + key_cls + "_p" + pm + (Grid::narrow(c) ? "_n" : ""),
-                            gh.geo(c) + " --chunks " + ay + in_args + " --classes " + arg_cls + " --prologue " + pm +
-                                (Grid::narrow(c) ? " --narrow 1" : ""));
+        if (srcs.size() == 1) s.in_cin = srcs[0].second;
+        else s.srcs = srcs;
+        s.narrow = Grid::narrow(c);
+        add_stream(stream, s);
       }
-      stream.emplace_back("g" + std::to_string(g.B) + "_w" + std::to_string(g.wp) + "_c" + std::to_string(cb / 64) + "_y" +
-                              std::to_string(g.H),
-                          "--groups " + std::to_string(g.B) + " --wp " + std::to_string(g.wp) + " --chunks " +
-                              std::to_string(cb / 64) + " --merge " + std::to_string(g.H));
+      add_stream(stream, g.merge(cb / 64));
       }
     }
     for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
       sk[k].push_back(stream.size());
       if (S[k].kind == BackwardStage::Bn) {
-        const auto sn = std::to_string(cb / 64);
-        stream.emplace_back("g1_w18_c" + sn + "_kb" + sn, "--groups 1 --wp 18 --chunks " + sn + " --coef " + sn + " --coef-bwd 1");
-        stream.emplace_back(g.sum_key(cb), g.sum_args(cb));
+        WindowStream s;
+        s.groups = 1;
+        s.wp = 18;
+        s.chunks = s.coef = cb / 64;
+        s.coef_bwd = true;
+        add_stream(stream, s);
+        add_stream(stream, g.sum(cb));
         continue;
+      }
+      auto s = g.conv(c);
+      s.narrow = Grid::narrow(c);
+      if (S[k].kind == BackwardStage::Epi) {
+        s.epilogue = mrows[k][size_t(ob)].rs;
+        s.epi_dot = dot[k] ? drows[k][size_t(ob)].rs : 0;
       }
       if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT) {
         // The split's 4 phases of dY in classes 1-4 (conv3x3w TAPS4), each
         // chunk with an identity prologue (zeroes the split's unwritten
         // pads), then the epilogue.
-        const int64_t cyb = Grid::bw(cdy[k]);
-        const auto n = std::to_string(cyb / 64), c4 = std::to_string(4 * cyb / 64), i4 = std::to_string(4 * cyb);
-        const auto me = std::to_string(mrows[k][size_t(ob)].rs);
-        const auto de = dot[k] ? std::to_string(drows[k][size_t(ob)].rs) : std::string();
-        const std::string nr = Grid::narrow(c) ? "_n" : "", nr_args = Grid::narrow(c) ? " --narrow 1" : "";
-        stream.emplace_back(g.tag(c) + "_c" + c4 + "_i" + i4 + "_t0-" + n + "-" + n + "-" + n + "-" + n + "_p30" + nr + "_e" + me +
-                                (dot[k] ? "_d" + de : "") + "_f4",
-                            g.geo(c) + " --chunks " + c4 + " --in-cin " + i4 + " --classes 0," + n + "," + n + "," + n + "," + n +
-                                " --prologue 30" + nr_args + " --epilogue " + me + (dot[k] ? " --epi-dot " + de : "") +
-                                " --kernel 4");
+        const int64_t cyb = Grid::bw(cdy[k]), n = cyb / 64;
+        s.chunks = 4 * n;
+        s.in_cin = 4 * cyb;
+        s.classes = {0, n, n, n, n};
+        s.prologue = 30;
+        s.kernel = 4;
+        add_stream(stream, s);
         continue;
       }
       // Sources: the dz stage's blocks (dense), the identity source.
@@ -14213,39 +14299,21 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
           b += cb / 64;
         }
       }
-      std::string key = g.tag(c) + "_c" + std::to_string(a + b), args = g.geo(c) + " --chunks " + std::to_string(a + b);
+      s.chunks = a + b;
       if (srcs.size() == 1 && b == 0) {
-        key += "_i" + std::to_string(srcs[0].second);
-        args += " --in-cin " + std::to_string(srcs[0].second);
+        s.in_cin = srcs[0].second;
       } else {
-        std::string ks, as;
-        for (size_t j = 0; j < srcs.size(); ++j) {
-          ks += (j ? "-" : "") + std::to_string(srcs[j].first) + "x" + std::to_string(srcs[j].second);
-          as += (j ? "," : "") + std::to_string(srcs[j].first) + ":" + std::to_string(srcs[j].second);
-        }
-        key += "_s" + ks + (b ? "_t" + std::to_string(a) + "-" + std::to_string(b) + "-0-0-0" : "");
-        args += " --srcs " + as + (b ? " --classes " + std::to_string(a) + "," + std::to_string(b) + ",0,0,0" : "");
+        s.srcs = srcs;
+        if (b) s.classes = {a, b, 0, 0, 0};
       }
       if (pro[k]) {
-        key += "_p";
-        args += " --prologue 1";
+        s.prologue = 1;
       } else if (S[k].kind == BackwardStage::Epi &&
                  (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool ||
                   S[k].grad == BackwardStage::FromUp || S[k].grad == BackwardStage::FromSlice)) {  // the identity chunks (class 1)
-        key += "_p2";
-        args += " --prologue 2";
+        s.prologue = 2;
       }
-      if (Grid::narrow(c)) {
-        key += "_n";
-        args += " --narrow 1";
-      }
-      if (S[k].kind == BackwardStage::Epi) {
-        const auto me = std::to_string(mrows[k][size_t(ob)].rs);
-        const auto de = dot[k] ? std::to_string(drows[k][size_t(ob)].rs) : std::string();
-        key += "_e" + me + (dot[k] ? "_d" + de : "");
-        args += " --epilogue " + me + (dot[k] ? " --epi-dot " + de : "");
-      }
-      stream.emplace_back(key, args);
+      add_stream(stream, s);
     }
   }
   const char* why = nullptr;
@@ -16594,6 +16662,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     });
   }
   m.def("set_npu_mode", [](int mode) { g_npu_mode.store(mode); });
+  // Test hook (plan B3 equivalence): start / stop recording submission
+  // fingerprints; returns and clears what was recorded.
+  m.def("record_submissions", [](bool on) {
+    auto& log = chain_exec::submission_log();
+    std::lock_guard<std::mutex> lock(log.mutex);
+    log.on = on;
+    return std::exchange(log.entries, {});
+  });
   m.def("conv3x3w_npu_runs", []() { return g_conv3x3w_npu_runs.load(); });
   m.def("iron_builds_pending", []() {
     int n = 0;
