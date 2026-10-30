@@ -4426,7 +4426,9 @@ struct XdnaConv3x3wDwRuntime {
   static constexpr int64_t kKStep = 64;
   static constexpr int64_t kGroupOutRows = 2048;
   static constexpr int64_t kGroupRows = 2182;
-  static constexpr int64_t kMaxChunks = 15;  // shim stride limit (2^20 words)
+  // Beyond 15 chunks a packed operand's fill takes one group per task
+  // (conv3x3w_dw.py per_task: the shim stride limit).
+  static constexpr int64_t kMaxChunks = 32;
   static constexpr int64_t kAcc = 3 * 64 * 32;
   static constexpr int64_t kCols = 6, kRows = 4;
 
@@ -9066,9 +9068,23 @@ at::Tensor phase_channels(const at::Tensor& x) {
   return out;
 }
 
+// x's phase (0, 0) (B, C, ceil(H / 2), ceil(W / 2)): x[c] at (2 i, 2 j), all
+// a 1x1 stride-2 conv reads (a host tensor).
+at::Tensor phase00(const at::Tensor& x) {
+  ensure_host_current(x);
+  const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+  c10::InferenceMode no_cache;  // see im2col_operands
+  auto out = xdna_empty_like_shape({c10::SymInt(B), c10::SymInt(C), c10::SymInt((H + 1) / 2), c10::SymInt((W + 1) / 2)},
+                                   x.scalar_type());
+  cpu_alias(out).copy_(cpu_alias(x).slice(2, 0, H, 2).slice(3, 0, W, 2));
+  mark_host_dirty(out);
+  return out;
+}
+
 // The dW of a 1x1, 4x4 stride-2 (also transposed) or im2col conv on the NPU
 // dW program, as the 3x3 dW of operands transformed on the host: a 1x1 its
-// centre tap (stride 2: the 3x3 stride-2 dW, whose centre reads x[2 o]); an
+// centre tap (stride 2: of its input's phase (0, 0), the only pixels it
+// reads: the 3x3 stride-2 dW would compute 4 phases x 9 taps for it); an
 // im2col conv the 1x1 dW of its im2col; a 4x4 stride 2 the 3x3 stride-1 dW of
 // its input's phase channels against dY on the half grid, phase (a, b)'s tap
 // (ty, tx) its kernel index (2 ty - 1 + a, 2 tx - 1 + b) (16 of the 36); a
@@ -9104,13 +9120,11 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
   } else {
     return std::nullopt;
   }
-  // The 3x3 dW's operands: x3, dy3 (its grad_output), its stride.
+  // The 3x3 stride-1 dW's operands: x3, dy3 (its grad_output).
   at::Tensor x3, dy3;
-  int64_t s3 = 1;
   if (kind == Kind::K1) {
-    x3 = input;
+    x3 = s == 2 ? phase00(input) : input;
     dy3 = grad_output;
-    s3 = s;
   } else if (kind == Kind::Im2col) {
     // The forward's stem rows when it made them (their pad ring is data: only
     // the dW's direct read, never a host pack, may take them).
@@ -9133,7 +9147,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
   }
   const int64_t co = dy3.size(1), ci = x3.size(1);
   auto w3 = xdna_empty_like_shape({c10::SymInt(co), c10::SymInt(ci), c10::SymInt(3), c10::SymInt(3)}, weight.scalar_type());
-  const std::vector<c10::SymInt> st3 = {s3, s3}, one = {1, 1}, zero = {0, 0};
+  const std::vector<c10::SymInt> one = {1, 1}, zero = {0, 0};
   // No size floor (min_macs): these kernels have no other NPU path, and the
   // deferred dW runs in the dW program's batch after the last dX, so a small
   // one adds its run, not a program switch.
@@ -9142,9 +9156,9 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     DwNpu() { g_conv_dw_npu = true; }
     ~DwNpu() { g_conv_dw_npu = was; }
   } dw_npu;
-  auto plan = dw_slot->plan(x3, dy3, w3, st3, one, one, false, zero, 1);
+  auto plan = dw_slot->plan(x3, dy3, w3, one, one, one, false, zero, 1);
   if (!plan || !dw_slot->ready(*plan)) return std::nullopt;
-  auto gw3 = std::get<1>(convolution_backward_overrideable_xdna(dy3, x3, w3, st3, one, one, false, zero, 1,
+  auto gw3 = std::get<1>(convolution_backward_overrideable_xdna(dy3, x3, w3, one, one, one, false, zero, 1,
                                                                  {false, true, false}));
   // The weight's dW from the 3x3 one (cpu tensors).
   const int64_t C = weight.size(1);  // a transposed conv's weight is (cin, cout, 4, 4): C = cout

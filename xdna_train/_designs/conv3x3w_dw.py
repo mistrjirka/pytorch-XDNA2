@@ -124,8 +124,13 @@ def conv3x3w_dw(
 ):
     # A group reads rows up to 2048 + 2 * wp + 2 of its GROUP_ROWS.
     assert 3 <= wp <= (GROUP_ROWS - GROUP_OUT_ROWS - 2) // 2 and groups >= 1
-    # Shim strides are limited to 2^20 32-bit words.
-    assert max(chunks, cochunks) * GROUP_ROWS * K_STEP // 2 < (1 << 20)
+    # Shim strides hold < 2^20 32-bit words: when an operand's group stride
+    # (packed: all its chunks' rows) is beyond that, a fill task covers one
+    # group (its outer stride unused: 0), e.g. a stride-2 dW of 256 -> 512
+    # channels (16 phase chunks).
+    x_gs = GROUP_OUT_ROWS * x_rs if x_rs else chunks * GROUP_ROWS * K_STEP
+    d_gs = GROUP_OUT_ROWS * d_rs if d_rs else cochunks * GROUP_ROWS * K_STEP
+    per_task = MAX_ITER if max(x_gs, d_gs) // 2 < (1 << 20) else 1
 
     X_l2_ty = np.ndarray[(WIN, K_STEP), np.dtype[bfloat16]]
     D_l2_ty = np.ndarray[(STEP, CO_ROW), np.dtype[bfloat16]]
@@ -213,10 +218,10 @@ def conv3x3w_dw(
         if x_rs:
             base = (g0 * GROUP_OUT_ROWS + dy * wp) * x_rs + chunk * K_STEP
             return TensorAccessPattern((x_elems,), base, [ng, STEPS_PER_GROUP, WIN, K_STEP],
-                                       [GROUP_OUT_ROWS * x_rs, STEP * x_rs, x_rs, 1])
+                                       [x_gs if ng > 1 else 0, STEP * x_rs, x_rs, 1])
         base = (g0 * chunks + chunk) * GROUP_ROWS * K_STEP + dy * wp * K_STEP
         return TensorAccessPattern((x_elems,), base, [ng, STEPS_PER_GROUP, WIN, K_STEP],
-                                   [chunks * GROUP_ROWS * K_STEP, STEP * K_STEP, K_STEP, 1])
+                                   [x_gs if ng > 1 else 0, STEP * K_STEP, K_STEP, 1])
 
     def d_tap(q, g0, ng):
         chunk = 2 * co_pass + q // 2
@@ -224,10 +229,10 @@ def conv3x3w_dw(
         if d_rs:
             base = (g0 * GROUP_OUT_ROWS + wp + 1) * d_rs + chunk * K_STEP + (q % 2) * CO_ROW
             return TensorAccessPattern((d_elems,), base, [ng, STEPS_PER_GROUP, STEP, CO_ROW],
-                                       [GROUP_OUT_ROWS * d_rs, STEP * d_rs, d_rs, 1])
+                                       [d_gs if ng > 1 else 0, STEP * d_rs, d_rs, 1])
         base = ((g0 * cochunks + chunk) * GROUP_ROWS + wp + 1) * K_STEP + (q % 2) * CO_ROW
         return TensorAccessPattern((d_elems,), base, [ng, STEPS_PER_GROUP, STEP, CO_ROW],
-                                   [cochunks * GROUP_ROWS * K_STEP, STEP * K_STEP, K_STEP, 1])
+                                   [d_gs if ng > 1 else 0, STEP * K_STEP, K_STEP, 1])
 
     def write_params(*bufs):
         for buf in bufs:
@@ -240,11 +245,12 @@ def conv3x3w_dw(
         for col in barriers:
             for bar in col:
                 rt.set_barrier(bar, 1)
-        # One fill task per channel per <= 64 groups (iteration counter limit);
-        # at most 2 in flight so a shim task queue (depth 4) never overflows.
+        # One fill task per channel per <= 64 groups (iteration counter limit;
+        # per_task); at most 2 in flight so a shim task queue (depth 4) never
+        # overflows.
         prev = None
-        for g0 in range(0, groups, MAX_ITER):
-            ng = min(MAX_ITER, groups - g0)
+        for g0 in range(0, groups, per_task):
+            ng = min(per_task, groups - g0)
             tg = rt.task_group()
             for c in range(COLS):
                 rt.fill(X_l3[c].prod(), x, tap=x_tap(c, g0, ng), task_group=tg, wait=True,
