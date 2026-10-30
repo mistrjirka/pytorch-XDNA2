@@ -92,8 +92,11 @@ The window design keeps kernel declarations in `window_kernels.py`, FIFO allocat
 in `window_dataflow.py`, chained DMA tasks in `dma_tasks.py`, and compatibility
 program selection in `window_program.py`. `conv3x3w.py` emits stage streams.
 `engine_catalogue.py` declares kernel dependencies and supported fragment
-attachments. `window_worker.py` assembles the selected core loops. Without an
-explicit engine set it preserves the existing shared worker. These modules do
+attachments. `window_fragments.py` holds the per-chunk input prologue, tile
+epilogue and output statistics, each with its own kernels and saved state.
+`window_worker.py` has one emitter per engine loop and attaches only the selected
+fragments to them. Without an explicit engine set it preserves the existing
+shared worker, instruction for instruction. These modules do
 not yet compose dW and Adam into the same program.
 
 `core_stages.py` binds compatible chunk stages to one worker and captures all
