@@ -9,7 +9,8 @@ numpy bit for bit, on inputs with many ties (ReLU zeros, few levels).
 Backward: per phase p, dY * (index == p): exactly 0 off the mask, dY within
 the identity conv's bfp16 rounding of its input on it.
 
-Runs with the system Python (pyxrt).
+Runs with the system Python (pyxrt). Add --selected to build the pool
+and convolution consumers from independent selected-engine programs.
 usage: run_conv3x3w_pool_hw.py ARTIFACT_DIR
 ARTIFACT_DIR holds conv3x3w-phase+pool.xclbin, conv3x3w.xclbin and the
 streams g8_w18_c1_i64_v16, g8_w18_c2_i128_v16 (--groups 8 --wp 18 --chunks
@@ -24,6 +25,11 @@ import pyxrt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"))
 import conv3x3w_host as h  # noqa: E402
+from engine_catalogue import select_window_program
+
+selected = "--selected" in sys.argv[2:]
+selections = {"phase+pool": select_window_program("pool", "none"),
+              "base": select_window_program("conv", "epilogue")}
 
 art = Path(sys.argv[1])
 B, H, W = 8, 16, 16
@@ -39,7 +45,9 @@ progs = {}
 
 def kernel(program):
     if program not in progs:
-        xb = pyxrt.xclbin(str(art / ("conv3x3w.xclbin" if program == "base" else f"conv3x3w-{program}.xclbin")))
+        image = (f"conv3x3w-{selections[program].identity}.xclbin" if selected else
+                 "conv3x3w.xclbin" if program == "base" else f"conv3x3w-{program}.xclbin")
+        xb = pyxrt.xclbin(str(art / image))
         dev.register_xclbin(xb)
         ctx = pyxrt.hw_context(dev, xb.get_uuid())
         progs[program] = (ctx, pyxrt.kernel(ctx, "MLIR_AIE"))
@@ -82,7 +90,8 @@ def patched(words, targets, base):
 def run(key, program, targets):
     k = kernel(program)
     base = targets[0][0][0]
-    ins = patched(np.fromfile(art / f"{key}.bin", np.uint32), targets, base)
+    suffix = "__" + selections[program].identity if selected else ""
+    ins = patched(np.fromfile(art / f"{key}{suffix}.bin", np.uint32), targets, base)
     k(3, bo(k, 1, ins, instr=True), len(ins), base, base, base, base, base).wait(20000)
 
 

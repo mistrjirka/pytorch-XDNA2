@@ -29,6 +29,8 @@ ARTIFACT_DIR holds conv3x3w-stats+coef.xclbin, conv3x3w-coef+epilogue.xclbin
   bwd: --in-cin 128 --epilogue 128 [--epi-dot 128]; --coef 2 --coef-bwd 1;
        the sum above; --chunks 4 --srcs 2:128,2:128 --classes 2,2,0,0,0
        --epilogue 128 --epi-dot 128
+Add --selected to use conv+sum+coef programs with prologue+stats forward
+and prologue+epilogue backward, omitting all other worker loops.
 """
 import sys, time
 from pathlib import Path
@@ -37,6 +39,11 @@ import pyxrt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"))
 import conv3x3w_host as h  # noqa: E402
+from engine_catalogue import select_window_program
+
+selected = "--selected" in sys.argv[2:]
+selections = {name: select_window_program("conv+sum+coef", fragments) if selected else None
+              for name, fragments in (("f", "prologue+stats"), ("b", "prologue+epilogue"))}
 
 art = Path(sys.argv[1])
 B, H, W = (int(v) for v in sys.argv[2:5]) if len(sys.argv) > 4 else (8, 16, 16)
@@ -49,7 +56,8 @@ REGION = 1 << 28
 dev = pyxrt.device(0)
 progs = {}
 for name in ("f", "b"):
-    xb = pyxrt.xclbin(str(art / f"conv3x3w-{'stats+coef' if name == 'f' else 'coef+epilogue'}.xclbin"))
+    program = selections[name].identity if selected else "stats+coef" if name == "f" else "coef+epilogue"
+    xb = pyxrt.xclbin(str(art / f"conv3x3w-{program}.xclbin"))
     dev.register_xclbin(xb)
     ctx = pyxrt.hw_context(dev, xb.get_uuid())
     progs[name] = (ctx, pyxrt.kernel(ctx, "MLIR_AIE"))
@@ -236,7 +244,8 @@ base = Bf["s0"]
 
 
 def streams(name, stages):
-    P = [patched(np.fromfile(art / f"{key}.bin", np.uint32), t, base) for key, t in stages]
+    suffix = "__" + selections[name].identity if selected else ""
+    P = [patched(np.fromfile(art / f"{key}{suffix}.bin", np.uint32), t, base) for key, t in stages]
     k = progs[name][1]
     return k, [(bo(1, p, instr=True, k=k), len(p)) for p in P], (bo(1, join(P), instr=True, k=k), len(join(P)))
 

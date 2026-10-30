@@ -14,7 +14,8 @@ g1_w10_c4_i256_t0-1-1-1-1_p30_r (--groups 1 --wp 10 --chunks 4 --in-cin 256
 --classes 0,1,1,1,1 --prologue 30 --max 1), g2_w18_c1_i64_p_r (--groups 2
 --wp 18 --chunks 1 --in-cin 64 --prologue 1 --max 1) and
 g1_w10_c4_i256_t0-1-1-1-1_p30_f2_r (the first with --kernel 2), each built
-with --program stats+coef+max)
+with --program stats+coef+max). Add --selected to check the same streams
+built with --engines max --program prologue (no convolution code).
 """
 import sys
 from pathlib import Path
@@ -23,13 +24,16 @@ import pyxrt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"))
 import conv3x3w_host as h  # noqa: E402
+from engine_catalogue import select_window_program
 
 art = Path(sys.argv[1])
+selection = select_window_program("max", "prologue") if "--selected" in sys.argv[2:] else None
+program_suffix = "__" + selection.identity if selection else ""
 B, H, W, C, SLOPE = 8, 16, 16, 64, 0.2
 NEG_INF = 0xFF80
 REGION = 1 << 28
 dev = pyxrt.device(0)
-xb = pyxrt.xclbin(str(art / "conv3x3w-stats+coef+max.xclbin"))
+xb = pyxrt.xclbin(str(art / (f"conv3x3w-{selection.identity}.xclbin" if selection else "conv3x3w-stats+coef+max.xclbin")))
 dev.register_xclbin(xb)
 ctx = pyxrt.hw_context(dev, xb.get_uuid())
 kern = pyxrt.kernel(ctx, "MLIR_AIE")
@@ -46,7 +50,7 @@ def bo(gid, data=None, nbytes=0, instr=False):
 
 
 def run(key, targets):
-    w = np.fromfile(art / f"{key}.bin", np.uint32).copy()
+    w = np.fromfile(art / f"{key}{program_suffix}.bin", np.uint32).copy()
     base = targets[0]
     i = 4
     while i + 11 < len(w):  # every DDR patch onto argument 0 (any-BO patching)

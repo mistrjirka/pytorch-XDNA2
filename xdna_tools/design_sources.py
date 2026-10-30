@@ -6,7 +6,8 @@ from pathlib import Path
 # modules, so unrelated design caches stay valid. Add every transitive local
 # import here: omitting one can run new instruction streams on stale code.
 _DESIGN_MODULES = {
-    "conv3x3w": ("dma_tasks.py", "window_dataflow.py", "window_kernels.py", "window_program.py"),
+    "conv3x3w": ("dma_tasks.py", "engine_catalogue.py", "program_resources.py", "window_dataflow.py",
+                 "window_kernels.py", "window_program.py", "window_worker.py"),
 }
 
 

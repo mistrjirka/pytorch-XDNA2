@@ -90,9 +90,25 @@ numerical agreement and dispatch counts as well as wall time. See
 
 The window design keeps kernel declarations in `window_kernels.py`, FIFO allocation
 in `window_dataflow.py`, chained DMA tasks in `dma_tasks.py`, and compatibility
-program selection in `window_program.py`. `conv3x3w.py` still emits stage streams
-and runs the existing shared worker loop. These modules do not yet compose dW
-and Adam into the same program.
+program selection in `window_program.py`. `conv3x3w.py` emits stage streams.
+`engine_catalogue.py` declares kernel dependencies and supported fragment
+attachments. `window_worker.py` assembles the selected core loops. Without an
+explicit engine set it preserves the existing shared worker. These modules do
+not yet compose dW and Adam into the same program.
+
+For example, `conv3x3w.py --engines sum --program none` builds only the sum's
+worker and kernels. `--engines conv+sum --program prologue` builds both engines
+with their shared input transform. Other shape/stream arguments are unchanged.
+The generator rejects streams which need an engine or attachment absent from
+the selected program. Selected programs and their streams have distinct cache
+identities because removing code can change static buffer addresses.
+
+A full build writes a `.resources.json` beside its xclbin before removing the
+linker artifacts. It records actual linked sections and symbols per core,
+compiler/link-input identity, and the 16 KB code check. It does not claim to
+verify data-path compatibility: FIFO and stack reservations require the allocated
+MLIR and linker addresses, not just ELF `.data`/`.bss`. Whole-step partitioning
+still uses the old estimates until that resource model is integrated.
 
 Every transitive local compiler source must appear in
 `xdna_tools/design_sources.py`. The runtime hashes these sources before choosing

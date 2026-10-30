@@ -163,6 +163,10 @@ static void max_window(const bfloat16 *__restrict w, const bfp16ebs8 *__restrict
 void matmul_window(const bfloat16 *__restrict pWin,
                    const bfp16ebs8 *__restrict pB,
                    bfloat16 *__restrict pC, int32_t tap_rows, int32_t mode) {
+#ifdef MAX_ONLY
+  // A max-only program uses the tap walker but needs no matmul code.
+  max_window(pWin + tap_rows * 8, pB, pC);
+#else
 #ifdef MAX_BODY
   if (mode == 3) {
     max_window(pWin + tap_rows * 8, pB, pC);
@@ -177,6 +181,7 @@ void matmul_window(const bfloat16 *__restrict pWin,
       pWin + tap_rows * 8, pB, pC + (mode == 1 ? half : 0),
       mode == 2 ? 2 * (DIM_N / t) : DIM_N / t);
   aie::set_rounding(saved_rounding);
+#endif
 }
 #endif
 

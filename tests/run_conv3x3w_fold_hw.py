@@ -10,18 +10,24 @@ offset) -> every pixel of its full-grid conv output rows.
 Runs with the system Python (pyxrt).
 usage: run_conv3x3w_fold_hw.py ARTIFACT_DIR   (holds conv3x3w.xclbin and
 g32_w4_c2_i128_o2048_h2, g32_w4_c2_i512_o128_j2 (2x2, 512 channels: B32),
-g8_w9_c2_i128_o6272_h7, g8_w9_c2_i128_o128_j7 (7x7, 128 channels: B8))
+g8_w9_c2_i128_o6272_h7, g8_w9_c2_i128_o128_j7 (7x7, 128 channels: B8)).
+Add --selected for the same streams built with --engines copy --program none.
 """
 import sys
 from pathlib import Path
 import numpy as np
 import pyxrt
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"))
+from engine_catalogue import select_window_program
+
 art = Path(sys.argv[1])
+selection = select_window_program("copy", "none") if "--selected" in sys.argv[2:] else None
+suffix = "__" + selection.identity if selection else ""
 REGION = 1 << 28
 SENT = 0x5A5A
 dev = pyxrt.device(0)
-xb = pyxrt.xclbin(str(art / "conv3x3w.xclbin"))
+xb = pyxrt.xclbin(str(art / (f"conv3x3w-{selection.identity}.xclbin" if selection else "conv3x3w.xclbin")))
 dev.register_xclbin(xb)
 ctx = pyxrt.hw_context(dev, xb.get_uuid())
 kern = pyxrt.kernel(ctx, "MLIR_AIE")
@@ -40,7 +46,7 @@ def bo(gid, data=None, nbytes=0, instr=False):
 
 def run(key, targets):
     """targets: argument -> (bo, byte offset); every DDR patch onto argument 0."""
-    w = np.fromfile(art / f"{key}.bin", np.uint32).copy()
+    w = np.fromfile(art / f"{key}{suffix}.bin", np.uint32).copy()
     base = targets[0][0]
     i = 4
     while i + 11 < len(w):

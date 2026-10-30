@@ -126,8 +126,15 @@ into one submission, each stage reading the previous stage's buffers):
      sample's conv output row on the 1 x 1 grid (row 9 b, --in-cin) into
      every pixel of its full-grid conv output rows (--out-rs), one fill /
      drain pair per pixel, 4 at a time (one per merge column).
-  --program: which program's xclbin a build writes (the fragments it keeps,
-     program_keeps).
+  --engines conv+sum+...: an explicit engine set in catalogue order. Core
+     loops and kernels not selected are absent, not stubs. --program names
+     attached fragments (prologue, stats, epilogue), or none; intrinsic engine
+     bodies such as max and coef are included by their engine selection.
+     Empty --engines keeps the existing shared-worker program contract.
+     Selected programs and their streams have separate identities.
+  --program: which compatibility program's xclbin a build writes (the
+     fragments it keeps, program_keeps), or the explicit engine set's attached
+     fragments. A full build also writes a .resources.json code-size report.
 """
 
 import argparse
@@ -144,12 +151,12 @@ from aie.helpers.taplib import TensorAccessPattern, TensorTiler2D
 import aie.iron as iron
 from aie.iron import (Buffer, CompileTime, In, Out, Program,
                       Runtime, Worker, WorkerRuntimeBarrier)
-from aie.iron.controlflow import range_
 from aie.iron.device import Tile
-from aie.dialects.arith import index_cast
-from aie.ir import IndexType, IntegerType
 
 from dma_tasks import ChainDrain, ChainFill
+from engine_catalogue import select_window_program
+from window_worker import WORKER_KERNELS, create_window_worker
+from program_resources import write_code_resources
 from window_dataflow import create_window_data_path
 from window_kernels import declare_window_kernels
 from window_program import FRAGMENTS, FRAGMENT_BYTES, PROGRAM_BYTES, program_keeps, xclbin_name
@@ -386,6 +393,7 @@ def conv3x3w(
     maxp: CompileTime[int] = 0,
     fold: CompileTime[int] = 0,
     unfold: CompileTime[int] = 0,
+    engines: CompileTime[str] = "",
     srcs: CompileTime[str] = "",
     out_rs: CompileTime[int] = 0,
 ):
@@ -511,7 +519,15 @@ def conv3x3w(
     # product sums use x2 (a residual block's BN2 input) while the mask
     # comes from x.  3 A tasks per group: one group in flight.
     assert not epi_dot or epilogue
-    drops = tuple(f for f in FRAGMENTS if f not in program_keeps(program))
+    selection = select_window_program(engines, program)
+    kept = program_keeps(program) if selection is None else selection.bodies
+    if selection is not None:
+        stage_engine = ("copy" if merge or split or fu else "coef" if coef else "phase" if phase else
+                        "pool" if pool else "sum" if add else "materialize" if mat else "max" if maxp else "conv")
+        attachments = tuple(name for name, needed in (("prologue", prologue), ("epilogue", epilogue), ("stats", stats))
+                            if needed)
+        selection.require(stage_engine, attachments)
+    drops = tuple(f for f in FRAGMENTS if f not in kept)
     assert not (phase and "phase" in drops), f"program {program} leaves out the phase fragment"
     assert not (maxp and "max" in drops), f"program {program} leaves out the max fragment"
     assert not (pool and "pool" in drops), f"program {program} leaves out the pool fragment"
@@ -579,7 +595,7 @@ def conv3x3w(
          "GROUP_OUT": GROUP_OUT_ROWS, "RTP_CORE": RTP_CORE, "RTP_PSTEP": RTP_PSTEP, "RTP_PWIN": RTP_PWIN,
          "RTP_SEG": RTP_SEG, "RTP_EPID": RTP_EPID, "RTP_NPASS": RTP_NPASS, "RTP_PU": RTP_PU,
          "RTP_PNW": RTP_PNW, "RTP_PIT": RTP_PIT, "RTP_QCH": RTP_QCH},
-        program_keeps(program))
+        kept, selection)
 
     data_path = create_window_data_path(
         A_l2_ty, A_l1_ty, B_ty_l, C_l2_ty, C_l1_ty, columns=COLS, rows=ROWS, window_rows=WIN_ROWS,
@@ -600,121 +616,19 @@ def conv3x3w(
     geos = [[Buffer(geo_ty, name=f"geo_{col}_{row}", initial_value=np.zeros(4, np.int32))
              for col in range(COLS)] for row in range(ROWS)]
 
-    def core_fn(in_a, in_b, out_c, zero, matmul, pro, pro0, epi, epi0, epi_out, matk, stat, stat0,
-                coefk, phk, poolk, rtp, state, est, geo, barrier):
-        barrier.wait_for_value(1)
-        n_groups = rtp[0]
-        n_epi = rtp[RTP_EPI]
-        n_mat, n_mat2, mat_r = rtp[RTP_MAT], rtp[RTP_MAT2], rtp[RTP_MATR]
-        # wait_for_value is an acquire-equal and leaves the lock at 1; move it
-        # to 2 so the next dispatch blocks until its own set_barrier(1).
-        # Releasing here, after the parameters are in registers, rather than
-        # at the end of the dispatch avoids racing the next set_barrier.
-        barrier.release_with_value(1)
-        pro0(state)
-        epi0(est)
-        for _ in range_(rtp[RTP_STAT]):
-            es = in_b.acquire(1)
-            stat0(es, geo)
-            in_b.release(1)
-        for _ in range_(rtp[RTP_COEFB]):
-            es = in_b.acquire(1)
-            for _ in range_(rtp[RTP_COEF]):
-                elem = out_c.acquire(1)
-                win = in_a.acquire(1)
-                coefk(win, es, elem, rtp)
-                in_a.release(1)
-                out_c.release(1)
-            in_b.release(1)
-
-        def group_pass(elem, mode):
-            # One group's windows and weights into elem (matmul_window: mode 2
-            # both halves, 0/1 channels 0-63 into that half).
-            for c in range_(len(TAPS)):
-                for _ in range_(rtp[RTP_COUNTS + c]):
-                    win = in_a.acquire(1)
-                    for _ in range_(rtp[RTP_NPRO + c]):
-                        es = in_b.acquire(1)
-                        pro(win, es, rtp, state)
-                        in_b.release(1)
-                    for tap in range_(rtp[RTP_NTAPS + c]):
-                        eb = in_b.acquire(1)
-                        matmul(win, eb, elem, rtp[index_cast(IndexType.get(), rtp[RTP_TBASE + c]) + tap], mode)
-                        in_b.release(1)
-                    in_a.release(1)
-
-        # IRON has no runtime branch: a narrow stream runs 2 group passes
-        # (modes 0 then 1, one half each), a wide one 1 (mode 2).  n_groups counts
-        # dispatch iterations (pairs when narrow).  A 2-deep L1 fifo of halves
-        # would not fit: the lowering allocates depth + 1 buffers.
-        for _ in range_(n_groups):
-            elem_out = out_c.acquire(1)
-            zero(elem_out)
-            for ps in range_(rtp[RTP_NPASS]):
-                group_pass(elem_out, rtp[RTP_MODE + ps])
-            for _ in range_(n_epi):
-                win = in_a.acquire(1)
-                es = in_b.acquire(1)
-                epi(win, es, elem_out, 0, 0, 0, rtp, est)
-                epi(win, es, elem_out, 1, WIN_ROWS // 2, 0, rtp, est)
-                in_a.release(1)
-                for _ in range_(rtp[RTP_EPID]):
-                    wz = in_a.acquire(1)
-                    epi(wz, es, elem_out, 0, 0, 1, rtp, est)
-                    epi(wz, es, elem_out, 1, WIN_ROWS // 2, 1, rtp, est)
-                    in_a.release(1)
-                in_b.release(1)
-            for _ in range_(rtp[RTP_STAT]):
-                stat(elem_out, rtp, est, geo)
-            out_c.release(1)
-        for _ in range_(n_epi):
-            elem_out = out_c.acquire(1)
-            epi_out(elem_out, est)
-            out_c.release(1)
-        for _ in range_(rtp[RTP_STAT]):
-            elem_out = out_c.acquire(1)
-            epi_out(elem_out, est)
-            out_c.release(1)
-        # Materialize mode: a group's chunks (1 or 2) through the prologue,
-        # their central rows into the halves of one C object.
-        # Sum mode: the same with n source windows per half, accumulated.
-        for _ in range_(n_mat):
-            elem = out_c.acquire(1)
-            for hh in range_(n_mat2):
-                for sj in range_(rtp[RTP_MSRC]):
-                    win = in_a.acquire(1)
-                    for _ in range_(rtp[RTP_PRO]):
-                        es = in_b.acquire(1)
-                        pro(win, es, rtp, state)
-                        in_b.release(1)
-                    matk(win, elem, index_cast(IntegerType.get_signless(32), hh), mat_r,
-                         index_cast(IntegerType.get_signless(32), sj), rtp[RTP_MINNER])
-                    in_a.release(1)
-            out_c.release(1)
-        for _ in range_(rtp[RTP_BDROP]):
-            in_b.acquire(1)
-            in_b.release(1)
-        # Phase / pool mode: per chunk its prologue object, then this core's
-        # units (each kernel returns at once in the other's mode: one loop
-        # for both, its control code is program memory every program pays).
-        for _ in range_(rtp[RTP_PCH]):
-            es = in_b.acquire(1)
-            for _ in range_(rtp[RTP_PIT]):
-                elem = out_c.acquire(1)
-                for wi in range_(rtp[RTP_PNW]):
-                    win = in_a.acquire(1)
-                    w32 = index_cast(IntegerType.get_signless(32), wi)
-                    phk(win, es, elem, rtp, state, w32)
-                    poolk(win, es, elem, rtp, state, w32)
-                    in_a.release(1)
-                out_c.release(1)
-            in_b.release(1)
+    core_fn = create_window_worker({
+        "EPI": RTP_EPI, "MAT": RTP_MAT, "MAT2": RTP_MAT2, "MATR": RTP_MATR,
+        "STAT": RTP_STAT, "COEFB": RTP_COEFB, "COEF": RTP_COEF, "COUNTS": RTP_COUNTS,
+        "NPRO": RTP_NPRO, "NTAPS": RTP_NTAPS, "TBASE": RTP_TBASE, "NPASS": RTP_NPASS,
+        "MODE": RTP_MODE, "EPID": RTP_EPID, "MSRC": RTP_MSRC, "PRO": RTP_PRO,
+        "MINNER": RTP_MINNER, "BDROP": RTP_BDROP, "PCH": RTP_PCH, "PIT": RTP_PIT,
+        "PNW": RTP_PNW,
+    }, WIN_ROWS, len(TAPS), selection)
 
     workers = Worker.grid(ROWS, COLS, lambda row, col: Worker(
         core_fn,
         [A_l2l1[col][row].cons(), B_l2l1.cons(), C_l1l2[row][col].prod(),
-         kernels["zero_kernel_bf16"], kernels["matmul_window"], kernels["prologue_window"], kernels["prologue_begin"], kernels["epilogue_half"], kernels["epilogue_begin"], kernels["epilogue_emit"], kernels["materialize_half"],
-         kernels["stats_group"], kernels["stats_begin"], kernels["coef_chunk"], kernels["phase_unit"], kernels["pool_unit"],
+         *[kernels.get(symbol) for symbol in WORKER_KERNELS],
          rtps[row][col], states[row][col], ests[row][col], geos[row][col], barriers[row][col]],
         tile=Tile(col, 2 + row),
         # Measured frames (-fstack-usage, objdump of main): main 320 B, deepest
@@ -907,7 +821,7 @@ def conv3x3w(
             buf[RTP_NPASS] = 2 if narrow else 1
             buf[RTP_PWIN] = p_win
             buf[RTP_SEG] = wp if wide else 0
-            if merge or split:
+            if merge or split or fu:
                 buf[0] = 0
                 buf[RTP_BDROP] = 0
             buf[RTP_PCH] = chunks if phase else 0
@@ -1234,10 +1148,13 @@ def conv3x3w(
 def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
           slots=2, keep_prj=False, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
           mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0, program="base",
-          phase=0, merge=0, pool=0, split=0, kernel=0, maxp=0, fold=0, unfold=0):
+          phase=0, merge=0, pool=0, split=0, kernel=0, maxp=0, fold=0, unfold=0, engines=""):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     key = stream_key(groups, wp, chunks, in_cin, classes, prologue, narrow, epilogue, mat, srcs, out_rs, add, stats, coef, coef_bwd, coef_slot, epi_dot, phase, merge, pool, split, kernel, maxp, fold, unfold)
+    selection = select_window_program(engines, program)
+    if selection is not None:
+        key += "__" + selection.identity
     aie_kernels = aie_kernels or default_aie_kernels()
     tmp_x = out / f".{key}.xclbin.tmp"
     tmp_i = out / f".{key}.bin.tmp"
@@ -1249,8 +1166,8 @@ def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
                                  classes=classes, prologue=prologue, narrow=narrow, epilogue=epilogue,
                                  mat=mat, srcs=srcs, out_rs=out_rs, add=add, stats=stats, coef=coef, coef_bwd=coef_bwd,
                                  coef_slot=coef_slot, epi_dot=epi_dot, program=program, phase=phase, merge=merge, pool=pool,
-                                 split=split, kernel=kernel, maxp=maxp, fold=fold, unfold=unfold)
-    shared = out / xclbin_name(program)
+                                 split=split, kernel=kernel, maxp=maxp, fold=fold, unfold=unfold, engines=engines)
+    shared = out / (xclbin_name(program) if selection is None else f"conv3x3w-{selection.identity}.xclbin")
     if shared.exists():
         # Every stream of a program shares its cores and static configuration
         # (the xclbin), so only this stream's runtime sequence is lowered: no
@@ -1262,6 +1179,8 @@ def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
                             options=["--no-compile", "--no-link"])
     else:
         design.compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
+        write_code_resources(out / f".{key}.xclbin.prj", shared.with_suffix(".resources.json"),
+                             shared.stem, selection)
         if not shared.exists():
             tmp_x.replace(shared)
         else:
@@ -1307,6 +1226,7 @@ def main():
     ap.add_argument("--max", type=int, default=0, help="max mode: a max pool over the taps (fragment max)")
     ap.add_argument("--fold", type=int, default=0, help="global pool space to depth: image height")
     ap.add_argument("--unfold", type=int, default=0, help="its inverse broadcast: image height")
+    ap.add_argument("--engines", default="", help="explicit engine set in catalogue order, joined by +")
     ap.add_argument("--program", default="base",
                     help="base, or the kept fragments joined by + (program_keeps)")
     a = ap.parse_args()
@@ -1315,7 +1235,7 @@ def main():
     print(build(a.out, a.groups, a.wp, a.chunks, a.aie_kernels,
                 a.b_l1_depth, a.slots, a.keep_prj, a.in_cin, a.classes, a.prologue, a.narrow, a.epilogue,
                 a.mat, a.srcs, a.out_rs, a.add, a.stats, a.coef, a.coef_bwd, a.coef_slot, a.epi_dot, a.program,
-                a.phase, a.merge, a.pool, a.split, a.kernel, a.max, a.fold, a.unfold))
+                a.phase, a.merge, a.pool, a.split, a.kernel, a.max, a.fold, a.unfold, a.engines))
 
 
 if __name__ == "__main__":

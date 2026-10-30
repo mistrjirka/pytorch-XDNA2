@@ -1,8 +1,8 @@
 """Kernel declarations for the existing window data path.
 
 Keep declarations separate from FIFO allocation and stage instruction emission.
-The compatibility worker still calls every entry point, so unselected bodies
-remain stubs until its control loop is assembled from selected engines too.
+Compatibility programs still call stub entry points. Explicit engine selections
+emit only the selected kernels and their shared dependencies.
 """
 from dataclasses import dataclass
 from aie.iron import ExternalFunction
@@ -17,10 +17,16 @@ class KernelSpec:
     enabled_flags: tuple[tuple[str, str], ...] = ()
 
 
-def declare_window_kernels(source, types, defines, kept):
+def declare_window_kernels(source, types, defines, kept, selection=None):
     kernels = {}
+    if selection is not None:
+        kept = selection.bodies
     for spec in window_kernel_specs():
+        if selection is not None and spec.symbol not in selection.kernels:
+            continue
         flags = [flag.format_map(defines) for flag in spec.flags]
+        if selection is not None and spec.symbol == "matmul_window" and "conv" not in selection.engines:
+            flags.append("-DMAX_ONLY")
         if spec.body is not None and spec.body not in kept:
             flags.append("-DSTUB_BODY")
         flags.extend(flag for fragment, flag in spec.enabled_flags if fragment in kept)
