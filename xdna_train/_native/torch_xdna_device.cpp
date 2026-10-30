@@ -2611,6 +2611,21 @@ std::multimap<size_t, Conv3x3wPacked*>& packed_pool() {
 // A graph gets an arena from its second flush on (the first steps learn
 // shapes: each a new graph), and at most kReplayArenas are kept (least
 // recently used freed: buffers and streams).
+// Instruction bytes per dispatch.  One large instruction buffer cannot be
+// placed in the driver's instruction pool even when smaller ones can (resnet18:
+// a 5.4 MB weight update failed with CREATE_BO EAGAIN after every evictor ran,
+// 2.9 MB worked), so a submission's streams go out in dispatches of at most
+// this many bytes, in order, on the same program (no switch).
+// TODO: the partition (plan B5) counts instruction memory; revisit the bound
+// with the pool's measured size and fragmentation.
+constexpr size_t kMaxDispatchInstrBytes = size_t(2) << 20;
+
+// One uploaded dispatch of a submission's joined stream.
+struct InstrPiece {
+  ShimBo* bo = nullptr;
+  size_t bytes = 0, words = 0;
+};
+
 struct ReplayArena {
   struct Buf {
     bool out = false;  // acquire_npu_out (else acquire_packed)
@@ -2623,15 +2638,19 @@ struct ReplayArena {
   struct Instr {
     std::string program;
     std::vector<uint64_t> sig;
-    ShimBo* bo = nullptr;
-    size_t bytes = 0, words = 0;
+    std::vector<InstrPiece> pieces;
+    bool uploaded() const { return !pieces.empty(); }
+    void free() {
+      for (auto& pc : pieces)
+        if (pc.bo) shim_bo_free(pc.bo);
+      pieces.clear();
+    }
   };
   std::vector<Instr> instr;
   size_t next_instr = 0;
 
   void clear() {
-    for (auto& in : instr)
-      if (in.bo) shim_bo_free(in.bo);
+    for (auto& in : instr) in.free();
     instr.clear();
     bufs.clear();
   }
@@ -4291,8 +4310,20 @@ constexpr int kDwStride2Cols[6][2] = {{0, 1}, {1, 1}, {2, 0}, {2, 1}, {3, 0}, {3
 
 bool npu_adam_weight(const at::Tensor& weight);  // adam_engine: its optimizer state is on the NPU already
 
-// Stream joining (defined with the chain executor; the dW program joins its
-// passes the same way).
+// A loaded program (xclbin) and the words of the streams its submissions
+// join, keyed by stream name: a window program (step_plan::program_for's
+// name, conv3x3w-<program>.xclbin) or the weight-update program (dW and Adam
+// streams, "dw:" / "adam:" keys).
+struct ChainProgram {
+  std::string name;
+  ShimKernel* kernel = nullptr;
+  std::map<std::string, std::vector<uint32_t>> words;
+  std::vector<InstrPiece> instr;  // the last submission's dispatches (not replayed)
+  bool xclbin_requested = false;
+};
+
+// Stream joining and submission (defined with the chain executor; every
+// engine family's submissions go through submit()).
 namespace chain_exec {
 struct Target {
   ShimBo* bo;
@@ -4301,6 +4332,9 @@ struct Target {
 using Targets = std::map<uint32_t, std::vector<Target>>;
 void patch_targets(std::vector<uint32_t>& w, const Targets& t, ShimBo* base);
 void join(std::vector<uint32_t>& out, const std::vector<uint32_t>& s);
+using StreamList = std::vector<std::pair<std::string, std::string>>;  // key, build args
+void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets, ShimBo* base,
+            const char* phase, bool keep = true);
 }  // namespace chain_exec
 
 struct XdnaConv3x3wDwRuntime {
@@ -4585,6 +4619,33 @@ struct XdnaConv3x3wDwRuntime {
   // moved onto `base` (any-BO patching, as the chains): one submission per
   // weight (compute_state), or every weight's and the optimizer step's
   // (adam_engine::run_fused).  The caller holds the mutex, the kernel loaded.
+  // The words of the _g stream `key` (guarded by mutex).
+  const std::vector<uint32_t>& state_words_of(const std::string& key) {
+    auto it = state_words.find(key);
+    if (it == state_words.end()) {
+      auto blob = XdnaGemmRuntime::read_file(builder.path(key).string());
+      TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "conv3x3w_dw stream is not word aligned: ", key);
+      std::vector<uint32_t> w(blob.size() / 4);
+      std::memcpy(w.data(), blob.data(), blob.size());
+      it = state_words.emplace(key, std::move(w)).first;
+    }
+    return it->second;
+  }
+  // A weight's dW passes into its state S, as entries of a weight-update
+  // submission on `prog` ("dw:" keys; their words copied into it).
+  void state_pass_entries(ChainProgram& prog, chain_exec::StreamList& stream,
+                          std::vector<chain_exec::Targets>& targets, ShimBo* s, const Conv3x3wDwPlan& p,
+                          const Conv3x3wDwJob& job) {
+    if (job.x_mat) job.x_mat->wait();
+    ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
+    ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
+    for (const auto& pass : p.passes) {
+      const auto key = pass.first + "_g", name = "dw:" + key;
+      if (!prog.words.count(name)) prog.words.emplace(name, state_words_of(key));
+      stream.emplace_back(name, "");
+      targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}});
+    }
+  }
   void append_state_passes(std::vector<uint32_t>& joined, ShimBo* base, ShimBo* s, const Conv3x3wDwPlan& p,
                            const Conv3x3wDwJob& job) {
     if (job.x_mat) job.x_mat->wait();
@@ -4592,16 +4653,7 @@ struct XdnaConv3x3wDwRuntime {
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
     const chain_exec::Targets t{{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}};
     for (const auto& pass : p.passes) {
-      const auto key = pass.first + "_g";
-      auto it = state_words.find(key);
-      if (it == state_words.end()) {
-        auto blob = XdnaGemmRuntime::read_file(builder.path(key).string());
-        TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "conv3x3w_dw stream is not word aligned: ", key);
-        std::vector<uint32_t> w(blob.size() / 4);
-        std::memcpy(w.data(), blob.data(), blob.size());
-        it = state_words.emplace(key, std::move(w)).first;
-      }
-      auto w = it->second;
+      auto w = state_words_of(pass.first + "_g");
       chain_exec::patch_targets(w, t, base);
       chain_exec::join(joined, w);
     }
@@ -4907,58 +4959,6 @@ const std::vector<uint32_t>* stream(XdnaAdamRuntime& rt, const Param& q) {
   return &it->second;
 }
 
-// The parameters' streams (each patched to its own S, P, F, D) as one
-// submission on the Adam program.
-// Instruction bytes per dispatch.  One large instruction buffer cannot be
-// placed in the driver's instruction pool even when smaller ones can (resnet18:
-// a 5.4 MB weight update failed with CREATE_BO EAGAIN after every evictor ran,
-// 2.9 MB worked), so a submission's streams go out in dispatches of at most
-// this many bytes, in order, on the same program (no switch).
-// TODO: the partition (plan B5) counts instruction memory; revisit the bound
-// with the pool's measured size and fragmentation.
-constexpr size_t kMaxDispatchInstrBytes = size_t(2) << 20;
-
-// The weight-update submission: `parts` (streams already patched onto the
-// first run's S: the planned dW passes) and then each run's step, in order.
-void run_joined(XdnaAdamRuntime& rt, const std::vector<std::pair<Param*, const std::vector<uint32_t>*>>& runs,
-                std::vector<std::vector<uint32_t>> parts = {}) {
-  if (runs.empty()) return;
-  ScopedMappedCpu run("npu_adam.run");
-  std::lock_guard<std::mutex> lock(rt.mutex);
-  ShimBo* base = runs[0].first->s->bo;
-  for (const auto& [q, w0] : runs) {
-    auto w = *w0;
-    chain_exec::patch_targets(
-        w, {{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}},
-        base);
-    parts.push_back(std::move(w));
-  }
-  auto dispatch = [&](const std::vector<uint32_t>& joined) {
-    const size_t bytes = joined.size() * 4;
-    ShimBo* bo = alloc_instr_bo(rt.kernel, bytes);
-    TORCH_CHECK(bo, "failed to allocate the adam stream: ", shim_last_error());
-    struct Free {
-      ShimBo* bo;
-      ~Free() { shim_bo_free(bo); }  // rebuilt every step: kept, it starves the chains' streams
-    } free_bo{bo};
-    TORCH_CHECK(shim_bo_write(bo, joined.data(), bytes, 0) == 0 && shim_bo_sync_to_device(bo) == 0,
-                "failed to upload the adam stream: ", shim_last_error());
-    ShimBo* data[5] = {base, base, base, base, base};
-    note_dispatch(rt.kernel, "adam");
-    TORCH_CHECK(shim_run_kernel(rt.kernel, 3, bo, joined.size(), data, 5) == 0, "adam dispatch failed: ",
-                shim_last_error());
-  };
-  std::vector<uint32_t> joined;
-  for (const auto& w : parts) {
-    if (!joined.empty() && (joined.size() + w.size()) * 4 > kMaxDispatchInstrBytes) {
-      dispatch(joined);
-      joined.clear();
-    }
-    chain_exec::join(joined, w);
-  }
-  if (!joined.empty()) dispatch(joined);
-}
-
 // The gradient tensor [cout][cin][3][3] bf16 from G (round to nearest even,
 // as the dW program's host unpack).
 void unpack_g(Param& q, uint16_t* gw) {
@@ -5198,7 +5198,6 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
     }
   }
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> runs;
-  std::vector<std::vector<uint32_t>> parts;  // one per planned dW
   std::exception_ptr failure;
   try {
     for (size_t i = 0; i < ps.size(); ++i) {
@@ -5208,20 +5207,42 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       step_prepare(*npu[i].first, ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw, g_in_state[i]);
       runs.push_back(npu[i]);
     }
-    ShimBo* base = runs.empty() ? nullptr : runs[0].first->s->bo;
+    // One submission on the weight-update program: every planned dW's
+    // passes, then each parameter's step (patched to its own S, P, F, D).
+    static auto* wu = new ChainProgram();  // process lifetime
+    wu->name = "weight_update";
+    if (wu->kernel != slot->kernel) {  // another cache's program: its words too
+      wu->kernel = slot->kernel;
+      wu->words.clear();
+      wu->instr.clear();  // (their BOs went with that kernel's group)
+    }
+    chain_exec::StreamList stream;
+    std::vector<chain_exec::Targets> targets;
     for (const auto& pl : planned) {
       auto* dw = pl.q->g_rt;
       std::unique_lock<std::mutex> guard(dw->mutex);
       dw->load_kernel();
       if (dw->kernel == slot->kernel) {
-        parts.emplace_back();
-        dw->append_state_passes(parts.back(), base, pl.q->s->bo, pl.q->g_plan, *pl.dw);
+        dw->state_pass_entries(*wu, stream, targets, pl.q->s->bo, pl.q->g_plan, *pl.dw);
       } else {  // not one program (another cache): its own dispatch first
         guard.unlock();
         dw->compute_state(pl.q->s->bo, pl.q->g_plan, *pl.dw);
       }
     }
-    run_joined(*slot, runs, std::move(parts));
+    if (!runs.empty()) {
+      std::lock_guard<std::mutex> lock(slot->mutex);
+      for (const auto& [q, words] : runs) {
+        const auto name = "adam:" + q->key;
+        if (!wu->words.count(name)) wu->words.emplace(name, *words);
+        stream.emplace_back(name, "");
+        targets.push_back({{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}});
+      }
+      // Not kept: with the chains' replayed streams the instruction pool
+      // cannot hold it too (resnet18: keeping it made every chain stream
+      // re-upload each step).  TODO(B5): count instruction memory in the
+      // partition; replay it once the pool's budget is known.
+      chain_exec::submit(*wu, stream, targets, runs[0].first->s->bo, "npu_adam.run", false);
+    }
   } catch (...) {
     failure = std::current_exception();
   }
@@ -11689,15 +11710,6 @@ bool& chain_exec_enabled() {
   return on;
 }
 
-struct ChainProgram {
-  std::string name;              // step_plan::program_for's
-  ShimKernel* kernel = nullptr;  // conv3x3w-<program>.xclbin
-  std::map<std::string, std::vector<uint32_t>> words;
-  ShimBo* instr = nullptr;
-  size_t instr_bytes = 0;
-  bool xclbin_requested = false;
-};
-
 namespace chain_exec {
 using R = XdnaConv3x3wRuntime;
 constexpr size_t kObj = static_cast<size_t>(R::kKStep * R::kN / 8 * 9);  // one B object
@@ -11916,9 +11928,10 @@ void log_submission(const ChainProgram& prog, const StreamList& stream, const st
 }
 
 // Patches and joins the stages' streams (stream[k], targets[k]; empty key:
-// no stream) and runs them as one submission.
+// no stream) and runs them as one submission.  !keep: its uploaded stream is
+// freed after the run (never replayed).
 void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets, ShimBo* base,
-            const char* phase) {
+            const char* phase, bool keep) {
   log_submission(prog, stream, targets, base, phase);
   // Replay: the same keys and target addresses as this submission had last
   // time => its uploaded stream as it is (no join, patch or upload).
@@ -11936,54 +11949,63 @@ void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targ
         for (const auto& t : ts) sig.push_back(shim_bo_address(t.bo) + t.off);
       }
     }
-    if (cached->bo && cached->program == prog.name && cached->sig == sig) {
-      ScopedMappedCpu run_phase(phase);
-      ShimBo* data[5] = {base, base, base, base, base};
-      Conv3x3wRun run;
-      note_dispatch(prog.kernel, prog.name);
-      run.r = shim_run_kernel_start(prog.kernel, 3, cached->bo, cached->words, data, 5);
-      TORCH_CHECK(run.r, "conv chain dispatch failed: ", shim_last_error());
-      run.wait();
-      g_chain_replays.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
   }
-  std::vector<uint32_t> joined;
-  {
+  // A replayed flush keeps a stream per submission (its own BOs), else the
+  // program's.
+  auto& pieces = cached ? cached->pieces : prog.instr;
+  if (cached && cached->uploaded() && cached->program == prog.name && cached->sig == sig) {
+    g_chain_replays.fetch_add(1, std::memory_order_relaxed);
+  } else {
     ScopedMappedCpu prep_phase("npu_chain.join_upload");
+    std::vector<std::vector<uint32_t>> joined(1);
     for (size_t k = 0; k < stream.size(); ++k) {
       if (stream[k].first.empty()) continue;
       auto w = prog.words.at(stream[k].first);
       patch_targets(w, targets[k], base);
-      join(joined, w);
-  }
-    const size_t bytes = joined.size() * 4;
-    // A replayed flush keeps a stream per submission (its own BO), else the
-    // program's one.
-    ShimBo** bo = cached ? &cached->bo : &prog.instr;
-    size_t* have = cached ? &cached->bytes : &prog.instr_bytes;
-    if (cached && cached->program != prog.name) *have = 0;  // another program's kernel group
-    if (bytes > *have) {
-      if (*bo) shim_bo_free(*bo);
-      *bo = alloc_instr_bo(prog.kernel, bytes);
-      TORCH_CHECK(*bo, "failed to allocate the conv chain stream: ", shim_last_error());
-      *have = bytes;
+      if (!joined.back().empty() && (joined.back().size() + w.size()) * 4 > kMaxDispatchInstrBytes) joined.emplace_back();
+      join(joined.back(), w);
     }
-    TORCH_CHECK(shim_bo_write(*bo, joined.data(), bytes, 0) == 0 && shim_bo_sync_to_device(*bo) == 0,
-                "failed to upload the conv chain stream: ", shim_last_error());
+    if (joined.back().empty()) joined.pop_back();
+    // Another program's kernel group, or fewer dispatches: those BOs go.
+    if (cached && cached->program != prog.name) cached->free();
+    while (pieces.size() > joined.size()) {
+      if (pieces.back().bo) shim_bo_free(pieces.back().bo);
+      pieces.pop_back();
+    }
+    pieces.resize(joined.size());
+    for (size_t i = 0; i < joined.size(); ++i) {
+      const size_t bytes = joined[i].size() * 4;
+      auto& pc = pieces[i];
+      if (bytes > pc.bytes) {
+        if (pc.bo) shim_bo_free(pc.bo);
+        pc = {};
+        pc.bo = alloc_instr_bo(prog.kernel, bytes);
+        TORCH_CHECK(pc.bo, "failed to allocate the ", prog.name, " stream: ", shim_last_error());
+        pc.bytes = bytes;
+      }
+      TORCH_CHECK(shim_bo_write(pc.bo, joined[i].data(), bytes, 0) == 0 && shim_bo_sync_to_device(pc.bo) == 0,
+                  "failed to upload the ", prog.name, " stream: ", shim_last_error());
+      pc.words = joined[i].size();
+    }
     if (cached) {
       cached->program = prog.name;
       cached->sig = std::move(sig);
-      cached->words = joined.size();
     }
   }
   ScopedMappedCpu run_phase(phase);  // dispatch and NPU wait
   ShimBo* data[5] = {base, base, base, base, base};
-  Conv3x3wRun run;
-  note_dispatch(prog.kernel, prog.name);
-  run.r = shim_run_kernel_start(prog.kernel, 3, cached ? cached->bo : prog.instr, joined.size(), data, 5);
-  TORCH_CHECK(run.r, "conv chain dispatch failed: ", shim_last_error());
-  run.wait();
+  for (const auto& pc : pieces) {
+    Conv3x3wRun run;
+    note_dispatch(prog.kernel, prog.name);
+    run.r = shim_run_kernel_start(prog.kernel, 3, pc.bo, pc.words, data, 5);
+    TORCH_CHECK(run.r, prog.name, " dispatch failed: ", shim_last_error());
+    run.wait();
+  }
+  if (!keep) {
+    for (auto& pc : pieces)
+      if (pc.bo) shim_bo_free(pc.bo);
+    pieces.clear();
+  }
 }
 
 // conv3x3w.py phase_plan: units per row phase U (64 half-grid positions
@@ -15109,22 +15131,20 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   static auto* replays = new std::unordered_map<std::string, ReplayEntry>();  // process lifetime
   static uint64_t clock = 0;
   // Under instruction-memory pressure: the streams of the least recently used
-  // other graph's arena (its buffers stay; its submissions re-upload).
+  // other graph's arena (its buffers stay; its submissions re-upload).  Not
+  // this flush's: freeing them makes every step re-upload all of them.
   static const bool evictor = [] {
     instr_evictors().push_back([] {
+      auto has = [](const ReplayArena& a) {
+        return std::any_of(a.instr.begin(), a.instr.end(), [](const auto& in) { return in.uploaded(); });
+      };
       ReplayEntry* lru = nullptr;
       for (auto& [key, e] : *replays) {
         if (!e.arena || e.arena.get() == g_replay) continue;
-        const bool has = std::any_of(e.arena->instr.begin(), e.arena->instr.end(), [](const auto& in) { return in.bo; });
-        if (has && (!lru || e.last < lru->last)) lru = &e;
+        if (has(*e.arena) && (!lru || e.last < lru->last)) lru = &e;
       }
       if (!lru) return false;
-      for (auto& in : lru->arena->instr)
-        if (in.bo) {
-          shim_bo_free(in.bo);
-          in.bo = nullptr;
-          in.bytes = 0;
-        }
+      for (auto& in : lru->arena->instr) in.free();
       return true;
     });
     return true;
