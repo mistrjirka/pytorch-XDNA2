@@ -28,11 +28,12 @@ def frame(data, count, offset=0, packet=None, locks=None, dims=None):
 def stage(shim, mt, cores, source, target, inp, outp, core_locks, mt_in, mt_out, mt_locks, count, broadcast, host_offset=0):
     tasks = []
     free, full = mt_locks[:2]
-    tasks.append(task(mt, DMAChannelDir.S2MM, 4, [frame(mt_in, 16 if broadcast else 256, locks=(free, 1, full, 1))]))
+    # Input locks count the four row parts: a zero-count acquire would wait for zero.
+    tasks.append(task(mt, DMAChannelDir.S2MM, 4, [frame(mt_in, 16 if broadcast else 256, locks=(free, 4, full, 4))]))
     if broadcast:
-        sends = [frame(mt_in, 16, packet=(0, 2), locks=(full, 1, free, 1))]
+        sends = [frame(mt_in, 16, packet=(0, 2), locks=(full, 4, free, 4))]
     else:
-        sends = [frame(mt_in, 64, 64 * r, packet=(0, (4, 1, 8, 16)[r]), locks=(full, int(r == 0), free, int(r == 3))) for r in range(4)]
+        sends = [frame(mt_in, 64, 64 * r, packet=(0, (4, 1, 8, 16)[r]), locks=(full, 1, free, 1)) for r in range(4)]
     tasks.append(task(mt, DMAChannelDir.MM2S, 0, sends))
     for r, ct in enumerate(cores):
         ie, iff, oe, of = core_locks[r]
@@ -75,7 +76,7 @@ with mlir_mod_ctx() as ctx:
         mi = [buffer(mt, large, name=f'mt_in_{c}', address=4096) for c, mt in enumerate(mts)]
         mo = [buffer(mt, large, name=f'mt_out_{c}', address=5120) for c, mt in enumerate(mts)]
         my = [buffer(mt, small, name=f'mt_dy_copy_{c}', address=6144) for c, mt in enumerate(mts)]
-        mls = [tuple((lock(mt, lock_id=i, init=int(i % 2 == 0)) for i in range(12))) for mt in mts]
+        mls = [tuple((lock(mt, lock_id=i, init=4 if i == 0 else int(i % 2 == 0)) for i in range(12))) for mt in mts]
         for c in range(8):
             flow(shims[c], WireBundle.DMA, 0, mts[c], WireBundle.DMA, 4)
             flow(shims[c], WireBundle.DMA, 1, mts[c], WireBundle.DMA, 5)

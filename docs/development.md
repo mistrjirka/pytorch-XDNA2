@@ -165,6 +165,14 @@ that cover every retired task. Ownership checks do not prove that dependency
 closure. Internal completion tokens need controller setup and are not supported
 yet. These helpers do not choose routes or program boundaries.
 
+Every DMA lock acquire needs a count of at least one. The pinned lowering encodes
+`>=` by negating the count, so a zero acquire becomes "wait until the lock equals
+zero". It also emits no lock at all unless a descriptor has both an acquire and a
+release. Count shared locks in parts instead: a memtile input group holds four
+row parts, each split row takes one, and a group fill or broadcast takes four.
+A zero acquire passes small tests and deadlocks once the producer refills a slot
+before the split finishes the previous group.
+
 `tests/build_dma_program_hw.py` and `tests/run_dma_program_hw.py` check the
 full-array routing path with this same allocator: two-input broadcast on 24
 cores, per-core split on 32 cores, and a three-frame DMA-only copy. The test
@@ -195,8 +203,18 @@ unchanged dW, Adam and packing callbacks, one shared arena, one program and one
 submission per replay. One dW core writes six canonical gradient chunks. Adam
 and both weight packs process the complete 128x128 parameter. It checks three
 steps, Adam/AdamW, state rounding, exact packed weights and untouched prologue
-slots. This is not full-array dW or training-scheduler integration. The production
-family generators do not import these new allocation modules yet.
+slots.
+
+`broadcast_split_dataflow.py` allocates one compatible full-array profile: per
+column, a broadcast of the window input to four cores, a row broadcast of the
+second input, per-row state splits and an output gather. It owns buffers, locks
+and routes, not arithmetic or scheduling. `tests/build_mixed_array_hw.py` runs the
+complete 128x128 3x3 dW on 24 cores into canonical gradient state, Adam on all 32
+cores and both weight packs, in one image and one submission. Grid size and stage
+counts are runtime parameters: the 8x8 and 16x16 builds link identical core ELFs.
+`tests/run_mixed_array_hw.py OUT8 OUT16` loads only the first image and replays
+both streams. This is not training-scheduler integration. The production family
+generators do not import these allocation modules yet.
 
 ## Architecture and reference
 

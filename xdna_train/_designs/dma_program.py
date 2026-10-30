@@ -22,10 +22,14 @@ class DmaLocks:
     release_value: int = 1
 
     def __post_init__(self):
-        for value in (self.acquire_value, self.release_value):
-            require_integer(value, "lock count", minimum=0)
-            if value > 63:
-                raise ValueError("DMA lock count exceeds its field")
+        # The pinned lowering encodes >= by negating the count, so a zero
+        # acquire stays enabled as "wait until the lock equals zero". That
+        # deadlocks once a producer is one frame ahead. The lowering also needs
+        # both lock operations, so count locks in parts instead of skipping one.
+        require_integer(self.acquire_value, "lock acquire count")
+        require_integer(self.release_value, "lock release count", minimum=0)
+        if max(self.acquire_value, self.release_value) > 63:
+            raise ValueError("DMA lock count exceeds its field")
 
 
 @dataclass(frozen=True)

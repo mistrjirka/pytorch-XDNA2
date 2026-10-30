@@ -42,6 +42,15 @@ class StageStorageTest(unittest.TestCase):
         self.assertEqual(plan_stage_storage((stage,), persistent_bytes=64, capacity_bytes=448),
                          StorageOverflow(512, 448))
 
+    def test_memory_tile_profiles_need_no_core_stack(self):
+        stage = StageStorage("memory", (FrameStorage("state", (81920,), StorageType.BYTE, 2),), 0)
+        plan = plan_stage_storage((stage,), persistent_bytes=0, capacity_bytes=524288)
+        self.assertEqual(plan.stack_bytes, 0)
+        self.assertEqual(plan.arena_offset, 0)
+        self.assertEqual(plan.required_bytes, 163840)
+        with self.assertRaises(ValueError):
+            StageStorage("bad", stage.frames, -1)
+
     def test_stack_and_persistent_storage_can_force_a_partition(self):
         stage = StageStorage("p", (FrameStorage("data", (2048,), StorageType.BYTE),), 1024)
         result = plan_stage_storage((stage,), persistent_bytes=1, capacity_bytes=3072)

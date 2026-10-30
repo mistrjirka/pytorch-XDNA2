@@ -46,15 +46,17 @@ class DmaProgramTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_dimensions_use_the_pinned_list_boundary_and_locks_keep_zero_counts(self):
+    def test_dimensions_use_the_pinned_list_boundary_and_zero_acquires_are_rejected(self):
+        with self.assertRaises(ValueError):
+            DmaLocks("free", "filled", 0, 1)
         dma = ProgramDma()
-        frame = DmaFrame(object(), 16, locks=DmaLocks("free", "filled", 0, 0),
+        frame = DmaFrame(object(), 16, locks=DmaLocks("free", "filled", 1, 0),
                          dimensions=((4, 8), (4, 1)))
         dma.configure(tile(2), NativeDirection.S2MM, 0, (frame,))
         self.assertEqual(self.aie.dma_bd.call_args.kwargs["dimensions"], [(4, 8), (4, 1)])
         self.assertIsInstance(self.aie.dma_bd.call_args.kwargs["dimensions"], list)
         self.assertEqual(self.aie.dma_bd.call_args.kwargs["bd_id"], 0)
-        self.assertEqual(self.aie.use_lock.call_args_list[0].kwargs["value"], 0)
+        self.assertEqual(self.aie.use_lock.call_args_list[0].kwargs["value"], 1)
         self.assertEqual(self.aie.use_lock.call_args_list[1].kwargs["value"], 0)
 
     def test_memtile_start_preserves_six_bit_ids_and_retirement_awaits_before_reuse(self):

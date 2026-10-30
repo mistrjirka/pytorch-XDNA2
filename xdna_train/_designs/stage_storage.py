@@ -96,7 +96,7 @@ class StageStorage:
     def __post_init__(self):
         if not self.name or len({frame.name for frame in self.frames}) != len(self.frames):
             raise ValueError("storage frame names must be unique within a named stage")
-        require_integer(self.stack_bytes, "stage stack bytes")
+        require_integer(self.stack_bytes, "stage stack bytes", minimum=0)
 
 
 @dataclass(frozen=True)

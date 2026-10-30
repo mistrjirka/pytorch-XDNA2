@@ -100,10 +100,10 @@ class DmaResourcesTest(unittest.TestCase):
                        {"length": 4, "packet": (0, 32)}, {"length": 4, "packet": (8, 0)}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 DmaFrame(object(), **kwargs)
-        for value in (-1, 64, True):
+        for value in (0, -1, 64, True):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 DmaLocks(object(), object(), acquire_value=value)
-        self.assertEqual(DmaLocks(object(), object(), 0, 0).acquire_value, 0)
+        self.assertEqual(DmaLocks(object(), object(), 1, 0).release_value, 0)
         self.assertEqual(DmaFrame(object(), 12, dimensions=((3, 8), (4, 1))).length, 12)
         dims = ((7, 128), (2, 16), (3, 4), (4, 1))
         self.assertEqual(DmaFrame(object(), 24, dimensions=dims).length, 24)
