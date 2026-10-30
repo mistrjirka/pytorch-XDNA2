@@ -86,6 +86,24 @@ For backend changes, compare the affected workload and unrelated motifs. Check
 numerical agreement and dispatch counts as well as wall time. See
 [performance methodology](performance.md#reproducing-the-measurements).
 
+## Compiler source dependencies
+
+The window design keeps kernel declarations in `window_kernels.py`, FIFO allocation
+in `window_dataflow.py`, chained DMA tasks in `dma_tasks.py`, and compatibility
+program selection in `window_program.py`. `conv3x3w.py` still emits stage streams
+and runs the existing shared worker loop. These modules do not yet compose dW
+and Adam into the same program.
+
+Every transitive local compiler source must appear in
+`xdna_tools/design_sources.py`. The runtime hashes these sources before choosing
+a cache directory. Missing an imported module can pair a new stream with a stale
+program. Source or compiler changes require a new cache, not edits inside an old
+cache. The dependency check runs without PyTorch or IRON:
+
+```bash
+python -m unittest discover -s tests -p 'test_design_sources.py'
+```
+
 ## Architecture and reference
 
 - [Runtime behavior](usage.md#runtime-behavior): import effects and user-visible controls.

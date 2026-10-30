@@ -137,20 +137,22 @@ from pathlib import Path
 import numpy as np
 from ml_dtypes import bfloat16
 
-from aie.dialects.aiex import v8bfp16ebs8, dma_configure_task_for, shim_dma_bd
-from aie.dialects._aiex_ops_gen import dma_start_task
-from aie.dialects.aie import bds, next_bd, EndOp
-from aie.iron.runtime.dmatask import DMATask
+from aie.dialects.aiex import v8bfp16ebs8
 from aie.iron.runtime.endpoint import RuntimeEndpoint
 from aie.helpers.taplib import TensorAccessPattern, TensorTiler2D
 
 import aie.iron as iron
-from aie.iron import (Buffer, CompileTime, ExternalFunction, In, ObjectFifo, Out, Program,
+from aie.iron import (Buffer, CompileTime, In, Out, Program,
                       Runtime, Worker, WorkerRuntimeBarrier)
 from aie.iron.controlflow import range_
 from aie.iron.device import Tile
 from aie.dialects.arith import index_cast
 from aie.ir import IndexType, IntegerType
+
+from dma_tasks import ChainDrain, ChainFill
+from window_dataflow import create_window_data_path
+from window_kernels import declare_window_kernels
+from window_program import FRAGMENTS, FRAGMENT_BYTES, PROGRAM_BYTES, program_keeps, xclbin_name
 
 KERNEL_SRC = Path(__file__).resolve().parent / "conv3x3w_kernel.cc"
 
@@ -254,83 +256,6 @@ assert RTP_QCH < RTP_LEN and RTP_MATR < RTP_LEN
 MERGE_OBJ = 256
 MERGE_COLS = (1, 2, 3, 4)  # column 0's memtile channels are all in use (B)
 
-# Phase programs (design: split programs when code memory forces it).  All
-# fragments together exceed the 16 KB program memory, so a program leaves the
-# bodies of some out.  Instruction streams do not depend on the program (only
-# the xclbin does), so every program shares the cache dir's streams and has
-# its own xclbin (xclbin_name).  A stream that needs a left-out fragment must
-# not run on that program's xclbin (it would silently compute nothing there).
-# A program is named by the optional fragments it keeps, joined by "+" in
-# FRAGMENTS order ("stats+coef": a forward chain with BatchNorm, "coef+epilogue":
-# its backward); "base" keeps only the epilogue (the per-op convs' program).
-# The step planner picks the set a submission needs (torch_xdna_device.cpp
-# step_plan, which mirrors FRAGMENTS and FRAGMENT_BYTES).  Not every set
-# fits the 16 KB program memory (below).
-FRAGMENTS = ("stats", "coef", "epilogue", "phase", "pool", "max")
-# .text bytes per fragment body and the core without any (2026-10-29, with
-# wide grids and the pool mode; from the .text of 10 programs, e.g. core =
-# phase + pool - (phase+pool)): the planner's code-memory check (design case
-# A).  The sums are exact for every set measured; coef + epilogue = 16368 B
-# (16 B left), stats + coef + pool overflows.  max (2026-10-29): stats +
-# coef + max = 16368 B.
-FRAGMENT_BYTES = {"core": 9552, "stats": 1584, "coef": 4736, "epilogue": 2080, "phase": 2016, "pool": 2096, "max": 496}
-PROGRAM_BYTES = 16384
-
-
-def program_keeps(program):
-    if program == "base":
-        return ("epilogue",)
-    kept = tuple(program.split("+"))
-    assert kept and all(f in FRAGMENTS for f in kept) and kept == tuple(f for f in FRAGMENTS if f in kept), \
-        f"program {program}: fragments in FRAGMENTS order, joined by +"
-    return kept
-
-
-def xclbin_name(program="base"):
-    return "conv3x3w.xclbin" if program == "base" else f"conv3x3w-{program}.xclbin"
-
-
-class ChainDrain(DMATask):
-    """One shim drain task whose BDs write `parts` [(rt_data, tap)] in order,
-    so one stream of objects lands in several buffers."""
-
-    def __init__(self, fifo, parts, task_group):
-        DMATask.__init__(self, fifo, parts[0][0], parts[0][1], task_group, wait=True)
-        self._parts = parts
-
-    def resolve(self, loc=None, ip=None):
-        self._task = dma_configure_task_for(self._object_fifo.op, repeat_count=0, issue_token=True)
-        with bds(self._task) as bd:
-            for i, (data, tap) in enumerate(self._parts):
-                with bd[i]:
-                    shim_dma_bd(data.op, tap=tap)
-                    if i + 1 < len(self._parts):
-                        next_bd(bd[i + 1])
-                    else:
-                        EndOp()
-        dma_start_task(self._task)
-
-
-class ChainFill(DMATask):
-    """One shim task whose BDs read `taps` in order (one per input chunk, from
-    several sources): a group's input stays one task on the A channel, so any
-    number of sources keeps the groups in flight."""
-
-    def __init__(self, fifo, rt_data, taps, task_group, wait=False):
-        DMATask.__init__(self, fifo, rt_data, taps[0], task_group, wait=wait)
-        self._taps = taps
-
-    def resolve(self, loc=None, ip=None):
-        self._task = dma_configure_task_for(self._object_fifo.op, repeat_count=0, issue_token=self._wait)
-        with bds(self._task) as bd:
-            for i, tap in enumerate(self._taps):
-                with bd[i]:
-                    shim_dma_bd(self._rt_data.op, tap=tap)
-                    if i + 1 < len(self._taps):
-                        next_bd(bd[i + 1])
-                    else:
-                        EndOp()
-        dma_start_task(self._task)
 
 
 def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
@@ -487,7 +412,6 @@ def conv3x3w(
     win_span = max(2 * wp + SEG_ROWS, wp + 1 + WIN_ROWS) if wp > MAX_WIDTH + 2 else WIN_ROWS
     assert not narrow or groups % 2 == 0
     out_w = NH if narrow else N  # channels per host output row
-    r, s, t = 8, 8, 8
     k = K_STEP
     # Materialize mode (stage P1): no taps, B carries only the chunks'
     # prologue objects, and each group's act(x * scale + shift) leaves through
@@ -644,110 +568,27 @@ def conv3x3w(
     C_l1_ty = np.ndarray[(M_CORE, N), np.dtype[bfloat16]]
     rtp_ty = np.ndarray[(RTP_LEN,), np.dtype[np.int32]]
 
-    flags = [f"-DDIM_M={M_CORE}", f"-DDIM_K={k}", f"-DDIM_N={NH}", f"-I{aie_kernels}"]
-    zero_kernel = ExternalFunction("zero_kernel_bf16", source_file=str(KERNEL_SRC),
-                                   arg_types=[C_l1_ty], compile_flags=flags + ["-DZERO_ONLY"],
-                                   use_chess=False)
-    matmul_kernel = ExternalFunction("matmul_window", source_file=str(KERNEL_SRC),
-                                     arg_types=[A_l1_ty, B_ty_l, C_l1_ty, np.int32, np.int32],
-                                     compile_flags=flags + ["-DWINDOW_ONLY", f"-DWIN_R={WIN_ROWS}"]
-                                     + ([] if "max" in drops else ["-DMAX_BODY"]),
-                                     use_chess=False)
     state_ty = np.ndarray[(4,), np.dtype[np.int32]]
-    pro_flags = flags + ["-DPROLOGUE_ONLY", f"-DWIN_R={WIN_ROWS}", f"-DGROUP_OUT={GROUP_OUT_ROWS}",
-                         f"-DRTP_CORE={RTP_CORE}", f"-DRTP_PSTEP={RTP_PSTEP}", f"-DRTP_PWIN={RTP_PWIN}",
-                         f"-DRTP_SEG={RTP_SEG}"]
-    pro_begin = ExternalFunction("prologue_begin", source_file=str(KERNEL_SRC), arg_types=[state_ty],
-                                 compile_flags=pro_flags + ["-DPROLOGUE_BEGIN"], use_chess=False)
     est_ty = np.ndarray[(4 + 256,), np.dtype[np.int32]]
-    epi_flags = flags + ["-DEPILOGUE_ONLY", f"-DWIN_R={WIN_ROWS}", f"-DGROUP_OUT={GROUP_OUT_ROWS}",
-                         f"-DRTP_CORE={RTP_CORE}", f"-DRTP_EPID={RTP_EPID}", f"-DRTP_NPASS={RTP_NPASS}"]
-    def drop(fragment):  # compile the fragment's body empty in this program
-        return ["-DSTUB_BODY"] if fragment in drops else []
-    epi_kernel = ExternalFunction("epilogue_half", source_file=str(KERNEL_SRC),
-                                  arg_types=[A_l1_ty, B_ty_l, C_l1_ty, np.int32, np.int32, np.int32, rtp_ty, est_ty],
-                                  compile_flags=epi_flags + drop("epilogue"), use_chess=False)
-    epi_begin = ExternalFunction("epilogue_begin", source_file=str(KERNEL_SRC), arg_types=[est_ty],
-                                 compile_flags=epi_flags + ["-DEPI_BEGIN"], use_chess=False)
-    epi_emit = ExternalFunction("epilogue_emit", source_file=str(KERNEL_SRC), arg_types=[C_l1_ty, est_ty],
-                                compile_flags=epi_flags + ["-DEPI_EMIT"], use_chess=False)
-    # Program memory (16 KB) is the limit for more bricks: .text 14.1 KB
-    # with this one (2026-10-25); dW mode (dw_union, ~2.2 KB) was removed for it.
-    mat_kernel = ExternalFunction("materialize_half", source_file=str(KERNEL_SRC),
-                                  arg_types=[A_l1_ty, C_l1_ty, np.int32, np.int32, np.int32, np.int32],
-                                  compile_flags=flags + ["-DMATERIALIZE_ONLY", f"-DWIN_R={WIN_ROWS}"],
-                                  use_chess=False)
     geo_ty = np.ndarray[(4,), np.dtype[np.int32]]
-    st_flags = flags + ["-DSTATS_ONLY", f"-DGROUP_OUT={GROUP_OUT_ROWS}", f"-DRTP_CORE={RTP_CORE}",
-                        f"-DRTP_NPASS={RTP_NPASS}"]
-    stats_kernel = ExternalFunction("stats_group", source_file=str(KERNEL_SRC),
-                                    arg_types=[C_l1_ty, rtp_ty, est_ty, geo_ty],
-                                    compile_flags=st_flags + drop("stats"), use_chess=False)
-    stats_begin = ExternalFunction("stats_begin", source_file=str(KERNEL_SRC),
-                                   arg_types=[B_ty_l, geo_ty],
-                                   compile_flags=st_flags + ["-DSTATS_BEGIN"] + drop("stats"),
-                                   use_chess=False)
-    coef_kernel = ExternalFunction("coef_chunk", source_file=str(KERNEL_SRC),
-                                   arg_types=[A_l1_ty, B_ty_l, C_l1_ty, rtp_ty],
-                                   compile_flags=flags + ["-DCOEF_ONLY", f"-DWIN_R={WIN_ROWS}",
-                                                          f"-DRTP_CORE={RTP_CORE}", "-Os"] + drop("coef"),
-                                   use_chess=False)
-    pro_kernel = ExternalFunction("prologue_window", source_file=str(KERNEL_SRC),
-                                  arg_types=[A_l1_ty, B_ty_l, rtp_ty, state_ty],
-                                  compile_flags=pro_flags + ([] if "max" in drops else ["-DPRO_PAD"]), use_chess=False)
-    phase_kernel = ExternalFunction("phase_unit", source_file=str(KERNEL_SRC),
-                                    arg_types=[A_l1_ty, B_ty_l, C_l1_ty, rtp_ty, state_ty, np.int32],
-                                    compile_flags=flags + ["-DPHASE_ONLY", f"-DWIN_R={WIN_ROWS}",
-                                                           f"-DRTP_CORE={RTP_CORE}", f"-DRTP_PU={RTP_PU}",
-                                                           f"-DRTP_PNW={RTP_PNW}", f"-DRTP_PIT={RTP_PIT}",
-                                                           f"-DRTP_QCH={RTP_QCH}"]
-                                    + drop("phase"), use_chess=False)
-    pool_kernel = ExternalFunction("pool_unit", source_file=str(KERNEL_SRC),
-                                   arg_types=[A_l1_ty, B_ty_l, C_l1_ty, rtp_ty, state_ty, np.int32],
-                                   compile_flags=flags + ["-DPOOL_ONLY", f"-DWIN_R={WIN_ROWS}",
-                                                          f"-DRTP_CORE={RTP_CORE}", f"-DRTP_PNW={RTP_PNW}",
-                                                          f"-DRTP_PIT={RTP_PIT}", f"-DRTP_QCH={RTP_QCH}"]
-                                   + drop("pool"), use_chess=False)
+    kernels = declare_window_kernels(
+        KERNEL_SRC,
+        {"a": A_l1_ty, "b": B_ty_l, "c": C_l1_ty, "rtp": rtp_ty, "state": state_ty,
+         "est": est_ty, "geo": geo_ty, "i32": np.int32},
+        {"DIM_M": M_CORE, "DIM_K": k, "DIM_N": NH, "include": aie_kernels, "WIN_R": WIN_ROWS,
+         "GROUP_OUT": GROUP_OUT_ROWS, "RTP_CORE": RTP_CORE, "RTP_PSTEP": RTP_PSTEP, "RTP_PWIN": RTP_PWIN,
+         "RTP_SEG": RTP_SEG, "RTP_EPID": RTP_EPID, "RTP_NPASS": RTP_NPASS, "RTP_PU": RTP_PU,
+         "RTP_PNW": RTP_PNW, "RTP_PIT": RTP_PIT, "RTP_QCH": RTP_QCH},
+        program_keeps(program))
 
-    # Core receive: rows arrive row-major (WIN_ROWS x 64); store 8-channel
-    # blocked [8][WIN_ROWS][8] so every 8x8 A block is contiguous.
-    a_l1_dims = [(WIN_ROWS, 8), (k // 8, WIN_ROWS * 8), (8, 1)]
-    # A core's object is two 64x64 halves, each 8-blocked [z][j][r][t]; the
-    # outer dimension runs on through both halves and all 4 cores, so the
-    # stream is (core, half) slabs of 64 rows x 64 channels, row-major.
-    c_l2l3_dims = [(M_CORE // r, r * NH), (r, t), (NH // t, r * t), (t, 1)]
-
-    A_l3l2, A_l2l1, C_l2l3 = [], [], []
-    C_l1l2 = [[None] * COLS for _ in range(ROWS)]
-    for col in range(COLS):
-        a = ObjectFifo(A_l2_ty, name=f"A_L3L2_{col}", depth=2)
-        A_l3l2.append(a)
-        A_l2l1.append(a.cons().split(
-            tile=Tile(col, 1),
-            offsets=[row * WIN_ROWS * k for row in range(ROWS)],
-            obj_types=[A_l1_ty] * ROWS,
-            names=[f"A_L2L1_{col}_{row}" for row in range(ROWS)],
-            depths=[1] * ROWS,
-            dims_from_stream=[a_l1_dims] * ROWS,
-        ))
-        c = ObjectFifo(C_l2_ty, name=f"C_L2L3_{col}", depth=2, dims_to_stream=c_l2l3_dims)
-        C_l2l3.append(c)
-        subs = c.prod().join([M_CORE * N * row for row in range(ROWS)], tile=Tile(col, 1),
-                             obj_types=[C_l1_ty] * ROWS,
-                             names=[f"C_L1L2_{col}_{row}" for row in range(ROWS)],
-                             depths=[1] * ROWS)
-        for row in range(ROWS):
-            C_l1l2[row][col] = subs[row]
-    # Merge FIFOs (every program has them, so all streams share one xclbin).
-    M_ty = np.ndarray[(MERGE_OBJ,), np.dtype[bfloat16]]
-    m_in, m_out = {}, {}
-    for col in MERGE_COLS:
-        m = ObjectFifo(M_ty, name=f"M_L3L2_{col}", depth=2)
-        m_in[col] = m.prod()
-        m_out[col] = m.cons().forward(tile=Tile(col, 1), obj_type=M_ty, name=f"M_L2L3_{col}", depth=2).cons()
-    B_l3l2 = ObjectFifo(B_ty_l, name="B_L3L2", depth=2)
-    B_l2l1 = B_l3l2.cons().forward(tile=Tile(0, 1), obj_type=B_ty_l, name="B_L2L1",
-                                   depth=b_l1_depth)
+    data_path = create_window_data_path(
+        A_l2_ty, A_l1_ty, B_ty_l, C_l2_ty, C_l1_ty, columns=COLS, rows=ROWS, window_rows=WIN_ROWS,
+        channels=k, output_rows=M_CORE, output_channels=N, half_channels=NH, b_depth=b_l1_depth,
+        copy_elements=MERGE_OBJ, copy_columns=MERGE_COLS)
+    A_l3l2, A_l2l1 = data_path.a_inputs, data_path.a_windows
+    C_l2l3, C_l1l2 = data_path.c_outputs, data_path.c_tiles
+    m_in, m_out = data_path.copy_inputs, data_path.copy_outputs
+    B_l3l2, B_l2l1 = data_path.b_input, data_path.b_broadcast
 
     rtps = [[Buffer(rtp_ty, name=f"rtp_{col}_{row}", initial_value=np.zeros(RTP_LEN, np.int32),
                     use_write_rtp=True) for col in range(COLS)] for row in range(ROWS)]
@@ -872,8 +713,8 @@ def conv3x3w(
     workers = Worker.grid(ROWS, COLS, lambda row, col: Worker(
         core_fn,
         [A_l2l1[col][row].cons(), B_l2l1.cons(), C_l1l2[row][col].prod(),
-         zero_kernel, matmul_kernel, pro_kernel, pro_begin, epi_kernel, epi_begin, epi_emit, mat_kernel,
-         stats_kernel, stats_begin, coef_kernel, phase_kernel, pool_kernel,
+         kernels["zero_kernel_bf16"], kernels["matmul_window"], kernels["prologue_window"], kernels["prologue_begin"], kernels["epilogue_half"], kernels["epilogue_begin"], kernels["epilogue_emit"], kernels["materialize_half"],
+         kernels["stats_group"], kernels["stats_begin"], kernels["coef_chunk"], kernels["phase_unit"], kernels["pool_unit"],
          rtps[row][col], states[row][col], ests[row][col], geos[row][col], barriers[row][col]],
         tile=Tile(col, 2 + row),
         # Measured frames (-fstack-usage, objdump of main): main 320 B, deepest

@@ -156,12 +156,12 @@ def _iron_python() -> str:
 
 
 def _configure_iron_family(name: str, configure, min_macs: int) -> None:
-    """Configure an on-demand IRON family: _designs/<name>.py + <name>_kernel.cc,
-    streams cached under the source hash."""
+    """Configure an on-demand IRON family and hash all its source dependencies."""
     import shlex
+    from xdna_tools.design_sources import design_sources
 
     designs = _ROOT / "_designs"
-    sources = [designs / f"{name}.py", designs / f"{name}_kernel.cc"]
+    sources = design_sources(designs, name)
     if not all(p.is_file() for p in sources):
         return
     h = hashlib.sha256()

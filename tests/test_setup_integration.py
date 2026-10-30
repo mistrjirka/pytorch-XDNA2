@@ -12,6 +12,7 @@ import types
 import unittest
 from unittest.mock import Mock,patch
 from xdna_tools import toolchain
+from xdna_tools.design_sources import design_sources
 
 
 class SelectionTests(unittest.TestCase):
@@ -19,7 +20,7 @@ class SelectionTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name)/'pkg/xdna_train'
         designs=self.root/'_designs';designs.mkdir(parents=True)
-        for name in ('conv3x3w.py','conv3x3w_kernel.cc'): (designs/name).write_text('source')
+        for source in design_sources(designs,'conv3x3w'): source.write_text('source')
         env=patch.dict(os.environ,{'TORCH_XDNA2_CACHE':str(Path(self.temp.name)/'cache')},clear=True)
         env.start();self.addCleanup(env.stop)
         tree=ast.parse((Path(__file__).resolve().parents[1]/'xdna_train/device.py').read_text())
@@ -72,6 +73,24 @@ class SelectionTests(unittest.TestCase):
         external=self.configure.call_args.args[0]
         with patch.object(toolchain,'managed_python',return_value=Path('/managed/python')):self.fn('conv3x3w',self.configure,1)
         self.assertNotEqual(self.configure.call_args.args[0],external)
+
+    def test_extracted_sources_invalidate_the_configured_cache(self):
+        os.environ['XDNA_IRON_PYTHON']='/custom/python';self.state['_iron_python'].return_value='/custom/python'
+        self.fn('conv3x3w',self.configure,1)
+        original=self.configure.call_args.args[0]
+        for source in design_sources(self.root/'_designs','conv3x3w')[2:]:
+            before=source.read_bytes()
+            source.write_bytes(before+b'\n# changed\n')
+            self.fn('conv3x3w',self.configure,1)
+            self.assertNotEqual(original,self.configure.call_args.args[0],source.name)
+            source.write_bytes(before)
+
+    def test_missing_extracted_source_does_not_configure_a_partial_program(self):
+        sources=design_sources(self.root/'_designs','conv3x3w')
+        sources[-1].unlink()
+        with patch.object(toolchain,'automatic_python') as auto:
+            self.fn('conv3x3w',self.configure,1)
+        auto.assert_not_called();self.configure.assert_not_called()
 
     def test_cached_program_without_compiler(self):
         cache=Path(self.temp.name)/'artifact';cache.mkdir();(cache/'conv3x3w.xclbin').write_bytes(b'x')
