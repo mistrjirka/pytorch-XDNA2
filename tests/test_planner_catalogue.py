@@ -19,7 +19,8 @@ class PlannerCatalogueTest(unittest.TestCase):
     def test_every_check_and_source_is_one_the_planner_dispatches(self):
         # The loader rejects names outside kChecks / kGradientSources; each of
         # those must have its dispatch branch, so no listed name is dead.
-        native = (Path(__file__).resolve().parents[1] / "xdna_train/_native/torch_xdna_device.cpp").read_text()
+        d = Path(__file__).resolve().parents[1] / "xdna_train/_native"
+        native = "".join(f.read_text() for f in [d / "torch_xdna_device.cpp", *sorted(d.glob("*.inc"))])
         listed = {name: set(re.findall(r'"(\w+)"', re.search(name + r" = \{(.*?)\};", native, re.S)[1]))
                   for name in ("kChecks", "kGradientSources")}
         for entry in pc.LOWERINGS:

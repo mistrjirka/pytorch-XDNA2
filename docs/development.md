@@ -268,7 +268,9 @@ Conv-family engines cannot join this image: their 60 KB window arena plus Adam's
 - [Full-frame backward design](fullframe-conv-backward-plan.md): the specialized decoder path.
 
 The main implementation lives in [device.py](../xdna_train/device.py),
-[torch_xdna_device.cpp](../xdna_train/_native/torch_xdna_device.cpp) and
+[torch_xdna_device.cpp](../xdna_train/_native/torch_xdna_device.cpp) (which includes the step
+planner, [step_planner.inc](../xdna_train/_native/step_planner.inc), and the chain executors,
+[chain_executor.inc](../xdna_train/_native/chain_executor.inc)) and
 [conv_pack.cpp](../xdna_train/_native/conv_pack.cpp). Kernel generators are in
 [_designs](../xdna_train/_designs/).
 

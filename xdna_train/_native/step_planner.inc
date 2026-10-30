@@ -1,0 +1,1584 @@
+// Part of torch_xdna_device.cpp (included there, one translation unit):
+// the step planner (step_plan): graph -> placement, stages, submissions,
+// Split out along the plan's structure (S12); it relies on everything the
+// main file defines before the #include.
+
+// programs.  Pure: no NPU calls.
+
+// ---------------------------------------------------------------------------
+// Plan step 4: the step planner (NPU_Execution_Architecture_v3 section 4).
+// A pure function from the captured step graph to a plan of the WHOLE
+// graph: every node is placed (an engine stage, a fragment of one, a result
+// made lazy by a fusion, or the host with a reason), and the stages are
+// grouped into submissions (one joined NPU stream each) on a program.
+// The catalogue is what the chain executors run today: conv 3x3 s1 128 ch
+// (forward with stats, dX with epilogue / identity skip), BatchNorm forward
+// (coef stage + consumer prologue) and backward (coef bwd + sum), LeakyReLU /
+// ReLU forward (consumer prologue), LeakyReLU backward (dX epilogue), residual
+// add (sum stage, identity tap).  New engines (plan step 5) are new entries.
+// Submissions: stages in record order; a stage joins the open submission of
+// its program and grid when everything it reads is ready at that
+// submission's start (made before it, or by an earlier submission, or by a
+// stage of it that it links to) and no node in between writes it; else a new
+// submission starts at the stage.  So a host node between two stages (a
+// crossing) splits them.  Programs: each stage needs some optional code
+// fragments (stats, coef, epilogue); a submission runs on the program of
+// exactly its stages' fragments (program_for), and a stage whose fragments
+// would overflow the program memory starts a new submission (design case A).
+// Channels: every handoff is 64 (narrow rows) or 128 channels wide, each
+// stage reading and writing its tensors' own widths.
+namespace step_plan {
+
+// Optional fragments (conv3x3w.py window_program FRAGMENTS).  A program
+// keeps exactly the fragments its submission needs ("stats+coef"); "base"
+// keeps the epilogue and is the per-op convs' own program (no switch), so a
+// submission it covers runs there.  "" when the fragments do not fit the
+// program memory or their size is unknown (never counted as zero).
+enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4, kPhase = 8, kPool = 16, kMax = 32 };
+constexpr const char* kFragmentNames[] = {"stats", "coef", "epilogue", "phase", "pool", "max"};
+constexpr int kFragments = 6;
+constexpr int64_t kProgramBytes = 16384;
+// Linked code bytes per program name (its largest core), from the build
+// reports in the conv cache (set_program_code): exact for a built program.
+// An unbuilt set is estimated from the probes: "none" (no fragment) plus
+// each single-fragment program's increment.  Shared helpers are counted per
+// fragment, so the estimate errs high; alignment can make it err low by a
+// few bytes, which the program's own build check catches (case A).
+// TODO: a set estimated to fit but failing its build falls back per op;
+// revisit when the whole-step partition (plan B5) caches verified results.
+std::map<std::string, int64_t>& program_code() {
+  static auto* code = new std::map<std::string, int64_t>();  // set once at configure time
+  return *code;
+}
+std::string program_for(unsigned needs) {
+  if ((needs & ~unsigned(kEpilogue)) == 0) return "base";
+  std::string name;
+  for (int f = 0; f < kFragments; ++f)
+    if (needs & (1u << f)) name += (name.empty() ? "" : "+") + std::string(kFragmentNames[f]);
+  const auto& code = program_code();
+  if (auto it = code.find(name); it != code.end()) return it->second <= kProgramBytes ? name : "";
+  auto core = code.find("none");
+  if (core == code.end()) return "";
+  int64_t bytes = core->second;
+  for (int f = 0; f < kFragments; ++f) {
+    if (!(needs & (1u << f))) continue;
+    auto one = code.find(kFragmentNames[f]);
+    if (one == code.end()) return "";
+    bytes += one->second - core->second;
+  }
+  return bytes <= kProgramBytes ? name : "";
+}
+
+// The engine catalogue (xdna_train/planner_catalogue.py, set by
+// set_planner_catalogue): per graph op its lowering, i.e. the named check
+// that accepts the node and fills its stage, the fragments the stage adds to
+// its program, and for an attached epilogue the gradient producers it can
+// follow, in order.  The planner core dispatches through it; an op without
+// an entry runs on the host ("no engine").
+struct Lowering {
+  std::string name, check, executor;
+  std::vector<std::string> stages, sources;
+  unsigned needs = 0;
+};
+struct Catalogue {
+  std::vector<Lowering> lowerings;
+  std::unordered_map<std::string, size_t> by_op;
+  std::unordered_set<std::string> in_place;  // ops whose written self is the stage's output
+  const Lowering* find(const std::string& op) const {
+    auto it = by_op.find(op);
+    return it == by_op.end() ? nullptr : &lowerings[it->second];
+  }
+  // The fragments a stage of this kind adds (the lowering that makes it first).
+  unsigned stage_needs(const std::string& kind) const {
+    for (const auto& l : lowerings)
+      if (!l.stages.empty() && l.stages[0] == kind) return l.needs;
+    TORCH_CHECK(false, "XDNA planner catalogue: no lowering makes a ", kind, " stage");
+  }
+};
+Catalogue& catalogue() {
+  static auto* c = new Catalogue();  // set once at configure time
+  return *c;
+}
+unsigned fragment_bit(const std::string& name) {
+  for (int f = 0; f < kFragments; ++f)
+    if (name == kFragmentNames[f]) return 1u << f;
+  TORCH_CHECK(false, "XDNA planner catalogue: unknown fragment ", name);
+}
+// Checks and gradient sources the planner implements (the catalogue names them).
+const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation",
+                                                 "activation_backward", "batch_norm_backward", "add",
+                                                 "upsample_backward", "convolution_backward", "optimizer"};
+const std::unordered_set<std::string> kGradientSources = {"slice", "dx", "up", "skip", "dx2", "dxt", "dx2_pair",
+                                                          "pool", "add"};
+
+struct Tensor {
+  int64_t sid = -1;
+  std::vector<int64_t> sizes, strides;
+  int64_t offset = 0;
+  std::string dtype;
+  bool xdna = true;
+  bool pending = false;  // a deferred output not made yet (backend graphs only)
+};
+struct Value {
+  enum Kind { None, Tensor_, Scalar, Bool, Ints, Bools, List } kind = None;
+  Tensor t;
+  double num = 0;
+  bool b = false;
+  std::vector<int64_t> ints;
+  std::vector<bool> bools;
+  std::vector<Value> list;
+};
+struct Node {
+  std::string op;  // "aten::add.Tensor": schema name "." overload
+  int64_t seq = 0;
+  std::vector<Value> args;
+  std::vector<int> writes;          // written arguments (schema, out=)
+  std::vector<std::optional<Tensor>> out;  // fresh outputs (sid, meta)
+  std::vector<int> out_alias;       // per output: the argument it aliases, or -1
+};
+using Graph = std::vector<Node>;
+
+// Pool: a 2x2 max pool, its output grid's stage (a pool run before the
+// submission reads its input, as a stride-2 conv's phase run does).  Forward
+// kinds come before Epi (forward_chain vs backward_chain).
+// Dx: a conv backward's whole dX as rows (the node's result; its dW runs
+// per op), when the dX is read as channel slices (a cat's backward: a
+// reader per part): every slice reads its block of those rows.
+// Up: likewise a nearest 2x upsample's backward read as channel slices
+// (style_net: cat, then upsample): its whole result as rows (per 128-channel
+// block: [the conv's dX block,] the split, the identity sum of the phases).
+// Dw: a conv backward's weight gradient into its parameter's optimizer state
+// (conv: that node); Opt: the optimizer step of the parameters the engine
+// steps.  Both run in the weight-update submission at the optimizer node,
+// after every dX of the step.
+enum class Kind { Conv, Bn, Act, Add, Pool, Epi, BnB, Sum, Dx, Up, Dw, Opt };
+constexpr const char* kKindNames[] = {"conv", "bn", "act", "add", "pool", "epi", "bnb", "sum", "dx", "up", "dw", "opt"};
+// FromEpi: a second BatchNorm backward of an Epi stage's gradient (resnet's
+// downsample: bn2 and the shortcut's BatchNorm read the same g): an identity
+// conv of that g whose epilogue sums g and g z for this BatchNorm's input z.
+// TODO(step 5): a second dot phase in the epilogue instead (saves a pass).
+// FromPool: its gradient is a 2x2 max pool backward's (conv: that node),
+// alone or added to an outside gradient (add: that add): per phase an
+// identity conv of dY keeping it where the forward pool's index is that
+// phase, the merge, then the identity conv with the epilogue (as FromDx2).
+// FromUp: its gradient is a nearest 2x upsample's backward of a conv
+// backward's dX (conv: that node, up: the upsample backward; either may be
+// read as a channel slice, a cat's backward): that dX block on the full
+// grid (dY from outside), the split (conv3x3w --split: its 4 phases as rows
+// of 4 c channels), then an identity conv summing the phases with the
+// epilogue.  c0: the first dX channel it reads (FromDx too: its gradient a
+// slice of the dX), a multiple of 128.  FromUp of a Dx stage's dX
+// (dx_rows) splits those rows instead.
+// An add of a stage's gradient and an outside one (add: that add; in place
+// too, autograd accumulating): FromPool's, FromDx2's (one stride-2 conv
+// backward) and FromOutside's (both operands outside) other operand is one
+// more identity source of the last conv (style_net: an encoder conv's dX
+// plus its skip's slice of a decoder cat gradient).
+// FromSlice: its gradient is a block-aligned channel slice of a Dx or Up
+// stage's result (dz: that stage): an identity conv of that block with the
+// epilogue.
+// TODO: the epilogue in that stage's own last conv when no other reader
+// needs the block raw (saves the identity pass).
+// FromDxT: its gradient is a 4x4 stride-2 transposed conv backward's dX (a
+// 4x4 stride-2 conv of dY, W_T its weight): the split of dY, the _f4 conv
+// with the epilogue.
+enum class Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi, FromPool, FromUp, FromSlice, FromDxT };
+struct Stage {
+  Kind kind = Kind::Conv;
+  int node = 0;
+  int src = -1, src2 = -1;           // forward links; BnB: its Epi
+  Grad grad = Grad::FromOutside;     // Epi
+  int conv = -1, add = -1;           // Epi FromDx / FromSkip / FromDx2 / FromPool, Sum: the conv / pool backward, add node
+  int conv2 = -1;                    // FromDx2: the second stride-2 conv backward of the add (a 1x1)
+  int up = -1;                       // FromUp: the upsample backward
+  int64_t c0 = 0;                    // FromDx, FromUp, FromSlice: the first dX channel of the gradient
+  bool dx_rows = false;              // FromUp, Up: its dX a Dx stage's rows
+  bool im2col = false;               // Conv: a KxK conv of an outside input as a 1x1 conv of its im2col
+  bool tconv = false;                // Conv: a transposed conv (tconv_node)
+  int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
+  int consumer = -1;                 // Epi: the BnB stage reading it
+  int sub = -1;
+  bool dropped = false;
+};
+struct Submission {
+  std::string program, grid;
+  std::string executor;  // the lowering's: "fwd", "bwd" (chain executors) or "weight_update"
+  std::string boundary;  // why its program differs from the previous submission's ("" if it does not)
+  unsigned needs = 0;  // fragments its stages use
+  int start = 0;  // node: the submission runs before it
+  std::vector<int> stages;
+};
+struct Plan {
+  std::vector<Stage> stages;
+  std::vector<Submission> subs;
+  std::vector<std::string> placement;  // per node
+  std::vector<int> dropped;            // nodes of submissions without an engine (plan_step reruns)
+};
+
+const Tensor* T(const Node& n, size_t i) {
+  return i < n.args.size() && n.args[i].kind == Value::Tensor_ ? &n.args[i].t : nullptr;
+}
+bool ints_are(const Value& v, int64_t x) {
+  if (v.kind != Value::Ints) return false;
+  for (auto e : v.ints)
+    if (e != x) return false;
+  return true;
+}
+double num(const Value& v) { return v.kind == Value::Bool ? double(v.b) : v.num; }
+bool contiguous(const Tensor& t) {
+  int64_t st = 1;
+  for (size_t d = t.sizes.size(); d-- > 0;) {
+    if (t.sizes[d] != 1 && t.strides[d] != st) return false;
+    st *= t.sizes[d];
+  }
+  return true;
+}
+// The whole of a 4-D bf16 NPU tensor (a stage's input or output).
+bool whole(const Tensor* t) {
+  return t && t->sizes.size() == 4 && t->dtype == "BFloat16" && t->xdna && t->offset == 0 && contiguous(*t);
+}
+// Channels a stage handoff can carry: 64 (narrow rows) or 128.
+// TODO(step 5): C > 128 (several 128-channel blocks per stage), C < 64 (the
+// image: a zero-padded chunk); revisit with those networks' census.
+// One block of 64 / 128 channels, or C > 128 as 128-channel blocks
+// (Grid::blocks; the stride-2 stages take one block only).
+// Other counts are padded (Grid::pad: zero channels up to 64 / 128 / blocks).
+bool single_block(int64_t c) { return c >= 1 && c <= 128; }
+bool width_ok(int64_t c) { return c >= 1 && (c <= 128 || (c + 127) / 128 * 128 <= 512); }
+bool per_channel(const Tensor* t, int64_t c) {
+  return t && t->sizes.size() == 1 && t->sizes[0] == c && t->dtype == "BFloat16" && t->xdna;
+}
+// Any width: a grid wider than 64 reads its windows as 3 segments (conv_win_span).
+bool grid_ok(const Tensor* t) { return whole(t) && width_ok(t->sizes[1]); }
+bool same_grid(const Tensor& a, const Tensor& b) {
+  return a.sizes.size() == 4 && b.sizes.size() == 4 && a.sizes[0] == b.sizes[0] && a.sizes[2] == b.sizes[2] &&
+         a.sizes[3] == b.sizes[3];
+}
+std::string grid_of(const Tensor& t) {
+  return std::to_string(t.sizes[0]) + "x" + std::to_string(t.sizes[2]) + "x" + std::to_string(t.sizes[3]);
+}
+
+// A KxK conv of few input channels (a stem): a 1x1 conv of its im2col at
+// the output grid (im2col_operands), input from outside.
+bool im2col_node(const Node& n) {
+  const auto *x = T(n, 0), *w = T(n, 1);
+  if (!x || !w || x->dtype != "BFloat16" || w->dtype != "BFloat16" || x->sizes.size() != 4 || w->sizes.size() != 4 ||
+      n.args.size() < 9 || num(n.args[6]) != 0 || num(n.args[8]) != 1 || !ints_are(n.args[5], 1)) {
+    return false;
+  }
+  const int64_t k = w->sizes[2];
+  return w->sizes[3] == k && k != 1 && k != 3 && x->sizes[1] == w->sizes[1] && x->sizes[1] * k * k <= 512 &&
+         n.args[3].kind == Value::Ints && n.args[3].ints.size() == 2 && n.args[4].kind == Value::Ints &&
+         n.args[4].ints.size() == 2 && whole(x) && width_ok(w->sizes[0]) &&
+         (n.args[2].kind == Value::None || per_channel(&n.args[2].t, w->sizes[0]));
+}
+// A 4x4 stride-2 pad-1 transposed conv (the autoencoder's decoder): on its
+// output grid, the 4 output phases as convs of its input (class 4: the
+// stride-2 dX's phase convs, W_T as their weight), then the merge.
+// TODO(step 5): an input of several blocks (a phase conv source per block),
+// a BatchNorm after it (stats over the merged rows).
+bool tconv_node(const Node& n) {
+  const auto *x = T(n, 0), *w = T(n, 1);
+  return x && w && x->dtype == "BFloat16" && w->dtype == "BFloat16" && w->sizes.size() == 4 && w->sizes[2] == 4 &&
+         w->sizes[3] == 4 && n.args.size() >= 9 && num(n.args[6]) != 0 && ints_are(n.args[3], 2) &&
+         ints_are(n.args[4], 1) && ints_are(n.args[5], 1) && ints_are(n.args[7], 0) && num(n.args[8]) == 1 && whole(x) &&
+         x->sizes[1] == w->sizes[0] && single_block(w->sizes[0]) && width_ok(w->sizes[1]) &&
+         (n.args[2].kind == Value::None || per_channel(&n.args[2].t, w->sizes[1]));
+}
+// Its output grid.
+std::string im2col_grid(const Node& n) {
+  const auto &x = *T(n, 0), &w = *T(n, 1);
+  const auto &s = n.args[3].ints, &pd = n.args[4].ints;
+  const int64_t k = w.sizes[2];
+  return std::to_string(x.sizes[0]) + "x" + std::to_string((x.sizes[2] + 2 * pd[0] - k) / s[0] + 1) + "x" +
+         std::to_string((x.sizes[3] + 2 * pd[1] - k) / s[1] + 1);
+}
+
+// Why the conv3x3w stages do not take forward conv n natively, without
+// the im2col ("" when they do).
+std::string native_conv_reason(const Node& n) {
+  const auto *x = T(n, 0), *w = T(n, 1);
+  if (!x || !w || x->dtype != "BFloat16") return "conv: not bf16";
+  // 3x3 (pad 1), 1x1 (pad 0: the centre tap, tap class 1), or 4x4 stride 2
+  // pad 1 (conv3x3w --kernel 4: its phases' 2x2 taps).
+  const bool k1 = w->sizes.size() == 4 && w->sizes[2] == 1 && w->sizes[3] == 1;
+  const bool k4 = w->sizes.size() == 4 && w->sizes[2] == 4 && w->sizes[3] == 4 && ints_are(n.args[3], 2);
+  if (w->sizes.size() != 4 || ((w->sizes[2] != 3 || w->sizes[3] != 3) && !k1 && !k4)) {
+    return "conv: kernel " + (w->sizes.size() == 4 ? std::to_string(w->sizes[2]) + "x" + std::to_string(w->sizes[3]) : "?");
+  }
+  // Stride 2: its input's 2x2 phases from a phase run before the submission
+  // (conv3x3w --phase), so even sizes.
+  const bool s2 = ints_are(n.args[3], 2);
+  if (!ints_are(n.args[3], 1) && !s2) return "conv: stride";
+  if (s2 && (x->sizes.size() != 4 || x->sizes[2] % 2 || x->sizes[3] % 2)) return "conv: stride 2 with odd sizes";
+  if (!ints_are(n.args[4], k1 ? 0 : 1) || !ints_are(n.args[5], 1) || num(n.args[6]) != 0 || num(n.args[8]) != 1) {
+    return "conv: padding/dilation/transposed/groups";
+  }
+  if (n.args[2].kind != Value::None && !per_channel(&n.args[2].t, w->sizes[0])) return "conv: bias not bf16 per channel";
+  // A stride-2 input of several blocks: a phase run per block.
+  if (!width_ok(w->sizes[1])) return "conv: cin " + std::to_string(w->sizes[1]);
+  if (!width_ok(w->sizes[0])) return "conv: cout " + std::to_string(w->sizes[0]);
+  // TODO(step 5): the phase run of a wide input (its windows; conv3x3w `wide`).
+  if (s2 && x->sizes[3] > 64) return "conv: stride 2 on width " + std::to_string(x->sizes[3]);
+  if (!whole(x)) return "conv: input not a whole NPU tensor";
+  return "";
+}
+// Why the stages do not take forward conv n ("" when they do: natively, or
+// as the 1x1 conv of its im2col).
+std::string conv_reason(const Node& n) {
+  if (tconv_node(n)) return "";
+  auto why = native_conv_reason(n);
+  return why.empty() || im2col_node(n) ? "" : why;
+}
+bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2); }
+// A 4x4 stride-2 pad-1 transposed conv backward whose dX the chain computes
+// (FromDxT), one block of dY and of dX; the split moves each phase in
+// MERGE_OBJ (256) element objects.
+bool tconv_bwd_ok(const Node& n) {
+  if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
+  const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
+  return grid_ok(g) && grid_ok(x) && x->sizes[0] == g->sizes[0] && g->sizes[2] == 2 * x->sizes[2] &&
+         g->sizes[3] == 2 * x->sizes[3] && w && w->sizes.size() == 4 && w->sizes[0] == x->sizes[1] &&
+         w->sizes[1] == g->sizes[1] && w->sizes[2] == 4 && w->sizes[3] == 4 && w->dtype == "BFloat16" &&
+         num(n.args[6]) != 0 && ints_are(n.args[3], 2) && ints_are(n.args[4], 1) && ints_are(n.args[5], 1) &&
+         ints_are(n.args[7], 0) && num(n.args[8]) == 1 && n.args[9].kind == Value::Bools && n.args[9].bools.size() == 3 &&
+         n.args[9].bools[0] && single_block(g->sizes[1]) && single_block(x->sizes[1]) &&
+         x->sizes[0] * x->sizes[2] * x->sizes[3] * (g->sizes[1] <= 64 ? 64 : 128) % 256 == 0;
+}
+// A 3x3 / 1x1 / 4x4 (pad 1) stride-2 conv backward whose dX the chain
+// computes (FromDx2: 4 phase convs on dY's grid, the merge, an identity conv
+// with the epilogue).  The merge moves each phase in MERGE_OBJ (256) element
+// objects.
+bool conv_bwd_s2_ok(const Node& n) {
+  if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
+  const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
+  // dY and dX may be 128-channel blocks (the phase convs read dY's blocks as
+  // sources; the phase convs and the merge run per dX block).
+  return grid_ok(g) && grid_ok(x) && x->sizes[0] == g->sizes[0] &&
+         x->sizes[2] == 2 * g->sizes[2] && x->sizes[3] == 2 * g->sizes[3] && w && w->sizes.size() == 4 &&
+         w->sizes[0] == g->sizes[1] && w->sizes[1] == x->sizes[1] && w->sizes[2] == w->sizes[3] &&
+         (w->sizes[2] == 3 || w->sizes[2] == 1 || w->sizes[2] == 4) && w->dtype == "BFloat16" && ints_are(n.args[3], 2) &&
+         ints_are(n.args[4], w->sizes[2] == 1 ? 0 : 1) && ints_are(n.args[5], 1) &&
+         num(n.args[6]) == 0 && num(n.args[8]) == 1 && n.args[9].kind == Value::Bools && !n.args[9].bools.empty() &&
+         n.args[9].bools[0] && g->sizes[0] * g->sizes[2] * g->sizes[3] * x->sizes[1] % 256 == 0;
+}
+// A stride-2 dX the phase convs compute alone (FromDx2): a 1x1 only as
+// the shortcut beside a 3x3 (s2_dx_pair), the phase weights take its
+// centre tap there.  TODO: a lone 1x1 (phase (0, 0) only, the others 0).
+bool conv_bwd_s2_alone_ok(const Node& n) { return conv_bwd_s2_ok(n) && T(n, 2)->sizes[2] != 1; }
+bool conv_bwd_ok(const Node& n) {
+  if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
+  const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
+  return grid_ok(g) && grid_ok(x) && same_grid(*x, *g) && w && w->sizes.size() == 4 && w->sizes[0] == g->sizes[1] &&
+         w->sizes[1] == x->sizes[1] && w->sizes[2] == 3 && w->sizes[3] == 3 &&
+         w->dtype == "BFloat16" && ints_are(n.args[3], 1) && ints_are(n.args[4], 1) && ints_are(n.args[5], 1) &&
+         num(n.args[6]) == 0 && num(n.args[8]) == 1 && n.args[9].kind == Value::Bools && !n.args[9].bools.empty() &&
+         n.args[9].bools[0];
+}
+
+// A max pool's window (kernel k, stride, padding), from its node's arguments.
+struct PoolShape {
+  int64_t k = 0, s = 0, p = 0;
+};
+std::optional<PoolShape> pool_shape(const std::vector<Value>& a) {
+  if (a.size() < 6 || a[1].ints.size() != 2 || a[1].ints[0] != a[1].ints[1] || !ints_are(a[4], 1) || num(a[5]) != 0) {
+    return std::nullopt;
+  }
+  PoolShape ps{a[1].ints[0], a[1].ints[0], 0};
+  if (!a[2].ints.empty()) {
+    if (a[2].ints.size() != 2 || a[2].ints[0] != a[2].ints[1]) return std::nullopt;
+    ps.s = a[2].ints[0];
+  }
+  if (a[3].ints.size() != 2 || a[3].ints[0] != a[3].ints[1]) return std::nullopt;
+  ps.p = a[3].ints[0];
+  return ps;
+}
+// The max mode's pools (conv3x3w --max: a window reduce over the conv's
+// taps, in the submission's program): 2x2 stride 2, 3x3 stride 2 pad 1 on
+// the split's phase rows, 3x3 stride 1 pad 1 on the rows themselves.
+bool max_mode_shape(const PoolShape& ps) {
+  return (ps.k == 2 && ps.s == 2 && ps.p == 0) || (ps.k == 3 && ps.s == 2 && ps.p == 1) ||
+         (ps.k == 3 && ps.s == 1 && ps.p == 1);
+}
+// Whether the split moves a stride-2 input of batch b, h x w, c channels (its
+// DMA moves 256-element pieces of each phase block).
+bool split_fits(int64_t b, int64_t h, int64_t w, int64_t c) {
+  return b * (h / 2) * (w / 2) * std::min<int64_t>(c <= 64 ? 64 : (c + 127) / 128 * 128, 128) % 256 == 0;
+}
+// Why the pool stage does not take max pool node n ("" when it does); *max:
+// whether it runs as the max mode (else the 2x2 pool run, conv3x3w --pool,
+// on its own program).
+// TODO(step 5): 4x4 / other windows (tap tables), widths past 96 (segment
+// windows), C > 128 (per block: the split's --out-rs, a stream per chunk).
+std::string pool_reason(const Node& n, bool* max = nullptr) {
+  const auto* x = T(n, 0);
+  const auto ps = pool_shape(n.args);
+  if (!ps || !max_mode_shape(*ps)) return "pool: window";
+  if (!whole(x) || x->sizes[2] % 2 || x->sizes[3] % 2) return "pool: input not a whole even NPU grid";
+  if (x->sizes[3] > 96) return "pool: width " + std::to_string(x->sizes[3]);
+  if (!single_block(x->sizes[1])) return "pool: channels " + std::to_string(x->sizes[1]);
+  const bool by_max = ps->s == 1 || split_fits(x->sizes[0], x->sizes[2], x->sizes[3], x->sizes[1]);
+  if (!by_max && ps->k != 2) return "pool: sizes the split cannot move";
+  if (max) *max = by_max;
+  return "";
+}
+// t as channels [c0, c0 + c) of a whole contiguous 4-D tensor of its
+// storage (a cat's backward slices its gradient so): c0, or -1.
+int64_t channel_slice(const Tensor* t) {
+  if (!t || t->sizes.size() != 4 || t->dtype != "BFloat16" || !t->xdna) return -1;
+  const int64_t hw = t->sizes[2] * t->sizes[3];
+  if (hw == 0 || t->strides[3] != 1 || t->strides[2] != t->sizes[3] || t->strides[1] != hw || t->strides[0] % hw ||
+      t->offset % hw) {
+    return -1;
+  }
+  const int64_t c0 = t->offset / hw;
+  return c0 + t->sizes[1] <= t->strides[0] / hw ? c0 : -1;
+}
+// A nearest 2x upsample's backward (scales 2 or none).
+bool up_bwd_ok(const Node& n) {
+  if (n.op != "aten::upsample_nearest2d_backward." || n.args.size() < 5) return false;
+  const auto& o = n.args[1];
+  const auto& i = n.args[2];
+  auto scale_ok = [&](const Value& v) { return v.kind == Value::None || num(v) == 2.0; };
+  return o.kind == Value::Ints && i.kind == Value::Ints && o.ints.size() == 2 && i.ints.size() == 4 &&
+         o.ints[0] == 2 * i.ints[2] && o.ints[1] == 2 * i.ints[3] && scale_ok(n.args[3]) && scale_ok(n.args[4]);
+}
+
+// The max pool backward of the forward pool stage's indices.
+bool pool_bwd_ok(const Node& n) {
+  if (n.op != "aten::max_pool2d_with_indices_backward." || n.args.size() < 8) return false;
+  const auto *gy = T(n, 0), *x = T(n, 1);
+  return grid_ok(gy) && grid_ok(x) && single_block(x->sizes[1]) && gy->sizes[1] == x->sizes[1] &&
+         x->sizes[0] == gy->sizes[0] && x->sizes[2] == 2 * gy->sizes[2] && x->sizes[3] == 2 * gy->sizes[3] &&
+         x->sizes[3] <= 96 && ints_are(n.args[5], 1) && num(n.args[6]) == 0 &&
+         ((ints_are(n.args[2], 2) && (n.args[3].ints.empty() || ints_are(n.args[3], 2)) && ints_are(n.args[4], 0)) ||
+          (ints_are(n.args[2], 3) && ints_are(n.args[3], 2) && ints_are(n.args[4], 1)));
+}
+
+// A parameter the optimizer engine steps (adam_engine::eligible, with the
+// graph's metadata): a bf16 3x3 conv weight of multiples of 128 channels,
+// its gradient and moments of the same shape, all whole NPU tensors.
+bool optimizer_param_ok(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v) {
+  auto ok = [&](const Tensor& t) {
+    return t.xdna && t.dtype == "BFloat16" && contiguous(t) && t.offset == 0 && t.sizes == p.sizes;
+  };
+  return ok(p) && ok(g) && ok(m) && ok(v) && p.sizes.size() == 4 && p.sizes[2] == 3 && p.sizes[3] == 3 &&
+         p.sizes[0] % 128 == 0 && p.sizes[1] % 128 == 0;
+}
+
+Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
+  Plan p;
+  const int nn = int(g.size());
+  p.placement.assign(size_t(nn), "");
+  // Dataflow: per node its reads (sid, producer = last writer, -1: from
+  // before the graph); fresh[sid] = (node, output).
+  struct Read {
+    int64_t sid;
+    int producer;
+    bool pending;
+  };
+  std::vector<std::vector<Read>> reads(static_cast<size_t>(nn));
+  std::vector<std::vector<int64_t>> writes(static_cast<size_t>(nn));
+  std::unordered_map<int64_t, std::pair<int, int>> fresh;
+  std::unordered_map<int64_t, int> last;
+  auto tensors = [](const Value& v, auto&& f) {
+    std::function<void(const Value&)> walk = [&](const Value& x) {
+      if (x.kind == Value::Tensor_) f(x.t);
+      else if (x.kind == Value::List)
+        for (const auto& e : x.list) walk(e);
+    };
+    walk(v);
+  };
+  for (int i = 0; i < nn; ++i) {
+    const auto& n = g[size_t(i)];
+    for (const auto& a : n.args)
+      tensors(a, [&](const Tensor& t) {
+        auto it = last.find(t.sid);
+        reads[size_t(i)].push_back({t.sid, it == last.end() ? -1 : it->second, t.pending});
+      });
+    std::vector<int> wargs = n.writes;
+    for (int a : n.out_alias)
+      if (a >= 0) wargs.push_back(a);
+    for (int a : wargs)
+      if (size_t(a) < n.args.size()) tensors(n.args[size_t(a)], [&](const Tensor& t) { writes[size_t(i)].push_back(t.sid); });
+    for (size_t j = 0; j < n.out.size(); ++j)
+      if (n.out[j]) {
+        writes[size_t(i)].push_back(n.out[j]->sid);
+        fresh[n.out[j]->sid] = {i, int(j)};
+      }
+    for (auto s : writes[size_t(i)]) last[s] = i;
+  }
+  // The read of tensor t by node i: its producer.
+  auto producer_of = [&](int i, const Tensor* t) {
+    for (const auto& r : reads[size_t(i)])
+      if (t && r.sid == t->sid) return r.producer;
+    return -1;
+  };
+  auto read_of = [&](int i, const Tensor* t) -> std::optional<Read> {
+    for (const auto& r : reads[size_t(i)])
+      if (t && r.sid == t->sid) return r;
+    return std::nullopt;
+  };
+  std::vector<int> stage_of(static_cast<size_t>(nn), -1);
+  // The stage whose node made t whole as its output j (default 0).
+  // ... or the in-place activation stage that wrote it last.
+  auto from = [&](int i, const Tensor* t, int j = 0) {
+    if (!whole(t)) return -1;
+    const int pr = producer_of(i, t);
+    if (pr < 0) return -1;
+    auto f = fresh.find(t->sid);
+    if (f != fresh.end() && f->second.first == pr && f->second.second == j) return stage_of[size_t(pr)];
+    const auto& pn = g[size_t(pr)];
+    if (catalogue().in_place.count(pn.op) && T(pn, 0) && T(pn, 0)->sid == t->sid) {
+      return stage_of[size_t(pr)];
+    }
+    return -1;
+  };
+  auto kind_of = [&](int s) { return s < 0 ? -1 : int(p.stages[size_t(s)].kind); };
+  std::map<std::string, int> open;  // program + grid -> submission
+
+  // What stage s reads from outside its links: (reader node, tensor).
+  auto outside_reads = [&](const Stage& st) {
+    std::vector<std::pair<int, const Tensor*>> r;
+    const auto& n = g[size_t(st.node)];
+    switch (st.kind) {
+      case Kind::Conv:
+        if (st.src < 0) r.push_back({st.node, T(n, 0)});
+        r.push_back({st.node, T(n, 1)});
+        break;
+      case Kind::Bn:
+        for (size_t a : {1, 2}) r.push_back({st.node, T(n, a)});
+        break;
+      case Kind::Add:
+        if (st.src < 0) r.push_back({st.node, T(n, 0)});
+        if (st.src2 < 0) r.push_back({st.node, T(n, 1)});
+        break;
+      case Kind::Act:
+        break;
+      case Kind::Pool:
+        r.push_back({st.node, T(n, 0)});
+        break;
+      case Kind::Epi:
+        r.push_back({st.node, T(n, 1)});
+        if (st.grad == Grad::FromEpi || st.grad == Grad::FromSlice) break;
+        if (st.grad == Grad::FromUp && st.dx_rows) {  // the Dx stage's rows, through the upsample backward's input
+          r.push_back({st.up, T(g[size_t(st.up)], 0)});
+          break;
+        }
+        if (st.grad == Grad::FromPool) {
+          const auto& pn = g[size_t(st.conv)];
+          for (size_t a : {0, 7}) r.push_back({st.conv, T(pn, a)});  // dY, indices
+          if (st.add >= 0) {  // the outside gradient added to it
+            const auto& an = g[size_t(st.add)];
+            for (size_t u : {0, 1})
+              if (T(an, u) && !(pn.out.size() && pn.out[0] && T(an, u)->sid == pn.out[0]->sid)) r.push_back({st.add, T(an, u)});
+          }
+          break;
+        }
+        if (st.add >= 0 && (st.grad == Grad::FromOutside || (st.grad == Grad::FromDx2 && st.conv2 < 0))) {
+          // The add's operands, but the stride-2 dX the stage computes.
+          const auto& an = g[size_t(st.add)];
+          const auto* own = st.grad == Grad::FromDx2 && g[size_t(st.conv)].out[0] ? &*g[size_t(st.conv)].out[0] : nullptr;
+          for (size_t u : {0, 1})
+            if (T(an, u) && !(own && T(an, u)->sid == own->sid)) r.push_back({st.add, T(an, u)});
+        }
+        if (st.grad == Grad::FromOutside) {
+          if (st.add < 0) r.push_back({st.node, T(n, 0)});
+        } else {
+          r.push_back({st.conv, T(g[size_t(st.conv)], 2)});
+        }
+        for (int cv : {st.grad == Grad::FromDx2 || st.grad == Grad::FromUp || st.grad == Grad::FromDxT ? st.conv : -1,
+                       st.conv2}) {  // dY, weight: from outside
+          if (cv < 0) continue;
+          r.push_back({cv, T(g[size_t(cv)], 0)});
+          r.push_back({cv, T(g[size_t(cv)], 2)});
+        }
+        break;
+      case Kind::BnB:
+        for (size_t a : {1, 2, 5, 6}) r.push_back({st.node, T(n, a)});
+        break;
+      case Kind::Sum:
+        r.push_back({st.conv, T(g[size_t(st.conv)], 2)});
+        break;
+      case Kind::Dx:
+        r.push_back({st.node, T(n, 2)});
+        break;
+      case Kind::Up:
+        if (st.dx_rows) {
+          r.push_back({st.node, T(n, 0)});
+        } else {
+          for (size_t a : {0, 2}) r.push_back({st.conv, T(g[size_t(st.conv)], a)});
+        }
+        break;
+    }
+    return r;
+  };
+  // Stage s (not yet in p.stages) joins submission k, or opens one.  Links
+  // that must be local (in the same submission) are given in must_local.
+  // family: "fwd" or "bwd" (the chain executor that runs it); needs: the
+  // fragments the stage adds to its submission.
+  auto place = [&](Stage st, const std::string& family, const std::string& grid,
+                   const std::vector<int>& must_local, unsigned needs = 0) -> int {
+    std::string key = family + "/" + grid;
+    auto it = open.find(key);
+    // st with its links into other submissions dropped (they read the
+    // finished tensor instead).
+    auto local_to = [&](int k) {
+      Stage e = st;
+      for (int* l : {&e.src, &e.src2})
+        if (*l >= 0 && p.stages[size_t(*l)].sub != k) *l = -1;
+      return e;
+    };
+    // A FromDx2 / FromDxT stage replaces its conv backward node's dX: the
+    // submission must run before that node (which would read and release its
+    // inputs).  FromPool likewise: before its pool backward and add nodes.
+    const int start = st.kind == Kind::Epi && st.grad == Grad::FromDx2
+                          ? std::min({st.node, st.conv, st.conv2 < 0 ? st.conv : st.conv2})
+                      : st.kind == Kind::Epi && st.grad == Grad::FromDxT ? std::min(st.node, st.conv)
+                      : st.kind == Kind::Epi && st.grad == Grad::FromPool
+                          ? std::min({st.node, st.conv, st.add < 0 ? st.conv : st.add})
+                      : st.kind == Kind::Epi && st.grad == Grad::FromUp
+                          ? std::min({st.node, st.dx_rows ? st.up : st.conv, st.up})
+                      : st.kind == Kind::Up && !st.dx_rows ? std::min(st.node, st.conv)
+                      : st.kind == Kind::Epi && st.grad == Grad::FromOutside && st.add >= 0 ? std::min(st.node, st.add)
+                          : st.node;
+    auto can_join = [&](int k) {
+      const auto& sub = p.subs[size_t(k)];
+      if (program_for(sub.needs | needs).empty()) return false;  // code memory: case A
+      if (sub.start > start) return false;
+      for (int l : must_local)
+        if (l < 0 || p.stages[size_t(l)].sub != k) return false;
+      const Stage e = local_to(k);
+      for (auto [reader, t] : outside_reads(e)) {
+        if (!t) continue;
+        auto r = read_of(reader, t);
+        if (!r) continue;
+        if (r->producer < 0) {
+          if (r->pending) return false;
+          continue;
+        }
+        const int ps = stage_of[size_t(r->producer)];
+        if (ps >= 0 && p.stages[size_t(ps)].sub == k) return false;  // an unlinked read of its own submission
+        if (ps >= 0 ? p.subs[size_t(p.stages[size_t(ps)].sub)].start >= sub.start : r->producer >= sub.start) {
+          return false;
+        }
+      }
+      // No other node between the start and this stage writes what it reads.
+      std::unordered_set<int64_t> rd;
+      for (auto [reader, t] : outside_reads(e))
+        if (t) rd.insert(t->sid);
+      for (int i = sub.start; i < st.node; ++i) {
+        if (stage_of[size_t(i)] >= 0) continue;
+        for (auto s : writes[size_t(i)])
+          if (rd.count(s)) return false;
+      }
+      return true;
+    };
+    int k = -1;
+    if (it != open.end() && can_join(it->second)) {
+      k = it->second;
+    } else {
+      // A new submission at this node; local links cannot cross into it.
+      if (!must_local.empty() || program_for(needs).empty()) return -1;
+      for (auto [reader, t] : outside_reads(local_to(-1))) {
+        if (!t) continue;
+        auto r = read_of(reader, t);
+        if (r && r->producer < 0 && r->pending) return -1;
+      }
+      k = int(p.subs.size());
+      p.subs.push_back({family, grid, family, "", 0, start, {}});
+      open[key] = k;
+    }
+    st = local_to(k);
+    st.sub = k;
+    p.subs[size_t(k)].needs |= needs;
+    const int s = int(p.stages.size());
+    p.stages.push_back(st);
+    p.subs[size_t(k)].stages.push_back(s);
+    stage_of[size_t(st.node)] = s;
+    return s;
+  };
+
+  // Backward helpers.  The stage that made conv backward c's dY: a
+  // BatchNorm backward's dz, or a skip sum (the dY of a conv between blocks
+  // without BatchNorm, e.g. a channel transition).
+  auto dz_of = [&](int c) {
+    if (!conv_bwd_ok(g[size_t(c)])) return -1;
+    const int b = from(c, T(g[size_t(c)], 0));
+    return kind_of(b) == int(Kind::BnB) || kind_of(b) == int(Kind::Sum) ? b : -1;
+  };
+  std::unordered_set<int> fused_adds;
+  auto skip_add = [&](int a, Stage& st) {
+    const auto& an = g[size_t(a)];
+    if (an.op != "aten::add.Tensor" || an.args.size() < 3 || num(an.args[2]) != 1.0) return false;
+    for (size_t u : {0, 1}) {
+      const auto* tu = T(an, u);
+      const auto* tv = T(an, 1 - u);
+      if (!whole(tu) || !whole(tv)) continue;
+      auto fu = fresh.find(tu->sid);
+      const int e = from(a, tv);
+      if (fu == fresh.end() || fu->second.second != 0 || producer_of(a, tu) != fu->second.first ||
+          kind_of(e) != int(Kind::Epi)) {
+        continue;
+      }
+      if (int b = dz_of(fu->second.first); b >= 0) {
+        st.conv = fu->second.first;
+        st.dz = b;
+        st.skip = e;
+        st.add = a;
+        return true;
+      }
+    }
+    return false;
+  };
+  // An add of a 3x3 and a 1x1 stride-2 conv backward's dX of one input (the
+  // downsample block's input gradient): st.conv the 3x3, conv2 the 1x1.
+  // Autograd sums them in place (add_ into the first dX) or not (add).
+  auto s2_dx_pair = [&](int a, Stage& st) {
+    if (a < 0) return false;
+    const auto& an = g[size_t(a)];
+    if ((an.op != "aten::add.Tensor" && an.op != "aten::add_.Tensor") || an.args.size() < 3 || num(an.args[2]) != 1.0) {
+      return false;
+    }
+    int cv[2] = {-1, -1};
+    for (size_t u : {0, 1}) {
+      const auto* t = T(an, u);
+      if (!whole(t)) return false;
+      const int c = producer_of(a, t);  // its writer before the add
+      if (c < 0 || !conv_bwd_s2_ok(g[size_t(c)]) || g[size_t(c)].out.empty() || !g[size_t(c)].out[0] ||
+          g[size_t(c)].out[0]->sid != t->sid) {
+        return false;
+      }
+      cv[u] = c;
+    }
+    const auto k = [&](int c) { return T(g[size_t(c)], 2)->sizes[2]; };
+    if (k(cv[0]) == 1) std::swap(cv[0], cv[1]);
+    if (k(cv[0]) != 3 || k(cv[1]) != 1 || !same_grid(*T(g[size_t(cv[0])], 0), *T(g[size_t(cv[1])], 0))) return false;
+    st.conv = cv[0];
+    st.conv2 = cv[1];
+    st.add = a;
+    return true;
+  };
+  // Whether add node a is read by a LeakyReLU backward later (that stage then
+  // takes the sum as FromSkip).
+  auto read_by_act_bwd = [&](int a) {
+    const auto* out = g[size_t(a)].out.empty() || !g[size_t(a)].out[0] ? nullptr : &*g[size_t(a)].out[0];
+    if (!out) return false;
+    for (int i = a + 1; i < nn; ++i)
+      if ((g[size_t(i)].op == "aten::leaky_relu_backward." || g[size_t(i)].op == "aten::threshold_backward.") &&
+          producer_of(i, T(g[size_t(i)], 0)) == a &&
+          T(g[size_t(i)], 0)->sid == out->sid) {
+        return true;
+      }
+    return false;
+  };
+
+  // Whether node i's output 0 is read as a channel slice (a cat's backward).
+  auto read_sliced = [&](int i) {
+    const auto& o = g[size_t(i)].out;
+    if (o.empty() || !o[0]) return false;
+    bool sliced = false;
+    for (int j = i + 1; j < nn && !sliced; ++j)
+      for (const auto& a : g[size_t(j)].args)
+        tensors(a, [&](const Tensor& t) {
+          sliced = sliced || (t.sid == o[0]->sid && producer_of(j, &t) == i && !whole(&t) && channel_slice(&t) >= 0);
+        });
+    return sliced;
+  };
+
+  const auto& cat = catalogue();
+  TORCH_CHECK(!cat.lowerings.empty(), "XDNA step planner: no engine catalogue (set_planner_catalogue)");
+  auto no_engine = [](const Node& n) {
+    auto dot = n.op.find("::");
+    std::string why = "no engine (" + n.op.substr(dot == std::string::npos ? 0 : dot + 2) + ")";
+    if (why[why.size() - 2] == '.') why.erase(why.size() - 2, 1);
+    return why;
+  };
+  for (int i = 0; i < nn; ++i) {
+    const auto& n = g[size_t(i)];
+    Stage st;
+    st.node = i;
+    std::string why;
+    if (banned.count(i)) {
+      p.placement[size_t(i)] = "host: alone in its submission";
+      continue;
+    }
+    const Lowering* low = cat.find(n.op);
+    const std::string check = low ? low->check : "";
+    if (check == "convolution") {
+      why = conv_reason(n);
+      if (why.empty()) {
+        st.kind = Kind::Conv;
+        // A stride-2 conv runs in its output grid's submission; its input is
+        // read (by the phase run) from outside it.  An im2col conv reads its
+        // input from the host (im2col_operands): an outside input (the image:
+        // far fewer channels than the native taps read), or a kernel the
+        // native taps do not have.
+        st.im2col = im2col_node(n) && (from(i, T(n, 0)) < 0 || !native_conv_reason(n).empty());
+        // A transposed conv runs in its output grid's submission too, its
+        // input read (by the phase convs) from outside it.
+        st.tconv = tconv_node(n);
+        const bool s2 = stride2(n) && !st.im2col && !st.tconv;
+        st.src = s2 || st.tconv ? -1 : from(i, T(n, 0));
+        if (st.im2col && st.src >= 0) why = "conv: KxK of a stage's output";  // TODO: an NPU im2col (phase-run style)
+        auto gs = st.im2col ? im2col_grid(n) : grid_of(*T(n, 0));
+        if (st.tconv) {
+          const auto& x = *T(n, 0);
+          gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] * 2) + "x" + std::to_string(x.sizes[3] * 2);
+        }
+        if (s2) {
+          const auto& x = *T(n, 0);
+          gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / 2) + "x" + std::to_string(x.sizes[3] / 2);
+        }
+        if (why.empty() && place(st, "fwd", gs, {}, low->needs) < 0) why = "conv: input not ready for a submission";
+      }
+    } else if (check == "max_pool") {
+      bool by_max = false;
+      why = pool_reason(n, &by_max);
+      if (why.empty()) {
+        st.kind = Kind::Pool;
+        const auto& x = *T(n, 0);
+        const int64_t f = pool_shape(n.args)->s;
+        const auto gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / f) + "x" + std::to_string(x.sizes[3] / f);
+        if (place(st, "fwd", gs, {}, low->needs | (by_max ? fragment_bit("max") : 0u)) < 0) {
+          why = "pool: input not ready for a submission";
+        }
+      }
+    } else if (check == "batch_norm") {
+      const bool train = n.args.size() >= 8 && num(n.args[5]) != 0;
+      st.kind = Kind::Bn;
+      st.src = from(i, T(n, 0));
+      if (!train) why = "BN: eval mode";
+      else if (const int64_t c = T(n, 0) ? T(n, 0)->sizes[1] : 0;
+               !per_channel(T(n, 1), c) || !per_channel(T(n, 2), c) || !per_channel(T(n, 3), c) ||
+               !per_channel(T(n, 4), c)) {
+        why = "BN: parameters not bf16 per channel";
+      } else if (kind_of(st.src) != int(Kind::Conv)) why = "BN: input not an NPU conv stage";
+      else if (p.stages[size_t(st.src)].tconv) why = "BN: of a transposed conv";  // TODO: stats over the merged rows
+      else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}, low->needs) < 0) why = "BN: its conv in another submission";
+    } else if (check == "activation") {
+      // In place too: a consumer then reads the act's input storage, last
+      // written by this node (from()).
+      st.kind = Kind::Act;
+      st.src = from(i, T(n, 0));
+      if (n.op.rfind("aten::leaky_relu", 0) == 0 && num(n.args[1]) > 1.0) why = "act: slope > 1";
+      else if (st.src < 0 || kind_of(st.src) == int(Kind::Act) || kind_of(st.src) >= int(Kind::Pool)) {
+        why = "act: input not an NPU conv / BN / add stage";
+      } else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}, low->needs) < 0) {
+        why = "act: input in another submission";
+      }
+    } else if (check == "activation_backward") {
+      // ReLU's backward is threshold_backward(grad, result, 0).
+      const auto *gt = T(n, 0), *x = T(n, 1);
+      st.kind = Kind::Epi;
+      const bool relu = n.op == "aten::threshold_backward.";
+      if (relu ? num(n.args[2]) != 0 : num(n.args[3]) != 0 || num(n.args[2]) > 1.0) {
+        why = "act backward: result form / slope / threshold";
+      }
+      // A channel slice (a cat's backward) of a dX or an upsample backward
+      // (FromDx, FromUp only).
+      const int64_t gc0 = whole(gt) ? 0 : channel_slice(gt);
+      const bool sliced = gc0 > 0 || !whole(gt);
+      if (why.empty() && (gc0 < 0 || (sliced ? !single_block(gt->sizes[1]) : !grid_ok(gt)) || !x ||
+                          x->sizes != gt->sizes || x->dtype != "BFloat16")) {
+        why = "act backward: not a 64 / 128-ch grid";
+      }
+      if (why.empty()) {
+        std::vector<int> local;
+        const int pg = producer_of(i, gt);
+        auto fg = fresh.find(gt->sid);
+        const bool dx_of_pg = pg >= 0 && fg != fresh.end() && fg->second == std::make_pair(pg, 0);
+        // FromUp: pg the upsample backward of (a slice of) conv cv's dX.
+        auto from_up = [&] {
+          if (!dx_of_pg || !up_bwd_ok(g[size_t(pg)])) return false;
+          const auto* u = T(g[size_t(pg)], 0);
+          const int cv = producer_of(pg, u);
+          auto fu = u ? fresh.find(u->sid) : fresh.end();
+          const int64_t uc0 = channel_slice(u);
+          if (cv < 0 || uc0 < 0 || fu == fresh.end() || fu->second != std::make_pair(cv, 0) || !conv_bwd_ok(g[size_t(cv)]) ||
+              u->sizes[2] != 2 * gt->sizes[2] || u->sizes[3] != 2 * gt->sizes[3] || (gc0 + uc0) % 128) {
+            return false;
+          }
+          st.conv = cv;
+          st.up = pg;
+          st.c0 = gc0 + uc0;
+          st.dx_rows = kind_of(stage_of[size_t(cv)]) == int(Kind::Dx);
+          return true;
+        };
+        const int pdx = pg >= 0 && (kind_of(stage_of[size_t(pg)]) == int(Kind::Dx) || kind_of(stage_of[size_t(pg)]) == int(Kind::Up))
+                            ? stage_of[size_t(pg)] : -1;
+        auto from_pool = [&] {
+                     // A pool backward's result, alone or added to another
+                     // gradient (unet: the skip's cat slice).
+                     auto fresh_of = [&](int r, const Tensor* t) {
+                       const int c = producer_of(r, t);
+                       return c >= 0 && pool_bwd_ok(g[size_t(c)]) && !g[size_t(c)].out.empty() && g[size_t(c)].out[0] &&
+                              g[size_t(c)].out[0]->sid == t->sid ? c : -1;
+                     };
+                     if (dx_of_pg && pool_bwd_ok(g[size_t(pg)])) {
+                       st.conv = pg;
+                       return true;
+                     }
+                     const auto& an = g[size_t(pg)];
+                     const bool inplace = an.op == "aten::add_.Tensor";
+                     if ((an.op != "aten::add.Tensor" && !inplace) || an.args.size() < 3 || num(an.args[2]) != 1.0) return false;
+                     // In place (autograd accumulating into the other gradient):
+                     // the chain does not write self, so nothing else may read it.
+                     if (inplace && T(an, 0))
+                       for (int j = pg + 1; j < nn; ++j)
+                         if (j != i && read_of(j, T(an, 0))) return false;
+                     for (size_t u : {0, 1}) {
+                       const auto* other = T(an, 1 - u);
+                       if (int c = whole(T(an, u)) ? fresh_of(pg, T(an, u)) : -1; c >= 0 && other &&
+                           other->sizes == T(an, u)->sizes) {
+                         st.conv = c;
+                         st.add = pg;
+                         return true;
+                       }
+                     }
+                     return false;
+                           };
+        auto from_add = [&] {
+                     // An add of an outside gradient and a stride-2 dX
+                     // (FromDx2) or another outside one (FromOutside).
+                     const auto& an = g[size_t(pg)];
+                     const bool inplace = an.op == "aten::add_.Tensor";
+                     if ((an.op != "aten::add.Tensor" && !inplace) || an.args.size() < 3 || num(an.args[2]) != 1.0 ||
+                         !T(an, 0) || !T(an, 1) || T(an, 0)->sizes != T(an, 1)->sizes) {
+                       return false;
+                     }
+                     if (inplace)  // the chain does not write self: nothing else may read it
+                       for (int j = pg + 1; j < nn; ++j)
+                         if (j != i && read_of(j, T(an, 0))) return false;
+                     for (size_t u : {0, 1}) {
+                       const auto* t = T(an, u);
+                       const int c = producer_of(pg, t);
+                       auto ft = fresh.find(t->sid);
+                       if (c >= 0 && whole(t) && ft != fresh.end() && ft->second == std::make_pair(c, 0) &&
+                           conv_bwd_s2_alone_ok(g[size_t(c)])) {
+                         st.conv = c;
+                         st.add = pg;
+                         st.grad = Grad::FromDx2;
+                         return true;
+                       }
+                     }
+                     if (channel_slice(T(an, 0)) < 0 || channel_slice(T(an, 1)) < 0) return false;
+                     st.add = pg;
+                     st.grad = Grad::FromOutside;
+                     return true;
+                           };
+        // The gradient's producer, in the catalogue's order (first match
+        // wins; none: an identity pass of an outside gradient).  Only slice,
+        // dx and up follow a channel slice of their gradient.
+        auto match = [&](const std::string& source) -> bool {
+          if (source == "slice") {
+            if (!(pdx >= 0 && dx_of_pg && gc0 % 128 == 0)) return false;
+            st.grad = Grad::FromSlice;
+            st.dz = pdx;
+            st.c0 = gc0;
+            local = {pdx};
+            return true;
+          }
+          if (source == "dx") {
+            const int b = dx_of_pg && gc0 % 128 == 0 ? dz_of(pg) : -1;
+            if (b < 0) return false;
+            st.grad = Grad::FromDx;
+            st.conv = pg;
+            st.c0 = gc0;
+            st.dz = b;
+            local = {b};
+            return true;
+          }
+          if (source == "up") {
+            if (!from_up()) return false;
+            st.grad = Grad::FromUp;
+            return true;
+          }
+          if (sliced) return false;
+          if (source == "skip") {
+            if (!(pg >= 0 && skip_add(pg, st))) return false;
+            st.grad = Grad::FromSkip;
+            local = {st.dz, st.skip};
+            return true;
+          }
+          if (source == "dx2") {
+            if (!(dx_of_pg && conv_bwd_s2_alone_ok(g[size_t(pg)]))) return false;
+            st.grad = Grad::FromDx2;
+            st.conv = pg;
+            return true;
+          }
+          if (source == "dxt") {
+            if (!(dx_of_pg && tconv_bwd_ok(g[size_t(pg)]))) return false;
+            st.grad = Grad::FromDxT;
+            st.conv = pg;
+            return true;
+          }
+          if (source == "dx2_pair") {
+            if (!s2_dx_pair(pg, st)) return false;
+            st.grad = Grad::FromDx2;  // resnet's downsample block: conv1 + the 1x1 shortcut
+            return true;
+          }
+          if (source == "pool") {
+            if (!(pg >= 0 && from_pool())) return false;
+            st.grad = Grad::FromPool;
+            return true;
+          }
+          if (source == "add") return pg >= 0 && from_add();  // sets FromDx2 or FromOutside
+          TORCH_CHECK(false, "XDNA step planner: unknown gradient source ", source);
+        };
+        bool matched = false;
+        for (const auto& source : low->sources)
+          if ((matched = match(source))) break;
+        if (!matched && sliced) why = "act backward: a channel slice of another gradient";
+        const int s = why.empty() ? place(st, "bwd", grid_of(*gt), local, low->needs) : -1;
+        if (!why.empty() || (s < 0 && sliced)) {
+          // A slice is no outside gradient (an identity conv of whole rows).
+          if (why.empty()) why = "act backward: gradient not ready";
+        } else if (s < 0 && !local.empty()) {
+          // Its dX in another submission: the gradient as an outside input.
+          Stage o;
+          o.kind = Kind::Epi;
+          o.node = i;
+          if (place(o, "bwd", grid_of(*gt), {}, low->needs) < 0) why = "act backward: gradient not ready";
+        } else if (s < 0) {
+          why = "act backward: gradient not ready";
+        } else if (st.grad == Grad::FromSkip || st.grad == Grad::FromDx2 || st.grad == Grad::FromPool ||
+                   st.grad == Grad::FromOutside) {
+          if (st.add >= 0) fused_adds.insert(st.add);
+        }
+      }
+    } else if (check == "batch_norm_backward") {
+      st.kind = Kind::BnB;
+      st.src = from(i, T(n, 0));
+      const auto* z = T(n, 1);
+      if (n.args.size() < 10 || num(n.args[7]) == 0) why = "BN backward: eval mode";
+      else if (!grid_ok(z) || !per_channel(T(n, 2), z->sizes[1])) why = "BN backward: not a 64 / 128-ch bf16 grid";
+      else if (kind_of(st.src) != int(Kind::Epi)) {
+        why = "BN backward: gradient not from an NPU act-backward epilogue";
+      } else if (p.stages[size_t(st.src)].consumer >= 0 &&
+                 [&] {
+                   Stage d;  // a second BatchNorm of that gradient (FromEpi)
+                   d.kind = Kind::Epi;
+                   d.node = i;
+                   d.grad = Grad::FromEpi;
+                   d.skip = st.src;
+                   const int ds = place(d, "bwd", grid_of(*z), {st.src}, cat.stage_needs("epi"));
+                   if (ds >= 0) st.src = ds;
+                   return ds < 0;
+                 }()) {
+        why = "BN backward: its gradient's second reader in another submission";
+      } else if (int s = place(st, "bwd", grid_of(*z), {st.src}, low->needs); s < 0) {
+        why = "BN backward: its gradient in another submission";
+      } else {
+        p.stages[size_t(st.src)].consumer = s;
+      }
+    } else if (check == "add" && n.op == "aten::add_.Tensor" && !grid_ok(T(n, 0))) {
+      why = no_engine(n);  // an in-place add of anything but a stage grid (BatchNorm's counter)
+    } else if (check == "add") {
+      // Forward residual add (in place too: torchvision's out += identity,
+      // a reader of its self then links to it in from()), or a backward
+      // skip sum no act backward takes.
+      Stage sk;
+      sk.node = i;
+      if (n.op == "aten::add.Tensor" && skip_add(i, sk) && !read_by_act_bwd(i)) {
+        sk.kind = Kind::Sum;
+        if (place(sk, "bwd", grid_of(*T(n, 0)), {sk.dz, sk.skip}, low->needs) < 0) {
+          why = "skip add: operands in another submission";
+        }
+      } else if (n.op == "aten::add.Tensor" && skip_add(i, sk)) {
+        why = "";  // the act backward that reads it takes it (FromSkip)
+      } else {
+        const auto *a = T(n, 0), *b = T(n, 1);
+        st.kind = Kind::Add;
+        st.src = from(i, a);
+        st.src2 = from(i, b);
+        if (n.args.size() < 3 || num(n.args[2]) != 1.0) why = "add: alpha";
+        else if (!grid_ok(a) || !grid_ok(b) || a->sizes != b->sizes) why = "add: not two 64 / 128-ch (blocks) grids";
+        else if ((st.src < 0 && st.src2 < 0) || kind_of(st.src) >= int(Kind::Epi) || kind_of(st.src2) >= int(Kind::Epi)) {
+          why = "add: no NPU forward input";
+        } else if (place(st, "fwd", grid_of(*a), {}, low->needs) < 0) {
+          why = "add: inputs not ready";
+        }
+      }
+    } else if (check == "upsample_backward") {
+      if (!(up_bwd_ok(n) && read_sliced(i) && [&] {
+                 // Its input (a slice of) a conv backward's dX.
+                 const auto* u = T(n, 0);
+                 const int cv = producer_of(i, u);
+                 auto fu = u ? fresh.find(u->sid) : fresh.end();
+                 const int64_t uc0 = channel_slice(u);
+                 if (cv < 0 || uc0 < 0 || uc0 % 128 || fu == fresh.end() || fu->second != std::make_pair(cv, 0) ||
+                     !conv_bwd_ok(g[size_t(cv)]) || !n.out[0] || !grid_ok(&*n.out[0])) {
+                   return false;
+                 }
+                 st.kind = Kind::Up;
+                 st.conv = cv;
+                 st.c0 = uc0;
+                 st.dx_rows = kind_of(stage_of[size_t(cv)]) == int(Kind::Dx);
+                 return place(st, "bwd", grid_of(*n.out[0]), {}, low->needs) >= 0;
+               }())) {
+        why = no_engine(n);
+      }
+    } else if (check == "convolution_backward") {
+      // Fused ones get "dX in #k" below; the rest run per op (NPU or CPU).
+      why = conv_bwd_ok(n) || conv_bwd_s2_ok(n) ? "conv backward: dX not part of a submission"
+                                                 : "conv backward: outside the stage set";
+      // TODO(step 5): a Dx of an outside dY (a cat read by the net's last
+      // conv, no BatchNorm after it): its dX conv from outside rows, as
+      // FromUp's; not in the benchmark set's census (their cat convs are
+      // followed by a BatchNorm).
+      if (int b = read_sliced(i) ? dz_of(i) : -1; b >= 0) {
+        st.kind = Kind::Dx;
+        st.conv = i;
+        st.dz = b;
+        if (place(st, "bwd", grid_of(*T(n, 1)), {b}, low->needs) >= 0) why = "";
+      }
+    } else if (check == "optimizer") {
+      // _fused_adam_ / _fused_adamw_: self, grads, exp_avgs, exp_avg_sqs,
+      // max_exp_avg_sqs, state_steps, lr, beta1, beta2, weight_decay, eps,
+      // amsgrad, maximize, grad_scale, found_inf.  One weight-update
+      // submission at this node: each engine parameter's dW (when a conv
+      // backward of this graph made its gradient), then the optimizer step.
+      // The other parameters take the host optimizer.
+      const bool plain = n.args.size() >= 15 && !num(n.args[11]) && !num(n.args[12]) &&
+                         n.args[13].kind == Value::None && n.args[14].kind == Value::None;
+      std::vector<int> dws;
+      int stepped = 0;
+      for (size_t k = 0; plain && k < n.args[0].list.size(); ++k) {
+        auto at = [&](size_t a) -> const Value& { return n.args[a].list[k]; };
+        if (n.args[1].list.size() <= k || n.args[2].list.size() <= k || n.args[3].list.size() <= k) break;
+        if (at(0).kind != Value::Tensor_ || at(1).kind != Value::Tensor_ || at(2).kind != Value::Tensor_ ||
+            at(3).kind != Value::Tensor_ || !optimizer_param_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
+          continue;
+        }
+        ++stepped;
+        auto f = fresh.find(at(1).t.sid);
+        const int c = producer_of(i, &at(1).t);
+        if (c >= 0 && f != fresh.end() && f->second == std::make_pair(c, 1) &&
+            g[size_t(c)].op == "aten::convolution_backward_overrideable.") {
+          dws.push_back(c);
+        }
+      }
+      if (!plain) why = "optimizer: amsgrad / maximize / grad scaling";
+      else if (!stepped) why = "optimizer: no parameter the engine steps";
+      else {
+        const int k = int(p.subs.size());
+        p.subs.push_back({"weight_update", "", low->executor, "", low->needs, i, {}});
+        for (int c : dws) {
+          Stage d;
+          d.kind = Kind::Dw;
+          d.node = c;
+          d.conv = c;
+          d.sub = k;
+          p.subs.back().stages.push_back(int(p.stages.size()));
+          p.stages.push_back(d);
+        }
+        st.kind = Kind::Opt;
+        st.sub = k;
+        p.subs.back().stages.push_back(int(p.stages.size()));
+        stage_of[size_t(i)] = int(p.stages.size());
+        p.stages.push_back(st);
+      }
+    } else {
+      why = no_engine(n);
+    }
+    if (stage_of[size_t(i)] < 0 && !why.empty()) p.placement[size_t(i)] = "host: " + why;
+  }
+
+  // A submission without an engine runs nothing worth a dispatch: its nodes
+  // go back to per-op execution; so does one of a single stage, which the
+  // per-op path runs the same, unless that stage is a conv's dX with the act
+  // backward as its epilogue (no BatchNorm to chain with, e.g. the
+  // autoencoder's stride-2 layers, each on its own grid): per op that act
+  // backward is a host pass, and a 4x4 dX has no per-op NPU path; nor do a
+  // transposed, 4x4 or im2col conv (the autoencoder's last layer, alone
+  // before the host sigmoid).
+  for (size_t k = 0; k < p.subs.size(); ++k) {
+    auto& sub = p.subs[k];
+    if (sub.executor == "weight_update") continue;
+    bool engine = false, lone_ok = false;
+    for (int s : sub.stages) {
+      const auto& st = p.stages[size_t(s)];
+      const auto kd = st.kind;
+      const bool dx = kd == Kind::Dx || kd == Kind::Up ||
+                      (kd == Kind::Epi && (st.grad == Grad::FromDx || st.grad == Grad::FromSkip || st.grad == Grad::FromDx2 ||
+                                           st.grad == Grad::FromPool || st.grad == Grad::FromUp || st.grad == Grad::FromDxT));
+      const bool cpu_per_op = kd == Kind::Conv && (st.tconv || st.im2col || T(g[size_t(st.node)], 1)->sizes[2] == 4);
+      engine = engine || kd == Kind::Conv || kd == Kind::BnB || dx;
+      lone_ok = lone_ok || dx || cpu_per_op;
+    }
+    if (engine && (sub.stages.size() >= 2 || lone_ok)) continue;
+    for (int s : sub.stages) {
+      p.stages[size_t(s)].dropped = true;
+      p.dropped.push_back(p.stages[size_t(s)].node);
+    }
+    sub.stages.clear();
+  }
+  // Consecutive submissions share one program while the union of their
+  // fragments fits program memory: another xclbin is a program switch even
+  // when it holds a subset (a pool's max fragment beside stats + coef).
+  std::vector<size_t> run_order;
+  for (size_t k = 0; k < p.subs.size(); ++k)
+    if (!p.subs[k].stages.empty()) run_order.push_back(k);
+  std::stable_sort(run_order.begin(), run_order.end(),
+                   [&](size_t a, size_t b) { return p.subs[a].start < p.subs[b].start; });
+  auto window = [&](size_t k) { return p.subs[k].executor != "weight_update"; };
+  for (size_t i = 0; i < run_order.size();) {
+    unsigned all = p.subs[run_order[i]].needs;
+    size_t j = i + 1;
+    while (window(run_order[i]) && j < run_order.size() && window(run_order[j]) &&
+           !program_for(all | p.subs[run_order[j]].needs).empty()) {
+      all |= p.subs[run_order[j++]].needs;
+    }
+    for (size_t q = i; q < j; ++q) p.subs[run_order[q]].needs = all;
+    i = j;
+  }
+  for (auto& sub : p.subs)
+    if (sub.executor != "weight_update") sub.program = program_for(sub.needs);
+  // Why each program switch happens (plan rule: every boundary has a reason).
+  // The window family runs on its static FIFO profile, the weight-update
+  // program on the shared one: a data-path conflict until the window port
+  // (plan A1).  Between window programs: their fragments' code overflows.
+  // The wrap-around to the next step's first submission counts too.
+  for (size_t q = 0; q < run_order.size(); ++q) {
+    auto& cur = p.subs[run_order[q]];
+    const auto& prev = p.subs[run_order[(q + run_order.size() - 1) % run_order.size()]];
+    if (run_order.size() < 2 || prev.program == cur.program) continue;
+    cur.boundary = window(run_order[q]) != (prev.executor != "weight_update")
+                       ? "data path: window static FIFOs vs the shared weight-update profile"
+                       : "code memory: " + prev.program + " + " + cur.program + " exceeds " +
+                             std::to_string(kProgramBytes) + " B";
+  }
+  const auto& kinds = kKindNames;
+  for (const auto& st : p.stages) {
+    if (st.dropped) continue;
+    if (st.kind == Kind::Dw) {
+      auto& at = p.placement[size_t(st.node)];
+      if (auto per_op = at.find(" (dW per op)"); per_op != std::string::npos) at.erase(per_op);
+      at += std::string(at.empty() ? "" : "; ") + "dW in weight_update #" + std::to_string(st.sub);
+      continue;
+    }
+    p.placement[size_t(st.node)] = p.subs[size_t(st.sub)].program + " #" + std::to_string(st.sub) +
+                                   " " + kinds[int(st.kind)];
+    if (st.kind == Kind::Up && !st.dx_rows) p.placement[size_t(st.conv)] = "dX in #" + std::to_string(st.sub) + " (dW per op)";
+    if (st.kind == Kind::Sum || (st.kind == Kind::Epi && st.grad != Grad::FromOutside && st.grad != Grad::FromEpi)) {
+      if (st.up >= 0) p.placement[size_t(st.up)] = "upsample backward in #" + std::to_string(st.sub) + " (lazy)";
+      for (int cv : {st.dx_rows ? -1 : st.conv, st.conv2})
+        if (cv >= 0) {
+          p.placement[size_t(cv)] = st.grad == Grad::FromPool && st.kind == Kind::Epi
+                                        ? "pool backward in #" + std::to_string(st.sub) + " (lazy)"
+                                        : "dX in #" + std::to_string(st.sub) + " (dW per op)";
+        }
+    }
+    if (st.kind == Kind::Epi && st.add >= 0 &&
+        (st.grad == Grad::FromSkip || st.grad == Grad::FromDx2 || st.grad == Grad::FromPool || st.grad == Grad::FromOutside)) {
+      p.placement[size_t(st.add)] = "skip sum in #" + std::to_string(st.sub) + " (lazy)";
+    }
+  }
+  for (int i = 0; i < nn; ++i)
+    if (p.placement[size_t(i)].empty()) p.placement[size_t(i)] = "host: per op";
+  return p;
+}
+
+// Placements of later stages may rely on a stage that turns out alone in its
+// submission (its node then runs per op, later than the submission start
+// they assumed): plan again without those nodes until nothing is dropped.
+Plan plan_step(const Graph& g) {
+  std::unordered_set<int> banned;
+  for (;;) {
+    Plan p = plan_pass(g, banned);
+    if (p.dropped.empty()) return p;
+    banned.insert(p.dropped.begin(), p.dropped.end());
+  }
+}
+}  // namespace step_plan
+
+namespace step_plan {
+// A graph's structure (everything plan_step reads: ops, argument values,
+// tensor ids and metadata, writes, outputs; not the record's seq), the
+// replay key.
+std::string structure_key(const Graph& g) {
+  std::string k;
+  std::function<void(const Value&)> val = [&](const Value& v) {
+    k += char('A' + int(v.kind));
+    switch (v.kind) {
+      case Value::Tensor_: {
+        const auto& t = v.t;
+        k += std::to_string(t.sid) + ":" + t.dtype + (t.xdna ? "x" : "c") + (t.pending ? "p" : "") + "@" +
+             std::to_string(t.offset);
+        for (auto e : t.sizes) k += "," + std::to_string(e);
+        k += "/";
+        for (auto e : t.strides) k += "," + std::to_string(e);
+        break;
+      }
+      case Value::Scalar: {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%.17g", v.num);
+        k += buf;
+        break;
+      }
+      case Value::Bool: k += v.b ? "1" : "0"; break;
+      case Value::Ints:
+        for (auto e : v.ints) k += "," + std::to_string(e);
+        break;
+      case Value::Bools:
+        for (bool e : v.bools) k += e ? "1" : "0";
+        break;
+      case Value::List:
+        for (const auto& e : v.list) val(e);
+        k += ")";
+        break;
+      case Value::None: break;
+    }
+    k += ";";
+  };
+  for (const auto& n : g) {
+    k += n.op + "(";
+    for (const auto& a : n.args) val(a);
+    k += "w";
+    for (int w : n.writes) k += std::to_string(w) + ",";
+    k += "o";
+    for (size_t i = 0; i < n.out.size(); ++i) {
+      if (n.out[i]) {
+        Value v;
+        v.kind = Value::Tensor_;
+        v.t = *n.out[i];
+        val(v);
+      }
+      k += std::to_string(i < n.out_alias.size() ? n.out_alias[i] : -1) + ",";
+    }
+    k += ")\n";
+  }
+  return k;
+}
+}  // namespace step_plan
+
+namespace step_plan {
+// The planner's graph of a flush's nodes (as capture_node records them:
+// storage ids, a fresh output always a new id).
+Graph graph_of(const std::vector<std::shared_ptr<DeferredNode>>& order) {
+  std::unordered_map<const c10::StorageImpl*, int64_t> ids;
+  int64_t next = 0;
+  auto id = [&](const c10::StorageImpl* st, bool fresh) {
+    if (fresh) return ids[st] = next++;
+    auto [it, added] = ids.emplace(st, next);
+    if (added) ++next;
+    return it->second;
+  };
+  auto tensor = [&](const c10::StorageImpl* st, c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t offset,
+                    at::ScalarType dtype, bool xdna) {
+    Value v;
+    v.kind = Value::Tensor_;
+    v.t.sid = id(st, false);
+    v.t.sizes.assign(sizes.begin(), sizes.end());
+    v.t.strides.assign(strides.begin(), strides.end());
+    v.t.offset = offset;
+    v.t.dtype = c10::toString(dtype);
+    v.t.xdna = xdna;
+    v.t.pending = marker_of(const_cast<c10::StorageImpl*>(st)) != nullptr;
+    return v;
+  };
+  std::function<Value(const c10::IValue&)> value = [&](const c10::IValue& iv) {
+    Value v;
+    if (iv.isTensor()) {
+      const auto& t = iv.toTensor();
+      if (t.defined()) {
+        v = tensor(t.storage().unsafeGetStorageImpl(), t.sizes(), t.strides(), t.storage_offset(), t.scalar_type(),
+                   is_xdna(t));
+      }
+    } else if (iv.isIntList()) {
+      v.kind = Value::Ints;
+      v.ints = iv.toIntVector();
+    } else if (iv.isBoolList()) {
+      v.kind = Value::Bools;
+      for (bool b : iv.toBoolList()) v.bools.push_back(b);
+    } else if (iv.isTensorList()) {
+      v.kind = Value::List;
+      for (const at::Tensor t : iv.toTensorList()) v.list.push_back(value(c10::IValue(t)));
+    } else if (iv.isList()) {
+      v.kind = Value::List;
+      for (const auto& e : iv.toListRef()) v.list.push_back(value(e));
+    } else if (iv.isBool()) {
+      v.kind = Value::Bool;
+      v.b = iv.toBool();
+    } else if (iv.isInt() || iv.isDouble() || iv.isScalar()) {
+      v.kind = Value::Scalar;
+      v.num = iv.isInt() ? double(iv.toInt()) : iv.isDouble() ? iv.toDouble() : iv.toScalar().toDouble();
+    }
+    return v;
+  };
+  auto weak = [&](const DeferredNode::WeakView& w) {
+    auto st = w.storage.lock();
+    return w.defined && st ? tensor(st.get(), w.sizes, w.strides, w.offset, w.dtype, true) : Value();
+  };
+  Graph g;
+  g.reserve(order.size());
+  for (const auto& np : order) {
+    const auto& n = *np;
+    Node pn;
+    pn.op = n.op.schema().name() + "." + n.op.schema().overload_name();
+    pn.seq = int64_t(n.seq);
+    for (size_t i = 0; i < n.inputs.size(); ++i) {
+      auto ww = std::find_if(n.weak_writes.begin(), n.weak_writes.end(), [&](const auto& w) { return w.arg == i; });
+      if (ww == n.weak_writes.end()) {
+        pn.args.push_back(value(n.inputs[i]));
+      } else if (ww->list) {
+        Value l;
+        l.kind = Value::List;
+        for (const auto& w : ww->views) l.list.push_back(weak(w));
+        pn.args.push_back(std::move(l));
+      } else {
+        pn.args.push_back(weak(ww->views.at(0)));
+      }
+    }
+    const auto& args = n.op.schema().arguments();
+    for (size_t i = 0; i < args.size(); ++i)
+      if (args[i].alias_info() && args[i].alias_info()->isWrite()) pn.writes.push_back(int(i));
+    for (size_t j = 0; j < n.out_meta.size(); ++j) {
+      const auto& m = n.out_meta[j];
+      pn.out_alias.push_back(m.alias_arg);
+      auto so = m.alias_arg < 0 && j < n.outputs.size() ? n.outputs[j].lock() : c10::intrusive_ptr<c10::StorageImpl>();
+      if (!m.defined || !so) {
+        pn.out.emplace_back();
+        continue;
+      }
+      Tensor t;
+      t.sid = id(so.get(), true);
+      t.sizes = m.sizes;
+      t.strides = m.strides;
+      t.dtype = c10::toString(m.dtype);
+      pn.out.emplace_back(std::move(t));
+    }
+    g.push_back(std::move(pn));
+  }
+  return g;
+}
+
+// The planner's graph of captured nodes (xdna_train.lazy_graph_capture JSON,
+// as Python objects): tests plan captured steps without the NPU.
+Graph graph_of(const pybind11::list& nodes) {
+  namespace py = pybind11;
+  std::function<Value(py::handle)> value = [&](py::handle h) {
+    Value v;
+    if (h.is_none()) return v;
+    if (py::isinstance<py::bool_>(h)) {
+      v.kind = Value::Bool;
+      v.b = h.cast<bool>();
+    } else if (py::isinstance<py::int_>(h) || py::isinstance<py::float_>(h)) {
+      v.kind = Value::Scalar;
+      v.num = h.cast<double>();
+    } else if (py::isinstance<py::dict>(h)) {
+      auto d = h.cast<py::dict>();
+      if (!d.contains("s")) return v;
+      v.kind = Value::Tensor_;
+      v.t.sid = d["s"].cast<int64_t>();
+      v.t.sizes = d["sh"].cast<std::vector<int64_t>>();
+      v.t.strides = d["st"].cast<std::vector<int64_t>>();
+      v.t.offset = d.contains("o") ? d["o"].cast<int64_t>() : 0;
+      v.t.dtype = d["dt"].cast<std::string>();
+      v.t.xdna = !d.contains("x") || d["x"].cast<int>() != 0;
+    } else if (py::isinstance<py::list>(h)) {
+      auto l = h.cast<py::list>();
+      bool ints = true, bools = true;
+      for (auto e : l) {
+        ints = ints && py::isinstance<py::int_>(e) && !py::isinstance<py::bool_>(e);
+        bools = bools && py::isinstance<py::bool_>(e);
+      }
+      if (l.size() && bools) {
+        v.kind = Value::Bools;
+        for (auto e : l) v.bools.push_back(e.cast<bool>());
+      } else if (l.size() && ints) {
+        v.kind = Value::Ints;
+        for (auto e : l) v.ints.push_back(e.cast<int64_t>());
+      } else {
+        v.kind = Value::List;
+        for (auto e : l) v.list.push_back(value(e));
+      }
+    }
+    return v;
+  };
+  Graph g;
+  for (auto h : nodes) {
+    auto d = h.cast<py::dict>();
+    Node n;
+    n.op = d["op"].cast<std::string>();
+    n.seq = d["seq"].cast<int64_t>();
+    for (auto a : d["args"].cast<py::list>()) n.args.push_back(value(a));
+    n.writes = d["w"].cast<std::vector<int>>();
+    for (auto o : d["out"].cast<py::list>()) {
+      if (o.is_none()) {
+        n.out.emplace_back();
+        n.out_alias.push_back(-1);
+        continue;
+      }
+      auto od = o.cast<py::dict>();
+      if (od.contains("alias")) {
+        n.out.emplace_back();
+        n.out_alias.push_back(od["alias"].cast<int>());
+        continue;
+      }
+      Tensor t;
+      t.sid = od["s"].cast<int64_t>();
+      t.sizes = od["sh"].cast<std::vector<int64_t>>();
+      t.strides = od["st"].cast<std::vector<int64_t>>();
+      t.dtype = od["dt"].cast<std::string>();
+      n.out.emplace_back(std::move(t));
+      n.out_alias.push_back(-1);
+    }
+    g.push_back(std::move(n));
+  }
+  return g;
+}
+
+// The plan as Python objects: per node its placement; per submission its
+// program, grid, start (record seq) and stages ("kind#seq").
+pybind11::dict describe(const Graph& g, const Plan& p) {
+  namespace py = pybind11;
+  const auto& kinds = kKindNames;
+  static const char* grads[] = {"dx", "skip", "out", "dx2", "epi", "pool", "up", "slice", "dxt"};
+  py::list placement, subs;
+  for (size_t i = 0; i < g.size(); ++i) placement.append(py::make_tuple(g[i].seq, g[i].op, p.placement[i]));
+  for (const auto& s : p.subs) {
+    if (s.stages.empty()) continue;
+    py::list st;
+    for (int k : s.stages) {
+      const auto& x = p.stages[size_t(k)];
+      std::string d = std::string(kinds[int(x.kind)]) + "#" + std::to_string(g[size_t(x.node)].seq);
+      if (x.kind == Kind::Epi) d += std::string("/") + grads[int(x.grad)];
+      st.append(d);
+    }
+    py::dict o;
+    o["program"] = s.program;
+    o["grid"] = s.grid;
+    o["start"] = g[size_t(s.start)].seq;
+    o["stages"] = st;
+    o["boundary"] = s.boundary;
+    subs.append(o);
+  }
+  // Every field the executors read, for planner equivalence checks.
+  py::list stages;
+  auto seq = [&](int node) { return node < 0 ? int64_t(-1) : g[size_t(node)].seq; };
+  for (const auto& x : p.stages) {
+    if (x.dropped) continue;
+    py::dict d;
+    d["kind"] = kinds[int(x.kind)];
+    d["node"] = seq(x.node);
+    d["grad"] = x.kind == Kind::Epi ? grads[int(x.grad)] : "";
+    for (auto [name, v] : {std::pair{"conv", x.conv}, {"add", x.add}, {"conv2", x.conv2}, {"up", x.up}}) d[name] = seq(v);
+    for (auto [name, v] : {std::pair{"src", x.src}, {"src2", x.src2}, {"dz", x.dz}, {"skip", x.skip},
+                           {"consumer", x.consumer}, {"sub", x.sub}}) {
+      d[name] = v;
+    }
+    d["c0"] = x.c0;
+    d["dx_rows"] = x.dx_rows;
+    d["im2col"] = x.im2col;
+    d["tconv"] = x.tconv;
+    stages.append(d);
+  }
+  py::dict out;
+  out["placement"] = placement;
+  out["submissions"] = subs;
+  out["stages"] = stages;
+  return out;
+}
+}  // namespace step_plan

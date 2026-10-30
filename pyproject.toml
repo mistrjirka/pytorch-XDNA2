@@ -38,6 +38,8 @@ include = ["xdna_train*", "xdna_tools*"]
 xdna_tools = ["toolchain-requirements.txt"]
 xdna_train = [
   "_native/*.cpp",
+  "_native/*.h",
+  "_native/*.inc",
   "_designs/*.cc",
   "_designs/*.h",
   "_vendor/xrt_shim/*.cpp",
