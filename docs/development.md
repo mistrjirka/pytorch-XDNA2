@@ -136,6 +136,41 @@ cache. The dependency check runs without PyTorch or IRON:
 python -m unittest discover -s tests -p 'test_design_sources.py'
 ```
 
+## Shared stage storage
+
+`stage_storage.py` proposes one aligned byte arena for stages separated by full
+DMA drains. Frames and alternating slots cannot overlap inside a stage. Different
+stages reuse the arena, so reserve the largest stage and stack, not their sum.
+`arena_offset` includes any padding required after the stack and persistent
+storage. `StorageOverflow` is a partition result, not a reason to omit an engine.
+These are storage proposals. Linked globals, actual stack use, routes, channels,
+descriptors and queues still need their own checks.
+
+`arena_port.py` binds the existing kernels' acquire/release interface to typed
+views over that arena. Pass low-level AIE buffer and lock handles. Views change
+shape and element type without a copy. Use the low-level `memref.ViewOp` for byte
+offsets: the extras `memref.view` helper interprets its shift in target elements.
+Reset each core cursor to the same slot as its DMA chain. After a full drain,
+restore free-lock counts when the next stage changes buffer depth. Input gating
+alone is insufficient at a dispatch boundary: dW acquires and zeroes output
+before reading input, so gate the dispatch before that output acquire.
+
+The pure storage and port contracts run without IRON:
+
+```bash
+python -m unittest discover -s tests -p 'test_stage_storage.py'
+```
+
+`tests/build_stage_storage_hw.py OUTPUT` builds a numerical check with the
+managed IRON Python through `xdna_tools/_run_iron.py`. Run it with system Python
+and pyxrt using `python3 tests/run_stage_storage_hw.py OUTPUT`. It uses the
+unchanged dW, Adam and packing callbacks, one shared arena, one program and one
+submission per replay. One dW core writes six canonical gradient chunks. Adam
+and both weight packs process the complete 128x128 parameter. It checks three
+steps, Adam/AdamW, state rounding, exact packed weights and untouched prologue
+slots. This is not full-array dW or training-scheduler integration. The production
+family generators do not import these new allocation modules yet.
+
 ## Architecture and reference
 
 - [Runtime behavior](usage.md#runtime-behavior): import effects and user-visible controls.
