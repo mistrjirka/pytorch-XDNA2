@@ -1,8 +1,14 @@
-"""One compatible data path for column broadcasts and per-row state splits.
+"""One compatible data path for column broadcasts, per-row splits and objects.
 
-The builder owns buffers, locks and routes, not engine arithmetic or scheduling.
-Five one-hot packet IDs are a verified workaround for the pinned v1.3.4 router.
-This is one data-path profile, not a promise that every engine can use it.
+Per column, core input 0 takes packets from its memory tile: one broadcast ID
+for a frame every row reads (dW's window) and one ID per row for frames each
+row reads alone (convolution windows, dW's dY slices, optimizer state). Core
+input 1 takes the object broadcast from memory tile (0, 1) to all 32 cores
+(window-engine weights and parameters): one shim read feeds every core.
+Outputs return through the core's memory tile. The builder owns buffers,
+locks and routes, not engine arithmetic or scheduling. Five one-hot packet IDs
+are a verified workaround for the pinned v1.3.4 router. This is one data-path
+profile, not a promise that every engine can use it.
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -17,22 +23,19 @@ PACKET_ROWS = (4, 1, 8, 16)
 # acquires and releases one part, a group fill or broadcast four. A zero-count
 # acquire would wait for the lock to equal zero (see `DmaLocks`).
 INPUT_PARTS = len(PACKET_ROWS)
+OBJECT_COLUMN = 0
 
 
 def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: StoragePlan, *,
-                                 broadcast_columns: int, input_depth: int,
-                                 second_depth: int, output_depth: int):
+                                 input_depth: int, second_depth: int, output_depth: int):
     import numpy as np
     from aie.dialects.aie import WireBundle, buffer, flow, lock, packetflow, tile
 
-    require_integer(broadcast_columns, "broadcast column count")
-    if broadcast_columns > 8:
-        raise ValueError("broadcast columns exceed the npu2 array")
     for depth in (input_depth, second_depth, output_depth):
         require_integer(depth, "buffer depth")
         if depth > 63:
             raise ValueError("buffer depth exceeds a lock counter")
-    if input_depth * INPUT_PARTS > 63:
+    if max(input_depth, second_depth) * INPUT_PARTS > 63:
         raise ValueError("input row parts exceed a lock counter")
     if (not isinstance(core_storage, StoragePlan) or core_storage.required_bytes > 65536
             or core_storage.stack_bytes == 0 or core_storage.persistent_bytes < 48):
@@ -45,7 +48,7 @@ def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: Stor
         shims.append(shim)
         mt_arena = buffer(mt, np.ndarray[(memory_storage.arena_bytes,), np.dtype[np.int8]],
                           name=f"memory_arena_{column}", address=memory_storage.arena_offset)
-        ml = tuple(lock(mt, lock_id=i, init=input_depth * INPUT_PARTS if i == 0 else second_depth if i == 10
+        ml = tuple(lock(mt, lock_id=i, init=input_depth * INPUT_PARTS if i == 0 else second_depth * INPUT_PARTS if i == 10
                         else output_depth if i in (2, 4, 6, 8) else 0) for i in range(12))
         memory.append(MemoryBinding(mt, mt_arena, ml))
         col_cores = []
@@ -73,9 +76,9 @@ def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: Stor
             packetflow(PACKET_ROWS[row], mt, WireBundle.DMA, 0,
                        {"dest": ct.tile, "port": WireBundle.DMA, "channel": 0}, keep_pkt_header=False)
             flow(ct.tile, WireBundle.DMA, 0, mt, WireBundle.DMA, row)
-    for row in range(4):
-        for column in range(broadcast_columns):
-            flow(memory[row].tile, WireBundle.DMA, 2, cores[column][row].tile, WireBundle.DMA, 1)
+    for column in range(8):
+        for core in cores[column]:
+            flow(memory[OBJECT_COLUMN].tile, WireBundle.DMA, 2, core.tile, WireBundle.DMA, 1)
     return BroadcastSplitArray(tuple(shims), tuple(memory), tuple(cores))
 
 
@@ -102,7 +105,8 @@ class CoreBinding:
 class MemoryBinding:
     tile: object
     arena: object
-    # input free/full, four output free/full pairs, second input free/full
+    # input free/full, four output free/full pairs, second input free/full.
+    # Both inputs count row parts (INPUT_PARTS per group).
     locks: tuple
 
 

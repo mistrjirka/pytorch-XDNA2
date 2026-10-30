@@ -37,11 +37,11 @@ class BroadcastSplitDataflowTest(unittest.TestCase):
         modules = {"aie": types.ModuleType("aie"), "aie.dialects": types.ModuleType("aie.dialects"),
                    "aie.dialects.aie": aie}
         with patch.dict(sys.modules, modules):
-            create_broadcast_split_array(core, memory, broadcast_columns=6,
+            create_broadcast_split_array(core, memory,
                                          input_depth=2, second_depth=2, output_depth=1)
         # Split rows each take one input part: no zero-count acquire is needed.
-        input_parts = [c.kwargs for c in aie.lock.call_args_list if c.kwargs == {"lock_id": 0, "init": 8}]
-        self.assertEqual(len(input_parts), 8)
+        input_parts = [c.kwargs for c in aie.lock.call_args_list if c.kwargs in ({"lock_id": 0, "init": 8}, {"lock_id": 10, "init": 8})]
+        self.assertEqual(len(input_parts), 16)
         parameters = [call.kwargs for call in aie.buffer.call_args_list if call.kwargs.get("use_write_rtp")]
         self.assertTrue(parameters)
         for params in parameters:
@@ -59,9 +59,9 @@ class BroadcastSplitDataflowTest(unittest.TestCase):
             setattr(aie, name, Mock())
         modules = {"aie": types.ModuleType("aie"), "aie.dialects": types.ModuleType("aie.dialects"),
                    "aie.dialects.aie": aie}
-        defaults = dict(broadcast_columns=6, input_depth=2, second_depth=2, output_depth=1)
+        defaults = dict(input_depth=2, second_depth=2, output_depth=1)
         with patch.dict(sys.modules, modules):
-            for kwargs in ({"broadcast_columns": 9}, {"broadcast_columns": 0}, {"input_depth": 16},
+            for kwargs in ({"input_depth": 16}, {"second_depth": 16}, {"input_depth": 0},
                            {"second_depth": True}, {"output_depth": -1}):
                 with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                     create_broadcast_split_array(core, memory, **(defaults | kwargs))

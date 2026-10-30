@@ -55,7 +55,7 @@ core_plan = plan_stage_storage((
                             FrameStorage("params", (8,), T.F32)), 8192)), persistent_bytes=64)
 memory_plan = plan_stage_storage((
     StageStorage("dw", (FrameStorage("in", (66, 64), T.BF16, 2),
-                         FrameStorage("second", (64, 32), T.BF16, 2),
+                         FrameStorage("second", (4, 64, 32), T.BF16, 2),
                          FrameStorage("out", (4, 6144), T.F32)), 0),
     StageStorage("state", (FrameStorage("in", (4, 5120), T.BF16, 2),
                             FrameStorage("out", (4, 3072), T.BF16, 2)), 0)),
@@ -84,38 +84,46 @@ def task(tile, direction, channel, frames, repeat=0, token=False):
     return dma.configure(tile, direction, channel, frames, repeat_count=repeat, issue_token=token)
 
 
-def finite_frames(tile, direction, channel, count, depth, make_slot):
-    """Use finite full-slot chains and a tail, never a DMA reset on live storage."""
+def finite_slots(tile, direction, channel, count, depth, slot_frames):
+    """Finite chains over `count` slot uses: full rings plus a tail.
+
+    `slot_frames(slot)` lists one slot use's frames (several for a split or
+    interleaved inputs). Never reset a DMA channel on live storage instead.
+    """
     whole, tail = divmod(count, depth)
     result = []
     if whole:
-        result.append(task(tile, direction, channel, [make_slot(i) for i in range(depth)], repeat=whole - 1))
+        result.append(task(tile, direction, channel,
+                           [f for slot in range(depth) for f in slot_frames(slot)], repeat=whole - 1))
     if tail:
-        result.append(task(tile, direction, channel, [make_slot(i) for i in range(tail)]))
+        result.append(task(tile, direction, channel, [f for slot in range(tail) for f in slot_frames(slot)]))
     return result
+
+
+def finite_frames(tile, direction, channel, count, depth, make_slot):
+    return finite_slots(tile, direction, channel, count, depth, lambda slot: [make_slot(slot)])
 
 
 def grouped_frames(tile, direction, channel, count, placement, make_row):
-    whole, tail = divmod(count, placement.frame.depth)
-    result = []
-    if whole:
-        result.append(task(tile, direction, channel,
-                           [make_row(slot, row) for slot in range(placement.frame.depth) for row in range(4)],
-                           repeat=whole - 1))
-    if tail:
-        result.append(task(tile, direction, channel,
-                           [make_row(slot, row) for slot in range(tail) for row in range(4)]))
-    return result
+    return finite_slots(tile, direction, channel, count, placement.frame.depth,
+                        lambda slot: [make_row(slot, row) for row in range(4)])
 
 
-def core_transfers(column, layout, incoming, outgoing, input_dims=None):
+def core_transfers(column, layout, incoming, outgoing, input_dims=None, second_dims=None):
+    """Core input 0 takes each slot's frame, then its second-input frame if any."""
     tasks = []
     for binding in array.cores[column]:
         ie, iff, de, df, oe, of, ready = binding.locks
         inp, out = layout.frame("in"), layout.frame("out")
-        tasks += finite_frames(binding.tile, D.S2MM, 0, incoming, inp.frame.depth,
-                               lambda slot: frame(binding.arena, inp.frame.frame_bytes, inp.slot_offset(slot),
-                                                  DmaLocks(ie, iff), input_dims))
+        second = layout.frame("second") if second_dims else None
+
+        def slot_frames(slot):
+            frames = [frame(binding.arena, inp.frame.frame_bytes, inp.slot_offset(slot), DmaLocks(ie, iff), input_dims)]
+            if second is not None:
+                frames.append(frame(binding.arena, second.frame.frame_bytes, second.slot_offset(slot),
+                                    DmaLocks(de, df), second_dims))
+            return frames
+        tasks += finite_slots(binding.tile, D.S2MM, 0, incoming, inp.frame.depth, slot_frames)
         tasks += finite_frames(binding.tile, D.MM2S, 0, outgoing, out.frame.depth,
                                lambda slot: frame(binding.arena, out.frame.frame_bytes, out.slot_offset(slot),
                                                   DmaLocks(of, oe)))
@@ -136,10 +144,17 @@ def memory_transfers(column, layout, incoming, outgoing, split):
                                     DmaLocks(ml[1], ml[0]),
                                     packet=(0, PACKET_ROWS[row])))
     else:
-        tasks += finite_frames(binding.tile, D.MM2S, 0, incoming, inp.frame.depth,
-                               lambda slot: frame(arena, inp.frame.frame_bytes, inp.slot_offset(slot),
-                                                  DmaLocks(ml[1], ml[0], INPUT_PARTS, INPUT_PARTS),
-                                                  packet=(0, PACKET_BROADCAST)))
+        # Broadcast the window, then each row's own slice of the second input.
+        second = layout.frame("second")
+        tasks += finite_frames(binding.tile, D.S2MM, 5, incoming, second.frame.depth,
+                               lambda slot: frame(arena, second.frame.frame_bytes, second.slot_offset(slot),
+                                                  DmaLocks(ml[10], ml[11], INPUT_PARTS, INPUT_PARTS)))
+        part = second.frame.frame_bytes // INPUT_PARTS
+        tasks += finite_slots(binding.tile, D.MM2S, 0, incoming, inp.frame.depth, lambda slot: [
+            frame(arena, inp.frame.frame_bytes, inp.slot_offset(slot),
+                  DmaLocks(ml[1], ml[0], INPUT_PARTS, INPUT_PARTS), packet=(0, PACKET_BROADCAST)),
+            *(frame(arena, part, second.slot_offset(slot) + row * part, DmaLocks(ml[11], ml[10]),
+                    packet=(0, PACKET_ROWS[row])) for row in range(4))])
     for row in range(4):
         tasks += finite_frames(binding.tile, D.S2MM, row, outgoing, out.frame.depth,
                                lambda slot: frame(arena, out.frame.frame_bytes // 4,
@@ -168,7 +183,7 @@ with mlir_mod_ctx() as ctx:
     @device(AIEDevice.npu2)
     def dev():
         global array
-        array = create_broadcast_split_array(core_plan, memory_plan, broadcast_columns=6,
+        array = create_broadcast_split_array(core_plan, memory_plan,
                                              input_depth=2, second_depth=2, output_depth=1)
         dw = declare_dw_kernels(ROOT / "conv3x3w_dw_kernel.cc", {
             "x": np.ndarray[(66, 64), np.dtype[bfloat16]],
@@ -216,14 +231,13 @@ with mlir_mod_ctx() as ctx:
                     npu_write32(address=lock_value_address(column, row + 2, 6), value=1)
             pending, drains = [], []
             for column in range(6):
-                pending += core_transfers(column, cd, STEPS, 1, ((66, 16), (8, 66 * 16), (16, 1)))
+                pending += core_transfers(column, cd, STEPS, 1, ((66, 16), (8, 66 * 16), (16, 1)),
+                                          ((64, 16), (4, 64 * 16), (16, 1)))
                 pending += memory_transfers(column, md, STEPS, 1, False)
-                for row, binding in enumerate(array.cores[column]):
-                    de, df = binding.locks[2:4]
-                    second = cd.frame("second")
-                    pending += finite_frames(binding.tile, D.S2MM, 1, STEPS, 2,
-                        lambda slot: frame(binding.arena, 4096, second.slot_offset(slot), DmaLocks(de, df),
-                                           ((64, 16), (4, 64 * 16), (16, 1))))
+                # Each column reads the whole dY tile, laid out as four row slices.
+                pending.append(task(array.shims[column], D.MM2S, 1,
+                    [frame(y, 16384, (WP + 1) * 256,
+                           dims=((STEPS, 64 * 256), (4, 64), (64, 256), (64, 1)))], repeat=STEPS - 1))
                 channel_chunk, dy = divmod(column, 3)
                 pending.append(task(array.shims[column], D.MM2S, 0,
                     [frame(x, 8448, dy * WP * 256 + channel_chunk * 128,
@@ -235,16 +249,6 @@ with mlir_mod_ctx() as ctx:
                         [frame(state, 8192, (first + 2 * row) * 10240,
                                dims=((3, 8 * 10240), (2, 10240), (2, 2048), (2048, 1)))], repeat=2, token=True)
                     pending.append(drain); drains.append(drain)
-            for row in range(4):
-                mt = array.memory[row]
-                second = md.frame("second")
-                pending += finite_frames(mt.tile, D.S2MM, 5, STEPS, 2,
-                    lambda slot: frame(mt.arena, 4096, second.slot_offset(slot), DmaLocks(mt.locks[10], mt.locks[11])))
-                pending += finite_frames(mt.tile, D.MM2S, 2, STEPS, 2,
-                    lambda slot: frame(mt.arena, 4096, second.slot_offset(slot), DmaLocks(mt.locks[11], mt.locks[10])))
-                pending.append(task(array.shims[row], D.MM2S, 1,
-                    [frame(y, 4096, (WP + 1) * 256 + row * 64,
-                           dims=((STEPS, 64 * 256), (64, 256), (2, 32), (32, 1)))], repeat=STEPS - 1))
             dma.start(*pending); dma.retire_drained(pending, drains)
             output_depth(2)
             pending, drains = [], []

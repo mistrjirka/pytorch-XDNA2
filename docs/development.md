@@ -208,9 +208,11 @@ and both weight packs process the complete 128x128 parameter. It checks three
 steps, Adam/AdamW, state rounding, exact packed weights and untouched prologue
 slots.
 
-`broadcast_split_dataflow.py` allocates one compatible full-array profile: per
-column, a broadcast of the window input to four cores, a row broadcast of the
-second input, per-row state splits and an output gather. It owns buffers, locks
+`broadcast_split_dataflow.py` allocates one compatible full-array profile. Core
+input 0 takes packets from the column's memory tile: a broadcast that all four
+rows read, or one frame per row (dW's dY slices, state splits, windows). Core
+input 1 takes one object broadcast from memory tile (0, 1) to all 32 cores, so a
+weight object is read from DDR once. Outputs return through a per-row gather. It owns buffers, locks
 and routes, not arithmetic or scheduling. `tests/build_mixed_array_hw.py` runs the
 complete 128x128 3x3 dW on 24 cores into canonical gradient state, Adam on all 32
 cores and both weight packs, in one image and one submission. Grid size and stage
