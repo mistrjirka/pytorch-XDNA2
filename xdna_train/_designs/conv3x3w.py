@@ -158,7 +158,7 @@ from window_worker import WORKER_KERNELS, create_window_worker
 from program_build import build_stream
 from window_dataflow import create_window_data_path
 from window_kernels import declare_window_kernels
-from window_program import FRAGMENTS, FRAGMENT_BYTES, PROGRAM_BYTES, program_keeps, xclbin_name
+from window_program import FRAGMENTS, program_keeps, xclbin_name
 
 KERNEL_SRC = Path(__file__).resolve().parent / "conv3x3w_kernel.cc"
 
@@ -1205,7 +1205,7 @@ def main():
     ap.add_argument("--unfold", type=int, default=0, help="its inverse broadcast: image height")
     ap.add_argument("--engines", default="", help="explicit engine set in catalogue order, joined by +")
     ap.add_argument("--program", default="base",
-                    help="base, or the kept fragments joined by + (program_keeps)")
+                    help="base, none, or the kept fragments joined by + (program_keeps)")
     a = ap.parse_args()
     if a.groups is None:
         a.wp, _, a.groups = geometry(a.batch, a.height, a.width)

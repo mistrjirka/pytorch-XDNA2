@@ -122,12 +122,35 @@ The generator rejects streams which need an engine or attachment absent from
 the selected program. Selected programs and their streams have distinct cache
 identities because removing code can change static buffer addresses.
 
-A full build writes a `.resources.json` beside its xclbin before removing the
-linker artifacts. It records actual linked sections and symbols per core,
-compiler/link-input identity, and the 16 KB code check. It does not claim to
-verify data-path compatibility: FIFO and stack reservations require the allocated
-MLIR and linker addresses, not just ELF `.data`/`.bss`. Whole-step partitioning
-still uses the old estimates until that resource model is integrated.
+A full build writes a `.resources.json` (schema 2) beside its xclbin before
+removing the linker artifacts. Per core it records the linked sections and
+symbols, the 16 KB code check, the worst-case stack and the own-tile data
+placement:
+
+- Stack: the call graph of the linked code from `__start`, with each function's
+  frame from its `paddxm [sp], #N` prologue. The linked ELF keeps a
+  `.stack_sizes` entry only for `_main_init`, so it cannot be used. An indirect
+  call, recursion or another write to `sp` fails the build: such stack use is
+  not bounded, so it is not reported as small.
+- Data: buffers and the stack reservation from the core linker script, plus the
+  linked data sections. Overlap or a placement past 64 KB fails the build.
+
+It does not verify data-path (DMA, route) compatibility; the program builders
+check that.
+
+The step planner reads these reports: the runtime passes each conv-family
+program's linked code size to the native planner (`set_program_code`). A built
+program's size is exact. An unbuilt fragment set is estimated from the probe
+programs `--program none` (no fragment) and each single fragment, which prebuild
+builds into every cache. An unknown size never counts as zero: without the
+probes, only built programs are used.
+
+The planner's engine catalogue is `xdna_train/planner_catalogue.py`, loaded with
+`set_planner_catalogue` before any family is configured. Each entry maps graph
+ops to a named check in the planner, the stage kinds it makes, the program
+fragments it adds, and for the activation backward the order of gradient
+producers its epilogue can follow. The catalogue is not a compiler input, so
+editing it does not invalidate built programs.
 
 Every transitive local compiler source must appear in
 `xdna_tools/design_sources.py`. The runtime hashes these sources before choosing

@@ -515,6 +515,18 @@ struct DeferredHostJob {
     cv.notify_all();
   }
 
+  // The claimer did the work another way (the weight-update submission runs
+  // a dW job's passes inside its joined stream): drop the work, done.
+  void complete_claimed(std::exception_ptr failure = nullptr) {
+    fn = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(m);
+      err = failure;
+      state = State::Done;
+    }
+    cv.notify_all();
+  }
+
   // Reader side: run the job if nobody did, else wait for it; every call
   // rethrows a failure, like shared_future::get().
   void run_or_wait() {
@@ -4715,19 +4727,15 @@ struct XdnaConv3x3wDwRuntime {
     for (const auto& [key, args] : p.passes) ok = ok && builder.ready(key + "_g", args + " --g-state 1");
     return ok;
   }
-  void compute_state(ShimBo* s, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
-    {
-      std::lock_guard<std::mutex> guard(mutex);
-      load_kernel();
-    }
-    std::lock_guard<std::mutex> guard(mutex);
+  // The dW passes into s's G, appended to `joined` with their buffer patches
+  // moved onto `base` (any-BO patching, as the chains): one submission per
+  // weight (compute_state), or every weight's and the optimizer step's
+  // (adam_engine::run_fused).  The caller holds the mutex, the kernel loaded.
+  void append_state_passes(std::vector<uint32_t>& joined, ShimBo* base, ShimBo* s, const Conv3x3wDwPlan& p,
+                           const Conv3x3wDwJob& job) {
     if (job.x_mat) job.x_mat->wait();
     ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
-    // Every pass in one submission: each pass's buffer patches moved onto
-    // x_bo (any-BO patching, as the chains), its ops after the previous
-    // pass's drains.  One dispatch per weight instead of one per pass.
-    std::vector<uint32_t> joined;
     const chain_exec::Targets t{{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}};
     for (const auto& pass : p.passes) {
       const auto key = pass.first + "_g";
@@ -4740,9 +4748,20 @@ struct XdnaConv3x3wDwRuntime {
         it = state_words.emplace(key, std::move(w)).first;
       }
       auto w = it->second;
-      chain_exec::patch_targets(w, t, x_bo);
+      chain_exec::patch_targets(w, t, base);
       chain_exec::join(joined, w);
     }
+  }
+  void compute_state(ShimBo* s, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
+    {
+      std::lock_guard<std::mutex> guard(mutex);
+      load_kernel();
+    }
+    std::lock_guard<std::mutex> guard(mutex);
+    // Every pass in one submission: one dispatch per weight, not per pass.
+    std::vector<uint32_t> joined;
+    ShimBo* base = s;
+    append_state_passes(joined, base, s, p, job);
     const size_t bytes = joined.size() * 4;
     if (bytes > joined_bytes) {
       if (joined_bo) shim_bo_free(joined_bo);
@@ -4753,7 +4772,7 @@ struct XdnaConv3x3wDwRuntime {
     TORCH_CHECK(shim_bo_write(joined_bo, joined.data(), bytes, 0) == 0 && shim_bo_sync_to_device(joined_bo) == 0,
                 "failed to upload the conv3x3w_dw stream: ", shim_last_error());
     ScopedMappedCpu run_phase("npu_conv3x3w.dw.run");
-    ShimBo* data[3] = {x_bo, x_bo, x_bo};
+    ShimBo* data[3] = {base, base, base};
     note_dispatch(kernel, "dW");
     TORCH_CHECK(shim_run_kernel(kernel, 3, joined_bo, joined.size(), data, 3) == 0, "conv3x3w_dw dispatch failed: ",
                 shim_last_error());
@@ -4867,6 +4886,10 @@ struct Param {
   // known by its allocation: the lazy graph adopts a node's result into the
   // storage the caller holds, the allocation moves with it.
   std::shared_ptr<DeferredHostJob> g_job, g_read;
+  // g_job's work, for the weight-update submission to run inside its stream.
+  XdnaConv3x3wDwRuntime* g_rt = nullptr;
+  Conv3x3wDwPlan g_plan;
+  std::shared_ptr<Conv3x3wDwJob> g_dw;
   const XdnaAllocation* g_grad = nullptr;
   uint64_t g_epoch = 0;
   // F holds the weight's forward objects while the weight is what the engine
@@ -5021,12 +5044,14 @@ const std::vector<uint32_t>* stream(XdnaAdamRuntime& rt, const Param& q) {
 
 // The parameters' streams (each patched to its own S, P, F, D) as one
 // submission on the Adam program.
-void run_joined(XdnaAdamRuntime& rt, const std::vector<std::pair<Param*, const std::vector<uint32_t>*>>& runs) {
+// `joined` may already hold streams patched onto the first run's S (the
+// planned dW passes): the steps follow their drains in the same submission.
+void run_joined(XdnaAdamRuntime& rt, const std::vector<std::pair<Param*, const std::vector<uint32_t>*>>& runs,
+                std::vector<uint32_t> joined = {}) {
   if (runs.empty()) return;
   ScopedMappedCpu run("npu_adam.run");
   std::lock_guard<std::mutex> lock(rt.mutex);
   ShimBo* base = runs[0].first->s->bo;
-  std::vector<uint32_t> joined;
   for (const auto& [q, w0] : runs) {
     auto w = *w0;
     chain_exec::patch_targets(
@@ -5143,20 +5168,6 @@ Param* dw_target(const at::Tensor& weight, const Conv3x3wDwPlan& plan, XdnaConv3
 }
 
 // One step of parameter i on the NPU (torch's fused Adam semantics, adam.py).
-// The step's gradient of parameter q: true when it is the dW's G in the state
-// (its passes run now, on the dW program), false when the step packs it from
-// the tensor.
-bool take_g(Param& q, const at::Tensor& grad) {
-  const bool g_in_state = q.g_job && allocation_from_tensor(grad) == q.g_grad && write_epoch_of(grad) == q.g_epoch;
-  if (g_in_state) {
-    // The engine consumes the dW (as its first reader would: the async dW
-    // epoch ends).
-    if (!q.g_read->consumed.exchange(true) && q.g_read->ends_dw_epoch) async_dw_epoch_end();
-    q.g_job->run_or_wait();
-    g_npu_adam_g_state.fetch_add(1, std::memory_order_relaxed);
-  }
-  return g_in_state;
-}
 
 // A step of parameter q before the joined run (torch's fused Adam semantics,
 // adam.py): its state in S current, its scalars in P, both flushed.
@@ -5269,30 +5280,70 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
     }
     ++left;
   }
-  // Every gradient first, then every NPU step: the dW program's passes and
-  // the Adam program each run as one batch (one program switch, not one per
-  // parameter: plan step 5).  The fallback's gradients are read here too
-  // (it would read them after the NPU steps: one more switch back).
-  // Each runs as one joined submission (a weight's dW passes, every NPU
-  // parameter's Adam stream).
+  // The step plan's weight-update submission: every planned dW (a weight's
+  // passes into its G, from this step's conv backward) and then every NPU
+  // step, joined into one dispatch on the weight_update program.  A dW
+  // something else already started (a reader of its gradient) is awaited;
+  // a gradient the step packs from the tensor is read here (the host
+  // fallback's too: it would read them after the NPU step, a switch back).
   std::vector<bool> g_in_state(ps.size(), false);
+  // The claimed dW jobs, held here: step_prepare drops q.g_job ("G consumed")
+  // before the joined run does their work.
+  struct Planned {
+    Param* q;
+    std::shared_ptr<DeferredHostJob> job;
+    std::shared_ptr<Conv3x3wDwJob> dw;
+  };
+  std::vector<Planned> planned;
   {
     ScopedMappedCpu grads("npu_adam.gradients");
     for (size_t i = 0; i < ps.size(); ++i) {
-      // A gradient the step packs from the tensor (not the dW's G) is
-      // read here too: its dW job would otherwise run between NPU steps.
-      if (!npu[i].first || !(g_in_state[i] = take_g(*npu[i].first, gs[i]))) ensure_host_current(gs[i]);
+      auto* q = npu[i].first;
+      if (q && q->g_job && allocation_from_tensor(gs[i]) == q->g_grad && write_epoch_of(gs[i]) == q->g_epoch) {
+        // The engine consumes the dW (as its first reader would: the async
+        // dW epoch ends).
+        if (!q->g_read->consumed.exchange(true) && q->g_read->ends_dw_epoch) async_dw_epoch_end();
+        if (q->g_rt && q->g_dw && q->g_job->claim()) planned.push_back({q, q->g_job, std::exchange(q->g_dw, nullptr)});
+        else q->g_job->run_or_wait();
+        g_npu_adam_g_state.fetch_add(1, std::memory_order_relaxed);
+        g_in_state[i] = true;
+      } else {
+        ensure_host_current(gs[i]);
+      }
     }
   }
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> runs;
-  for (size_t i = 0; i < ps.size(); ++i) {
-    if (!npu[i].first) continue;
-    ensure_host_current(ss[i]);
-    const double t = cpu_alias(ss[i]).item<double>();
-    step_prepare(*npu[i].first, ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw, g_in_state[i]);
-    runs.push_back(npu[i]);
+  std::vector<uint32_t> joined;
+  std::exception_ptr failure;
+  try {
+    for (size_t i = 0; i < ps.size(); ++i) {
+      if (!npu[i].first) continue;
+      ensure_host_current(ss[i]);
+      const double t = cpu_alias(ss[i]).item<double>();
+      step_prepare(*npu[i].first, ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw, g_in_state[i]);
+      runs.push_back(npu[i]);
+    }
+    ShimBo* base = runs.empty() ? nullptr : runs[0].first->s->bo;
+    for (const auto& pl : planned) {
+      auto* dw = pl.q->g_rt;
+      std::unique_lock<std::mutex> guard(dw->mutex);
+      dw->load_kernel();
+      if (dw->kernel == slot->kernel) {
+        dw->append_state_passes(joined, base, pl.q->s->bo, pl.q->g_plan, *pl.dw);
+      } else {  // not one program (another cache): its own dispatch first
+        guard.unlock();
+        dw->compute_state(pl.q->s->bo, pl.q->g_plan, *pl.dw);
+      }
+    }
+    run_joined(*slot, runs, std::move(joined));
+  } catch (...) {
+    failure = std::current_exception();
   }
-  run_joined(*slot, runs);
+  for (auto& pl : planned) {
+    *pl.dw = Conv3x3wDwJob();  // drops the packed operands
+    pl.job->complete_claimed(failure);
+  }
+  if (failure) std::rethrow_exception(failure);
   for (size_t i = 0; i < ps.size(); ++i)
     if (npu[i].first) step_finish(*npu[i].first, ps[i], ms[i], vs[i]);
   if (left == ps.size()) return false;
@@ -9476,9 +9527,16 @@ convolution_backward_overrideable_xdna(
       set_pending_host_write(gw, read);
       q->g_job = into_state;
       q->g_read = read;
+      q->g_rt = rt;
+      q->g_plan = *w3_dw_plan;
+      q->g_dw = w3_dw_job;
       q->g_grad = allocation_from_tensor(gw);
       q->g_epoch = write_epoch_of(gw);
-      if (async_dw_enabled()) DeferredJobLauncher::instance().add(into_state);
+      // Not on the async launcher: the step plan runs it in the weight-update
+      // submission (with every other weight's dW and the optimizer step).
+      // TODO: start that submission's dW part asynchronously after the last
+      // dX; revisit when a measured gap between the last dX and the
+      // optimizer node shows NPU idle time worth it.
     } else {
       auto host_job = std::make_shared<DeferredHostJob>(
           [job = w3_dw_job, gw_ptr, rt, plan = *w3_dw_plan]() {
@@ -10237,27 +10295,87 @@ ChainDryRun& chain_dry_run() {
 // stage reading and writing its tensors' own widths.
 namespace step_plan {
 
-// Optional fragments and their code bytes: conv3x3w.py FRAGMENTS,
-// FRAGMENT_BYTES (keep in sync with the design).  A program keeps exactly the
-// fragments its submission needs ("stats+coef"); "base" keeps the epilogue
-// and is the per-op convs' own program (no switch), so a submission it
-// covers runs there.  "" when the fragments do not fit the program memory.
+// Optional fragments (conv3x3w.py window_program FRAGMENTS).  A program
+// keeps exactly the fragments its submission needs ("stats+coef"); "base"
+// keeps the epilogue and is the per-op convs' own program (no switch), so a
+// submission it covers runs there.  "" when the fragments do not fit the
+// program memory or their size is unknown (never counted as zero).
 enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4, kPhase = 8, kPool = 16, kMax = 32 };
 constexpr const char* kFragmentNames[] = {"stats", "coef", "epilogue", "phase", "pool", "max"};
-constexpr int64_t kFragmentBytes[] = {1584, 4736, 2080, 2016, 2096, 496};
 constexpr int kFragments = 6;
-constexpr int64_t kCoreBytes = 9552, kProgramBytes = 16384;
+constexpr int64_t kProgramBytes = 16384;
+// Linked code bytes per program name (its largest core), from the build
+// reports in the conv cache (set_program_code): exact for a built program.
+// An unbuilt set is estimated from the probes: "none" (no fragment) plus
+// each single-fragment program's increment.  Shared helpers are counted per
+// fragment, so the estimate errs high; alignment can make it err low by a
+// few bytes, which the program's own build check catches (case A).
+// TODO: a set estimated to fit but failing its build falls back per op;
+// revisit when the whole-step partition (plan B5) caches verified results.
+std::map<std::string, int64_t>& program_code() {
+  static auto* code = new std::map<std::string, int64_t>();  // set once at configure time
+  return *code;
+}
 std::string program_for(unsigned needs) {
   if ((needs & ~unsigned(kEpilogue)) == 0) return "base";
-  int64_t bytes = kCoreBytes;
   std::string name;
   for (int f = 0; f < kFragments; ++f)
-    if (needs & (1u << f)) {
-      bytes += kFragmentBytes[f];
-      name += (name.empty() ? "" : "+") + std::string(kFragmentNames[f]);
-    }
+    if (needs & (1u << f)) name += (name.empty() ? "" : "+") + std::string(kFragmentNames[f]);
+  const auto& code = program_code();
+  if (auto it = code.find(name); it != code.end()) return it->second <= kProgramBytes ? name : "";
+  auto core = code.find("none");
+  if (core == code.end()) return "";
+  int64_t bytes = core->second;
+  for (int f = 0; f < kFragments; ++f) {
+    if (!(needs & (1u << f))) continue;
+    auto one = code.find(kFragmentNames[f]);
+    if (one == code.end()) return "";
+    bytes += one->second - core->second;
+  }
   return bytes <= kProgramBytes ? name : "";
 }
+
+// The engine catalogue (xdna_train/planner_catalogue.py, set by
+// set_planner_catalogue): per graph op its lowering, i.e. the named check
+// that accepts the node and fills its stage, the fragments the stage adds to
+// its program, and for an attached epilogue the gradient producers it can
+// follow, in order.  The planner core dispatches through it; an op without
+// an entry runs on the host ("no engine").
+struct Lowering {
+  std::string name, check, executor;
+  std::vector<std::string> stages, sources;
+  unsigned needs = 0;
+};
+struct Catalogue {
+  std::vector<Lowering> lowerings;
+  std::unordered_map<std::string, size_t> by_op;
+  std::unordered_set<std::string> in_place;  // ops whose written self is the stage's output
+  const Lowering* find(const std::string& op) const {
+    auto it = by_op.find(op);
+    return it == by_op.end() ? nullptr : &lowerings[it->second];
+  }
+  // The fragments a stage of this kind adds (the lowering that makes it first).
+  unsigned stage_needs(const std::string& kind) const {
+    for (const auto& l : lowerings)
+      if (!l.stages.empty() && l.stages[0] == kind) return l.needs;
+    TORCH_CHECK(false, "XDNA planner catalogue: no lowering makes a ", kind, " stage");
+  }
+};
+Catalogue& catalogue() {
+  static auto* c = new Catalogue();  // set once at configure time
+  return *c;
+}
+unsigned fragment_bit(const std::string& name) {
+  for (int f = 0; f < kFragments; ++f)
+    if (name == kFragmentNames[f]) return 1u << f;
+  TORCH_CHECK(false, "XDNA planner catalogue: unknown fragment ", name);
+}
+// Checks and gradient sources the planner implements (the catalogue names them).
+const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation",
+                                                 "activation_backward", "batch_norm_backward", "add",
+                                                 "upsample_backward", "convolution_backward", "optimizer"};
+const std::unordered_set<std::string> kGradientSources = {"slice", "dx", "up", "skip", "dx2", "dxt", "dx2_pair",
+                                                          "pool", "add"};
 
 struct Tensor {
   int64_t sid = -1;
@@ -10295,7 +10413,12 @@ using Graph = std::vector<Node>;
 // Up: likewise a nearest 2x upsample's backward read as channel slices
 // (style_net: cat, then upsample): its whole result as rows (per 128-channel
 // block: [the conv's dX block,] the split, the identity sum of the phases).
-enum class Kind { Conv, Bn, Act, Add, Pool, Epi, BnB, Sum, Dx, Up };
+// Dw: a conv backward's weight gradient into its parameter's optimizer state
+// (conv: that node); Opt: the optimizer step of the parameters the engine
+// steps.  Both run in the weight-update submission at the optimizer node,
+// after every dX of the step.
+enum class Kind { Conv, Bn, Act, Add, Pool, Epi, BnB, Sum, Dx, Up, Dw, Opt };
+constexpr const char* kKindNames[] = {"conv", "bn", "act", "add", "pool", "epi", "bnb", "sum", "dx", "up", "dw", "opt"};
 // FromEpi: a second BatchNorm backward of an Epi stage's gradient (resnet's
 // downsample: bn2 and the shortcut's BatchNorm read the same g): an identity
 // conv of that g whose epilogue sums g and g z for this BatchNorm's input z.
@@ -10345,6 +10468,8 @@ struct Stage {
 };
 struct Submission {
   std::string program, grid;
+  std::string executor;  // the lowering's: "fwd", "bwd" (chain executors) or "weight_update"
+  std::string boundary;  // why its program differs from the previous submission's ("" if it does not)
   unsigned needs = 0;  // fragments its stages use
   int start = 0;  // node: the submission runs before it
   std::vector<int> stages;
@@ -10596,6 +10721,17 @@ bool pool_bwd_ok(const Node& n) {
           (ints_are(n.args[2], 3) && ints_are(n.args[3], 2) && ints_are(n.args[4], 1)));
 }
 
+// A parameter the optimizer engine steps (adam_engine::eligible, with the
+// graph's metadata): a bf16 3x3 conv weight of multiples of 128 channels,
+// its gradient and moments of the same shape, all whole NPU tensors.
+bool optimizer_param_ok(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v) {
+  auto ok = [&](const Tensor& t) {
+    return t.xdna && t.dtype == "BFloat16" && contiguous(t) && t.offset == 0 && t.sizes == p.sizes;
+  };
+  return ok(p) && ok(g) && ok(m) && ok(v) && p.sizes.size() == 4 && p.sizes[2] == 3 && p.sizes[3] == 3 &&
+         p.sizes[0] % 128 == 0 && p.sizes[1] % 128 == 0;
+}
+
 Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
   Plan p;
   const int nn = int(g.size());
@@ -10659,8 +10795,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     auto f = fresh.find(t->sid);
     if (f != fresh.end() && f->second.first == pr && f->second.second == j) return stage_of[size_t(pr)];
     const auto& pn = g[size_t(pr)];
-    if ((pn.op == "aten::relu_." || pn.op == "aten::leaky_relu_." || pn.op == "aten::add_.Tensor") && T(pn, 0) &&
-        T(pn, 0)->sid == t->sid) {
+    if (catalogue().in_place.count(pn.op) && T(pn, 0) && T(pn, 0)->sid == t->sid) {
       return stage_of[size_t(pr)];
     }
     return -1;
@@ -10817,7 +10952,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         if (r && r->producer < 0 && r->pending) return -1;
       }
       k = int(p.subs.size());
-      p.subs.push_back({family, grid, 0, start, {}});
+      p.subs.push_back({family, grid, family, "", 0, start, {}});
       open[key] = k;
     }
     st = local_to(k);
@@ -10917,6 +11052,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     return sliced;
   };
 
+  const auto& cat = catalogue();
+  TORCH_CHECK(!cat.lowerings.empty(), "XDNA step planner: no engine catalogue (set_planner_catalogue)");
+  auto no_engine = [](const Node& n) {
+    auto dot = n.op.find("::");
+    std::string why = "no engine (" + n.op.substr(dot == std::string::npos ? 0 : dot + 2) + ")";
+    if (why[why.size() - 2] == '.') why.erase(why.size() - 2, 1);
+    return why;
+  };
   for (int i = 0; i < nn; ++i) {
     const auto& n = g[size_t(i)];
     Stage st;
@@ -10926,7 +11069,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       p.placement[size_t(i)] = "host: alone in its submission";
       continue;
     }
-    if (n.op == "aten::convolution_overrideable.") {
+    const Lowering* low = cat.find(n.op);
+    const std::string check = low ? low->check : "";
+    if (check == "convolution") {
       why = conv_reason(n);
       if (why.empty()) {
         st.kind = Kind::Conv;
@@ -10951,9 +11096,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           const auto& x = *T(n, 0);
           gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / 2) + "x" + std::to_string(x.sizes[3] / 2);
         }
-        if (why.empty() && place(st, "fwd", gs, {}) < 0) why = "conv: input not ready for a submission";
+        if (why.empty() && place(st, "fwd", gs, {}, low->needs) < 0) why = "conv: input not ready for a submission";
       }
-    } else if (n.op == "aten::max_pool2d_with_indices.") {
+    } else if (check == "max_pool") {
       bool by_max = false;
       why = pool_reason(n, &by_max);
       if (why.empty()) {
@@ -10961,9 +11106,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         const auto& x = *T(n, 0);
         const int64_t f = pool_shape(n.args)->s;
         const auto gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / f) + "x" + std::to_string(x.sizes[3] / f);
-        if (place(st, "fwd", gs, {}, by_max ? unsigned(kMax) : 0u) < 0) why = "pool: input not ready for a submission";
+        if (place(st, "fwd", gs, {}, low->needs | (by_max ? fragment_bit("max") : 0u)) < 0) {
+          why = "pool: input not ready for a submission";
+        }
       }
-    } else if (n.op == "aten::native_batch_norm.") {
+    } else if (check == "batch_norm") {
       const bool train = n.args.size() >= 8 && num(n.args[5]) != 0;
       st.kind = Kind::Bn;
       st.src = from(i, T(n, 0));
@@ -10974,9 +11121,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         why = "BN: parameters not bf16 per channel";
       } else if (kind_of(st.src) != int(Kind::Conv)) why = "BN: input not an NPU conv stage";
       else if (p.stages[size_t(st.src)].tconv) why = "BN: of a transposed conv";  // TODO: stats over the merged rows
-      else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}, kStats | kCoef) < 0) why = "BN: its conv in another submission";
-    } else if (n.op == "aten::leaky_relu." || n.op == "aten::relu." || n.op == "aten::leaky_relu_." ||
-               n.op == "aten::relu_.") {
+      else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}, low->needs) < 0) why = "BN: its conv in another submission";
+    } else if (check == "activation") {
       // In place too: a consumer then reads the act's input storage, last
       // written by this node (from()).
       st.kind = Kind::Act;
@@ -10984,10 +11130,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       if (n.op.rfind("aten::leaky_relu", 0) == 0 && num(n.args[1]) > 1.0) why = "act: slope > 1";
       else if (st.src < 0 || kind_of(st.src) == int(Kind::Act) || kind_of(st.src) >= int(Kind::Pool)) {
         why = "act: input not an NPU conv / BN / add stage";
-      } else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}) < 0) {
+      } else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}, low->needs) < 0) {
         why = "act: input in another submission";
       }
-    } else if (n.op == "aten::leaky_relu_backward." || n.op == "aten::threshold_backward.") {
+    } else if (check == "activation_backward") {
       // ReLU's backward is threshold_backward(grad, result, 0).
       const auto *gt = T(n, 0), *x = T(n, 1);
       st.kind = Kind::Epi;
@@ -11027,33 +11173,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         };
         const int pdx = pg >= 0 && (kind_of(stage_of[size_t(pg)]) == int(Kind::Dx) || kind_of(stage_of[size_t(pg)]) == int(Kind::Up))
                             ? stage_of[size_t(pg)] : -1;
-        if (pdx >= 0 && dx_of_pg && gc0 % 128 == 0) {
-          st.grad = Grad::FromSlice;
-          st.dz = pdx;
-          st.c0 = gc0;
-          local = {pdx};
-        } else if (int b = dx_of_pg && gc0 % 128 == 0 ? dz_of(pg) : -1; b >= 0) {
-          st.grad = Grad::FromDx;
-          st.conv = pg;
-          st.c0 = gc0;
-          st.dz = b;
-          local = {b};
-        } else if (from_up()) {
-          st.grad = Grad::FromUp;
-        } else if (sliced) {
-          why = "act backward: a channel slice of another gradient";
-        } else if (pg >= 0 && skip_add(pg, st)) {
-          st.grad = Grad::FromSkip;
-          local = {st.dz, st.skip};
-        } else if (dx_of_pg && conv_bwd_s2_alone_ok(g[size_t(pg)])) {
-          st.grad = Grad::FromDx2;
-          st.conv = pg;
-        } else if (dx_of_pg && tconv_bwd_ok(g[size_t(pg)])) {
-          st.grad = Grad::FromDxT;
-          st.conv = pg;
-        } else if (s2_dx_pair(pg, st)) {
-          st.grad = Grad::FromDx2;  // resnet's downsample block: conv1 + the 1x1 shortcut
-        } else if (pg >= 0 && [&] {
+        auto from_pool = [&] {
                      // A pool backward's result, alone or added to another
                      // gradient (unet: the skip's cat slice).
                      auto fresh_of = [&](int r, const Tensor* t) {
@@ -11083,9 +11203,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                        }
                      }
                      return false;
-                   }()) {
-          st.grad = Grad::FromPool;
-        } else if (pg >= 0 && [&] {
+                           };
+        auto from_add = [&] {
                      // An add of an outside gradient and a stride-2 dX
                      // (FromDx2) or another outside one (FromOutside).
                      const auto& an = g[size_t(pg)];
@@ -11113,9 +11232,71 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                      st.add = pg;
                      st.grad = Grad::FromOutside;
                      return true;
-                   }()) {
-        }
-        const int s = why.empty() ? place(st, "bwd", grid_of(*gt), local, kEpilogue) : -1;
+                           };
+        // The gradient's producer, in the catalogue's order (first match
+        // wins; none: an identity pass of an outside gradient).  Only slice,
+        // dx and up follow a channel slice of their gradient.
+        auto match = [&](const std::string& source) -> bool {
+          if (source == "slice") {
+            if (!(pdx >= 0 && dx_of_pg && gc0 % 128 == 0)) return false;
+            st.grad = Grad::FromSlice;
+            st.dz = pdx;
+            st.c0 = gc0;
+            local = {pdx};
+            return true;
+          }
+          if (source == "dx") {
+            const int b = dx_of_pg && gc0 % 128 == 0 ? dz_of(pg) : -1;
+            if (b < 0) return false;
+            st.grad = Grad::FromDx;
+            st.conv = pg;
+            st.c0 = gc0;
+            st.dz = b;
+            local = {b};
+            return true;
+          }
+          if (source == "up") {
+            if (!from_up()) return false;
+            st.grad = Grad::FromUp;
+            return true;
+          }
+          if (sliced) return false;
+          if (source == "skip") {
+            if (!(pg >= 0 && skip_add(pg, st))) return false;
+            st.grad = Grad::FromSkip;
+            local = {st.dz, st.skip};
+            return true;
+          }
+          if (source == "dx2") {
+            if (!(dx_of_pg && conv_bwd_s2_alone_ok(g[size_t(pg)]))) return false;
+            st.grad = Grad::FromDx2;
+            st.conv = pg;
+            return true;
+          }
+          if (source == "dxt") {
+            if (!(dx_of_pg && tconv_bwd_ok(g[size_t(pg)]))) return false;
+            st.grad = Grad::FromDxT;
+            st.conv = pg;
+            return true;
+          }
+          if (source == "dx2_pair") {
+            if (!s2_dx_pair(pg, st)) return false;
+            st.grad = Grad::FromDx2;  // resnet's downsample block: conv1 + the 1x1 shortcut
+            return true;
+          }
+          if (source == "pool") {
+            if (!(pg >= 0 && from_pool())) return false;
+            st.grad = Grad::FromPool;
+            return true;
+          }
+          if (source == "add") return pg >= 0 && from_add();  // sets FromDx2 or FromOutside
+          TORCH_CHECK(false, "XDNA step planner: unknown gradient source ", source);
+        };
+        bool matched = false;
+        for (const auto& source : low->sources)
+          if ((matched = match(source))) break;
+        if (!matched && sliced) why = "act backward: a channel slice of another gradient";
+        const int s = why.empty() ? place(st, "bwd", grid_of(*gt), local, low->needs) : -1;
         if (!why.empty() || (s < 0 && sliced)) {
           // A slice is no outside gradient (an identity conv of whole rows).
           if (why.empty()) why = "act backward: gradient not ready";
@@ -11124,7 +11305,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           Stage o;
           o.kind = Kind::Epi;
           o.node = i;
-          if (place(o, "bwd", grid_of(*gt), {}, kEpilogue) < 0) why = "act backward: gradient not ready";
+          if (place(o, "bwd", grid_of(*gt), {}, low->needs) < 0) why = "act backward: gradient not ready";
         } else if (s < 0) {
           why = "act backward: gradient not ready";
         } else if (st.grad == Grad::FromSkip || st.grad == Grad::FromDx2 || st.grad == Grad::FromPool ||
@@ -11132,7 +11313,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           if (st.add >= 0) fused_adds.insert(st.add);
         }
       }
-    } else if (n.op == "aten::native_batch_norm_backward.") {
+    } else if (check == "batch_norm_backward") {
       st.kind = Kind::BnB;
       st.src = from(i, T(n, 0));
       const auto* z = T(n, 1);
@@ -11147,17 +11328,19 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                    d.node = i;
                    d.grad = Grad::FromEpi;
                    d.skip = st.src;
-                   const int ds = place(d, "bwd", grid_of(*z), {st.src}, kEpilogue);
+                   const int ds = place(d, "bwd", grid_of(*z), {st.src}, cat.stage_needs("epi"));
                    if (ds >= 0) st.src = ds;
                    return ds < 0;
                  }()) {
         why = "BN backward: its gradient's second reader in another submission";
-      } else if (int s = place(st, "bwd", grid_of(*z), {st.src}, kCoef); s < 0) {
+      } else if (int s = place(st, "bwd", grid_of(*z), {st.src}, low->needs); s < 0) {
         why = "BN backward: its gradient in another submission";
       } else {
         p.stages[size_t(st.src)].consumer = s;
       }
-    } else if (n.op == "aten::add.Tensor" || (n.op == "aten::add_.Tensor" && grid_ok(T(n, 0)))) {
+    } else if (check == "add" && n.op == "aten::add_.Tensor" && !grid_ok(T(n, 0))) {
+      why = no_engine(n);  // an in-place add of anything but a stage grid (BatchNorm's counter)
+    } else if (check == "add") {
       // Forward residual add (in place too: torchvision's out += identity,
       // a reader of its self then links to it in from()), or a backward
       // skip sum no act backward takes.
@@ -11165,7 +11348,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       sk.node = i;
       if (n.op == "aten::add.Tensor" && skip_add(i, sk) && !read_by_act_bwd(i)) {
         sk.kind = Kind::Sum;
-        if (place(sk, "bwd", grid_of(*T(n, 0)), {sk.dz, sk.skip}) < 0) why = "skip add: operands in another submission";
+        if (place(sk, "bwd", grid_of(*T(n, 0)), {sk.dz, sk.skip}, low->needs) < 0) {
+          why = "skip add: operands in another submission";
+        }
       } else if (n.op == "aten::add.Tensor" && skip_add(i, sk)) {
         why = "";  // the act backward that reads it takes it (FromSkip)
       } else {
@@ -11177,11 +11362,12 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         else if (!grid_ok(a) || !grid_ok(b) || a->sizes != b->sizes) why = "add: not two 64 / 128-ch (blocks) grids";
         else if ((st.src < 0 && st.src2 < 0) || kind_of(st.src) >= int(Kind::Epi) || kind_of(st.src2) >= int(Kind::Epi)) {
           why = "add: no NPU forward input";
-        } else if (place(st, "fwd", grid_of(*a), {}) < 0) {
+        } else if (place(st, "fwd", grid_of(*a), {}, low->needs) < 0) {
           why = "add: inputs not ready";
         }
       }
-    } else if (up_bwd_ok(n) && read_sliced(i) && [&] {
+    } else if (check == "upsample_backward") {
+      if (!(up_bwd_ok(n) && read_sliced(i) && [&] {
                  // Its input (a slice of) a conv backward's dX.
                  const auto* u = T(n, 0);
                  const int cv = producer_of(i, u);
@@ -11195,9 +11381,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                  st.conv = cv;
                  st.c0 = uc0;
                  st.dx_rows = kind_of(stage_of[size_t(cv)]) == int(Kind::Dx);
-                 return place(st, "bwd", grid_of(*n.out[0]), {}) >= 0;
-               }()) {
-    } else if (n.op == "aten::convolution_backward_overrideable.") {
+                 return place(st, "bwd", grid_of(*n.out[0]), {}, low->needs) >= 0;
+               }())) {
+        why = no_engine(n);
+      }
+    } else if (check == "convolution_backward") {
       // Fused ones get "dX in #k" below; the rest run per op (NPU or CPU).
       why = conv_bwd_ok(n) || conv_bwd_s2_ok(n) ? "conv backward: dX not part of a submission"
                                                  : "conv backward: outside the stage set";
@@ -11209,12 +11397,56 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         st.kind = Kind::Dx;
         st.conv = i;
         st.dz = b;
-        if (place(st, "bwd", grid_of(*T(n, 1)), {b}) >= 0) why = "";
+        if (place(st, "bwd", grid_of(*T(n, 1)), {b}, low->needs) >= 0) why = "";
+      }
+    } else if (check == "optimizer") {
+      // _fused_adam_ / _fused_adamw_: self, grads, exp_avgs, exp_avg_sqs,
+      // max_exp_avg_sqs, state_steps, lr, beta1, beta2, weight_decay, eps,
+      // amsgrad, maximize, grad_scale, found_inf.  One weight-update
+      // submission at this node: each engine parameter's dW (when a conv
+      // backward of this graph made its gradient), then the optimizer step.
+      // The other parameters take the host optimizer.
+      const bool plain = n.args.size() >= 15 && !num(n.args[11]) && !num(n.args[12]) &&
+                         n.args[13].kind == Value::None && n.args[14].kind == Value::None;
+      std::vector<int> dws;
+      int stepped = 0;
+      for (size_t k = 0; plain && k < n.args[0].list.size(); ++k) {
+        auto at = [&](size_t a) -> const Value& { return n.args[a].list[k]; };
+        if (n.args[1].list.size() <= k || n.args[2].list.size() <= k || n.args[3].list.size() <= k) break;
+        if (at(0).kind != Value::Tensor_ || at(1).kind != Value::Tensor_ || at(2).kind != Value::Tensor_ ||
+            at(3).kind != Value::Tensor_ || !optimizer_param_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
+          continue;
+        }
+        ++stepped;
+        auto f = fresh.find(at(1).t.sid);
+        const int c = producer_of(i, &at(1).t);
+        if (c >= 0 && f != fresh.end() && f->second == std::make_pair(c, 1) &&
+            g[size_t(c)].op == "aten::convolution_backward_overrideable.") {
+          dws.push_back(c);
+        }
+      }
+      if (!plain) why = "optimizer: amsgrad / maximize / grad scaling";
+      else if (!stepped) why = "optimizer: no parameter the engine steps";
+      else {
+        const int k = int(p.subs.size());
+        p.subs.push_back({"weight_update", "", low->executor, "", low->needs, i, {}});
+        for (int c : dws) {
+          Stage d;
+          d.kind = Kind::Dw;
+          d.node = c;
+          d.conv = c;
+          d.sub = k;
+          p.subs.back().stages.push_back(int(p.stages.size()));
+          p.stages.push_back(d);
+        }
+        st.kind = Kind::Opt;
+        st.sub = k;
+        p.subs.back().stages.push_back(int(p.stages.size()));
+        stage_of[size_t(i)] = int(p.stages.size());
+        p.stages.push_back(st);
       }
     } else {
-      auto dot = n.op.find("::");
-      why = "no engine (" + n.op.substr(dot == std::string::npos ? 0 : dot + 2) + ")";
-      if (!why.empty() && why[why.size() - 2] == '.') why.erase(why.size() - 2, 1);
+      why = no_engine(n);
     }
     if (stage_of[size_t(i)] < 0 && !why.empty()) p.placement[size_t(i)] = "host: " + why;
   }
@@ -11229,6 +11461,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
   // before the host sigmoid).
   for (size_t k = 0; k < p.subs.size(); ++k) {
     auto& sub = p.subs[k];
+    if (sub.executor == "weight_update") continue;
     bool engine = false, lone_ok = false;
     for (int s : sub.stages) {
       const auto& st = p.stages[size_t(s)];
@@ -11255,17 +11488,42 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     if (!p.subs[k].stages.empty()) run_order.push_back(k);
   std::stable_sort(run_order.begin(), run_order.end(),
                    [&](size_t a, size_t b) { return p.subs[a].start < p.subs[b].start; });
+  auto window = [&](size_t k) { return p.subs[k].executor != "weight_update"; };
   for (size_t i = 0; i < run_order.size();) {
     unsigned all = p.subs[run_order[i]].needs;
     size_t j = i + 1;
-    while (j < run_order.size() && !program_for(all | p.subs[run_order[j]].needs).empty()) all |= p.subs[run_order[j++]].needs;
+    while (window(run_order[i]) && j < run_order.size() && window(run_order[j]) &&
+           !program_for(all | p.subs[run_order[j]].needs).empty()) {
+      all |= p.subs[run_order[j++]].needs;
+    }
     for (size_t q = i; q < j; ++q) p.subs[run_order[q]].needs = all;
     i = j;
   }
-  for (auto& sub : p.subs) sub.program = program_for(sub.needs);
-  static const char* kinds[] = {"conv", "bn", "act", "add", "pool", "epi", "bnb", "sum", "dx", "up"};
+  for (auto& sub : p.subs)
+    if (sub.executor != "weight_update") sub.program = program_for(sub.needs);
+  // Why each program switch happens (plan rule: every boundary has a reason).
+  // The window family runs on its static FIFO profile, the weight-update
+  // program on the shared one: a data-path conflict until the window port
+  // (plan A1).  Between window programs: their fragments' code overflows.
+  // The wrap-around to the next step's first submission counts too.
+  for (size_t q = 0; q < run_order.size(); ++q) {
+    auto& cur = p.subs[run_order[q]];
+    const auto& prev = p.subs[run_order[(q + run_order.size() - 1) % run_order.size()]];
+    if (run_order.size() < 2 || prev.program == cur.program) continue;
+    cur.boundary = window(run_order[q]) != (prev.executor != "weight_update")
+                       ? "data path: window static FIFOs vs the shared weight-update profile"
+                       : "code memory: " + prev.program + " + " + cur.program + " exceeds " +
+                             std::to_string(kProgramBytes) + " B";
+  }
+  const auto& kinds = kKindNames;
   for (const auto& st : p.stages) {
     if (st.dropped) continue;
+    if (st.kind == Kind::Dw) {
+      auto& at = p.placement[size_t(st.node)];
+      if (auto per_op = at.find(" (dW per op)"); per_op != std::string::npos) at.erase(per_op);
+      at += std::string(at.empty() ? "" : "; ") + "dW in weight_update #" + std::to_string(st.sub);
+      continue;
+    }
     p.placement[size_t(st.node)] = p.subs[size_t(st.sub)].program + " #" + std::to_string(st.sub) +
                                    " " + kinds[int(st.kind)];
     if (st.kind == Kind::Up && !st.dx_rows) p.placement[size_t(st.conv)] = "dX in #" + std::to_string(st.sub) + " (dW per op)";
@@ -11542,7 +11800,8 @@ Graph graph_of(const pybind11::list& nodes) {
 // program, grid, start (record seq) and stages ("kind#seq").
 pybind11::dict describe(const Graph& g, const Plan& p) {
   namespace py = pybind11;
-  static const char* kinds[] = {"conv", "bn", "act", "add", "pool", "epi", "bnb", "sum"};
+  const auto& kinds = kKindNames;
+  static const char* grads[] = {"dx", "skip", "out", "dx2", "epi", "pool", "up", "slice", "dxt"};
   py::list placement, subs;
   for (size_t i = 0; i < g.size(); ++i) placement.append(py::make_tuple(g[i].seq, g[i].op, p.placement[i]));
   for (const auto& s : p.subs) {
@@ -11551,10 +11810,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     for (int k : s.stages) {
       const auto& x = p.stages[size_t(k)];
       std::string d = std::string(kinds[int(x.kind)]) + "#" + std::to_string(g[size_t(x.node)].seq);
-      if (x.kind == Kind::Epi) {
-        d += x.grad == Grad::FromDx ? "/dx" : x.grad == Grad::FromSkip ? "/skip" : x.grad == Grad::FromDx2 ? "/dx2"
-           : x.grad == Grad::FromPool ? "/pool" : x.grad == Grad::FromEpi ? "/epi" : "/out";
-      }
+      if (x.kind == Kind::Epi) d += std::string("/") + grads[int(x.grad)];
       st.append(d);
     }
     py::dict o;
@@ -11562,11 +11818,33 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     o["grid"] = s.grid;
     o["start"] = g[size_t(s.start)].seq;
     o["stages"] = st;
+    o["boundary"] = s.boundary;
     subs.append(o);
+  }
+  // Every field the executors read, for planner equivalence checks.
+  py::list stages;
+  auto seq = [&](int node) { return node < 0 ? int64_t(-1) : g[size_t(node)].seq; };
+  for (const auto& x : p.stages) {
+    if (x.dropped) continue;
+    py::dict d;
+    d["kind"] = kinds[int(x.kind)];
+    d["node"] = seq(x.node);
+    d["grad"] = x.kind == Kind::Epi ? grads[int(x.grad)] : "";
+    for (auto [name, v] : {std::pair{"conv", x.conv}, {"add", x.add}, {"conv2", x.conv2}, {"up", x.up}}) d[name] = seq(v);
+    for (auto [name, v] : {std::pair{"src", x.src}, {"src2", x.src2}, {"dz", x.dz}, {"skip", x.skip},
+                           {"consumer", x.consumer}, {"sub", x.sub}}) {
+      d[name] = v;
+    }
+    d["c0"] = x.c0;
+    d["dx_rows"] = x.dx_rows;
+    d["im2col"] = x.im2col;
+    d["tconv"] = x.tconv;
+    stages.append(d);
   }
   py::dict out;
   out["placement"] = placement;
   out["submissions"] = subs;
+  out["stages"] = stages;
   return out;
 }
 }  // namespace step_plan
@@ -14831,7 +15109,7 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
 }
 // "kind#seq ..." (lazy_chain_dry_run).
 std::string describe_submission(const Graph& g, const Plan& p, const Submission& sub) {
-  static const char* kinds[] = {"conv", "bn", "act", "add", "pool", "epi", "bnb", "sum", "dx", "up"};
+  const auto& kinds = kKindNames;
   std::string o;
   for (int k : sub.stages) {
     const auto& st = p.stages[size_t(k)];
@@ -14993,7 +15271,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       if (lazy_debug()) {
         std::fprintf(stderr, "lazy plan: %s %s\n", sub.program.c_str(), step_plan::describe_submission(g, plan, sub).c_str());
       }
-      if (plan.stages[size_t(sub.stages[0])].kind < step_plan::Kind::Epi) {
+      // The weight-update submission runs inside its optimizer node
+      // (adam_engine::run_fused: every planned dW, then the step).
+      if (sub.executor == "weight_update") continue;
+      if (sub.executor == "fwd") {
         auto c = step_plan::forward_chain(plan, sub);
         chains.emplace(size_t(sub.start), std::move(c));
       } else {
@@ -16682,6 +16963,39 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return out;
   });
   // Plan step 4: the step planner over captured nodes (tests, no NPU needed).
+  m.def("set_planner_catalogue", [](const pybind11::dict& d) {
+    namespace py = pybind11;
+    TORCH_CHECK(d["schema"].cast<int>() == 1, "XDNA planner catalogue: unknown schema");
+    step_plan::Catalogue c;
+    for (const auto& e : d["lowerings"]) {
+      step_plan::Lowering l;
+      l.name = e["name"].cast<std::string>();
+      l.check = e["check"].cast<std::string>();
+      l.executor = e["executor"].cast<std::string>();
+      TORCH_CHECK(step_plan::kChecks.count(l.check), "XDNA planner catalogue: ", l.name, ": unknown check ", l.check);
+      TORCH_CHECK(l.executor == "fwd" || l.executor == "bwd" || l.executor == "weight_update",
+                  "XDNA planner catalogue: ", l.name, ": executor");
+      for (const auto& s : e["stages"]) l.stages.push_back(s.cast<std::string>());
+      for (const auto& f : e["needs"]) l.needs |= step_plan::fragment_bit(f.cast<std::string>());
+      if (e.contains("gradient_sources")) {
+        for (const auto& s : e["gradient_sources"]) {
+          l.sources.push_back(s.cast<std::string>());
+          TORCH_CHECK(step_plan::kGradientSources.count(l.sources.back()), "XDNA planner catalogue: ", l.name,
+                      ": unknown gradient source ", l.sources.back());
+        }
+      }
+      const size_t k = c.lowerings.size();
+      for (const auto& op : e["ops"]) {
+        TORCH_CHECK(c.by_op.emplace(op.cast<std::string>(), k).second, "XDNA planner catalogue: two lowerings of ",
+                    op.cast<std::string>());
+      }
+      c.lowerings.push_back(std::move(l));
+    }
+    for (const auto& op : d["in_place_outputs"]) c.in_place.insert(op.cast<std::string>());
+    step_plan::catalogue() = std::move(c);
+  }, "The step planner's engine catalogue (xdna_train.planner_catalogue)");
+  m.def("set_program_code", [](const std::map<std::string, int64_t>& code) { step_plan::program_code() = code; },
+        "Linked code bytes per conv-family program (build resource reports), for the step planner");
   m.def("plan_step_graph", [](const pybind11::list& nodes) {
     auto g = step_plan::graph_of(nodes);
     return step_plan::describe(g, step_plan::plan_step(g));

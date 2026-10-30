@@ -69,10 +69,17 @@ subs = plan["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
 fwd = ["conv"] + ["conv", "bn", "act", "conv", "bn", "add", "act"] * 2
 bwd = ["epi", "bnb", "epi", "bnb", "epi", "bnb", "epi", "bnb", "sum"]
-check("one forward submission", [s["program"] for s in subs] == ["stats+coef", "coef+epilogue"] and kinds[0] == fwd, str(kinds[:1]))
+check("one forward submission", [s["program"] for s in subs] == ["stats+coef", "coef+epilogue", "weight_update"] and
+      kinds[0] == fwd, str(kinds[:1]))
 check("one backward submission", len(kinds) > 1 and kinds[1] == bwd, str(kinds[1:]))
 grads = [s.split("/")[-1] for s in subs[1]["stages"] if s.startswith("epi")] if len(subs) > 1 else []
 check("backward gradient sources", grads == ["out", "dx", "skip", "dx"], str(grads))
+# dW and the optimizer step of every engine parameter (all five 128 x 128
+# 3x3 weights) in one weight-update submission at the optimizer node; each
+# program switch states why (data path: the window family's static FIFOs).
+check("one weight-update submission", len(kinds) > 2 and kinds[2] == ["dw"] * 5 + ["opt"], str(kinds[2:]))
+check("program switches give their reason",
+      [s["boundary"].split(":")[0] for s in subs] == ["data path", "code memory", "data path"], str(subs))
 host = {op for _, op, where in plan["placement"] if where.startswith("host")}
 allowed = {"aten::add_.Tensor", "aten::_fused_adam_.", "aten::mean.", "aten::pow.Tensor_Scalar_out",
            "aten::mul.out", "aten::div.out", "aten::fill_.Scalar", "aten::_copy_from.", "aten::expand.",
@@ -101,7 +108,9 @@ with xdna_train.lazy_graph_capture() as nodes:
 subs = _C.plan_step_graph(nodes)["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
 check("mixed widths: one forward submission", kinds[:1] == [["conv"] + fwd[1:8] + ["conv"] + fwd[1:8]], str(kinds[:1]))
-check("mixed widths: one backward submission", kinds[1:] == [["epi", "bnb", "epi", "bnb", "sum"] * 2], str(kinds[1:]))
+check("mixed widths: one backward submission", kinds[1:2] == [["epi", "bnb", "epi", "bnb", "sum"] * 2], str(kinds[1:2]))
+# Only the 128-channel block's two weights are engine parameters.
+check("mixed widths: their dW and the step", kinds[2:] == [["dw", "dw", "opt"]], str(kinds[2:]))
 
 # A stride-2 transition: its forward runs in the half grid's submission (the
 # phase run reads its input), its dX in the full grid's backward submission
@@ -151,7 +160,7 @@ with xdna_train.lazy_graph_capture() as nodes:
 subs = _C.plan_step_graph(nodes)["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
 check("256 channels: one forward, one backward submission",
-      kinds == [["conv"] + fwd[1:8], ["epi", "bnb", "epi", "bnb", "sum"]], str(kinds))
+      kinds == [["conv"] + fwd[1:8], ["epi", "bnb", "epi", "bnb", "sum"], ["dw"] * 3 + ["opt"]], str(kinds))
 
 # Without BatchNorm a forward submission needs no stats / coef fragment: it
 # runs on the base program, the per-op convs' own (no program switch).

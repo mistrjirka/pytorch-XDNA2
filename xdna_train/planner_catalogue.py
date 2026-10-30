@@ -1,0 +1,90 @@
+"""The step planner's engine catalogue: which graph ops each engine stage
+lowers, and the code fragments a stage adds to its program.
+
+The planner core (torch_xdna_device.cpp step_plan) is generic over these
+entries: it dispatches each graph node to the lowering of its op, places the
+stage into a submission, and picks the program from the union of fragments.
+Constraints that are not plain data (shape rules, the gradient producers an
+attached epilogue can follow) are named checks implemented once in C++
+beside the loader; an entry references them by name, and the loader rejects
+an unknown name. Adding an op with an existing stage kind is a data change
+here; a new stage kind or check is engine work in C++.
+
+Engine and fragment names follow the compiler side (`_designs/engine_catalogue.py`,
+`_designs/window_program.py`); a test keeps them in step. This module is not
+a compiler input, so changing it does not invalidate built programs.
+"""
+from __future__ import annotations
+
+import json
+
+# Program fragments of the window (conv) family, in program-name order.
+FRAGMENTS = ("stats", "coef", "epilogue", "phase", "pool", "max")
+
+# One entry per lowering. stages: the stage kinds its check may make (the C++
+# executors run them);
+# executor: what runs it ("fwd" or "bwd": the chain executors, "weight_update":
+# the optimizer node itself); needs: fragments
+# the stage always adds; check: the named C++ rule that accepts the node and
+# fills the stage (its own reasons when it does not).
+LOWERINGS = (
+    {"name": "convolution", "ops": ("aten::convolution_overrideable.",), "stages": ("conv",), "executor": "fwd",
+     "needs": (), "check": "convolution"},
+    # The max mode needs the max fragment; the 2x2 pool run does not (the
+    # check reports which).
+    {"name": "max_pool", "ops": ("aten::max_pool2d_with_indices.",), "stages": ("pool",), "executor": "fwd",
+     "needs": (), "check": "max_pool"},
+    {"name": "batch_norm", "ops": ("aten::native_batch_norm.",), "stages": ("bn",), "executor": "fwd",
+     "needs": ("stats", "coef"), "check": "batch_norm"},
+    {"name": "activation", "ops": ("aten::leaky_relu.", "aten::relu.", "aten::leaky_relu_.", "aten::relu_."),
+     "stages": ("act",), "executor": "fwd", "needs": (), "check": "activation"},
+    # An activation backward is an epilogue of the stage that made its
+    # gradient. gradient_sources: the producers it can follow, tried in
+    # order (first match wins); "outside" (an identity pass) is the fallback.
+    {"name": "activation_backward", "ops": ("aten::leaky_relu_backward.", "aten::threshold_backward."),
+     "stages": ("epi",), "executor": "bwd", "needs": ("epilogue",), "check": "activation_backward",
+     "gradient_sources": ("slice", "dx", "up", "skip", "dx2", "dxt", "dx2_pair", "pool", "add")},
+    # A second BatchNorm backward of one gradient adds an identity pass with
+    # the epilogue (an "epi" stage) before its own stage.
+    {"name": "batch_norm_backward", "ops": ("aten::native_batch_norm_backward.",), "stages": ("bnb", "epi"), "executor": "bwd",
+     "needs": ("coef",), "check": "batch_norm_backward"},
+    # A forward residual add, or a backward skip sum no activation backward takes.
+    {"name": "add", "ops": ("aten::add.Tensor", "aten::add_.Tensor"), "stages": ("add", "sum"), "executor": "fwd",
+     "needs": (), "check": "add"},
+    # Upsample and conv backward stages only when a cat's backward reads
+    # their result as channel slices; otherwise an attached epilogue takes them.
+    {"name": "upsample_backward", "ops": ("aten::upsample_nearest2d_backward.",), "stages": ("up",), "executor": "bwd",
+     "needs": (), "check": "upsample_backward"},
+    {"name": "convolution_backward", "ops": ("aten::convolution_backward_overrideable.",), "stages": ("dx",),
+     "executor": "bwd", "needs": (), "check": "convolution_backward"},
+    # The optimizer step of the parameters the engine steps, with the dW of
+    # each one a conv backward of the step made: one weight-update
+    # submission after every dX (the weight_update program: dW, Adam, packs).
+    {"name": "optimizer", "ops": ("aten::_fused_adam_.", "aten::_fused_adamw_."), "stages": ("opt", "dw"),
+     "executor": "weight_update", "needs": (), "check": "optimizer"},
+)
+
+STAGE_KINDS = ("conv", "bn", "act", "add", "pool", "epi", "bnb", "sum", "dx", "up", "dw", "opt")
+EXECUTORS = ("fwd", "bwd", "weight_update")
+
+# In-place ops whose written self a later reader takes as the stage's output.
+IN_PLACE_OUTPUTS = ("aten::relu_.", "aten::leaky_relu_.", "aten::add_.Tensor")
+
+
+def catalogue() -> dict:
+    ops = [op for entry in LOWERINGS for op in entry["ops"]]
+    if len(ops) != len(set(ops)):
+        raise ValueError("an op has two lowerings")
+    for entry in LOWERINGS:
+        if entry["executor"] not in EXECUTORS:
+            raise ValueError(f"{entry['name']}: unknown executor {entry['executor']}")
+        if unknown_kinds := set(entry["stages"]) - set(STAGE_KINDS):
+            raise ValueError(f"{entry['name']}: unknown stage kinds {sorted(unknown_kinds)}")
+        if unknown := set(entry["needs"]) - set(FRAGMENTS):
+            raise ValueError(f"{entry['name']}: unknown fragments {sorted(unknown)}")
+    return {"schema": 1, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
+            "in_place_outputs": list(IN_PLACE_OUTPUTS)}
+
+
+def catalogue_json() -> str:
+    return json.dumps(catalogue())

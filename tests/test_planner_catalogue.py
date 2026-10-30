@@ -1,0 +1,47 @@
+"""The planner catalogue must name only fragments and stage kinds the
+compiler side and the C++ planner implement."""
+from pathlib import Path
+import re
+import sys
+import unittest
+import unittest.mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train/_designs"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from xdna_train import planner_catalogue as pc
+import window_program
+
+
+class PlannerCatalogueTest(unittest.TestCase):
+    def test_fragments_match_the_compiled_programs(self):
+        self.assertEqual(pc.FRAGMENTS, window_program.FRAGMENTS)
+
+    def test_every_check_and_source_is_one_the_planner_dispatches(self):
+        # The loader rejects names outside kChecks / kGradientSources; each of
+        # those must have its dispatch branch, so no listed name is dead.
+        native = (Path(__file__).resolve().parents[1] / "xdna_train/_native/torch_xdna_device.cpp").read_text()
+        listed = {name: set(re.findall(r'"(\w+)"', re.search(name + r" = \{(.*?)\};", native, re.S)[1]))
+                  for name in ("kChecks", "kGradientSources")}
+        for entry in pc.LOWERINGS:
+            self.assertIn(entry["check"], listed["kChecks"])
+            self.assertLessEqual(set(entry.get("gradient_sources", ())), listed["kGradientSources"])
+        for check in listed["kChecks"]:
+            self.assertIn(f'check == "{check}"', native)
+        for source in listed["kGradientSources"]:
+            self.assertIn(f'source == "{source}"', native)
+
+    def test_an_op_with_two_lowerings_is_rejected(self):
+        twice = (*pc.LOWERINGS, dict(pc.LOWERINGS[0], name="again"))
+        with unittest.mock.patch.object(pc, "LOWERINGS", twice), self.assertRaisesRegex(ValueError, "two lowerings"):
+            pc.catalogue()
+
+    def test_unknown_fragment_or_stage_kind_is_rejected(self):
+        for field, value, reason in (("needs", ("missing",), "fragments"), ("stages", ("missing",), "stage kinds")):
+            bad = (dict(pc.LOWERINGS[0], **{field: value}), *pc.LOWERINGS[1:])
+            with self.subTest(field=field), unittest.mock.patch.object(pc, "LOWERINGS", bad), \
+                    self.assertRaisesRegex(ValueError, reason):
+                pc.catalogue()
+
+
+if __name__ == "__main__":
+    unittest.main()

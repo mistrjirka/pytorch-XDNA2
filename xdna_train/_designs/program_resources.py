@@ -1,9 +1,11 @@
-"""Read linked code usage before publishing a program binary.
+"""Read linked code, stack and data placement before publishing a program.
 
-ELF data sections do not describe FIFO storage or stack reservations. This
-report verifies code placement only, not full data-path compatibility. Retain
-compiler input hashes so a later resource planner can consume verified builds
-without treating additive kernel estimates as exact linked sizes.
+ELF data sections do not describe buffer storage or stack reservations: those
+come from the core linker scripts. The worst-case stack comes from the linked
+code's call graph (frame sizes from the `paddxm [sp]` prologues), because the
+linked ELF keeps a `.stack_sizes` entry only for `_main_init`. The report is
+the resource planner's input; data-path (DMA, route) compatibility is
+checked by the program builders, not here.
 """
 from dataclasses import asdict, dataclass
 import hashlib
@@ -30,6 +32,143 @@ class CoreResources:
     elf_sha256: str
     sections: tuple[AllocatedSection, ...]
     symbols: tuple[str, ...]
+    stack: "StackUse"
+    data: "DataPlacement"
+
+
+@dataclass(frozen=True)
+class StackUse:
+    reserved: int
+    worst_case: int
+    deepest_path: tuple[str, ...]
+    frames: dict
+
+
+@dataclass(frozen=True)
+class DataPlacement:
+    """Own-tile data memory (local addresses 0..64 KB): named regions and the
+    highest byte any of them reaches."""
+    regions: dict
+    end: int
+
+
+_OWN_DATA = 0x70000
+_DATA_BYTES = 0x10000
+_FUNCTION = re.compile(r"^([0-9a-f]+) <([^>]+)>:$")
+_INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(.*)$")
+_FRAME = re.compile(r"paddxm\s+\[sp\],\s*#(-?0x[0-9a-f]+|-?\d+)")
+_CALL = re.compile(r"\bjl\s+(#0x[0-9a-f]+|\S+)")
+_JUMP = re.compile(r"\bj\s+#(0x[0-9a-f]+)")
+
+
+def stack_use(disassembly, reserved):
+    """Worst-case stack depth over the call graph from `__start`.
+
+    Raises on what static analysis cannot bound: an indirect call, recursion,
+    or a stack-pointer change other than an immediate `paddxm`. Local labels
+    (`.LBB...`) belong to the function before them.
+    """
+    starts, frames, calls = [], {}, {}
+    current = None
+    for line in disassembly.splitlines():
+        if m := _FUNCTION.match(line):
+            if not m[2].startswith("."):
+                current = m[2]
+                starts.append((int(m[1], 16), current))
+                frames.setdefault(current, 0)
+                calls.setdefault(current, set())
+            continue
+        m = _INSTRUCTION.match(line)
+        if m is None or current is None:
+            continue
+        text = m[2]
+        for frame in _FRAME.finditer(text):
+            size = int(frame[1], 0)
+            frames[current] = max(frames[current], size)
+        # Only writes to sp matter (reading it for a local's address does not).
+        for write in re.finditer(r"\b(\w+)\s+\[?sp\]?\s*,", text):
+            if not (write[1] == "paddxm" and _FRAME.search(text)) and not (current == "__start" and write[1] == "movxm"):
+                raise ValueError(f"{current}: unbounded stack-pointer change: {text.strip()}")
+        for call in _CALL.finditer(text):
+            if not call[1].startswith("#"):
+                raise ValueError(f"{current}: indirect call {text.strip()}")
+            calls[current].add(int(call[1][1:], 16))
+        for jump in _JUMP.finditer(text):
+            calls[current].add(("tail", int(jump[1], 16)))
+    starts.sort()
+    if not starts:
+        raise ValueError("no functions in the disassembly")
+
+    def owner(address):
+        name = None
+        for start, function in starts:
+            if start > address:
+                break
+            name = function
+        return name
+
+    edges = {}
+    for function, targets in calls.items():
+        resolved = set()
+        for target in targets:
+            tail = isinstance(target, tuple)
+            address = target[1] if tail else target
+            callee = owner(address)
+            if callee is None:
+                raise ValueError(f"{function}: call outside the code")
+            if tail and callee == function:
+                continue  # a branch inside the function
+            if any(start == address for start, _ in starts) or not tail:
+                resolved.add(callee)
+        edges[function] = resolved
+
+    def deepest(function, path):
+        if function in path:
+            raise ValueError("recursive calls: " + " -> ".join((*path, function)))
+        best = (0, ())
+        for callee in edges.get(function, ()):
+            best = max(best, deepest(callee, (*path, function)))
+        return frames[function] + best[0], (function, *best[1])
+
+    entry = "__start" if "__start" in frames else starts[0][1]
+    worst, chain = deepest(entry, ())
+    if worst > reserved:
+        raise ValueError(f"worst-case stack {worst} B exceeds the {reserved} B reservation: " + " -> ".join(chain))
+    return StackUse(reserved, worst, chain, {f: s for f, s in frames.items() if s})
+
+
+def data_placement(script, data_sections):
+    """Own-tile regions from a core linker script, plus the linked data
+    sections. Raises on overlap or overflow of the 64 KB data memory."""
+    regions, cursor, pending = {}, None, None
+    # The placement statements follow the SECTIONS block: one per line.
+    statements = (s.strip().splitlines()[-1].strip() for s in re.sub(r"/\*.*?\*/", "", script).split(";") if s.strip())
+    for statement in statements:
+        if m := re.fullmatch(r"\.\s*=\s*(0x[0-9A-Fa-f]+|\d+)", statement):
+            cursor, pending = int(m[1], 0), None
+        elif m := re.fullmatch(r"([A-Za-z_][\w]*)\s*=\s*\.", statement):
+            pending = m[1]
+        elif m := re.fullmatch(r"\.\s*\+=\s*(0x[0-9A-Fa-f]+|\d+)", statement):
+            size = int(m[1], 0)
+            if cursor is not None and _OWN_DATA <= cursor < _OWN_DATA + _DATA_BYTES:
+                name = "stack" if pending == "_sp_start_value_DM_stack" else pending or f"anonymous_{cursor:x}"
+                regions[name] = (cursor - _OWN_DATA, size)
+            if cursor is not None:
+                cursor += size
+            pending = None
+    for section in data_sections:
+        if _OWN_DATA <= section.address < _OWN_DATA + _DATA_BYTES:
+            regions[section.name] = (section.address - _OWN_DATA, section.size)
+    ordered = sorted(regions.items(), key=lambda item: item[1][0])
+    for (left, (la, ls)), (right, (ra, _)) in zip(ordered, ordered[1:]):
+        if la + ls > ra:
+            raise ValueError(f"data regions overlap: {left} and {right}")
+    end = max((a + s for a, s in regions.values()), default=0)
+    if end > _DATA_BYTES:
+        raise ValueError(f"data placement ends at {end} B, past the {_DATA_BYTES} B data memory")
+    if "stack" not in regions:
+        raise ValueError("linker script has no stack reservation")
+    return DataPlacement({name: list(region) for name, region in ordered}, end)
 
 
 def parse_allocated_sections(report):
@@ -60,7 +199,7 @@ def parse_allocated_sections(report):
         raise ValueError("unrecognised llvm-readelf section report") from error
 
 
-def collect_code_resources(project, readelf, code_limit=16384):
+def collect_code_resources(project, readelf, code_limit=16384, objdump=None):
     project = Path(project)
     elfs = sorted(project.glob("main_core_*_*.elf"))
     if not elfs:
@@ -88,9 +227,15 @@ def collect_code_resources(project, readelf, code_limit=16384):
         if not all(isinstance(name, str) for name in symbols):
             raise ValueError("invalid ELF symbol name")
         code = [s for s in sections if s.executable]
+        script = elf.with_suffix(".ld.script").read_text()
+        data = data_placement(script, [s for s in sections if not s.executable])
+        objdump = objdump or Path(readelf).with_name("llvm-objdump")
+        listing = subprocess.run([str(objdump), "-d", "--no-show-raw-insn", str(elf)], check=True,
+                                 capture_output=True, text=True, timeout=60).stdout
+        stack = stack_use(listing, data.regions["stack"][1])
         cores.append(CoreResources(int(tile[1]), int(tile[2]), sum(s.size for s in code),
                                    max(s.address + s.size for s in code), hashlib.sha256(elf.read_bytes()).hexdigest(),
-                                   sections, symbols))
+                                   sections, symbols, stack, data))
     # Gaps and section placement matter too: summing .text alone can undercount
     # code memory when the linker introduces another executable section.
     overflow = [f"({c.column},{c.row}): {c.code_end}" for c in cores if c.code_end > code_limit]
@@ -100,8 +245,8 @@ def collect_code_resources(project, readelf, code_limit=16384):
     for source in sorted([project / "aie.mlir", *project.glob("*.cc"), *project.glob("*.o")]):
         inputs.update(source.name.encode() + b"\0" + source.read_bytes())
     version = subprocess.run([str(readelf), "--version"], check=True, capture_output=True, text=True, timeout=10)
-    return {"schema": 1, "target": "npu2", "code_limit": code_limit, "code_verified": True,
-            "data_path_verified": False, "link_inputs_sha256": inputs.hexdigest(), "readelf_version": version.stdout.strip(),
+    return {"schema": 2, "target": "npu2", "code_limit": code_limit, "code_verified": True,
+            "stack_verified": True, "data_placement_verified": True, "data_path_verified": False, "link_inputs_sha256": inputs.hexdigest(), "readelf_version": version.stdout.strip(),
             "cores": [asdict(core) for core in cores]}
 
 

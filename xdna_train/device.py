@@ -155,7 +155,7 @@ def _iron_python() -> str:
     return ""
 
 
-def _configure_iron_family(name: str, configure, min_macs: int, *, program: str = "", stage: str = "") -> None:
+def _configure_iron_family(name: str, configure, min_macs: int, *, program: str = "", stage: str = "") -> Path | None:
     """Configure an on-demand IRON family and hash all its source dependencies.
 
     `program`: the design whose shared program the family's streams run on
@@ -169,7 +169,7 @@ def _configure_iron_family(name: str, configure, min_macs: int, *, program: str 
     design = program or name
     sources = design_sources(designs, design)
     if not all(p.is_file() for p in sources):
-        return
+        return None
     h = hashlib.sha256()
     for p in sources:
         h.update(p.read_bytes())
@@ -199,7 +199,7 @@ def _configure_iron_family(name: str, configure, min_macs: int, *, program: str 
             command = ["nice", "-n", "10", str(Path(python).expanduser()), str(sources[0])]
         build_cmd = shlex.join(command)
     if not build_cmd and not (cache / f"{design}.xclbin").is_file():
-        return
+        return None
     shared = {"program": f"{design}.xclbin", "prefix": stage} if program else {}
     configure(
         str(cache),
@@ -208,6 +208,26 @@ def _configure_iron_family(name: str, configure, min_macs: int, *, program: str 
         os.environ.get("XDNA_CONV3X3W_SYNC_BUILD", "0") == "1",
         **shared,
     )
+    return cache
+
+
+def _program_code(cache: Path, family: str) -> dict[str, int]:
+    """Linked code bytes per program of a family (its largest core), from the
+    resource reports its builds wrote. Reports without stack and data
+    placement (schema < 2) come from older builds and are not trusted."""
+    code = {}
+    for report in cache.glob(f"{family}*.resources.json"):
+        stem = report.name[: -len(".resources.json")]
+        name = "base" if stem == family else stem.removeprefix(f"{family}-")
+        if name.startswith("engines-"):
+            continue  # selected-engine images are not compatibility programs
+        try:
+            data = json.loads(report.read_text())
+            if data.get("schema", 0) >= 2:
+                code[name] = max(core["code_end"] for core in data["cores"])
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise RuntimeError(f"{report}: unreadable resource report") from error
+    return code
 
 
 def _load_native():
@@ -282,8 +302,13 @@ def register_xdna_device() -> None:
     # top of that floor, plan() runs a padded-work cost model (RGB input convs
     # stay on the CPU).  XDNA_CONV3X3W_FORCE=1 bypasses the model; see
     # XDNA_CONV3X3W_{NPU_OVERHEAD_MS,NPU_GMACS,HOST_GBS,CPU_GMACS}.
+    # Before any family: the step planner dispatches every flush through it.
+    from .planner_catalogue import catalogue
+    _C.set_planner_catalogue(catalogue())
     if os.environ.get("XDNA_CONV3X3W", "1") == "1":
-        _configure_iron_family("conv3x3w", _C.configure_conv3x3w, 20_000_000)
+        conv_cache = _configure_iron_family("conv3x3w", _C.configure_conv3x3w, 20_000_000)
+        if conv_cache is not None:
+            _C.set_program_code(_program_code(conv_cache, "conv3x3w"))
         # Its weight gradient (BFP16 operands, fp32 sums), deferred to the
         # optimizer.  Smaller dWs stay on the CPU, where they overlap the NPU dX
         # chain for free; XDNA_CONV3X3W_DW=0 keeps every dW on the CPU.  The NPU
