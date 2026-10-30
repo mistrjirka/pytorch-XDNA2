@@ -17,10 +17,10 @@ from dw_engine import declare_dw_kernels, emit_dw
 from adam_engine import declare_adam_kernels, emit_adam, emit_pack
 from adam import default_aie_kernels, pack_rows, state_chunks
 from program_resources import write_code_resources
-from aie.dialects.aie import (AIEDevice, DMAChannelDir, EndOp, LockAction, WireBundle, buffer,
-                              core, device, dma_bd, flow, lock, next_bd, tile, use_lock)
-from aie.dialects.aiex import (bds, dma_await_task, dma_configure_task, dma_free_task, dma_start_task,
-                               npu_write32, runtime_sequence, v8bfp16ebs8)
+from dma_program import DmaFrame, DmaLocks, ProgramDma
+from aie.dialects.aie import (AIEDevice, DMAChannelDir, LockAction, WireBundle, buffer,
+                              core, device, flow, lock, tile, use_lock)
+from aie.dialects.aiex import npu_write32, runtime_sequence, v8bfp16ebs8
 from aie.extras.context import mlir_mod_ctx
 from aie.iron.controlflow import range_
 from aie.utils.compile.utils import compile_external_kernel, compile_mlir_module
@@ -48,25 +48,16 @@ for kind, base in (('fwd', F_BASE), ('dx', D_BASE)):
                    for b, addr in g['rows'] if b is not None]
 
 
-def task(tile_op, direction, channel, frames, repeat=0, token=False):
-    result = dma_configure_task(tile_op, direction, channel, issue_token=token, repeat_count=repeat)
-    with bds(result) as blocks:
-        for i, (data, offset, count, locks, dims) in enumerate(frames):
-            with blocks[i]:
-                if locks:
-                    use_lock(locks[0], LockAction.AcquireGreaterEqual, value=1)
-                dma_bd(data, offset=offset, len=count, dimensions=dims)
-                if locks:
-                    use_lock(locks[1], LockAction.Release, value=1)
-                if i + 1 < len(frames):
-                    next_bd(blocks[i + 1])
-                else:
-                    EndOp()
-    return result
+dma = ProgramDma()
+
+
+def task(tile, direction, channel, frames, repeat=0, token=False):
+    return dma.configure(tile, direction, channel, frames, repeat_count=repeat, issue_token=token)
 
 
 def f(data, count, offset=0, locks=None, dims=None):
-    return (data, offset, count, locks, dims)
+    return DmaFrame(data, count, offset, locks=DmaLocks(*locks) if locks else None,
+                    dimensions=tuple(dims) if dims else None)
 
 
 def rings(ct, direction, arena, placement, count, locks):
@@ -145,30 +136,27 @@ with mlir_mod_ctx() as ctx:
             si = task(sh, DMAChannelDir.MM2S, 0, [f(x, 8448)])
             sy = task(sh, DMAChannelDir.MM2S, 1, [f(y, 4096)])
             so = task(sh, DMAChannelDir.S2MM, 0, [f(state, 4096, chunk * 10240) for chunk in (0, 1, 8, 9, 16, 17)], token=True)
-            dma_start_task(co, so, ci, di, si, sy)
-            dma_await_task(so)
-            dma_free_task(co, so, ci, di, si, sy)
+            dma.start(co, so, ci, di, si, sy)
+            dma.retire_drained((co, so, ci, di, si, sy), (so,))
             # The old output is fully drained before its free count changes.
             npu_write32(address=0x21F040, value=2)
             ci = rings(ct, DMAChannelDir.S2MM, arena, ap.frame('in'), CHUNKS + 1, (ie, iff))
             co = rings(ct, DMAChannelDir.MM2S, arena, ap.frame('out'), CHUNKS, (of, oe))
             si = task(sh, DMAChannelDir.MM2S, 0, [f(work, 10240), f(state, STATE_BYTES)])
             so = task(sh, DMAChannelDir.S2MM, 0, [f(state, CHUNKS * 6144, 4096, dims=[(CHUNKS, 10240), (3, 2048), (2048, 1)])], token=True)
-            dma_start_task(*co, so, *ci, si)
-            dma_await_task(so)
-            dma_free_task(*co, so, *ci, si)
+            dma.start(*co, so, *ci, si)
+            dma.retire_drained((*co, so, *ci, si), (so,))
             for kind in ('fwd', 'dx'):
                 count = len(units[kind])
                 ci = rings(ct, DMAChannelDir.S2MM, arena, ap.frame('in'), count, (ie, iff))
                 co = rings(ct, DMAChannelDir.MM2S, arena, ap.frame('out'), count, (of, oe))
-                dma_start_task(*co, *ci)
-                for src, dst in units[kind]:
+                dma.start(*co, *ci)
+                for index, (src, dst) in enumerate(units[kind]):
                     si = task(sh, DMAChannelDir.MM2S, 0, [f(state, 10240, src, dims=[(5, 10240), (2048, 1)])])
                     so = task(sh, DMAChannelDir.S2MM, 0, [f(work, 4608, dst), f(work, 1536, 10240)], token=True)
-                    dma_start_task(so, si)
-                    dma_await_task(so)
-                    dma_free_task(so, si)
-                dma_free_task(*co, *ci)
+                    dma.start(so, si)
+                    retired = (so, si) + (tuple(co + ci) if index + 1 == count else ())
+                    dma.retire_drained(retired, (so,))
     ctx.module.operation.verify()
     (out / 'generated.mlir').write_text(str(ctx.module))
     for kernel in kernels:

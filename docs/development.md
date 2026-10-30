@@ -146,6 +146,33 @@ storage. `StorageOverflow` is a partition result, not a reason to omit an engine
 These are storage proposals. Linked globals, actual stack use, routes, channels,
 descriptors and queues still need their own checks.
 
+`dma_resources.py` owns XDNA2 descriptors per tile and limits live queues to
+four tasks per channel/direction. Memtile even channels use IDs 0..23 and odd
+channels use 24..47. Opposite directions share those descriptor banks, but not
+their queues. Failed reservations and starts do not consume partial capacity.
+
+`dma_program.py` emits finite runtime tasks from these reservations. It preserves
+all six memtile descriptor-ID bits and the repeat count, working around the
+pinned compiler's incorrect bank allocation and four-bit queue-ID mask. Transfer
+length is measured in buffer elements and excludes the fourth, iteration
+dimension. The pinned dimension builder requires a list of dimension tuples at
+the compiler boundary.
+
+Use one allocator for every descriptor in a program. Do not mix it with an
+independently allocated static FIFO graph. `retire_drained` waits before freeing
+and reusing reservations. Its caller must supply terminal shim output drains
+that cover every retired task. Ownership checks do not prove that dependency
+closure. Internal completion tokens need controller setup and are not supported
+yet. These helpers do not choose routes or program boundaries.
+
+`tests/build_dma_program_hw.py` and `tests/run_dma_program_hw.py` check the
+full-array routing path with this same allocator: two-input broadcast on 24
+cores, per-core split on 32 cores, and a three-frame DMA-only copy. The test
+reserves low odd-bank IDs so actual transfers exercise IDs above 31. It also
+checks repeated memtile tasks and a four-dimensional shim output. The arithmetic
+here is a routing check, not full-array dW/Adam. The real numerical test below
+also uses the shared allocator.
+
 `arena_port.py` binds the existing kernels' acquire/release interface to typed
 views over that arena. Pass low-level AIE buffer and lock handles. Views change
 shape and element type without a copy. Use the low-level `memref.ViewOp` for byte
