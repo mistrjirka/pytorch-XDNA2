@@ -1,6 +1,5 @@
 """Guard compiler cache invalidation without importing PyTorch or IRON."""
 import ast
-import hashlib
 from pathlib import Path
 import unittest
 
@@ -8,13 +7,6 @@ from xdna_tools.design_sources import design_sources
 
 
 DESIGNS = Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"
-
-
-def fingerprint(sources):
-    h = hashlib.sha256()
-    for source in sources:
-        h.update(source.read_bytes())
-    return h.hexdigest()
 
 
 class DesignSourcesTest(unittest.TestCase):
@@ -39,11 +31,6 @@ class DesignSourcesTest(unittest.TestCase):
                         local = DESIGNS / (module.replace(".", "/") + ".py")
                         if local.is_file():
                             pending.append(local)
-
-    def test_unextracted_family_cache_identities_stay_valid(self):
-        for family in ("conv3x3w_dw", "adam"):
-            old = (DESIGNS / f"{family}.py", DESIGNS / f"{family}_kernel.cc")
-            self.assertEqual(fingerprint(old), fingerprint(design_sources(DESIGNS, family)))
 
 
 if __name__ == "__main__":

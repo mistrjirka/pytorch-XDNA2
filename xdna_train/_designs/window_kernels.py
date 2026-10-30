@@ -4,36 +4,18 @@ Keep declarations separate from FIFO allocation and stage instruction emission.
 Compatibility programs still call stub entry points. Explicit engine selections
 emit only the selected kernels and their shared dependencies.
 """
-from dataclasses import dataclass
-from aie.iron import ExternalFunction
-
-
-@dataclass(frozen=True)
-class KernelSpec:
-    symbol: str
-    arguments: tuple[str, ...]
-    flags: tuple[str, ...]
-    body: str | None = None
-    enabled_flags: tuple[tuple[str, str], ...] = ()
+from kernel_declarations import KernelSpec, declare_kernels
 
 
 def declare_window_kernels(source, types, defines, kept, selection=None):
-    kernels = {}
+    specs = window_kernel_specs()
+    extra_flags = {}
     if selection is not None:
         kept = selection.bodies
-    for spec in window_kernel_specs():
-        if selection is not None and spec.symbol not in selection.kernels:
-            continue
-        flags = [flag.format_map(defines) for flag in spec.flags]
-        if selection is not None and spec.symbol == "matmul_window" and "conv" not in selection.engines:
-            flags.append("-DMAX_ONLY")
-        if spec.body is not None and spec.body not in kept:
-            flags.append("-DSTUB_BODY")
-        flags.extend(flag for fragment, flag in spec.enabled_flags if fragment in kept)
-        kernels[spec.symbol] = ExternalFunction(
-            spec.symbol, source_file=str(source), arg_types=[types[name] for name in spec.arguments],
-            compile_flags=flags, use_chess=False)
-    return kernels
+        specs = tuple(spec for spec in specs if spec.symbol in selection.kernels)
+        if "max" in selection.engines and "conv" not in selection.engines:
+            extra_flags["matmul_window"] = ("-DMAX_ONLY",)
+    return declare_kernels(source, types, defines, specs, kept=kept, extra_flags=extra_flags)
 
 
 def window_kernel_specs():

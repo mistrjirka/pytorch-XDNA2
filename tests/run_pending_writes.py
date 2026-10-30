@@ -13,6 +13,7 @@ subprocesses (`--child <scenario>`), so an abort shows up as a failed case.
 """
 import hashlib
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -38,11 +39,12 @@ def check(name, cond):
 
 def dw_stream_dir():
     """The default dW stream cache (device.py: name + source hash)."""
-    designs = os.path.join(REPO, "xdna_train", "_designs")
+    from xdna_tools.design_sources import design_sources
+
+    designs = Path(REPO) / "xdna_train" / "_designs"
     h = hashlib.sha256()
-    for name in ("conv3x3w_dw.py", "conv3x3w_dw_kernel.cc"):
-        with open(os.path.join(designs, name), "rb") as f:
-            h.update(f.read())
+    for source in design_sources(designs, "conv3x3w_dw"):
+        h.update(source.read_bytes())
     if "XDNA_IRON_PYTHON" not in os.environ:
         from xdna_tools import toolchain
         if toolchain.managed_python() is not None:  # device.py hashes the compiler too

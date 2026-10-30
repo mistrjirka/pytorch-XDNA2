@@ -53,7 +53,6 @@ Build: python adam.py --out DIR --chunks N --cin I --cout O --f-obs F --d-obs D 
 """
 
 import argparse
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -62,10 +61,13 @@ from ml_dtypes import bfloat16
 from aie.helpers.taplib import TensorAccessPattern
 
 import aie.iron as iron
-from aie.iron import (Buffer, CompileTime, ExternalFunction, In, ObjectFifo, Out, Program,
-                      Runtime, Worker, WorkerRuntimeBarrier)
-from aie.iron.controlflow import range_
+from aie.iron import (Buffer, CompileTime, In, ObjectFifo, Out, Program,
+                      Runtime, WorkerRuntimeBarrier)
 from aie.iron.device import Tile
+
+from adam_engine import adam_stages, declare_adam_kernels
+from core_stages import compose_core_worker
+from program_build import build_stream
 
 KERNEL_SRC = Path(__file__).resolve().parent / "adam_kernel.cc"
 
@@ -239,13 +241,8 @@ def adam(S: In, P: In, O: Out, F: Out, D: Out, *, chunks: CompileTime[int] = 608
     prm_ty = np.ndarray[(PRM,), np.dtype[np.float32]]
     rtp_ty = np.ndarray[(RTP_LEN,), np.dtype[np.int32]]
 
-    flags = [f"-I{aie_kernels}"]
-    step = ExternalFunction("adam_chunk", source_file=str(KERNEL_SRC), arg_types=[in_l1_ty, out_l1_ty, prm_ty],
-                            compile_flags=flags + ["-DADAM_ONLY"], use_chess=False)
-    params = ExternalFunction("adam_params", source_file=str(KERNEL_SRC), arg_types=[in_l1_ty, prm_ty],
-                              compile_flags=flags + ["-DPARAMS_ONLY"], use_chess=False)
-    pack = ExternalFunction("pack_half", source_file=str(KERNEL_SRC), arg_types=[in_l1_ty, out_l1_ty, np.int32],
-                            compile_flags=flags + ["-DPACK_ONLY"], use_chess=False)
+    kernels = declare_adam_kernels(
+        KERNEL_SRC, {"state": in_l1_ty, "output": out_l1_ty, "params": prm_ty, "i32": np.int32}, aie_kernels)
 
     s_l3, s_l1, o_l3, o_l1, c_in, c_out = [], [], [], [], [], []
     for col in range(COLS):
@@ -268,39 +265,11 @@ def adam(S: In, P: In, O: Out, F: Out, D: Out, *, chunks: CompileTime[int] = 608
     prms = [[Buffer(prm_ty, name=f"prm_{col}_{row}") for row in range(ROWS)] for col in range(COLS)]
     barriers = [[WorkerRuntimeBarrier() for _ in range(ROWS)] for _ in range(COLS)]
 
-    def core_fn(in_s, out_o, step_k, params_k, pack_k, rtp, prm, barrier):
-        # wait_for_value leaves the lock set: release so the next dispatch
-        # waits for its own parameters.
-        barrier.wait_for_value(1)
-        n, n_fwd, n_dx = rtp[0], rtp[1], rtp[2]
-        barrier.release_with_value(1)
-        a = in_s.acquire(1)
-        params_k(a, prm)
-        in_s.release(1)
-        for _ in range_(n):
-            a = in_s.acquire(1)
-            o = out_o.acquire(1)
-            step_k(a, o, prm)
-            in_s.release(1)
-            out_o.release(1)
-        for _ in range_(n_fwd):
-            a = in_s.acquire(1)
-            o = out_o.acquire(1)
-            pack_k(a, o, 0)
-            in_s.release(1)
-            out_o.release(1)
-        for _ in range_(n_dx):
-            a = in_s.acquire(1)
-            o = out_o.acquire(1)
-            pack_k(a, o, 1)
-            in_s.release(1)
-            out_o.release(1)
-
     # The inline float math spills: 0xA00 overflowed into the objects.
-    workers = [Worker(core_fn, [s_l1[col][row].cons(), o_l1[col][row].prod(), step, params, pack, rtps[col][row],
-                                prms[col][row], barriers[col][row]],
-                      tile=Tile(col, 2 + row), stack_size=0x2000)
-               for col in range(COLS) for row in range(ROWS)]
+    workers = [compose_core_worker(
+        adam_stages(s_l1[col][row].cons(), o_l1[col][row].prod(), kernels, prms[col][row]),
+        rtps[col][row], barriers[col][row], tile=(col, 2 + row), stack_size=0x2000)
+        for col in range(COLS) for row in range(ROWS)]
 
     s_elems = chunks * IN_OBJ
     p_elems = ROWS * IN_OBJ + STAGE
@@ -435,23 +404,12 @@ def build(out_dir, chunks, cin, cout, f_obs, d_obs, aie_kernels=None, keep_prj=F
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     key = stream_key(chunks, cin, cout, f_obs, d_obs, d_slot, f_s2, d_s2)
-    tmp_x = out / f".{key}.xclbin.tmp"
-    tmp_i = out / f".{key}.bin.tmp"
     from aie.iron.device import from_name
     from aie.utils.hostruntime import set_current_device
     set_current_device(from_name("npu2", n_cols=None))
-    adam.specialize(chunks=chunks, cin=cin, cout=cout, f_obs=f_obs, d_obs=d_obs, d_slot=d_slot, f_s2=f_s2, d_s2=d_s2,
-                    aie_kernels=aie_kernels or default_aie_kernels()).compile(
-        xclbin_path=str(tmp_x), inst_path=str(tmp_i))
-    shared = out / "adam.xclbin"
-    if not shared.exists():
-        tmp_x.replace(shared)
-    else:
-        tmp_x.unlink()
-    if not keep_prj:
-        shutil.rmtree(out / f".{key}.xclbin.prj", ignore_errors=True)
-    tmp_i.replace(out / f"{key}.bin")
-    return key
+    design = adam.specialize(chunks=chunks, cin=cin, cout=cout, f_obs=f_obs, d_obs=d_obs, d_slot=d_slot, f_s2=f_s2, d_s2=d_s2,
+                    aie_kernels=aie_kernels or default_aie_kernels())
+    return build_stream(design, out, key, "adam.xclbin", keep_prj=keep_prj)
 
 
 def main():

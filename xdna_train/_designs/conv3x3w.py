@@ -138,7 +138,6 @@ into one submission, each stage reading the previous stage's buffers):
 """
 
 import argparse
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -156,7 +155,7 @@ from aie.iron.device import Tile
 from dma_tasks import ChainDrain, ChainFill
 from engine_catalogue import select_window_program
 from window_worker import WORKER_KERNELS, create_window_worker
-from program_resources import write_code_resources
+from program_build import build_stream
 from window_dataflow import create_window_data_path
 from window_kernels import declare_window_kernels
 from window_program import FRAGMENTS, FRAGMENT_BYTES, PROGRAM_BYTES, program_keeps, xclbin_name
@@ -1156,8 +1155,6 @@ def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
     if selection is not None:
         key += "__" + selection.identity
     aie_kernels = aie_kernels or default_aie_kernels()
-    tmp_x = out / f".{key}.xclbin.tmp"
-    tmp_i = out / f".{key}.bin.tmp"
     from aie.iron.device import from_name
     from aie.utils.hostruntime import set_current_device
     set_current_device(from_name("npu2", n_cols=None))
@@ -1167,28 +1164,8 @@ def build(out_dir, groups, wp, chunks, aie_kernels=None, b_l1_depth=2,
                                  mat=mat, srcs=srcs, out_rs=out_rs, add=add, stats=stats, coef=coef, coef_bwd=coef_bwd,
                                  coef_slot=coef_slot, epi_dot=epi_dot, program=program, phase=phase, merge=merge, pool=pool,
                                  split=split, kernel=kernel, maxp=maxp, fold=fold, unfold=unfold, engines=engines)
-    shared = out / (xclbin_name(program) if selection is None else f"conv3x3w-{selection.identity}.xclbin")
-    if shared.exists():
-        # Every stream of a program shares its cores and static configuration
-        # (the xclbin), so only this stream's runtime sequence is lowered: no
-        # core compile or link (23 vs ~60 s, the .bin byte-identical).
-        from aie.utils.compile.utils import compile_mlir_module
-        work = out / f".{key}.xclbin.prj"
-        work.mkdir(parents=True, exist_ok=True)
-        compile_mlir_module(design.compilable.generate_mlir(), insts_path=str(tmp_i), work_dir=str(work),
-                            options=["--no-compile", "--no-link"])
-    else:
-        design.compile(xclbin_path=str(tmp_x), inst_path=str(tmp_i))
-        write_code_resources(out / f".{key}.xclbin.prj", shared.with_suffix(".resources.json"),
-                             shared.stem, selection)
-        if not shared.exists():
-            tmp_x.replace(shared)
-        else:
-            tmp_x.unlink()
-    if not keep_prj:
-        shutil.rmtree(out / f".{key}.xclbin.prj", ignore_errors=True)
-    tmp_i.replace(out / f"{key}.bin")
-    return key
+    image = xclbin_name(program) if selection is None else f"conv3x3w-{selection.identity}.xclbin"
+    return build_stream(design, out, key, image, keep_prj=keep_prj, selection=selection)
 
 
 def main():

@@ -96,6 +96,22 @@ attachments. `window_worker.py` assembles the selected core loops. Without an
 explicit engine set it preserves the existing shared worker. These modules do
 not yet compose dW and Adam into the same program.
 
+`core_stages.py` binds compatible chunk stages to one worker and captures all
+runtime parameters before releasing its dispatch barrier. `dw_engine.py` and
+`adam_engine.py` supply the weight-gradient, optimizer and weight-pack stage
+bodies. Adam and packing reuse the same FIFO handles through this composer.
+Their numerical C++ kernels and full-tensor dependency barriers are unchanged.
+Physical data-path allocation still lives in the family generators.
+
+All three generators use `program_build.py` to bootstrap a verified image once
+and lower later streams without recompiling cores. A per-image lock protects
+concurrent bootstrap builds without serializing later stream-only compilation.
+An image without its resource report is not reused. Full and stream-only
+builds must retain identical allocator flags: they determine runtime-parameter
+addresses even when no core code is compiled. The kernel declaration code is
+shared in `kernel_declarations.py`; conflicting declarations fail rather than
+silently replacing a shared helper.
+
 For example, `conv3x3w.py --engines sum --program none` builds only the sum's
 worker and kernels. `--engines conv+sum --program prologue` builds both engines
 with their shared input transform. Other shape/stream arguments are unchanged.

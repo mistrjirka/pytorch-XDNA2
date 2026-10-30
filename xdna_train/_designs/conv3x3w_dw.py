@@ -47,7 +47,6 @@ Build: python conv3x3w_dw.py --out DIR --groups G --wp W+2 --chunks C --cochunks
 """
 
 import argparse
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -57,10 +56,13 @@ from aie.dialects.aiex import v8bfp16ebs8
 from aie.helpers.taplib import TensorAccessPattern
 
 import aie.iron as iron
-from aie.iron import (Buffer, CompileTime, ExternalFunction, In, ObjectFifo, Out, Program,
-                      Runtime, Worker, WorkerRuntimeBarrier)
-from aie.iron.controlflow import range_
+from aie.iron import (Buffer, CompileTime, In, ObjectFifo, Out, Program,
+                      Runtime, WorkerRuntimeBarrier)
 from aie.iron.device import Tile
+
+from core_stages import compose_core_worker
+from dw_engine import declare_dw_kernels, dw_stage
+from program_build import build_stream
 
 KERNEL_SRC = Path(__file__).resolve().parent / "conv3x3w_dw_kernel.cc"
 
@@ -139,12 +141,9 @@ def conv3x3w_dw(
     rtp_ty = np.ndarray[(RTP_LEN,), np.dtype[np.int32]]
     dyb_ty = np.ndarray[(4 * STEP,), np.dtype[v8bfp16ebs8]]  # 32 converted dY blocks
 
-    flags = [f"-I{aie_kernels}", f"-DWIN_R={WIN}"] + debug_flags.split()
-    zero = ExternalFunction("zero_dw_f32", source_file=str(KERNEL_SRC), arg_types=[acc_ty],
-                            compile_flags=flags + ["-DZERO_ONLY"], use_chess=False)
-    dw = ExternalFunction("dw_window", source_file=str(KERNEL_SRC),
-                          arg_types=[X_l2_ty, D_l2_ty, acc_ty, dyb_ty],
-                          compile_flags=flags + ["-DDW_ONLY"], use_chess=False)
+    kernels = declare_dw_kernels(
+        KERNEL_SRC, {"acc": acc_ty, "x": X_l2_ty, "dy": D_l2_ty, "scratch": dyb_ty},
+        aie_kernels, WIN, debug_flags)
 
     # Rows arrive row-major; store 8-channel blocked so 8x8 blocks are contiguous.
     x_l1_dims = [(WIN, 8), (K_STEP // 8, WIN * 8), (8, 1)]
@@ -167,29 +166,11 @@ def conv3x3w_dw(
     barriers = [[WorkerRuntimeBarrier() for _ in range(ROWS)] for _ in range(COLS)]
     scratch = [[Buffer(dyb_ty, name=f"dyb_{c}_{q}") for q in range(ROWS)] for c in range(COLS)]
 
-    def core_fn(in_x, in_d, out_c, zero_k, dw_k, rtp, barrier, dyb):
-        # wait_for_value is an acquire-equal that leaves the lock set; release
-        # so the next dispatch waits for its own parameters.
-        barrier.wait_for_value(1)
-        n_steps = rtp[0]
-        barrier.release_with_value(1)
-        acc = out_c.acquire(1)
-        zero_k(acc)
-        for _ in range_(n_steps):
-            xw = in_x.acquire(1)
-            dd = in_d.acquire(1)
-            dw_k(xw, dd, acc, dyb)
-            in_x.release(1)
-            in_d.release(1)
-        out_c.release(1)
-
-    workers = [Worker(core_fn,
-                      [X_l1[c].cons(dims_from_stream=x_l1_dims),
-                       D_l1[q].cons(dims_from_stream=d_l1_dims),
-                       C_l1[c][q].prod(), zero, dw, rtps[c][q], barriers[c][q],
-                       scratch[c][q]],
-                      tile=Tile(c, 2 + q), stack_size=0xC00)
-               for c in range(COLS) for q in range(ROWS)]
+    workers = [compose_core_worker(
+        (dw_stage(X_l1[c].cons(dims_from_stream=x_l1_dims), D_l1[q].cons(dims_from_stream=d_l1_dims),
+                  C_l1[c][q].prod(), kernels, scratch[c][q]),),
+        rtps[c][q], barriers[c][q], tile=(c, 2 + q), stack_size=0xC00)
+        for c in range(COLS) for q in range(ROWS)]
 
     # x_rs / d_rs > 0 (stage 6): the operand is NHWC rows of that many channels
     # where buffer row q is padded-grid row q (the conv3x3w direct-input
@@ -305,25 +286,14 @@ def build(out_dir, groups, wp, chunks, cochunks, ci_pass, co_pass, aie_kernels=N
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     key = stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs, d_rs, s2, g_state)
-    tmp_x = out / f".{key}.xclbin.tmp"
-    tmp_i = out / f".{key}.bin.tmp"
     from aie.iron.device import from_name
     from aie.utils.hostruntime import set_current_device
     set_current_device(from_name("npu2", n_cols=None))
-    conv3x3w_dw.specialize(groups=groups, wp=wp, chunks=chunks, cochunks=cochunks,
+    design = conv3x3w_dw.specialize(groups=groups, wp=wp, chunks=chunks, cochunks=cochunks,
                            ci_pass=ci_pass, co_pass=co_pass,
                            aie_kernels=aie_kernels or default_aie_kernels(),
-                           debug_flags=debug_flags, x_rs=x_rs, d_rs=d_rs, s2=s2, g_state=g_state).compile(
-        xclbin_path=str(tmp_x), inst_path=str(tmp_i))
-    shared = out / "conv3x3w_dw.xclbin"
-    if not shared.exists():
-        tmp_x.replace(shared)
-    else:
-        tmp_x.unlink()
-    if not keep_prj:
-        shutil.rmtree(out / f".{key}.xclbin.prj", ignore_errors=True)
-    tmp_i.replace(out / f"{key}.bin")
-    return key
+                           debug_flags=debug_flags, x_rs=x_rs, d_rs=d_rs, s2=s2, g_state=g_state)
+    return build_stream(design, out, key, "conv3x3w_dw.xclbin", keep_prj=keep_prj)
 
 
 def main():
