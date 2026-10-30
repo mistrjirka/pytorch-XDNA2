@@ -365,6 +365,27 @@ ShimKernel* load_program_kernel(const std::filesystem::path& xclbin) {
   return kernel;
 }
 
+// Instruction buffers come from one limited driver pool shared by every
+// program's streams (CREATE_BO fails with EAGAIN when it is full: two zoo
+// models in one process).  A failed allocation first releases cached
+// streams (instr_evictors: replay arenas of other graphs, least recently
+// used first) and retries.
+// TODO: the per-op runtimes' stream caches are not evictable yet; the
+// partition (plan B5) should count instruction memory as a resource.
+std::vector<std::function<bool()>>& instr_evictors() {
+  static auto* v = new std::vector<std::function<bool()>>();  // process lifetime
+  return *v;
+}
+ShimBo* alloc_instr_bo(ShimKernel* kernel, size_t bytes) {
+  for (;;) {
+    if (auto* bo = shim_bo_alloc(xdna_device(), kernel, bytes, 1, shim_kernel_group_id(kernel, 1))) return bo;
+    bool freed = false;
+    for (auto& evict : instr_evictors())
+      if ((freed = evict())) break;
+    if (!freed) return nullptr;
+  }
+}
+
 enum class XdnaCoherency : uint8_t {
   Clean = 0,
   HostDirty = 1,
@@ -859,6 +880,7 @@ void deferred_marker_deleter(void* ctx);
 // outside node execution, its pending writers.
 void resolve_deferred_storage(c10::StorageImpl* storage);
 bool lazy_graph_enabled();
+bool lazy_debug();
 
 // Lazy graph lookahead (plan A2): what the recorded consumers of an output of
 // the running node do with it.  `known` is false outside node execution, when
@@ -3473,7 +3495,7 @@ struct XdnaConv3x3wRuntime {
     patch_sources(w, x_arg, g0, srcs);
     ShimBo*& bo = st.patched[st.next_patched];
     st.next_patched ^= 1;
-    if (!bo) bo = shim_bo_alloc(xdna_device(), kernel, w.size() * 4, 1, shim_kernel_group_id(kernel, 1));
+    if (!bo) bo = alloc_instr_bo(kernel, w.size() * 4);
     TORCH_CHECK(bo && shim_bo_write(bo, w.data(), w.size() * 4, 0) == 0 &&
                     shim_bo_sync_to_device(bo) == 0,
                 "failed to upload a patched conv3x3w stream: ", shim_last_error());
@@ -3566,7 +3588,7 @@ struct XdnaConv3x3wRuntime {
         x_bo = srcs[0].first->npu->bo;
         auto w = ms[pr]->words;
         patch_sources(w, x_bo, 0, srcs);
-        instr = shim_bo_alloc(xdna_device(), kernel, w.size() * 4, 1, shim_kernel_group_id(kernel, 1));
+        instr = alloc_instr_bo(kernel, w.size() * 4);
         TORCH_CHECK(instr && shim_bo_write(instr, w.data(), w.size() * 4, 0) == 0 &&
                         shim_bo_sync_to_device(instr) == 0,
                     "failed to upload a patched conv3x3w stream: ", shim_last_error());
@@ -3654,8 +3676,7 @@ struct XdnaConv3x3wRuntime {
     auto blob = XdnaGemmRuntime::read_file(builder.path(key).string());
     TORCH_CHECK(blob.size() % 4 == 0, "conv3x3w stream is not word aligned: ", key);
     auto s = std::make_unique<Conv3x3wStream>();
-    s->instr = shim_bo_alloc(
-        xdna_device(), kernel, blob.size(), 1, shim_kernel_group_id(kernel, 1));
+    s->instr = alloc_instr_bo(kernel, blob.size());
     TORCH_CHECK(s->instr, "failed to allocate conv3x3w stream: ", shim_last_error());
     TORCH_CHECK(
         shim_bo_write(s->instr, blob.data(), blob.size(), 0) == 0 &&
@@ -4656,8 +4677,7 @@ struct XdnaConv3x3wDwRuntime {
       auto it = streams.find(key);
       if (it == streams.end()) {
         auto blob = XdnaGemmRuntime::read_file(builder.path(key).string());
-        auto* instr = shim_bo_alloc(xdna_device(), kernel, blob.size(), 1,
-                                    shim_kernel_group_id(kernel, 1));
+        auto* instr = alloc_instr_bo(kernel, blob.size());
         TORCH_CHECK(instr && shim_bo_write(instr, blob.data(), blob.size(), 0) == 0 &&
                         shim_bo_sync_to_device(instr) == 0,
                     "failed to upload conv3x3w_dw stream: ", shim_last_error());
@@ -4765,7 +4785,7 @@ struct XdnaConv3x3wDwRuntime {
     const size_t bytes = joined.size() * 4;
     if (bytes > joined_bytes) {
       if (joined_bo) shim_bo_free(joined_bo);
-      joined_bo = shim_bo_alloc(xdna_device(), kernel, bytes, 1, shim_kernel_group_id(kernel, 1));
+      joined_bo = alloc_instr_bo(kernel, bytes);
       TORCH_CHECK(joined_bo, "failed to allocate the conv3x3w_dw stream: ", shim_last_error());
       joined_bytes = bytes;
     }
@@ -5062,7 +5082,7 @@ void run_joined(XdnaAdamRuntime& rt, const std::vector<std::pair<Param*, const s
   const size_t bytes = joined.size() * 4;
   if (bytes > rt.joined_bytes) {
     if (rt.joined) shim_bo_free(rt.joined);
-    rt.joined = shim_bo_alloc(xdna_device(), rt.kernel, bytes, 1, shim_kernel_group_id(rt.kernel, 1));
+    rt.joined = alloc_instr_bo(rt.kernel, bytes);
     TORCH_CHECK(rt.joined, "failed to allocate the adam stream: ", shim_last_error());
     rt.joined_bytes = bytes;
   }
@@ -5072,6 +5092,14 @@ void run_joined(XdnaAdamRuntime& rt, const std::vector<std::pair<Param*, const s
   note_dispatch(rt.kernel, "adam");
   TORCH_CHECK(shim_run_kernel(rt.kernel, 3, rt.joined, joined.size(), data, 5) == 0, "adam dispatch failed: ",
               shim_last_error());
+  // Instruction buffers come from one limited pool the chain programs' cached
+  // streams also use: keeping this one (2.9 MB for resnet18's weight update,
+  // rebuilt every step anyway) made a later chain stream allocation fail
+  // (CREATE_BO EAGAIN).  TODO: the partition (plan B5) counts instruction
+  // memory as a resource; revisit with its measured pool size.
+  shim_bo_free(rt.joined);
+  rt.joined = nullptr;
+  rt.joined_bytes = 0;
 }
 
 // The gradient tensor [cout][cin][3][3] bf16 from G (round to nearest even,
@@ -5335,6 +5363,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
         dw->compute_state(pl.q->s->bo, pl.q->g_plan, *pl.dw);
       }
     }
+    if (lazy_debug()) std::fprintf(stderr, "weight update: %zu dW, %zu steps, %zu bytes\n", planned.size(), runs.size(), joined.size() * 4);
     run_joined(*slot, runs, std::move(joined));
   } catch (...) {
     failure = std::current_exception();
@@ -9768,10 +9797,13 @@ fused_gru_cell_backward_xdna(
 // every non-CPU device (float BatchNorm statistics), the XDNA kernels follow
 // CPU rules.
 
+// On by default: the step planner, its chains, the weight-update submission
+// and replay all work on the recorded graph.  XDNA_LAZY_GRAPH=0 runs every op
+// at its call (to see an error where the op is called).
 bool lazy_graph_enabled() {
   static const bool on = [] {
     const char* raw = std::getenv("XDNA_LAZY_GRAPH");
-    return raw != nullptr && std::strcmp(raw, "1") == 0;
+    return raw == nullptr || std::strcmp(raw, "0") != 0;
   }();
   return on;
 }
@@ -12037,7 +12069,7 @@ void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targ
     if (cached && cached->program != prog.name) *have = 0;  // another program's kernel group
     if (bytes > *have) {
       if (*bo) shim_bo_free(*bo);
-      *bo = shim_bo_alloc(xdna_device(), prog.kernel, bytes, 1, shim_kernel_group_id(prog.kernel, 1));
+      *bo = alloc_instr_bo(prog.kernel, bytes);
       TORCH_CHECK(*bo, "failed to allocate the conv chain stream: ", shim_last_error());
       *have = bytes;
     }
@@ -15229,6 +15261,28 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   constexpr size_t kReplayPlans = 64, kReplayArenas = 4;
   static auto* replays = new std::unordered_map<std::string, ReplayEntry>();  // process lifetime
   static uint64_t clock = 0;
+  // Under instruction-memory pressure: the streams of the least recently used
+  // other graph's arena (its buffers stay; its submissions re-upload).
+  static const bool evictor = [] {
+    instr_evictors().push_back([] {
+      ReplayEntry* lru = nullptr;
+      for (auto& [key, e] : *replays) {
+        if (!e.arena || e.arena.get() == g_replay) continue;
+        const bool has = std::any_of(e.arena->instr.begin(), e.arena->instr.end(), [](const auto& in) { return in.bo; });
+        if (has && (!lru || e.last < lru->last)) lru = &e;
+      }
+      if (!lru) return false;
+      for (auto& in : lru->arena->instr)
+        if (in.bo) {
+          shim_bo_free(in.bo);
+          in.bo = nullptr;
+          in.bytes = 0;
+        }
+      return true;
+    });
+    return true;
+  }();
+  (void)evictor;
   ReplayArena* arena = nullptr;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");

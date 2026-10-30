@@ -27,6 +27,9 @@ HERE = os.path.abspath(__file__)
 
 def child(async_on):
     os.environ["XDNA_ASYNC_DW"] = "1" if async_on else "0"
+    # The per-op path (the step planner's fallback, and every op of a
+    # shape-learning first step): its own counters, not the planned chains'.
+    os.environ["XDNA_LAZY_GRAPH"] = "0"
     os.environ.setdefault("XDNA_AUTO_SETUP", "0")
     os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
     os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")

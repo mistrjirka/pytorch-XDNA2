@@ -853,7 +853,7 @@ def allocator_stats() -> dict[str, int]:
 
 
 class lazy_graph_capture:
-    """The lazy graph's (XDNA_LAZY_GRAPH=1) nodes that run inside the block,
+    """The lazy graph's (default; off with XDNA_LAZY_GRAPH=0) nodes that run inside the block,
     in run order, as dicts for the step 4 planner: {"op", "seq", "args",
     "w" (written arg indices), "out"}.  A tensor is {"s": storage id, "sh",
     "st", "o", "dt", "x": on xdna}; a fresh output gets a new storage id, so a
@@ -875,7 +875,7 @@ class lazy_graph_capture:
 
 
 def lazy_graph_stats() -> dict[str, dict[str, int]]:
-    """Lazy graph (XDNA_LAZY_GRAPH=1) per-op counters, collected with
+    """Lazy graph (default; off with XDNA_LAZY_GRAPH=0) per-op counters, collected with
     XDNA_PROFILE_MAPPED_CPU=1: "eager" = ops that ran at once (reason in
     brackets), "flush" = eager ops that had to run recorded ops first.
     Cleared by reset_mapped_cpu_stats()."""

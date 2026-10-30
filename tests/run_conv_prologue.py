@@ -23,6 +23,9 @@ import subprocess
 import sys
 import tempfile
 
+# The per-op path (the step planner's fallback, and every op of a
+# shape-learning first step): its own counters, not the planned chains'.
+os.environ["XDNA_LAZY_GRAPH"] = "0"
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
 os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")

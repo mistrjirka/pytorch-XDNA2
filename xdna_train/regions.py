@@ -122,7 +122,7 @@ class _Placer:
         try:
             out = fn()
             if measure:
-                # Under the lazy graph (XDNA_LAZY_GRAPH=1) fn only records its
+                # Under the lazy graph (the default) fn only records its
                 # ops: run them, so the time and the NPU count are the call's own.
                 C.synchronize()
         finally:

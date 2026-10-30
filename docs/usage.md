@@ -332,15 +332,18 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
   taken from the conv that produced its input). With `XDNA_PROFILE_MAPPED_CPU=1`, `mapped_cpu_stats()` lists
   the writes as `lazy.write[<op>]` under the op that forced them.
 
-## Lazy graph (experimental, opt-in)
+## Lazy graph (default)
 
-`XDNA_LAZY_GRAPH=1` records ops on `xdna` instead of running them. It is the base for scheduling and fusing
-whole chains of ops; on its own it does not make training faster yet.
+Ops on `xdna` are recorded instead of run at their call. The step planner works on the recorded graph: it
+places each op on an NPU engine stage or the host, joins stages into NPU submissions, runs each step's dW and
+optimizer step as one weight-update submission, and replays the plan on later steps. `XDNA_LAZY_GRAPH=0` runs
+every op at its call instead (no planner).
 
 - A recorded op returns tensors whose bytes do not exist yet; an `out=` or in-place op becomes a pending write.
   Recorded ops run, in the order they were recorded and through the same kernels, when something needs
   their bytes: an op that is not recorded takes them as input, `.item()`, `.cpu()`, print, or
-  `torch.xdna.synchronize()` (which runs everything pending). Results equal the graph-off run bit for bit.
+  `torch.xdna.synchronize()` (which runs everything pending). Planned NPU chains round differently from the
+  per-op path (bf16 drift; tests compare against FP32).
 - An op output that nothing reads is never computed.
 - A program with no sync point keeps recorded ops and their inputs alive: past `XDNA_LAZY_GRAPH_MAX_PENDING`
   pending ops (default 8192) everything runs. A training loop that logs its loss (`.item()`) syncs every step.
