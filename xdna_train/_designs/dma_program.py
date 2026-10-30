@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from math import prod
 
 from dma_resources import (DmaChannel, DmaDirection, DmaLease, DmaOverflow,
-                           DmaResources, memtile_queue_command)
+                           DmaResources, memtile_queue_command, queue_command)
 from stage_storage import require_integer
 
 
@@ -53,6 +53,10 @@ class DmaFrame:
             # Dimension four moves/repeats the whole BD, not its per-run length.
             if prod(size for size, _ in self.dimensions[-3:]) != self.length:
                 raise ValueError("DMA dimensions do not cover the transfer length")
+            # Hardware stores stride - 1. Only the iteration dimension treats
+            # zero as "repeat in place"; elsewhere it would wrap to -1.
+            if any(size > 1 and stride == 0 for size, stride in self.dimensions[-3:]):
+                raise ValueError("a counted DMA dimension needs a positive stride")
         if self.packet is not None:
             kind, packet_id = self.packet
             require_integer(kind, "packet type", minimum=0)
@@ -69,6 +73,15 @@ class ScheduledDma:
     issue_token: bool
 
 
+@dataclass
+class _RingState:
+    queued: int = 0  # passes queued since configuration
+    ends: list = None  # cumulative pass count at the end of each open entry
+
+    def __post_init__(self):
+        self.ends = []
+
+
 class DmaCapacityError(RuntimeError):
     def __init__(self, overflow):
         self.overflow = overflow
@@ -79,6 +92,7 @@ class DmaCapacityError(RuntimeError):
 class ProgramDma:
     def __init__(self):
         self.resources = DmaResources()
+        self._rings = {}
 
     def configure(self, tile, direction, channel, frames, *, repeat_count=0, issue_token=False):
         from aie.dialects.aie import DMAChannelDir, EndOp, LockAction, dma_bd, next_bd, use_lock
@@ -118,6 +132,48 @@ class ProgramDma:
                         EndOp()
         return ScheduledDma(lease, task, repeat_count, issue_token)
 
+    def configure_ring(self, tile, direction, channel, frames):
+        """A core or memory-tile ring of frames, started by `queue_ring`.
+
+        Long stages exceed one task's 255 repeats and the queue's four tasks.
+        One standing chain started several times avoids reconfiguring BDs that
+        a running entry still uses. Every start begins at the ring's first slot.
+        """
+        ring = self.configure(tile, direction, channel, frames)
+        if ring.lease.channel.row == 0:
+            raise ValueError("shim rings need address patches: use one task per start")
+        self.resources.stand(ring.lease)
+        self._rings[id(ring)] = _RingState()
+        return ring
+
+    def queue_ring(self, ring, passes):
+        """Queue `passes` more runs of the whole ring, at most 256 per entry."""
+        from aie.dialects.aiex import npu_write32
+
+        require_integer(passes, "ring passes")
+        state = self._rings[id(ring)]
+        runs = [min(256, passes - start) for start in range(0, passes, 256)]
+        overflow = self.resources.queue_entries(ring.lease, len(runs))
+        if isinstance(overflow, DmaOverflow):
+            raise DmaCapacityError(overflow)
+        for run in runs:
+            address, value = queue_command(ring.lease.channel, ring.lease.descriptors[0], run - 1)
+            npu_write32(address=address, value=value)
+            state.queued += run
+            state.ends.append(state.queued)
+
+    def ring_progress(self, ring, passes):
+        """The caller proves the ring's first `passes` runs complete.
+
+        Frees the queue slots of entries that end within them.
+        """
+        state = self._rings[id(ring)]
+        done = 0
+        while state.ends and state.ends[0] <= passes:
+            state.ends.pop(0)
+            done += 1
+        self.resources.complete_entries(ring.lease, done)
+
     def start(self, *tasks):
         from aie.dialects.aiex import dma_start_task, npu_write32
 
@@ -146,5 +202,28 @@ class ProgramDma:
                 raise ValueError("terminal drain must be an active shim output with a token")
         for drain in drains:
             dma_await_task(drain.operation)
+        dma_free_task(*(task.operation for task in tasks))
+        self.resources.release_after_drain(tuple(task.lease for task in tasks))
+        for task in tasks:
+            self._rings.pop(id(task), None)
+
+    def retire_sources(self, tasks):
+        """Await shim input tasks with tokens and free only their descriptors.
+
+        A finished read proves nothing about the data downstream, so this
+        retires the awaited tasks alone. Use it to bound shim tasks in flight.
+        """
+        from aie.dialects.aiex import dma_await_task, dma_free_task
+
+        tasks = tuple(tasks)
+        if not tasks or len({id(task) for task in tasks}) != len(tasks):
+            raise ValueError("source retirement needs distinct tasks")
+        self.resources.require_active(tuple(task.lease for task in tasks))
+        for task in tasks:
+            channel = task.lease.channel
+            if not task.issue_token or channel.row != 0 or channel.direction != DmaDirection.MM2S:
+                raise ValueError("a retired source must be an active shim input with a token")
+        for task in tasks:
+            dma_await_task(task.operation)
         dma_free_task(*(task.operation for task in tasks))
         self.resources.release_after_drain(tuple(task.lease for task in tasks))

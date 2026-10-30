@@ -60,6 +60,24 @@ class DmaLease:
     descriptors: tuple[int, ...]
 
 
+def queue_command(channel: DmaChannel, descriptor: int, repeat_count: int):
+    """Raw task-queue write for a core or memory-tile channel.
+
+    Restarting a standing descriptor ring needs it: the compiler's queue
+    lowering takes its repeat count from the configured task.
+    """
+    if channel.row == 1:
+        return memtile_queue_command(channel, descriptor, repeat_count)
+    if channel.row < 2 or descriptor not in channel.descriptor_bank:
+        raise ValueError("core queue start needs a core descriptor")
+    require_integer(repeat_count, "repeat count", minimum=0)
+    if repeat_count > 255:
+        raise ValueError("DMA repeat count exceeds its eight-bit field")
+    direction_offset = 0x10 if channel.direction == DmaDirection.MM2S else 0
+    address = (channel.column << 25) | (channel.row << 20) | (0x1DE04 + 8 * channel.index + direction_offset)
+    return address, descriptor | (repeat_count << 16)
+
+
 def memtile_queue_command(channel: DmaChannel, descriptor: int, repeat_count: int):
     if channel.row != 1 or descriptor not in channel.descriptor_bank:
         raise ValueError("memtile queue start needs a descriptor from its channel's bank")
@@ -78,6 +96,11 @@ class DmaResources:
         self._used = {}
         self._leases = {}
         self._active = set()
+        # Standing rings: configured once, started by any number of queue
+        # entries. Each entry holds a queue slot until proven complete.
+        self._standing = set()
+        self._entries = Counter()
+        self._lease_entries = Counter()
 
     def reserve(self, channel: DmaChannel, count: int):
         tile = channel.column, channel.row
@@ -99,19 +122,51 @@ class DmaResources:
     def activate(self, leases):
         leases = tuple(leases)
         self._require_owned(leases)
-        if any(id(lease) in self._active for lease in leases):
+        if any(id(lease) in self._active or id(lease) in self._standing for lease in leases):
             raise ValueError("DMA task was already started")
-        occupied = Counter(self._leases[key].channel for key in self._active)
+        occupied = self._occupied()
         requested = Counter(lease.channel for lease in leases)
         for channel, count in requested.items():
             if occupied[channel] + count > 4:
                 return DmaOverflow("queue", channel, count, 4 - occupied[channel])
         self._active.update(id(lease) for lease in leases)
 
+    def _occupied(self):
+        occupied = Counter(self._leases[key].channel for key in self._active)
+        occupied.update(self._entries)
+        return occupied
+
+    def stand(self, lease):
+        """Mark a configured ring as startable many times."""
+        self._require_owned((lease,))
+        if id(lease) in self._active or id(lease) in self._standing:
+            raise ValueError("DMA ring is already started")
+        self._standing.add(id(lease))
+
+    def queue_entries(self, lease, count):
+        """Account for `count` queued starts of a standing ring, all or none."""
+        self._require_owned((lease,))
+        require_integer(count, "queue entries")
+        if id(lease) not in self._standing:
+            raise ValueError("DMA ring is not standing")
+        room = 4 - self._occupied()[lease.channel]
+        if count > room:
+            return DmaOverflow("queue", lease.channel, count, room)
+        self._entries[lease.channel] += count
+        self._lease_entries[id(lease)] += count
+
+    def complete_entries(self, lease, count):
+        """The caller has proven `count` more of this ring's entries complete."""
+        require_integer(count, "completed entries", minimum=0)
+        if self._lease_entries[id(lease)] < count:
+            raise ValueError("more DMA ring entries completed than queued")
+        self._lease_entries[id(lease)] -= count
+        self._entries[lease.channel] -= count
+
     def require_active(self, leases):
         leases = tuple(leases)
         self._require_owned(leases)
-        if any(id(lease) not in self._active for lease in leases):
+        if any(id(lease) not in self._active and id(lease) not in self._standing for lease in leases):
             raise ValueError("DMA task has not started")
 
     def release_after_drain(self, leases):
@@ -119,5 +174,9 @@ class DmaResources:
         self.require_active(leases)
         for lease in leases:
             self._used[lease.channel.column, lease.channel.row].difference_update(lease.descriptors)
-            self._active.remove(id(lease))
+            self._active.discard(id(lease))
+            if id(lease) in self._standing:
+                # The drain proves every remaining entry complete as well.
+                self._standing.remove(id(lease))
+                self._entries[lease.channel] -= self._lease_entries.pop(id(lease), 0)
             del self._leases[id(lease)]

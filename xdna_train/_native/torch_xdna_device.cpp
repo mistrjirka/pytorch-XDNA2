@@ -353,6 +353,18 @@ void sync_host_threads() {
 
 ShimDevice* xdna_device();
 
+// One hardware context per program file: families whose streams share a
+// program (dW and Adam on weight_update.xclbin) then dispatch without a
+// switch between them.  Contexts live as long as the process.
+ShimKernel* load_program_kernel(const std::filesystem::path& xclbin) {
+  static std::mutex mutex;
+  static auto* kernels = new std::map<std::string, ShimKernel*>();
+  std::lock_guard<std::mutex> lock(mutex);
+  auto& kernel = (*kernels)[xclbin.string()];
+  if (!kernel) kernel = shim_kernel_load(xdna_device(), xclbin.c_str(), nullptr, QOS_PRIORITY_NONE);
+  return kernel;
+}
+
 enum class XdnaCoherency : uint8_t {
   Clean = 0,
   HostDirty = 1,
@@ -2467,6 +2479,9 @@ struct IronStreamBuilder {
   std::string dir;
   std::string cmd;  // empty: only streams already on disk are used
   std::string xclbin;  // shared program file name inside dir
+  // A family whose streams run on another design's program (dW and Adam on
+  // weight_update.py): the design subcommand, also the stream files' prefix.
+  std::string prefix;
   bool sync = false;
 
   std::mutex m;
@@ -2478,7 +2493,7 @@ struct IronStreamBuilder {
   std::atomic<int> outstanding{0};  // queued or building (async mode)
 
   std::filesystem::path path(const std::string& key) const {
-    return std::filesystem::path(dir) / (key + ".bin");
+    return std::filesystem::path(dir) / ((prefix.empty() ? "" : prefix + "_") + key + ".bin");
   }
   bool exists(const std::string& key) const { return std::filesystem::exists(path(key)); }
 
@@ -2513,7 +2528,7 @@ struct IronStreamBuilder {
     std::filesystem::create_directories(dir, ec);
     const std::string log = dir + "/build.log";
     const std::string key_log = dir + "/build-" + key + ".log";
-    const std::string line = cmd + " --out " + shell_quote(dir) + " " + args +
+    const std::string line = cmd + " --out " + shell_quote(dir) + " " + (prefix.empty() ? "" : prefix + " ") + args +
         " > " + shell_quote(key_log) + " 2>&1";
     std::string sh = "/bin/sh", flag = "-c";
     char* argv[] = {sh.data(), flag.data(), const_cast<char*>(line.c_str()), nullptr};
@@ -4552,8 +4567,7 @@ struct XdnaConv3x3wDwRuntime {
 
   void load_kernel() {
     if (kernel) return;
-    const auto xclbin = std::filesystem::path(builder.dir) / "conv3x3w_dw.xclbin";
-    kernel = shim_kernel_load(xdna_device(), xclbin.c_str(), nullptr, QOS_PRIORITY_NONE);
+    kernel = load_program_kernel(std::filesystem::path(builder.dir) / builder.xclbin);
     TORCH_CHECK(kernel != nullptr, "failed to load conv3x3w_dw xclbin: ", shim_last_error());
     c = alloc(static_cast<size_t>(kCols * kRows * kAcc * 4), &c_ptr);
   }
@@ -4991,8 +5005,8 @@ const std::vector<uint32_t>* stream(XdnaAdamRuntime& rt, const Param& q) {
   std::lock_guard<std::mutex> lock(rt.mutex);
   if (!rt.kernel) {
     const auto xclbin = std::filesystem::path(rt.builder.dir) / rt.builder.xclbin;
-    rt.kernel = shim_kernel_load(xdna_device(), xclbin.c_str(), nullptr, QOS_PRIORITY_NONE);
-    TORCH_CHECK(rt.kernel, "failed to load adam.xclbin: ", shim_last_error());
+    rt.kernel = load_program_kernel(xclbin);
+    TORCH_CHECK(rt.kernel, "failed to load ", xclbin.string(), ": ", shim_last_error());
   }
   auto it = rt.words.find(q.key);
   if (it == rt.words.end()) {
@@ -16240,31 +16254,37 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("sync_build") = false);
   m.def(
       "configure_adam",
-      [](const std::string& dir, const std::string& build_cmd, int64_t, bool sync_build) {
+      [](const std::string& dir, const std::string& build_cmd, int64_t, bool sync_build,
+         const std::string& program, const std::string& prefix) {
         auto runtime = std::make_unique<XdnaAdamRuntime>();
         runtime->builder.dir = dir;
         runtime->builder.cmd = build_cmd;
-        runtime->builder.xclbin = "adam.xclbin";
+        runtime->builder.xclbin = program.empty() ? "adam.xclbin" : program;
+        runtime->builder.prefix = prefix;
         runtime->builder.sync = sync_build;
         adam_runtime_slot() = std::move(runtime);
       },
-      py::arg("dir"), py::arg("build_cmd"), py::arg("min_macs") = 0, py::arg("sync_build") = false);
+      py::arg("dir"), py::arg("build_cmd"), py::arg("min_macs") = 0, py::arg("sync_build") = false,
+      py::arg("program") = "", py::arg("prefix") = "");
   m.def(
       "configure_conv3x3w_dw",
       [](const std::string& dir,
          const std::string& build_cmd,
          int64_t min_macs,
-         bool sync_build) {
+         bool sync_build,
+         const std::string& program,
+         const std::string& prefix) {
         auto runtime = std::make_unique<XdnaConv3x3wDwRuntime>();
         runtime->builder.dir = dir;
         runtime->builder.cmd = build_cmd;
-        runtime->builder.xclbin = "conv3x3w_dw.xclbin";
+        runtime->builder.xclbin = program.empty() ? "conv3x3w_dw.xclbin" : program;
+        runtime->builder.prefix = prefix;
         runtime->builder.sync = sync_build;
         runtime->min_macs = min_macs;
         conv3x3w_dw_runtime_slot() = std::move(runtime);
       },
       py::arg("dir"), py::arg("build_cmd"), py::arg("min_macs") = 0,
-      py::arg("sync_build") = false);
+      py::arg("sync_build") = false, py::arg("program") = "", py::arg("prefix") = "");
   // CPU islands (cpu_islands.py): a CPU view of an XDNA tensor (non-owning:
   // the caller keeps the XDNA tensor alive) and an XDNA tensor holding a
   // CPU result.

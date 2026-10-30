@@ -12,7 +12,7 @@ order, one step, and every forward and dX weight object in F and D
 byte-equal to the host packer's (conv_pack.cpp, ported below) of the NPU's
 updated weights, prologue slots and the block's extra object untouched.
 
-usage: run_adam_hw.py ARTIFACT_DIR [CHUNKS CIN COUT [D_SLOT [F_S2 D_S2]]]
+usage: run_adam_hw.py ARTIFACT_DIR [CHUNKS CIN COUT [D_SLOT [F_S2 D_S2]]] [--combined]
 (holds adam.xclbin and the stream: adam.py --chunks CHUNKS --cin CIN --cout
 COUT --f-obs F --d-obs D [--d-slot 9] with F = 10 CIN / 64 + 1, D = D_SLOT
 COUT / 64 + 1; default 608 256 256, D_SLOT 10.  F_S2 / D_S2 > 0: the
@@ -25,6 +25,9 @@ from pathlib import Path
 import numpy as np
 import pyxrt
 
+# --combined: the streams of weight_update.py (dW, Adam and packs in one image).
+COMBINED = "--combined" in sys.argv
+sys.argv = [a for a in sys.argv if a != "--combined"]
 art = Path(sys.argv[1])
 CHUNKS, CIN, COUT = (int(v) for v in sys.argv[2:5]) if len(sys.argv) > 4 else (608, 256, 256)
 CHUNK = 1024
@@ -72,7 +75,7 @@ PER_COL = max(steps((COUT // 128) * (CIN // 64), F_S2), steps((CIN // 128) * (CO
 P_ELEMS = ROWS * IN_OBJ + 8 * PER_COL * ROWS * OUT_OBJ
 F_BYTES, D_BYTES = COUT // 128 * F_OBS * OBJ, CIN // 128 * D_OBS * OBJ
 dev = pyxrt.device(0)
-xb = pyxrt.xclbin(str(art / "adam.xclbin"))
+xb = pyxrt.xclbin(str(art / ("weight_update.xclbin" if COMBINED else "adam.xclbin")))
 dev.register_xclbin(xb)
 ctx = pyxrt.hw_context(dev, xb.get_uuid())
 k = pyxrt.kernel(ctx, "MLIR_AIE")
@@ -134,7 +137,7 @@ def pack_objects(w, cout, cin):
     return out.reshape(nob, nch, 9, OBJ)
 
 
-ins = np.fromfile(art / f"{KEY}.bin", dtype=np.uint32)
+ins = np.fromfile(art / f"{'adam_' if COMBINED else ''}{KEY}.bin", dtype=np.uint32)
 ibo = bo(ins.nbytes, 1, ins, instr=True)
 rng = np.random.default_rng(0)
 p = bf16(rng.standard_normal(N) * 0.05)

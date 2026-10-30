@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hardware check of conv3x3w_dw (weight gradient) against an FP32 reference.
 
-System python with pyxrt.  usage: run_conv3x3w_dw_hw.py ART_DIR [B,H,W,Cin,Cout[,g] ...]
+System python with pyxrt.  usage: run_conv3x3w_dw_hw.py ART_DIR [B,H,W,Cin,Cout[,g] ...] [--combined]
 ART_DIR holds conv3x3w_dw.xclbin and the per-pass streams
 (xdna_train/_designs/conv3x3w_dw.py stream_key).  A shape ending in ",g"
 runs the --g-state streams: every pass writes into one optimizer state
@@ -65,10 +65,13 @@ def unpack_pass(c, dw, ci_pass, co_pass, Cin, Cout):
 
 
 def main():
-    art = Path(sys.argv[1])
-    shapes = [tuple(s.split(",")) for s in sys.argv[2:]] or [("40", "36", "36", "256", "128")]
+    # --combined: the streams of weight_update.py (dW, Adam and packs in one image).
+    combined = "--combined" in sys.argv
+    argv = [a for a in sys.argv if a != "--combined"]
+    art = Path(argv[1])
+    shapes = [tuple(s.split(",")) for s in argv[2:]] or [("40", "36", "36", "256", "128")]
     dev = pyxrt.device(0)
-    xclbin = pyxrt.xclbin(str(art / "conv3x3w_dw.xclbin"))
+    xclbin = pyxrt.xclbin(str(art / ("weight_update.xclbin" if combined else "conv3x3w_dw.xclbin")))
     dev.register_xclbin(xclbin)
     ctx = pyxrt.hw_context(dev, xclbin.get_uuid())
     kern = pyxrt.kernel(ctx, "MLIR_AIE")
@@ -106,8 +109,8 @@ def main():
         state = None
         for p in range(chunks if s2 else -(-chunks // 2)):
             for q in range(-(-cochunks // 2)):
-                key = (f"g{groups}_w{wp}_c{4 * chunks if s2 else chunks}_d{cochunks}_p{p}_q{q}" + ("_s" if s2 else "")
-                       + ("_g" if g_state else ""))
+                key = (("dw_" if combined else "") + f"g{groups}_w{wp}_c{4 * chunks if s2 else chunks}_d{cochunks}_p{p}_q{q}"
+                       + ("_s" if s2 else "") + ("_g" if g_state else ""))
                 instr = np.fromfile(art / f"{key}.bin", dtype=np.uint32)
                 bo_i = pyxrt.bo(dev, instr.nbytes, pyxrt.bo.cacheable, kern.group_id(1))
                 bo_i.write(instr.tobytes(), 0)

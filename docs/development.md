@@ -218,8 +218,23 @@ complete 128x128 3x3 dW on 24 cores into canonical gradient state, Adam on all 3
 cores and both weight packs, in one image and one submission. Grid size and stage
 counts are runtime parameters: the 8x8 and 16x16 builds link identical core ELFs.
 `tests/run_mixed_array_hw.py OUT8 OUT16` loads only the first image and replays
-both streams. This is not training-scheduler integration. The production family
-generators do not import these allocation modules yet.
+both streams.
+
+`weight_update.py` is the production program on this path. One core image runs
+the dW engine (columns 0-5), Adam and both weight packs (all 32 cores). Each stream
+enables only its stages through runtime parameters. dW streams keep
+`conv3x3w_dw.py`'s arguments and layouts, Adam streams keep `adam.py`'s state order
+and buffers, so the backend binds them as before. The backend configures both
+families on this program's cache (`XDNA_WEIGHT_UPDATE_DIR`) and loads one hardware
+context for it: a step's dW passes and its Adam submission need no program switch.
+Stream files are `dw_<key>.bin` and `adam_<key>.bin`, built by `weight_update.py
+--out DIR dw|adam ...`. `split_transfers.py` holds the shared stage transfers.
+Check the streams with `tests/run_conv3x3w_dw_hw.py DIR SHAPES --combined` and
+`tests/run_adam_hw.py DIR ... --combined`. The old `conv3x3w_dw.py` and `adam.py`
+generators remain as layout references and stand-alone programs.
+
+Conv-family engines cannot join this image: their 60 KB window arena plus Adam's
+8 KB stack exceeds the 64 KB core memory. That boundary is a data-memory split.
 
 ## Architecture and reference
 

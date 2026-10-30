@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train/_designs"))
-from dma_program import DmaFrame, DmaLocks, ProgramDma
+from dma_program import DmaCapacityError, DmaFrame, DmaLocks, ProgramDma
 from dma_resources import DmaChannel, DmaDirection
 
 
@@ -71,6 +71,41 @@ class DmaProgramTest(unittest.TestCase):
         dma.retire_drained((mem, out), (out,))
         self.assertEqual(self.events[-2:], ["dma_await_task", "dma_free_task"])
         self.assertEqual(dma.resources.reserve(channel, 1).descriptors, (32,))
+
+    def test_sources_retire_only_awaited_shim_inputs(self):
+        dma = ProgramDma()
+        read = dma.configure(tile(0), NativeDirection.MM2S, 0, (DmaFrame(object(), 16),), issue_token=True)
+        quiet = dma.configure(tile(0), NativeDirection.MM2S, 1, (DmaFrame(object(), 16),))
+        out = dma.configure(tile(0), NativeDirection.S2MM, 0, (DmaFrame(object(), 16),), issue_token=True)
+        dma.start(read, quiet, out)
+        for tasks in ((quiet,), (out,), (read, read), ()):
+            with self.subTest(tasks=tasks), self.assertRaises(ValueError):
+                dma.retire_sources(tasks)
+        self.aiex.dma_await_task.assert_not_called()
+        dma.retire_sources((read,))
+        self.assertEqual(dma.resources.reserve(read.lease.channel, 1).descriptors, read.lease.descriptors)
+
+    def test_rings_queue_entries_within_the_channel_queue_and_retire_with_drains(self):
+        dma = ProgramDma()
+        ring = dma.configure_ring(tile(2), NativeDirection.S2MM, 0, (DmaFrame(object(), 16), DmaFrame(object(), 16)))
+        with self.assertRaises(ValueError):
+            dma.start(ring)
+        dma.queue_ring(ring, 600)  # 256 + 256 + 88 passes: three entries
+        writes = [c.kwargs for c in self.aiex.npu_write32.call_args_list]
+        self.assertEqual([w["value"] >> 16 for w in writes], [255, 255, 87])
+        self.assertEqual({w["address"] for w in writes}, {(2 << 20) | 0x1DE04})
+        with self.assertRaises(DmaCapacityError):
+            dma.queue_ring(ring, 257)  # two more entries: all or none
+        self.assertEqual(len(self.aiex.npu_write32.call_args_list), 3)
+        dma.queue_ring(ring, 1)
+        with self.assertRaises(DmaCapacityError):
+            dma.queue_ring(ring, 1)
+        dma.ring_progress(ring, 511)  # the first entry ends at pass 256
+        dma.queue_ring(ring, 1)
+        out = dma.configure(tile(0), NativeDirection.S2MM, 0, (DmaFrame(object(), 16),), issue_token=True)
+        dma.start(out)
+        dma.retire_drained((ring, out), (out,))
+        self.assertEqual(dma.resources.reserve(ring.lease.channel, 2).descriptors, ring.lease.descriptors)
 
     def test_invalid_drains_cannot_release_live_reservations(self):
         dma = ProgramDma()

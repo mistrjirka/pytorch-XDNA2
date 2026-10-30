@@ -38,12 +38,13 @@ def check(name, cond):
 
 
 def dw_stream_dir():
-    """The default dW stream cache (device.py: name + source hash)."""
+    """The default dW stream cache: the shared weight_update program's
+    (device.py: program name + source hash)."""
     from xdna_tools.design_sources import design_sources
 
     designs = Path(REPO) / "xdna_train" / "_designs"
     h = hashlib.sha256()
-    for source in design_sources(designs, "conv3x3w_dw"):
+    for source in design_sources(designs, "weight_update"):
         h.update(source.read_bytes())
     if "XDNA_IRON_PYTHON" not in os.environ:
         from xdna_tools import toolchain
@@ -51,7 +52,7 @@ def dw_stream_dir():
             h.update(toolchain.toolchain_id().encode())
     root = os.environ.get("TORCH_XDNA2_CACHE") or os.path.join(
         os.path.expanduser("~"), ".cache", "torch-xdna2")
-    return os.path.join(root, "conv3x3w_dw", h.hexdigest()[:16])
+    return os.path.join(root, "weight_update", h.hexdigest()[:16])
 
 
 def child(scenario):
@@ -74,7 +75,7 @@ def child(scenario):
     runs0 = dw_runs()
     if scenario != "ok_del_unread":
         # Make the deferred job fail in read_file(), before any NPU dispatch.
-        for f in glob.glob(os.path.join(os.environ["XDNA_CONV3X3W_DW_DIR"], "g*.bin")):
+        for f in glob.glob(os.path.join(os.environ["XDNA_WEIGHT_UPDATE_DIR"], "dw_g*.bin")):
             os.remove(f)
     if scenario == "fail_read_then_del":
         for i in range(2):
@@ -90,7 +91,7 @@ def child(scenario):
 
 def run_child(scenario, stream_dir):
     env = dict(os.environ)
-    env["XDNA_CONV3X3W_DW_DIR"] = stream_dir
+    env["XDNA_WEIGHT_UPDATE_DIR"] = stream_dir
     r = subprocess.run([sys.executable, os.path.abspath(__file__), "--child", scenario],
                        capture_output=True, text=True, env=env)
     return r

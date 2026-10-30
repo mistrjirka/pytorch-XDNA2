@@ -15,9 +15,9 @@ sys.path.insert(0, str(ROOT))
 from adam import default_aie_kernels, pack_rows, state_chunks
 from adam_engine import declare_adam_kernels, emit_adam, emit_pack
 from arena_port import ArenaPort, frame_view
-from broadcast_split_dataflow import (INPUT_PARTS, PACKET_BROADCAST, PACKET_ROWS,
-                                      create_broadcast_split_array, lock_value_address)
-from dma_program import DmaFrame, DmaLocks, ProgramDma
+from broadcast_split_dataflow import create_broadcast_split_array, lock_value_address
+from dma_program import ProgramDma
+import split_transfers as transfers
 from dw_engine import declare_dw_kernels, emit_dw
 from program_resources import write_code_resources
 from stage_storage import FrameStorage, StageStorage, StoragePlan, StorageType as T, plan_stage_storage
@@ -77,101 +77,36 @@ dma = ProgramDma()
 
 
 def frame(data, count, offset=0, locks=None, dims=None, packet=None):
-    return DmaFrame(data, count, offset, packet, locks, tuple(dims) if dims else None)
+    return transfers.frame(data, count, offset, locks, dims, packet)
 
 
 def task(tile, direction, channel, frames, repeat=0, token=False):
     return dma.configure(tile, direction, channel, frames, repeat_count=repeat, issue_token=token)
 
 
-def finite_slots(tile, direction, channel, count, depth, slot_frames):
-    """Finite chains over `count` slot uses: full rings plus a tail.
-
-    `slot_frames(slot)` lists one slot use's frames (several for a split or
-    interleaved inputs). Never reset a DMA channel on live storage instead.
-    """
-    whole, tail = divmod(count, depth)
-    result = []
-    if whole:
-        result.append(task(tile, direction, channel,
-                           [f for slot in range(depth) for f in slot_frames(slot)], repeat=whole - 1))
-    if tail:
-        result.append(task(tile, direction, channel, [f for slot in range(tail) for f in slot_frames(slot)]))
-    return result
-
-
 def finite_frames(tile, direction, channel, count, depth, make_slot):
-    return finite_slots(tile, direction, channel, count, depth, lambda slot: [make_slot(slot)])
+    return transfers.finite_slots(dma, tile, direction, channel, count, depth, lambda slot: [make_slot(slot)])
 
 
 def grouped_frames(tile, direction, channel, count, placement, make_row):
-    return finite_slots(tile, direction, channel, count, placement.frame.depth,
-                        lambda slot: [make_row(slot, row) for row in range(4)])
+    return transfers.finite_slots(dma, tile, direction, channel, count, placement.frame.depth,
+                                  lambda slot: [make_row(slot, row) for row in range(4)])
 
 
 def core_transfers(column, layout, incoming, outgoing, input_dims=None, second_dims=None):
-    """Core input 0 takes each slot's frame, then its second-input frame if any."""
-    tasks = []
-    for binding in array.cores[column]:
-        ie, iff, de, df, oe, of, ready = binding.locks
-        inp, out = layout.frame("in"), layout.frame("out")
-        second = layout.frame("second") if second_dims else None
-
-        def slot_frames(slot):
-            frames = [frame(binding.arena, inp.frame.frame_bytes, inp.slot_offset(slot), DmaLocks(ie, iff), input_dims)]
-            if second is not None:
-                frames.append(frame(binding.arena, second.frame.frame_bytes, second.slot_offset(slot),
-                                    DmaLocks(de, df), second_dims))
-            return frames
-        tasks += finite_slots(binding.tile, D.S2MM, 0, incoming, inp.frame.depth, slot_frames)
-        tasks += finite_frames(binding.tile, D.MM2S, 0, outgoing, out.frame.depth,
-                               lambda slot: frame(binding.arena, out.frame.frame_bytes, out.slot_offset(slot),
-                                                  DmaLocks(of, oe)))
-    return tasks
+    return transfers.core_transfers(dma, array.cores[column], layout, incoming, outgoing,
+                                    input_dims=input_dims, second_dims=second_dims)
 
 
 def memory_transfers(column, layout, incoming, outgoing, split):
-    binding = array.memory[column]
-    arena, ml = binding.arena, binding.locks
-    inp, out = layout.frame("in"), layout.frame("out")
-    tasks = finite_frames(binding.tile, D.S2MM, 4, incoming, inp.frame.depth,
-                          lambda slot: frame(arena, inp.frame.frame_bytes, inp.slot_offset(slot),
-                                             DmaLocks(ml[0], ml[1], INPUT_PARTS, INPUT_PARTS)))
-    if split:
-        tasks += grouped_frames(binding.tile, D.MM2S, 0, incoming, inp,
-                                lambda slot, row: frame(arena, inp.frame.frame_bytes // 4,
-                                    inp.slot_offset(slot) + row * inp.frame.frame_bytes // 4,
-                                    DmaLocks(ml[1], ml[0]),
-                                    packet=(0, PACKET_ROWS[row])))
-    else:
-        # Broadcast the window, then each row's own slice of the second input.
-        second = layout.frame("second")
-        tasks += finite_frames(binding.tile, D.S2MM, 5, incoming, second.frame.depth,
-                               lambda slot: frame(arena, second.frame.frame_bytes, second.slot_offset(slot),
-                                                  DmaLocks(ml[10], ml[11], INPUT_PARTS, INPUT_PARTS)))
-        part = second.frame.frame_bytes // INPUT_PARTS
-        tasks += finite_slots(binding.tile, D.MM2S, 0, incoming, inp.frame.depth, lambda slot: [
-            frame(arena, inp.frame.frame_bytes, inp.slot_offset(slot),
-                  DmaLocks(ml[1], ml[0], INPUT_PARTS, INPUT_PARTS), packet=(0, PACKET_BROADCAST)),
-            *(frame(arena, part, second.slot_offset(slot) + row * part, DmaLocks(ml[11], ml[10]),
-                    packet=(0, PACKET_ROWS[row])) for row in range(4))])
-    for row in range(4):
-        tasks += finite_frames(binding.tile, D.S2MM, row, outgoing, out.frame.depth,
-                               lambda slot: frame(arena, out.frame.frame_bytes // 4,
-                                    out.slot_offset(slot) + row * out.frame.frame_bytes // 4,
-                                    DmaLocks(ml[2 + 2 * row], ml[3 + 2 * row])))
-    tasks += grouped_frames(binding.tile, D.MM2S, 1, outgoing, out,
-                            lambda slot, row: frame(arena, out.frame.frame_bytes // 4,
-                                out.slot_offset(slot) + row * out.frame.frame_bytes // 4,
-                                DmaLocks(ml[3 + 2 * row], ml[2 + 2 * row])))
-    return tasks
+    # dW's second input: core row q reads its 32 output channels of the
+    # column's [4 rows][64 pixels][32] slot.
+    return transfers.memory_transfers(dma, array.memory[column], layout, incoming, outgoing, split=split,
+                                      second_slices=None if split else lambda row: (row * 4096, None, 4096))
 
 
 def output_depth(depth):
-    for column in range(8):
-        for row in range(4):
-            npu_write32(address=lock_value_address(column, row + 2, 4), value=depth)
-            npu_write32(address=lock_value_address(column, 1, 2 + 2 * row), value=depth)
+    transfers.output_depth(array, depth)
 
 
 out = args.output

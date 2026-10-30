@@ -27,7 +27,8 @@ OBJECT_COLUMN = 0
 
 
 def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: StoragePlan, *,
-                                 input_depth: int, second_depth: int, output_depth: int):
+                                 input_depth: int, second_depth: int, output_depth: int,
+                                 parameter_count: int = 4):
     import numpy as np
     from aie.dialects.aie import WireBundle, buffer, flow, lock, packetflow, tile
 
@@ -35,10 +36,11 @@ def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: Stor
         require_integer(depth, "buffer depth")
         if depth > 63:
             raise ValueError("buffer depth exceeds a lock counter")
+    require_integer(parameter_count, "parameter count")
     if max(input_depth, second_depth) * INPUT_PARTS > 63:
         raise ValueError("input row parts exceed a lock counter")
     if (not isinstance(core_storage, StoragePlan) or core_storage.required_bytes > 65536
-            or core_storage.stack_bytes == 0 or core_storage.persistent_bytes < 48):
+            or core_storage.stack_bytes == 0 or core_storage.persistent_bytes < 32 + 4 * parameter_count):
         raise ValueError("core storage needs a stack, cursors and parameters within 64 KiB")
     if not isinstance(memory_storage, StoragePlan) or memory_storage.required_bytes > 524288:
         raise ValueError("memory-tile storage exceeds 512 KiB")
@@ -61,8 +63,8 @@ def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: Stor
             locks = tuple(lock(ct, lock_id=i, init=input_depth if i == 0 else second_depth if i == 2
                                else output_depth if i == 4 else 0) for i in range(7))
             # AIE2P aligned buffers need a 32-byte base, including small RTPs.
-            parameters = buffer(ct, np.ndarray[(4,), np.dtype[np.int32]],
-                                initial_value=np.zeros(4, np.int32), use_write_rtp=True,
+            parameters = buffer(ct, np.ndarray[(parameter_count,), np.dtype[np.int32]],
+                                initial_value=np.zeros(parameter_count, np.int32), use_write_rtp=True,
                                 name=f"parameters_{column}_{row}", address=core_storage.stack_bytes + 32)
             col_cores.append(CoreBinding(ct, arena, cursors, parameters, locks))
         cores.append(tuple(col_cores))

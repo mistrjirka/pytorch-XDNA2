@@ -155,13 +155,19 @@ def _iron_python() -> str:
     return ""
 
 
-def _configure_iron_family(name: str, configure, min_macs: int) -> None:
-    """Configure an on-demand IRON family and hash all its source dependencies."""
+def _configure_iron_family(name: str, configure, min_macs: int, *, program: str = "", stage: str = "") -> None:
+    """Configure an on-demand IRON family and hash all its source dependencies.
+
+    `program`: the design whose shared program the family's streams run on
+    (its sources, cache and xclbin); `stage` is that design's subcommand and
+    the streams' file prefix.
+    """
     import shlex
     from xdna_tools.design_sources import design_sources
 
     designs = _ROOT / "_designs"
-    sources = design_sources(designs, name)
+    design = program or name
+    sources = design_sources(designs, design)
     if not all(p.is_file() for p in sources):
         return
     h = hashlib.sha256()
@@ -169,7 +175,7 @@ def _configure_iron_family(name: str, configure, min_macs: int) -> None:
         h.update(p.read_bytes())
     from xdna_tools import toolchain
     from ._build import _cache_root
-    env = name.upper()
+    env = design.upper()
     managed = False
     explicit = "XDNA_IRON_PYTHON" in os.environ
     cached = toolchain.managed_python() if not explicit else None
@@ -183,7 +189,7 @@ def _configure_iron_family(name: str, configure, min_macs: int) -> None:
     if managed:
         # Never mix programs built by a different compiler with these streams.
         h.update(toolchain.toolchain_id().encode())
-    cache = Path(os.environ.get(f"XDNA_{env}_DIR") or _cache_root() / name / h.hexdigest()[:16])
+    cache = Path(os.environ.get(f"XDNA_{env}_DIR") or _cache_root() / design / h.hexdigest()[:16])
     build_cmd = ""
     if python:
         if managed:
@@ -192,13 +198,15 @@ def _configure_iron_family(name: str, configure, min_macs: int) -> None:
         else:
             command = ["nice", "-n", "10", str(Path(python).expanduser()), str(sources[0])]
         build_cmd = shlex.join(command)
-    if not build_cmd and not (cache / f"{name}.xclbin").is_file():
+    if not build_cmd and not (cache / f"{design}.xclbin").is_file():
         return
+    shared = {"program": f"{design}.xclbin", "prefix": stage} if program else {}
     configure(
         str(cache),
         build_cmd,
-        int(os.environ.get(f"XDNA_{env}_MIN_MACS", str(min_macs))),
+        int(os.environ.get(f"XDNA_{name.upper()}_MIN_MACS", str(min_macs))),
         os.environ.get("XDNA_CONV3X3W_SYNC_BUILD", "0") == "1",
+        **shared,
     )
 
 
@@ -285,10 +293,12 @@ def register_xdna_device() -> None:
         # NPU row layout chain; lab04's 16x16 trunk (2.4 GMAC) is 20 % faster
         # with its dW on the NPU (docs/fusion-analysis.md stage 6).
         if os.environ.get("XDNA_CONV3X3W_DW", "1") == "1":
-            _configure_iron_family("conv3x3w_dw", _C.configure_conv3x3w_dw, 2_000_000_000)
+            _configure_iron_family("conv3x3w_dw", _C.configure_conv3x3w_dw, 2_000_000_000,
+                                   program="weight_update", stage="dw")
         # The optimizer engine (plan step 5): Adam / AdamW of eligible 3x3
-        # conv weights with their state on the NPU.
-        _configure_iron_family("adam", _C.configure_adam, 0)
+        # conv weights with their state on the NPU.  It shares one program
+        # with the dW, so a step's dW passes and Adam need no switch.
+        _configure_iron_family("adam", _C.configure_adam, 0, program="weight_update", stage="adam")
 
     # Full-frame (B4, 584x564) families.  Each has a kill switch for A/B runs and
     # an artifact-directory override.  Weights stay resident in the "fast" q4

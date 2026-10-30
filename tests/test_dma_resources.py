@@ -105,6 +105,9 @@ class DmaResourcesTest(unittest.TestCase):
                 DmaLocks(object(), object(), acquire_value=value)
         self.assertEqual(DmaLocks(object(), object(), 1, 0).release_value, 0)
         self.assertEqual(DmaFrame(object(), 12, dimensions=((3, 8), (4, 1))).length, 12)
+        with self.assertRaises(ValueError):
+            DmaFrame(object(), 12, dimensions=((3, 0), (4, 1)))
+        self.assertEqual(DmaFrame(object(), 12, dimensions=((5, 0), (1, 0), (3, 8), (4, 1))).length, 12)
         dims = ((7, 128), (2, 16), (3, 4), (4, 1))
         self.assertEqual(DmaFrame(object(), 24, dimensions=dims).length, 24)
         with self.assertRaises(ValueError):
