@@ -6,7 +6,9 @@ ART_DIR holds conv3x3w_dw.xclbin and the per-pass streams
 (xdna_train/_designs/conv3x3w_dw.py stream_key).  A shape ending in ",g"
 runs the --g-state streams: every pass writes into one optimizer state
 buffer (adam.py's chunk order, G slots), read back from there; the other
-slots must stay untouched.
+slots must stay untouched.  ",sg": the stride-2 streams (--s2 1 --g-state
+1; B, H, W the input's) into the state, from the input's 2x2 phases (the
+filler after the real chunks may be written).
 """
 import sys
 import time
@@ -29,6 +31,20 @@ def dw_ref(x, dy):
     for ky in range(3):
         for kx in range(3):
             out[:, :, ky, kx] = np.einsum("bohw,bihw->oi", dy, xp[:, :, ky:ky + H, kx:kx + W],
+                                          optimize=True)
+    return out
+
+
+def dw_ref_s2(x, dy):
+    """dW of a 3x3 stride-2 pad-1 conv: dy[o][i][j] meets x at (2 i + ky - 1, 2 j + kx - 1)."""
+    B, C, H, W = x.shape
+    xp = np.zeros((B, C, H + 2, W + 2), np.float32)
+    xp[:, :, 1:-1, 1:-1] = x
+    Ho, Wo = dy.shape[2], dy.shape[3]
+    out = np.zeros((dy.shape[1], C, 3, 3), np.float32)
+    for ky in range(3):
+        for kx in range(3):
+            out[:, :, ky, kx] = np.einsum("bohw,bihw->oi", dy, xp[:, :, ky:ky + 2 * Ho:2, kx:kx + 2 * Wo:2],
                                           optimize=True)
     return out
 
@@ -60,13 +76,19 @@ def main():
     ok = True
     for shape in shapes:
         B, H, W, Cin, Cout = (int(v) for v in shape[:5])
-        g_state = len(shape) > 5 and shape[5] == "g"
-        wp, _, groups = h.geometry(B, H, W)
+        mode = shape[5] if len(shape) > 5 else ""
+        g_state, s2 = "g" in mode, "s" in mode
+        Ho, Wo = (H // 2, W // 2) if s2 else (H, W)
+        wp, _, groups = h.geometry(B, Ho, Wo)
         chunks, cochunks = -(-Cin // 64), -(-Cout // 64)
         x = rng.standard_normal((B, Cin, H, W), dtype=np.float32)
-        dy = rng.standard_normal((B, Cout, H, W), dtype=np.float32)
+        dy = rng.standard_normal((B, Cout, Ho, Wo), dtype=np.float32)
         xb, db = h.bf16_value(h.bf16_bits(x)), h.bf16_value(h.bf16_bits(dy))
-        xs, ds = h.pack_input(xb, chunks), h.pack_input(db, cochunks)
+        if s2:  # phase (a, b) of x at channels (2 a + b) Cin on the half grid
+            xs = h.pack_input(np.concatenate([xb[:, :, a::2, b::2] for a in range(2) for b in range(2)], 1), 4 * chunks)
+        else:
+            xs = h.pack_input(xb, chunks)
+        ds = h.pack_input(db, cochunks)
         bo_x = pyxrt.bo(dev, xs.nbytes, pyxrt.bo.host_only, kern.group_id(3))
         bo_d = pyxrt.bo(dev, ds.nbytes, pyxrt.bo.host_only, kern.group_id(4))
         n_state = (-(-(Cout // 128 * Cin // 64 * 72 + 1) // 32) * 32) * 2560  # floats (conv3x3w_dw.state_chunks)
@@ -82,9 +104,10 @@ def main():
         dw = np.zeros((Cout, Cin, 3, 3), np.float32)
         total = 0.0
         state = None
-        for p in range(-(-chunks // 2)):
+        for p in range(chunks if s2 else -(-chunks // 2)):
             for q in range(-(-cochunks // 2)):
-                key = f"g{groups}_w{wp}_c{chunks}_d{cochunks}_p{p}_q{q}" + ("_g" if g_state else "")
+                key = (f"g{groups}_w{wp}_c{4 * chunks if s2 else chunks}_d{cochunks}_p{p}_q{q}" + ("_s" if s2 else "")
+                       + ("_g" if g_state else ""))
                 instr = np.fromfile(art / f"{key}.bin", dtype=np.uint32)
                 bo_i = pyxrt.bo(dev, instr.nbytes, pyxrt.bo.cacheable, kern.group_id(1))
                 bo_i.write(instr.tobytes(), 0)
@@ -108,12 +131,12 @@ def main():
             g = st[:real, :4096].copy().view(np.float32).reshape(Cout // 128, Cin // 64, 9, 4, 2, 4, 4, 8, 8)
             # ob ch t rowc half cib cob a e -> co (ob rowc cob e), ci (ch half cib a), t
             dw = g.transpose(0, 3, 6, 8, 1, 4, 5, 7, 2).reshape(Cout, Cin, 3, 3)
-            kept = bool(np.all(st[:real, 4096:] == 0x5A) and np.all(st[real:] == 0x5A))
-        ref = dw_ref(xb, db)
+            kept = bool(np.all(st[:real, 4096:] == 0x5A) and (s2 or np.all(st[real:] == 0x5A)))
+        ref = dw_ref_s2(xb, db) if s2 else dw_ref(xb, db)
         err = np.sqrt(((dw - ref) ** 2).mean() / (ref ** 2).mean())
         good = state == pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED and err < 2e-2 and kept  # bfp16 operands: ~9.4e-3 on this data
         ok &= good
-        gf = 2 * B * H * W * 9 * Cin * Cout / 1e9
+        gf = 2 * B * Ho * Wo * 9 * Cin * Cout / 1e9
         print(f"dW B{B} {H}x{W} Cin{Cin} Cout{Cout}: {1e3 * total:.2f} ms "
               f"({gf / total / 1e3:.2f} TF/s useful) rel RMS {err:.2e}{' state' if g_state else ''}"
               f"{'' if kept else ' OTHER SLOTS WRITTEN'} {'OK' if good else 'FAIL'}",

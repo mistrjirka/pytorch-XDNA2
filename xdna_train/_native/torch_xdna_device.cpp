@@ -1314,9 +1314,9 @@ struct XdnaStemRows {
   int64_t k = 0, s = 0, p = 0;
   uint64_t epoch = 0;
 };
-void attach_stem_rows(const at::Tensor& t, std::shared_ptr<XdnaStemRows> sr) {
+void attach_stem_rows(const at::Tensor& t, std::shared_ptr<XdnaStemRows> sr) {  // null: detach
   auto* allocation = allocation_from_tensor(t);
-  sr->epoch = allocation->write_epoch.load();
+  if (sr) sr->epoch = allocation->write_epoch.load();
   std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
   allocation->stem_rows = std::move(sr);
 }
@@ -4694,7 +4694,8 @@ struct XdnaConv3x3wDwRuntime {
   // G slots of a parameter's optimizer state s (adam.py's order), no
   // output sync or unpack.
   bool state_ready(const Conv3x3wDwPlan& p) {
-    bool ok = !p.stride2 && p.chunks % 2 == 0 && p.cochunks % 2 == 0;
+    // Stride 2 (_s_g): whole 128-channel blocks of real input chunks.
+    bool ok = p.chunks % (p.stride2 ? 8 : 2) == 0 && p.cochunks % 2 == 0;
     for (const auto& [key, args] : p.passes) ok = ok && builder.ready(key + "_g", args + " --g-state 1");
     return ok;
   }
@@ -4802,12 +4803,34 @@ int64_t state_chunks(int64_t cin, int64_t cout) {  // adam.state_chunks
   const int64_t real = cout / 128 * cin / 64 * 72;
   return (real + 1 + kCores - 1) / kCores * kCores;
 }
-int64_t p_elems(int64_t cin, int64_t cout) {  // adam.py P: the scalars' copies + staging
+// adam.py P: the scalars' copies + staging.  A stride-2 layout of a kind
+// (f_s2, d_s2) packs per tap.
+int64_t p_elems(int64_t cin, int64_t cout, bool f_s2, bool d_s2) {
   auto cd = [](int64_t a, int64_t b) { return (a + b - 1) / b; };
   // adam.pack_steps: per kind the cheaper of the pair and tap schemes.
-  auto steps = [&](int64_t pairs) { return std::min(18 * cd(cd(pairs, kRows), kCols), 2 * cd(3 * pairs, kCols)); };
-  const int64_t per_col = std::max(steps(cout / 128 * (cin / 64)), steps(cin / 128 * (cout / 64)));
+  auto steps = [&](int64_t pairs, bool s2) {
+    const int64_t taps = 2 * cd(3 * pairs, kCols);
+    return s2 ? taps : std::min(18 * cd(cd(pairs, kRows), kCols), taps);
+  };
+  const int64_t per_col = std::max(steps(cout / 128 * (cin / 64), f_s2), steps(cin / 128 * (cout / 64), d_s2));
   return kRows * kInObj + kCols * per_col * kRows * kOutObj;
+}
+// adam.py s2_fwd_slots: the objects a stride-2 forward B uses per output
+// block (per phase its chunks, each [prologue,] its class taps; mode bit 1:
+// prologue objects, bit 2: a bias chunk after phase (0, 0)'s).
+int64_t s2_fwd_objects(int64_t nch, int64_t mode) {
+  const int64_t pro = (mode >> 1) & 1, nb = (mode >> 2) & 1;
+  int64_t n = 0;
+  for (int ph = 0; ph < 4; ++ph) n += (nch + (ph == 0 ? nb : 0)) * (pro + int64_t(kStride2Taps[ph].size()));
+  return n;
+}
+// adam.py s2_dx_slots: phase ph's first object in a dX block (FromDx2's
+// phase convs: per dY chunk [prologue, its class taps], d_s2 - 1 extra
+// objects after phase (0, 0)'s); ph 4: the objects used.
+int64_t s2_dx_base(int64_t ncho, int64_t d_s2, int ph) {
+  int64_t n = 0;
+  for (int p = 0; p < ph; ++p) n += ncho * (1 + int64_t(kStride2Taps[p].size())) + (p == 0 ? d_s2 - 1 : 0);
+  return n;
 }
 
 struct Param {
@@ -4816,6 +4839,8 @@ struct Param {
   c10::weak_intrusive_ptr<c10::StorageImpl> owner{c10::intrusive_ptr<c10::StorageImpl>()};
   int64_t cin = 0, cout = 0, chunks = 0, f_obs = 0, d_obs = 0;
   int64_t d_slot = kSlot;  // D's objects per dY chunk: 10 (prologue slot + taps) or 9 (taps only)
+  // A stride-2 conv's layouts (adam.py --f-s2 / --d-s2; 0: the plain ones).
+  int64_t f_s2 = 0, d_s2 = 0;
   std::shared_ptr<Conv3x3wPacked> s, p, f, d;
   std::string key, args;
   // The step's dW, written into G by the dW program (g_job), and the
@@ -4833,7 +4858,8 @@ struct Param {
   // output block a buffer over F's slice, bound by the chain stages as
   // their B (they write only the prologue / bias / stats objects).
   uint64_t f_epoch = 0;
-  std::vector<std::shared_ptr<Conv3x3wPacked>> f_views, d_views;  // D: per dX (input channel) block
+  // D: per dX (input channel) block; d_s2: per block and phase.
+  std::vector<std::shared_ptr<Conv3x3wPacked>> f_views, d_views;
   // P, M, V of S are the parameter's and its moments' values while those
   // tensors are the allocations and write epochs the last step left (their
   // host bytes are then pending host writes filled from S if read).
@@ -4895,18 +4921,28 @@ bool eligible(const at::Tensor& p, const at::Tensor& g, const at::Tensor& m, con
          p.size(0) % 128 == 0 && p.size(1) % 128 == 0 && !p.is_neg() && !g.is_neg();
 }
 
-// D's layout (and the stream packing it): d_slot objects per dY chunk, then
-// 6 spare objects (identity taps, the epilogue object).
-void set_d_layout(Param& q, int64_t d_slot) {
-  q.d_slot = d_slot;
-  q.d_obs = d_slot * q.cout / 64 + 6;
-  q.d = own_buffer(static_cast<size_t>(q.cin / 128 * q.d_obs * kObj));
+// F's and D's layouts (q.f_s2, q.d_slot, q.d_s2) and the stream packing
+// them.  F: per output block its objects, then 2 spare (bias, stats); D:
+// per input block its objects, then 6 spare (identity taps, the epilogue
+// object).  Buffers are re-made only when their size changes (a view a
+// replayed stage still holds keeps its sub-buffer).
+void set_layout(Param& q) {
+  const int64_t f_obs = (q.f_s2 ? s2_fwd_objects(q.cin / 64, q.f_s2) : kSlot * q.cin / 64) + 2;
+  const int64_t d_obs = (q.d_s2 ? s2_dx_base(q.cout / 64, q.d_s2, 4) : q.d_slot * q.cout / 64) + 6;
+  if (!q.f || f_obs != q.f_obs) q.f = own_buffer(static_cast<size_t>(q.cout / 128 * f_obs * kObj));
+  if (!q.d || d_obs != q.d_obs) q.d = own_buffer(static_cast<size_t>(q.cin / 128 * d_obs * kObj));
+  q.f_obs = f_obs;
+  q.d_obs = d_obs;
+  q.f_views.clear();
   q.d_views.clear();
+  const size_t pb = static_cast<size_t>(p_elems(q.cin, q.cout, q.f_s2, q.d_s2) * 2);
+  if (!q.p || q.p->bytes < pb) q.p = own_buffer(pb);
   const auto n = [](int64_t v) { return std::to_string(v); };
   q.key = "n" + n(q.chunks) + "_i" + n(q.cin) + "_o" + n(q.cout) + "_f" + n(q.f_obs) + "_d" + n(q.d_obs) +
-          (q.d_slot == kSlot ? "" : "_s" + n(q.d_slot));
+          (q.d_slot == kSlot ? "" : "_s" + n(q.d_slot)) + (q.f_s2 ? "_fs" + n(q.f_s2) : "") +
+          (q.d_s2 ? "_ds" + n(q.d_s2) : "");
   q.args = "--chunks " + n(q.chunks) + " --cin " + n(q.cin) + " --cout " + n(q.cout) + " --f-obs " + n(q.f_obs) +
-           " --d-obs " + n(q.d_obs) + " --d-slot " + n(q.d_slot);
+           " --d-obs " + n(q.d_obs) + " --d-slot " + n(q.d_slot) + " --f-s2 " + n(q.f_s2) + " --d-s2 " + n(q.d_s2);
 }
 
 Param& state_of(const at::Tensor& p) {
@@ -4918,21 +4954,30 @@ Param& state_of(const at::Tensor& p) {
   q.cout = p.size(0);
   q.cin = p.size(1);
   q.chunks = state_chunks(q.cin, q.cout);
-  q.f_obs = kSlot * q.cin / 64 + 2;
   q.s = own_buffer(static_cast<size_t>(q.chunks * kInObj * 2));
-  q.p = own_buffer(static_cast<size_t>(p_elems(q.cin, q.cout) * 2));
-  q.f = own_buffer(static_cast<size_t>(q.cout / 128 * q.f_obs * kObj));
-  set_d_layout(q, kSlot);  // until a backward chain stage reads the dX (note_dx_layout)
+  set_layout(q);  // plain until a chain stage reads another (note_fwd_layout, note_dx_layout)
   return q;
 }
 
 // The backward chain reads this weight's dX B with d_slot objects per dY
-// chunk: D follows from the next optimizer step (the engine rewrites all of
-// D each step; it is stale until then: f_epoch reset).
-void note_dx_layout(const at::Tensor& weight, int64_t d_slot) {
+// chunk (d_s2 > 0: FromDx2's phase layout): D follows from the next optimizer
+// step (the engine rewrites all of F and D each step; they are stale until
+// then: f_epoch reset).
+void note_dx_layout(const at::Tensor& weight, int64_t d_slot, int64_t d_s2 = 0) {
   auto* q = find_param(weight);
-  if (!q || q->d_slot == d_slot) return;
-  set_d_layout(*q, d_slot);
+  if (!q || (q->d_slot == d_slot && q->d_s2 == d_s2)) return;
+  q->d_slot = d_slot;
+  q->d_s2 = d_s2;
+  set_layout(*q);
+  q->f_epoch = 0;
+}
+// The forward chain reads this weight's B in the stride-2 layout f_s2 (0:
+// plain).
+void note_fwd_layout(const at::Tensor& weight, int64_t f_s2) {
+  auto* q = find_param(weight);
+  if (!q || q->f_s2 == f_s2) return;
+  q->f_s2 = f_s2;
+  set_layout(*q);
   q->f_epoch = 0;
 }
 
@@ -5010,42 +5055,54 @@ std::atomic<uint64_t> g_npu_adam_f_reads{0};  // chain B buffers bound to F (no 
 
 std::atomic<uint64_t> g_npu_adam_d_reads{0};  // backward chain B buffers bound to D
 
-// Block ob's B buffer over the weight's packed weights, or null when they are
-// not the weight's current value or not in the layout the stage reads.
-// Forward (F): per output block, per input chunk the prologue slot + 9 taps,
-// then 2 spare objects (bias, stats).  dX (D, `slot` objects per dY chunk):
-// per input-channel block, then 6 spare objects (identity taps, epilogue).
-std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, int64_t ob, size_t bytes, int64_t slot) {
+// The layout a stage reads is the weight's: forward (dx false) the stride-2
+// mode s2 (0: plain), dX `slot` objects per dY chunk or FromDx2's s2.
+bool npu_adam_layout(const adam_engine::Param& q, bool dx, int64_t slot, int64_t s2) {
+  return dx ? q.d_s2 == s2 && (s2 || slot == q.d_slot) : q.f_s2 == s2;
+}
+
+// Block ob's B buffer over the weight's packed weights (a dX of the layout
+// s2: phase ph's), or null when they are not the weight's current value or
+// not in the layout the stage reads.  Forward (F): per output block, per
+// input chunk the prologue slot + 9 taps (s2: adam.py s2_fwd_slots), then 2
+// spare objects (bias, stats).  dX (D, `slot` objects per dY chunk; s2:
+// s2_dx_slots): per input-channel block, then 6 spare objects (identity
+// taps, epilogue).
+std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, int64_t ob, size_t bytes, int64_t slot,
+                                           int64_t s2 = 0, int ph = 0) {
   if (!adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return nullptr;
   auto* qp = adam_engine::find_param(weight);
   if (!qp) return nullptr;
   auto& q = *qp;
-  if (!q.f_epoch || write_epoch_of(weight) != q.f_epoch || (dx && slot != q.d_slot)) return nullptr;
+  if (!q.f_epoch || write_epoch_of(weight) != q.f_epoch || !npu_adam_layout(q, dx, slot, s2)) return nullptr;
   const auto& buf = dx ? q.d : q.f;
-  const int64_t nb = dx ? q.cin / 128 : q.cout / 128;
+  const int64_t nb = dx ? q.cin / 128 : q.cout / 128, parts = dx && s2 ? 4 : 1;
   const size_t block = static_cast<size_t>(dx ? q.d_obs : q.f_obs) * adam_engine::kObj;
-  if (bytes > block || ob >= nb) return nullptr;
+  const size_t at = dx && s2 ? static_cast<size_t>(adam_engine::s2_dx_base(q.cout / 64, s2, ph)) * adam_engine::kObj : 0;
+  if (bytes > block - at || ob >= nb) return nullptr;
   auto& views = dx ? q.d_views : q.f_views;
   if (views.empty()) {
-    for (int64_t b = 0; b < nb; ++b) {
-      auto v = std::make_shared<Conv3x3wPacked>();  // a view: not pooled, the buffer outlives it
-      v->bo = buf->sub(size_t(b) * block, block);
-      v->ptr = static_cast<uint8_t*>(buf->ptr) + size_t(b) * block;
-      v->bytes = block;
-      v->host_dirty = false;
-      views.push_back(std::move(v));
-    }
+    for (int64_t b = 0; b < nb; ++b)
+      for (int p = 0; p < parts; ++p) {
+        const size_t off = parts == 1 ? 0 : static_cast<size_t>(adam_engine::s2_dx_base(q.cout / 64, s2, p)) * adam_engine::kObj;
+        auto v = std::make_shared<Conv3x3wPacked>();  // a view: not pooled, the buffer outlives it
+        v->bo = buf->sub(size_t(b) * block + off, block - off);
+        v->ptr = static_cast<uint8_t*>(buf->ptr) + size_t(b) * block + off;
+        v->bytes = block - off;
+        v->host_dirty = false;
+        views.push_back(std::move(v));
+      }
   }
   (dx ? g_npu_adam_d_reads : g_npu_adam_f_reads).fetch_add(1, std::memory_order_relaxed);
-  return views[size_t(ob)];
+  return views[size_t(ob * parts + ph)];
 }
 
 // True when npu_adam_b will give every block of this weight (the chain need
 // not read the weight on the host: it is a pending fill from S).
-bool npu_adam_current(const at::Tensor& weight, bool dx, int64_t slot) {
+bool npu_adam_current(const at::Tensor& weight, bool dx, int64_t slot, int64_t s2 = 0) {
   if (!adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return false;
   auto* q = adam_engine::find_param(weight);
-  return q && q->f_epoch && write_epoch_of(weight) == q->f_epoch && (!dx || slot == q->d_slot);
+  return q && q->f_epoch && write_epoch_of(weight) == q->f_epoch && npu_adam_layout(*q, dx, slot, s2);
 }
 
 bool npu_adam_weight(const at::Tensor& weight) {
@@ -12102,6 +12159,9 @@ std::optional<std::pair<at::Tensor, at::Tensor>> stem_shift_operands(const at::T
   const int64_t n = G * G * s * s * C;
   if (n > 64 || weight.size(3) != K || g.B != B || !is_xdna(input)) return std::nullopt;
   ScopedMappedCpu phase("npu_chain.stem_pack");
+  // The last step's rows (a pending dW holds its own reference): released
+  // before the acquire, so a replayed flush gets the same buffer back.
+  attach_stem_rows(input, nullptr);
   ensure_host_current(input);
   ensure_host_current(weight);
   const auto x = cpu_alias(input).contiguous();
@@ -12914,9 +12974,14 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
     }
     if (S[k].kind == ChainStage::Conv) {
       const auto& weight = *conv_w(k);
-      // Every block's taps from F (plain branch below): no host weight.
-      const bool w_on_npu = parts[k].empty() && !k1[k] && !s2[k] && chunks == weight.size(1) / 64 &&
-                            npu_adam_current(weight, false, 10);
+      // Every block's taps from F (plain and stride-2 branches below): no
+      // host weight.  A stride-2 3x3 reads F in tap class order, with a
+      // prologue object per chunk after the split, a bias chunk (adam.py
+      // --f-s2); the next optimizer step writes the layout noted here.
+      const bool whole = parts[k].empty() && !k1[k] && !k4[k] && chunks == weight.size(1) / 64;
+      const int64_t f_s2 = s2[k] ? 1 | (split_of[k] >= 0 ? 2 : 0) | (bias[k] ? 4 : 0) : 0;
+      if (whole) adam_engine::note_fwd_layout(weight, f_s2);
+      const bool w_on_npu = whole && npu_adam_current(weight, false, 10, f_s2);
       at::Tensor w;
       if (!w_on_npu) {
         ensure_host_current(weight);
@@ -13004,16 +13069,21 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
                 tap.push_back(k4[k] ? ty * 3 + tx : kStride2Kernel[a][ty] * 3 + kStride2Kernel[bq][tx]);
               }
           }
-          std::vector<uint8_t> wk(c0.size() * kObj);
-          xdna_conv3x3w_pack_weights_plan_bfp16(k4[k] ? static_cast<const uint16_t*>(wq.const_data_ptr()) : wptr, wk.data(),
-                                                int(cout_r[k]), int(k4[k] ? 4 * cin[k] : cin_r[k]), int(c0.size()), c0.data(),
-                                                tap.data(), int(ob));
+          std::vector<uint8_t> wk(w_on_npu ? 0 : c0.size() * kObj);
+          if (!w_on_npu)
+            xdna_conv3x3w_pack_weights_plan_bfp16(k4[k] ? static_cast<const uint16_t*>(wq.const_data_ptr()) : wptr, wk.data(),
+                                                  int(cout_r[k]), int(k4[k] ? 4 * cin[k] : cin_r[k]), int(c0.size()),
+                                                  c0.data(), tap.data(), int(ob));
           // With the split: each chunk's prologue object before its taps (the
           // bias chunk's an identity: it zeroes pads of the ones only).
           const bool pro = split_of[k] >= 0;
           const size_t nbias = bias[k] ? taps[0].size() : 0;
-          auto bb = acquire_packed((c0.size() + nbias + (stats[k] ? 1 : 0) + (pro ? size_t(4 * chunks) + (bias[k] ? 1 : 0) : 0)) *
-                                   kObj);
+          const size_t b_bytes =
+              (c0.size() + nbias + (stats[k] ? 1 : 0) + (pro ? size_t(4 * chunks) + (bias[k] ? 1 : 0) : 0)) * kObj;
+          // F's taps in the same places (adam.py s2_fwd_slots): only the
+          // other objects written.
+          auto bb = w_on_npu ? npu_adam_b(weight, false, ob, b_bytes, 10, f_s2) : acquire_packed(b_bytes);
+          TORCH_CHECK(bb, "conv chain: the optimizer engine's F does not fit the stride-2 stage");
           auto* b = static_cast<uint8_t*>(bb->ptr);
           size_t done = 0;  // objects of wk written
           auto put_phase = [&](int ph) {
@@ -13023,7 +13093,7 @@ bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<
                 b += kObj;
               }
               const size_t nt = taps[size_t(ph)].size();
-              std::memcpy(b, wk.data() + done * kObj, nt * kObj);
+              if (!w_on_npu) std::memcpy(b, wk.data() + done * kObj, nt * kObj);
               b += nt * kObj;
               done += nt;
             }
@@ -14343,8 +14413,19 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
     const int64_t c = cw[k], O = cdy[k], ay = O / 64;
     const auto* dy = &pdx[k].dy;
     const auto& weight = *tensor_arg(*order[S[k].conv], 2);
-    ensure_host_current(weight);
-    const auto w = cpu_alias(weight).contiguous();
+    // The optimizer engine's D in FromDx2's phase layout (adam.py --d-s2:
+    // phase (0, 0)'s B has the 1x1 shortcut's 2 objects per chunk after it),
+    // written by the next step once noted here.
+    const int64_t d_s2 =
+        1 + (S[k].conv2 >= 0 ? 2 * (Grid::pad(tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1)) / 64) : 0);
+    const bool whole = !dx_k4(k) && ay * 64 == weight.size(0) && c == weight.size(1);
+    if (whole) adam_engine::note_dx_layout(weight, adam_engine::kSlot, d_s2);
+    const bool w_on_npu = whole && npu_adam_current(weight, true, adam_engine::kSlot, d_s2);
+    at::Tensor w;
+    if (!w_on_npu) {
+      ensure_host_current(weight);
+      w = cpu_alias(weight).contiguous();
+    }
     // The 1x1 shortcut: its dY and, as phase (0, 0)'s extra chunks, the
     // centre-tap objects of its transposed weight (a forward conv of dY2).
     const auto* dy2 = &pdx[k].dy2;
@@ -14378,32 +14459,39 @@ bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_pt
       const int a = kStride2Phases[ph][0], bb = kStride2Phases[ph][1];
       const bool f4 = dx_k4(k);
       const auto& taps = kStride2Taps[f4 ? 3 : ph];
-      auto wt = at::zeros({cw_r[k], cdy_r[k], 3, 3}, w.options());
       std::vector<int> c0, tap;
       for (int64_t ch = 0; ch < ay; ++ch)
         for (const auto& [cy, cx] : taps) {
           c0.push_back(int(ch * R::kKStep));
           tap.push_back(cy * 3 + cx);
         }
-      for (const auto& [cy, cx] : taps) {
-        wt.select(2, cy).select(2, cx).copy_(
-            f4 ? w.select(2, 3 - a - 2 * cy).select(2, 3 - bb - 2 * cx).t()
-               : w.select(2, kStride2Kernel[a][2 - a - cy]).select(2, kStride2Kernel[bb][2 - bb - cx]).t());
+      at::Tensor wt;
+      if (!w_on_npu) {
+        wt = at::zeros({cw_r[k], cdy_r[k], 3, 3}, w.options());
+        for (const auto& [cy, cx] : taps) {
+          wt.select(2, cy).select(2, cx).copy_(
+              f4 ? w.select(2, 3 - a - 2 * cy).select(2, 3 - bb - 2 * cx).t()
+                 : w.select(2, kStride2Kernel[a][2 - a - cy]).select(2, kStride2Kernel[bb][2 - bb - cx]).t());
+        }
       }
       const size_t nt = taps.size();
       const int64_t extra = ph == 0 ? ay2 : 0;
       for (int64_t ob = 0; ob < nob; ++ob) {
-        std::vector<uint8_t> wpk(c0.size() * kObj);
-        xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(), int(cw_r[k]),
-                                              int(cdy_r[k]), int(c0.size()), c0.data(), tap.data(), int(ob));
+        std::vector<uint8_t> wpk(w_on_npu ? 0 : c0.size() * kObj);
+        if (!w_on_npu)
+          xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(),
+                                                int(cw_r[k]), int(cdy_r[k]), int(c0.size()), c0.data(), tap.data(),
+                                                int(ob));
         // B: per chunk its prologue object, then its taps (phase 0: then the
-        // shortcut's chunks, one tap each).
-        auto bo = acquire_packed((static_cast<size_t>(ay) * (nt + 1) + size_t(extra) * 2) * kObj);
+        // shortcut's chunks, one tap each); D's taps in the same places.
+        const size_t b_bytes = (static_cast<size_t>(ay) * (nt + 1) + size_t(extra) * 2) * kObj;
+        auto bo = w_on_npu ? npu_adam_b(weight, true, ob, b_bytes, adam_engine::kSlot, d_s2, ph) : acquire_packed(b_bytes);
+        TORCH_CHECK(bo, "conv chain: the optimizer engine's D does not fit the FromDx2 stage");
         auto* pb = static_cast<uint8_t*>(bo->ptr);
         for (int64_t ch = 0; ch < ay; ++ch) {
           auto* o = pb + static_cast<size_t>(ch) * (nt + 1) * kObj;
           write_prologue_object(o, dy->seg ? &*dy->seg : nullptr, ch * R::kKStep, cdy_r[k], gh.wp, gh.H, gh.m_total, 0);
-          std::memcpy(o + kObj, wpk.data() + static_cast<size_t>(ch) * nt * kObj, nt * kObj);
+          if (!w_on_npu) std::memcpy(o + kObj, wpk.data() + static_cast<size_t>(ch) * nt * kObj, nt * kObj);
         }
         for (int64_t ch = 0; ch < extra; ++ch) {
           auto* o = pb + (static_cast<size_t>(ay) * (nt + 1) + size_t(ch) * 2) * kObj;

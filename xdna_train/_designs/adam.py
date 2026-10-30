@@ -34,13 +34,21 @@ taps x 2 halves), a column's 4 rows 4 consecutive pairs (pairs padded to a
 multiple of 4: padded rows read chunk 0 and are not copied).
 Scope: cin, cout multiples of 128.
 
+A stride-2 conv's B buffers hold the same objects in other places
+(s2_fwd_slots, s2_dx_slots): --f-s2 MODE (bit 0: the forward B in tap
+class order, bit 1: a prologue object before each chunk's taps, bit 2: a
+bias chunk after phase (0, 0)'s chunks) and --d-s2 N (the dX B as the 4
+phase convs of FromDx2, N - 1 extra objects after phase (0, 0)'s: the 1x1
+shortcut's).  Those pack per tap (the pair scheme needs a pair's 9 taps
+in consecutive objects).
+
 Every stream uses every FIFO of every column: the shim DMA channels a
 stream's compile assigns follow the FIFOs its runtime uses, and all streams
 share one xclbin (a stream packing in columns its xclbin's stream left
 idle hung: ERT timeout).  So each stream ends with a copy of the scalars'
 first object onto itself in every column (the same bytes).
 
-Build: python adam.py --out DIR --chunks N --cin I --cout O --f-obs F --d-obs D
+Build: python adam.py --out DIR --chunks N --cin I --cout O --f-obs F --d-obs D [--f-s2 M] [--d-s2 N]
 (writes DIR/adam.xclbin + DIR/<key>.bin)
 """
 
@@ -74,8 +82,47 @@ MAX_ITER = 64            # shim BD iteration counter limit
 RTP_LEN = 4
 
 
-def stream_key(chunks, cin, cout, f_obs, d_obs, d_slot=SLOT):
-    return f"n{chunks}_i{cin}_o{cout}_f{f_obs}_d{d_obs}" + ("" if d_slot == SLOT else f"_s{d_slot}")
+# The stride-2 conv's tap classes 1-4 (conv3x3w.TAPS; the backend's
+# kStride2Taps): phase (a, b) = class 1 + 2 a + b, half-grid tap (ty, tx)
+# is kernel (S2_KERNEL[a][ty], S2_KERNEL[b][tx]).
+S2_TAPS = [[(1, 1)], [(1, 0), (1, 1)], [(0, 1), (1, 1)], [(0, 0), (0, 1), (1, 0), (1, 1)]]
+S2_KERNEL = [[-1, 1], [0, 2]]
+
+
+def stream_key(chunks, cin, cout, f_obs, d_obs, d_slot=SLOT, f_s2=0, d_s2=0):
+    return (f"n{chunks}_i{cin}_o{cout}_f{f_obs}_d{d_obs}" + ("" if d_slot == SLOT else f"_s{d_slot}")
+            + (f"_fs{f_s2}" if f_s2 else "") + (f"_ds{d_s2}" if d_s2 else ""))
+
+
+def s2_fwd_slots(nch, mode):
+    """--f-s2: {(chunk, kernel tap): object in a 128-output block's region},
+    objects used.  Per phase its chunks, each [prologue,] its class taps;
+    the bias chunk's objects (host-written) after phase (0, 0)'s."""
+    pro, nb = (mode >> 1) & 1, (mode >> 2) & 1
+    at, base = {}, 0
+    for ph, taps in enumerate(S2_TAPS):
+        a, b = divmod(ph, 2)
+        for ch in range(nch):
+            for j, (ty, tx) in enumerate(taps):
+                at[ch, 3 * S2_KERNEL[a][ty] + S2_KERNEL[b][tx]] = base + ch * (pro + len(taps)) + pro + j
+        base += (nch + (nb if ph == 0 else 0)) * (pro + len(taps))
+    return at, base
+
+
+def s2_dx_slots(ncho, extra):
+    """--d-s2: {(dY chunk, forward kernel tap): object in a 128-input block's
+    region}, objects used.  Per phase (FromDx2's phase conv of dY) its dY
+    chunks, each [prologue, its class taps]: phase (a, b)'s tap (cy, cx) is
+    the forward tap (S2_KERNEL[a][2 - a - cy], S2_KERNEL[b][2 - b - cx]);
+    `extra` objects (host-written) after phase (0, 0)'s."""
+    at, base = {}, 0
+    for ph, taps in enumerate(S2_TAPS):
+        a, b = divmod(ph, 2)
+        for ch in range(ncho):
+            for j, (cy, cx) in enumerate(taps):
+                at[ch, 3 * S2_KERNEL[a][2 - a - cy] + S2_KERNEL[b][2 - b - cx]] = base + ch * (1 + len(taps)) + 1 + j
+        base += ncho * (1 + len(taps)) + (extra if ph == 0 else 0)
+    return at, base
 
 
 def cdiv(a, b):
@@ -88,7 +135,7 @@ def pack_steps(pairs):
     return 18 * cdiv(cdiv(pairs, ROWS), COLS), 2 * cdiv(3 * pairs, COLS)
 
 
-def pack_rows(cin, cout, f_obs, d_obs, d_slot=SLOT):
+def pack_rows(cin, cout, f_obs, d_obs, d_slot=SLOT, f_s2=0, d_s2=0):
     """Per pack stage (fwd, dx): the 4-row groups.  A group: rows (state
     chunk or None for a padded row, byte offset of its first object in F /
     D), nt, and offs[h][j]: the state chunk offset of step (h, j) from a
@@ -100,8 +147,12 @@ def pack_rows(cin, cout, f_obs, d_obs, d_slot=SLOT):
       taps (few pairs: a small weight would keep most cores idle): a row =
         one tap of a pair, its 2 halves as 2 steps; a group = 4 taps of one
         pair (dx rows in descending object tap: state chunks ascend).
-    A dx object tap t' is the state's tap 8 - t'."""
+    A dx object tap t' is the state's tap 8 - t'.  A stride-2 layout (f_s2,
+    d_s2) packs per tap, a group = state taps 4 i .. 4 i + 3 of a pair
+    (state chunks ascend), each row to its slot."""
     nch, nob = cin // 64, cout // 128
+    s2_at = {"fwd": s2_fwd_slots(nch, f_s2)[0] if f_s2 else None,
+             "dx": s2_dx_slots(cout // 64, d_s2 - 1)[0] if d_s2 else None}
     out = {}
     for kind in ("fwd", "dx"):
         na, nb, obs = (nob, nch, f_obs) if kind == "fwd" else (cin // 128, cout // 64, d_obs)
@@ -117,7 +168,19 @@ def pack_rows(cin, cout, f_obs, d_obs, d_slot=SLOT):
                 pairs.append((((chp // 2) * nch + 2 * obp) * 72 + 4 * (chp % 2), obp * obs * OBJ + (chp * slot + slot - 9) * OBJ))
         hstep = 4 if kind == "fwd" else 72  # fwd: co slices 2h, 2h + 1 (chunks 4h ..); dx: input chunk + h
         groups = []
-        if pack_steps(real)[1] < pack_steps(real)[0]:
+        if s2_at[kind] is not None:
+            for q in range(real):
+                if kind == "fwd":
+                    ob, ch = divmod(q, nch)
+                    b, region, key = (ob * nch + ch) * 72, ob * obs * OBJ, ch
+                else:
+                    chp, obp = divmod(q, na)
+                    b, region, key = ((chp // 2) * nch + 2 * obp) * 72 + 4 * (chp % 2), obp * obs * OBJ, chp
+                for i in range(3):
+                    rows = [(b + 8 * t, region + s2_at[kind][key, t] * OBJ) if t < 9 else (None, 0)
+                            for t in range(4 * i, 4 * i + 4)]
+                    groups.append({"rows": rows, "nt": 1, "offs": [[hstep * h] for h in range(2)]})
+        elif pack_steps(real)[1] < pack_steps(real)[0]:
             for b, addr in pairs:
                 for i in range(3):
                     rows = []
@@ -154,12 +217,15 @@ def default_aie_kernels():
 @iron.jit(aiecc_flags=["--dynamic-objFifos", "--alloc-scheme=basic-sequential"])
 def adam(S: In, P: In, O: Out, F: Out, D: Out, *, chunks: CompileTime[int] = 608, cin: CompileTime[int] = 256,
          cout: CompileTime[int] = 256, f_obs: CompileTime[int] = 41, d_obs: CompileTime[int] = 41,
-         d_slot: CompileTime[int] = SLOT, aie_kernels: CompileTime[str] = ""):
+         d_slot: CompileTime[int] = SLOT, f_s2: CompileTime[int] = 0, d_s2: CompileTime[int] = 0,
+         aie_kernels: CompileTime[str] = ""):
     assert chunks % CORES == 0 and cin > 0 and cout > 0 and cin % 128 == 0 and cout % 128 == 0
-    assert d_slot in (9, SLOT)
-    assert chunks >= state_chunks(cin, cout) and f_obs >= SLOT * cin // 64 and d_obs >= d_slot * cout // 64
+    assert d_slot in (9, SLOT) and f_s2 in (0, 1, 3, 5, 7) and d_s2 >= 0
+    f_need = s2_fwd_slots(cin // 64, f_s2)[1] if f_s2 else SLOT * cin // 64
+    d_need = s2_dx_slots(cout // 64, d_s2 - 1)[1] if d_s2 else d_slot * cout // 64
+    assert chunks >= state_chunks(cin, cout) and f_obs >= f_need and d_obs >= d_need
     rounds = chunks // CORES
-    plan = pack_rows(cin, cout, f_obs, d_obs, d_slot)
+    plan = pack_rows(cin, cout, f_obs, d_obs, d_slot, f_s2, d_s2)
     groups = {kind: [plan[kind][c::COLS] for c in range(COLS)] for kind in ("fwd", "dx")}  # per column
     col_steps = {kind: [sum(2 * g["nt"] for g in groups[kind][c]) for c in range(COLS)] for kind in groups}
     steps = {kind: max(col_steps[kind]) for kind in groups}  # per column, at most
@@ -365,16 +431,16 @@ def adam(S: In, P: In, O: Out, F: Out, D: Out, *, chunks: CompileTime[int] = 608
     return Program(iron.get_current_device(), rt).resolve_program()
 
 
-def build(out_dir, chunks, cin, cout, f_obs, d_obs, aie_kernels=None, keep_prj=False, d_slot=SLOT):
+def build(out_dir, chunks, cin, cout, f_obs, d_obs, aie_kernels=None, keep_prj=False, d_slot=SLOT, f_s2=0, d_s2=0):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    key = stream_key(chunks, cin, cout, f_obs, d_obs, d_slot)
+    key = stream_key(chunks, cin, cout, f_obs, d_obs, d_slot, f_s2, d_s2)
     tmp_x = out / f".{key}.xclbin.tmp"
     tmp_i = out / f".{key}.bin.tmp"
     from aie.iron.device import from_name
     from aie.utils.hostruntime import set_current_device
     set_current_device(from_name("npu2", n_cols=None))
-    adam.specialize(chunks=chunks, cin=cin, cout=cout, f_obs=f_obs, d_obs=d_obs, d_slot=d_slot,
+    adam.specialize(chunks=chunks, cin=cin, cout=cout, f_obs=f_obs, d_obs=d_obs, d_slot=d_slot, f_s2=f_s2, d_s2=d_s2,
                     aie_kernels=aie_kernels or default_aie_kernels()).compile(
         xclbin_path=str(tmp_x), inst_path=str(tmp_i))
     shared = out / "adam.xclbin"
@@ -395,10 +461,12 @@ def main():
     for name in ("cin", "cout", "f-obs", "d-obs"):
         ap.add_argument(f"--{name}", type=int, required=True)
     ap.add_argument("--d-slot", type=int, default=SLOT)
+    ap.add_argument("--f-s2", type=int, default=0)
+    ap.add_argument("--d-s2", type=int, default=0)
     ap.add_argument("--aie-kernels", default=None)
     ap.add_argument("--keep-prj", action="store_true")
     a = ap.parse_args()
-    print(build(a.out, a.chunks, a.cin, a.cout, a.f_obs, a.d_obs, a.aie_kernels, a.keep_prj, a.d_slot))
+    print(build(a.out, a.chunks, a.cin, a.cout, a.f_obs, a.d_obs, a.aie_kernels, a.keep_prj, a.d_slot, a.f_s2, a.d_s2))
 
 
 if __name__ == "__main__":

@@ -33,7 +33,14 @@ the passes and the X traffic (the dW is X-stream bound).
 to the G slot of its chunks (chunk ((ob nch + ch) 9 + t) 8 + 2 rowc + half,
 ob = co pass, rowc = core row, t = 3 dy + dx, half = ci block / 4), so the
 optimizer reads the gradient where it lies and the passes of a step need no
-host step between them.
+host step between them.  With --s2 (_s_g): column (phase (a, b), dy) dx
+holds kernel tap (2 dy - 1 + a, 2 dx - 1 + b) when inside the kernel; each
+(row, dx) block is a drain task of its own to its tap's slots, or to the
+state's filler when it is no tap (>= 8 filler chunks: real counts are
+multiples of 8), so no real slot is written twice.  12 tasks per column,
+issued 4 at a time (the shim task queue depth).  A memtile read pattern
+dropping dx 2 would need its own xclbin (memtile BDs are static): a
+program switch in the dW batch.
 
 Build: python conv3x3w_dw.py --out DIR --groups G --wp W+2 --chunks C --cochunks D
        --ci-pass P --co-pass Q   (writes DIR/conv3x3w_dw.xclbin + DIR/<key>.bin)
@@ -189,8 +196,9 @@ def conv3x3w_dw(
         groups * cochunks * GROUP_ROWS * K_STEP
     X_ty = np.ndarray[(x_elems,), np.dtype[bfloat16]]
     D_ty = np.ndarray[(d_elems,), np.dtype[bfloat16]]
-    assert not g_state or (not s2 and chunks % 2 == 0 and cochunks % 2 == 0)
-    c_elems = state_chunks(64 * chunks, 64 * cochunks) * STATE_CHUNK_F32 if g_state else COLS * ROWS * ACC
+    assert not g_state or (chunks % (8 if s2 else 2) == 0 and cochunks % 2 == 0)
+    nch = chunks // 4 if s2 else chunks  # real input chunks
+    c_elems = state_chunks(64 * nch, 64 * cochunks) * STATE_CHUNK_F32 if g_state else COLS * ROWS * ACC
     C_ty = np.ndarray[(c_elems,), np.dtype[np.float32]]
 
     def x_tap(col, g0, ng):
@@ -247,23 +255,41 @@ def conv3x3w_dw(
             if prev is not None:
                 rt.finish_task_group(prev)
             prev = tg
-        tg = rt.task_group()
-        for c in range(COLS):
-            if g_state:
-                # Per row (core) its [dx][half][1024] to chunks dx 8, half 1
-                # apart (row r: chunks 2 r on); a task per row, the 1024 as
-                # 2 x 512 (a BD dimension holds at most 1023 words).
-                ch, dy = 2 * ci_pass + c // 3, c % 3
-                first = ((co_pass * chunks + ch) * 9 + 3 * dy) * 8
-                for r in range(ROWS):
-                    rt.drain(C_l2[c].cons(), cc, tap=TensorAccessPattern(
-                        (c_elems,), (first + 2 * r) * STATE_CHUNK_F32, [3, 2, 2, 512],
-                        [8 * STATE_CHUNK_F32, STATE_CHUNK_F32, 512, 1]), task_group=tg, wait=True, tile=Tile(c, 0))
-                continue
-            tap = TensorAccessPattern((c_elems,), c * ROWS * ACC, [1, 1, 1, ROWS * ACC], [0, 0, 0, 1])
-            rt.drain(C_l2[c].cons(), cc, tap=tap, task_group=tg, wait=True, tile=Tile(c, 0))
-        rt.finish_task_group(prev)
-        rt.finish_task_group(tg)
+        if g_state and s2:
+            real = cochunks // 2 * nch * 72
+            for wave in range(3):  # (row, dx) blocks 4 wave .. 4 wave + 3 of every column
+                tg = rt.task_group()
+                for c in range(COLS):
+                    ph, dy = S2_COLS[c]
+                    ky = 2 * dy - 1 + ph // 2
+                    for i in range(4 * wave, 4 * wave + 4):
+                        r, dx = divmod(i, 3)
+                        kx = 2 * dx - 1 + ph % 2
+                        first = ((co_pass * nch + ci_pass) * 9 + 3 * ky + kx) * 8 + 2 * r if 0 <= kx < 3 else real
+                        rt.drain(C_l2[c].cons(), cc, tap=TensorAccessPattern(
+                            (c_elems,), first * STATE_CHUNK_F32, [1, 2, 2, 512], [0, STATE_CHUNK_F32, 512, 1]),
+                            task_group=tg, wait=True, tile=Tile(c, 0))
+                if wave == 0:
+                    rt.finish_task_group(prev)
+                rt.finish_task_group(tg)
+        else:
+            tg = rt.task_group()
+            for c in range(COLS):
+                if g_state:
+                    # Per row (core) its [dx][half][1024] to chunks dx 8, half 1
+                    # apart (row r: chunks 2 r on); a task per row, the 1024 as
+                    # 2 x 512 (a BD dimension holds at most 1023 words).
+                    ch, dy = 2 * ci_pass + c // 3, c % 3
+                    first = ((co_pass * chunks + ch) * 9 + 3 * dy) * 8
+                    for r in range(ROWS):
+                        rt.drain(C_l2[c].cons(), cc, tap=TensorAccessPattern(
+                            (c_elems,), (first + 2 * r) * STATE_CHUNK_F32, [3, 2, 2, 512],
+                            [8 * STATE_CHUNK_F32, STATE_CHUNK_F32, 512, 1]), task_group=tg, wait=True, tile=Tile(c, 0))
+                    continue
+                tap = TensorAccessPattern((c_elems,), c * ROWS * ACC, [1, 1, 1, ROWS * ACC], [0, 0, 0, 1])
+                rt.drain(C_l2[c].cons(), cc, tap=tap, task_group=tg, wait=True, tile=Tile(c, 0))
+            rt.finish_task_group(prev)
+            rt.finish_task_group(tg)
 
     return Program(iron.get_current_device(), rt).resolve_program()
 

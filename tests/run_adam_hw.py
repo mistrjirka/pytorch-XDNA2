@@ -12,10 +12,11 @@ order, one step, and every forward and dX weight object in F and D
 byte-equal to the host packer's (conv_pack.cpp, ported below) of the NPU's
 updated weights, prologue slots and the block's extra object untouched.
 
-usage: run_adam_hw.py ARTIFACT_DIR [CHUNKS CIN COUT [D_SLOT]]   (holds
-adam.xclbin and the stream: adam.py --chunks CHUNKS --cin CIN --cout COUT
---f-obs F --d-obs D [--d-slot 9] with F = 10 CIN / 64 + 1, D = D_SLOT COUT /
-64 + 1; default 608 256 256, D_SLOT 10)
+usage: run_adam_hw.py ARTIFACT_DIR [CHUNKS CIN COUT [D_SLOT [F_S2 D_S2]]]
+(holds adam.xclbin and the stream: adam.py --chunks CHUNKS --cin CIN --cout
+COUT --f-obs F --d-obs D [--d-slot 9] with F = 10 CIN / 64 + 1, D = D_SLOT
+COUT / 64 + 1; default 608 256 256, D_SLOT 10.  F_S2 / D_S2 > 0: the
+stride-2 layouts (--f-s2 / --d-s2), F / D their objects used + 1)
 """
 import sys
 import time
@@ -30,19 +31,44 @@ CHUNK = 1024
 N = CHUNKS * CHUNK
 OBJ, SLOT, ROWS, OUT_OBJ, IN_OBJ = 9216, 10, 4, 3 * 1024, 5 * 1024
 D_SLOT = int(sys.argv[5]) if len(sys.argv) > 5 else SLOT  # 9: dX taps back to back, no prologue slots
-F_OBS, D_OBS = SLOT * CIN // 64 + 1, D_SLOT * COUT // 64 + 1
-KEY = f"n{CHUNKS}_i{CIN}_o{COUT}_f{F_OBS}_d{D_OBS}" + ("" if D_SLOT == SLOT else f"_s{D_SLOT}")
+F_S2, D_S2 = (int(v) for v in sys.argv[6:8]) if len(sys.argv) > 7 else (0, 0)
+# adam.py S2_TAPS / S2_KERNEL / s2_fwd_slots / s2_dx_slots (IRON-free copies).
+S2_TAPS = [[(1, 1)], [(1, 0), (1, 1)], [(0, 1), (1, 1)], [(0, 0), (0, 1), (1, 0), (1, 1)]]
+S2_KERNEL = [[-1, 1], [0, 2]]
+
+
+def s2_slots(n, fwd, mode):
+    pro = (mode >> 1) & 1 if fwd else 1
+    nb, extra = ((mode >> 2) & 1, 0) if fwd else (0, mode - 1)
+    at, base = {}, 0
+    for ph, taps in enumerate(S2_TAPS):
+        a, b = divmod(ph, 2)
+        for ch in range(n):
+            for j, (y, x) in enumerate(taps):
+                t = 3 * S2_KERNEL[a][y] + S2_KERNEL[b][x] if fwd else 3 * S2_KERNEL[a][2 - a - y] + S2_KERNEL[b][2 - b - x]
+                at[ch, t] = base + ch * (pro + len(taps)) + pro + j
+        base += (n + (nb if ph == 0 else 0)) * (pro + len(taps)) + (extra if ph == 0 else 0)
+    return at, base
+
+
+F_AT = s2_slots(CIN // 64, True, F_S2) if F_S2 else None
+D_AT = s2_slots(COUT // 64, False, D_S2) if D_S2 else None
+F_OBS = F_AT[1] + 1 if F_S2 else SLOT * CIN // 64 + 1
+D_OBS = D_AT[1] + 1 if D_S2 else D_SLOT * COUT // 64 + 1
+KEY = (f"n{CHUNKS}_i{CIN}_o{COUT}_f{F_OBS}_d{D_OBS}" + ("" if D_SLOT == SLOT else f"_s{D_SLOT}")
+       + (f"_fs{F_S2}" if F_S2 else "") + (f"_ds{D_S2}" if D_S2 else ""))
 # adam.py's buffer sizes: P = the scalars' copies + staging (per column the
 # largest kind's steps x 4 rows: adam.pack_steps, the cheaper scheme).
 def cdiv(a, b):
     return -(-a // b)
 
 
-def steps(pairs):
-    return min(18 * cdiv(cdiv(pairs, 4), 8), 2 * cdiv(3 * pairs, 8))
+def steps(pairs, s2):
+    taps = 2 * cdiv(3 * pairs, 8)
+    return taps if s2 else min(18 * cdiv(cdiv(pairs, 4), 8), taps)
 
 
-PER_COL = max(steps((COUT // 128) * (CIN // 64)), steps((CIN // 128) * (COUT // 64)))
+PER_COL = max(steps((COUT // 128) * (CIN // 64), F_S2), steps((CIN // 128) * (COUT // 64), D_S2))
 P_ELEMS = ROWS * IN_OBJ + 8 * PER_COL * ROWS * OUT_OBJ
 F_BYTES, D_BYTES = COUT // 128 * F_OBS * OBJ, CIN // 128 * D_OBS * OBJ
 dev = pyxrt.device(0)
@@ -160,10 +186,24 @@ for step, (wd, adamw) in enumerate(((0.0, False), (0.01, False), (0.01, True)), 
     # state chunk ((ob nch + ch) 9 + t) 8 + 2 rowc + half, inside [cib][cob][a][e]
     w = got[0][:real].reshape(nob, nch, 9, 4, 2, 4, 4, 8, 8)  # ob ch t rowc half cib cob a e
     w = w.transpose(0, 3, 6, 8, 1, 4, 5, 7, 2).reshape(COUT, CIN, 9)  # co = (ob rowc cob e), ci = (ch half cib a)
-    for name, wt, bo_, nbytes, obs, slot in (("forward", w, fbo, F_BYTES, F_OBS, SLOT),
-                                             ("dX", w.transpose(1, 0, 2)[:, :, ::-1].copy(), dbo, D_BYTES, D_OBS, D_SLOT)):
+    for name, wt, bo_, nbytes, obs, slot, at in (
+            ("forward", w, fbo, F_BYTES, F_OBS, SLOT, F_AT),
+            ("dX", w.transpose(1, 0, 2)[:, :, ::-1].copy(), dbo, D_BYTES, D_OBS, D_SLOT, D_AT)):
         bo_.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
         got_b = np.frombuffer(bo_.read(nbytes, 0), np.uint8).reshape(-1, obs, OBJ)
+        if at is not None:  # object (chunk, forward kernel tap t) at its slot; dX objects are flipped (tap 8 - t)
+            ref_b = pack_objects(wt, wt.shape[0], wt.shape[1])
+            used = np.zeros(obs, bool)
+            ok_taps = True
+            for (ch, t), sl in at[0].items():
+                used[sl] = True
+                ok_taps &= np.array_equal(got_b[:, sl], ref_b[:, ch, t if name == "forward" else 8 - t])
+            ok_slots = bool(np.all(got_b[:, ~used] == 0xA5))
+            print(f"step {step} pack {name} (stride 2): {'OK' if ok_taps and ok_slots else 'FAIL'} "
+                  f"(objects equal {ok_taps}, slots kept {ok_slots})")
+            if not (ok_taps and ok_slots):
+                failures.append(f"{step} pack {name}")
+            continue
         ref_b = pack_objects(wt, wt.shape[0], wt.shape[1])
         nc = wt.shape[1] // 64
         taps = got_b[:, :slot * nc].reshape(-1, nc, slot, OBJ)
