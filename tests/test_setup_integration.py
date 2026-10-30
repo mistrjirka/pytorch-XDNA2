@@ -35,53 +35,53 @@ class SelectionTests(unittest.TestCase):
     def test_empty_explicit_disables_auto(self):
         os.environ['XDNA_IRON_PYTHON']=''
         with patch.object(toolchain,'automatic_python') as auto,patch.object(toolchain,'managed_python') as managed:
-            self.fn('conv3x3w',self.configure,20_000_000)
+            self.fn('conv3x3w',self.configure)
         auto.assert_not_called();managed.assert_not_called();self.configure.assert_not_called()
 
     def test_explicit_external_precedes_managed(self):
         os.environ['XDNA_IRON_PYTHON']='/custom/python';self.state['_iron_python'].return_value='/custom/python'
         with patch.object(toolchain,'automatic_python') as auto,patch.object(toolchain,'managed_python') as managed:
-            self.fn('conv3x3w',self.configure,20_000_000)
+            self.fn('conv3x3w',self.configure)
         auto.assert_not_called();managed.assert_not_called()
         self.assertIn('/custom/python',self.configure.call_args.args[1]);self.assertNotIn('_run_iron',self.configure.call_args.args[1])
 
     def test_existing_external_no_download(self):
         self.state['_iron_python'].return_value='/legacy/python'
         with patch.object(toolchain,'automatic_python') as auto,patch.object(toolchain,'managed_python',return_value=None):
-            self.fn('conv3x3w',self.configure,20_000_000)
+            self.fn('conv3x3w',self.configure)
         auto.assert_not_called();self.assertIn('/legacy/python',self.configure.call_args.args[1])
 
     def test_managed_compiler_wrapper(self):
         with patch.object(toolchain,'automatic_python') as auto,patch.object(toolchain,'managed_python',return_value=Path('/managed dir/env/bin/python')):
-            self.fn('conv3x3w',self.configure,20_000_000)
+            self.fn('conv3x3w',self.configure)
         auto.assert_not_called();cmd=shlex.split(self.configure.call_args.args[1])
         self.assertIn('/managed dir/env/bin/python',cmd);self.assertTrue(any(p.endswith('_run_iron.py') for p in cmd))
 
     def test_cold_install_automatically(self):
         with patch.object(toolchain,'managed_python',return_value=None),patch.object(toolchain,'automatic_python',return_value=Path('/managed/env/bin/python')) as auto:
-            self.fn('conv3x3w',self.configure,20_000_000)
+            self.fn('conv3x3w',self.configure)
         auto.assert_called_once();self.configure.assert_called_once()
 
     def test_failed_setup_keeps_cpu(self):
         with patch.object(toolchain,'managed_python',return_value=None),patch.object(toolchain,'automatic_python',return_value=None):
-            self.fn('conv3x3w',self.configure,20_000_000)
+            self.fn('conv3x3w',self.configure)
         self.configure.assert_not_called()
 
     def test_managed_and_external_artifacts_separate(self):
         self.state['_iron_python'].return_value='/legacy/python'
-        with patch.object(toolchain,'managed_python',return_value=None):self.fn('conv3x3w',self.configure,1)
+        with patch.object(toolchain,'managed_python',return_value=None):self.fn('conv3x3w',self.configure)
         external=self.configure.call_args.args[0]
-        with patch.object(toolchain,'managed_python',return_value=Path('/managed/python')):self.fn('conv3x3w',self.configure,1)
+        with patch.object(toolchain,'managed_python',return_value=Path('/managed/python')):self.fn('conv3x3w',self.configure)
         self.assertNotEqual(self.configure.call_args.args[0],external)
 
     def test_extracted_sources_invalidate_the_configured_cache(self):
         os.environ['XDNA_IRON_PYTHON']='/custom/python';self.state['_iron_python'].return_value='/custom/python'
-        self.fn('conv3x3w',self.configure,1)
+        self.fn('conv3x3w',self.configure)
         original=self.configure.call_args.args[0]
         for source in design_sources(self.root/'_designs','conv3x3w')[2:]:
             before=source.read_bytes()
             source.write_bytes(before+b'\n# changed\n')
-            self.fn('conv3x3w',self.configure,1)
+            self.fn('conv3x3w',self.configure)
             self.assertNotEqual(original,self.configure.call_args.args[0],source.name)
             source.write_bytes(before)
 
@@ -89,13 +89,13 @@ class SelectionTests(unittest.TestCase):
         sources=design_sources(self.root/'_designs','conv3x3w')
         sources[-1].unlink()
         with patch.object(toolchain,'automatic_python') as auto:
-            self.fn('conv3x3w',self.configure,1)
+            self.fn('conv3x3w',self.configure)
         auto.assert_not_called();self.configure.assert_not_called()
 
     def test_cached_program_without_compiler(self):
         cache=Path(self.temp.name)/'artifact';cache.mkdir();(cache/'conv3x3w.xclbin').write_bytes(b'x')
         os.environ.update(XDNA_IRON_PYTHON='',XDNA_CONV3X3W_DIR=str(cache))
-        self.fn('conv3x3w',self.configure,20_000_000)
+        self.fn('conv3x3w',self.configure)
         self.assertEqual(self.configure.call_args.args[1],'')
 
 

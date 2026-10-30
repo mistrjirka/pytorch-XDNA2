@@ -15,7 +15,6 @@ import sys
 # shape-learning first step): its own counters, not the planned chains'.
 os.environ["XDNA_LAZY_GRAPH"] = "0"
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
-os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
 # The host stages are bit-exact with eager XDNA; the NPU prologue (stage 7)
@@ -472,7 +471,7 @@ for tag in MODES:
         rel_c = ((a - b).norm() / a.norm().clamp_min(1e-12)).item()
         if name.startswith("running_var"):  # see the TODO in lazy_batch_norm_training
             check(f"{tag}: {name} vs eager XDNA", rel_e < 0.01, f"rel {rel_e:.5f}")
-        elif tag in ("bn", "dec"):
+        elif tag in ("bn", "dec", "res"):
             # A materialized lazy value keeps its conv's rows, so backward reads
             # them where eager reads NCHW: the NPU dW reads dY rows directly
             # (other bfp16 blocks than the pack) and the BN backward runs on rows

@@ -154,7 +154,6 @@ import xdna_train
 
 print(xdna_train.mapped_cpu_stats())
 print(xdna_train.fallback_stats())
-print(xdna_train.autotune_result())
 ```
 
 Entries such as `npu_conv3x3w.fwd.run`, `.dx.run` and `.dw.run` show actual
@@ -182,51 +181,34 @@ the next optimizer step. Up to `XDNA_BUILD_JOBS` programs compile at once (defau
 `min(4, max(1, cpus // 4))`). `xdna_train.wait_for_builds()` does the same wait on
 demand (useful in scripts without an optimizer). Set `XDNA_WAIT_FOR_BUILDS=0` to
 keep the old behaviour (train on the CPU while programs compile in the background;
-the progress messages still appear and the step autotuner waits for them).
+the progress messages still appear).
 `XDNA_WAIT_FOR_BUILDS_MAX_S` (default 3600) caps one wait.
 
-## Tuning
+## Placement
 
-The step autotuner measures the first optimizer using XDNA parameters and chooses
-among these modes:
+Every operation an NPU engine supports runs on the NPU; the rest runs on the CPU
+over XDNA storage, and the step plan names each such op as missing coverage
+(`XDNA_LAZY_GRAPH_DEBUG=1` prints the plans). Placement is never chosen by timing:
+while a step still mixes CPU and NPU work, a CPU path that times faster measures the
+unfinished NPU design, not the engine. There is no size floor and no warm-up
+tuning, so steady-state timing can start after the first steps (shape learning,
+stream builds, plan replay).
+
+For a controlled comparison, choose a mode before starting the application:
 
 | Mode | Eligible computation |
 |---|---|
 | `0` | CPU paths over XDNA storage |
 | `1` | NPU paths except NPU weight gradients |
-| `2` | All supported NPU paths, subject to shape and cost checks |
-
-Set `XDNA_AUTOTUNE_VERBOSE=1` to print its choice. `autotune_result()` returns
-`None` before a decision or when tuning is disabled. The current tuner discards
-measurements affected by pending builds: while a build is pending the mode stays
-at 2 and timing starts over once the builds are done. A mode that is more than
-1.5x slower than another mode is dropped after one timed step, so a clear choice
-costs only a few slow steps. Time steady-state steps after the choice. It does not continually
-retune when a model or batch shape changes.
-
-Each 3x3 and 1x1 convolution shape (stride 1, or stride 2 for 3x3) is also measured: its first 7
-forward calls run on the NPU and on the CPU (timed), then it and its input gradient stay on the faster
-one. A 3x3 conv with at most 7 input channels (an RGB stem) runs on the NPU as a 1x1 conv of its
-im2col. The per-call timing cannot see what a CPU result costs the NPU ops around it (their
-packs and unpacks), so once the autotuner has chosen the mode it runs each CPU-placed shape on the
-NPU in ABBA blocks and keeps it there if the median step is at least 1 % faster
-(`autotune_result()["placements"]`). The choice holds for the process, so
-start timing after a few steps. `XDNA_CONV3X3W_MEASURE=0` uses the fixed cost model only.
-
-For a controlled comparison, choose a mode before starting the application:
+| `2` | All supported NPU paths (default) |
 
 ```bash
 XDNA_NPU_MODE=1 python train.py
 ```
 
-`xdna_train.set_npu_mode(1)` changes the mode in an existing process and stops its
-autotuner. `XDNA_AUTOTUNE=0` leaves all NPU paths eligible without step tuning.
-Mode 0 still has XDNA storage and dispatch overhead; compare against a model on
+`xdna_train.set_npu_mode(1)` changes the mode in an existing process. Mode 0 still
+has XDNA storage and dispatch overhead; compare against a model on
 `torch.device("cpu")` for a native CPU baseline.
-
-General 3x3 weight gradients below 2 billion multiply-accumulates stay on the CPU
-by default. `XDNA_CONV3X3W_DW_MIN_MACS` controls that threshold. It is a cost
-heuristic, not a guarantee that the faster device is selected for every shape.
 
 See [the environment-variable reference](MODES_AUDIT.md) for feature switches,
 host-thread counts, buffer-cache limits and removed settings. Set variables before
@@ -247,7 +229,7 @@ Successful registration also changes these behaviors:
   `Module.to`, `.xdna()` and `.to_empty()` calls targeting XDNA.
 - Eligible XDNA Adam, AdamW and SGD parameter groups use fused kernels when neither
   `fused` nor `foreach` was explicitly chosen. Optimizer hooks also maintain
-  parameter versions and run the autotuner. `XDNA_FUSED_OPTIMIZER=0` disables the
+  parameter versions and wait for pending kernel builds. `XDNA_FUSED_OPTIMIZER=0` disables the
   automatic fused choice.
 - A process-wide CPU allocator wrapper lets CPU fallback results use NPU-visible
   storage. Other allocations pass through. `XDNA_ADOPT_HOST_OUTPUTS=0` disables it.

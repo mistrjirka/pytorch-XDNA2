@@ -10,9 +10,6 @@ import sys
 
 os.environ["XDNA_CONV3X3W_SYNC_BUILD"] = "1"  # build NPU streams up front
 os.environ["XDNA_PROFILE_MAPPED_CPU"] = "1"    # NPU call counters
-os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")  # small shapes must still hit the NPU
-os.environ.setdefault("XDNA_CONV3X3W_MIN_MACS", "0")
-os.environ.setdefault("XDNA_CONV3X3W_DW_MIN_MACS", "0")
 
 import torch
 import torch.nn.functional as F

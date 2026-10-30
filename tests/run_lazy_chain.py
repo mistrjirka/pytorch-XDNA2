@@ -24,7 +24,6 @@ import tempfile
 
 os.environ["XDNA_LAZY_GRAPH"] = "0" if os.environ.get("_LAZY_CHAIN_CHILD") else "1"
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
-os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 
 import copy

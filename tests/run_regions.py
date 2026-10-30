@@ -106,7 +106,6 @@ for name, spec, taps, shape in CASES:
     g1 = xg.grad.clone()
     xg.grad = None
     lg.backward()
-    # measured placement alternates CPU/NPU between calls, so a repeat differs by rounding
     same = rel(xg.grad.cpu(), g1.cpu()) < 0.01
     e_loss_eager = abs(le.float().item() - lr.item()) / lr.item()
     e_loss_region = abs(lg.float().item() - lr.item()) / lr.item()
@@ -121,27 +120,8 @@ for name, spec, taps, shape in CASES:
            f"grad rel err vs fp32: eager {e_grad_eager:.4f} region {e_grad_region:.4f} | "
            f"region-vs-eager grad {d_grad:.4f}, repeat backward equal {same}")
 
-# the measured placement settles after enough calls and stays accurate
-feats32 = build(VGG, 1)
-featsd = nn.Sequential(*[__import__("copy").deepcopy(l) for l in feats32]).to("xdna", torch.bfloat16)
-chain = regions.FrozenFeatureChain.from_sequential(featsd, (0, 3, 5))
-xs = torch.randn(8, 3, 36, 36).bfloat16().to("xdna")
-ts = torch.rand(8, 3, 36, 36).bfloat16().to("xdna")
-grads = []
-for _ in range(16):
-    xi = xs.clone().requires_grad_()
-    regions.frozen_feature_mse(chain, xi, ts).backward()
-    grads.append(xi.grad.cpu())
-choices = {k: v["choice"] for k, v in chain.placer.state.items()}
-# conv0 (3 input channels) may never reach the NPU: it stays in its trial phase (<= 48
-# calls, both placements are CPU then) and then falls back to the cost model.
-settled = {k: c for k, c in choices.items() if k[0] != 0}
-report("placer settles (convs the NPU can run are decided)",
-       len(settled) == 4 and all(c is not None for c in settled.values()),
-       str({f"{k[1]}{k[0]}": {1: "npu", 2: "cpu", 0: "cost"}[c] for k, c in choices.items() if c is not None}))
-report("results stay consistent across placements", all(rel(g, grads[0]) < 0.02 for g in grads[1:]))
-
 # saved tensors go through save_for_backward: modifying one in place before backward raises
+feats32 = build(VGG, 1)
 featsm = nn.Sequential(*[__import__("copy").deepcopy(l) for l in feats32]).to("xdna", torch.bfloat16)
 chm = regions.FrozenFeatureChain.from_sequential(featsm, (0, 3, 5))
 xm = torch.randn(2, 3, 16, 16).bfloat16().to("xdna").requires_grad_()
@@ -154,14 +134,6 @@ try:
 except RuntimeError as e:
     detected = "modified by an inplace operation" in str(e)
 report("in-place change of a saved tensor is detected", detected)
-
-# the placer decides per input shape, not per op alone
-chs = regions.FrozenFeatureChain.from_sequential(featsm, (0, 3, 5))
-for shp in ((2, 3, 16, 16), (3, 3, 20, 20)):
-    xs_ = torch.randn(*shp).bfloat16().to("xdna").requires_grad_()
-    regions.frozen_feature_mse(chs, xs_, torch.rand(*shp).bfloat16().to("xdna")).backward()
-shapes = {k[2] for k in chs.placer.state}
-report("placer keys include the input shape", any(sh[0] == 2 for sh in shapes) and any(sh[0] == 3 for sh in shapes))
 
 # kernel-level checks against torch
 torch.manual_seed(3)

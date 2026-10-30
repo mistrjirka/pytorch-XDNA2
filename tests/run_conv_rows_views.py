@@ -12,7 +12,6 @@ import sys
 # shape-learning first step): its own counters, not the planned chains'.
 os.environ["XDNA_LAZY_GRAPH"] = "0"
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
-os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
 host_rows = len(sys.argv) > 1 and sys.argv[1] == "--host-rows"

@@ -16,8 +16,6 @@ import tempfile
 # child process is the graph-off reference.
 os.environ["XDNA_LAZY_GRAPH"] = "0" if os.environ.get("_LAZY_GRAPH_CHILD") else "1"
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
-os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
-os.environ.setdefault("XDNA_CONV3X3W_DW_MIN_MACS", "0")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
 

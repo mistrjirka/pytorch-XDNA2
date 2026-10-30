@@ -43,7 +43,7 @@ workloads listed in section 4; "default" means default env, warm conv3x3w stream
 | GEMM family (`gemm_runtime_slot`, `mm_xdna`) | `mm` of exactly 256x768x3072, 256x3072x768, 3072x256x768, bf16 contiguous | Only for those shapes (none of the style-transfer/lab/zoo workloads) | `train_gemm_64x32x96` | core (narrow) | micro-benchmark here: 0.64 vs 0.87 ms (fwd), 0.61 vs 0.70 (dX), 0.95 vs 0.85 (dW, with readback); `tests/run_gemm_safety.py`, `test_device_physical.py` | KEEP-BUT-DOCUMENT |
 | Fused cat2 + upsample2 fwd (`forward_cat2_upsample2`) | B4 full-frame decoder, only when `XDNA_LAZY_DECODER_VALUES=1` produced a virtual value | No (opt-in) | uses the legacy full-frame stream | experiment | see lazy decoder values | REMOVE |
 | CPU islands (`cpu_islands.py`) | `lstm.input`, `gru.input` | Yes | -- | core | log: LSTM 48 -> 18.5-20.8 ms | KEEP |
-| Step autotuner / `npu_mode` 2-1-0 | whole model | Yes | -- | core | log: UNet 67 -> 54 ms | KEEP |
+| `npu_mode` 2-1-0 | whole model | No (manual `XDNA_NPU_MODE` / `set_npu_mode` only) | -- | debug | -- | KEEP: the step autotuner that chose it by timing is removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU |
 
 ## 2. Environment variables
 
@@ -53,13 +53,13 @@ workloads listed in section 4; "default" means default env, warm conv3x3w stream
 | Variable | Default | What it does | Read at | Category | Evidence of value | Verdict | Status |
 |---|---|---|---|---|---|---|---|
 | `XDNA_AUTOGRAD_THREAD` | 0 | `1` keeps PyTorch's separate autograd device thread | device.py:188 | debug | log: MLP step 8.0 -> 3.8 ms with it off; README section | KEEP-BUT-DOCUMENT (already in README) | kept |
-| `XDNA_AUTOTUNE` | 1 | `0` skips the step autotuner (mode 2) | device.py:585,592 | debug | log (UNet, ABBA) | KEEP | kept |
-| `XDNA_AUTOTUNE_WARMUP` | 3 | steps before timing | device.py:595 | tuning | -- | KEEP | kept |
-| `XDNA_AUTOTUNE_STEPS` | 2 | timed steps per block | device.py:596 | tuning | -- | KEEP | kept |
-| `XDNA_AUTOTUNE_ROUNDS` | 1 | ABBA rounds | device.py:597 | tuning | -- | KEEP | kept |
-| `XDNA_AUTOTUNE_TOLERANCE` | 0.03 | NPU must beat CPU-only by this | device.py:598 | tuning | -- | KEEP | kept |
-| `XDNA_AUTOTUNE_VERBOSE` | 0 | print the choice | device.py:575 | debug | README | KEEP | kept |
-| `XDNA_NPU_MODE` | unset | fix mode 0/1/2, disables tuner | device.py:588 | debug | used by `tests/quick_check.py`, benchmarks | KEEP | kept |
+| `XDNA_AUTOTUNE` | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
+| `XDNA_AUTOTUNE_WARMUP` | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
+| `XDNA_AUTOTUNE_STEPS` | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
+| `XDNA_AUTOTUNE_ROUNDS` | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
+| `XDNA_AUTOTUNE_TOLERANCE` | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
+| `XDNA_AUTOTUNE_VERBOSE` | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
+| `XDNA_NPU_MODE` | unset | fix mode 0/1/2 (default 2) | device.py:588 | debug | used by `tests/quick_check.py`, benchmarks | KEEP | kept |
 | `XDNA_BO_CACHE_MB` | 25 % RAM, 512..8192 | size of the freed-BO cache | device.py:82,99; cpp:224 | tuning | README (full-frame needs GiB-sized cache); `tests/test_device_physical.py` | KEEP-BUT-DOCUMENT | kept |
 | `XDNA_BO_ARENA_MB` | 0 (off) | carve tensors from large sub-buffer arenas | cpp:231, 253-307 | experiment | `docs/xdna-device-architecture.md` "Rejected experiment: one large XRT sub-buffer arena": 0.09805 vs 0.10194 it/s; README design rule says not to do it | REMOVE | removed |
 | `XDNA_TENSOR_BO_FLAG` | host_only | BO flag for tensor storage: host_only / cacheable / normal | cpp:194 | experiment | nothing records a benefit; docs say the other flags fail mmap or break coherency assumptions (flush logic assumes host-only BOs) | REMOVE | removed |
@@ -67,7 +67,7 @@ workloads listed in section 4; "default" means default env, warm conv3x3w stream
 | `XDNA_CONV_PACK_THREADS` | 12 | OpenMP width of full-frame pack/unpack (read 4x) | cpp:1669,3093,3151,3652 | tuning | project notes (4 under load) | MERGE/SIMPLIFY (one helper) | merged |
 | `XDNA_IRON_PYTHON` | auto-detect | python of the mlir-aie env; empty disables on-demand builds | device.py:113 | core config | README | KEEP | kept |
 | `XDNA_CONV3X3W_DIR`, `XDNA_WEIGHT_UPDATE_DIR` (dW and Adam; name built as `XDNA_{PROGRAM}_DIR`) | cache dir | directory with xclbin + streams | device.py:152 | debug | used when testing other builds | KEEP-BUT-DOCUMENT | kept |
-| `XDNA_CONV3X3W_MIN_MACS`, `XDNA_CONV3X3W_DW_MIN_MACS` (built as `XDNA_{NAME}_MIN_MACS`) | 20e6 / 2e9 | size floor | device.py:153 | tuning | README; tests set 0 | KEEP | kept |
+| `XDNA_CONV3X3W_MIN_MACS`, `XDNA_CONV3X3W_DW_MIN_MACS` (built as `XDNA_{NAME}_MIN_MACS`) | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
 | `XDNA_CONV3X3W_SYNC_BUILD` | 0 | build streams before the first call | device.py:153 | debug | README, tests | KEEP | kept |
 | `XDNA_WAIT_FOR_BUILDS` | 1 | `0`: do not pause training at an optimizer step while NPU kernel programs compile (CPU fallback meanwhile) | device.py `_BuildWaiter` | core | docs/usage.md | KEEP | new |
 | `XDNA_WAIT_FOR_BUILDS_MAX_S` | 3600 | longest single wait for builds | device.py `_BuildWaiter` | tuning | -- | KEEP | new |
@@ -75,9 +75,9 @@ workloads listed in section 4; "default" means default env, warm conv3x3w stream
 | `XDNA_CONV3X3W` | 1 | `0` disables the family | device.py:219 | debug | README, `quick_check`, sweep | KEEP | kept |
 | `XDNA_CONV3X3W_DW` | 1 | `0` keeps every dW on the CPU | device.py:228 | debug | README | KEEP | kept |
 | `XDNA_ASYNC_DW` | 1 | `0` starts deferred NPU dW only at the first reader; `1` starts them on a helper thread after the K-th dX call once two steps agree on K (`xdna_train.async_dw_stats()`) | -- | core | style-transfer step 122.6 -> 110.5 ms (ABBA, AC, 2026-10-13); tests/run_async_dw.py | KEEP | new |
-| `XDNA_CONV3X3W_FORCE` | 0 | bypass the cost model | device.py:222; cpp:2309 | debug | tests | KEEP | kept |
-| `XDNA_CONV3X3W_MEASURE` | 1 | `0`: fixed cost model only, no per-shape NPU/CPU timing of the first forward calls (FORCE also turns it off) | cpp `conv_measure_enabled` | tuning | `tests/run_conv_measure.py`; lab04 power-saver: conv2 CPU 11.3 vs NPU 3.3 ms, model said CPU | KEEP | new |
-| `XDNA_CONV3X3W_NPU_OVERHEAD_MS`, `_NPU_GMACS`, `_HOST_GBS`, `_CPU_GMACS`, `_MARGIN` | 0.5, 5.5, 20, 0.9, 0.8 | cost-model constants | cpp:2313-2326 | tuning | log (cost model rows), `run_conv3x3w_costmodel.py` | KEEP | kept |
+| `XDNA_CONV3X3W_FORCE` | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
+| `XDNA_CONV3X3W_MEASURE` | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
+| `XDNA_CONV3X3W_NPU_OVERHEAD_MS`, `_NPU_GMACS`, `_HOST_GBS`, `_CPU_GMACS`, `_MARGIN` | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
 | `XDNA_CONV3X3W_NARROW` | 1 | `0`: convs with Cout <= 64 write 128-wide rows again (A/B tests only) | cpp `conv_narrow_enabled` | debug | `tests/run_conv3x3w_torch.py` (Cout 64, 10, 70); no A/B user left | REMOVE | removed (E2) |
 | `XDNA_CONV_EPILOGUE` | 1 | `0`: a dX whose gradient feeds a LeakyReLU/ReLU backward of a BatchNorm runs plain; the host computes g and the BN sums (A/B tests only) | cpp `conv_epilogue_enabled` | debug | `tests/run_conv_epilogue.py` | E2 candidate | new |
 | `XDNA_CONV3X3W_PIECES` | auto (1/2/4) | pipelined piece count | cpp:2484 | tuning | log: pipelined dispatch 147 -> 129 ms | KEEP-BUT-DOCUMENT | kept |

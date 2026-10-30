@@ -17,11 +17,6 @@ import sys
 # shape-learning first step): its own counters, not the planned chains'.
 os.environ["XDNA_LAZY_GRAPH"] = "0"
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
-os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
-os.environ.setdefault("XDNA_CONV3X3W_MIN_MACS", "0")
-# The NPU dW: a CPU dW makes dY host-current, which drops the rows the
-# epilogue dX reads.
-os.environ.setdefault("XDNA_CONV3X3W_DW_MIN_MACS", "0")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 
 import torch  # noqa: E402

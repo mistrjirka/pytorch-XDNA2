@@ -23,7 +23,6 @@ import tempfile
 CHILD = os.environ.get("_UPCAT_CHILD")
 os.environ["XDNA_LAZY_GRAPH"] = "0" if CHILD else "1"
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
-os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 
 import torch

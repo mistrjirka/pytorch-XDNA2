@@ -155,7 +155,7 @@ def _iron_python() -> str:
     return ""
 
 
-def _configure_iron_family(name: str, configure, min_macs: int, *, program: str = "", stage: str = "") -> Path | None:
+def _configure_iron_family(name: str, configure, *, program: str = "", stage: str = "") -> Path | None:
     """Configure an on-demand IRON family and hash all its source dependencies.
 
     `program`: the design whose shared program the family's streams run on
@@ -204,7 +204,6 @@ def _configure_iron_family(name: str, configure, min_macs: int, *, program: str 
     configure(
         str(cache),
         build_cmd,
-        int(os.environ.get(f"XDNA_{name.upper()}_MIN_MACS", str(min_macs))),
         os.environ.get("XDNA_CONV3X3W_SYNC_BUILD", "0") == "1",
         **shared,
     )
@@ -247,6 +246,12 @@ _REMOVED_ENV_VARS = (
     "XDNA_BO_ARENA_MB", "XDNA_TENSOR_BO_FLAG", "XDNA_LAZY_DECODER_VALUES",
     "XDNA_LAZY_DECODER_DW", "XDNA_ENABLE_PATCH_CONV", "XDNA_PATCH_CONV_ARTIFACT_DIR",
     "XDNA_CONV_OUTPUT_NCHW", "XDNA_FULLFRAME_TM",
+    # Placement chosen by timing or size (plan C2, 2026-10-31).
+    "XDNA_AUTOTUNE", "XDNA_AUTOTUNE_WARMUP", "XDNA_AUTOTUNE_STEPS", "XDNA_AUTOTUNE_ROUNDS",
+    "XDNA_AUTOTUNE_TOLERANCE", "XDNA_AUTOTUNE_VERBOSE", "XDNA_CONV3X3W_MEASURE", "XDNA_CONV3X3W_FORCE",
+    "XDNA_CONV3X3W_MIN_MACS", "XDNA_CONV3X3W_DW_MIN_MACS", "XDNA_ADAM_MIN_MACS", "XDNA_CONV3X3W_NPU_OVERHEAD_MS",
+    "XDNA_CONV3X3W_NPU_GMACS", "XDNA_CONV3X3W_HOST_GBS", "XDNA_CONV3X3W_CPU_GMACS", "XDNA_CONV3X3W_MARGIN",
+    "XDNA_REGION_PLACEMENT", "XDNA_REGION_VERBOSE",
 )
 
 
@@ -298,32 +303,23 @@ def register_xdna_device() -> None:
         )
 
     # General 3x3 conv family (BFP16 weights); XDNA_CONV3X3W=0 disables it.
-    # Below ~20 MMAC host packing and dispatch cost more than the CPU conv; on
-    # top of that floor, plan() runs a padded-work cost model (RGB input convs
-    # stay on the CPU).  XDNA_CONV3X3W_FORCE=1 bypasses the model; see
-    # XDNA_CONV3X3W_{NPU_OVERHEAD_MS,NPU_GMACS,HOST_GBS,CPU_GMACS}.
+    # Every shape it supports runs on the NPU (no size floor or cost model).
     # Before any family: the step planner dispatches every flush through it.
     from .planner_catalogue import catalogue
     _C.set_planner_catalogue(catalogue())
     if os.environ.get("XDNA_CONV3X3W", "1") == "1":
-        conv_cache = _configure_iron_family("conv3x3w", _C.configure_conv3x3w, 20_000_000)
+        conv_cache = _configure_iron_family("conv3x3w", _C.configure_conv3x3w)
         if conv_cache is not None:
             _C.set_program_code(_program_code(conv_cache, "conv3x3w"))
-        # Its weight gradient (BFP16 operands, fp32 sums), deferred to the
-        # optimizer.  Smaller dWs stay on the CPU, where they overlap the NPU dX
-        # chain for free; XDNA_CONV3X3W_DW=0 keeps every dW on the CPU.  The NPU
-        # dW pays a program switch: a 1e9 floor made B31 128->128 16x16 (1.2
-        # GMAC), B7 128->128 36x36 (1.3 GMAC) and similar 20-45 % slower per
-        # step.  2e9 (was 3e9): a CPU dW also reads dY as NCHW, which ends the
-        # NPU row layout chain; lab04's 16x16 trunk (2.4 GMAC) is 20 % faster
-        # with its dW on the NPU (docs/fusion-analysis.md stage 6).
+        # Its weight gradient (BFP16 operands, fp32 sums), batched after the
+        # step's last dX on the weight-update program; XDNA_CONV3X3W_DW=0 keeps
+        # every dW on the CPU.
         if os.environ.get("XDNA_CONV3X3W_DW", "1") == "1":
-            _configure_iron_family("conv3x3w_dw", _C.configure_conv3x3w_dw, 2_000_000_000,
-                                   program="weight_update", stage="dw")
+            _configure_iron_family("conv3x3w_dw", _C.configure_conv3x3w_dw, program="weight_update", stage="dw")
         # The optimizer engine (plan step 5): Adam / AdamW of eligible 3x3
         # conv weights with their state on the NPU.  It shares one program
         # with the dW, so a step's dW passes and Adam need no switch.
-        _configure_iron_family("adam", _C.configure_adam, 0, program="weight_update", stage="adam")
+        _configure_iron_family("adam", _C.configure_adam, program="weight_update", stage="adam")
 
     # Full-frame (B4, 584x564) families.  Each has a kill switch for A/B runs and
     # an artifact-directory override.  Weights stay resident in the "fast" q4
@@ -379,8 +375,8 @@ def register_xdna_device() -> None:
         from . import cpu_islands
 
         cpu_islands.install()
-    _start_build_wait()      # before the autotuner: its step timing excludes the wait
-    _start_npu_mode_selection()
+    _start_build_wait()
+    _start_npu_mode()
     from torch.optim.optimizer import (
         register_optimizer_step_post_hook,
         register_optimizer_step_pre_hook,
@@ -542,10 +538,6 @@ class _BuildWaiter:
         if not wait_for_builds(self.max_wait):
             print(f"torch-xdna2: still compiling after {self.max_wait:.0f} s; training continues "
                   "on the CPU until the programs are ready.", file=sys.stderr, flush=True)
-        # The step that just ended includes the wait, and the steps before it
-        # ran without the new programs: the autotuner must not time either.
-        if _AUTOTUNER is not None and _AUTOTUNER.active:
-            _AUTOTUNER._restart()
 
 
 def _start_build_wait() -> None:
@@ -559,253 +551,22 @@ def _start_build_wait() -> None:
         _BuildWaiter(float(os.environ.get("XDNA_WAIT_FOR_BUILDS_MAX_S", "3600"))))
 
 
-# --------------------------------------------------------------------------
-# Step autotuner: which NPU paths pay off for this model.
-# --------------------------------------------------------------------------
-
 NPU_MODES = {2: "all NPU paths", 1: "NPU without weight gradients", 0: "CPU only"}
 
 
-class _PlacementTuner:
-    """Re-judges the convolution shapes that the per-call timing put on the
-    CPU, on whole-step time.
-
-    The per-call timing (XDNA_CONV3X3W_MEASURE) compares one conv call on each
-    side.  It cannot see what a CPU result costs the ops around it: an NPU
-    consumer packs it, and an NPU producer's rows are unpacked for it.  So
-    after the mode is chosen, each CPU shape runs on the NPU for a while, in
-    ABBA blocks (NPU, CPU, CPU, NPU) of one transition step plus `steps`
-    timed steps, and stays there if the median step is faster by `tolerance`.
-    TODO: shapes, not call sites: two convs of one shape (lab04's stem and
-    VGG's first conv) move together.  Revisit when a placement key per call
-    site exists (stage 10 program bricks).
-    """
-
-    def __init__(self, steps: int, tolerance: float) -> None:
-        self.steps, self.tolerance = steps, tolerance
-        self.keys = [p["key"] for p in _C.conv_placements() if not p["npu"]]
-        self.result: list[dict] = []
-        self._next_key()
-
-    @property
-    def done(self) -> bool:
-        return self.key is None
-
-    def _next_key(self) -> None:
-        self.key = self.keys.pop(0) if self.keys else None
-        self.restart()
-
-    def restart(self) -> None:
-        """Drop this shape's measurements (a kernel build was pending)."""
-        self.order = ["npu", "cpu", "cpu", "npu"]
-        self.phase, self.skip, self.timed = 0, 1, 0
-        self.samples: dict[str, list[float]] = {"npu": [], "cpu": []}
-        if self.key is not None:
-            _C.set_conv_placement_of(self.key, True)
-
-    def step(self, ms: float) -> None:
-        import statistics
-
-        if self.skip > 0:
-            self.skip -= 1
-            return
-        self.samples[self.order[self.phase]].append(ms)
-        self.timed += 1
-        if self.timed < self.steps:
-            return
-        self.phase, self.timed, self.skip = self.phase + 1, 0, 1
-        if self.phase < len(self.order):
-            _C.set_conv_placement_of(self.key, self.order[self.phase] == "npu")
-            return
-        med = {k: statistics.median(v) for k, v in self.samples.items()}
-        npu = med["npu"] < med["cpu"] * (1.0 - self.tolerance)
-        _C.set_conv_placement_of(self.key, npu)
-        self.result.append({"key": self.key, "npu": npu, "step_ms": med})
-        self._next_key()
-
-
-class _StepAutotuner:
-    """Times real training steps under each NPU mode and keeps the fastest.
-
-    The per-op cost models decide shape by shape, but they cannot see costs
-    that are paid once per step: NPU weight gradients run from a second
-    xclbin, so a step that uses both pays two ~2.6 ms context switches, and a
-    model with only a few NPU-friendly convolutions (UNet in the model zoo:
-    67 ms with NPU convs, 50 ms without, 56 ms on CPU) loses overall.  Like
-    cudnn.benchmark, this measures instead: steps are the intervals between
-    calls of the first optimizer's step().  After `warmup` steps (and once
-    pending kernel builds are done) the modes run in blocks of one transition
-    step plus `steps` timed steps, in ABBA order (2 1 0 0 1 2, `rounds` times)
-    so that drift (heat, background load) does not favour one mode; an NPU mode
-    must beat CPU-only by `tolerance`.  While a kernel build is pending every
-    mode runs the CPU path for the affected convolutions and costs the same, so
-    the schedule does not advance then: any measurement is dropped, the mode
-    stays at 2, and timing restarts once the builds are done.  Otherwise a
-    fresh install would settle on CPU only.
-
-    A mode whose timed step is over `drop_factor` times the best median of
-    another mode leaves the schedule at once: the full ABBA schedule spent
-    about 12 steps at 1.7-2.4x the step time on lab04, where modes 0 and 1
-    lose by far.  The factor is above single-step laptop noise (outliers of
-    about 1.4x), so close calls (UNet: 1.34x) still get the full measurement.
-    """
-
-    def __init__(self, warmup: int, steps: int, rounds: int, tolerance: float,
-                 drop_factor: float = 1.5, placement_tolerance: float = 0.01) -> None:
-        self.warmup, self.steps, self.tolerance = warmup, steps, tolerance
-        self.placement_tolerance = placement_tolerance
-        self.placement: _PlacementTuner | None = None
-        self.drop_factor = drop_factor
-        self.optimizer_id = None
-        self.last = None
-        self.seen = 0
-        self.rounds = rounds
-        self.order = [2, 1, 0, 0, 1, 2] * rounds
-        self.phase = 0          # index into order while measuring
-        self.skip = 1           # transition steps left in this block
-        self.timed = 0          # timed steps in this block
-        self.samples: dict[int, list[float]] = {m: [] for m in (2, 1, 0)}
-        self.dropped: set[int] = set()  # modes that lost by more than drop_factor
-        self.result: dict | None = None
-        self.active = True
-
-    def __call__(self, optimizer, args, kwargs) -> None:
-        import time
-
-        # The hook stays registered once done: removing it from inside a step
-        # mutates the post-hook dict PyTorch is iterating over.
-        if not self.active:
-            return
-        if self.optimizer_id is None:
-            # Time the first optimizer that trains XDNA parameters; a CPU
-            # model's optimizer in the same process says nothing about NPU modes.
-            if not any(p.device.type == "xdna" for g in optimizer.param_groups for p in g["params"]):
-                return
-            self.optimizer_id = id(optimizer)
-        if id(optimizer) != self.optimizer_id:
-            return
-        now = time.perf_counter()
-        last, self.last = self.last, now
-        self.seen += 1
-        if last is None:
-            return
-        if self.placement is not None:
-            if _C.iron_builds_pending() > 0:
-                self.placement.restart()
-            else:
-                self.placement.step((now - last) * 1e3)
-            if self.placement.done:
-                self._finish()
-            return
-        if _C.iron_builds_pending() > 0:
-            self._restart()
-            return
-        if self.seen <= self.warmup:
-            return
-        if self.skip > 0:
-            self.skip -= 1
-            return
-        mode = self.order[self.phase]
-        self.samples[mode].append((now - last) * 1e3)
-        self.timed += 1
-        if self._clearly_slower(mode):
-            self.dropped.add(mode)
-            self.order = self.order[:self.phase + 1] + [m for m in self.order[self.phase + 1:] if m != mode]
-            self.timed = self.steps
-        if self.timed < self.steps:
-            return
-        self.phase += 1
-        self.timed = 0
-        if len(self.dropped) == len(self.samples) - 1:
-            # One candidate left: its remaining blocks cannot change the choice.
-            self.phase = len(self.order)
-        if self.phase < len(self.order):
-            _C.set_npu_mode(self.order[self.phase])
-            self.skip = 1
-            return
-        self._decide()
-
-    def _clearly_slower(self, mode: int) -> bool:
-        import statistics
-
-        others = [statistics.median(v) for m, v in self.samples.items() if m != mode and v]
-        return bool(others) and self.samples[mode][-1] > self.drop_factor * min(others)
-
-    def _restart(self) -> None:
-        """Drop the measurements so far; run in mode 2 until builds are done."""
-        self.samples = {m: [] for m in (2, 1, 0)}
-        self.dropped = set()
-        self.order = [2, 1, 0, 0, 1, 2] * self.rounds
-        self.phase, self.timed, self.skip = 0, 0, 1
-        _C.set_npu_mode(self.order[0])
-
-    def _decide(self) -> None:
-        import statistics
-
-        med = {m: statistics.median(v) for m, v in self.samples.items()}
-        best = min((1, 2), key=lambda m: med[m])
-        if med[best] > med[0] * (1.0 - self.tolerance):
-            best = 0
-        _C.set_npu_mode(best)
-        self.mode_result = {"mode": best, "step_ms": med, "samples": self.samples}
-        if os.environ.get("XDNA_AUTOTUNE_VERBOSE", "0") == "1":
-            times = ", ".join(f"{NPU_MODES[m]} {med[m]:.1f}" for m in (2, 1, 0))
-            print(f"xdna: using {NPU_MODES[best]} (median step ms: {times})",
-                  file=sys.stderr, flush=True)
-        self.placement = _PlacementTuner(self.steps, self.placement_tolerance) if best else None
-        if self.placement is None or self.placement.done:
-            self._finish()
-
-    def _finish(self) -> None:
-        placements = self.placement.result if self.placement else []
-        self.result = {**self.mode_result, "placements": placements}
-        self.placement = None
-        self.active = False
-        if os.environ.get("XDNA_AUTOTUNE_VERBOSE", "0") == "1":
-            for r in placements:
-                med = r["step_ms"]
-                print(f"xdna: conv {r['key']} on {'NPU' if r['npu'] else 'CPU'} "
-                      f"(median step ms: NPU {med['npu']:.1f}, CPU {med['cpu']:.1f})",
-                      file=sys.stderr, flush=True)
-
-
-_AUTOTUNER: _StepAutotuner | None = None
-
-
-def _start_npu_mode_selection() -> None:
-    """XDNA_NPU_MODE=0/1/2 fixes the mode; XDNA_AUTOTUNE=0 keeps mode 2
-    (all NPU paths, per-op cost models only) without measuring."""
-    global _AUTOTUNER
+def _start_npu_mode() -> None:
+    """XDNA_NPU_MODE=0/1/2 fixes the mode for debugging and A/B runs; else
+    every op an NPU engine supports runs there (mode 2).  No mode or conv
+    placement is chosen by timing (plan C2): while a step is mixed CPU / NPU,
+    a CPU path that times faster measures the unfinished design."""
     forced = os.environ.get("XDNA_NPU_MODE")
     if forced is not None:
         _C.set_npu_mode(int(forced))
-        return
-    if os.environ.get("XDNA_AUTOTUNE", "1") != "1":
-        return
-    _AUTOTUNER = _StepAutotuner(
-        warmup=int(os.environ.get("XDNA_AUTOTUNE_WARMUP", "3")),
-        steps=int(os.environ.get("XDNA_AUTOTUNE_STEPS", "2")),
-        rounds=int(os.environ.get("XDNA_AUTOTUNE_ROUNDS", "1")),
-        tolerance=float(os.environ.get("XDNA_AUTOTUNE_TOLERANCE", "0.03")),
-    )
-    from torch.optim.optimizer import register_optimizer_step_post_hook
-
-    register_optimizer_step_post_hook(_AUTOTUNER)
-
-
-def autotune_result() -> dict | None:
-    """The step autotuner's choice once it has finished, else None:
-    {"mode": 0|1|2, "step_ms": {mode: median step ms}, "placements": [{"key":
-    conv shape, "npu": bool, "step_ms": {"npu"|"cpu": median}}]}."""
-    return None if _AUTOTUNER is None else _AUTOTUNER.result
 
 
 def set_npu_mode(mode: int) -> None:
-    """2: all NPU paths, 1: no NPU weight gradients, 0: CPU only.  Stops the
-    step autotuner."""
+    """2: all NPU paths, 1: no NPU weight gradients, 0: CPU only."""
     register_xdna_device()
-    if _AUTOTUNER is not None:
-        _AUTOTUNER.active = False
     _C.set_npu_mode(int(mode))
 
 

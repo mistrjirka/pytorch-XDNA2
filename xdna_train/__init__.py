@@ -3,7 +3,6 @@
 from .device import (
     allocator_stats,
     async_dw_stats,
-    autotune_result,
     bo_handle,
     coherency_state,
     empty_cache,
@@ -39,7 +38,6 @@ __all__ = [
     "async_dw_stats",
     "lazy_graph_capture",
     "lazy_graph_stats",
-    "autotune_result",
     "set_npu_mode",
     "npu_mode",
     "wait_for_builds",

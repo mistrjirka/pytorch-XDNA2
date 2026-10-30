@@ -249,8 +249,8 @@ def main() -> None:
     ap.add_argument("--models", default=None,
                     help="comma-separated model names (default: all)")
     ap.add_argument("--steps", type=int, default=10)
-    # 24 warmup steps on both devices: the XDNA step autotuner (device.py) needs
-    # ~21 steps to pick its NPU mode, like cudnn.benchmark.
+    # 24 warmup steps on both devices: the XDNA side learns shapes, builds
+    # streams and replays its step plan from the second captured step.
     ap.add_argument("--warmup", type=int, default=24)
     # rounds > 1: CPU and XDNA alternate in ABBA order (cpu xdna xdna cpu ...)
     # so heat / background drift does not favour one device; per device the

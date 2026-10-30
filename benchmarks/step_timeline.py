@@ -8,8 +8,7 @@ loss, BF16, benchmarks/style_net.py), not a real-data application.
 
 Settings are explicit and saved next to the trace (<out>.meta.json):
 
-    --mode 2|1|0   fixes the NPU mode (default 2: all NPU paths); "auto" keeps
-                   the step autotuner, with enough warmup for it to settle.
+    --mode 2|1|0   fixes the NPU mode (default 2: all NPU paths).
     --threads N    torch intra-op threads (default 10).
 
 Wall time is measured on separate, unprofiled steps (profiling with
@@ -38,9 +37,9 @@ import torch
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
-    ap.add_argument("--mode", default="2", choices=["0", "1", "2", "auto"])
+    ap.add_argument("--mode", default="2", choices=["0", "1", "2"])
     ap.add_argument("--threads", type=int, default=10)
-    ap.add_argument("--warmup", type=int, default=0, help="default: 12, or 40 for --mode auto")
+    ap.add_argument("--warmup", type=int, default=0, help="default: 12")
     ap.add_argument("--wall-steps", type=int, default=20)
     ap.add_argument("--no-trace", action="store_true", help="only the unprofiled wall time")
     ap.add_argument("--fuse-bn-act", action="store_true",
@@ -57,8 +56,7 @@ def main() -> None:
     torch.set_num_threads(a.threads)
     torch.set_num_interop_threads(1)
     xdna_train.register_xdna_device()
-    if a.mode != "auto":
-        xdna_train.set_npu_mode(int(a.mode))
+    xdna_train.set_npu_mode(int(a.mode))
     dt, dev = torch.bfloat16, "xdna"
     torch.manual_seed(0)
     model = StyleNet(3, 3, 5).to(dev, dt)
@@ -100,7 +98,7 @@ def main() -> None:
         def __enter__(self): return self
         def __exit__(self, *e): return False
 
-    warm = a.warmup or (40 if a.mode == "auto" else 12)
+    warm = a.warmup or 12
     for _ in range(warm):
         step()
     xdna_train.reset_fallback_stats()
@@ -124,7 +122,6 @@ def main() -> None:
         "commit": commit, "torch": torch.__version__, "threads": a.threads,
         "fuse_loss": fused, "fused_norm_act_pairs": n_bn, "first_losses": losses[:3], "last_loss": losses[-1],
         "requested_mode": a.mode, "npu_mode_now": xdna_train.npu_mode(),
-        "autotune_result": xdna_train.autotune_result(),
         "env": {k: v for k, v in os.environ.items() if k.startswith(("XDNA_", "OMP_", "MKL_"))},
         "warmup_steps": warm, "wall_ms_median": statistics.median(wall),
         "wall_ms_all": wall, "async_dw": xdna_train.async_dw_stats(),

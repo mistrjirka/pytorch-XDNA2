@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """What `import xdna_train` changes stays scoped to XDNA:
-Parameter identity is kept for moves to XDNA only, and the step autotuner
-ignores CPU optimizers.  Run with PYTHONPATH=<repo>."""
+Parameter identity is kept for moves to XDNA only.  Run with PYTHONPATH=<repo>."""
 import sys
 
 import torch
 import xdna_train
-import xdna_train.device as dev
 
 failures = []
 
@@ -18,15 +16,6 @@ def check(name, cond):
 
 
 check("global swap flag untouched", not torch.__future__.get_swap_module_params_on_conversion())
-
-# A CPU optimizer stepping first must not become the autotuner's subject.
-c = torch.nn.Linear(4, 4)
-co = torch.optim.SGD(c.parameters(), lr=0.1)
-for _ in range(5):
-    c(torch.randn(2, 4)).sum().backward()
-    co.step()
-check("autotuner ignores CPU optimizer",
-      dev._AUTOTUNER is None or dev._AUTOTUNER.optimizer_id is None)
 
 # Optimizer built before the move still trains the (same) parameters.
 m = torch.nn.Linear(4, 4).bfloat16()

@@ -10,10 +10,10 @@ the feature off plus one bf16 step.
 
 The chain runs as two pieces (B24 32x32: 14 groups), so it also covers the
 per-piece first row of the prologue objects (a wrong row zeroes the wrong
-padding rows: errors of tens of percent).  c1 is above the NPU dW size floor:
-it takes the prologue too, and a materialize dispatch (P1) writes its
-transformed input as rows for the dW, so its weight gradient checks those
-rows (a wrong row or margin shows as a dW error).  The BatchNorm weights are random: the scale is weight * invstd with invstd
+padding rows: errors of tens of percent).  c1 and c2 read a pointwise of a
+conv output and have their dW on the NPU: a materialize dispatch (P1) writes
+each transformed input as rows for the dW, so their weight gradients check
+those rows (a wrong row or margin shows as a dW error).  The BatchNorm weights are random: the scale is weight * invstd with invstd
 already bf16, so with weight 1 it is exact in bf16 and nothing would differ.
 
 Run with the hardware Python: PYTHONPATH=<repo> python tests/run_conv_prologue.py
@@ -27,7 +27,6 @@ import tempfile
 # shape-learning first step): its own counters, not the planned chains'.
 os.environ["XDNA_LAZY_GRAPH"] = "0"
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
-os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
 
@@ -129,7 +128,7 @@ def rel(a, b):
 
 
 check("prologue used (c1, c2, c3)", got["prologue_runs"].item() == 3, str(got["prologue_runs"].item()))
-check("c1's dW input materialized", got["materialize_runs"].item() == 1, str(got["materialize_runs"].item()))
+check("c1's and c2's dW inputs materialized", got["materialize_runs"].item() == 2, str(got["materialize_runs"].item()))
 check("prologue off in the reference", ref["prologue_runs"].item() == 0, str(ref["prologue_runs"].item()))
 check("fewer host packs", got["packs"].item() < ref["packs"].item(),
       f"{got['packs'].item()} vs {ref['packs'].item()}")

@@ -17,8 +17,7 @@ import sys
 import time
 
 # Exercise the NPU paths deterministically: build NPU streams before their
-# first call (instead of running on the CPU while they build) and skip the
-# step autotuner, which may pick CPU only for a net this small.
+# first call (instead of running on the CPU while they build).
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")  # NPU call counters
@@ -116,10 +115,10 @@ for name in ("run_view_safety.py", "run_gemm_safety.py", "run_tensor_semantics.p
              "run_set_storage_pending.py", "run_pending_writes.py",
              "run_cpu_island_higher_order.py",
              "run_set_storage_variants.py", "run_gru_dropout_grad.py",
-             "run_runtime_hygiene.py", "run_dw_floor.py", "run_autotune_builds.py", "run_autotune_drop.py", "run_autotune_placement.py", "run_conv_epilogue.py", "run_lazy_composite.py", "run_build_wait.py",
+             "run_runtime_hygiene.py", "run_conv_epilogue.py", "run_lazy_composite.py", "run_build_wait.py",
              "run_norm_backward.py", "run_loss_warnings.py",
              "run_async_dw.py", "run_regions.py", "run_regions_bn.py",
-             "run_regions_contract.py", "run_lazy_pointwise.py", "run_lazy_graph.py", "run_lazy_chain.py", "run_step_planner.py", "run_conv_prologue.py", "run_conv_multi_source.py", "run_conv_measure.py", "run_conv1x1.py", "run_complex_views.py", "run_autocast.py", "run_avgpool3d.py", "run_cpu_sparse.py"):
+             "run_regions_contract.py", "run_lazy_pointwise.py", "run_lazy_graph.py", "run_lazy_chain.py", "run_step_planner.py", "run_conv_prologue.py", "run_conv_multi_source.py", "run_conv1x1.py", "run_complex_views.py", "run_autocast.py", "run_avgpool3d.py", "run_cpu_sparse.py"):
     ok &= script(name)
 print("QUICK CHECK OK" if ok else "QUICK CHECK FAILED")
 sys.exit(0 if ok else 1)

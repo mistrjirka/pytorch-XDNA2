@@ -4,8 +4,8 @@
 Trains the benchmark generator with its VGG19 perceptual loss (benchmarks/style_net.py,
 BF16, batch 40, 36x36 patches, Adam) in separate processes per device, alternating
 CPU / XDNA / XDNA+fused-loss in ABBA order so heat and background load do not favour
-one side, and reports the median step time of each.  Default backend settings are used
-(the step autotuner picks the NPU mode during warmup), so this is what a user gets.
+one side, and reports the median step time of each.  Default backend settings are used,
+so this is what a user gets.
 
     python benchmarks/end_to_end_speed.py                 # prints a table, exits 1 on a miss
     python benchmarks/end_to_end_speed.py --rounds 3 --min-speedup 1.3 --min-speedup-fused 1.5
@@ -80,7 +80,7 @@ def run(variant: str, args) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=20)
-    ap.add_argument("--warmup", type=int, default=40, help="the step autotuner needs ~21 steps to settle")
+    ap.add_argument("--warmup", type=int, default=40, help="shape learning, stream builds and plan replay settle in the first steps")
     ap.add_argument("--threads", type=int, default=10)
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--cool", type=int, default=20, help="seconds between runs")

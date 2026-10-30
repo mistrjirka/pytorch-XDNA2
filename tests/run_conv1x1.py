@@ -12,8 +12,6 @@ import sys
 
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
 os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
-os.environ.setdefault("XDNA_CONV3X3W_MIN_MACS", "0")
-os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
 
 import torch  # noqa: E402
 import xdna_train  # noqa: E402

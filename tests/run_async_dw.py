@@ -33,9 +33,6 @@ def child(async_on):
     os.environ.setdefault("XDNA_AUTO_SETUP", "0")
     os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
     os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
-    os.environ.setdefault("XDNA_CONV3X3W_FORCE", "1")
-    os.environ.setdefault("XDNA_CONV3X3W_MIN_MACS", "0")
-    os.environ["XDNA_CONV3X3W_DW_MIN_MACS"] = "0"
     os.environ["XDNA_NPU_MODE"] = "2"
 
     import torch

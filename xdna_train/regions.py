@@ -2,8 +2,8 @@
 
 A *region* replaces a pattern of eager ops by one autograd node whose forward
 and backward are fused over host memory, while the heavy ops inside (the
-convolutions) still dispatch through the normal XDNA backend, so the cost model
-keeps choosing NPU or CPU for each of them.
+convolutions) still dispatch through the normal XDNA backend: each runs on the
+NPU when an engine supports it.
 
 First region: ``frozen_feature_mse`` -- the perceptual loss pattern
 
@@ -36,8 +36,6 @@ Contract
 from __future__ import annotations
 
 import os
-import statistics
-import time
 import types
 import weakref
 from dataclasses import dataclass, field
@@ -58,77 +56,6 @@ def _native():
 
 def enabled() -> bool:
     return os.environ.get("XDNA_REGIONS", "1") != "0"
-
-
-class _Placer:
-    """Where a region's own convolutions run, chosen by measurement.
-
-    The backend's cost model picks NPU or CPU from static rates; a region knows
-    its convolutions run back to back with nothing else competing for the host,
-    so it times each (conv, direction) on both placements -- alternating CPU /
-    NPU calls, a few warmup calls discarded -- and keeps the faster one.  An NPU
-    sample only counts if the NPU really ran the call (the stream can still be
-    building or the shape ineligible).  XDNA_REGION_PLACEMENT: ``measure``
-    (default), ``cost`` (leave the backend's decision), ``npu`` or ``cpu``.
-    """
-
-    WARM, TIMED, GIVE_UP = 2, 4, 48
-    MAX_KEYS = 64  # (op, direction, input shape) entries kept
-
-    def __init__(self):
-        self.mode = os.environ.get("XDNA_REGION_PLACEMENT", "measure")
-        self.state: dict = {}
-        self.verbose = os.environ.get("XDNA_REGION_VERBOSE", "0") == "1"
-
-    def call(self, key, fn):
-        C = _native()
-        if self.mode == "cost":
-            return fn()
-        if self.mode in ("npu", "cpu"):
-            return self._run(C, 1 if self.mode == "npu" else 2, fn)[0]
-        st = self.state.get(key)
-        if st is None:
-            if len(self.state) >= self.MAX_KEYS:  # bounded: forget the oldest shape
-                self.state.pop(next(iter(self.state)))
-            st = self.state[key] = {"cpu": [], "npu": [], "calls": 0, "choice": None}
-        if st["choice"] is not None:
-            return self._run(C, st["choice"], fn)[0]
-        place = 2 if st["calls"] % 2 == 0 else 1  # CPU first, then NPU, alternating
-        st["calls"] += 1
-        out, dt, on_npu = self._run(C, place, fn, measure=True)
-        if place == 2:
-            st["cpu"].append(dt)
-        elif on_npu:
-            st["npu"].append(dt)
-        n_cpu, n_npu = len(st["cpu"]), len(st["npu"])
-        if n_cpu >= self.WARM + self.TIMED and n_npu >= self.WARM + self.TIMED:
-            cpu = statistics.median(st["cpu"][self.WARM:])
-            npu = statistics.median(st["npu"][self.WARM:])
-            st["choice"] = 1 if npu < 0.95 * cpu else 2
-            if self.verbose:
-                print(f"[regions] {key[1]} op{key[0]} {key[2]}: cpu {cpu:.2f} ms, npu {npu:.2f} ms -> "
-                      f"{'npu' if st['choice'] == 1 else 'cpu'}")
-        elif st["calls"] >= self.GIVE_UP:
-            st["choice"] = 0  # the NPU never ran this shape: leave it to the cost model
-            if self.verbose:
-                print(f"[regions] {key[1]} op{key[0]} {key[2]}: NPU did not run; cost model decides")
-        return out
-
-    @staticmethod
-    def _run(C, place, fn, measure=False):
-        prev = C.set_conv_placement(place)
-        before = C.conv3x3w_npu_runs()
-        t = time.perf_counter()
-        try:
-            out = fn()
-            if measure:
-                # Under the lazy graph (the default) fn only records its
-                # ops: run them, so the time and the NPU count are the call's own.
-                C.synchronize()
-        finally:
-            C.set_conv_placement(prev)
-        dt = (time.perf_counter() - t) * 1e3
-        return out, dt, C.conv3x3w_npu_runs() > before
 
 
 def _plain(m, cls) -> bool:
@@ -177,12 +104,10 @@ class FrozenFeatureChain:
     ops: list[_Op]
     taps: tuple[int, ...]  # op indices whose output is compared (after the op)
     _tapset: frozenset = field(init=False)
-    placer: "_Placer" = field(init=False)
     sig: tuple = field(init=False, default=())
 
     def __post_init__(self):
         self._tapset = frozenset(self.taps)
-        self.placer = _Placer()
 
     @classmethod
     def from_sequential(cls, layers, taps) -> "FrozenFeatureChain | None":
@@ -242,8 +167,7 @@ def _forward_pass(chain: FrozenFeatureChain, x: torch.Tensor, keep_all: bool):
     while i < n:
         op = chain.ops[i]
         if op.kind == "conv":
-            cur = chain.placer.call((i, "fwd", tuple(cur.shape)), lambda cur=cur, op=op: F.conv2d(
-                cur, op.weight, op.bias, op.stride, op.padding, op.dilation, op.groups))
+            cur = F.conv2d(cur, op.weight, op.bias, op.stride, op.padding, op.dilation, op.groups)
             if not cur.is_contiguous():
                 cur = cur.contiguous()
             outs[i] = cur
@@ -339,11 +263,9 @@ class _FrozenFeatureMSE(torch.autograd.Function):
                 src = g_outs[k - 1] if k > 0 else x
                 if not G.is_contiguous():
                     G = G.contiguous()
-                G = chain.placer.call((k, "dx", tuple(src.shape)), lambda G=G, src=src, op=op:
-                                      torch.ops.aten.convolution_backward(
-                                          G, src, w_of[k], None, list(op.stride), list(op.padding),
-                                          list(op.dilation), False, [0, 0], op.groups,
-                                          [True, False, False])[0])
+                G = torch.ops.aten.convolution_backward(
+                    G, src, w_of[k], None, list(op.stride), list(op.padding), list(op.dilation), False,
+                    [0, 0], op.groups, [True, False, False])[0]
         return None, G, None
 
 
