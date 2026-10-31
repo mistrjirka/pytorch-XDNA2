@@ -114,8 +114,9 @@ struct Lowering {
   // Plan B2: the stage's link as data.  The stage reads argument link_arg
   // from a stage of one of link_producers (kinds), which must be in the same
   // submission when link_local; label names it in the reasons.  link_arg < 0:
-  // the check links the stage itself.
-  int link_arg = -1, grid_arg = -1;  // grid_arg: the tensor whose grid it runs on (default link_arg)
+  // the check links the stage itself.  link_arg2 >= 0: a second argument
+  // (src2); then either may come from outside, but at least one from a stage.
+  int link_arg = -1, link_arg2 = -1, grid_arg = -1;  // grid_arg: the tensor whose grid it runs on (default link_arg)
   std::vector<std::string> link_producers;
   bool link_local = false;
   std::string label, why_producer, why_place;  // reasons ("" = generic)
@@ -911,10 +912,20 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
   // The catalogue's link of a stage (Lowering::link_*): sets st.src, "" when
   // a stage of an allowed kind makes the argument.
   auto linked = [&](Stage& st, const Lowering& low, const Node& n) -> std::string {
-    st.src = from(int(&n - &g[0]), T(n, size_t(low.link_arg)));
-    const int k = kind_of(st.src);
-    for (const auto& kind : low.link_producers)
-      if (k >= 0 && kind == kKindNames[k]) return "";
+    const int i = int(&n - &g[0]);
+    auto allowed = [&](int s) {
+      const int k = kind_of(s);
+      for (const auto& kind : low.link_producers)
+        if (k >= 0 && kind == kKindNames[k]) return true;
+      return false;
+    };
+    st.src = from(i, T(n, size_t(low.link_arg)));
+    if (low.link_arg2 >= 0) {
+      st.src2 = from(i, T(n, size_t(low.link_arg2)));
+      if ((st.src >= 0 || st.src2 >= 0) && (st.src < 0 || allowed(st.src)) && (st.src2 < 0 || allowed(st.src2))) return "";
+    } else if (allowed(st.src)) {
+      return "";
+    }
     if (!low.why_producer.empty()) return low.label + ": " + low.why_producer;
     std::string names;
     for (const auto& kind : low.link_producers)
@@ -1372,15 +1383,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       } else {
         const auto *a = T(n, 0), *b = T(n, 1);
         st.kind = Kind::Add;
-        st.src = from(i, a);
-        st.src2 = from(i, b);
         if (n.args.size() < 3 || num(n.args[2]) != 1.0) why = "add: alpha";
         else if (!grid_ok(a) || !grid_ok(b) || a->sizes != b->sizes) why = "add: not two 64 / 128-ch (blocks) grids";
-        else if ((st.src < 0 && st.src2 < 0) || kind_of(st.src) >= int(Kind::Epi) || kind_of(st.src2) >= int(Kind::Epi)) {
-          why = "add: no NPU forward input";
-        } else if (place(st, "fwd", grid_of(*a), {}, low->needs) < 0) {
-          why = "add: inputs not ready";
-        }
+        else if (why = linked(st, *low, n); why.empty()) why = place_linked(st, *low, n);
       }
     } else if (check == "upsample_backward") {
       if (!(up_bwd_ok(n) && read_sliced(i) && [&] {

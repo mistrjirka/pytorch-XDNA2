@@ -30,7 +30,9 @@ FRAGMENTS = ("stats", "coef", "epilogue", "phase", "pool", "max")
 # argument the stage reads from another stage, the stage kinds that may make
 # it, whether that stage must share the submission, the label of its
 # reasons (the planner then links and places it generically), and optionally
-# the argument whose grid it runs on and its own reason texts.
+# the argument whose grid it runs on, a second optional argument (arg2:
+# either operand may come from outside, at least one from a stage) and its
+# own reason texts.
 LOWERINGS = (
     {"name": "convolution", "ops": ("aten::convolution_overrideable.",), "stages": ("conv",), "executor": "fwd",
      "needs": (), "check": "convolution"},
@@ -83,9 +85,13 @@ LOWERINGS = (
      "link": {"arg": 0, "producers": ("epi",), "local": True, "label": "BN backward", "grid_arg": 1,
               "why_producer": "gradient not from an NPU act-backward epilogue",
               "why_place": "its gradient in another submission"}},
-    # A forward residual add, or a backward skip sum no activation backward takes.
+    # A forward residual add, or a backward skip sum no activation backward
+    # takes. The forward add reads its operands from forward stages or from
+    # outside, at least one from a stage (the link is the forward add's).
     {"name": "add", "ops": ("aten::add.Tensor", "aten::add_.Tensor"), "stages": ("add", "sum"), "executor": "fwd",
-     "needs": (), "check": "add"},
+     "needs": (), "check": "add",
+     "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool"), "local": False, "label": "add",
+              "why_producer": "no NPU forward input", "why_place": "inputs not ready"}},
     # Upsample and conv backward stages only when a cat's backward reads
     # their result as channel slices; otherwise an attached epilogue takes them.
     {"name": "upsample_backward", "ops": ("aten::upsample_nearest2d_backward.",), "stages": ("up",), "executor": "bwd",

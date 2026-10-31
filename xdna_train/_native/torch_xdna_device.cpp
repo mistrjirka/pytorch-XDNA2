@@ -12193,6 +12193,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         l.link_local = link["local"].cast<bool>();
         l.label = link["label"].cast<std::string>();
         if (link.contains("grid_arg")) l.grid_arg = link["grid_arg"].cast<int>();
+        if (link.contains("arg2")) l.link_arg2 = link["arg2"].cast<int>();
         if (link.contains("why_producer")) l.why_producer = link["why_producer"].cast<std::string>();
         if (link.contains("why_place")) l.why_place = link["why_place"].cast<std::string>();
         for (const auto& k : link["producers"]) {
