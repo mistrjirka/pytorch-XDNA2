@@ -37,7 +37,8 @@ m.def("configure_program_compiler", [](const std::string& root, const std::strin
           ~Slot() { budget.release_slot(); }
         } slot{budget};
         return program_build::compile(job);
-      });
+      }, program_build::Observer{[] { iron_build_report().add(); },
+                                [](program_build::Completion result) { iron_build_report().finish(result); }});
   // Destroy the former service outside the GIL. Existing callers retain it.
   std::shared_ptr<program_build::Service> previous;
   {

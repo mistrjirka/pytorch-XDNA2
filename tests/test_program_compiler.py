@@ -57,8 +57,13 @@ SETUP
     assert(invalid);
     return 0;
   }
-  std::atomic<int> calls{0};
-  Service service(compiler, 2, [&](const Job& job) { ++calls; return compile(job); });
+  std::atomic<int> calls{0}, queued{0}, completed_jobs{0}, conflicts{0}, failures{0};
+  Service service(compiler, 2, [&](const Job& job) { ++calls; return compile(job); },
+      Observer{[&] { ++queued; }, [&](Completion result) {
+        ++completed_jobs;
+        conflicts += result == Completion::Conflict;
+        failures += result == Completion::Failed;
+      }});
   if (mode == "fail" || mode == "noresult" || mode == "foreign" || mode == "badexit" || mode == "signal") {
     for (int repeat = 0; repeat < 2; ++repeat) {
       bool failed = false;
@@ -68,7 +73,7 @@ SETUP
       // its own later. It still cannot make the failed child a resource cut.
       if (mode != "badexit" || repeat == 0) assert(failed);
     }
-    assert(calls == 1);
+    assert(calls == 1 && queued == 1 && completed_jobs == 1 && conflicts == 0 && failures == 1);
     return 0;
   }
   if (mode == "missing") {
@@ -93,10 +98,10 @@ SETUP
     }
   }
   const auto count = calls.load();
-  assert(count > 0);
+  assert(count > 0 && queued == count && completed_jobs == count && conflicts > 0 && failures == 0);
   auto warm = service.prepare(streams, catalogue);
   assert(std::holds_alternative<program_partition::Ready>(warm.choice.result));
-  assert(calls == count);
+  assert(calls == count && queued == count && completed_jobs == count);
   // A second service can use completed work even with no compiler command.
   compiler.command.clear();
   Service offline(compiler, 1);

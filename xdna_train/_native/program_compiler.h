@@ -130,6 +130,12 @@ inline program_coordination::Cached compile(const Job& job) {
   return *result;
 }
 
+enum class Completion { Ready, Conflict, Failed };
+struct Observer {
+  std::function<void()> queued;
+  std::function<void(Completion)> completed;
+};
+
 // Jobs retain all compiler/canonical/source inputs. No worker enters Python
 // or loads an NPU context. The supplied compiler also owns the shared build slot.
 class Service {
@@ -173,8 +179,8 @@ class Service {
     }
   }
 
-  Service(Compiler compiler, size_t workers, Compile compile_job = compile)
-      : compiler_(std::move(compiler)), compile_(std::move(compile_job)), max_workers_(workers) {
+  Service(Compiler compiler, size_t workers, Compile compile_job = compile, Observer observer = {})
+      : compiler_(std::move(compiler)), compile_(std::move(compile_job)), observer_(std::move(observer)), max_workers_(workers) {
     if (!workers || !compile_ || compiler_.root.empty() || !program_outcome::identity(compiler_.source))
       throw std::invalid_argument("compiler service needs source-bound configuration and workers");
     workers_.reserve(workers);
@@ -191,6 +197,7 @@ class Service {
   };
   Compiler compiler_;
   Compile compile_;
+  Observer observer_;
   std::mutex mutex_;
   std::condition_variable ready_;
   std::deque<Pending> pending_;
@@ -219,6 +226,7 @@ class Service {
     // Warm caches need no worker threads. Grow only as real jobs arrive.
     try {
       if (workers_.size() < max_workers_) workers_.emplace_back([this] { work(); });
+      if (observer_.queued) observer_.queued();
     } catch (...) {
       pending_.pop_back();
       results_.erase(key);
@@ -231,8 +239,16 @@ class Service {
     for (;;) {
       auto pending = take();
       if (!pending) return;
-      try { pending->promise.set_value(compile_(pending->job)); }
-      catch (...) { pending->promise.set_exception(std::current_exception()); }
+      std::optional<program_coordination::Cached> value;
+      std::exception_ptr failure;
+      try { value = compile_(pending->job); }
+      catch (...) { failure = std::current_exception(); }
+      const auto outcome = failure ? Completion::Failed
+          : std::holds_alternative<program_partition::Rejected>(value->outcome.result) ? Completion::Conflict : Completion::Ready;
+      try { if (observer_.completed) observer_.completed(outcome); }
+      catch (...) { if (!failure) failure = std::current_exception(); }
+      if (failure) pending->promise.set_exception(failure);
+      else pending->promise.set_value(std::move(*value));
     }
   }
   std::optional<Pending> take() {
