@@ -97,14 +97,13 @@ for bo, size in ((x, x_elements * 2), (b, sizes[1]), (y, y_elements * 2), (y_ref
                  (gradient, layout["dw_elements"][2] * 4), (unused, max(sizes[3], 4096)), (stats, sizes[4]), (markers, 128)):
     put(bo, np.zeros(size, np.uint8))
 base = x
-window_targets = {0: [(x, 0)], 1: [(b, 0)], 2: [(y, margin * rs * 2)], 3: [(unused, 0)],
+window_targets = {0: [(x, 0)], 1: [(b, 0)], 2: [(y, 0)], 3: [(gradient, 0)],
                   4: [(stats, 0), (markers, 0)]}
-dw_targets = {0: [(x, 0)], 1: [(y, 0)], 2: [(gradient, 0)], 3: [(unused, 0)],
-              4: [(stats, 0), (markers, 0)]}
-window_words = bind_stream(np.fromfile(args.artifact / "window.bin", np.uint32), window_targets, base)
+reference_targets = {**window_targets, 2: [(y, margin * rs * 2)]}
+window_words = bind_stream(np.fromfile(args.artifact / "window-reference.bin", np.uint32), reference_targets, base)
 prefix = bind_stream(np.fromfile(args.artifact / "window-prefix.bin", np.uint32), window_targets, base)
-dw_words = bind_stream(np.fromfile(args.artifact / "dw.bin", np.uint32), dw_targets, base)
-old_targets = {**window_targets, 2: [(y_ref, margin * rs * 2)]}
+dw_words = bind_stream(np.fromfile(args.artifact / "dw.bin", np.uint32), window_targets, base)
+old_targets = {**window_targets, 2: [(y_ref, margin * rs * 2)], 3: [(unused, 0)]}
 old_words = bind_stream(np.fromfile(args.compat / f"{window['key']}.bin", np.uint32), old_targets, base)
 
 
@@ -116,6 +115,8 @@ def dispatch(owner, words):
         raise RuntimeError(f"mixed stream failed: {state}")
 
 
+combined = {kind: bind_stream(np.fromfile(args.artifact / f"{kind}.bin", np.uint32), window_targets, base)
+            for kind in ("window-dw", "dw-window")}
 rng = np.random.default_rng(0)
 previous_y = None
 for step in range(3):
@@ -128,7 +129,10 @@ for step in range(3):
     put(b, h.pack_weights(weights, 2))
     forward_first = step % 2 == 0
     streams = [prefix, window_words, dw_words] if forward_first else [dw_words, prefix, window_words]
-    dispatch(kernel, join(streams))
+    # Alternating generated and separately joined streams checks allocator
+    # reuse as well as the existing submission-level composition contract.
+    words = combined["window-dw" if forward_first else "dw-window"] if step < 2 else join(streams)
+    dispatch(kernel, words)
     y_bits = get(y, y_elements, np.uint16).reshape(-1, rs)
     y_values = h.bf16_value(y_bits)
     raw = get(gradient, layout["dw_elements"][2], np.float32)

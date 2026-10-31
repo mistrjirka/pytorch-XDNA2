@@ -1,8 +1,8 @@
 """Build a window/dW image with one checked data-path ABI and stage selector.
 
-The window stream comes from its verified cache. Its layout must remain exact.
-The generated dW stream reads that producer's canonical rows, then awaits all
-32 worker tails. No tensor crosses the host between these stages.
+Both engines emit onto one array and one DMA allocator. The window placement
+also preserves the verified cache ABI. Its output origin writes dW's canonical
+rows directly. All 32 worker tails drain between stages, with no host tensor pass.
 """
 import argparse
 import json
@@ -24,6 +24,7 @@ from program_resources import write_code_resources
 from stage_storage import StageStorage, StoragePlan, plan_stage_storage
 from stage_barriers import worker_completion
 from window_stage import EnteredDispatch, declare_window_stage, window_storage
+from window_stream import BufferTarget, WindowBuffers, WindowPlacement, create_window_stream
 from aie.dialects.aie import AIEDevice, DMAChannelDir, LockAction, WireBundle, core, device, flow, use_lock
 from aie.dialects.aiex import npu_write32, runtime_sequence, v8bfp16ebs8
 from aie.extras.context import mlir_mod_ctx
@@ -72,8 +73,15 @@ options = dict(groups=1, wp=18, chunks=2, cochunks=2, ci_pass=0, co_pass=0, x_rs
 _, descriptor = wu.dw_program(**options)
 x_type, d_type, g_type = descriptor._argument_types
 sizes = [int(t.__args__[0][0]) for t in descriptor._argument_types]
-types = (x_type, d_type, g_type, np.ndarray[(1,), np.dtype[bfloat16]],
-         np.ndarray[(COMPLETION + 64,), np.dtype[bfloat16]])
+window_stream = create_window_stream(placement=WindowPlacement(core_plan, memory_plan),
+                                     groups=1, wp=18, chunks=2, in_cin=128, program=args.program)
+# One runtime sequence shares X/Y between engines. Y's front margin is an
+# emission-time buffer origin, not a host copy or a separately packed tensor.
+margin = (options["wp"] + 1) * options["d_rs"]
+x_elements = max(sizes[0], layout["bytes"][0] // 2)
+y_elements = max(sizes[1], layout["bytes"][2] // 2 + margin)
+types = (np.ndarray[(x_elements,), np.dtype[bfloat16]], window_stream.argument_types[1],
+         np.ndarray[(y_elements,), np.dtype[bfloat16]], g_type, window_stream.argument_types[4])
 options.update(x_elems=sizes[0], d_elems=sizes[1], c_elems=sizes[2])
 
 
@@ -123,19 +131,41 @@ def generate(kind, project=None):
             dma = ProgramDma()
 
             @runtime_sequence(*types)
-            def sequence(x, dy, gradient, unused, markers):
-                window_mode = kind == "window-prefix"
-                for column in range(8):
-                    npu_write32(address=lock_value_address(column, 1, 0), value=4 if window_mode else 8)
-                    for row, binding in enumerate(array.cores[column]):
-                        binding.parameters[TAG] = int(not window_mode)
-                        npu_write32(address=lock_value_address(column, row + 2, 0), value=1 if window_mode else 2)
-                if not window_mode:
-                    wu.dw_sequence(array, dma, x, dy, gradient, **options)
+            def sequence(x, b, y, gradient, markers):
+                def select_engine(window_mode):
+                    for column in range(8):
+                        npu_write32(address=lock_value_address(column, 1, 0), value=4 if window_mode else 8)
+                        for row, binding in enumerate(array.cores[column]):
+                            binding.parameters[TAG] = int(not window_mode)
+                            npu_write32(address=lock_value_address(column, row + 2, 0), value=1 if window_mode else 2)
+
+                def window_stage():
+                    select_engine(True)
+                    window_stream.emit(array, dma, done, WindowBuffers(
+                        BufferTarget(x), BufferTarget(b), BufferTarget(y, margin), BufferTarget(gradient), BufferTarget(markers)))
+
+                def gradient_stage():
+                    select_engine(False)
+                    wu.dw_sequence(array, dma, x, y, gradient, **options)
                     tasks, drains = worker_completion(dma, array, core_plan.stage("window"), memory_plan.stage("window"),
                                                        done, markers, COMPLETION, element_bytes=2)
                     dma.start(*tasks)
                     dma.retire_drained(tasks, drains)
+
+                if kind == "window-prefix":
+                    select_engine(True)
+                elif kind == "window":
+                    window_stage()
+                elif kind == "dw":
+                    gradient_stage()
+                elif kind == "window-dw":
+                    window_stage()
+                    gradient_stage()
+                elif kind == "dw-window":
+                    gradient_stage()
+                    window_stage()
+                else:
+                    raise ValueError(kind)
         ctx.module.operation.verify()
         if project:
             for kernel in kernels:
@@ -153,10 +183,13 @@ compile_mlir_module(module, insts_path=str(out / "dw.bin"), xclbin_path=str(out 
                     work_dir=str(project), options=["--alloc-scheme=basic-sequential"])
 write_code_resources(project, out / "program.resources.json", "window-dw")
 (out / ".program.xclbin.tmp").replace(out / "program.xclbin")
-(out / "prefix").mkdir()
-compile_mlir_module(generate("window-prefix"), insts_path=str(out / "window-prefix.bin"), work_dir=str(out / "prefix"),
-                    options=["--no-compile", "--no-link", "--alloc-scheme=basic-sequential"])
-(out / "window.bin").write_bytes((args.window_cache / f"{KEY}.bin").read_bytes())
+for kind in ("window-prefix", "window", "window-dw", "dw-window"):
+    work = out / kind
+    work.mkdir()
+    compile_mlir_module(generate(kind), insts_path=str(out / f"{kind}.bin"), work_dir=str(work),
+                        options=["--no-compile", "--no-link", "--alloc-scheme=basic-sequential"])
+# Keep the original stage stream as an independent ABI reference.
+(out / "window-reference.bin").write_bytes((args.window_cache / f"{KEY}.bin").read_bytes())
 (out / "layout.json").write_text(json.dumps({
     "window": layout, "dw_elements": sizes, "groups": 1, "wp": 18, "row_stride": 128,
     "selector": TAG, "core_arena": [core_plan.arena_offset, core_plan.arena_bytes]}, indent=2))

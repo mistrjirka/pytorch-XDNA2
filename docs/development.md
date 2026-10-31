@@ -322,6 +322,14 @@ that gate. `stage_barriers.worker_completion()` gathers all worker tails using
 the caller's core/memory layouts and private marker region. It does not infer
 completion from numerical output locks.
 
+`window_stream.create_window_stream()` describes shape-specific transfers
+without creating an image. Its emitter takes the caller's array, DMA allocator,
+completion locks and `WindowBuffers`. Each `BufferTarget` has an origin in the
+runtime argument's elements. The origin applies to compute and DMA-only copy
+transfers, so a producer can write a consumer's padded rows without a host pass.
+Private completion markers retain their separate reserved address region.
+`window_shared.py` owns standalone image compilation and atomic publication.
+
 `tests/build_window_dw_hw.py` composes these bindings with the unchanged dW
 engine on one array. It checks that the cached window stream's entire arena
 layout stays compatible. A prefix selects the window engine and restores its
@@ -337,6 +345,12 @@ preserves all 943 streams and every core ELF/data placement of all 23 existing
 images exactly; full regression, quick_check and five-model equivalence pass.
 These remain explicit hardware integration entry points,
 not the production partition or cold-cache selection mechanism.
+The builder also emits window -> dW and dW -> window directly in one runtime
+sequence using one DMA allocator. Their Y argument is shared: window writes
+with the consumer's front margin, and dW reads it without an origin shift.
+The runner alternates these generated sequences with the separately joined,
+checked cached window stream. This checks descriptor reuse and stream ABI
+compatibility without a host tensor conversion.
 
 The production conv builder still uses its static FIFO profile, so the partition
 still reports a data-path boundary against the shared weight-update profile.

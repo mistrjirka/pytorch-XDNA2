@@ -1,6 +1,7 @@
 """Queue and copy-pattern contracts without importing IRON or using hardware."""
 import ast
 from collections import deque
+from dataclasses import dataclass
 import itertools
 from pathlib import Path
 import sys
@@ -12,19 +13,27 @@ import numpy as np
 DESIGNS = Path(__file__).resolve().parents[1] / "xdna_train/_designs"
 sys.path.insert(0, str(DESIGNS))
 from split_transfers import frame
+from stage_storage import require_integer
 
 
 def helpers(**bindings):
-    # The build function's pure helpers close over the emitter. Execute their
-    # actual definitions with a queue recorder rather than loading IRON.
-    path = DESIGNS / "window_shared.py"
+    # Execute the emitter's actual pure helper definitions without IRON.
+    path = DESIGNS / "window_stream.py"
     module = ast.parse(path.read_text())
-    build = next(n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == "build_shared_window")
-    code = ast.Module(body=[n for n in build.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
-                           and n.name in ("ChannelRing", "tap_slice", "transferred", "group_frame_bounds")], type_ignores=[])
-    scope = {"np": np, "frame": frame, **bindings}
+    names = ("ChannelRing", "tap_slice", "transferred", "group_frame_bounds", "BufferTarget")
+    nodes = {n.name: n for n in ast.walk(module) if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names}
+    code = ast.Module(body=[nodes[name] for name in names], type_ignores=[])
+    scope = {"np": np, "frame": frame, "dataclass": dataclass, "require_integer": require_integer, **bindings}
     exec(compile(code, str(path), "exec"), scope)
     return SimpleNamespace(**scope)
+
+
+class BufferTargetTest(unittest.TestCase):
+    def test_invalid_origins_fail_before_emitting_addresses(self):
+        target = helpers().BufferTarget
+        for origin in (-1, True, 1.5):
+            with self.subTest(origin=origin), self.assertRaisesRegex(ValueError, "buffer origin"):
+                target("buffer", origin)
 
 
 class QueueRecorder:
@@ -122,17 +131,18 @@ class CopySliceTest(unittest.TestCase):
         offsets = [tap.offset + sum(i * s for i, s in zip(index, tap.strides))
                    for index in itertools.product(*(range(n) for n in tap.sizes))]
         slice_tap = helpers().tap_slice
-        for begin, end in ((0, len(offsets)), (128, 1792), (256, 512), (2048, 6144)):
-            with self.subTest(begin=begin, end=end):
-                parts = slice_tap("buffer", tap, begin, end)
-                got = []
-                for part in parts:
-                    dims = part.dimensions
-                    self.assertLessEqual(len(dims), 3)
-                    got.extend(part.offset + sum(i * stride for i, (_, stride) in zip(index, dims))
-                               for index in itertools.product(*(range(n) for n, _ in dims)))
-                self.assertEqual(got, offsets[begin:end])
-                self.assertEqual(sum(part.length for part in parts), end - begin)
+        for origin in (0, 96):
+            for begin, end in ((0, len(offsets)), (128, 1792), (256, 512), (2048, 6144)):
+                with self.subTest(origin=origin, begin=begin, end=end):
+                    parts = slice_tap("buffer", tap, begin, end, origin)
+                    got = []
+                    for part in parts:
+                        dims = part.dimensions
+                        self.assertLessEqual(len(dims), 3)
+                        got.extend(part.offset + sum(i * stride for i, (_, stride) in zip(index, dims))
+                                   for index in itertools.product(*(range(n) for n, _ in dims)))
+                    self.assertEqual(got, [offset + origin for offset in offsets[begin:end]])
+                    self.assertEqual(sum(part.length for part in parts), end - begin)
 
     def test_complete_rows_stay_rectangular_within_the_shim_descriptor_bank(self):
         tap = SimpleNamespace(sizes=(8, 48, 48, 64), strides=(160000, 6400, 128, 1), offset=0)
