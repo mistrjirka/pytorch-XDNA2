@@ -586,8 +586,14 @@ void async_dw_epoch_end() {
   DeferredJobLauncher::instance().forget_unkicked();
 }
 
+// Plan B4: inside a planned flush the plan says when the step's dWs start
+// (run_deferred_all), not the learned dX count.  TODO(E1): the learned K
+// remains only for the per-op path (XDNA_LAZY_GRAPH=0, debugging); remove it
+// with that path.
+thread_local bool g_dw_start_by_plan = false;
+
 void async_dw_maybe_kick() {
-  if (!async_dw_enabled()) return;
+  if (!async_dw_enabled() || g_dw_start_by_plan) return;
   auto& policy = async_dw_policy();
   const int k = policy.stable.load();
   // >=: a dW created after the learned point (a conv without dX) starts at once too.
@@ -10365,8 +10371,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   }();
   (void)evictor;
   ReplayArena* arena = nullptr;
+  bool has_plan = false, plan_wu = false;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");
+    has_plan = chain_exec_enabled();
     const auto g = step_plan::graph_of(order);
     auto key = step_plan::structure_key(g);
     auto it = replays->find(key);
@@ -10408,7 +10416,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
       // The weight-update submission runs inside its optimizer node
       // (adam_engine::run_fused: every planned dW, then the step).
-      if (sub.executor == "weight_update") continue;
+      if (sub.executor == "weight_update") {
+        plan_wu = true;
+        continue;
+      }
       if (sub.executor == "fwd") {
         auto c = step_plan::forward_chain(plan, sub);
         chains.emplace(size_t(sub.start), std::move(c));
@@ -10432,6 +10443,19 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // planner missed) runs its nodes per op, never a chain again.
   thread_local bool in_chain = false;
   std::unordered_map<size_t, LazyResult> lazy;
+  // The step's pending dWs start after its last conv backward (the last dX:
+  // plan rule "dW batched after the last dX"), unless the flush holds the
+  // weight-update submission, which runs them with the optimizer step.
+  int64_t last_dw = -1;
+  if (has_plan && !plan_wu) {
+    for (size_t i = 0; i < order.size(); ++i)
+      if (order[i]->op.schema().name() == "aten::convolution_backward_overrideable") last_dw = int64_t(i);
+  }
+  struct PlanStart {
+    bool was = g_dw_start_by_plan;
+    explicit PlanStart(bool on) { g_dw_start_by_plan = on; }
+    ~PlanStart() { g_dw_start_by_plan = was; }
+  } plan_start(has_plan);
   for (size_t i = 0; i < order.size(); ++i) {
     if (chain_exec_enabled() && !in_chain) {
       in_chain = true;
@@ -10447,9 +10471,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     }
     if (auto it = lazy.find(i); it != lazy.end() && !order[i]->done) {
       run_lazy_result(*order[i], it->second);
-      continue;
+    } else {
+      execute_node(*order[i]);
     }
-    execute_node(*order[i]);
+    if (int64_t(i) == last_dw && async_dw_enabled()) DeferredJobLauncher::instance().kick();
   }
 }
 
