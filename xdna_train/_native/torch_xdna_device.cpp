@@ -52,6 +52,7 @@
 #include <torch/extension.h>
 #include "xrt_shim.h"
 #include "conv_pack.h"
+#include "instruction_cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -264,8 +265,9 @@ ShimKernel* load_program_kernel(const std::filesystem::path& xclbin) {
 // Instruction buffers come from one limited driver pool shared by every
 // program's streams (CREATE_BO fails with EAGAIN when it is full: two zoo
 // models in one process).  A failed allocation first releases cached
-// streams (instr_evictors: replay arenas of other graphs, least recently
-// used first) and retries.
+// streams (instr_evictors: completed replay submissions, inactive graphs
+// first, then least recently used records) and retries. In-flight records
+// keep their BOs until dispatch completes, even under heap pressure.
 // The per-op conv and dW runtimes register their stream caches too.
 // TODO: the partition (plan B5) should count instruction memory as a resource.
 std::vector<std::function<bool()>>& instr_evictors() {
@@ -2627,10 +2629,7 @@ std::multimap<size_t, Conv3x3wPacked*>& packed_pool() {
 constexpr size_t kMaxDispatchInstrBytes = size_t(2) << 20;
 
 // One uploaded dispatch of a submission's joined stream.
-struct InstrPiece {
-  ShimBo* bo = nullptr;
-  size_t bytes = 0, words = 0;
-};
+using InstrPiece = instruction_cache::Piece;
 
 struct ReplayArena {
   struct Buf {
@@ -2641,24 +2640,16 @@ struct ReplayArena {
   size_t next = 0;
   // Per submission of the flush (in order): its program, the signature of
   // its stream keys and target addresses, its uploaded stream.
-  struct Instr {
-    std::string program;
-    std::vector<uint64_t> sig;
-    std::vector<InstrPiece> pieces;
-    bool uploaded() const { return !pieces.empty(); }
-    void free() {
-      for (auto& pc : pieces)
-        if (pc.bo) shim_bo_free(pc.bo);
-      pieces.clear();
-    }
-  };
-  std::vector<Instr> instr;
+  using Instr = instruction_cache::Record;
+  // Stable records let the helper evict completed submissions while another
+  // submission extends or runs the same flush's arena.
+  std::mutex instr_mutex;
+  std::vector<std::shared_ptr<Instr>> instr;
   size_t next_instr = 0;
   // Flushes running on it (any thread): the instruction evictor skips it.
   std::atomic<int> active{0};
 
   void clear() {
-    for (auto& in : instr) in.free();
     instr.clear();
     bufs.clear();
   }
@@ -2678,6 +2669,8 @@ struct ReplayArena {
   }
 };
 thread_local ReplayArena* g_replay = nullptr;
+thread_local ReplayArena::Instr* g_replay_instr = nullptr;
+std::atomic<uint64_t> g_replay_instr_clock{0};
 
 std::shared_ptr<Conv3x3wPacked> acquire_packed_fresh(size_t bytes);
 std::shared_ptr<Conv3x3wPacked> acquire_npu_out_fresh(size_t bytes);
@@ -3184,8 +3177,8 @@ struct Conv3x3wStream {
   // uploads it again before its dispatch.
   ShimBo* instr = nullptr;
   size_t instr_words = 0;
-  // --srcs streams: the words as built, and the BOs of the per-dispatch copy
-  // with the sources' address patches (conv3x3w_patch_sources).
+  // Keep source words when source regions or private scratch need address
+  // patches. Per-dispatch copies use the two patched BOs below.
   std::vector<uint32_t> words;
   ShimBo* patched[2] = {nullptr, nullptr};
   int next_patched = 0;
@@ -3211,6 +3204,47 @@ struct Conv3x3wEpilogue {
   std::vector<double> grad_sum, grad_dot;  // out, per channel
 };
 
+// A build-declared scratch handoff in the existing 256 MiB region ABI.
+// Completion markers must not extend a saved tensor or its sub-buffer.
+struct StreamScratchBinding {
+  uint32_t argument = 0;
+  uint64_t region_bytes = 0;
+  size_t bytes = 0;
+
+  static std::optional<StreamScratchBinding> parse(const std::map<std::string, int64_t>& value) {
+    if (value.empty()) return std::nullopt;
+    TORCH_CHECK(value.size() == 3 && value.count("argument") && value.count("region_bytes") && value.count("bytes"),
+                "XDNA stream scratch: expected argument, region_bytes and bytes");
+    const auto arg = value.at("argument"), region = value.at("region_bytes"), size = value.at("bytes");
+    constexpr int64_t kRegion = int64_t(1) << 28;
+    TORCH_CHECK(arg >= 0 && arg < 5 && region >= kRegion && region % kRegion == 0 && size >= 16 &&
+                    size <= kRegion && size % 16 == 0,
+                "XDNA stream scratch: invalid argument, address region or size");
+    return StreamScratchBinding{static_cast<uint32_t>(arg), static_cast<uint64_t>(region), static_cast<size_t>(size)};
+  }
+
+  void patch(std::vector<uint32_t>& words, ShimBo* base, ShimBo* scratch) const {
+    for (size_t i = 4; i + 11 < words.size();) {
+      if ((words[i] & 0xFF) != 0x81 || words[i + 1] != 48) {
+        ++i;
+        continue;
+      }
+      const uint64_t old = uint64_t(words[i + 10]) | (uint64_t(words[i + 11]) << 32);
+      if (words[i + 8] == argument && old >= region_bytes) {
+        TORCH_CHECK(old - region_bytes <= bytes - 16, "XDNA stream scratch: address patch outside the binding");
+        const uint64_t address = shim_bo_address(scratch) + old - region_bytes - shim_bo_address(base);
+        words[i + 8] = 0;
+        words[i + 10] = static_cast<uint32_t>(address);
+        words[i + 11] = static_cast<uint32_t>(address >> 32);
+      }
+      i += 12;
+    }
+  }
+};
+
+struct XdnaConv3x3wRuntime;
+thread_local const XdnaConv3x3wRuntime* g_locked_conv_runtime = nullptr;
+
 struct XdnaConv3x3wRuntime {
   static constexpr int64_t kN = 128;
   static constexpr int64_t kKStep = 64;
@@ -3221,8 +3255,22 @@ struct XdnaConv3x3wRuntime {
   IronStreamBuilder builder;
 
   std::mutex mutex;  // kernel, streams, dispatch
+  struct Guard {
+    std::unique_lock<std::mutex> held;
+    const XdnaConv3x3wRuntime* was = g_locked_conv_runtime;
+    explicit Guard(XdnaConv3x3wRuntime& runtime) : held(runtime.mutex) { g_locked_conv_runtime = &runtime; }
+    ~Guard() { g_locked_conv_runtime = was; }
+  };
   ShimKernel* kernel = nullptr;
   std::map<std::string, std::unique_ptr<Conv3x3wStream>> streams;
+  std::optional<StreamScratchBinding> scratch_binding;
+  std::shared_ptr<Conv3x3wPacked> scratch;
+
+  void patch_scratch(std::vector<uint32_t>& words, ShimBo* base) {
+    if (!scratch_binding) return;
+    if (!scratch) scratch = acquire_npu_out_fresh(scratch_binding->bytes);
+    scratch_binding->patch(words, base, scratch->bo);
+  }
 
   static int64_t ceil_div(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
@@ -3368,13 +3416,21 @@ struct XdnaConv3x3wRuntime {
     }
   }
 
-  // The instruction BO for one dispatch of a --srcs stream (run() keeps at
-  // most one in flight per stream; two copies for slack).
-  ShimBo* patched_instr(Conv3x3wStream& st, ShimBo* x_arg, int64_t g0, const ConvMultiInput& mi) {
-    std::vector<std::pair<const XdnaConvRows*, int64_t>> srcs;
-    for (const auto& src : mi.srcs) srcs.emplace_back(src.rows.get(), 0);
+  // The instruction BO for one dispatch with source/scratch bindings (run()
+  // keeps at most one in flight per stream; two copies for slack).
+  // TODO(C1): one-stage plans remove this per-op re-patch/upload path, using
+  // the submission service's address-signature replay for scratch as well.
+  ShimBo* patched_instr(Conv3x3wStream& st, ShimBo* x_arg, int64_t g0, const ConvMultiInput* mi) {
+    if (!mi && !scratch_binding) return st.instr;
     auto w = st.words;
-    patch_sources(w, x_arg, g0, srcs);
+    if (mi) {
+      std::vector<std::pair<const XdnaConvRows*, int64_t>> srcs;
+      for (const auto& src : mi->srcs) srcs.emplace_back(src.rows.get(), 0);
+      patch_sources(w, x_arg, g0, srcs);
+    }
+    // Patch scratch last: its argument-zero offset is already relative to
+    // x_arg and must not be interpreted again as a source region.
+    patch_scratch(w, x_arg);
     ShimBo*& bo = st.patched[st.next_patched];
     st.next_patched ^= 1;
     if (!bo) bo = alloc_instr_bo(kernel, w.size() * 4);
@@ -3440,7 +3496,7 @@ struct XdnaConv3x3wRuntime {
     if (pro) mr->src.push_back(pro->rows);
     if (mi) for (const auto& src : mi->srcs) mr->src.push_back(src.rows);
     for (const auto& src : mr->src) flush_for_npu_read(*src->npu, "conv3x3w materialize input");
-    std::lock_guard<std::mutex> guard(mutex);
+    Guard guard(*this);
     for (size_t pr = 0; pr < plans.size(); ++pr) {
       const auto& m = plans[pr];
       auto b = acquire_packed(static_cast<size_t>(m.chunks) * kProObj);
@@ -3468,19 +3524,22 @@ struct XdnaConv3x3wRuntime {
       ShimBo* instr = ms[pr]->instr;
       if (mi) {
         x_bo = srcs[0].first->npu->bo;
-        auto w = ms[pr]->words;
-        patch_sources(w, x_bo, 0, srcs);
-        instr = alloc_instr_bo(kernel, w.size() * 4);
-        TORCH_CHECK(instr && shim_bo_write(instr, w.data(), w.size() * 4, 0) == 0 &&
-                        shim_bo_sync_to_device(instr) == 0,
-                    "failed to upload a patched conv3x3w stream: ", shim_last_error());
-        mr->instr.push_back(instr);
       } else {
         const auto& src = *pro->rows;
         const size_t row0 = static_cast<size_t>(
             src.base - src.margin * m.in_rs - static_cast<const uint16_t*>(src.npu->ptr)) * 2;
         x_bo = src.npu->sub(row0, static_cast<size_t>(m.groups * kGroupOutRows + kConv3x3wWinRows) *
                                       static_cast<size_t>(m.in_rs) * 2);
+      }
+      if (mi || scratch_binding) {
+        auto w = ms[pr]->words;
+        if (mi) patch_sources(w, x_bo, 0, srcs);
+        patch_scratch(w, x_bo);
+        instr = alloc_instr_bo(kernel, w.size() * 4);
+        TORCH_CHECK(instr && shim_bo_write(instr, w.data(), w.size() * 4, 0) == 0 &&
+                        shim_bo_sync_to_device(instr) == 0,
+                    "failed to upload a patched conv3x3w stream: ", shim_last_error());
+        mr->instr.push_back(instr);
       }
       // Pair pr's 128 channels at channel 128 pr of the out_rs-wide rows.
       ShimBo* c_bo = raw->sub(out_off + pr * kN * 2, c_bytes - pr * kN * 2);
@@ -3517,7 +3576,7 @@ struct XdnaConv3x3wRuntime {
   // together with the builds of its pieces so that one wait covers them all).
   Conv3x3wStream* stream(const Conv3x3wPlan& p, bool with_pieces = true) {
     {
-      std::lock_guard<std::mutex> lock(mutex);
+      Guard lock(*this);
       auto it = streams.find(p.key);
       if (it != streams.end()) return it->second.get();
     }
@@ -3527,7 +3586,7 @@ struct XdnaConv3x3wRuntime {
       }
       return nullptr;
     }
-    std::lock_guard<std::mutex> lock(mutex);
+    Guard lock(*this);
     return load_stream_locked(p.key);
   }
 
@@ -3535,12 +3594,12 @@ struct XdnaConv3x3wRuntime {
   // until built (the build is queued).
   Conv3x3wStream* stream_by_key(const std::string& key, const std::string& args) {
     {
-      std::lock_guard<std::mutex> lock(mutex);
+      Guard lock(*this);
       auto it = streams.find(key);
       if (it != streams.end()) return it->second.get();
     }
     if (!builder.ready(key, args)) return nullptr;
-    std::lock_guard<std::mutex> lock(mutex);
+    Guard lock(*this);
     return load_stream_locked(key);
   }
 
@@ -3565,6 +3624,9 @@ struct XdnaConv3x3wRuntime {
   // dispatch of this runtime is in flight (its mutex is free; a caller that
   // holds it is the allocating thread itself).
   bool evict_instr() {
+    // The allocator can call back while this thread owns the runtime. Do not
+    // try_lock our own non-recursive mutex or free the stream being prepared.
+    if (g_locked_conv_runtime == this) return false;
     std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
     if (!lock) return false;
     bool freed = false;
@@ -3588,7 +3650,7 @@ struct XdnaConv3x3wRuntime {
     auto s = std::make_unique<Conv3x3wStream>();
     s->key = key;
     upload_instr_locked(*s, blob);
-    if (key.find("_s") != std::string::npos) {
+    if (scratch_binding || key.find("_s") != std::string::npos) {
       s->words.resize(s->instr_words);
       std::memcpy(s->words.data(), blob.data(), blob.size());
     }
@@ -3934,7 +3996,7 @@ struct XdnaConv3x3wRuntime {
       trace_psync_ms += now_ms() - ts;
     };
     if (keep_input) *keep_input = xin;
-    std::unique_lock<std::mutex> guard(mutex);
+    Guard guard(*this);
     for (auto& pc : pieces) ensure_instr_locked(*pc.stream);
     const uint64_t call_start = s.use_clock + 1;
     std::optional<at::Tensor> w_cpu;
@@ -4070,7 +4132,7 @@ struct XdnaConv3x3wRuntime {
       ShimBo* c_bo = raw->sub(slot_of(t.nb) + pc.g0 * out_group, pc.ng * out_group);
       // Xe and S are unused without the epilogue (any buffer will do).
       ShimBo* data[5] = {x_sub(pc), b_bo, c_bo, epi ? xe_sub(t) : c_bo, epi ? s_sub(t) : c_bo};
-      ShimBo* instr = multi ? patched_instr(*pc.stream, data[0], pc.g0, *multi) : pc.stream->instr;
+      ShimBo* instr = patched_instr(*pc.stream, data[0], pc.g0, multi);
       note_dispatch(kernel, "conv");
       run.r = shim_run_kernel_start(kernel, 3, instr, pc.stream->instr_words, data, 5);
       TORCH_CHECK(run.r, "conv3x3w dispatch failed: ", shim_last_error());
@@ -4331,6 +4393,8 @@ struct ChainProgram {
   std::map<std::string, std::vector<uint32_t>> words;
   std::vector<InstrPiece> instr;  // the last submission's dispatches (outside a replay arena)
   bool xclbin_requested = false;
+  std::optional<StreamScratchBinding> scratch_binding;
+  std::shared_ptr<Conv3x3wPacked> scratch;
 };
 
 // The program this thread is submitting (submit holds its mutex while it
@@ -4375,7 +4439,7 @@ using Targets = std::map<uint32_t, std::vector<Target>>;
 void patch_targets(std::vector<uint32_t>& w, const Targets& t, ShimBo* base);
 void join(std::vector<uint32_t>& out, const std::vector<uint32_t>& s);
 using StreamList = std::vector<std::pair<std::string, std::string>>;  // key, build args
-void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets, ShimBo* base,
+void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& targets, ShimBo* base,
             const char* phase);
 }  // namespace chain_exec
 
@@ -10385,25 +10449,21 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // Guards replays: the evictor also runs on the async dW helper thread.
   static std::mutex replays_mutex;
   static uint64_t clock = 0;
-  // Under instruction-memory pressure: the streams of the least recently used
-  // arena no flush is running on (its buffers stay; its submissions
-  // re-upload).  Not a running one's: it may be dispatching from them, and
-  // freeing this flush's makes every step re-upload all of them.
+  // Cache lifetime is not execution lifetime. Even an active flush can
+  // release an older completed submission when the instruction heap is full.
+  // A record's mutex, not the arena's active count, protects in-flight BOs.
   static const bool evictor = [] {
     instr_evictors().push_back([] {
       std::unique_lock<std::mutex> lock(replays_mutex, std::try_to_lock);
       if (!lock) return false;
-      auto has = [](const ReplayArena& a) {
-        return std::any_of(a.instr.begin(), a.instr.end(), [](const auto& in) { return in.uploaded(); });
-      };
-      ReplayEntry* lru = nullptr;
+      std::vector<instruction_cache::Candidate> candidates;
       for (auto& [key, e] : *replays) {
-        if (!e.arena || e.arena->active.load() > 0) continue;
-        if (has(*e.arena) && (!lru || e.last < lru->last)) lru = &e;
+        if (!e.arena) continue;
+        std::lock_guard<std::mutex> records(e.arena->instr_mutex);
+        const bool active = e.arena->active.load() > 0;
+        for (const auto& in : e.arena->instr) candidates.push_back({in, active});
       }
-      if (!lru) return false;
-      for (auto& in : lru->arena->instr) in.free();
-      return true;
+      return instruction_cache::evict_completed(candidates, g_replay_instr);
     });
     return true;
   }();
@@ -11730,12 +11790,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       "configure_conv3x3w",
       [](const std::string& dir,
          const std::string& build_cmd,
-         bool sync_build) {
+         bool sync_build,
+         const std::map<std::string, int64_t>& scratch_binding) {
         auto runtime = std::make_unique<XdnaConv3x3wRuntime>();
         runtime->builder.dir = dir;
         runtime->builder.cmd = build_cmd;
         runtime->builder.xclbin = "conv3x3w.xclbin";
         runtime->builder.sync = sync_build;
+        runtime->scratch_binding = StreamScratchBinding::parse(scratch_binding);
         conv3x3w_runtime_slot() = std::move(runtime);
         static const bool evictor = [] {
           instr_evictors().push_back([] {
@@ -11746,7 +11808,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         }();
         (void)evictor;
       },
-      py::arg("dir"), py::arg("build_cmd"), py::arg("sync_build") = false);
+      py::arg("dir"), py::arg("build_cmd"), py::arg("sync_build") = false,
+      py::arg("scratch_binding") = std::map<std::string, int64_t>{});
   m.def(
       "configure_adam",
       [](const std::string& dir, const std::string& build_cmd, bool sync_build,

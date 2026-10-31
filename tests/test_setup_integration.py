@@ -92,6 +92,29 @@ class SelectionTests(unittest.TestCase):
             self.fn('conv3x3w',self.configure)
         auto.assert_not_called();self.configure.assert_not_called()
 
+    def test_shared_cache_binds_private_scratch_and_uses_its_matching_builder(self):
+        cache=Path(self.temp.name)/'shared';cache.mkdir()
+        binding={"argument":4,"region_bytes":1<<28,"bytes":128}
+        (cache/'conv3x3w.resources.json').write_text(json.dumps({"stream_contract":{"completion":binding}}))
+        for source in design_sources(self.root/'_designs','window_shared'):
+            if not source.exists():source.write_text('source')
+        os.environ.update(XDNA_IRON_PYTHON='/custom/python',XDNA_CONV3X3W_DIR=str(cache))
+        self.state['_iron_python'].return_value='/custom/python'
+        self.fn('conv3x3w',self.configure)
+        self.assertEqual(self.configure.call_args.kwargs['scratch_binding'],binding)
+        self.assertEqual(Path(shlex.split(self.configure.call_args.args[1])[-1]).name,'window_shared.py')
+
+    def test_malformed_completion_contract_does_not_configure_a_runtime(self):
+        cache=Path(self.temp.name)/'bad';cache.mkdir()
+        report=cache/'conv3x3w.resources.json'
+        os.environ.update(XDNA_IRON_PYTHON='/custom/python',XDNA_CONV3X3W_DIR=str(cache))
+        self.state['_iron_python'].return_value='/custom/python'
+        for content in ('{', '[]', '{"stream_contract":{"completion":{}}}'):
+            report.write_text(content)
+            with self.subTest(content=content),self.assertRaisesRegex(RuntimeError,'stream contract'):
+                self.fn('conv3x3w',self.configure)
+        self.configure.assert_not_called()
+
     def test_cached_program_without_compiler(self):
         cache=Path(self.temp.name)/'artifact';cache.mkdir();(cache/'conv3x3w.xclbin').write_bytes(b'x')
         os.environ.update(XDNA_IRON_PYTHON='',XDNA_CONV3X3W_DIR=str(cache))

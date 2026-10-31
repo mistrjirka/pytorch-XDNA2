@@ -161,6 +161,7 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
   auto& prog = (*programs)[program];
   register_chain_program(&prog);
   prog.name = program;
+  prog.scratch_binding = rt->scratch_binding;
   bool ready = true;
   for (auto& [key, args] : stream) {
     if (key.empty()) continue;
@@ -174,7 +175,7 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
   if (!prog.kernel && program == "base") {
     // The per-op convs' program: their hardware context, so running it after
     // them is no program switch.
-    std::lock_guard<std::mutex> lock(rt->mutex);
+    R::Guard lock(*rt);
     rt->load_kernel_locked();
     prog.kernel = rt->kernel;
   }
@@ -247,7 +248,7 @@ void log_submission(const ChainProgram& prog, const StreamList& stream, const st
 // no stream) and runs them as one submission.  Its uploaded stream stays
 // (replayed while keys and targets repeat) until instruction-memory pressure
 // evicts it (alloc_instr_bo).
-void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets, ShimBo* base,
+void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& targets, ShimBo* base,
             const char* phase) {
   std::lock_guard<std::mutex> program_lock(prog.mutex);
   struct Submitting {
@@ -255,15 +256,40 @@ void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targ
     explicit Submitting(ChainProgram* p) { g_submitting = p; }
     ~Submitting() { g_submitting = was; }
   } submitting(&prog);
+  if (prog.scratch_binding) {
+    const auto& binding = *prog.scratch_binding;
+    if (!prog.scratch) prog.scratch = acquire_npu_out_fresh(binding.bytes);
+    const size_t region = binding.region_bytes / kRegion;
+    for (auto& target : targets) {
+      auto& buffers = target[binding.argument];
+      if (buffers.empty()) buffers.push_back({prog.scratch->bo, 0});  // unused numerical argument
+      TORCH_CHECK(region <= buffers.size(), "XDNA stream scratch: binding skips an input region");
+      if (region == buffers.size()) buffers.push_back({prog.scratch->bo, 0});
+      else TORCH_CHECK(buffers[region].bo == prog.scratch->bo && buffers[region].off == 0,
+                       "XDNA stream scratch: reserved region already has a tensor binding");
+    }
+  }
   log_submission(prog, stream, targets, base, phase);
   // Replay: the same keys and target addresses as this submission had last
   // time => its uploaded stream as it is (no join, patch or upload).
-  ReplayArena::Instr* cached = nullptr;
+  std::shared_ptr<ReplayArena::Instr> cached;
+  std::unique_lock<std::mutex> cached_lock;
+  struct UsingInstr {
+    ReplayArena::Instr* was = g_replay_instr;
+    ~UsingInstr() { g_replay_instr = was; }
+  } using_instr;
   std::vector<uint64_t> sig;
   if (g_replay) {
-    const size_t i = g_replay->next_instr++;
-    if (i >= g_replay->instr.size()) g_replay->instr.resize(i + 1);
-    cached = &g_replay->instr[i];
+    {
+      std::lock_guard<std::mutex> records(g_replay->instr_mutex);
+      const size_t i = g_replay->next_instr++;
+      if (i >= g_replay->instr.size()) g_replay->instr.resize(i + 1);
+      if (!g_replay->instr[i]) g_replay->instr[i] = std::make_shared<ReplayArena::Instr>();
+      cached = g_replay->instr[i];
+    }
+    cached_lock = std::unique_lock<std::mutex>(cached->mutex);
+    g_replay_instr = cached.get();
+    cached->last = ++g_replay_instr_clock;
     sig.push_back(shim_bo_address(base));
     for (size_t k = 0; k < stream.size(); ++k) {
       sig.push_back(std::hash<std::string>{}(stream[k].first));
@@ -273,12 +299,22 @@ void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targ
       }
     }
   }
-  // A replayed flush keeps a stream per submission (its own BOs), else the
-  // program's.
+  // A replayed flush owns its streams. The older non-arena copy is no
+  // longer used, and this program's mutex proves its dispatch completed.
+  // Keeping both copies can exhaust the instruction heap while the evictor
+  // correctly skips the program currently submitting.
+  if (cached) {
+    for (auto& piece : prog.instr)
+      if (piece.bo) shim_bo_free(piece.bo);
+    prog.instr.clear();
+  }
   auto& pieces = cached ? cached->pieces : prog.instr;
   if (cached && cached->uploaded() && cached->program == prog.name && cached->sig == sig) {
     g_chain_replays.fetch_add(1, std::memory_order_relaxed);
   } else {
+    // A failed allocation or upload must not leave the old signature paired
+    // with partially replaced instruction buffers on a later retry.
+    if (cached) cached->sig.clear();
     ScopedMappedCpu prep_phase("npu_chain.join_upload");
     std::vector<std::vector<uint32_t>> joined(1);
     for (size_t k = 0; k < stream.size(); ++k) {
@@ -303,7 +339,23 @@ void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targ
         if (pc.bo) shim_bo_free(pc.bo);
         pc = {};
         pc.bo = alloc_instr_bo(prog.kernel, bytes);
-        TORCH_CHECK(pc.bo, "failed to allocate the ", prog.name, " stream: ", shim_last_error());
+        if (!pc.bo) {
+          size_t arena_bytes = 0, program_bytes = 0;
+          if (g_replay) {
+            std::lock_guard<std::mutex> records(g_replay->instr_mutex);
+            for (const auto& in : g_replay->instr) {
+              if (!in) continue;
+              std::unique_lock<std::mutex> busy(in->mutex, std::defer_lock);
+              if (in != cached && !busy.try_lock()) continue;
+              for (const auto& piece : in->pieces)
+                if (piece.bo) arena_bytes += piece.bytes;
+            }
+          }
+          for (const auto& piece : prog.instr)
+            if (piece.bo) program_bytes += piece.bytes;
+          TORCH_CHECK(false, "failed to allocate the ", prog.name, " stream (requested ", bytes,
+                      " B, active arena ", arena_bytes, " B, program cache ", program_bytes, " B): ", shim_last_error());
+        }
         pc.bytes = bytes;
       }
       TORCH_CHECK(shim_bo_write(pc.bo, joined[i].data(), bytes, 0) == 0 && shim_bo_sync_to_device(pc.bo) == 0,

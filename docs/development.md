@@ -276,20 +276,61 @@ and dot sums, statistics, coefficients forward/backward, narrow and wide grids,
 materialize/sum, phase, pool, selected max and the DMA-only merge/split/fold/unfold
 movers. Standing rings keep descriptors stable across long stages. Terminal
 output drains bound their queue occupancy. Long copy patterns are sliced into
-drained rectangular transfers within the shim's descriptor bank.
+drained rectangular transfers within the shim's descriptor bank. Keep adjacent
+complete rows in one rectangle: expanding each row into a descriptor can bloat
+a single stream beyond the instruction-buffer limit.
 
 Each worker emits a completion marker after its tail, including dummy B reads.
-The stream awaits all 32 markers before the next stage writes parameters. Marker
-storage follows `Xe`'s real extent, aligned to four bytes, within the five-buffer
-instruction ABI. Copy and object broadcasts share memory-tile input 5 but count
-its locks differently, so each drained dispatch restores that path's free count.
+The stream awaits all 32 markers before the next stage writes parameters. The
+reusable builder, `window_shared.py`, declares the markers in region one of `S`
+(the existing 256 MiB address-region ABI). Its resource report's
+`stream_contract.completion` describes the argument, region and 128-byte scratch
+extent. The runtime binds that region to private scratch, not to a saved tensor
+or its sub-buffer. The five-buffer instruction ABI stays unchanged. Explicit
+shared-profile caches also select the matching builder for any missing keys.
+A stream's existence is its ready signal, so lowering writes a hidden temporary
+file and publishes it only after metadata succeeds. Resource reports also use
+atomic replacement. `tests/run_window_shared_build.py`, run through the managed
+IRON Python, checks these publication boundaries without hardware.
+The old standalone proofs appended marker storage to `Xe`; their runner still
+accepts those artifacts.
+
+The reusable profile has passed a full 943-stream / 23-image prebuild, 25
+mode/shape comparisons and joined copy/conv, phase/pool and dummy-B/conv checks
+in both orders. The large copy case needs its own test budget: its virtual
+multi-source argument spans 1 GiB, so fixture creation and snapshots can dominate
+a whole batch. Full lazy regression and quick_check pass. Four training steps
+of all five conv-zoo models in one process preserve baseline losses exactly.
+Their numerical buffer sizes, offsets and aliases also match after removing
+only the declared private scratch targets and restoring first-use numbering.
+The known unsupported wide three-source U-Net stream still falls back on both
+paths. This is port verification, not full NPU coverage or a speed result.
+
+Copy and object broadcasts share memory-tile input 5 but count its locks
+differently, so each drained dispatch restores that path's free count. Queue a
+whole task group's demand at once: separate starts for a narrow iteration's two
+B fills can exhaust four queue slots at an odd geometry-object boundary.
 Use `--joined` on the runner with identical core images to check changed modes
-and shapes without a host boundary between stages.
+and shapes without a host boundary between stages. It also accepts a shared
+cache's `KEY.layout.json` instead of a test-artifact directory.
 
 The production conv builder still uses its static FIFO profile, so the partition
 still reports a data-path boundary against the shared weight-update profile.
 Memory feasibility must use the composed image's measured stack and data
 placement, not the older 8 KB Adam stack reservation alone.
+
+Instruction buffers share the driver's limited heap. A replay arena can stay
+active for an entire training flush, but that does not keep every one of its
+completed submissions in flight. Each replay record now owns its instruction
+BOs under a mutex held through dispatch completion. `instruction_cache.h`
+owns that record and eviction policy. Eviction prefers inactive graphs, then
+older completed records within active flushes. The submitting thread skips its
+own locked record. Stable shared handles and a separate arena-list mutex prevent
+eviction from racing vector growth or replay. A failed upload invalidates its
+signature before changing buffers. Once an arena owns a program's streams, the
+older non-arena copy is redundant and freed. `tests/test_instruction_cache.py`
+compiles a small CPU-only check of concurrent ownership, eviction order, stable
+handles and partial uploads. It needs no XRT runtime or NPU.
 
 ## Architecture and reference
 
