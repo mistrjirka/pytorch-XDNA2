@@ -2197,6 +2197,11 @@ struct BackwardStage {
   size_t node = 0;           // the activation / BatchNorm backward node, the Sum's add node
   size_t conv = 0;           // FromDx, FromSkip, FromDx2: the conv backward node; FromPool: the pool backward
   int padd = -1;             // FromPool, FromDx2, FromOutside: the add of its gradient and an outside one
+  std::vector<std::pair<size_t, int>> extras;  // Epi: gradients added to it, as (add node, operand)
+  std::vector<int> extra_src;                  // per extra: the stage making it (its rows), or -1
+  std::vector<int64_t> extra_c0;               // per extra from a stage: its first channel there
+  std::vector<size_t> sum_adds;                // every add of its gradient's sum (lazy results)
+  bool extras_only = false;                    // FromOutside: no gradient of its own, only the extras
   int conv2 = -1;            // FromDx2: the 1x1 stride-2 conv backward added to it (add: that add)
   int up = -1;               // FromUp: the upsample backward
   int64_t c0 = 0;            // FromDx, FromUp, FromSlice: the first dX channel its gradient reads (step_plan::Stage::c0)
@@ -2286,7 +2291,8 @@ struct Exec : ExecBase {
   std::vector<int64_t> dxt_rs = per_stage<int64_t>(0);
   std::vector<bool> pool3 = per_stage<bool>(false);
   std::vector<std::optional<Rows>> pidx_rows = per_stage<std::optional<Rows>>();
-  std::vector<std::shared_ptr<XdnaConvRows>> extra = per_stage<std::shared_ptr<XdnaConvRows>>();
+  // Per stage the rows of the outside gradients added to its own (extras).
+  std::vector<std::vector<std::shared_ptr<XdnaConvRows>>> extra = per_stage<std::vector<std::shared_ptr<XdnaConvRows>>>();
   std::vector<std::vector<size_t>> up_pre = per_stage<std::vector<size_t>>();
   std::vector<std::vector<std::shared_ptr<Conv3x3wPacked>>> sums = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(), bbuf = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(), param = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> pool_sums = per_stage<std::shared_ptr<Conv3x3wPacked>>();
@@ -2349,16 +2355,6 @@ struct Exec : ExecBase {
   }
   // Its row stride as a stage reads it (rows_block).
   static int64_t rows_rs(const XdnaConvRows& r, int64_t c) { return r.row_stride >= c ? r.row_stride : int64_t(128); }
-  // An add's operand that node `own` does not write (its marker), or null.
-  const at::Tensor* other_operand(const DeferredNode& an, const DeferredNode* own) {
-    const at::Tensor* ot = nullptr;
-    for (size_t u : {0, 1}) {
-      const auto* tu = tensor_arg(an, u);
-      auto* m = tu ? marker_of(tu->storage().unsafeGetStorageImpl()) : nullptr;
-      if (tu && !(own && m && m->node.get() == own)) ot = tu;
-    }
-    return ot;
-  }
   // A dX stage's input chunks: a = dY chunks (dense, its weights, from the
   // dz stage's blocks), the block's c-channel skip / outside gradient chunks
   // (1-tap identity class).  A dY from a Sum stage (a dX stream itself) holds
@@ -2366,12 +2362,30 @@ struct Exec : ExecBase {
   // an identity prologue zeroes them (a BatchNorm backward's sum stream
   // zeroes its own).
   // A stage whose conv reads the dz stage's blocks as dense dY chunks.
+  // Its conv's own identity source (idn_src), besides the extras.
+  bool own_idn(size_t k) {
+    return S[k].kind == BackwardStage::Sum ||
+           (S[k].kind == BackwardStage::Epi && S[k].grad != BackwardStage::FromDx && !S[k].extras_only);
+  }
+  // Its identity chunks need the identity prologue: rows a stream wrote whose
+  // padding rows hold border outputs (a merge's, a split's, a dX's or a sum
+  // stage's rows; the taps must read zeros there).
+  bool idn_prologue(size_t k) {
+    if (S[k].kind != BackwardStage::Epi) return false;
+    if (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool || S[k].grad == BackwardStage::FromUp ||
+        S[k].grad == BackwardStage::FromSlice) {
+      return true;
+    }
+    for (int l : S[k].extra_src)
+      if (l >= 0 && S[size_t(l)].kind != BackwardStage::Epi) return true;  // Dx, Up or Sum rows
+    return false;
+  }
   bool dense_of(size_t k) {
     return S[k].kind == BackwardStage::Sum || S[k].kind == BackwardStage::Dx ||
            (S[k].kind == BackwardStage::Epi && (S[k].grad == BackwardStage::FromDx || S[k].grad == BackwardStage::FromSkip));
   }
   std::optional<Rows> idn_src(size_t k, int64_t ob) {
-    if (S[k].kind == BackwardStage::Dx) return std::nullopt;
+    if (S[k].kind == BackwardStage::Dx || !own_idn(k)) return std::nullopt;
     if (S[k].grad == BackwardStage::FromSlice) return out_block(out, size_t(S[k].dz), S[k].c0 / 128 + ob);
     if (S[k].kind == BackwardStage::Sum || S[k].grad == BackwardStage::FromSkip || S[k].grad == BackwardStage::FromEpi) {
       return out_block(out, size_t(S[k].skip), ob);
@@ -2442,10 +2456,13 @@ struct Exec : ExecBase {
   // phases below, which dispatch on the variant.
   // --- epi ---
   bool prepare_extra(size_t k) {
-    const auto& an = *order[size_t(S[k].padd)];
-    const at::Tensor* ot = S[k].grad == BackwardStage::FromOutside ? tensor_arg(an, 1) : other_operand(an, order[S[k].conv].get());
-    if (!ot) return skip("a gradient add without an outside operand");
-    extra[k] = grad_rows(*ot, cw[k]);
+    for (size_t e = 0; e < S[k].extras.size(); ++e) {
+      if (S[k].extra_src[e] >= 0) continue;  // a stage's rows (bind_stage)
+      auto [a, u] = S[k].extras[e];
+      const at::Tensor* ot = tensor_arg(*order[a], size_t(u));
+      if (!ot) return skip("a gradient add without an outside operand");
+      extra[k].push_back(grad_rows(*ot, cw[k]));
+    }
     return true;
   }
 
@@ -2532,8 +2549,12 @@ struct Exec : ExecBase {
       if (dense)
         for (int64_t i = 0; i < Grid::blocks(cdy[k]); ++i) t[0].push_back(out_block(out, size_t(S[k].dz), i).at);
       if (auto is = idn_src(k, ob)) t[0].push_back(is->at);
-      if (extra[k]) {
-        auto r = rows_block(*extra[k], cw[k], ob);
+      for (size_t e = 0, x = 0; e < S[k].extras.size(); ++e) {
+        if (const int l = S[k].extra_src[e]; l >= 0) {
+          t[0].push_back(out_block(out, size_t(l), S[k].extra_c0[e] / 128 + ob).at);
+          continue;
+        }
+        auto r = rows_block(*extra[k][x++], cw[k], ob);
         if (!r) return skip("an added gradient not in NPU rows");
         t[0].push_back(r->at);
       }
@@ -2559,14 +2580,14 @@ struct Exec : ExecBase {
     // FromDx2, FromPool: per identity chunk its prologue object first
     // (FromPool's outside gradient: as many chunks again).
     // FromUp: the 4 phases' chunks.
-    const size_t idn_pro = S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool
-                               ? static_cast<size_t>(nc * (extra[k] ? 2 : 1))
-                           : S[k].grad == BackwardStage::FromUp && S[k].kind == BackwardStage::Epi ? static_cast<size_t>(4 * nc)
-                           : S[k].grad == BackwardStage::FromSlice && S[k].kind == BackwardStage::Epi ? static_cast<size_t>(nc)
-                                                                                                     : 0;
-    // (FromOutside of an add: both operands' chunks.)
-    const size_t idn = S[k].kind == BackwardStage::Sum || (epilogue && S[k].grad != BackwardStage::FromDx)
-                           ? static_cast<size_t>(nc * (extra[k] ? 2 : 1)) : 0;
+    // Identity chunks: its own (FromUp: the 4 phases') and the extras'; with
+    // the identity prologue each one a (prologue, tap) pair.
+    const size_t own_chunks = !own_idn(k) ? 0
+                            : S[k].grad == BackwardStage::FromUp && epilogue ? static_cast<size_t>(4 * nc)
+                                                                               : static_cast<size_t>(nc);
+    const size_t idn_all = own_chunks + static_cast<size_t>(nc) * S[k].extras.size();
+    const size_t idn_pro = idn_prologue(k) ? idn_all : 0;
+    const size_t idn = idn_prologue(k) ? 0 : idn_all;
     std::vector<uint8_t> wpk;
     at::Tensor w;
     const at::Tensor* dx_weight = dense ? &*tensor_arg(*order[S[k].conv], 2) : nullptr;
@@ -3133,7 +3154,7 @@ struct Exec : ExecBase {
     // one is the extra source below).
     for (size_t k = 0; k < n_st; ++k) {
       if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromOutside) continue;
-      if (!prepare_outside(k)) return false;
+      if (!S[k].extras_only && !prepare_outside(k)) return false;
     }
 
     // Per (stage, block) its streams' first index; a Bn block has two (coef
@@ -3212,7 +3233,7 @@ struct Exec : ExecBase {
     // an outside gradient (padd): the operand its own computation (the pool or
     // stride-2 conv backward; FromOutside: the first operand) does not give.
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi || S[k].padd < 0) continue;
+      if (S[k].kind != BackwardStage::Epi || S[k].extras.empty()) continue;
       if (!prepare_extra(k)) return false;
     }
     for (size_t k = 0; k < n_st; ++k) {
@@ -3347,7 +3368,7 @@ struct Exec : ExecBase {
           for (int64_t i = 0; i < nby; ++i) srcs.emplace_back(Grid::bw(cy) / 64, Grid::bw(cy));
           a = cy / 64;
         }
-        if (S[k].kind == BackwardStage::Sum || (S[k].kind == BackwardStage::Epi && S[k].grad != BackwardStage::FromDx)) {
+        if (own_idn(k)) {
           // identity chunks (idn_src)
           const int64_t rs = S[k].grad == BackwardStage::FromDx2 ? cb  // the merge's block rows
                            : S[k].grad == BackwardStage::FromSlice ? Grid::bw(cw[size_t(S[k].dz)])  // the Dx stage's block rows
@@ -3358,10 +3379,11 @@ struct Exec : ExecBase {
           const int64_t nph = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromUp ? 4 : 1;
           srcs.emplace_back(nph * cb / 64, nph * rs);
           b = nph * cb / 64;
-          if (extra[k]) {  // the outside gradient added to it: more identity chunks
-            srcs.emplace_back(cb / 64, rows_rs(*extra[k], c));
-            b += cb / 64;
-          }
+        }
+        for (size_t e = 0, x = 0; e < S[k].extras.size(); ++e) {  // the gradients added to it: more identity chunks
+          const int l = S[k].extra_src[e];
+          srcs.emplace_back(cb / 64, l >= 0 ? Grid::bw(cw[size_t(l)]) : rows_rs(*extra[k][x++], c));
+          b += cb / 64;
         }
         s.chunks = a + b;
         if (srcs.size() == 1 && b == 0) {
@@ -3370,13 +3392,8 @@ struct Exec : ExecBase {
           s.srcs = srcs;
           if (b) s.classes = {a, b, 0, 0, 0};
         }
-        if (pro[k]) {
-          s.prologue = 1;
-        } else if (S[k].kind == BackwardStage::Epi &&
-                   (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool ||
-                    S[k].grad == BackwardStage::FromUp || S[k].grad == BackwardStage::FromSlice)) {  // the identity chunks (class 1)
-          s.prologue = 2;
-        }
+        // Class 0 (dense dY chunks) and class 1 (identity chunks) prologues.
+        s.prologue = (pro[k] ? 1 : 0) | (idn_prologue(k) ? 2 : 0);
         add_stream(stream, s);
       }
     }
@@ -3457,6 +3474,8 @@ struct Exec : ExecBase {
     phase.emplace("npu_chain.bwd_results");
     for (const auto& st : S) {
       if (st.kind == BackwardStage::Epi && st.padd >= 0 && st.grad != BackwardStage::FromPool) lazy[size_t(st.padd)] = LazyResult::Add;
+      for (auto [a, u] : st.extras) lazy[a] = LazyResult::Add;
+      for (size_t a : st.sum_adds) lazy[a] = LazyResult::Add;
       if (st.kind == BackwardStage::Bn ||
           (st.kind == BackwardStage::Epi && (st.grad == BackwardStage::FromOutside || st.grad == BackwardStage::FromEpi))) {
         continue;
@@ -3600,6 +3619,13 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
     if (st.add >= 0 && (st.grad == Grad::FromPool || st.grad == Grad::FromOutside || (st.grad == Grad::FromDx2 && st.conv2 < 0))) {
       bs.padd = st.add;
     }
+    for (size_t e = 0; e < st.extras.size(); ++e) {
+      bs.extras.emplace_back(size_t(st.extras[e].first), st.extras[e].second);
+      bs.extra_src.push_back(local_index(sub, st.extra_src[e]));
+      bs.extra_c0.push_back(st.extra_c0[e]);
+    }
+    for (int a : st.sum_adds) bs.sum_adds.push_back(size_t(a));
+    bs.extras_only = st.extras_only;
     bs.up = st.up;
     bs.c0 = st.c0;
     bs.dx_rows = st.dx_rows;

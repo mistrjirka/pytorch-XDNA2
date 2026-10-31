@@ -241,6 +241,14 @@ struct Stage {
   int64_t c0 = 0;                    // FromDx, FromUp, FromSlice: the first dX channel of the gradient
   bool dx_rows = false;              // FromUp, Up: its dX a Dx stage's rows
   std::string terms;                 // Epi of an act backward: its gradient's terms (gradient_terms)
+  // Epi: the gradients added to its own, each as (add node, operand index):
+  // extra identity sources of its conv; extra_src: the stage of this
+  // submission that makes it (read as its rows), or -1 (a finished tensor).
+  std::vector<std::pair<int, int>> extras;
+  std::vector<int> extra_src;
+  std::vector<int64_t> extra_c0;  // per extra from a stage: its first channel in that stage's rows
+  std::vector<int> sum_adds;      // every add of its gradient's sum (their results lazy)
+  bool extras_only = false;       // FromOutside: no gradient of its own, only the extras
   bool im2col = false;               // Conv: a KxK conv of an outside input as a 1x1 conv of its im2col
   bool tconv = false;                // Conv: a transposed conv (tconv_node)
   int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
@@ -631,7 +639,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
             if (T(an, u) && !(own && T(an, u)->sid == own->sid)) r.push_back({st.add, T(an, u)});
         }
         if (st.grad == Grad::FromOutside) {
-          if (st.add < 0) r.push_back({st.node, T(n, 0)});
+          if (st.add < 0 && !st.extras_only) r.push_back({st.node, T(n, 0)});
         } else {
           r.push_back({st.conv, T(g[size_t(st.conv)], 2)});
         }
@@ -641,6 +649,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           r.push_back({cv, T(g[size_t(cv)], 0)});
           r.push_back({cv, T(g[size_t(cv)], 2)});
         }
+        for (size_t e = 0; e < st.extras.size(); ++e)
+          if (st.extra_src[e] < 0) r.push_back({st.extras[e].first, T(g[size_t(st.extras[e].first)], size_t(st.extras[e].second))});
         break;
       case Kind::BnB:
         for (size_t a : {1, 2, 5, 6}) r.push_back({st.node, T(n, a)});
@@ -680,7 +690,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     // A FromDx2 / FromDxT stage replaces its conv backward node's dX: the
     // submission must run before that node (which would read and release its
     // inputs).  FromPool likewise: before its pool backward and add nodes.
-    const int start = st.kind == Kind::Epi && st.grad == Grad::FromDx2
+    int start = st.kind == Kind::Epi && st.grad == Grad::FromDx2
                           ? std::min({st.node, st.conv, st.conv2 < 0 ? st.conv : st.conv2})
                       : st.kind == Kind::Epi && st.grad == Grad::FromDxT ? std::min(st.node, st.conv)
                       : st.kind == Kind::Epi && st.grad == Grad::FromPool
@@ -690,6 +700,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                       : st.kind == Kind::Up && !st.dx_rows ? std::min(st.node, st.conv)
                       : st.kind == Kind::Epi && st.grad == Grad::FromOutside && st.add >= 0 ? std::min(st.node, st.add)
                           : st.node;
+    for (auto [a, u] : st.extras) start = std::min(start, a);  // its extra adds' results are lazy
+    for (int a : st.sum_adds) start = std::min(start, a);
     auto can_join = [&](int k) {
       const auto& sub = p.subs[size_t(k)];
       if (program_for(sub.needs | needs).empty()) return false;  // resources: case A
@@ -796,16 +808,17 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         const auto& cn = g[size_t(c)];
         auto ft = fresh.find(t->sid);
         const bool out0 = ft != fresh.end() && ft->second == std::make_pair(c, 0);
+        // A sum stage's add is its rows (read, not recomputed).
         const bool add = (cn.op == "aten::add.Tensor" || cn.op == "aten::add_.Tensor") && cn.args.size() >= 3 &&
                          num(cn.args[2]) == 1.0 && T(cn, 0) && T(cn, 1) && T(cn, 0)->sizes == T(cn, 1)->sizes &&
-                         whole(t);
+                         whole(t) && kind_of(stage_of[size_t(c)]) != int(Kind::Sum);
         if (add) {
           terms_of(c, T(cn, 0), out);
           terms_of(c, T(cn, 1), out);
           return;
         }
         const int k = kind_of(stage_of[size_t(c)]);
-        if (out0 && (k == int(Kind::Dx) || k == int(Kind::Up))) return out.push_back("rows");
+        if (out0 && (k == int(Kind::Dx) || k == int(Kind::Up) || k == int(Kind::Sum))) return out.push_back("rows");
         if (out0 && cn.op == "aten::convolution_backward_overrideable.") {
           if (dz_of(c) >= 0) return out.push_back("dx");
           if (conv_bwd_s2_alone_ok(cn)) return out.push_back("dx2");
@@ -816,6 +829,22 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         if (pool_bwd_ok(cn) && !cn.out.empty() && cn.out[0] && cn.out[0]->sid == t->sid) return out.push_back("pool");
         if (k == int(Kind::Epi)) return out.push_back("stage");
         out.push_back("outside");
+      };
+  // The same sum as records: each term's kind, the node and operand reading
+  // it, and the adds of the sum (outermost first).
+  struct TermRec {
+    std::string kind;
+    int reader = -1, operand = 0;
+  };
+  std::function<void(int, int, const Tensor*, std::vector<TermRec>&, std::vector<int>&)> term_recs =
+      [&](int r, int operand, const Tensor* t, std::vector<TermRec>& out, std::vector<int>& adds) {
+        std::vector<std::string> one;
+        terms_of(r, t, one);
+        if (one.size() == 1) return out.push_back({one[0], r, operand});
+        const int c = producer_of(r, t);  // an add terms_of split
+        adds.push_back(c);
+        term_recs(c, 0, T(g[size_t(c)], 0), out, adds);
+        term_recs(c, 1, T(g[size_t(c)], 1), out, adds);
       };
   auto gradient_terms = [&](int r, const Tensor* t) {
     std::vector<std::string> v;
@@ -994,153 +1023,217 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       }
       if (why.empty()) {
         std::vector<int> local;
-        const int pg = producer_of(i, gt);
-        auto fg = fresh.find(gt->sid);
-        const bool dx_of_pg = pg >= 0 && fg != fresh.end() && fg->second == std::make_pair(pg, 0);
-        // FromUp: pg the upsample backward of (a slice of) conv cv's dX.
-        auto from_up = [&] {
-          if (!dx_of_pg || !up_bwd_ok(g[size_t(pg)])) return false;
-          const auto* u = T(g[size_t(pg)], 0);
-          const int cv = producer_of(pg, u);
-          auto fu = u ? fresh.find(u->sid) : fresh.end();
-          const int64_t uc0 = channel_slice(u);
-          if (cv < 0 || uc0 < 0 || fu == fresh.end() || fu->second != std::make_pair(cv, 0) || !conv_bwd_ok(g[size_t(cv)]) ||
-              u->sizes[2] != 2 * gt->sizes[2] || u->sizes[3] != 2 * gt->sizes[3] || (gc0 + uc0) % 128) {
-            return false;
-          }
-          st.conv = cv;
-          st.up = pg;
-          st.c0 = gc0 + uc0;
-          st.dx_rows = kind_of(stage_of[size_t(cv)]) == int(Kind::Dx);
-          return true;
-        };
-        const int pdx = pg >= 0 && (kind_of(stage_of[size_t(pg)]) == int(Kind::Dx) || kind_of(stage_of[size_t(pg)]) == int(Kind::Up))
-                            ? stage_of[size_t(pg)] : -1;
-        auto from_pool = [&] {
-                     // A pool backward's result, alone or added to another
-                     // gradient (unet: the skip's cat slice).
-                     auto fresh_of = [&](int r, const Tensor* t) {
-                       const int c = producer_of(r, t);
-                       return c >= 0 && pool_bwd_ok(g[size_t(c)]) && !g[size_t(c)].out.empty() && g[size_t(c)].out[0] &&
-                              g[size_t(c)].out[0]->sid == t->sid ? c : -1;
-                     };
-                     if (dx_of_pg && pool_bwd_ok(g[size_t(pg)])) {
-                       st.conv = pg;
-                       return true;
-                     }
-                     const auto& an = g[size_t(pg)];
-                     const bool inplace = an.op == "aten::add_.Tensor";
-                     if ((an.op != "aten::add.Tensor" && !inplace) || an.args.size() < 3 || num(an.args[2]) != 1.0) return false;
-                     // In place (autograd accumulating into the other gradient):
-                     // the chain does not write self, so nothing else may read it.
-                     if (inplace && T(an, 0))
-                       for (int j = pg + 1; j < nn; ++j)
-                         if (j != i && read_of(j, T(an, 0))) return false;
-                     for (size_t u : {0, 1}) {
-                       const auto* other = T(an, 1 - u);
-                       if (int c = whole(T(an, u)) ? fresh_of(pg, T(an, u)) : -1; c >= 0 && other &&
-                           other->sizes == T(an, u)->sizes) {
-                         st.conv = c;
-                         st.add = pg;
+        // The source's stage fields for gradient gt read by node r (the act
+        // backward, or an add whose other operand is an extra term).
+        auto match_at = [&](int r, const Tensor* gt, const std::string& source) -> bool {
+          const int pg = producer_of(r, gt);
+          auto fg = fresh.find(gt->sid);
+          const bool dx_of_pg = pg >= 0 && fg != fresh.end() && fg->second == std::make_pair(pg, 0);
+          // FromUp: pg the upsample backward of (a slice of) conv cv's dX.
+          auto from_up = [&] {
+            if (!dx_of_pg || !up_bwd_ok(g[size_t(pg)])) return false;
+            const auto* u = T(g[size_t(pg)], 0);
+            const int cv = producer_of(pg, u);
+            auto fu = u ? fresh.find(u->sid) : fresh.end();
+            const int64_t uc0 = channel_slice(u);
+            if (cv < 0 || uc0 < 0 || fu == fresh.end() || fu->second != std::make_pair(cv, 0) || !conv_bwd_ok(g[size_t(cv)]) ||
+                u->sizes[2] != 2 * gt->sizes[2] || u->sizes[3] != 2 * gt->sizes[3] || (gc0 + uc0) % 128) {
+              return false;
+            }
+            st.conv = cv;
+            st.up = pg;
+            st.c0 = gc0 + uc0;
+            st.dx_rows = kind_of(stage_of[size_t(cv)]) == int(Kind::Dx);
+            return true;
+          };
+          const int pdx = pg >= 0 && (kind_of(stage_of[size_t(pg)]) == int(Kind::Dx) || kind_of(stage_of[size_t(pg)]) == int(Kind::Up))
+                              ? stage_of[size_t(pg)] : -1;
+          auto from_pool = [&] {
+                       // A pool backward's result, alone or added to another
+                       // gradient (unet: the skip's cat slice).
+                       auto fresh_of = [&](int r, const Tensor* t) {
+                         const int c = producer_of(r, t);
+                         return c >= 0 && pool_bwd_ok(g[size_t(c)]) && !g[size_t(c)].out.empty() && g[size_t(c)].out[0] &&
+                                g[size_t(c)].out[0]->sid == t->sid ? c : -1;
+                       };
+                       if (dx_of_pg && pool_bwd_ok(g[size_t(pg)])) {
+                         st.conv = pg;
                          return true;
                        }
-                     }
-                     return false;
-                           };
-        auto from_add = [&] {
-                     // An add of an outside gradient and a stride-2 dX
-                     // (FromDx2) or another outside one (FromOutside).
-                     const auto& an = g[size_t(pg)];
-                     const bool inplace = an.op == "aten::add_.Tensor";
-                     if ((an.op != "aten::add.Tensor" && !inplace) || an.args.size() < 3 || num(an.args[2]) != 1.0 ||
-                         !T(an, 0) || !T(an, 1) || T(an, 0)->sizes != T(an, 1)->sizes) {
+                       const auto& an = g[size_t(pg)];
+                       const bool inplace = an.op == "aten::add_.Tensor";
+                       if ((an.op != "aten::add.Tensor" && !inplace) || an.args.size() < 3 || num(an.args[2]) != 1.0) return false;
+                       // In place (autograd accumulating into the other gradient):
+                       // the chain does not write self, so nothing else may read it.
+                       if (inplace && T(an, 0))
+                         for (int j = pg + 1; j < nn; ++j)
+                           if (j != i && read_of(j, T(an, 0))) return false;
+                       for (size_t u : {0, 1}) {
+                         const auto* other = T(an, 1 - u);
+                         if (int c = whole(T(an, u)) ? fresh_of(pg, T(an, u)) : -1; c >= 0 && other &&
+                             other->sizes == T(an, u)->sizes) {
+                           st.conv = c;
+                           st.add = pg;
+                           st.extras = {{pg, int(1 - u)}};
+                           st.extra_src = {-1};
+                           st.extra_c0 = {0};
+                           return true;
+                         }
+                       }
                        return false;
-                     }
-                     if (inplace)  // the chain does not write self: nothing else may read it
-                       for (int j = pg + 1; j < nn; ++j)
-                         if (j != i && read_of(j, T(an, 0))) return false;
-                     for (size_t u : {0, 1}) {
-                       const auto* t = T(an, u);
-                       const int c = producer_of(pg, t);
-                       auto ft = fresh.find(t->sid);
-                       if (c >= 0 && whole(t) && ft != fresh.end() && ft->second == std::make_pair(c, 0) &&
-                           conv_bwd_s2_alone_ok(g[size_t(c)])) {
-                         st.conv = c;
-                         st.add = pg;
-                         st.grad = Grad::FromDx2;
-                         return true;
+                             };
+          auto from_add = [&] {
+                       // An add of an outside gradient and a stride-2 dX
+                       // (FromDx2) or another outside one (FromOutside).
+                       const auto& an = g[size_t(pg)];
+                       const bool inplace = an.op == "aten::add_.Tensor";
+                       if ((an.op != "aten::add.Tensor" && !inplace) || an.args.size() < 3 || num(an.args[2]) != 1.0 ||
+                           !T(an, 0) || !T(an, 1) || T(an, 0)->sizes != T(an, 1)->sizes) {
+                         return false;
                        }
-                     }
-                     if (channel_slice(T(an, 0)) < 0 || channel_slice(T(an, 1)) < 0) return false;
-                     st.add = pg;
-                     st.grad = Grad::FromOutside;
-                     return true;
-                           };
-        // The gradient's producer, in the catalogue's order (first match
-        // wins; none: an identity pass of an outside gradient).  Only slice,
-        // dx and up follow a channel slice of their gradient.
-        auto match = [&](const std::string& source) -> bool {
-          if (source == "slice") {
-            if (!(pdx >= 0 && dx_of_pg && gc0 % 128 == 0)) return false;
-            st.grad = Grad::FromSlice;
-            st.dz = pdx;
-            st.c0 = gc0;
-            local = {pdx};
-            return true;
-          }
-          if (source == "dx") {
-            const int b = dx_of_pg && gc0 % 128 == 0 ? dz_of(pg) : -1;
-            if (b < 0) return false;
-            st.grad = Grad::FromDx;
-            st.conv = pg;
-            st.c0 = gc0;
-            st.dz = b;
-            local = {b};
-            return true;
-          }
-          if (source == "up") {
-            if (!from_up()) return false;
-            st.grad = Grad::FromUp;
-            return true;
-          }
-          if (sliced) return false;
-          if (source == "skip") {
-            if (!(pg >= 0 && skip_add(pg, st))) return false;
-            st.grad = Grad::FromSkip;
-            local = {st.dz, st.skip};
-            return true;
-          }
-          if (source == "dx2") {
-            if (!(dx_of_pg && conv_bwd_s2_alone_ok(g[size_t(pg)]))) return false;
-            st.grad = Grad::FromDx2;
-            st.conv = pg;
-            return true;
-          }
-          if (source == "dxt") {
-            if (!(dx_of_pg && tconv_bwd_ok(g[size_t(pg)]))) return false;
-            st.grad = Grad::FromDxT;
-            st.conv = pg;
-            return true;
-          }
-          if (source == "dx2_pair") {
-            if (!s2_dx_pair(pg, st)) return false;
-            st.grad = Grad::FromDx2;  // resnet's downsample block: conv1 + the 1x1 shortcut
-            return true;
-          }
-          if (source == "pool") {
-            if (!(pg >= 0 && from_pool())) return false;
-            st.grad = Grad::FromPool;
-            return true;
-          }
-          if (source == "add") return pg >= 0 && from_add();  // sets FromDx2 or FromOutside
-          TORCH_CHECK(false, "XDNA step planner: unknown gradient source ", source);
+                       if (inplace)  // the chain does not write self: nothing else may read it
+                         for (int j = pg + 1; j < nn; ++j)
+                           if (j != i && read_of(j, T(an, 0))) return false;
+                       for (size_t u : {0, 1}) {
+                         const auto* t = T(an, u);
+                         const int c = producer_of(pg, t);
+                         auto ft = fresh.find(t->sid);
+                         if (c >= 0 && whole(t) && ft != fresh.end() && ft->second == std::make_pair(c, 0) &&
+                             conv_bwd_s2_alone_ok(g[size_t(c)])) {
+                           st.conv = c;
+                           st.add = pg;
+                           st.grad = Grad::FromDx2;
+                           st.extras = {{pg, int(1 - u)}};
+                           st.extra_src = {-1};
+                           st.extra_c0 = {0};
+                           return true;
+                         }
+                       }
+                       if (channel_slice(T(an, 0)) < 0 || channel_slice(T(an, 1)) < 0) return false;
+                       st.add = pg;
+                       st.grad = Grad::FromOutside;
+                       st.extras = {{pg, 1}};  // operand 0: the stage's own outside gradient
+                       st.extra_src = {-1};
+                       st.extra_c0 = {0};
+                       return true;
+                             };
+          // The gradient's producer, in the catalogue's order (first match
+          // wins; none: an identity pass of an outside gradient).  Only slice,
+          // dx and up follow a channel slice of their gradient.
+          auto match = [&](const std::string& source) -> bool {
+            if (source == "slice") {
+              if (!(pdx >= 0 && dx_of_pg && gc0 % 128 == 0)) return false;
+              st.grad = Grad::FromSlice;
+              st.dz = pdx;
+              st.c0 = gc0;
+              local = {pdx};
+              return true;
+            }
+            if (source == "dx") {
+              const int b = dx_of_pg && gc0 % 128 == 0 ? dz_of(pg) : -1;
+              if (b < 0) return false;
+              st.grad = Grad::FromDx;
+              st.conv = pg;
+              st.c0 = gc0;
+              st.dz = b;
+              local = {b};
+              return true;
+            }
+            if (source == "up") {
+              if (!from_up()) return false;
+              st.grad = Grad::FromUp;
+              return true;
+            }
+            if (sliced) return false;
+            if (source == "skip") {
+              if (!(pg >= 0 && skip_add(pg, st))) return false;
+              st.grad = Grad::FromSkip;
+              local = {st.dz, st.skip};
+              return true;
+            }
+            if (source == "dx2") {
+              if (!(dx_of_pg && conv_bwd_s2_alone_ok(g[size_t(pg)]))) return false;
+              st.grad = Grad::FromDx2;
+              st.conv = pg;
+              return true;
+            }
+            if (source == "dxt") {
+              if (!(dx_of_pg && tconv_bwd_ok(g[size_t(pg)]))) return false;
+              st.grad = Grad::FromDxT;
+              st.conv = pg;
+              return true;
+            }
+            if (source == "dx2_pair") {
+              if (!s2_dx_pair(pg, st)) return false;
+              st.grad = Grad::FromDx2;  // resnet's downsample block: conv1 + the 1x1 shortcut
+              return true;
+            }
+            if (source == "pool") {
+              if (!(pg >= 0 && from_pool())) return false;
+              st.grad = Grad::FromPool;
+              return true;
+            }
+            if (source == "add") return pg >= 0 && from_add();  // sets FromDx2 or FromOutside
+            TORCH_CHECK(false, "XDNA step planner: unknown gradient source ", source);
+          };
+          return match(source);
         };
         // The gradient's terms pick the source (catalogue gradient_forms);
         // an unlisted sum is tried with its finished-tensor terms as outside,
-        // then as the top-level add of two finished operands.
+        // then peeled: outer adds whose other operand is one finished term
+        // become extra identity sources (extras) of the form inside them;
+        // last as the top-level add of two finished operands.
         st.terms = gradient_terms(i, gt);
         auto form = low->forms.find(st.terms);
-        if (form == low->forms.end()) {
+        // Plan B2: a sum the catalogue does not list, of finished terms only
+        // (one of them a stage's rows), is an identity sum of them, in any add
+        // order.
+        // TODO: one conv's dX plus finished terms as that dX with extra
+        // identity sources (skip connections in any add order).  Its B is the
+        // optimizer engine's D, which has room for the epilogue object only:
+        // needs D slots for the identity objects (adam.py --d-slot).  Revisit
+        // with a net whose step leaves such a sum to the host.
+        bool matched = false;
+        if (form == low->forms.end() && !sliced) {
+          std::vector<TermRec> recs;
+          std::vector<int> adds;
+          term_recs(i, 0, gt, recs, adds);
+          int finished = 0, local_rows = 0;
+          for (const auto& rec : recs) {
+            finished += rec.kind == "outside" || low->outside_terms.count(rec.kind);
+            local_rows += rec.kind == "rows" || rec.kind == "stage";
+          }
+          auto at_of = [&](const TermRec& rec) { return T(g[size_t(rec.reader)], size_t(rec.operand)); };
+          if (finished == int(recs.size()) && finished >= 2 && local_rows > 0) {
+            st.grad = Grad::FromOutside;
+            st.extras_only = true;
+            local.clear();
+            for (size_t e = 0; e < recs.size(); ++e) {
+              const auto* et = at_of(recs[e]);
+              const int pr = producer_of(recs[e].reader, et);
+              const int ps = recs[e].kind == "outside" || pr < 0 ? -1 : stage_of[size_t(pr)];
+              const int64_t ec0 = whole(et) ? 0 : channel_slice(et);
+              if (!whole(et) && (ps < 0 || ec0 < 0 || ec0 % 128)) {  // only a stage's block-aligned slice
+                st.extras.clear();
+                break;
+              }
+              st.extras.emplace_back(recs[e].reader, recs[e].operand);
+              st.extra_src.push_back(ps);
+              st.extra_c0.push_back(ec0);
+              if (ps >= 0) local.push_back(ps);
+            }
+            matched = st.extras.size() == recs.size();
+            if (matched) {
+              st.sum_adds = adds;
+            } else {
+              st = Stage();
+              st.kind = Kind::Epi;
+              st.node = i;
+              local.clear();
+            }
+          }
+        }
+        if (!matched && form == low->forms.end()) {
           std::vector<std::string> v;
           for (size_t a = 0, b; a <= st.terms.size(); a = b + 1) {
             b = st.terms.find('+', a);
@@ -1153,10 +1246,62 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           for (const auto& x : v) key += (key.empty() ? "" : "+") + x;
           form = low->forms.find(key);
         }
-        if (form == low->forms.end() && st.terms.find('+') != std::string::npos) {
-          form = low->forms.find("outside+outside");  // the top-level add's operands as finished tensors
+        if (!matched) matched = form != low->forms.end() && match_at(i, gt, form->second);
+        if (!matched && form == low->forms.end() && !sliced) {
+          std::vector<std::pair<int, int>> peeled;
+          int r = i;
+          const Tensor* t = gt;
+          for (bool deeper = true; deeper && !matched;) {
+            deeper = false;
+            const int a = producer_of(r, t);
+            if (a < 0) break;
+            const auto& an = g[size_t(a)];
+            if (an.op != "aten::add.Tensor" || an.args.size() < 3 || num(an.args[2]) != 1.0 || !T(an, 0) ||
+                !T(an, 1) || T(an, 0)->sizes != T(an, 1)->sizes) {
+              break;
+            }
+            for (size_t u : {0, 1}) {
+              const auto fin = gradient_terms(a, T(an, u));
+              if (fin != "outside" && !low->outside_terms.count(fin)) continue;
+              // Whole, or a block-aligned channel slice of a stage's rows
+              // (a cat's backward), and the form inside whole.
+              const int64_t sc0 = whole(T(an, u)) ? 0 : channel_slice(T(an, u));
+              if (!whole(T(an, 1 - u)) || (!whole(T(an, u)) && (fin != "rows" || sc0 < 0 || sc0 % 128))) continue;
+              peeled.emplace_back(a, int(u));
+              // Only a source whose conv reads identity chunks alone takes
+              // extras: a dX's (dx, skip) B is the optimizer engine's D (see
+              // the TODO above), a transposed dX's stream has no extra source.
+              static const std::set<std::string> kIdentityOnly = {"slice", "up", "dx2", "pool"};
+              if (auto inner = low->forms.find(gradient_terms(a, T(an, 1 - u)));
+                  inner != low->forms.end() && kIdentityOnly.count(inner->second) &&
+                  match_at(a, T(an, 1 - u), inner->second)) {
+                matched = true;
+              } else {
+                r = a;
+                t = T(an, 1 - u);
+                deeper = true;
+              }
+              break;
+            }
+          }
+          if (matched) {
+            // A peeled term a stage makes (a Dx / Up stage's rows, an act
+            // backward's gradient) is read from that stage: same submission.
+            for (auto [a, u] : peeled) {
+              const int pr = producer_of(a, T(g[size_t(a)], size_t(u)));
+              const int ps = pr >= 0 ? stage_of[size_t(pr)] : -1;
+              const auto* et = T(g[size_t(a)], size_t(u));
+              st.extras.emplace_back(a, u);
+              st.extra_src.push_back(ps);
+              st.extra_c0.push_back(whole(et) ? 0 : channel_slice(et));
+              if (ps >= 0) local.push_back(ps);
+            }
+          }
         }
-        const bool matched = form != low->forms.end() && match(form->second);
+        if (!matched && form == low->forms.end() && st.terms.find('+') != std::string::npos) {
+          // The top-level add's operands as finished tensors.
+          if (auto top = low->forms.find("outside+outside"); top != low->forms.end()) matched = match_at(i, gt, top->second);
+        }
         if (!matched && sliced) why = "act backward: a channel slice of another gradient";
         const int s = why.empty() ? place(st, "bwd", grid_of(*gt), local, low->needs) : -1;
         if (!why.empty() || (s < 0 && sliced)) {
@@ -1170,9 +1315,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           if (place(o, "bwd", grid_of(*gt), {}, low->needs) < 0) why = "act backward: gradient not ready";
         } else if (s < 0) {
           why = "act backward: gradient not ready";
-        } else if (st.grad == Grad::FromSkip || st.grad == Grad::FromDx2 || st.grad == Grad::FromPool ||
-                   st.grad == Grad::FromOutside) {
-          if (st.add >= 0) fused_adds.insert(st.add);
+        } else {
+          if ((st.grad == Grad::FromSkip || st.grad == Grad::FromDx2 || st.grad == Grad::FromPool ||
+               st.grad == Grad::FromOutside) && st.add >= 0) {
+            fused_adds.insert(st.add);
+          }
+          for (auto [a, u] : st.extras) fused_adds.insert(a);
+          for (int a : st.sum_adds) fused_adds.insert(a);
         }
       }
     } else if (check == "batch_norm_backward") {
@@ -1404,6 +1553,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         (st.grad == Grad::FromSkip || st.grad == Grad::FromDx2 || st.grad == Grad::FromPool || st.grad == Grad::FromOutside)) {
       p.placement[size_t(st.add)] = "skip sum in #" + std::to_string(st.sub) + " (lazy)";
     }
+    if (st.kind == Kind::Epi)
+      for (auto [a, u] : st.extras) p.placement[size_t(a)] = "skip sum in #" + std::to_string(st.sub) + " (lazy)";
+    if (st.kind == Kind::Epi)
+      for (int a : st.sum_adds) p.placement[size_t(a)] = "skip sum in #" + std::to_string(st.sub) + " (lazy)";
   }
   for (int i = 0; i < nn; ++i)
     if (p.placement[size_t(i)].empty()) p.placement[size_t(i)] = "host: per op";
@@ -1704,6 +1857,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     d["im2col"] = x.im2col;
     d["tconv"] = x.tconv;
     if (!x.terms.empty()) d["terms"] = x.terms;
+    if (!x.extras.empty()) d["extras"] = int64_t(x.extras.size());
     stages.append(d);
   }
   py::dict out;

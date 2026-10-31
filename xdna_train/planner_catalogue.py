@@ -51,8 +51,11 @@ LOWERINGS = (
     # gradient. gradient_forms: per sum of gradient terms (the planner's
     # gradient_terms, sorted) the source that builds the stage; a "rows" or
     # "stage" term may also be read as a finished tensor ("outside") when its
-    # exact form is not listed, and a sum of more terms as its top-level add's
-    # two operands ("outside+outside"). No form: an identity pass.
+    # exact form is not listed. The planner also builds, without an entry: a
+    # sum of finished terms (one a stage's rows) as one identity sum; a listed
+    # identity-only form (slice, up, dx2, pool) inside adds of finished terms,
+    # those as extra identity sources; else a sum as its top-level add's two
+    # operands ("outside+outside"). No form: an identity pass.
     # order (first match wins); "outside" (an identity pass) is the fallback.
     {"name": "activation_backward", "ops": ("aten::leaky_relu_backward.", "aten::threshold_backward."),
      "stages": ("epi",), "executor": "bwd", "needs": ("epilogue",), "check": "activation_backward",

@@ -29,6 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import xdna_train
+from xdna_train.device import _C  # noqa: E402
 
 xdna_train.register_xdna_device()
 STEPS = 3
@@ -71,7 +72,28 @@ class Style(nn.Module):
         return self.head(act(self.bn[4](self.c5(torch.cat([u, e1], 1)))))
 
 
-NETS = {"unet": (Unet, (8, 128, 16, 16)), "style": (Style, (8, 128, 16, 16))}
+class SkipCat(nn.Module):
+    """h feeds a cat, then a residual block (conv + skip), so its gradient is
+    (dX + the skip's gradient) + a cat slice of a dX, the cat's arriving last
+    (style_net's decoder): the residual sum is a sum stage, h's act backward
+    an identity sum of its rows and the slice in the same submission (plan
+    B2), not an identity of the host's sum in another one."""
+
+    def __init__(self):
+        super().__init__()
+        self.c1, self.c2, self.c3, self.c4, self.c5 = cv(128, 128), cv(128, 128), cv(128, 128), cv(256, 128), cv(128, 128)
+        self.head = cv(128, 128)
+        self.bn = nn.ModuleList(nn.BatchNorm2d(128) for _ in range(5))
+
+    def forward(self, x):
+        h = act(self.bn[0](self.c1(x)))
+        e = act(self.bn[4](self.c5(x)))
+        u = act(self.bn[3](self.c4(torch.cat([h, e], 1))))
+        r = act(self.bn[2](self.c3(act(self.bn[1](self.c2(h))))) + h)
+        return self.head(r + u)
+
+
+NETS = {"unet": (Unet, (8, 128, 16, 16)), "style": (Style, (8, 128, 16, 16)), "skipcat": (SkipCat, (8, 128, 16, 16))}
 
 
 def train(name, dev="xdna", dtype=torch.bfloat16):
@@ -127,7 +149,8 @@ def rel(a, b):
 # upsample backward (Up), a's act (FromSlice), bn2 (3), e2's act (an add of
 # the Up slice and c3's dX: FromOutside, 2), 16x16 e1's act (an add of the Dx
 # slice and c2's stride-2 dX: FromDx2, 2).
-MIN = {"unet": (4, 3, 25), "style": (4, 4, 28)}
+# skipcat: 16x16 forward (c1..c4, 1 submission); backward one submission.
+MIN = {"unet": (4, 3, 25), "style": (4, 4, 28), "skipcat": (1, 1, 10)}
 for name in NETS:
     # The reference first: while this process holds NPU contexts, a second
     # process may not get its own.
@@ -156,5 +179,20 @@ for name in NETS:
         e, e_ref = rel(got[k], fp32[k]), rel(ref[k], fp32[k])
         check(f"{name}: {k} vs fp32", e <= 1.25 * e_ref + (0.005 if k == "y" else 0.02),
               f"chain {100 * e:.2f}% graph off {100 * e_ref:.2f}%")
+# The plan of skipcat's step: h's act backward is one skip stage whose
+# gradient terms include the cat slice (read from the Dx stage's rows).
+# Captured in NPU mode 0: running chains would reorder the recorded nodes.
+xdna_train.set_npu_mode(0)
+torch.manual_seed(0)
+net, x = SkipCat().to("xdna", torch.bfloat16), torch.randn(8, 128, 16, 16).to("xdna", torch.bfloat16)
+for _ in range(2):
+    net(x).float().square().mean().backward()
+with xdna_train.lazy_graph_capture() as nodes:
+    net(x).float().square().mean().backward()
+    next(net.parameters()).grad.cpu()
+plan = _C.plan_step_graph(nodes)
+xdna_train.set_npu_mode(2)
+forms = [(s["grad"], s.get("terms"), s.get("extras", 0)) for s in plan["stages"] if s["kind"] == "epi"]
+check("skipcat: sum stage + cat slice as one identity sum", ("out", "rows+rows", 2) in forms, str(forms))
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)
