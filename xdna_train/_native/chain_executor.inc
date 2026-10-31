@@ -2592,8 +2592,15 @@ struct Exec : ExecBase {
     at::Tensor w;
     const at::Tensor* dx_weight = dense ? &*tensor_arg(*order[S[k].conv], 2) : nullptr;
     if (dense) adam_engine::note_dx_layout(*dx_weight, pro[k] ? 10 : 9);
-    // Every block's taps from D: no host weight.
-    const bool w_on_npu = dense && ay == dx_weight->size(0) / 64 && npu_adam_current(*dx_weight, true, pro[k] ? 10 : 9);
+    // B: the dX weights of output block ob (dense chunks), the identity
+    // centre taps (skip / outside gradient chunks), the epilogue object.
+    // Identity objects: idn taps, or with prologues idn_pro (prologue, tap) pairs.
+    const size_t idn_objs = idn_pro ? 2 * idn_pro : idn;
+    const size_t b_bytes = (dense + idn_objs + (epilogue ? 1 : 0)) * kObj;
+    // Every block's taps from D: no host weight (unless its identity objects
+    // do not fit D's spare room: the weights packed here).
+    const bool w_on_npu = dense && ay == dx_weight->size(0) / 64 &&
+                          npu_adam_current(*dx_weight, true, pro[k] ? 10 : 9, 0, b_bytes);
     if (dense && !w_on_npu) {
       ensure_host_current(*dx_weight);
       w = cpu_alias(*dx_weight).contiguous();
@@ -2601,11 +2608,6 @@ struct Exec : ExecBase {
     }
     for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
       if (epilogue) sums[k].push_back(acquire_npu_out(kSumBytes));
-      // B: the dX weights of output block ob (dense chunks), the identity
-      // centre taps (skip / outside gradient chunks), the epilogue object.
-      // Identity objects: idn taps, or with prologues idn_pro (prologue, tap) pairs.
-      const size_t idn_objs = idn_pro ? 2 * idn_pro : idn;
-      const size_t b_bytes = (dense + idn_objs + (epilogue ? 1 : 0)) * kObj;
       // Plan step 5: the optimizer engine's packed dX weights (D) when it
       // stepped this weight last and packed them in this stage's layout.
       auto bb = dense && ay == dx_weight->size(0) / 64
@@ -2636,9 +2638,9 @@ struct Exec : ExecBase {
       if (idn_pro) {
         for (int64_t j = 0; j < int64_t(idn_pro); ++j) {
           const int64_t ch = j % nc;
-          write_prologue_object(b + static_cast<size_t>(2 * j) * kObj, nullptr, ch * R::kKStep, cw_r[k], g.wp, g.H,
-                                g.m_total, 0);
-          std::memcpy(b + static_cast<size_t>(2 * j + 1) * kObj,
+          write_prologue_object(b + (dense + static_cast<size_t>(2 * j)) * kObj, nullptr, ch * R::kKStep, cw_r[k], g.wp,
+                                g.H, g.m_total, 0);
+          std::memcpy(b + (dense + static_cast<size_t>(2 * j + 1)) * kObj,
                       identity_objects(cb).data() + static_cast<size_t>(ch) * kObj, kObj);
         }
       } else {

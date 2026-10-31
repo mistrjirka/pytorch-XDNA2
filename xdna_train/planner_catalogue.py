@@ -52,8 +52,9 @@ LOWERINGS = (
     # gradient_terms, sorted) the source that builds the stage; a "rows" or
     # "stage" term may also be read as a finished tensor ("outside") when its
     # exact form is not listed. The planner also builds, without an entry: a
-    # sum of finished terms (one a stage's rows) as one identity sum; a listed
-    # identity-only form (slice, up, dx2, pool) inside adds of finished terms,
+    # sum of finished terms (one a stage's rows) as one identity sum; one dX
+    # plus finished terms as that dX with extra identity sources; a listed
+    # form (slice, up, dx2, pool, dx, skip) inside adds of finished terms,
     # those as extra identity sources; else a sum as its top-level add's two
     # operands ("outside+outside"). No form: an identity pass.
     # order (first match wins); "outside" (an identity pass) is the fallback.

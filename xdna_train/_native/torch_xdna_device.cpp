@@ -5034,12 +5034,15 @@ bool eligible(const at::Tensor& p, const at::Tensor& g, const at::Tensor& m, con
 
 // F's and D's layouts (q.f_s2, q.d_slot, q.d_s2) and the stream packing
 // them.  F: per output block its objects, then 2 spare (bias, stats); D:
-// per input block its objects, then 6 spare (identity taps, the epilogue
-// object).  Buffers are re-made only when their size changes (a view a
+// per input block its objects, then kDxSpare spare: a dX stage's identity
+// sources (its own and up to two extra gradient terms, each chunk a
+// prologue + tap pair) and the epilogue object.  A stage needing more packs
+// its weights on the host (backward_exec host_stage).  Buffers are re-made only when their size changes (a view a
 // replayed stage still holds keeps its sub-buffer).
+constexpr int64_t kDxSpare = 2 * 2 * 3 + 1;
 void set_layout(Param& q) {
   const int64_t f_obs = (q.f_s2 ? s2_fwd_objects(q.cin / 64, q.f_s2) : kSlot * q.cin / 64) + 2;
-  const int64_t d_obs = (q.d_s2 ? s2_dx_base(q.cout / 64, q.d_s2, 4) : q.d_slot * q.cout / 64) + 6;
+  const int64_t d_obs = (q.d_s2 ? s2_dx_base(q.cout / 64, q.d_s2, 4) : q.d_slot * q.cout / 64) + kDxSpare;
   if (!q.f || f_obs != q.f_obs) q.f = own_buffer(static_cast<size_t>(q.cout / 128 * f_obs * kObj));
   if (!q.d || d_obs != q.d_obs) q.d = own_buffer(static_cast<size_t>(q.cin / 128 * d_obs * kObj));
   q.f_obs = f_obs;
@@ -5147,8 +5150,8 @@ bool npu_adam_layout(const adam_engine::Param& q, bool dx, int64_t slot, int64_t
 // not in the layout the stage reads.  Forward (F): per output block, per
 // input chunk the prologue slot + 9 taps (s2: adam.py s2_fwd_slots), then 2
 // spare objects (bias, stats).  dX (D, `slot` objects per dY chunk; s2:
-// s2_dx_slots): per input-channel block, then 6 spare objects (identity
-// taps, epilogue).
+// s2_dx_slots): per input-channel block, then adam_engine::kDxSpare spare
+// objects (identity taps, epilogue).
 std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, int64_t ob, size_t bytes, int64_t slot,
                                            int64_t s2 = 0, int ph = 0) {
   if (!adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return nullptr;
@@ -5179,11 +5182,13 @@ std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, in
 }
 
 // True when npu_adam_b will give every block of this weight (the chain need
-// not read the weight on the host: it is a pending fill from S).
-bool npu_adam_current(const at::Tensor& weight, bool dx, int64_t slot, int64_t s2 = 0) {
+// not read the weight on the host: it is a pending fill from S); with
+// bytes, also that a block's B of that size fits (plain layouts).
+bool npu_adam_current(const at::Tensor& weight, bool dx, int64_t slot, int64_t s2 = 0, size_t bytes = 0) {
   if (!adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return false;
   auto* q = adam_engine::find_param(weight);
-  return q && q->f_epoch && write_epoch_of(weight) == q->f_epoch && npu_adam_layout(*q, dx, slot, s2);
+  return q && q->f_epoch && write_epoch_of(weight) == q->f_epoch && npu_adam_layout(*q, dx, slot, s2) &&
+         bytes <= static_cast<size_t>(dx ? q->d_obs : q->f_obs) * adam_engine::kObj;
 }
 
 bool npu_adam_weight(const at::Tensor& weight) {

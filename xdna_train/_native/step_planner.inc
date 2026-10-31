@@ -1185,30 +1185,39 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         // last as the top-level add of two finished operands.
         st.terms = gradient_terms(i, gt);
         auto form = low->forms.find(st.terms);
-        // Plan B2: a sum the catalogue does not list, of finished terms only
-        // (one of them a stage's rows), is an identity sum of them, in any add
-        // order.
-        // TODO: one conv's dX plus finished terms as that dX with extra
-        // identity sources (skip connections in any add order).  Its B is the
-        // optimizer engine's D, which has room for the epilogue object only:
-        // needs D slots for the identity objects (adam.py --d-slot).  Revisit
-        // with a net whose step leaves such a sum to the host.
+        // Plan B2: a sum the catalogue does not list, of one conv's dX (dY
+        // from a BatchNorm-backward or sum stage) and finished terms, is that
+        // dX with the finished terms as extra identity sources (skip
+        // connections in any add order); a sum of finished terms only, one of
+        // them a stage's rows, an identity sum of them.
         bool matched = false;
         if (form == low->forms.end() && !sliced) {
           std::vector<TermRec> recs;
           std::vector<int> adds;
           term_recs(i, 0, gt, recs, adds);
-          int finished = 0, local_rows = 0;
-          for (const auto& rec : recs) {
-            finished += rec.kind == "outside" || low->outside_terms.count(rec.kind);
-            local_rows += rec.kind == "rows" || rec.kind == "stage";
+          int dx = -1, finished = 0, local_rows = 0;
+          for (size_t e = 0; e < recs.size(); ++e) {
+            if (recs[e].kind == "dx") dx = dx == -1 ? int(e) : -2;
+            else finished += recs[e].kind == "outside" || low->outside_terms.count(recs[e].kind);
+            local_rows += recs[e].kind == "rows" || recs[e].kind == "stage";
           }
           auto at_of = [&](const TermRec& rec) { return T(g[size_t(rec.reader)], size_t(rec.operand)); };
-          if (finished == int(recs.size()) && finished >= 2 && local_rows > 0) {
-            st.grad = Grad::FromOutside;
-            st.extras_only = true;
+          const bool by_dx = dx >= 0 && finished == int(recs.size()) - 1;
+          const bool by_sum = dx == -1 && finished == int(recs.size()) && finished >= 2 && local_rows > 0;
+          if (by_dx || by_sum) {
             local.clear();
+            if (by_dx) {
+              const int cv = producer_of(recs[size_t(dx)].reader, at_of(recs[size_t(dx)]));
+              st.grad = Grad::FromDx;
+              st.conv = cv;
+              st.dz = dz_of(cv);
+              local.push_back(st.dz);
+            } else {
+              st.grad = Grad::FromOutside;
+              st.extras_only = true;
+            }
             for (size_t e = 0; e < recs.size(); ++e) {
+              if (int(e) == dx) continue;
               const auto* et = at_of(recs[e]);
               const int pr = producer_of(recs[e].reader, et);
               const int ps = recs[e].kind == "outside" || pr < 0 ? -1 : stage_of[size_t(pr)];
@@ -1222,7 +1231,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               st.extra_c0.push_back(ec0);
               if (ps >= 0) local.push_back(ps);
             }
-            matched = st.extras.size() == recs.size();
+            matched = st.extras.size() + (by_dx ? 1 : 0) == recs.size();
             if (matched) {
               st.sum_adds = adds;
             } else {
@@ -1268,12 +1277,12 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               const int64_t sc0 = whole(T(an, u)) ? 0 : channel_slice(T(an, u));
               if (!whole(T(an, 1 - u)) || (!whole(T(an, u)) && (fin != "rows" || sc0 < 0 || sc0 % 128))) continue;
               peeled.emplace_back(a, int(u));
-              // Only a source whose conv reads identity chunks alone takes
-              // extras: a dX's (dx, skip) B is the optimizer engine's D (see
-              // the TODO above), a transposed dX's stream has no extra source.
-              static const std::set<std::string> kIdentityOnly = {"slice", "up", "dx2", "pool"};
+              // A transposed dX's stream has no extra source.
+              // TODO: dxt and dx2_pair with extras; revisit with a net whose
+              // step leaves such a sum to the host.
+              static const std::set<std::string> kTakesExtras = {"slice", "up", "dx2", "pool", "dx", "skip"};
               if (auto inner = low->forms.find(gradient_terms(a, T(an, 1 - u)));
-                  inner != low->forms.end() && kIdentityOnly.count(inner->second) &&
+                  inner != low->forms.end() && kTakesExtras.count(inner->second) &&
                   match_at(a, T(an, 1 - u), inner->second)) {
                 matched = true;
               } else {
