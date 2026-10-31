@@ -342,14 +342,6 @@ bool tconv_node(const Node& n) {
          x->sizes[1] == w->sizes[0] && single_block(w->sizes[0]) && width_ok(w->sizes[1]) &&
          (n.args[2].kind == Value::None || per_channel(&n.args[2].t, w->sizes[1]));
 }
-// Its output grid.
-std::string im2col_grid(const Node& n) {
-  const auto &x = *T(n, 0), &w = *T(n, 1);
-  const auto &s = n.args[3].ints, &pd = n.args[4].ints;
-  const int64_t k = w.sizes[2];
-  return std::to_string(x.sizes[0]) + "x" + std::to_string((x.sizes[2] + 2 * pd[0] - k) / s[0] + 1) + "x" +
-         std::to_string((x.sizes[3] + 2 * pd[1] - k) / s[1] + 1);
-}
 
 // Why the conv3x3w stages do not take forward conv n natively, without
 // the im2col ("" when they do).
@@ -975,26 +967,16 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         const bool s2 = stride2(n) && !st.im2col && !st.tconv;
         st.src = s2 || st.tconv ? -1 : from(i, T(n, 0));
         if (st.im2col && st.src >= 0) why = "conv: KxK of a stage's output";  // TODO: an NPU im2col (phase-run style)
-        auto gs = st.im2col ? im2col_grid(n) : grid_of(*T(n, 0));
-        if (st.tconv) {
-          const auto& x = *T(n, 0);
-          gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] * 2) + "x" + std::to_string(x.sizes[3] * 2);
-        }
-        if (s2) {
-          const auto& x = *T(n, 0);
-          gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / 2) + "x" + std::to_string(x.sizes[3] / 2);
-        }
-        if (why.empty() && place(st, "fwd", gs, {}, low->needs) < 0) why = "conv: input not ready for a submission";
+        // Every conv runs on its output's grid (stride 2: the half grid,
+        // transposed: the double one).
+        if (why.empty() && place(st, "fwd", grid_of(*n.out[0]), {}, low->needs) < 0) why = "conv: input not ready for a submission";
       }
     } else if (check == "max_pool") {
       bool by_max = false;
       why = pool_reason(n, &by_max);
       if (why.empty()) {
         st.kind = Kind::Pool;
-        const auto& x = *T(n, 0);
-        const int64_t f = pool_shape(n.args)->s;
-        const auto gs = std::to_string(x.sizes[0]) + "x" + std::to_string(x.sizes[2] / f) + "x" + std::to_string(x.sizes[3] / f);
-        if (place(st, "fwd", gs, {}, low->needs | (by_max ? fragment_bit("max") : 0u)) < 0) {
+        if (place(st, "fwd", grid_of(*n.out[0]), {}, low->needs | (by_max ? fragment_bit("max") : 0u)) < 0) {
           why = "pool: input not ready for a submission";
         }
       }
