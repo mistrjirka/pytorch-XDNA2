@@ -138,6 +138,7 @@ into one submission, each stage reading the previous stage's buffers):
 """
 
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -357,45 +358,145 @@ def geometry(batch, height, width):
     return wp, m_total, groups
 
 
-@iron.jit(aiecc_flags=["--dynamic-objFifos", "--alloc-scheme=basic-sequential"])
-def conv3x3w(
-    X: In,
-    Bw: In,
-    C: Out,
-    Xe: In,
-    S: Out,
-    *,
-    groups: CompileTime[int] = 29,
-    wp: CompileTime[int] = 38,
-    chunks: CompileTime[int] = 4,
-    aie_kernels: CompileTime[str] = "",
-    b_l1_depth: CompileTime[int] = 2,
-    slots: CompileTime[int] = 2,
-    in_cin: CompileTime[int] = 0,
-    classes: CompileTime[str] = "",
-    prologue: CompileTime[int] = 0,
-    narrow: CompileTime[int] = 0,
-    epilogue: CompileTime[int] = 0,
-    mat: CompileTime[int] = 0,
-    add: CompileTime[int] = 0,
-    stats: CompileTime[int] = 0,
-    coef: CompileTime[int] = 0,
-    coef_bwd: CompileTime[int] = 0,
-    coef_slot: CompileTime[int] = 10,
-    program: CompileTime[str] = "base",
-    epi_dot: CompileTime[int] = 0,
-    phase: CompileTime[int] = 0,
-    merge: CompileTime[int] = 0,
-    pool: CompileTime[int] = 0,
-    split: CompileTime[int] = 0,
-    kernel: CompileTime[int] = 0,
-    maxp: CompileTime[int] = 0,
-    fold: CompileTime[int] = 0,
-    unfold: CompileTime[int] = 0,
-    engines: CompileTime[str] = "",
-    srcs: CompileTime[str] = "",
-    out_rs: CompileTime[int] = 0,
+
+
+@dataclass(frozen=True)
+class StreamSchedule:
+    X_ty: object
+    B_ty: object
+    C_ty: object
+    Xe_ty: object
+    S_ty: object
+    kept: object
+    selection: object
+    # Per core (row-major over (core row, column)): (RTP index, value) in order.
+    params: list
+    # ScheduleOp in call order.
+    ops: list
+
+
+@dataclass
+class ScheduleOp:
+    """One schedule step: a task group opened or finished, or a shim fill or
+    drain of a FIFO end (("A" | "C" | "M_IN" | "M_OUT", column) or ("B", 0)).
+    `chain` replaces the task by one chained task, as ChainFill / ChainDrain."""
+    kind: str
+    group: int = None
+    fifo: tuple = None
+    _rt_data: str = None
+    tap: object = None
+    wait: bool = False
+    tile: object = None
+    chain: object = None
+    taps: list = None
+    parts: list = None
+
+
+class _Tasks(list):
+    # `rt._tasks[-1] = chain_fill(...)` attaches the chain to the last task.
+    def __setitem__(self, i, chain):
+        list.__getitem__(self, i).chain = chain
+
+
+class ScheduleRecorder:
+    """Records the calls the stream emitters make on IRON's Runtime."""
+
+    def __init__(self):
+        self.ops = _Tasks()
+        self._groups = 0
+
+    @property
+    def _tasks(self):
+        return self.ops
+
+    def task_group(self):
+        self._groups += 1
+        self.ops.append(ScheduleOp("group", self._groups))
+        return self._groups
+
+    def finish_task_group(self, group):
+        self.ops.append(ScheduleOp("finish", group))
+
+    def fill(self, fifo, data, tap=None, task_group=None, wait=False, tile=None):
+        self.ops.append(ScheduleOp("fill", task_group, fifo, data, tap, wait, tile))
+
+    def drain(self, fifo, data, tap=None, task_group=None, wait=False, tile=None):
+        self.ops.append(ScheduleOp("drain", task_group, fifo, data, tap, wait, tile))
+
+
+def chain_fill(fifo, data, taps, task_group, wait=False):
+    return ScheduleOp("chain", task_group, fifo, data, wait=wait, taps=list(taps))
+
+
+def chain_drain(fifo, parts, task_group):
+    return ScheduleOp("chain", task_group, fifo, parts=list(parts))
+
+
+class CoreWrites:
+    def __init__(self):
+        self.writes = []
+
+    def __setitem__(self, index, value):
+        self.writes.append((index, value))
+
+
+def replay_schedule(rt, schedule, handles, tensors):
+    """Emit a schedule's shim tasks on IRON's Runtime (the compatibility FIFOs)."""
+    groups = {}
+    for op in schedule.ops:
+        if op.kind == "group":
+            groups[op.group] = rt.task_group()
+        elif op.kind == "finish":
+            rt.finish_task_group(groups[op.group])
+        else:
+            emit = rt.fill if op.kind == "fill" else rt.drain
+            emit(handles[op.fifo](), tensors[op._rt_data], tap=op.tap, task_group=groups[op.group],
+                 wait=op.wait, tile=op.tile)
+            if op.chain is not None:
+                f = rt._tasks[-1]
+                chain = op.chain
+                if chain.parts is not None:
+                    rt._tasks[-1] = ChainDrain(f.fifo, [(tensors[t], tap) for t, tap in chain.parts], groups[chain.group])
+                else:
+                    rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, chain.taps, groups[chain.group], wait=chain.wait)
+
+
+def stream_schedule(*,
+    groups: int = 29,
+    wp: int = 38,
+    chunks: int = 4,
+    slots: int = 2,
+    in_cin: int = 0,
+    classes: str = "",
+    prologue: int = 0,
+    narrow: int = 0,
+    epilogue: int = 0,
+    mat: int = 0,
+    add: int = 0,
+    stats: int = 0,
+    coef: int = 0,
+    coef_bwd: int = 0,
+    coef_slot: int = 10,
+    program: str = "base",
+    epi_dot: int = 0,
+    phase: int = 0,
+    merge: int = 0,
+    pool: int = 0,
+    split: int = 0,
+    kernel: int = 0,
+    maxp: int = 0,
+    fold: int = 0,
+    unfold: int = 0,
+    engines: str = "",
+    srcs: str = "",
+    out_rs: int = 0,
 ):
+    """The stream's stage parameters and shim transfers, without IRON objects.
+
+    Every data path (the compatibility FIFOs, the shared broadcast/split
+    profile) replays the same schedule: per core its runtime-parameter
+    writes in order, then the shim fills and drains with their task groups.
+    """
     # classes "n0,n1,n2,n3,n4": chunks per tap class (default all dense); tap
     # offsets of the stride-2 classes come from wp of the half grid.
     counts = [int(v) for v in classes.split(",")] if classes else [chunks, 0, 0, 0, 0]
@@ -575,67 +676,6 @@ def conv3x3w(
     if add and prologue:
         K_B = k * add  # per iteration (group, plane): one object per source
     n_b = K_B
-
-    A_l2_ty = np.ndarray[(ROWS * WIN_ROWS, k), np.dtype[bfloat16]]
-    A_l1_ty = np.ndarray[(WIN_ROWS, k), np.dtype[bfloat16]]
-    B_ty_l = np.ndarray[(k, N // 8), np.dtype[v8bfp16ebs8]]
-    C_l2_ty = np.ndarray[(ROWS * M_CORE, N), np.dtype[bfloat16]]
-    C_l1_ty = np.ndarray[(M_CORE, N), np.dtype[bfloat16]]
-    rtp_ty = np.ndarray[(RTP_LEN,), np.dtype[np.int32]]
-
-    state_ty = np.ndarray[(4,), np.dtype[np.int32]]
-    est_ty = np.ndarray[(4 + 256,), np.dtype[np.int32]]
-    geo_ty = np.ndarray[(4,), np.dtype[np.int32]]
-    kernels = declare_window_kernels(
-        KERNEL_SRC,
-        {"a": A_l1_ty, "b": B_ty_l, "c": C_l1_ty, "rtp": rtp_ty, "state": state_ty,
-         "est": est_ty, "geo": geo_ty, "i32": np.int32},
-        {"DIM_M": M_CORE, "DIM_K": k, "DIM_N": NH, "include": aie_kernels, "WIN_R": WIN_ROWS,
-         "GROUP_OUT": GROUP_OUT_ROWS, "RTP_CORE": RTP_CORE, "RTP_PSTEP": RTP_PSTEP, "RTP_PWIN": RTP_PWIN,
-         "RTP_SEG": RTP_SEG, "RTP_EPID": RTP_EPID, "RTP_NPASS": RTP_NPASS, "RTP_PU": RTP_PU,
-         "RTP_PNW": RTP_PNW, "RTP_PIT": RTP_PIT, "RTP_QCH": RTP_QCH},
-        kept, selection)
-
-    data_path = create_window_data_path(
-        A_l2_ty, A_l1_ty, B_ty_l, C_l2_ty, C_l1_ty, columns=COLS, rows=ROWS, window_rows=WIN_ROWS,
-        channels=k, output_rows=M_CORE, output_channels=N, half_channels=NH, b_depth=b_l1_depth,
-        copy_elements=MERGE_OBJ, copy_columns=MERGE_COLS)
-    A_l3l2, A_l2l1 = data_path.a_inputs, data_path.a_windows
-    C_l2l3, C_l1l2 = data_path.c_outputs, data_path.c_tiles
-    m_in, m_out = data_path.copy_inputs, data_path.copy_outputs
-    B_l3l2, B_l2l1 = data_path.b_input, data_path.b_broadcast
-
-    rtps = [[Buffer(rtp_ty, name=f"rtp_{col}_{row}", initial_value=np.zeros(RTP_LEN, np.int32),
-                    use_write_rtp=True) for col in range(COLS)] for row in range(ROWS)]
-    barriers = [[WorkerRuntimeBarrier() for _ in range(COLS)] for _ in range(ROWS)]
-    ests = [[Buffer(est_ty, name=f"est_{col}_{row}", initial_value=np.zeros(260, np.int32))
-             for col in range(COLS)] for row in range(ROWS)]
-    states = [[Buffer(state_ty, name=f"pst_{col}_{row}", initial_value=np.zeros(4, np.int32))
-               for col in range(COLS)] for row in range(ROWS)]
-    geos = [[Buffer(geo_ty, name=f"geo_{col}_{row}", initial_value=np.zeros(4, np.int32))
-             for col in range(COLS)] for row in range(ROWS)]
-
-    core_fn = create_window_worker({
-        "EPI": RTP_EPI, "MAT": RTP_MAT, "MAT2": RTP_MAT2, "MATR": RTP_MATR,
-        "STAT": RTP_STAT, "COEFB": RTP_COEFB, "COEF": RTP_COEF, "COUNTS": RTP_COUNTS,
-        "NPRO": RTP_NPRO, "NTAPS": RTP_NTAPS, "TBASE": RTP_TBASE, "NPASS": RTP_NPASS,
-        "MODE": RTP_MODE, "EPID": RTP_EPID, "MSRC": RTP_MSRC, "PRO": RTP_PRO,
-        "MINNER": RTP_MINNER, "BDROP": RTP_BDROP, "PCH": RTP_PCH, "PIT": RTP_PIT,
-        "PNW": RTP_PNW,
-    }, WIN_ROWS, len(TAPS), selection)
-
-    workers = Worker.grid(ROWS, COLS, lambda row, col: Worker(
-        core_fn,
-        [A_l2l1[col][row].cons(), B_l2l1.cons(), C_l1l2[row][col].prod(),
-         *[kernels.get(symbol) for symbol in WORKER_KERNELS],
-         rtps[row][col], states[row][col], ests[row][col], geos[row][col], barriers[row][col]],
-        tile=Tile(col, 2 + row),
-        # Measured frames (-fstack-usage, objdump of main): main 320 B, deepest
-        # kernel chain (matmul_window + scratch, prologue, epilogue) <= 384 B.
-        # 0xA00 keeps ~1.8 KB margin; 512 B went to the matmul scratch and
-        # 256 B to the larger RTP block (data memory is full).
-        stack_size=0xA00,
-    ))
 
     # in_cin > 0 (stage 6, direct input): X is NHWC rows with in_cin channels
     # per row where buffer row q is padded-grid input row q, so windows overlap
@@ -900,8 +940,350 @@ def conv3x3w(
     # A narrow epilogue iteration queues 3 (with epi_dot 4) A tasks.
     if narrow and n_ep:
         slots_n = 1
+    rt = ScheduleRecorder()
+    writes = [CoreWrites() for _ in range(ROWS * COLS)]
+    write_params(*writes)
+    x, b, c, xe, sm = "x", "b", "c", "xe", "s"
+    if coef:
+        tg = rt.task_group()
+        rt.fill(("B", 0), b, tap=TensorAccessPattern((b_elems,), 0, [1, 1, 1, k * N // 8], [0, 0, 0, 1]),
+                task_group=tg, wait=False, tile=Tile(0, 0))
+        # Core r: producer core p's sums of half h = chunk % coef sit in
+        # its S region's rows 0..7, channels 16 h.. (sums) and 32 + 16 h..
+        # (squares): 48 channels from 16 h cover both; 33 x 8 x 48 = one
+        # window (the 33rd region is filler).  3 dimensions: a chained BD
+        # with an iteration count > 1 hangs (see a_taps).
+        for col in range(COLS):
+            taps = [TensorAccessPattern((x_elems,), 16 * ((col * ROWS + r) % coef), [1, 33, 8, 48],
+                                        [0, M_CORE * N, N, 1]) for r in range(ROWS)]
+            rt.fill(("A", col), x, tap=taps[0], task_group=tg, wait=False, tile=Tile(col, 0))
+            f = rt._tasks[-1]
+            rt._tasks[-1] = chain_fill(f.fifo, f._rt_data, taps, tg)
+        # Per core: the object's first 9216 B into the consumer's B slot
+        # (scratch for cores past coef), the rest into scratch.
+        def seg(buf, total, base, n):
+            return buf, TensorAccessPattern((total,), base, [1, 1, 1, n], [0, 0, 0, 1])
+        parts = []
+        for r in range(ROWS):
+            if r >= coef:
+                parts.append(seg(xe, xe_elems, 0, 2 * M_CORE * NH))
+            elif coef_bwd:
+                parts += [seg(c, c_elems, 2 * r * OBJ, 2048), seg(c, c_elems, (2 * r + 1) * OBJ, 2304)]
+            else:
+                parts += [seg(c, c_elems, r * coef_slot * OBJ, 2048), seg(c, c_elems, C_REGION + r * 2048, 2048),
+                          seg(sm, s_elems, 512 + 256 * r, 256)]
+            if r < coef:
+                parts.append(seg(xe, xe_elems, 0, 2 * M_CORE * NH - 4352))
+        rt.drain(("C", 0), c, tap=parts[0][1], task_group=tg, wait=True, tile=Tile(0, 0))
+        f = rt._tasks[-1]
+        rt._tasks[-1] = chain_drain(f.fifo, parts, tg)
+        for col in range(1, COLS):
+            rt.drain(("C", col), xe, tap=TensorAccessPattern(
+                (xe_elems,), 0, [1, 1, 1, ROWS * 2 * M_CORE * NH], [0, 0, 0, 1]),
+                task_group=tg, wait=True, tile=Tile(col, 0))
+        rt.finish_task_group(tg)
+    if merge:
+        tg = rt.task_group()
+        for ph, (pa, pb) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
+            col = MERGE_COLS[ph]
+            rt.fill(("M_IN", col), x, tap=TensorAccessPattern(
+                (x_elems,), SRC_REGION * ph + (pa * m_wph + pb) * m_c, [groups, m_hh, m_wh, m_c],
+                [m_per * m_c, m_wph * m_c, m_c, 1]), task_group=tg, wait=False, tile=Tile(col, 0))
+            rt.drain(("M_OUT", col), c, tap=TensorAccessPattern(
+                (c_elems,), (pa * wp + pb) * m_c, [groups, m_hh, m_wh, m_c],
+                [m_ip * m_c, 2 * wp * m_c, 2 * m_c, 1]), task_group=tg, wait=True, tile=Tile(col, 0))
+        rt.finish_task_group(tg)
+    if split:
+        # Phase (a, b): full-grid pixel (2y + a, 2x + b) -> half-grid
+        # pixel (y, x) of its channel group.
+        tg = rt.task_group()
+        for ph, (pa, pb) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
+            col = MERGE_COLS[ph]
+            rt.fill(("M_IN", col), x, tap=TensorAccessPattern(
+                (x_elems,), (pa * wp + pb) * in_cin, [groups, u_hh, u_wh, u_c],
+                [u_ip * in_cin, 2 * wp * in_cin, 2 * in_cin, 1]), task_group=tg, wait=False, tile=Tile(col, 0))
+            rt.drain(("M_OUT", col), c, tap=TensorAccessPattern(
+                (c_elems,), ph * (p_rs // 4), [groups, u_hh, u_wh, u_c],
+                [u_per * p_rs, u_wph * p_rs, p_rs, 1]), task_group=tg, wait=True, tile=Tile(col, 0))
+        rt.finish_task_group(tg)
+    if fold:
+        tg = rt.task_group()
+        col = MERGE_COLS[0]
+        g = out_rs // (f_h * f_w)  # a pixel's channel group
+        rt.fill(("M_IN", col), x, tap=TensorAccessPattern(
+            (x_elems,), 0, [f_h, f_w, groups, f_c], [wp * in_cin, in_cin, f_ip * in_cin, 1]),
+            task_group=tg, wait=False, tile=Tile(col, 0))
+        rt.drain(("M_OUT", col), c, tap=TensorAccessPattern(
+            (c_elems,), 4 * out_rs, [f_h, f_w, groups, f_c], [f_w * g, g, 9 * out_rs, 1]),
+            task_group=tg, wait=True, tile=Tile(col, 0))
+        rt.finish_task_group(tg)
+    if unfold:
+        pix = [(y, xx) for y in range(f_h) for xx in range(f_w)]
+        for w0 in range(0, len(pix), len(MERGE_COLS)):
+            tg = rt.task_group()
+            for col, (y, xx) in zip(MERGE_COLS, pix[w0:w0 + len(MERGE_COLS)]):
+                rt.fill(("M_IN", col), x, tap=TensorAccessPattern(
+                    (x_elems,), 0, [1, 1, groups, f_c], [0, 0, 9 * in_cin, 1]),
+                    task_group=tg, wait=False, tile=Tile(col, 0))
+                rt.drain(("M_OUT", col), c, tap=TensorAccessPattern(
+                    (c_elems,), (y * wp + xx) * out_rs, [1, 1, groups, f_c], [0, 0, f_ip * out_rs, 1]),
+                    task_group=tg, wait=True, tile=Tile(col, 0))
+            rt.finish_task_group(tg)
+    if phase:
+        for ch in range(chunks):
+            for it in range(2 * p_units // 32):
+                tg = rt.task_group()
+                if it == 0:
+                    rt.fill(("B", 0), b, tap=TensorAccessPattern((b_elems,), ch * k * N // 8, [1, 1, 1, k * N // 8],
+                                                                      [0, 0, 0, 1]),
+                            task_group=tg, wait=False, tile=Tile(0, 0))
+                a_ph, j_it = divmod(it * 32, p_units)
+                for w in range(p_nwin):
+                    for col in range(COLS):
+                        taps = [TensorAccessPattern((x_elems,), (p_bases[a_ph, j_it + col * ROWS + r] + w * WIN_ROWS)
+                                                    * in_cin + ch * k, [1, 1, WIN_ROWS, k], [0, 0, in_cin, 1])
+                                for r in range(ROWS)]
+                        rt.fill(("A", col), x, tap=taps[0], task_group=tg, wait=False, tile=Tile(col, 0))
+                        f = rt._tasks[-1]
+                        rt._tasks[-1] = chain_fill(f.fifo, f._rt_data, taps, tg)
+                for col in range(COLS):
+                    base = (j_it + col * ROWS) * M_CORE * p_rs + 2 * a_ph * (p_rs // 4) + ch * k
+                    rt.drain(("C", col), c, tap=TensorAccessPattern(
+                        (c_elems,), base, [ROWS, 2, M_CORE, k], [M_CORE * p_rs, p_rs // 4, p_rs, 1]),
+                        task_group=tg, wait=True, tile=Tile(col, 0))
+                rt.finish_task_group(tg)
+    if pool:
+        for ch in range(chunks):
+            for it in range(q_units // 32):
+                tg = rt.task_group()
+                if it == 0:
+                    rt.fill(("B", 0), b, tap=TensorAccessPattern((b_elems,), ch * k * N // 8, [1, 1, 1, k * N // 8],
+                                                                      [0, 0, 0, 1]),
+                            task_group=tg, wait=False, tile=Tile(0, 0))
+                for w in range(q_nwin):
+                    for col in range(COLS):
+                        taps = [TensorAccessPattern((x_elems,), q_starts[it * 32 + col * ROWS + r, w] * in_cin + ch * k,
+                                                    [1, 1, WIN_ROWS, k], [0, 0, in_cin, 1]) for r in range(ROWS)]
+                        rt.fill(("A", col), x, tap=taps[0], task_group=tg, wait=False, tile=Tile(col, 0))
+                        f = rt._tasks[-1]
+                        rt._tasks[-1] = chain_fill(f.fifo, f._rt_data, taps, tg)
+                for col in range(COLS):
+                    base = (it * 32 + col * ROWS) * M_CORE * q_rs + ch * k
+                    rt.drain(("C", col), c, tap=TensorAccessPattern(
+                        (c_elems,), base, [ROWS, 2, M_CORE, k], [M_CORE * q_rs, chunks * k, q_rs, 1]),
+                        task_group=tg, wait=True, tile=Tile(col, 0))
+                rt.finish_task_group(tg)
+    tgs = [None] * slots_n
+    open_slots = set()
+
+    def finish(si):
+        if si in open_slots:
+            rt.finish_task_group(tgs[si])
+            open_slots.discard(si)
+
+    # One task group per iteration (a narrow one reads two groups: two
+    # tasks per input channel, so with 2 slots its queues hold 4).
+    per_it = 2 if narrow else 1
+    iters = 0 if coef or phase or merge or pool or split or fu else groups * chunks if add else groups // per_it
+    for it in range(iters):
+        si = it % slots_n
+        finish(si)
+        tg = rt.task_group()
+        tgs[si] = tg
+        open_slots.add(si)
+        for grp in range(it * per_it, (it + 1) * per_it):
+            last = grp == (it + 1) * per_it - 1
+            # Split groups: the iteration's first group in an awaited task
+            # group of its own (its BDs free before the second group's).
+            gtg, gw = (rt.task_group(), True) if split_grp and not last else (tg, False)
+            if stats and grp == 0 and not narrow:
+                rt.fill(("B", 0), b, tap=B_stat_tap, task_group=gtg, wait=gw, tile=Tile(0, 0))
+            if (n_b or grp == 0) and len(a_parts) == 1:
+                bt = B_tap
+                if add and prologue:
+                    bt = TensorAccessPattern((b_elems,), (grp % chunks) * n_b * N // 8,
+                                             [1, 1, 1, n_b * N // 8], [0, 0, 0, 1])
+                if narrow and n_ep and not last:  # the epilogue object follows the second group
+                    bt = TensorAccessPattern((b_elems,), 0, [1, 1, 1, (n_b - k) * N // 8], [0, 0, 0, 1])
+                rt.fill(("B", 0), b, tap=bt, task_group=gtg, wait=gw, tile=Tile(0, 0))
+                if stats and grp == 0 and narrow:
+                    # A narrow iteration queues 2 B tasks per slot: the
+                    # geometry object chains into the first (queue depth 4).
+                    f = rt._tasks[-1]
+                    rt._tasks[-1] = chain_fill(f.fifo, f._rt_data, [B_stat_tap, bt], gtg, wait=gw)
+            if len(a_parts) > 1:
+                # Parts but the last: B objects and A chains awaited; then
+                # the last part's B objects and A chains in the group.
+                for c0, c1 in a_parts[:-1]:
+                    tp = rt.task_group()
+                    rt.fill(("B", 0), b, tap=TensorAccessPattern(
+                        (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (b_before[c1] - b_before[c0]) * k * N // 8],
+                        [0, 0, 0, 1]), task_group=tp, wait=True, tile=Tile(0, 0))
+                    for col in range(COLS):
+                        taps = a_taps(grp, col)[c0 * bpc:c1 * bpc]
+                        rt.fill(("A", col), x, tap=taps[0], task_group=tp, wait=True, tile=Tile(col, 0))
+                        f = rt._tasks[-1]
+                        rt._tasks[-1] = chain_fill(f.fifo, f._rt_data, taps, tp, wait=True)
+                    rt.finish_task_group(tp)
+                c0 = a_parts[-1][0]  # its B fill ends with the epilogue object (n_b)
+                rt.fill(("B", 0), b, tap=TensorAccessPattern(
+                    (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (n_b - b_before[c0] * k) * N // 8],
+                    [0, 0, 0, 1]), task_group=gtg, wait=gw, tile=Tile(0, 0))
+            for col in range(COLS):
+                if srcs:
+                    # Runtime has no chained fill: fill registers the fifo's
+                    # shim endpoint, then its task becomes the chain.
+                    taps = a_taps(grp, col)[a_parts[-1][0] * bpc:]
+                    rt.fill(("A", col), x, tap=taps[0], task_group=gtg,
+                            wait=gw, tile=Tile(col, 0))
+                    f = rt._tasks[-1]
+                    rt._tasks[-1] = chain_fill(f.fifo, f._rt_data, taps, gtg, wait=gw)
+                elif wide_tasks:  # a task per chunk
+                    for t in a_tap(grp, col):
+                        rt.fill(("A", col), x, tap=t, task_group=gtg, wait=gw, tile=Tile(col, 0))
+                elif wide:
+                    taps = a_chain(grp, col)
+                    rt.fill(("A", col), x, tap=taps[0], task_group=gtg, wait=gw, tile=Tile(col, 0))
+                    f = rt._tasks[-1]
+                    rt._tasks[-1] = chain_fill(f.fifo, f._rt_data, taps, gtg, wait=gw)
+                else:
+                    rt.fill(("A", col), x, tap=a_tap(grp, col), task_group=gtg,
+                            wait=gw, tile=Tile(col, 0))
+                first = it * per_it
+                if n_ep and last:
+                    rt.fill(("A", col), xe, tap=e_tap(first, col), task_group=tg,
+                            wait=False, tile=Tile(col, 0))
+                if epi_dot and last:
+                    rt.fill(("A", col), xe, tap=e2_tap(first, col), task_group=tg,
+                            wait=False, tile=Tile(col, 0))
+            if gtg is not tg:
+                rt.finish_task_group(gtg)
+        for col in range(COLS):
+            rt.drain(("C", col), c, tap=c_tap(it, col), task_group=tg,
+                     wait=True, tile=Tile(col, 0))
+    for i in range(1, slots_n + 1):
+        finish((iters + i - 1) % slots_n)
+    if n_ep or stats:
+        tg = rt.task_group()
+        for col in range(COLS):
+            rt.drain(("C", col), sm, tap=s_tap(col), task_group=tg,
+                     wait=True, tile=Tile(col, 0))
+        rt.finish_task_group(tg)
+    return StreamSchedule(X_ty, B_ty, C_ty, Xe_ty, S_ty, kept, selection,
+                          [w.writes for w in writes], rt.ops)
+
+
+@iron.jit(aiecc_flags=["--dynamic-objFifos", "--alloc-scheme=basic-sequential"])
+def conv3x3w(
+    X: In,
+    Bw: In,
+    C: Out,
+    Xe: In,
+    S: Out,
+    *,
+    groups: CompileTime[int] = 29,
+    wp: CompileTime[int] = 38,
+    chunks: CompileTime[int] = 4,
+    aie_kernels: CompileTime[str] = "",
+    b_l1_depth: CompileTime[int] = 2,
+    slots: CompileTime[int] = 2,
+    in_cin: CompileTime[int] = 0,
+    classes: CompileTime[str] = "",
+    prologue: CompileTime[int] = 0,
+    narrow: CompileTime[int] = 0,
+    epilogue: CompileTime[int] = 0,
+    mat: CompileTime[int] = 0,
+    add: CompileTime[int] = 0,
+    stats: CompileTime[int] = 0,
+    coef: CompileTime[int] = 0,
+    coef_bwd: CompileTime[int] = 0,
+    coef_slot: CompileTime[int] = 10,
+    program: CompileTime[str] = "base",
+    epi_dot: CompileTime[int] = 0,
+    phase: CompileTime[int] = 0,
+    merge: CompileTime[int] = 0,
+    pool: CompileTime[int] = 0,
+    split: CompileTime[int] = 0,
+    kernel: CompileTime[int] = 0,
+    maxp: CompileTime[int] = 0,
+    fold: CompileTime[int] = 0,
+    unfold: CompileTime[int] = 0,
+    engines: CompileTime[str] = "",
+    srcs: CompileTime[str] = "",
+    out_rs: CompileTime[int] = 0,
+):
+    s = stream_schedule(groups=groups, wp=wp, chunks=chunks, slots=slots, in_cin=in_cin, classes=classes, prologue=prologue, narrow=narrow, epilogue=epilogue, mat=mat, add=add, stats=stats, coef=coef, coef_bwd=coef_bwd, coef_slot=coef_slot, program=program, epi_dot=epi_dot, phase=phase, merge=merge, pool=pool, split=split, kernel=kernel, maxp=maxp, fold=fold, unfold=unfold, engines=engines, srcs=srcs, out_rs=out_rs)
+    k = K_STEP
+    kept, selection = s.kept, s.selection
+
+    A_l2_ty = np.ndarray[(ROWS * WIN_ROWS, k), np.dtype[bfloat16]]
+    A_l1_ty = np.ndarray[(WIN_ROWS, k), np.dtype[bfloat16]]
+    B_ty_l = np.ndarray[(k, N // 8), np.dtype[v8bfp16ebs8]]
+    C_l2_ty = np.ndarray[(ROWS * M_CORE, N), np.dtype[bfloat16]]
+    C_l1_ty = np.ndarray[(M_CORE, N), np.dtype[bfloat16]]
+    rtp_ty = np.ndarray[(RTP_LEN,), np.dtype[np.int32]]
+
+    state_ty = np.ndarray[(4,), np.dtype[np.int32]]
+    est_ty = np.ndarray[(4 + 256,), np.dtype[np.int32]]
+    geo_ty = np.ndarray[(4,), np.dtype[np.int32]]
+    kernels = declare_window_kernels(
+        KERNEL_SRC,
+        {"a": A_l1_ty, "b": B_ty_l, "c": C_l1_ty, "rtp": rtp_ty, "state": state_ty,
+         "est": est_ty, "geo": geo_ty, "i32": np.int32},
+        {"DIM_M": M_CORE, "DIM_K": k, "DIM_N": NH, "include": aie_kernels, "WIN_R": WIN_ROWS,
+         "GROUP_OUT": GROUP_OUT_ROWS, "RTP_CORE": RTP_CORE, "RTP_PSTEP": RTP_PSTEP, "RTP_PWIN": RTP_PWIN,
+         "RTP_SEG": RTP_SEG, "RTP_EPID": RTP_EPID, "RTP_NPASS": RTP_NPASS, "RTP_PU": RTP_PU,
+         "RTP_PNW": RTP_PNW, "RTP_PIT": RTP_PIT, "RTP_QCH": RTP_QCH},
+        kept, selection)
+
+    data_path = create_window_data_path(
+        A_l2_ty, A_l1_ty, B_ty_l, C_l2_ty, C_l1_ty, columns=COLS, rows=ROWS, window_rows=WIN_ROWS,
+        channels=k, output_rows=M_CORE, output_channels=N, half_channels=NH, b_depth=b_l1_depth,
+        copy_elements=MERGE_OBJ, copy_columns=MERGE_COLS)
+    A_l3l2, A_l2l1 = data_path.a_inputs, data_path.a_windows
+    C_l2l3, C_l1l2 = data_path.c_outputs, data_path.c_tiles
+    m_in, m_out = data_path.copy_inputs, data_path.copy_outputs
+    B_l3l2, B_l2l1 = data_path.b_input, data_path.b_broadcast
+
+    rtps = [[Buffer(rtp_ty, name=f"rtp_{col}_{row}", initial_value=np.zeros(RTP_LEN, np.int32),
+                    use_write_rtp=True) for col in range(COLS)] for row in range(ROWS)]
+    barriers = [[WorkerRuntimeBarrier() for _ in range(COLS)] for _ in range(ROWS)]
+    ests = [[Buffer(est_ty, name=f"est_{col}_{row}", initial_value=np.zeros(260, np.int32))
+             for col in range(COLS)] for row in range(ROWS)]
+    states = [[Buffer(state_ty, name=f"pst_{col}_{row}", initial_value=np.zeros(4, np.int32))
+               for col in range(COLS)] for row in range(ROWS)]
+    geos = [[Buffer(geo_ty, name=f"geo_{col}_{row}", initial_value=np.zeros(4, np.int32))
+             for col in range(COLS)] for row in range(ROWS)]
+
+    core_fn = create_window_worker({
+        "EPI": RTP_EPI, "MAT": RTP_MAT, "MAT2": RTP_MAT2, "MATR": RTP_MATR,
+        "STAT": RTP_STAT, "COEFB": RTP_COEFB, "COEF": RTP_COEF, "COUNTS": RTP_COUNTS,
+        "NPRO": RTP_NPRO, "NTAPS": RTP_NTAPS, "TBASE": RTP_TBASE, "NPASS": RTP_NPASS,
+        "MODE": RTP_MODE, "EPID": RTP_EPID, "MSRC": RTP_MSRC, "PRO": RTP_PRO,
+        "MINNER": RTP_MINNER, "BDROP": RTP_BDROP, "PCH": RTP_PCH, "PIT": RTP_PIT,
+        "PNW": RTP_PNW,
+    }, WIN_ROWS, len(TAPS), selection)
+
+    workers = Worker.grid(ROWS, COLS, lambda row, col: Worker(
+        core_fn,
+        [A_l2l1[col][row].cons(), B_l2l1.cons(), C_l1l2[row][col].prod(),
+         *[kernels.get(symbol) for symbol in WORKER_KERNELS],
+         rtps[row][col], states[row][col], ests[row][col], geos[row][col], barriers[row][col]],
+        tile=Tile(col, 2 + row),
+        # Measured frames (-fstack-usage, objdump of main): main 320 B, deepest
+        # kernel chain (matmul_window + scratch, prologue, epilogue) <= 384 B.
+        # 0xA00 keeps ~1.8 KB margin; 512 B went to the matmul scratch and
+        # 256 B to the larger RTP block (data memory is full).
+        stack_size=0xA00,
+    ))
+
+    def write_core_params(*bufs):
+        for buf, writes in zip(bufs, s.params):
+            for index, value in writes:
+                buf[index] = value
+
     rt = Runtime()
-    with rt.sequence(X_ty, B_ty, C_ty, Xe_ty, S_ty) as (x, b, c, xe, sm):
+    with rt.sequence(s.X_ty, s.B_ty, s.C_ty, s.Xe_ty, s.S_ty) as (x, b, c, xe, sm):
         rt.start(*[w for row in workers for w in row])
         # Every FIFO's shim end, also where no task of this stream uses it
         # (merge streams use none of A, B, C; most streams no merge FIFO).
@@ -911,235 +1293,18 @@ def conv3x3w(
         for h, col in ends:
             h.endpoint = RuntimeEndpoint(Tile(col, 0))
             rt._fifos.add(h)
-        rt.inline_ops(write_params, [buf for row in rtps for buf in row])
+        rt.inline_ops(write_core_params, [buf for row in rtps for buf in row])
         for row in barriers:
             for bar in row:
                 rt.set_barrier(bar, 1)
-        if coef:
-            tg = rt.task_group()
-            rt.fill(B_l3l2.prod(), b, tap=TensorAccessPattern((b_elems,), 0, [1, 1, 1, k * N // 8], [0, 0, 0, 1]),
-                    task_group=tg, wait=False, tile=Tile(0, 0))
-            # Core r: producer core p's sums of half h = chunk % coef sit in
-            # its S region's rows 0..7, channels 16 h.. (sums) and 32 + 16 h..
-            # (squares): 48 channels from 16 h cover both; 33 x 8 x 48 = one
-            # window (the 33rd region is filler).  3 dimensions: a chained BD
-            # with an iteration count > 1 hangs (see a_taps).
-            for col in range(COLS):
-                taps = [TensorAccessPattern((x_elems,), 16 * ((col * ROWS + r) % coef), [1, 33, 8, 48],
-                                            [0, M_CORE * N, N, 1]) for r in range(ROWS)]
-                rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=tg, wait=False, tile=Tile(col, 0))
-                f = rt._tasks[-1]
-                rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tg)
-            # Per core: the object's first 9216 B into the consumer's B slot
-            # (scratch for cores past coef), the rest into scratch.
-            def seg(buf, total, base, n):
-                return buf, TensorAccessPattern((total,), base, [1, 1, 1, n], [0, 0, 0, 1])
-            parts = []
-            for r in range(ROWS):
-                if r >= coef:
-                    parts.append(seg(xe, xe_elems, 0, 2 * M_CORE * NH))
-                elif coef_bwd:
-                    parts += [seg(c, c_elems, 2 * r * OBJ, 2048), seg(c, c_elems, (2 * r + 1) * OBJ, 2304)]
-                else:
-                    parts += [seg(c, c_elems, r * coef_slot * OBJ, 2048), seg(c, c_elems, C_REGION + r * 2048, 2048),
-                              seg(sm, s_elems, 512 + 256 * r, 256)]
-                if r < coef:
-                    parts.append(seg(xe, xe_elems, 0, 2 * M_CORE * NH - 4352))
-            rt.drain(C_l2l3[0].cons(), c, tap=parts[0][1], task_group=tg, wait=True, tile=Tile(0, 0))
-            f = rt._tasks[-1]
-            rt._tasks[-1] = ChainDrain(f.fifo, parts, tg)
-            for col in range(1, COLS):
-                rt.drain(C_l2l3[col].cons(), xe, tap=TensorAccessPattern(
-                    (xe_elems,), 0, [1, 1, 1, ROWS * 2 * M_CORE * NH], [0, 0, 0, 1]),
-                    task_group=tg, wait=True, tile=Tile(col, 0))
-            rt.finish_task_group(tg)
-        if merge:
-            tg = rt.task_group()
-            for ph, (pa, pb) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
-                col = MERGE_COLS[ph]
-                rt.fill(m_in[col], x, tap=TensorAccessPattern(
-                    (x_elems,), SRC_REGION * ph + (pa * m_wph + pb) * m_c, [groups, m_hh, m_wh, m_c],
-                    [m_per * m_c, m_wph * m_c, m_c, 1]), task_group=tg, wait=False, tile=Tile(col, 0))
-                rt.drain(m_out[col], c, tap=TensorAccessPattern(
-                    (c_elems,), (pa * wp + pb) * m_c, [groups, m_hh, m_wh, m_c],
-                    [m_ip * m_c, 2 * wp * m_c, 2 * m_c, 1]), task_group=tg, wait=True, tile=Tile(col, 0))
-            rt.finish_task_group(tg)
-        if split:
-            # Phase (a, b): full-grid pixel (2y + a, 2x + b) -> half-grid
-            # pixel (y, x) of its channel group.
-            tg = rt.task_group()
-            for ph, (pa, pb) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
-                col = MERGE_COLS[ph]
-                rt.fill(m_in[col], x, tap=TensorAccessPattern(
-                    (x_elems,), (pa * wp + pb) * in_cin, [groups, u_hh, u_wh, u_c],
-                    [u_ip * in_cin, 2 * wp * in_cin, 2 * in_cin, 1]), task_group=tg, wait=False, tile=Tile(col, 0))
-                rt.drain(m_out[col], c, tap=TensorAccessPattern(
-                    (c_elems,), ph * (p_rs // 4), [groups, u_hh, u_wh, u_c],
-                    [u_per * p_rs, u_wph * p_rs, p_rs, 1]), task_group=tg, wait=True, tile=Tile(col, 0))
-            rt.finish_task_group(tg)
-        if fold:
-            tg = rt.task_group()
-            col = MERGE_COLS[0]
-            g = out_rs // (f_h * f_w)  # a pixel's channel group
-            rt.fill(m_in[col], x, tap=TensorAccessPattern(
-                (x_elems,), 0, [f_h, f_w, groups, f_c], [wp * in_cin, in_cin, f_ip * in_cin, 1]),
-                task_group=tg, wait=False, tile=Tile(col, 0))
-            rt.drain(m_out[col], c, tap=TensorAccessPattern(
-                (c_elems,), 4 * out_rs, [f_h, f_w, groups, f_c], [f_w * g, g, 9 * out_rs, 1]),
-                task_group=tg, wait=True, tile=Tile(col, 0))
-            rt.finish_task_group(tg)
-        if unfold:
-            pix = [(y, xx) for y in range(f_h) for xx in range(f_w)]
-            for w0 in range(0, len(pix), len(MERGE_COLS)):
-                tg = rt.task_group()
-                for col, (y, xx) in zip(MERGE_COLS, pix[w0:w0 + len(MERGE_COLS)]):
-                    rt.fill(m_in[col], x, tap=TensorAccessPattern(
-                        (x_elems,), 0, [1, 1, groups, f_c], [0, 0, 9 * in_cin, 1]),
-                        task_group=tg, wait=False, tile=Tile(col, 0))
-                    rt.drain(m_out[col], c, tap=TensorAccessPattern(
-                        (c_elems,), (y * wp + xx) * out_rs, [1, 1, groups, f_c], [0, 0, f_ip * out_rs, 1]),
-                        task_group=tg, wait=True, tile=Tile(col, 0))
-                rt.finish_task_group(tg)
-        if phase:
-            for ch in range(chunks):
-                for it in range(2 * p_units // 32):
-                    tg = rt.task_group()
-                    if it == 0:
-                        rt.fill(B_l3l2.prod(), b, tap=TensorAccessPattern((b_elems,), ch * k * N // 8, [1, 1, 1, k * N // 8],
-                                                                          [0, 0, 0, 1]),
-                                task_group=tg, wait=False, tile=Tile(0, 0))
-                    a_ph, j_it = divmod(it * 32, p_units)
-                    for w in range(p_nwin):
-                        for col in range(COLS):
-                            taps = [TensorAccessPattern((x_elems,), (p_bases[a_ph, j_it + col * ROWS + r] + w * WIN_ROWS)
-                                                        * in_cin + ch * k, [1, 1, WIN_ROWS, k], [0, 0, in_cin, 1])
-                                    for r in range(ROWS)]
-                            rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=tg, wait=False, tile=Tile(col, 0))
-                            f = rt._tasks[-1]
-                            rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tg)
-                    for col in range(COLS):
-                        base = (j_it + col * ROWS) * M_CORE * p_rs + 2 * a_ph * (p_rs // 4) + ch * k
-                        rt.drain(C_l2l3[col].cons(), c, tap=TensorAccessPattern(
-                            (c_elems,), base, [ROWS, 2, M_CORE, k], [M_CORE * p_rs, p_rs // 4, p_rs, 1]),
-                            task_group=tg, wait=True, tile=Tile(col, 0))
-                    rt.finish_task_group(tg)
-        if pool:
-            for ch in range(chunks):
-                for it in range(q_units // 32):
-                    tg = rt.task_group()
-                    if it == 0:
-                        rt.fill(B_l3l2.prod(), b, tap=TensorAccessPattern((b_elems,), ch * k * N // 8, [1, 1, 1, k * N // 8],
-                                                                          [0, 0, 0, 1]),
-                                task_group=tg, wait=False, tile=Tile(0, 0))
-                    for w in range(q_nwin):
-                        for col in range(COLS):
-                            taps = [TensorAccessPattern((x_elems,), q_starts[it * 32 + col * ROWS + r, w] * in_cin + ch * k,
-                                                        [1, 1, WIN_ROWS, k], [0, 0, in_cin, 1]) for r in range(ROWS)]
-                            rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=tg, wait=False, tile=Tile(col, 0))
-                            f = rt._tasks[-1]
-                            rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tg)
-                    for col in range(COLS):
-                        base = (it * 32 + col * ROWS) * M_CORE * q_rs + ch * k
-                        rt.drain(C_l2l3[col].cons(), c, tap=TensorAccessPattern(
-                            (c_elems,), base, [ROWS, 2, M_CORE, k], [M_CORE * q_rs, chunks * k, q_rs, 1]),
-                            task_group=tg, wait=True, tile=Tile(col, 0))
-                    rt.finish_task_group(tg)
-        tgs = [None] * slots_n
-        open_slots = set()
-
-        def finish(si):
-            if si in open_slots:
-                rt.finish_task_group(tgs[si])
-                open_slots.discard(si)
-
-        # One task group per iteration (a narrow one reads two groups: two
-        # tasks per input channel, so with 2 slots its queues hold 4).
-        per_it = 2 if narrow else 1
-        iters = 0 if coef or phase or merge or pool or split or fu else groups * chunks if add else groups // per_it
-        for it in range(iters):
-            si = it % slots_n
-            finish(si)
-            tg = rt.task_group()
-            tgs[si] = tg
-            open_slots.add(si)
-            for grp in range(it * per_it, (it + 1) * per_it):
-                last = grp == (it + 1) * per_it - 1
-                # Split groups: the iteration's first group in an awaited task
-                # group of its own (its BDs free before the second group's).
-                gtg, gw = (rt.task_group(), True) if split_grp and not last else (tg, False)
-                if stats and grp == 0 and not narrow:
-                    rt.fill(B_l3l2.prod(), b, tap=B_stat_tap, task_group=gtg, wait=gw, tile=Tile(0, 0))
-                if (n_b or grp == 0) and len(a_parts) == 1:
-                    bt = B_tap
-                    if add and prologue:
-                        bt = TensorAccessPattern((b_elems,), (grp % chunks) * n_b * N // 8,
-                                                 [1, 1, 1, n_b * N // 8], [0, 0, 0, 1])
-                    if narrow and n_ep and not last:  # the epilogue object follows the second group
-                        bt = TensorAccessPattern((b_elems,), 0, [1, 1, 1, (n_b - k) * N // 8], [0, 0, 0, 1])
-                    rt.fill(B_l3l2.prod(), b, tap=bt, task_group=gtg, wait=gw, tile=Tile(0, 0))
-                    if stats and grp == 0 and narrow:
-                        # A narrow iteration queues 2 B tasks per slot: the
-                        # geometry object chains into the first (queue depth 4).
-                        f = rt._tasks[-1]
-                        rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, [B_stat_tap, bt], gtg, wait=gw)
-                if len(a_parts) > 1:
-                    # Parts but the last: B objects and A chains awaited; then
-                    # the last part's B objects and A chains in the group.
-                    for c0, c1 in a_parts[:-1]:
-                        tp = rt.task_group()
-                        rt.fill(B_l3l2.prod(), b, tap=TensorAccessPattern(
-                            (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (b_before[c1] - b_before[c0]) * k * N // 8],
-                            [0, 0, 0, 1]), task_group=tp, wait=True, tile=Tile(0, 0))
-                        for col in range(COLS):
-                            taps = a_taps(grp, col)[c0 * bpc:c1 * bpc]
-                            rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=tp, wait=True, tile=Tile(col, 0))
-                            f = rt._tasks[-1]
-                            rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, tp, wait=True)
-                        rt.finish_task_group(tp)
-                    c0 = a_parts[-1][0]  # its B fill ends with the epilogue object (n_b)
-                    rt.fill(B_l3l2.prod(), b, tap=TensorAccessPattern(
-                        (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (n_b - b_before[c0] * k) * N // 8],
-                        [0, 0, 0, 1]), task_group=gtg, wait=gw, tile=Tile(0, 0))
-                for col in range(COLS):
-                    if srcs:
-                        # Runtime has no chained fill: fill registers the fifo's
-                        # shim endpoint, then its task becomes the chain.
-                        taps = a_taps(grp, col)[a_parts[-1][0] * bpc:]
-                        rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=gtg,
-                                wait=gw, tile=Tile(col, 0))
-                        f = rt._tasks[-1]
-                        rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, gtg, wait=gw)
-                    elif wide_tasks:  # a task per chunk
-                        for t in a_tap(grp, col):
-                            rt.fill(A_l3l2[col].prod(), x, tap=t, task_group=gtg, wait=gw, tile=Tile(col, 0))
-                    elif wide:
-                        taps = a_chain(grp, col)
-                        rt.fill(A_l3l2[col].prod(), x, tap=taps[0], task_group=gtg, wait=gw, tile=Tile(col, 0))
-                        f = rt._tasks[-1]
-                        rt._tasks[-1] = ChainFill(f.fifo, f._rt_data, taps, gtg, wait=gw)
-                    else:
-                        rt.fill(A_l3l2[col].prod(), x, tap=a_tap(grp, col), task_group=gtg,
-                                wait=gw, tile=Tile(col, 0))
-                    first = it * per_it
-                    if n_ep and last:
-                        rt.fill(A_l3l2[col].prod(), xe, tap=e_tap(first, col), task_group=tg,
-                                wait=False, tile=Tile(col, 0))
-                    if epi_dot and last:
-                        rt.fill(A_l3l2[col].prod(), xe, tap=e2_tap(first, col), task_group=tg,
-                                wait=False, tile=Tile(col, 0))
-                if gtg is not tg:
-                    rt.finish_task_group(gtg)
-            for col in range(COLS):
-                rt.drain(C_l2l3[col].cons(), c, tap=c_tap(it, col), task_group=tg,
-                         wait=True, tile=Tile(col, 0))
-        for i in range(1, slots_n + 1):
-            finish((iters + i - 1) % slots_n)
-        if n_ep or stats:
-            tg = rt.task_group()
-            for col in range(COLS):
-                rt.drain(C_l2l3[col].cons(), sm, tap=s_tap(col), task_group=tg,
-                         wait=True, tile=Tile(col, 0))
-            rt.finish_task_group(tg)
+        # Ends are made at each use, as the emitters did: a consumer end
+        # made but never used would be left without an endpoint.
+        handles = {("B", 0): B_l3l2.prod}
+        for col in range(COLS):
+            handles["A", col], handles["C", col] = A_l3l2[col].prod, C_l2l3[col].cons
+        for col in MERGE_COLS:
+            handles["M_IN", col], handles["M_OUT", col] = (lambda h=m_in[col]: h), (lambda h=m_out[col]: h)
+        replay_schedule(rt, s, handles, {"x": x, "b": b, "c": c, "xe": xe, "s": sm})
 
     return Program(iron.get_current_device(), rt).resolve_program()
 

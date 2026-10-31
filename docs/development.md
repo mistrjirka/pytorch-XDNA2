@@ -261,8 +261,24 @@ Check the streams with `tests/run_conv3x3w_dw_hw.py DIR SHAPES --combined` and
 `tests/run_adam_hw.py DIR ... --combined`. The old `conv3x3w_dw.py` and `adam.py`
 generators remain as layout references and stand-alone programs.
 
-Conv-family engines cannot join this image: their 60 KB window arena plus Adam's
-8 KB stack exceeds the 64 KB core memory. That boundary is a data-memory split.
+The window port is tested separately before the production switch.
+`conv3x3w.stream_schedule()` records runtime-parameter writes and shim transfers
+without creating workers or FIFOs. The compatibility builder replays that same
+schedule through IRON. `tests/build_window_shared_hw.py OUTPUT` replays it on the
+shared profile, using the unchanged window worker and kernels. Pass the stream
+arguments (`--groups`, `--wp`, `--chunks`, fragments and modes) to the test builder.
+`python3 tests/run_window_shared_hw.py COMPAT_CACHE OUTPUT...` checks three
+replays against the matching compatibility streams. Coefficient streams use
+`Xe` only as scratch, so its contents are not an output contract.
+
+The shared test covers plain/direct and multi-source conv, prologue, epilogue
+and dot sums, statistics, coefficients forward/backward, narrow and wide grids,
+materialize/sum, phase, pool and selected max. DMA-only layout movers, long
+standing-ring stages and the dispatch-tail barrier remain port work. The
+production conv builder still uses its static FIFO profile, so the partition
+still reports a data-path boundary against the shared weight-update profile.
+Memory feasibility must use the composed image's measured stack and data
+placement, not the older 8 KB Adam stack reservation alone.
 
 ## Architecture and reference
 
