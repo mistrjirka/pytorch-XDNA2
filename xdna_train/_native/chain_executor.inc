@@ -619,17 +619,29 @@ void finish_node(DeferredNode& n, std::vector<at::Tensor> results) {
 
 // Host rows of plain tensor t for the stages (one pack per tensor and chain).
 struct HostInputs {
-  std::unordered_map<const c10::StorageImpl*, Target> at;
+  using Key = std::pair<std::array<int64_t, 12>, std::array<int64_t, 5>>;
+  struct Entry {
+    c10::weak_intrusive_ptr<c10::StorageImpl> owner{c10::intrusive_ptr<c10::StorageImpl>()};
+    Target target{nullptr, 0};
+  };
+  std::map<Key, Entry> at;
   std::vector<std::shared_ptr<void>> keep;
   Target rows(const at::Tensor& t, const Grid& g) {
-    auto& a = at[t.storage().unsafeGetStorageImpl()];
-    if (!a.bo) {
-      auto r = host_rows(t, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(t.size(1)));
+    const auto groups = R::ceil_div(g.read_rows, R::kGroupOutRows);
+    // One storage can contain several eligible zero-offset tensor views.
+    // Their shapes/strides and destination row geometry must not share a pack.
+    const Key key{packed_tag_of(t, Grid::pad(t.size(1)) / 64),
+                  {reinterpret_cast<int64_t>(t.storage().unsafeGetStorageImpl()), g.wp, g.m_total, groups,
+                   int64_t(t.scalar_type())}};
+    auto& entry = at[key];
+    if (!entry.target.bo || entry.owner.expired()) {
+      auto r = host_rows(t, g.wp, g.m_total, groups, Grid::pad(t.size(1)));
       flush_for_npu_read(*r->npu, "conv chain input");
-      a = {r->npu->bo, 0};
+      entry.owner = t.storage().getWeakStorageImpl();
+      entry.target = {r->npu->bo, 0};
       keep.push_back(r);
     }
-    return a;
+    return entry.target;
   }
   // A plain tensor of more than 128 channels as 128-channel blocks (Grid::out's
   // layout: block b at b * dbytes(128)), what a sum stage reads.

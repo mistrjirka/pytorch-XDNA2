@@ -2916,8 +2916,9 @@ void pack_conv3x3w_input(Conv3x3wPacked& buf, const ConvPackInput& x, at::IntArr
 }
 
 std::array<int64_t, 12> packed_tag_of(const at::Tensor& t, int64_t chunks) {
+  const auto& version = t.unsafeGetTensorImpl()->version_counter();
   return {reinterpret_cast<int64_t>(t.const_data_ptr()),
-          static_cast<int64_t>(t.unsafeGetTensorImpl()->version_counter().current_version()),
+          version.enabled() ? static_cast<int64_t>(version.current_version()) : int64_t(-1),
           static_cast<int64_t>(write_epoch_of(t)),
           t.size(0), t.size(1), t.size(2), t.size(3),
           t.stride(0), t.stride(1), t.stride(2), t.stride(3), chunks};

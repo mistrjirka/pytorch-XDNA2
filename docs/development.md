@@ -547,6 +547,30 @@ bindings, with unchanged typed streams and native cold coordination. Offline
 checks retain only the two known missing-pytest imports. The existing U-Net
 fallback and the previously reproduced intermittent StyleNet issue remain open.
 
+### Host row-cache identity
+
+The chain's host row cache keys packed data by the existing tensor content/view
+tag, source storage identity, dtype and destination row geometry. Different
+whole zero-offset views of one storage can have different channel widths and
+must not share a packed row layout. A weak source-storage handle rejects an
+expired source without extending tensor lifetime. Packing retains the existing host-materialization boundary. Cache lookup
+must not resolve additional pending writers. Inference inputs use their allocation epoch
+without requiring a TensorImpl version counter.
+
+`tests/run_host_rows_cache.py` uses a 256-channel input and its 128-channel
+prefix in one planned submission. Identity convolutions must sum to constant
+0.625. The old storage-only cache instead returns 0.5..1.0 on replay. The test
+also checks a source update and inference inputs. This is a confirmed cache
+correctness defect, not proof of the cause of intermittent StyleNet drift.
+
+The direct case, source update and inference-input check pass after repair.
+Full native regression, six-step ResNet18 and quick_check pass. Offline checks
+retain only the two known missing-pytest imports. Diagnostic tracing finds no
+old-key collisions in the five-model zoo, so this is not the observed StyleNet
+cause. Its strict loss failures remain recorded. Active selector changes and
+the parked explicit-value/progress increments are not cleared by this repair.
+The alias-view case is part of quick_check.
+
 ### Finished gradient source records
 
 `gradient_sources.h` carries each finished gradient term as one record: its
