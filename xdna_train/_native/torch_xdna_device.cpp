@@ -12198,12 +12198,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         }
       }
       for (const auto& f : e["needs"]) l.needs |= step_plan::fragment_bit(f.cast<std::string>());
-      if (e.contains("gradient_sources")) {
-        for (const auto& s : e["gradient_sources"]) {
-          l.sources.push_back(s.cast<std::string>());
-          TORCH_CHECK(step_plan::kGradientSources.count(l.sources.back()), "XDNA planner catalogue: ", l.name,
-                      ": unknown gradient source ", l.sources.back());
+      if (e.contains("gradient_forms")) {
+        for (const auto& f : e["gradient_forms"]) {
+          std::vector<std::string> terms;
+          for (const auto& x : f["terms"]) terms.push_back(x.cast<std::string>());
+          std::sort(terms.begin(), terms.end());
+          std::string key;
+          for (const auto& x : terms) key += (key.empty() ? "" : "+") + x;
+          const auto source = f["source"].cast<std::string>();
+          TORCH_CHECK(step_plan::kGradientSources.count(source), "XDNA planner catalogue: ", l.name,
+                      ": unknown gradient source ", source);
+          TORCH_CHECK(l.forms.emplace(key, source).second, "XDNA planner catalogue: ", l.name, ": form ", key, " twice");
         }
+        for (const auto& x : e["outside_terms"]) l.outside_terms.insert(x.cast<std::string>());
       }
       const size_t k = c.lowerings.size();
       for (const auto& op : e["ops"]) {

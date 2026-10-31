@@ -48,11 +48,28 @@ LOWERINGS = (
      "stages": ("act",), "executor": "fwd", "needs": (), "check": "activation",
      "link": {"arg": 0, "producers": ("conv", "bn", "add"), "local": True, "label": "act"}},
     # An activation backward is an epilogue of the stage that made its
-    # gradient. gradient_sources: the producers it can follow, tried in
+    # gradient. gradient_forms: per sum of gradient terms (the planner's
+    # gradient_terms, sorted) the source that builds the stage; a "rows" or
+    # "stage" term may also be read as a finished tensor ("outside") when its
+    # exact form is not listed, and a sum of more terms as its top-level add's
+    # two operands ("outside+outside"). No form: an identity pass.
     # order (first match wins); "outside" (an identity pass) is the fallback.
     {"name": "activation_backward", "ops": ("aten::leaky_relu_backward.", "aten::threshold_backward."),
      "stages": ("epi",), "executor": "bwd", "needs": ("epilogue",), "check": "activation_backward",
-     "gradient_sources": ("slice", "dx", "up", "skip", "dx2", "dxt", "dx2_pair", "pool", "add")},
+     "gradient_forms": (
+         {"terms": ("rows",), "source": "slice"},
+         {"terms": ("dx",), "source": "dx"},
+         {"terms": ("up",), "source": "up"},
+         {"terms": ("dx", "stage"), "source": "skip"},
+         {"terms": ("dx2",), "source": "dx2"},
+         {"terms": ("dxt",), "source": "dxt"},
+         {"terms": ("dx2", "dx2_1x1"), "source": "dx2_pair"},
+         {"terms": ("pool",), "source": "pool"},
+         {"terms": ("outside", "pool"), "source": "pool"},
+         {"terms": ("dx2", "outside"), "source": "add"},
+         {"terms": ("outside", "outside"), "source": "add"},
+     ),
+     "outside_terms": ("rows", "stage")},
     # A second BatchNorm backward of one gradient adds an identity pass with
     # the epilogue (an "epi" stage) before its own stage.
     # Its sums come from the act-backward epilogue that made its gradient

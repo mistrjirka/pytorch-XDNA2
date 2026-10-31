@@ -25,7 +25,7 @@ class PlannerCatalogueTest(unittest.TestCase):
                   for name in ("kChecks", "kGradientSources")}
         for entry in pc.LOWERINGS:
             self.assertIn(entry["check"], listed["kChecks"])
-            self.assertLessEqual(set(entry.get("gradient_sources", ())), listed["kGradientSources"])
+            self.assertLessEqual({f["source"] for f in entry.get("gradient_forms", ())}, listed["kGradientSources"])
         for check in listed["kChecks"]:
             self.assertIn(f'check == "{check}"', native)
         for source in listed["kGradientSources"]:

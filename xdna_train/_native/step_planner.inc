@@ -106,7 +106,11 @@ std::string program_for(unsigned needs, std::string* why = nullptr) {
 // an entry runs on the host ("no engine").
 struct Lowering {
   std::string name, check, executor;
-  std::vector<std::string> stages, sources;
+  std::vector<std::string> stages;
+  // Act backward: per sorted gradient-term sum its source, and the terms that
+  // may be read as finished tensors ("outside") when their form is not listed.
+  std::map<std::string, std::string> forms;
+  std::set<std::string> outside_terms;
   // Plan B2: the stage's link as data.  The stage reads argument link_arg
   // from a stage of one of link_producers (kinds), which must be in the same
   // submission when link_local; label names it in the reasons.  link_arg < 0:
@@ -236,6 +240,7 @@ struct Stage {
   int up = -1;                       // FromUp: the upsample backward
   int64_t c0 = 0;                    // FromDx, FromUp, FromSlice: the first dX channel of the gradient
   bool dx_rows = false;              // FromUp, Up: its dX a Dx stage's rows
+  std::string terms;                 // Epi of an act backward: its gradient's terms (gradient_terms)
   bool im2col = false;               // Conv: a KxK conv of an outside input as a 1x1 conv of its im2col
   bool tconv = false;                // Conv: a transposed conv (tconv_node)
   int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
@@ -777,6 +782,49 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
   // An add of a 3x3 and a 1x1 stride-2 conv backward's dX of one input (the
   // downsample block's input gradient): st.conv the 3x3, conv2 the 1x1.
   // Autograd sums them in place (add_ into the first dX) or not (add).
+  // Plan B2: the gradient t (read by node r) as a sum of terms, sorted and
+  // joined by "+": dx (a conv's dX whose dY is a BatchNorm-backward or sum
+  // stage), rows (a dX or upsample backward a Dx / Up stage computes), up (an
+  // upsample backward of a conv's dX), dx2 / dx2_1x1 (a stride-2 conv's dX,
+  // 3x3 / 1x1), dxt (a transposed conv's dX), pool (a pool backward), stage
+  // (an act-backward stage's gradient), outside (anything else).  Adds of
+  // alpha 1 split into their operands.
+  std::function<void(int, const Tensor*, std::vector<std::string>&)> terms_of =
+      [&](int r, const Tensor* t, std::vector<std::string>& out) {
+        const int c = t ? producer_of(r, t) : -1;
+        if (c < 0) return out.push_back("outside");
+        const auto& cn = g[size_t(c)];
+        auto ft = fresh.find(t->sid);
+        const bool out0 = ft != fresh.end() && ft->second == std::make_pair(c, 0);
+        const bool add = (cn.op == "aten::add.Tensor" || cn.op == "aten::add_.Tensor") && cn.args.size() >= 3 &&
+                         num(cn.args[2]) == 1.0 && T(cn, 0) && T(cn, 1) && T(cn, 0)->sizes == T(cn, 1)->sizes &&
+                         whole(t);
+        if (add) {
+          terms_of(c, T(cn, 0), out);
+          terms_of(c, T(cn, 1), out);
+          return;
+        }
+        const int k = kind_of(stage_of[size_t(c)]);
+        if (out0 && (k == int(Kind::Dx) || k == int(Kind::Up))) return out.push_back("rows");
+        if (out0 && cn.op == "aten::convolution_backward_overrideable.") {
+          if (dz_of(c) >= 0) return out.push_back("dx");
+          if (conv_bwd_s2_alone_ok(cn)) return out.push_back("dx2");
+          if (conv_bwd_s2_ok(cn)) return out.push_back("dx2_1x1");
+          if (tconv_bwd_ok(cn)) return out.push_back("dxt");
+        }
+        if (out0 && up_bwd_ok(cn)) return out.push_back("up");
+        if (pool_bwd_ok(cn) && !cn.out.empty() && cn.out[0] && cn.out[0]->sid == t->sid) return out.push_back("pool");
+        if (k == int(Kind::Epi)) return out.push_back("stage");
+        out.push_back("outside");
+      };
+  auto gradient_terms = [&](int r, const Tensor* t) {
+    std::vector<std::string> v;
+    terms_of(r, t, v);
+    std::sort(v.begin(), v.end());
+    std::string s;
+    for (const auto& x : v) s += (s.empty() ? "" : "+") + x;
+    return s;
+  };
   auto s2_dx_pair = [&](int a, Stage& st) {
     if (a < 0) return false;
     const auto& an = g[size_t(a)];
@@ -1087,9 +1135,28 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           if (source == "add") return pg >= 0 && from_add();  // sets FromDx2 or FromOutside
           TORCH_CHECK(false, "XDNA step planner: unknown gradient source ", source);
         };
-        bool matched = false;
-        for (const auto& source : low->sources)
-          if ((matched = match(source))) break;
+        // The gradient's terms pick the source (catalogue gradient_forms);
+        // an unlisted sum is tried with its finished-tensor terms as outside,
+        // then as the top-level add of two finished operands.
+        st.terms = gradient_terms(i, gt);
+        auto form = low->forms.find(st.terms);
+        if (form == low->forms.end()) {
+          std::vector<std::string> v;
+          for (size_t a = 0, b; a <= st.terms.size(); a = b + 1) {
+            b = st.terms.find('+', a);
+            if (b == std::string::npos) b = st.terms.size();
+            const auto x = st.terms.substr(a, b - a);
+            v.push_back(low->outside_terms.count(x) ? "outside" : x);
+          }
+          std::sort(v.begin(), v.end());
+          std::string key;
+          for (const auto& x : v) key += (key.empty() ? "" : "+") + x;
+          form = low->forms.find(key);
+        }
+        if (form == low->forms.end() && st.terms.find('+') != std::string::npos) {
+          form = low->forms.find("outside+outside");  // the top-level add's operands as finished tensors
+        }
+        const bool matched = form != low->forms.end() && match(form->second);
         if (!matched && sliced) why = "act backward: a channel slice of another gradient";
         const int s = why.empty() ? place(st, "bwd", grid_of(*gt), local, low->needs) : -1;
         if (!why.empty() || (s < 0 && sliced)) {
@@ -1636,6 +1703,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     d["dx_rows"] = x.dx_rows;
     d["im2col"] = x.im2col;
     d["tconv"] = x.tconv;
+    if (!x.terms.empty()) d["terms"] = x.terms;
     stages.append(d);
   }
   py::dict out;
