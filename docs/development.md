@@ -495,9 +495,8 @@ The image path comes from its cache directory, never from transport data.
 
 This lets the native loader read checked compiler facts without adding a JSON
 library or invoking Python under graph/runtime locks. The pybind reader tests
-the same pure decoder that native graph loading will use. Cold job coordination,
-active whole-step selection and the generic executor/scheduler replacements
-remain open. The fixed-profile compatibility path is not the final architecture.
+the same pure decoder that native graph loading will use. Graph integration of cold jobs, active whole-step selection and the generic
+executor/scheduler replacements remain open. The fixed-profile compatibility path is not the final architecture.
 
 Verification covers real ready images, code overflows and measured final-link
 data overflows through the native loader. The cross-language tests reject
@@ -528,6 +527,26 @@ The Python coordinator is an equivalence reference during migration, not a
 second permanent policy. Kernel/context and in-flight instruction ownership
 must be preserved when active loading switches.
 
+### Forward prerequisite lowering
+
+Forward `lower()` creates both main streams and phase/pool prerequisite streams
+before this submission loads a program. `load_programs()` only obtains compatibility
+programs. `run_prerequisites()` then binds and executes prerequisites before the
+main submission. This separates numerical lowering from loading and dispatch,
+without changing stream keys, bindings or execution order.
+
+TODO(B5): the compatibility `phase+pool` assignment remains until whole-step
+selection consumes the lowered schedule. Shapes and actual prerequisite
+selectors must drive that choice, not a containing Conv label. Metadata-only
+whole-graph lowering, term-based stages, unified scheduling and safe context
+retirement still remain integration work. No active program selector changed.
+
+Verification: full native regression, six-step ResNet18 and quick_check pass.
+A fresh four-step five-model run keeps exact baseline losses and numerical
+bindings, with unchanged typed streams and native cold coordination. Offline
+checks retain only the two known missing-pytest imports. The existing U-Net
+fallback and the previously reproduced intermittent StyleNet issue remain open.
+
 ### Shared backward window inputs
 
 The normal backward window path has one typed input list per stage. Stream
@@ -551,9 +570,9 @@ StyleNet run does not resolve its previously reproduced intermittent drift.
 TODO(B2/B3): the list still comes from a temporary Grad adapter. Retained planner
 term records must replace that adapter and its `OwnRows` reference. BatchNorm's
 coefficient/sum pair, Up pre-runs and the four-class transposed-dX controller
-remain migration handlers. This is not the complete generic executor. Separate
-pre-run lowering from program loading and keep B4's single whole-step schedule,
-general engine coverage and compatibility retirement open.
+remain migration handlers. This is not the complete generic executor. Forward pre-run lowering and loading are separate, but whole-step graph
+lowering and B4's single schedule, general engine coverage and compatibility
+retirement remain open.
 
 ### Native compiler service
 

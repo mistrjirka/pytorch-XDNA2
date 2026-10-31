@@ -1018,8 +1018,8 @@ struct Exec : ExecBase {
 
   bool run() {
   if (!geometry() || !buffers() || !sources()) return false;
-  streams();
-  if (!programs()) return false;
+  lower();
+  if (!load_programs() || !run_prerequisites()) return false;
   host_objects();
   bind();
   phase.reset();
@@ -1891,13 +1891,14 @@ struct Exec : ExecBase {
     }
   }
 
-  bool programs() {
-    const char* why = nullptr;
-    prog = ready_program(rt, c.program, stream, &why);
-    if (!prog) return skip(why);
-    // Stride-2 convs without the split (split_of < 0): one phase run per input
-    // tensor (conv3x3w --phase), on its own program before the submission
-    // (stats, coef and phase overflow one program: design case A).
+  void lower() {
+    streams();
+    prerequisite_streams();
+  }
+
+  void prerequisite_streams() {
+    // Lower every prerequisite before loading a program. Shapes and
+    // selectors, not the containing conv label, supply its requirements.
     for (size_t k = 0; k < n_st; ++k) {
       if (!s2[k] || split_of[k] >= 0) continue;
       // Several blocks: a run per block into rows of 4 cin channels (--out-rs,
@@ -1936,10 +1937,22 @@ struct Exec : ExecBase {
         add_stream(pstream, s);
       }
     }
+  }
+
+  bool load_programs() {
+    const char* why = nullptr;
+    prog = ready_program(rt, c.program, stream, &why);
+    if (!prog) return skip(why);
     if (!pstream.empty()) {
+      // TODO(B5): compatibility image assignment only. The whole-step
+      // chooser must assign these already-lowered prerequisite streams too.
       pprog = ready_program(rt, "phase+pool", pstream, &why);
       if (!pprog) return skip(why);
     }
+    return true;
+  }
+
+  bool run_prerequisites() {
     scratch = acquire_npu_out(kScratchBytes);
 
     // The phase runs: input rows (with their prologue: the producer's
