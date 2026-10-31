@@ -314,6 +314,30 @@ Use `--joined` on the runner with identical core images to check changed modes
 and shapes without a host boundary between stages. It also accepts a shared
 cache's `KEY.layout.json` instead of a test-artifact directory.
 
+`window_stage.py` exposes storage, kernel declarations and bound core bodies
+without owning an array or a runtime sequence. A program can call
+`BoundWindowCore.emit()` under its normal ready gate, or pass `EnteredDispatch`
+when its dispatcher already consumed ready. Input cursors still reset after
+that gate. `stage_barriers.worker_completion()` gathers all worker tails using
+the caller's core/memory layouts and private marker region. It does not infer
+completion from numerical output locks.
+
+`tests/build_window_dw_hw.py` composes these bindings with the unchanged dW
+engine on one array. It checks that the cached window stream's entire arena
+layout stays compatible. A prefix selects the window engine and restores its
+input-depth counts. dW selects its own mode and depth-two inputs. The selector
+uses the checked spare RTP word after the window's owned fields, without
+shifting their addresses. The linked base-window/dW image uses 13536 B code,
+65408 B local data end and 1024 B worst-case stack of 2560 reserved. The paired
+runner passes three changed-input/weight steps in both orders: window output
+is bit-equal to compatibility and dW relative RMS is 0.00475-0.00791 against
+FP32 on its actual inputs. The larger stats+coef+max/dW union is rejected for
+program-memory overflow before its image is published. The extraction also
+preserves all 943 streams and every core ELF/data placement of all 23 existing
+images exactly; full regression, quick_check and five-model equivalence pass.
+These remain explicit hardware integration entry points,
+not the production partition or cold-cache selection mechanism.
+
 The production conv builder still uses its static FIFO profile, so the partition
 still reports a data-path boundary against the shared weight-update profile.
 Memory feasibility must use the composed image's measured stack and data

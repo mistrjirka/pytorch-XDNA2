@@ -14,14 +14,14 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 import conv3x3w as cw
-from arena_port import ArenaPort, frame_view
 from broadcast_split_dataflow import create_broadcast_split_array, lock_value_address
 from dma_program import DmaLocks, ProgramDma
 from program_resources import write_code_resources
 import split_transfers as transfers
-from stage_storage import FrameStorage, StageStorage, StoragePlan, StorageType as T, plan_stage_storage
-from window_kernels import declare_window_kernels
-from window_worker import WORKER_KERNELS, create_window_worker
+from stage_barriers import worker_completion
+from stage_storage import StoragePlan, plan_stage_storage
+from window_stage import (K, WIN, PARAMETERS, WINDOW_ELEMENTS, OBJECT_RECORDS, TILE_ELEMENTS, OBJ, WINDOW,
+                          PARTS, declare_window_stage, window_storage)
 from aie.dialects.aie import AIEDevice, DMAChannelDir as D, LockAction, WireBundle, buffer, core, device, flow, lock, use_lock
 from aie.dialects.aiex import npu_write32, runtime_sequence, v8bfp16ebs8
 from aie.extras.context import mlir_mod_ctx
@@ -41,34 +41,9 @@ def build_shared_window(out, *, image="program.xclbin", key="program", keep_prj=
     S_TYPE = np.ndarray[(COMPLETION_BASE + 64,), np.dtype[bfloat16]]
     completion_binding = {"argument": 4, "region_bytes": COMPLETION_BASE * 2, "bytes": 128}
 
-    K, WIN, PARAMETERS = cw.K_STEP, cw.WIN_ROWS, cw.RTP_LEN
-    WINDOW_ELEMENTS = cw.ROWS * WIN * K              # one memory-tile window frame (a column's 4 windows)
-    OBJECT_RECORDS = K * cw.N // 8                   # one B object
-    TILE_ELEMENTS = cw.ROWS * cw.M_CORE * cw.N       # one gathered output frame (a column's 4 tiles)
-    OBJ = OBJECT_RECORDS * 9
-    WINDOW = WIN * K * 2
-    TILE = cw.M_CORE * cw.N * 2
-    # The core reorders its tile into the compatibility stream order by
-    # iteration: 16 runs of one 512-element block (rows of the block before its
-    # 8-channel column blocks). Its free lock counts these parts.
-    PARTS = TILE // 1024
-    # Persistent per core: cursors (32 B), parameters, then the fragments' state
-    # (AIE2P aligned buffers start on 32 bytes).
-    STATE, GEO, SUMS = (4,), (4,), (4 + 256,)
-    STATE_AT = 32 + 4 * PARAMETERS
-    GEO_AT, SUMS_AT = STATE_AT + 32, STATE_AT + 64
-    PERSISTENT = SUMS_AT + 4 * SUMS[0]
-
-    core_plan = plan_stage_storage((
-        StageStorage("window", (FrameStorage("in", (WIN, K), T.BF16, 1),
-                                 FrameStorage("second", (K, cw.N // 8), T.BFP8, 2),
-                                 FrameStorage("out", (cw.M_CORE, cw.N), T.BF16, 1)), 0xA00),),
-        persistent_bytes=PERSISTENT)
-    memory_plan = plan_stage_storage((
-        StageStorage("window", (FrameStorage("in", (cw.ROWS * WIN, K), T.BF16, 1),
-                                 FrameStorage("second", (K, cw.N // 8), T.BFP8, 2),
-                                 FrameStorage("out", (TILE_ELEMENTS,), T.BF16, 1)), 0),),
-        persistent_bytes=0, capacity_bytes=524288)
+    window_core, window_memory, persistent = window_storage()
+    core_plan = plan_stage_storage((window_core,), persistent_bytes=persistent)
+    memory_plan = plan_stage_storage((window_memory,), persistent_bytes=0, capacity_bytes=524288)
     if not isinstance(core_plan, StoragePlan) or not isinstance(memory_plan, StoragePlan):
         raise ValueError("window profile does not fit", core_plan, memory_plan)
     cc, mc = core_plan.stage("window"), memory_plan.stage("window")
@@ -128,55 +103,6 @@ def build_shared_window(out, *, image="program.xclbin", key="program", keep_prj=
             if copies[column] and (windows[column] or tiles[column] or objects):
                 raise ValueError("aliased copy frames require a drained window stage")
         return windows, tiles, objects, copies
-
-
-    class WindowPort(ArenaPort):
-        """A depth-one window has a fixed address, not a dynamic slot cursor."""
-
-        def reset(self):
-            pass
-
-        def acquire(self, count):
-            if count != 1 or self.placement.frame.depth != 1:
-                raise ValueError("the window port needs one fixed slot")
-            use_lock(self.acquire_lock, LockAction.AcquireGreaterEqual, value=1)
-            return frame_view(self.arena, self.placement, 0)
-
-        def release(self, count):
-            if count != 1:
-                raise ValueError("the window port releases one slot")
-            use_lock(self.release_lock, LockAction.Release, value=1)
-
-    class TilePort(ArenaPort):
-        """An output tile whose DMA drains it in PARTS runs."""
-
-        def acquire(self, count):
-            use_lock(self.acquire_lock, LockAction.AcquireGreaterEqual, value=PARTS)
-            return frame_view(self.arena, self.placement, 0)
-
-        def release(self, count):
-            use_lock(self.release_lock, LockAction.Release, value=PARTS)
-
-
-    class DispatchGate:
-        """The worker's dispatch barrier on the profile's ready lock.
-
-        The host writes the stage parameters, then sets the ready lock to 1; the
-        core takes it before reading them. Every DMA chain starts at slot 0, so
-        the cursors reset with it. The worker may still read parameters after
-        its last output tile (BDROP), as on the compatibility FIFOs.
-        """
-
-        def __init__(self, ready, ports):
-            self.ready, self.ports = ready, ports
-
-        def wait_for_value(self, value):
-            use_lock(self.ready, LockAction.AcquireGreaterEqual, value=value)
-            for port in self.ports:
-                port.reset()
-
-        def release_with_value(self, value):
-            pass
 
 
     dma = ProgramDma()
@@ -374,33 +300,7 @@ def build_shared_window(out, *, image="program.xclbin", key="program", keep_prj=
 
 
     def completion_tasks(completion):
-        """A 4-byte marker per core, after the entire worker including its tail.
-
-        Tile drains do not cover BDROP or the phase/pool loop's late RTP reads.
-        These markers share the drained output channels and use a separate core
-        lock. Awaiting their shim drains proves the worker no longer reads this
-        dispatch's parameters. Marker bytes have no numerical meaning.
-        """
-        tasks, drains = [], []
-        for column in range(cw.COLS):
-            memory, ml = array.memory[column], array.memory[column].locks
-            out = mc.frame("out")
-            row_bytes = out.frame.frame_bytes // cw.ROWS
-            for row, binding in enumerate(array.cores[column]):
-                done = completed[column, row]
-                tasks.append(dma.configure(binding.tile, D.MM2S, 0, [
-                    frame(binding.arena, 4, cc.frame("out").offset, DmaLocks(done, done, 1, 0))]))
-                tasks.append(dma.configure(memory.tile, D.S2MM, row, [
-                    frame(memory.arena, 4, out.offset + row * row_bytes,
-                          DmaLocks(ml[2 + 2 * row], ml[3 + 2 * row]))]))
-            tasks.append(dma.configure(memory.tile, D.MM2S, 1, [
-                frame(memory.arena, 4, out.offset + row * row_bytes,
-                      DmaLocks(ml[3 + 2 * row], ml[2 + 2 * row])) for row in range(cw.ROWS)]))
-            drain = dma.configure(array.shims[column], D.S2MM, 0,
-                                  [frame(completion, 8, COMPLETION_BASE + column * 8)], issue_token=True)
-            tasks.append(drain)
-            drains.append(drain)
-        return tasks, drains
+        return worker_completion(dma, array, cc, mc, completed, completion, COMPLETION_BASE, element_bytes=2)
 
 
     def shim_task(op, tensors):
@@ -447,53 +347,20 @@ def build_shared_window(out, *, image="program.xclbin", key="program", keep_prj=
             # the unused memory-tile output channel, not another core route.
             for column in cw.MERGE_COLS:
                 flow(array.memory[column].tile, WireBundle.DMA, 3, array.shims[column], WireBundle.DMA, 1)
-            kernels = declare_window_kernels(
-                cw.KERNEL_SRC,
-                {"a": np.ndarray[(WIN, K), np.dtype[bfloat16]], "b": np.ndarray[(K, cw.N // 8), np.dtype[v8bfp16ebs8]],
-                 "c": np.ndarray[(cw.M_CORE, cw.N), np.dtype[bfloat16]],
-                 "rtp": np.ndarray[(PARAMETERS,), np.dtype[np.int32]], "state": np.ndarray[STATE, np.dtype[np.int32]],
-                 "est": np.ndarray[SUMS, np.dtype[np.int32]], "geo": np.ndarray[GEO, np.dtype[np.int32]],
-                 "i32": np.int32},
-                {"DIM_M": cw.M_CORE, "DIM_K": K, "DIM_N": cw.NH, "include": cw.default_aie_kernels(), "WIN_R": WIN,
-                 "GROUP_OUT": cw.GROUP_OUT_ROWS, "RTP_CORE": cw.RTP_CORE, "RTP_PSTEP": cw.RTP_PSTEP,
-                 "RTP_PWIN": cw.RTP_PWIN, "RTP_SEG": cw.RTP_SEG, "RTP_EPID": cw.RTP_EPID, "RTP_NPASS": cw.RTP_NPASS,
-                 "RTP_PU": cw.RTP_PU, "RTP_PNW": cw.RTP_PNW, "RTP_PIT": cw.RTP_PIT, "RTP_QCH": cw.RTP_QCH},
-                schedule.kept, schedule.selection)
-            for kernel in kernels.values():
-                kernel.resolve()
-            core_fn = create_window_worker({
-                "EPI": cw.RTP_EPI, "MAT": cw.RTP_MAT, "MAT2": cw.RTP_MAT2, "MATR": cw.RTP_MATR,
-                "STAT": cw.RTP_STAT, "COEFB": cw.RTP_COEFB, "COEF": cw.RTP_COEF, "COUNTS": cw.RTP_COUNTS,
-                "NPRO": cw.RTP_NPRO, "NTAPS": cw.RTP_NTAPS, "TBASE": cw.RTP_TBASE, "NPASS": cw.RTP_NPASS,
-                "MODE": cw.RTP_MODE, "EPID": cw.RTP_EPID, "MSRC": cw.RTP_MSRC, "PRO": cw.RTP_PRO,
-                "MINNER": cw.RTP_MINNER, "BDROP": cw.RTP_BDROP, "PCH": cw.RTP_PCH, "PIT": cw.RTP_PIT,
-                "PNW": cw.RTP_PNW,
-            }, WIN, len(cw.TAPS), schedule.selection)
+            window = declare_window_stage(schedule.kept, schedule.selection)
+            kernels = window.kernels
             nonlocal completed
             completed = {}
-            base = core_plan.stack_bytes
             for column in range(cw.COLS):
                 for row, binding in enumerate(array.cores[column]):
-                    def persistent(shape, at, name):
-                        return buffer(binding.tile, np.ndarray[shape, np.dtype[np.int32]], name=f"{name}_{column}_{row}",
-                                      initial_value=np.zeros(shape, np.int32), address=base + at)
-                    state, geo, sums = persistent(STATE, STATE_AT, "state"), persistent(GEO, GEO_AT, "geo"), \
-                        persistent(SUMS, SUMS_AT, "sums")
-
-                    done = lock(binding.tile, lock_id=7, init=0)
-                    completed[column, row] = done
+                    bound = window.bind(binding, core_plan, column, row)
+                    completed[column, row] = bound.done
 
                     @core(binding.tile, stack_size=core_plan.stack_bytes)
                     def body():
-                        ie, iff, de, df, oe, of, ready = binding.locks
-                        xp = WindowPort(binding.arena, cc.frame("in"), iff, ie, binding.cursors, 0)
-                        bp = ArenaPort(binding.arena, cc.frame("second"), df, de, binding.cursors, 1)
-                        cp = TilePort(binding.arena, cc.frame("out"), oe, of, binding.cursors, 2)
-                        gate = DispatchGate(ready, (xp, bp))
                         for _ in range_(0xFFFFFFFF):
-                            core_fn(xp, bp, cp, *[kernels.get(symbol) for symbol in WORKER_KERNELS],
-                                    binding.parameters, state, sums, geo, gate)
-                            use_lock(done, LockAction.Release, value=1)
+                            bound.emit()
+                            use_lock(bound.done, LockAction.Release, value=1)
 
             @runtime_sequence(schedule.X_ty, schedule.B_ty, schedule.C_ty, schedule.Xe_ty, S_TYPE)
             def sequence(x, b, c, xe, s):
