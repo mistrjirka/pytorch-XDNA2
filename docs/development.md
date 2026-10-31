@@ -406,8 +406,14 @@ TODO: diagnose intermittent `style_net` loss drift when it runs after the other
 four zoo models in one process. It reproduces with both previous and current
 byte-identical image payloads, but not in four isolated old/new runs. Two full
 current-cache repeats match all baseline losses and numerical bindings exactly.
-Keep the exact comparator. Revisit the multi-model replay/lifetime path before
-changing native program selection. This is not a performance result.
+Keep the exact comparator. A post-flush state diagnostic also reproduced drift
+in an isolated run. In that comparison all parameter/gradient/moment hashes
+match after step 1, but gradients first differ after step 2, starting at
+`upconv1.conv.weight` in reverse network order. Its BatchNorm parameter gradients
+and the later decoder's gradients match. The extra reads perturb buffer use,
+so this localizes the observed region without establishing a cause. Revisit
+replay, lifetime and coherency before changing native program selection.
+This is not a performance result.
 
 ### Native program candidate selection
 
@@ -477,6 +483,24 @@ compiler failures remain errors, not partition boundaries. The generic builder
 re-links at the measured stack before recording code overflow, because changing
 placement can change code size. An initial storage proposal alone is not cached
 as a verified conflict.
+
+A final-stack re-link can fail before it produces an ELF when kernel globals
+exceed data memory. The generic builder recognizes only explicit pinned-linker
+`.data`/`.bss` overflow diagnostics after a complete 32-core measured probe.
+A failed link can cancel the remaining cores, so a subset of final scripts is
+sufficient. Every attempted core must have the actual 64-KiB region end, the
+measured stack reservation and its core object. The conflict records script/object hashes and the diagnostic.
+Parallel linker output does not identify a core, so the smallest reported
+excess is an explicit proven lower bound, not an invented exact maximum.
+Missing inputs, foreign capacities and unrelated errors remain build errors.
+
+Actual observed zoo requests exercise this feedback. The autoencoder's selected
+window/copy/dW union verifies. The full state-containing unions require at least
+65920 or 65984 B of core data memory, past 65536 B. Their cached outcomes make
+the chooser request smaller compositions instead of publishing a guessed cut.
+Generic mixed-engine numerics and all 20 managed build checks pass. The last
+current-native broad regression remains valid and was not repeated for this
+generic-only failure-handling change.
 
 A rejected composition writes `program.conflict.json` under the same image lock.
 It includes source/toolchain identity, engine request, initial storage proposal

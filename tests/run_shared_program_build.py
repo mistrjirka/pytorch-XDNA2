@@ -160,6 +160,48 @@ class GenericPublicationTest(unittest.TestCase):
             self.assertEqual(failure["conflict"]["evidence"]["measured_stack"], 128)
             self.assertFalse((out / "program.xclbin").exists())
 
+    def test_final_data_link_failure_is_cached_but_probe_failure_is_not(self):
+        diagnostic = "ld.lld: error: section '.bss' will not fit in region 'data': overflowed by 32 bytes"
+
+        def fail(module, **options):
+            work = Path(options["work_dir"])
+            if ".stack64." in work.name:
+                return compile_fixture(module, **options)
+            for column in range(8):
+                for row in range(2, 6):
+                    (work / f"main_core_{column}_{row}.ld.script").write_text(
+                        "MEMORY { data (!RX) : ORIGIN = 0x7FFF0, LENGTH = 0x10 }\n"
+                        "SECTIONS { .data : { *(.data*) } > data\n. = 0x70000;\n"
+                        "_sp_start_value_DM_stack = .;\n. += 0x80;\n.bss : { *(.bss*) } > data\n}\n")
+                    (work / f"main_core_{column}_{row}.o").write_bytes(b"core fixture")
+            raise RuntimeError(diagnostic)
+
+        def facts(*args):
+            observed = observations(*args)
+            return replace(observed, cores=tuple(replace(observed.cores[0], column=c, row=r)
+                                                 for c in range(8) for r in range(2, 6)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=fail) as lower, \
+                    patch("program_resources.collect_resource_facts", side_effect=facts), self.assertRaises(ResourceOverflow):
+                self.build(out)
+            self.assertEqual(lower.call_count, 2)
+            failure = json.loads((out / "program.conflict.json").read_text())
+            self.assertEqual(failure["conflict"]["required"], 65568)
+            self.assertEqual(failure["conflict"]["evidence"]["stack_budget"], 128)
+            self.assertFalse((out / "program.xclbin").exists())
+            self.assertFalse((out / "stage.bin").exists())
+            with patch("aie.utils.compile.utils.compile_mlir_module") as lower, self.assertRaises(ResourceOverflow):
+                self.build(out)
+            lower.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=RuntimeError(diagnostic)), \
+                    self.assertRaisesRegex(RuntimeError, "overflowed by 32"):
+                self.build(out)
+            self.assertFalse((out / "program.conflict.json").exists())
+
     def test_unrelated_compile_failure_is_not_a_resource_conflict(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)

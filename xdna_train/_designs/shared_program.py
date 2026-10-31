@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass, replace
 from enum import Enum
 import hashlib
 import json
+import re
 from typing import Callable
 
 from stage_storage import StageStorage, StorageOverflow, StoragePlan, plan_stage_storage, require_integer
@@ -168,6 +169,67 @@ def program_source_identity():
     return digest.hexdigest()[:16]
 
 
+def verified_link_data_overflow(project, error, measured, budget):
+    """Recognize a final-stack link failure, not an estimated storage limit."""
+    from pathlib import Path
+    from program_resources import data_placement
+    from stage_storage import align_up
+
+    if measured is None or budget != align_up(measured.required_stack, 64) or budget <= 64:
+        return None
+    diagnostic = re.compile(r"ld\.lld: error: section '(\.data|\.bss)' will not fit in region 'data': overflowed by ([1-9][0-9]*) bytes")
+    overflows = [int(match[2]) for match in diagnostic.finditer(str(error))]
+    if not overflows:
+        return None
+    # Parallel clang/aiecc wrappers write these phrases in separate pieces.
+    # Recognize their vocabulary, not a fabricated complete line. Any other
+    # diagnostic text stays an ordinary build error.
+    remaining = diagnostic.sub("", str(error))
+    for phrase in ("[aiecc] Compilation failed with exit code 1:",
+                   "ld.lld command failed with exit code 1 (use -v to see invocation)",
+                   "Error: Command failed with exit code ", "Error linking ELF file", "Compilation failed", "clang", "error:"):
+        remaining = remaining.replace(phrase, "")
+    if re.fullmatch(r"[\s:1]*", remaining) is None:
+        return None
+    project = Path(project)
+    expected = {(column, row) for column in range(8) for row in range(2, 6)}
+    if len(measured.cores) != 32 or {(c.column, c.row) for c in measured.cores} != expected:
+        return None
+    scripts = {p.name for p in project.glob("main_core_*_*.ld.script")}
+    if not scripts or not scripts <= {f"main_core_{c}_{r}.ld.script" for c, r in expected}:
+        return None
+    # A rejected core is enough to prove a conflict. aiecc can cancel the
+    # remaining cores before it emits their final scripts. The measured probe
+    # must still cover the complete array, and every attempted final core must
+    # have a matching object and the actual own-memory region below.
+    hashes = {}
+    try:
+        for name in sorted(scripts):
+            path = project / name
+            script = path.read_text()
+            region = re.findall(r"\bdata\s*\(!RX\)\s*:\s*ORIGIN\s*=\s*(0x[0-9a-fA-F]+|[0-9]+),\s*LENGTH\s*=\s*(0x[0-9a-fA-F]+|[0-9]+)", script)
+            if len(region) != 1:
+                return None
+            origin, length = (int(v, 0) for v in region[0])
+            placement = data_placement(script, ())
+            if (origin < 0x70000 or length <= 0 or origin + length != 0x80000 or
+                    placement.regions["stack"] != [0, budget] or placement.end > origin - 0x70000 or
+                    not re.search(r"\.bss\s*:\s*\{[^}]*\}\s*>\s*data", script) or
+                    not path.with_suffix("").with_suffix(".o").is_file()):
+                return None
+            hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        objects = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in project.glob("*.o")}
+    except (OSError, ValueError, KeyError):
+        return None
+    # Parallel linker diagnostics do not identify a core. The smallest
+    # reported overflow is a proven lower bound for at least one core, and
+    # every final script above ends its data region at the actual 64-KiB limit.
+    return ResourceConflict("core_data", 65536 + min(overflows), 65536,
+                            {"measured_stack": measured.required_stack, "probe_link_inputs_sha256": measured.link_inputs_sha256,
+                             "readelf_version": measured.readelf_version, "linker_scripts_sha256": hashes,
+                             "link_objects_sha256": objects, "required_is_lower_bound": True, "linker_error": str(error)})
+
+
 def build_program_stream(out, engines, argument_types, emit_sequence, key, *, keep_prj=False, contract=None):
     """Link, observe, rebudget and verify an image before publishing any stream.
 
@@ -270,6 +332,9 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
                         # Use those ELFs only to report a verified resource failure,
                         # never to hide an unrelated compiler error.
                         compile_error = error
+                        conflict = verified_link_data_overflow(work, error, measured, budget)
+                        if conflict is not None:
+                            raise ResourceOverflow(conflict, f"linked data needs at least {conflict.required} > {conflict.capacity} B") from error
                         if not list(work.glob("main_core_*_*.elf")):
                             raise
                     facts = collect_resource_facts(work, Path(config.peano_install_dir()) / "bin/llvm-readelf")
