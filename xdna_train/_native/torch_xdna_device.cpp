@@ -2654,6 +2654,8 @@ struct ReplayArena {
   };
   std::vector<Instr> instr;
   size_t next_instr = 0;
+  // Flushes running on it (any thread): the instruction evictor skips it.
+  std::atomic<int> active{0};
 
   void clear() {
     for (auto& in : instr) in.free();
@@ -4327,9 +4329,40 @@ struct ChainProgram {
   // the async dW helper thread (run_dw_batch).
   std::mutex mutex;
   std::map<std::string, std::vector<uint32_t>> words;
-  std::vector<InstrPiece> instr;  // the last submission's dispatches (not replayed)
+  std::vector<InstrPiece> instr;  // the last submission's dispatches (outside a replay arena)
   bool xclbin_requested = false;
 };
+
+// The program this thread is submitting (submit holds its mutex while it
+// allocates the stream; locking it again would be undefined).
+thread_local ChainProgram* g_submitting = nullptr;
+
+// Every ChainProgram (process lifetime): under instruction-memory pressure
+// the kept stream of one not submitting now is freed (re-uploaded on its next
+// submission).
+void register_chain_program(ChainProgram* prog) {
+  static std::mutex mutex;
+  static auto* programs = new std::vector<ChainProgram*>();
+  static const bool evictor = [] {
+    instr_evictors().push_back([] {
+      std::lock_guard<std::mutex> lock(mutex);
+      for (auto* p : *programs) {
+        if (p == g_submitting) continue;
+        std::unique_lock<std::mutex> busy(p->mutex, std::try_to_lock);
+        if (!busy || p->instr.empty()) continue;
+        for (auto& pc : p->instr)
+          if (pc.bo) shim_bo_free(pc.bo);
+        p->instr.clear();
+        return true;
+      }
+      return false;
+    });
+    return true;
+  }();
+  (void)evictor;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (std::find(programs->begin(), programs->end(), prog) == programs->end()) programs->push_back(prog);
+}
 
 // Stream joining and submission (defined with the chain executor; every
 // engine family's submissions go through submit()).
@@ -4343,7 +4376,7 @@ void patch_targets(std::vector<uint32_t>& w, const Targets& t, ShimBo* base);
 void join(std::vector<uint32_t>& out, const std::vector<uint32_t>& s);
 using StreamList = std::vector<std::pair<std::string, std::string>>;  // key, build args
 void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets, ShimBo* base,
-            const char* phase, bool keep = true);
+            const char* phase);
 }  // namespace chain_exec
 
 struct XdnaConv3x3wDwRuntime {
@@ -4707,6 +4740,7 @@ ChainProgram& weight_update_program(ShimKernel* kernel) {
   static std::mutex mutex;  // main thread and the async dW helper
   std::lock_guard<std::mutex> lock(mutex);
   auto& prog = (*programs)[kernel];
+  register_chain_program(&prog);
   prog.name = "weight_update";
   prog.kernel = kernel;
   return prog;
@@ -4835,8 +4869,7 @@ void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
   std::exception_ptr failure;
   try {
     add_dw_batch(b, prog, stream, targets);
-    // Not kept: see the weight-update submission's comment (instruction pool).
-    if (!stream.empty()) chain_exec::submit(prog, stream, targets, b.c->bo, "npu_conv3x3w.dw.run", false);
+    if (!stream.empty()) chain_exec::submit(prog, stream, targets, b.c->bo, "npu_conv3x3w.dw.run");
   } catch (...) {
     failure = std::current_exception();
   }
@@ -5366,13 +5399,8 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
         stream.emplace_back(name, "");
         targets.push_back({{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}});
       }
-      // Not kept: with the chains' replayed streams the instruction pool
-      // cannot hold it too (resnet18: keeping it made every chain stream
-      // re-upload each step).  TODO(B5): count instruction memory in the
-      // partition; replay it once the pool's budget is known.
       if (!stream.empty())
-        chain_exec::submit(*wu, stream, targets, runs.empty() ? host_dws.c->bo : runs[0].first->s->bo, "npu_adam.run",
-                           false);
+        chain_exec::submit(*wu, stream, targets, runs.empty() ? host_dws.c->bo : runs[0].first->s->bo, "npu_adam.run");
     }
   } catch (...) {
     failure = std::current_exception();
@@ -10349,18 +10377,23 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   };
   constexpr size_t kReplayPlans = 64, kReplayArenas = 4;
   static auto* replays = new std::unordered_map<std::string, ReplayEntry>();  // process lifetime
+  // Guards replays: the evictor also runs on the async dW helper thread.
+  static std::mutex replays_mutex;
   static uint64_t clock = 0;
   // Under instruction-memory pressure: the streams of the least recently used
-  // other graph's arena (its buffers stay; its submissions re-upload).  Not
-  // this flush's: freeing them makes every step re-upload all of them.
+  // arena no flush is running on (its buffers stay; its submissions
+  // re-upload).  Not a running one's: it may be dispatching from them, and
+  // freeing this flush's makes every step re-upload all of them.
   static const bool evictor = [] {
     instr_evictors().push_back([] {
+      std::unique_lock<std::mutex> lock(replays_mutex, std::try_to_lock);
+      if (!lock) return false;
       auto has = [](const ReplayArena& a) {
         return std::any_of(a.instr.begin(), a.instr.end(), [](const auto& in) { return in.uploaded(); });
       };
       ReplayEntry* lru = nullptr;
       for (auto& [key, e] : *replays) {
-        if (!e.arena || e.arena.get() == g_replay) continue;
+        if (!e.arena || e.arena->active.load() > 0) continue;
         if (has(*e.arena) && (!lru || e.last < lru->last)) lru = &e;
       }
       if (!lru) return false;
@@ -10374,16 +10407,19 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   bool has_plan = false, plan_wu = false;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");
+    std::lock_guard<std::mutex> replays_lock(replays_mutex);
     has_plan = chain_exec_enabled();
     const auto g = step_plan::graph_of(order);
     auto key = step_plan::structure_key(g);
     auto it = replays->find(key);
     if (it == replays->end()) {
-      if (replays->size() >= kReplayPlans) {  // the least recently used one out
-        auto lru = replays->begin();
+      if (replays->size() >= kReplayPlans) {  // the least recently used one out (not one an outer flush runs on)
+        auto lru = replays->end();
         for (auto j = replays->begin(); j != replays->end(); ++j)
-          if (j->second.last < lru->second.last) lru = j;
-        replays->erase(lru);
+          if ((!j->second.arena || j->second.arena->active.load() == 0) &&
+              (lru == replays->end() || j->second.last < lru->second.last))
+            lru = j;
+        if (lru != replays->end()) replays->erase(lru);
       }
       it = replays->emplace(std::move(key), ReplayEntry{step_plan::plan_step(g), nullptr, 0, 0}).first;
     }
@@ -10400,9 +10436,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
         for (auto j = replays->begin(); j != replays->end(); ++j) {
           if (!j->second.arena) continue;
           ++n;
+          if (j->second.arena->active.load() > 0) continue;  // an outer flush runs on it
           if (lru == replays->end() || j->second.last < lru->second.last) lru = j;
         }
-        if (n >= kReplayArenas) lru->second.arena.reset();
+        if (n >= kReplayArenas && lru != replays->end()) lru->second.arena.reset();
         entry.arena = std::make_unique<ReplayArena>();
       }
       arena = entry.arena.get();
@@ -10433,11 +10470,18 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // its own; the outer one's resumes after it).
   struct Arena {
     ReplayArena* was = g_replay;
-    explicit Arena(ReplayArena* a) {
-      if (a) a->next = a->next_instr = 0;
+    ReplayArena* mine;
+    explicit Arena(ReplayArena* a) : mine(a) {
+      if (a) {
+        a->next = a->next_instr = 0;
+        ++a->active;
+      }
       g_replay = a;
     }
-    ~Arena() { g_replay = was; }
+    ~Arena() {
+      if (mine) --mine->active;
+      g_replay = was;
+    }
   } arena_scope(arena);
   // A flush inside a chain's preparation (a read of a pending input the
   // planner missed) runs its nodes per op, never a chain again.

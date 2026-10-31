@@ -159,6 +159,7 @@ XdnaLazySegment act_segment(float slope) {
 ChainProgram* ready_program(R* rt, const std::string& program, StreamList& stream, const char** why) {
   static auto* programs = new std::map<std::string, ChainProgram>();  // process lifetime
   auto& prog = (*programs)[program];
+  register_chain_program(&prog);
   prog.name = program;
   bool ready = true;
   for (auto& [key, args] : stream) {
@@ -243,11 +244,17 @@ void log_submission(const ChainProgram& prog, const StreamList& stream, const st
 }
 
 // Patches and joins the stages' streams (stream[k], targets[k]; empty key:
-// no stream) and runs them as one submission.  !keep: its uploaded stream is
-// freed after the run (never replayed).
+// no stream) and runs them as one submission.  Its uploaded stream stays
+// (replayed while keys and targets repeat) until instruction-memory pressure
+// evicts it (alloc_instr_bo).
 void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets, ShimBo* base,
-            const char* phase, bool keep) {
+            const char* phase) {
   std::lock_guard<std::mutex> program_lock(prog.mutex);
+  struct Submitting {
+    ChainProgram* was = g_submitting;
+    explicit Submitting(ChainProgram* p) { g_submitting = p; }
+    ~Submitting() { g_submitting = was; }
+  } submitting(&prog);
   log_submission(prog, stream, targets, base, phase);
   // Replay: the same keys and target addresses as this submission had last
   // time => its uploaded stream as it is (no join, patch or upload).
@@ -316,11 +323,6 @@ void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targ
     run.r = shim_run_kernel_start(prog.kernel, 3, pc.bo, pc.words, data, 5);
     TORCH_CHECK(run.r, prog.name, " dispatch failed: ", shim_last_error());
     run.wait();
-  }
-  if (!keep) {
-    for (auto& pc : pieces)
-      if (pc.bo) shim_bo_free(pc.bo);
-    pieces.clear();
   }
 }
 
