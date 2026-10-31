@@ -28,7 +28,7 @@ def observations(project, readelf, code=32):
     budget = int(Path(project).name.split(".stack")[1].split(".")[0])
     core = CoreResources(0, 2, code, code, "fixture", (), (), StackUse(budget, 128, ("main",), {"main": 128}),
                          DataPlacement({"stack": [0, budget]}, budget + 128))
-    return ResourceFacts((core,), "fixture", "fixture")
+    return ResourceFacts(tuple(replace(core, column=c, row=r) for c in range(8) for r in range(2, 6)), "fixture", "fixture")
 
 
 def compile_fixture(module, *, insts_path, xclbin_path=None, **kwargs):

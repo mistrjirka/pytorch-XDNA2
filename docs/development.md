@@ -475,6 +475,35 @@ resources remain exact. Full regression and quick_check pass. The separate
 five-model exact-loss check still reports the recorded `style_net` drift. All
 five models retain exact numerical submission bindings.
 
+### Native cold-result transport
+
+`program_outcome.py` owns source/request-bound resource validation for both the
+planner and compiler entry point. The catalogue compiler publishes
+`program.outcome` only after checking a ready image or a persisted verified
+conflict. Missing and half-published images have no ready transport. Concurrent
+warm lowerings use owned temporary files and atomic replacement.
+
+The versioned little-endian transport is bounded to 16 KiB. It includes source
+and request identities, the exact canonical request bytes, and either the final
+static identity plus all 32 code/data/stack observations or a typed resource
+overflow. `program_outcome.h` checks lengths, identities, capacities, unique core
+coordinates and agreement with image publication. Unknown versions, truncated
+or trailing bytes and malformed results fail rather than create a program cut.
+The image path comes from its cache directory, never from transport data.
+
+This lets the native loader read checked compiler facts without adding a JSON
+library or invoking Python under graph/runtime locks. The pybind reader tests
+the same pure decoder that native graph loading will use. Cold job coordination,
+active whole-step selection and the generic executor/scheduler replacements
+remain open. The fixed-profile compatibility path is not the final architecture.
+
+Verification covers real ready images, code overflows and measured final-link
+data overflows through the native loader. The cross-language tests reject
+foreign requests, malformed lengths, duplicate cores, invented capacities and
+inconsistent publication. All 20 managed build checks, mixed-engine numerics,
+full regression, six-step ResNet18 and quick_check pass. The intermittent
+StyleNet drift remains a separate open issue.
+
 ### Verified composition failures
 
 `program_resources.ResourceOverflow` carries a typed resource conflict with the

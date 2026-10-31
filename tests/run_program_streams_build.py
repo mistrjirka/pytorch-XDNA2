@@ -33,6 +33,7 @@ class CatalogueStreamTest(unittest.TestCase):
             self.assertEqual(out.name, self.request.identity)
             report = json.loads((out / "program.resources.json").read_text())
             self.assertEqual(report["stream_contract"], self.request.stream_contract)
+            self.assertEqual((out / "program.outcome").read_bytes()[:8], b"XDNAOUT1")
             for _, key, _ in results:
                 self.assertEqual((out / (key + ".bin")).read_bytes(), b"complete stream")
 

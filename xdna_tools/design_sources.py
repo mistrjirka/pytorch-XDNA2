@@ -32,7 +32,7 @@ _PROGRAM_SOURCES = {
 # The generic image can contain any registered engine. Source identity and
 # stream ABI include the complete adapter/compiler dependency set.
 _PROGRAM_SOURCES["shared_program"] = tuple(dict.fromkeys((
-    "shared_engines.py", "program_catalogue.py", "program_streams.py", "window_shared.py", *_PROGRAM_SOURCES["window_shared"],
+    "shared_engines.py", "program_catalogue.py", "program_streams.py", "program_outcome.py", "window_shared.py", *_PROGRAM_SOURCES["window_shared"],
     "weight_update.py", *_PROGRAM_SOURCES["weight_update"])))
 
 

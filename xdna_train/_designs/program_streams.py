@@ -12,6 +12,8 @@ import numpy as np
 
 from program_catalogue import IMAGE_ENGINES, STREAM_ABI, ProgramRequest, WindowRequest
 from shared_program import build_program_stream, program_source_identity
+from program_outcome import export_program_outcome
+from program_resources import ResourceOverflow
 
 
 def bind_stream_options(function, options, *, exclude=()):
@@ -110,9 +112,15 @@ def build_catalogue_stream(root, request, family, options, *, keep_prj=False):
         engines.append(adapter(variant.selection) if isinstance(variant, WindowRequest) else adapter())
     # A request has one measured layout, shared by all of its streams. Other
     # requests or compilers cannot overwrite this image or reuse its blobs.
-    directory = Path(root) / program_source_identity() / request.identity
-    placement = build_program_stream(directory, engines, stream.argument_types, stream.emit, stream.key,
-                                     keep_prj=keep_prj, contract=request.stream_contract)
+    source = program_source_identity()
+    directory = Path(root) / source / request.identity
+    try:
+        placement = build_program_stream(directory, engines, stream.argument_types, stream.emit, stream.key,
+                                         keep_prj=keep_prj, contract=request.stream_contract)
+    except ResourceOverflow:
+        export_program_outcome(root, source, request.to_dict())
+        raise
+    export_program_outcome(root, source, request.to_dict())
     return directory, stream.key, placement
 
 

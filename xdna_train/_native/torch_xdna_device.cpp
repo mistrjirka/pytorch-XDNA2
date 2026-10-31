@@ -55,6 +55,7 @@
 #include "instruction_cache.h"
 #include "program_partition.h"
 #include "program_stream.h"
+#include "program_outcome.h"
 
 #include <algorithm>
 #include <atomic>
@@ -12378,6 +12379,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     program_stream::catalogue() = std::move(streams);
   }, "The step planner's engine catalogue (xdna_train.planner_catalogue)");
 #include "program_partition_bindings.inc"
+#include "program_outcome_bindings.inc"
   m.def("set_program_resources", [](const std::map<std::string, std::map<std::string, int64_t>>& programs) {
     auto& r = step_plan::program_resources();
     r.clear();
