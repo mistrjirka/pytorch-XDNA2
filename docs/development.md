@@ -352,6 +352,63 @@ The runner alternates these generated sequences with the separately joined,
 checked cached window stream. This checks descriptor reuse and stream ABI
 compatibility without a host tensor conversion.
 
+### Generic shared program construction
+
+`shared_program.place_program()` proposes storage from `ImageEngine` adapters.
+`emit_program()` owns the array, dispatch loop and completion locks. The adapters
+in `shared_engines.py` bind the existing window, dW and optimizer/pack computations.
+Only requested adapters declare numerical kernels. Engine selection uses one
+int32 one-hot RTP word. Decode it with explicit integer shifts and masks: the
+pinned scalar wrapper does not implement Python shifts, and an i1-to-index
+conversion can turn true into a negative loop count.
+
+`build_program_stream()` first links a non-executable small-stack probe. It
+observes the linked call stack, re-links with that reservation and verifies
+code, data placement and stack before publishing the image or stream. An old
+oversized reservation is not proof that engines cannot share memory.
+`program_resources.collect_resource_facts()` returns observations without
+claiming verification. `verify_resource_facts()` creates the verified report.
+Unknown call stacks still fail rather than count as zero.
+
+Every generic report stores source/toolchain identity and the final static ABI
+identity. The latter includes engine variants, dispatch order, frame placement
+and stack budget. Cached streams must match both. Different placements need
+separate directories and regenerated streams, not reused compatibility blobs.
+The builder uses hidden temporary artifacts and publishes streams last.
+Each invocation owns its compiler workspace and temporary stream. Same-key
+lowerings may overlap after bootstrap without replacing each other's partial
+files. Failed jobs retain their own ELFs for diagnostics, never as inputs to
+a later compile.
+
+Selected window variants without statistics or backward epilogues can reserve
+only the sum header. Compatibility keeps the full sum block and its existing
+addresses. This saved 1 KiB in the three-engine compile probe: selected conv,
+dW and Adam/packing link at 12768 B code, 64704 B data end and 2944 B measured
+and reserved stack. Base window plus dW links at 13312 B code, 63872 B data end
+and 1024 B stack. These are placement results, not training performance results.
+
+`tests/build_shared_program_hw.py` builds through this constructor. Its paired
+`tests/run_shared_program_hw.py` reuses the independent changed-order window/dW
+check, then checks a joined window -> canonical G -> Adam/pack submission.
+The source rows, gradient and optimizer state do not cross the host between
+stages. `tests/build_shared_image_hw.py` builds dW-only, optimizer-only and
+combined images to check that unrequested computations are absent.
+`tests/run_shared_program_build.py` checks stack rebudgeting, rejected-resource
+publication, failed stream replacement and static-ABI rejection without hardware.
+The generic constructor is not yet the native partition or cold-cache default.
+
+The three-engine hardware check passes three changed-input/scalar steps with
+persistent optimizer state: gradient relative RMS 0.00547-0.00565, P/M/V within
+one bf16 ulp and both packs byte-exact. Full regression and quick_check pass.
+All existing cached streams and linked core resources remain exact.
+
+TODO: diagnose intermittent `style_net` loss drift when it runs after the other
+four zoo models in one process. It reproduces with both previous and current
+byte-identical image payloads, but not in four isolated old/new runs. Two full
+current-cache repeats match all baseline losses and numerical bindings exactly.
+Keep the exact comparator. Revisit the multi-model replay/lifetime path before
+changing native program selection. This is not a performance result.
+
 The production conv builder still uses its static FIFO profile, so the partition
 still reports a data-path boundary against the shared weight-update profile.
 Memory feasibility must use the composed image's measured stack and data

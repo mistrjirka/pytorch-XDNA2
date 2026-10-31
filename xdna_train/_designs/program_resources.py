@@ -61,7 +61,7 @@ _CALL = re.compile(r"\bjl\s+(#0x[0-9a-f]+|\S+)")
 _JUMP = re.compile(r"\bj\s+#(0x[0-9a-f]+)")
 
 
-def stack_use(disassembly, reserved):
+def observe_stack(disassembly, reserved):
     """Worst-case stack depth over the call graph from `__start`.
 
     Raises on what static analysis cannot bound: an indirect call, recursion,
@@ -132,9 +132,15 @@ def stack_use(disassembly, reserved):
 
     entry = "__start" if "__start" in frames else starts[0][1]
     worst, chain = deepest(entry, ())
-    if worst > reserved:
-        raise ValueError(f"worst-case stack {worst} B exceeds the {reserved} B reservation: " + " -> ".join(chain))
     return StackUse(reserved, worst, chain, {f: s for f, s in frames.items() if s})
+
+
+def stack_use(disassembly, reserved):
+    use = observe_stack(disassembly, reserved)
+    if use.worst_case > reserved:
+        raise ValueError(f"worst-case stack {use.worst_case} B exceeds the {reserved} B reservation: "
+                         + " -> ".join(use.deepest_path))
+    return use
 
 
 def data_placement(script, data_sections):
@@ -199,7 +205,7 @@ def parse_allocated_sections(report):
         raise ValueError("unrecognised llvm-readelf section report") from error
 
 
-def collect_code_resources(project, readelf, code_limit=16384, objdump=None):
+def collect_resource_facts(project, readelf, objdump=None):
     project = Path(project)
     elfs = sorted(project.glob("main_core_*_*.elf"))
     if not elfs:
@@ -232,22 +238,50 @@ def collect_code_resources(project, readelf, code_limit=16384, objdump=None):
         objdump = objdump or Path(readelf).with_name("llvm-objdump")
         listing = subprocess.run([str(objdump), "-d", "--no-show-raw-insn", str(elf)], check=True,
                                  capture_output=True, text=True, timeout=60).stdout
-        stack = stack_use(listing, data.regions["stack"][1])
+        stack = observe_stack(listing, data.regions["stack"][1])
         cores.append(CoreResources(int(tile[1]), int(tile[2]), sum(s.size for s in code),
                                    max(s.address + s.size for s in code), hashlib.sha256(elf.read_bytes()).hexdigest(),
                                    sections, symbols, stack, data))
+    inputs = hashlib.sha256()
+    for source in sorted([project / "aie.mlir", *project.glob("*.cc"), *project.glob("*.o")]):
+        inputs.update(source.name.encode() + b"\0" + source.read_bytes())
+    version = subprocess.run([str(readelf), "--version"], check=True, capture_output=True, text=True, timeout=10)
+    return ResourceFacts(tuple(cores), inputs.hexdigest(), version.stdout.strip())
+
+
+@dataclass(frozen=True)
+class ResourceFacts:
+    cores: tuple[CoreResources, ...]
+    link_inputs_sha256: str
+    readelf_version: str
+
+    @property
+    def required_stack(self):
+        return max(core.stack.worst_case for core in self.cores)
+
+
+def verify_resource_facts(facts, code_limit=16384):
+    # Observations can propose a new stack budget, but are never a verified
+    # report until the actual linked image fits all three memory limits.
+    cores = facts.cores
     # Gaps and section placement matter too: summing .text alone can undercount
     # code memory when the linker introduces another executable section.
     overflow = [f"({c.column},{c.row}): {c.code_end}" for c in cores if c.code_end > code_limit]
     if overflow:
         raise ValueError(f"linked code exceeds {code_limit} bytes: " + ", ".join(overflow))
-    inputs = hashlib.sha256()
-    for source in sorted([project / "aie.mlir", *project.glob("*.cc"), *project.glob("*.o")]):
-        inputs.update(source.name.encode() + b"\0" + source.read_bytes())
-    version = subprocess.run([str(readelf), "--version"], check=True, capture_output=True, text=True, timeout=10)
+    for core in cores:
+        use = core.stack
+        if use.worst_case > use.reserved:
+            raise ValueError(f"worst-case stack {use.worst_case} B exceeds the {use.reserved} B reservation: "
+                             + " -> ".join(use.deepest_path))
     return {"schema": 2, "target": "npu2", "code_limit": code_limit, "code_verified": True,
-            "stack_verified": True, "data_placement_verified": True, "data_path_verified": False, "link_inputs_sha256": inputs.hexdigest(), "readelf_version": version.stdout.strip(),
+            "stack_verified": True, "data_placement_verified": True, "data_path_verified": False,
+            "link_inputs_sha256": facts.link_inputs_sha256, "readelf_version": facts.readelf_version,
             "cores": [asdict(core) for core in cores]}
+
+
+def collect_code_resources(project, readelf, code_limit=16384, objdump=None):
+    return verify_resource_facts(collect_resource_facts(project, readelf, objdump), code_limit)
 
 
 def write_code_resources(project, destination, program, selection=None):

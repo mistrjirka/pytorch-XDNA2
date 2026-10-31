@@ -129,7 +129,7 @@ def emit_image():
 
 
 def dw_sequence(array, dma, x, d, cc, *, groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs, d_rs, s2, g_state,
-                x_elems, d_elems, c_elems):
+                x_elems, d_elems, c_elems, core_layout=None, memory_layout=None):
     from aie.dialects.aie import DMAChannelDir as D
 
     steps = groups * SPG
@@ -138,7 +138,8 @@ def dw_sequence(array, dma, x, d, cc, *, groups, wp, chunks, cochunks, ci_pass, 
     start_dispatch(array, lambda column, row: (int(column < DW_COLS), steps, 0, 0, 0, 0))
     # A dW pass can read thousands of steps: its input side runs as standing rings
     # (two slots: a ring pass is two steps), one queue entry per group.
-    cd, md = CORE_PLAN.stage("dw"), MEMORY_PLAN.stage("dw")
+    cd = core_layout if core_layout is not None else CORE_PLAN.stage("dw")
+    md = memory_layout if memory_layout is not None else MEMORY_PLAN.stage("dw")
     rings, upstream = [], []
     for column in range(DW_COLS):
         rings += _dw_rings(dma, array, column, cd, md)
@@ -236,7 +237,7 @@ def _dw_rings(dma, array, column, cd, md):
 
 
 def adam_sequence(array, dma, s, p, o, f, d, *, chunks, cin, cout, f_obs, d_obs, d_slot, f_s2, d_s2,
-                  s_elems, p_elems, scratch):
+                  s_elems, p_elems, scratch, core_layout=None, memory_layout=None):
     from aie.dialects.aie import DMAChannelDir as D
 
     rounds = chunks // CORES
@@ -245,7 +246,8 @@ def adam_sequence(array, dma, s, p, o, f, d, *, chunks, cin, cout, f_obs, d_obs,
     col_steps = {kind: [sum(2 * g["nt"] for g in groups[kind][c]) for c in range(8)] for kind in groups}
     output_depth(array, 2)
     start_dispatch(array, lambda column, row: (0, 0, 1, rounds, col_steps["fwd"][column], col_steps["dx"][column]))
-    cs, ms = CORE_PLAN.stage("state"), MEMORY_PLAN.stage("state")
+    cs = core_layout if core_layout is not None else CORE_PLAN.stage("state")
+    ms = memory_layout if memory_layout is not None else MEMORY_PLAN.stage("state")
 
     # Adam: each core's first object is the step's scalars, then its rounds.
     upstream, sources, drains = [], [], []

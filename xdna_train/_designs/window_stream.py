@@ -144,7 +144,7 @@ def create_window_stream(*, placement=None, **stream):
     planned_bounds = group_frame_bounds(schedule.ops, units)
     dummy_objects = dict(schedule.params[0])[cw.RTP_BDROP]
 
-    def emit(array, dma, completed, buffers):
+    def emit(array, dma, completed, buffers, *, complete=None):
 
         class ChannelRing:
             """Standing descriptors of one channel, driven by FIFO frame counts.
@@ -417,9 +417,14 @@ def create_window_stream(*, placement=None, **stream):
                 dma.start(task)
                 groups[op.group].append(task)
         assert not groups, "every task group finishes"
-        markers, drains = completion_tasks(buffers.s.data)
-        dma.start(*markers)
-        dma.retire_drained(markers + stage_tasks, drains)
+        if complete is None:
+            markers, drains = completion_tasks(buffers.s.data)
+            dma.start(*markers)
+            dma.retire_drained(markers + stage_tasks, drains)
+        else:
+            # The program owns the barrier and must cover the worker's entire
+            # tail before it retires these standing descriptors.
+            complete(stage_tasks)
 
     return WindowStream(stream, schedule, placement, (windows, tiles, objects, copies),
                         (schedule.X_ty, schedule.B_ty, schedule.C_ty, schedule.Xe_ty, S_TYPE), completion_binding, emit)

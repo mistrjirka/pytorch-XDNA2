@@ -11,7 +11,7 @@ DESIGNS = Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"
 
 class DesignSourcesTest(unittest.TestCase):
     def test_transitive_local_imports_are_hashed(self):
-        for family in ("conv3x3w", "conv3x3w_dw", "adam", "weight_update", "window_shared"):
+        for family in ("conv3x3w", "conv3x3w_dw", "adam", "weight_update", "window_shared", "shared_program"):
             sources = design_sources(DESIGNS, family)
             pending = [sources[0]]
             visited = set()

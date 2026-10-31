@@ -1,0 +1,281 @@
+"""Program placement and dispatch for engines on the broadcast/split profile."""
+from dataclasses import asdict, dataclass, replace
+from enum import Enum
+import hashlib
+import json
+from typing import Callable
+
+from stage_storage import StageStorage, StorageOverflow, StoragePlan, plan_stage_storage, require_integer
+
+
+@dataclass(frozen=True)
+class PreparedEngine:
+    kernels: tuple
+    bind_core: Callable
+
+
+@dataclass(frozen=True)
+class ImageEngine:
+    name: str
+    variant: str
+    core: StageStorage
+    memory: StageStorage
+    persistent_bytes: int
+    parameter_words: int
+    input_depth: int
+    prepare: Callable
+
+    def __post_init__(self):
+        if not self.name or not self.variant or self.core.name != self.name or self.memory.name != self.name:
+            raise ValueError("an image engine needs one named core/memory layout and variant")
+        require_integer(self.persistent_bytes, "engine persistent bytes", minimum=0)
+        require_integer(self.parameter_words, "engine parameter words", minimum=0)
+        require_integer(self.input_depth, "engine input depth")
+        if self.input_depth > 15:
+            raise ValueError("input row parts exceed the lock counter")
+        if self.parameter_words > 63:
+            raise ValueError("the profile reserves RTP word 63 for dispatch")
+
+
+class MemoryKind(Enum):
+    CORE = "core"
+    TILE = "memory_tile"
+
+
+@dataclass(frozen=True)
+class ProgramMemoryConflict:
+    memory: MemoryKind
+    overflow: StorageOverflow
+
+
+@dataclass(frozen=True)
+class ProgramPlacement:
+    engines: tuple[ImageEngine, ...]
+    core: StoragePlan
+    memory: StoragePlan
+    selector: int
+
+    @property
+    def parameter_count(self):
+        return self.selector + 1
+
+    @property
+    def identity(self):
+        contract = {
+            "profile": "broadcast_split_one_hot_v1",
+            "engines": [(e.name, e.variant, e.parameter_words, e.input_depth) for e in self.engines],
+            "core": asdict(self.core), "memory": asdict(self.memory), "selector": self.selector,
+        }
+        encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"),
+                             default=lambda value: value.value).encode()
+        return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def place_program(engines, *, stack_bytes=None):
+    engines = tuple(engines)
+    if not engines or len({e.name for e in engines}) != len(engines):
+        raise ValueError("a program needs uniquely named engines")
+    # The selector is a nonnegative int32 one-hot mask. Decode its bits into
+    # int32 loop counts, never sign-extend an i1 comparison into a loop bound.
+    if len(engines) > 31:
+        raise ValueError("the profile supports at most 31 dispatch bits")
+    selector = max(e.parameter_words for e in engines)
+    persistent = max(32 + 4 * (selector + 1), *(e.persistent_bytes for e in engines))
+    if stack_bytes is not None:
+        require_integer(stack_bytes, "program stack bytes")
+    core = plan_stage_storage(tuple(replace(e.core, stack_bytes=stack_bytes) if stack_bytes is not None else e.core
+                                    for e in engines), persistent_bytes=persistent)
+    if isinstance(core, StorageOverflow):
+        return ProgramMemoryConflict(MemoryKind.CORE, core)
+    memory = plan_stage_storage(tuple(e.memory for e in engines), persistent_bytes=0, capacity_bytes=524288)
+    if isinstance(memory, StorageOverflow):
+        return ProgramMemoryConflict(MemoryKind.TILE, memory)
+    return ProgramPlacement(engines, core, memory, selector)
+
+
+@dataclass(frozen=True)
+class ProgramImage:
+    placement: ProgramPlacement
+    array: object
+    kernels: tuple
+    completed: dict
+
+    def complete_stage(self, name, dma, target, offset, *, element_bytes, upstream=()):
+        from stage_barriers import worker_completion
+
+        tasks, drains = worker_completion(dma, self.array, self.placement.core.stage(name),
+                                           self.placement.memory.stage(name), self.completed,
+                                           target, offset, element_bytes=element_bytes)
+        dma.start(*tasks)
+        dma.retire_drained([*upstream, *tasks], drains)
+
+    def select_engine(self, name):
+        from aie.dialects.aiex import npu_write32
+        from broadcast_split_dataflow import lock_value_address
+
+        index = next(i for i, e in enumerate(self.placement.engines) if e.name == name)
+        engine = self.placement.engines[index]
+        for column, cores in enumerate(self.array.cores):
+            npu_write32(address=lock_value_address(column, 1, 0), value=4 * engine.input_depth)
+            for row, binding in enumerate(cores):
+                binding.parameters[self.placement.selector] = 1 << index
+                npu_write32(address=lock_value_address(column, row + 2, 0), value=engine.input_depth)
+
+
+def emit_program(placement):
+    from aie.dialects.aie import LockAction, WireBundle, core, flow, lock, use_lock
+    from aie.iron.controlflow import range_
+    from aie.dialects.arith import andi, shrui
+    from aie.extras.dialects.arith import constant
+    from broadcast_split_dataflow import create_broadcast_split_array
+
+    # These are proposals. The caller must verify linked code, data and stack
+    # before publishing an image. Placement alone is not a resource proof.
+    array = create_broadcast_split_array(placement.core, placement.memory, input_depth=2, second_depth=2,
+                                         output_depth=1, parameter_count=placement.parameter_count)
+    for column in (1, 2, 3, 4):
+        flow(array.memory[column].tile, WireBundle.DMA, 3, array.shims[column], WireBundle.DMA, 1)
+    prepared = tuple(e.prepare() for e in placement.engines)
+    kernels = tuple(kernel for engine in prepared for kernel in engine.kernels)
+    completed = {}
+    for column, cores in enumerate(array.cores):
+        for row, binding in enumerate(cores):
+            done = lock(binding.tile, lock_id=7, init=0)
+            completed[column, row] = done
+            bodies = tuple(engine.bind_core(binding, placement, column, row, done) for engine in prepared)
+
+            @core(binding.tile, stack_size=placement.core.stack_bytes)
+            def body():
+                for _ in range_(0xFFFFFFFF):
+                    use_lock(binding.locks[6], LockAction.AcquireGreaterEqual, value=1)
+                    selected = binding.parameters[placement.selector]
+                    for index, emit in enumerate(bodies):
+                        for _ in range_(andi(shrui(selected, constant(index)), constant(1))):
+                            emit()
+                    use_lock(done, LockAction.Release, value=1)
+    return ProgramImage(placement, array, kernels, completed)
+
+
+def program_source_identity():
+    from pathlib import Path
+    from xdna_tools.design_sources import design_sources
+    from xdna_tools.toolchain import toolchain_id
+
+    digest = hashlib.sha256(toolchain_id().encode())
+    for path in design_sources(Path(__file__).parent, "shared_program"):
+        digest.update(path.name.encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def build_program_stream(out, engines, argument_types, emit_sequence, key, *, keep_prj=False):
+    """Link, observe, rebudget and verify an image before publishing any stream.
+
+    The initial small stack is a non-executable placement probe. Re-link with
+    the measured stack until it fits. Never infer a split from old reservations
+    or publish the probe image. Streams use the final placement identity.
+    """
+    import fcntl
+    from pathlib import Path
+    import shutil
+    import tempfile
+    import aie.utils.config as config
+    from aie.dialects.aie import AIEDevice, device
+    from aie.dialects.aiex import runtime_sequence
+    from aie.extras.context import mlir_mod_ctx
+    from aie.utils.compile.utils import compile_external_kernel, compile_mlir_module
+    from dma_program import ProgramDma
+    from program_resources import collect_resource_facts, verify_resource_facts
+    from stage_storage import align_up
+
+    engines = tuple(engines)
+    if len(argument_types) != 5:
+        raise ValueError("the shared program ABI requires five tensor arguments")
+    if not key or Path(key).name != key or key in (".", ".."):
+        raise ValueError("stream key must be one filename component")
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    image, report_path = out / "program.xclbin", out / "program.resources.json"
+    source = program_source_identity()
+    request = [(e.name, e.variant) for e in engines]
+    # JSON round-tripping normalizes tuples before comparing persisted data.
+    request = json.loads(json.dumps(request))
+    # Same-key lowerings may overlap after the image lock is released. Each
+    # job owns its stream and compiler workspace until the final atomic rename.
+    # Keep failed jobs for diagnostics, never reuse their possibly stale ELFs.
+    job = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=out))
+    temporary_stream = job / "stream.bin"
+    flags = ["--alloc-scheme=basic-sequential"]
+
+    def generate(placement, work=None):
+        with mlir_mod_ctx() as ctx:
+            @device(AIEDevice.npu2)
+            def dev():
+                program = emit_program(placement)
+                if work is not None:
+                    for kernel in program.kernels:
+                        compile_external_kernel(kernel, str(work), "aie2p")
+
+                @runtime_sequence(*argument_types)
+                def sequence(*arguments):
+                    emit_sequence(program, ProgramDma(), *arguments)
+            ctx.module.operation.verify()
+            return str(ctx.module)
+
+    built_stream = False
+    with (out / ".program.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not image.exists():
+            budget = 64
+            while True:
+                placement = place_program(engines, stack_bytes=budget)
+                if isinstance(placement, ProgramMemoryConflict):
+                    raise ValueError("program storage proposal exceeds capacity", placement)
+                work = job / f".{key}.stack{budget}.prj"
+                work.mkdir(exist_ok=True)
+                candidate = work / "candidate.xclbin"
+                module = generate(placement, work)
+                (work / "generated.mlir").write_text(module)
+                compile_error = None
+                try:
+                    compile_mlir_module(module, insts_path=str(temporary_stream), xclbin_path=str(candidate),
+                                        work_dir=str(work), options=flags)
+                except Exception as error:
+                    # The pinned CDO step rejects code overflow after linking.
+                    # Use those ELFs only to report a verified resource failure,
+                    # never to hide an unrelated compiler error.
+                    compile_error = error
+                    if not list(work.glob("main_core_*_*.elf")):
+                        raise
+                facts = collect_resource_facts(work, Path(config.peano_install_dir()) / "bin/llvm-readelf")
+                if max(c.code_end for c in facts.cores) > 16384:
+                    verify_resource_facts(facts)
+                if compile_error is not None:
+                    raise compile_error
+                needed = align_up(facts.required_stack, 64)
+                if needed > budget:
+                    budget = needed
+                    continue
+                report = verify_resource_facts(facts)
+                report.update(program="shared_program", source_identity=source, request=request,
+                              static_identity=placement.identity, stack_budget=budget)
+                temporary_report = out / ".program.resources.json.tmp"
+                temporary_report.write_text(json.dumps(report, indent=2) + "\n")
+                temporary_report.replace(report_path)
+                candidate.replace(image)
+                built_stream = True
+                break
+        report = json.loads(report_path.read_text())
+        if report["source_identity"] != source or report["request"] != request:
+            raise ValueError("program sources or engine request differ from the cached image")
+        placement = place_program(engines, stack_bytes=report["stack_budget"])
+        if not isinstance(placement, ProgramPlacement) or placement.identity != report["static_identity"]:
+            raise ValueError("stream placement differs from the cached program ABI")
+    if not built_stream:
+        work = job / f".{key}.prj"
+        work.mkdir(exist_ok=True)
+        compile_mlir_module(generate(placement), insts_path=str(temporary_stream), work_dir=str(work),
+                            options=["--no-compile", "--no-link", *flags])
+    temporary_stream.replace(out / f"{key}.bin")
+    if not keep_prj:
+        shutil.rmtree(job)
+    return placement

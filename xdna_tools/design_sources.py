@@ -25,6 +25,12 @@ _PROGRAM_SOURCES = {
                       "program_resources.py", "split_transfers.py", "stage_storage.py"),
 }
 
+# The generic image can contain any registered engine. Source identity and
+# stream ABI include the complete adapter/compiler dependency set.
+_PROGRAM_SOURCES["shared_program"] = tuple(dict.fromkeys((
+    "shared_engines.py", "window_shared.py", *_PROGRAM_SOURCES["window_shared"],
+    "weight_update.py", *_PROGRAM_SOURCES["weight_update"])))
+
 
 def design_sources(directory: Path, name: str) -> tuple[Path, ...]:
     if name in _PROGRAM_SOURCES:

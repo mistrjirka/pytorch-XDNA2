@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train/_designs"))
 from engine_catalogue import ProgramSelection, select_window_program
-from program_resources import collect_code_resources, data_placement, parse_allocated_sections, stack_use
+from program_resources import collect_code_resources, data_placement, parse_allocated_sections, stack_use, observe_stack
 
 
 def elf_report(file, sections):
@@ -85,9 +85,10 @@ class CodeResourcesTest(unittest.TestCase):
             elf = project / "main_core_0_2.elf"
             elf.write_bytes(b"fixture")
             elf.with_suffix(".ld.script").write_text(SCRIPT)
+            (project / "aie.mlir").write_text("fixture")
             report = elf_report(elf, [(".text", 0, 100, 6), (".init", 16380, 16, 6)])
             with patch("program_resources.subprocess.run") as run:
-                run.side_effect = [Mock(stdout=json.dumps([report])), Mock(stdout=LISTING)]
+                run.side_effect = [Mock(stdout=json.dumps([report])), Mock(stdout=LISTING), Mock(stdout="v")]
                 with self.assertRaisesRegex(ValueError, "linked code exceeds"):
                     collect_code_resources(project, "readelf")
 
@@ -148,6 +149,8 @@ arena = .;
 
 class StackAndDataTest(unittest.TestCase):
     def test_worst_case_stack_follows_the_deepest_call_chain(self):
+        observed = observe_stack(LISTING, 64)
+        self.assertGreater(observed.worst_case, observed.reserved)
         use = stack_use(LISTING, 1024)
         self.assertEqual(use.worst_case, 64 + 320)
         self.assertEqual(use.deepest_path, ("__start", "main", "large"))

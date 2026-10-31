@@ -1,0 +1,135 @@
+"""Check generic rebudgeting and publication with real MLIR, no hardware."""
+from pathlib import Path
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "xdna_train/_designs")]
+from program_resources import CoreResources, DataPlacement, ResourceFacts, StackUse
+from shared_program import ImageEngine, PreparedEngine, build_program_stream
+from stage_storage import FrameStorage, StageStorage, StorageType as T
+
+
+def engine():
+    storage = lambda stack: StageStorage("test", (FrameStorage("out", (16,), T.BYTE),), stack)
+    return ImageEngine("test", "test", storage(512), storage(0), 64, 1, 1,
+                       lambda: PreparedEngine((), lambda *args: lambda: None))
+
+
+def observations(project, readelf, code=32):
+    budget = int(Path(project).name.split(".stack")[1].split(".")[0])
+    core = CoreResources(0, 2, code, code, "fixture", (), (), StackUse(budget, 128, ("main",), {"main": 128}),
+                         DataPlacement({"stack": [0, budget]}, budget + 128))
+    return ResourceFacts((core,), "fixture", "fixture")
+
+
+def compile_fixture(module, *, insts_path, xclbin_path=None, **kwargs):
+    Path(insts_path).write_bytes(b"complete stream")
+    if xclbin_path:
+        Path(xclbin_path).write_bytes(b"test image fixture")
+
+
+class GenericPublicationTest(unittest.TestCase):
+    def build(self, out):
+        types = (np.ndarray[(16,), np.dtype[np.uint8]],) * 5
+        return build_program_stream(out, (engine(),), types,
+                                    lambda program, dma, *args: program.select_engine("test"), "stage")
+
+    def test_compact_window_state_cannot_drop_live_reduction_storage(self):
+        from engine_catalogue import ProgramSelection
+        from window_stage import declare_window_stage
+
+        for fragment in ("stats", "epilogue"):
+            with self.subTest(fragment=fragment), self.assertRaisesRegex(ValueError, "complete sum block"):
+                declare_window_stage((fragment,), ProgramSelection(("conv",), (fragment,)), sum_elements=4)
+
+    def test_stack_observation_relinks_before_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+
+            def compile(module, **options):
+                self.assertFalse((out / "program.xclbin").exists())
+                self.assertFalse((out / "stage.bin").exists())
+                compile_fixture(module, **options)
+
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile) as lower, \
+                    patch("program_resources.collect_resource_facts", side_effect=observations):
+                layout = self.build(out)
+            self.assertEqual(lower.call_count, 2)
+            self.assertEqual(layout.core.stack_bytes, 128)
+            report = json.loads((out / "program.resources.json").read_text())
+            self.assertTrue(report["stack_verified"])
+            self.assertEqual(report["static_identity"], layout.identity)
+            self.assertEqual((out / "stage.bin").read_bytes(), b"complete stream")
+
+    def test_failed_stream_lowering_preserves_the_ready_stream(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile_fixture), \
+                    patch("program_resources.collect_resource_facts", side_effect=observations):
+                self.build(out)
+
+            def fail(module, *, insts_path, **kwargs):
+                Path(insts_path).write_bytes(b"partial")
+                raise RuntimeError("lowering failed")
+
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=fail), \
+                    self.assertRaisesRegex(RuntimeError, "lowering failed"):
+                self.build(out)
+            self.assertEqual((out / "stage.bin").read_bytes(), b"complete stream")
+
+    def test_code_overflow_never_publishes_an_image_or_stream(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile_fixture), \
+                    patch("program_resources.collect_resource_facts", side_effect=lambda *args: observations(*args, code=16385)), \
+                    self.assertRaisesRegex(ValueError, "linked code exceeds"):
+                self.build(out)
+            self.assertFalse((out / "program.xclbin").exists())
+            self.assertFalse((out / "stage.bin").exists())
+
+    def test_same_key_lowerings_own_distinct_temporary_streams(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile_fixture), \
+                    patch("program_resources.collect_resource_facts", side_effect=observations):
+                self.build(out)
+            paths, barrier = [], Barrier(2)
+
+            def lower(module, **options):
+                paths.append(options["insts_path"])
+                barrier.wait(timeout=10)
+                compile_fixture(module, **options)
+
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=lower), ThreadPoolExecutor(2) as workers:
+                futures = [workers.submit(self.build, out) for _ in range(2)]
+                for future in futures:
+                    future.result(timeout=30)
+            self.assertEqual(len(set(paths)), 2)
+            self.assertEqual((out / "stage.bin").read_bytes(), b"complete stream")
+
+    def test_mismatched_static_abi_is_rejected_before_lowering(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile_fixture), \
+                    patch("program_resources.collect_resource_facts", side_effect=observations):
+                self.build(out)
+            path = out / "program.resources.json"
+            report = json.loads(path.read_text())
+            report["static_identity"] = "wrong ABI fixture"
+            path.write_text(json.dumps(report))
+            with patch("aie.utils.compile.utils.compile_mlir_module") as lower, \
+                    self.assertRaisesRegex(ValueError, "cached program ABI"):
+                self.build(out)
+            lower.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

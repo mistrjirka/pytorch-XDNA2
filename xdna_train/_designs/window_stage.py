@@ -8,7 +8,7 @@ import numpy as np
 from ml_dtypes import bfloat16
 import conv3x3w as cw
 from arena_port import ArenaPort, frame_view
-from stage_storage import FrameStorage, StageStorage, StorageType as T
+from stage_storage import FrameStorage, StageStorage, StorageType as T, require_integer
 from window_kernels import declare_window_kernels
 from window_worker import WORKER_KERNELS, create_window_worker
 from aie.dialects.aie import LockAction, buffer, lock, use_lock
@@ -34,7 +34,8 @@ GEO_AT, SUMS_AT = STATE_AT + 32, STATE_AT + 64
 PERSISTENT = SUMS_AT + 4 * SUMS[0]
 
 
-def window_storage():
+def window_storage(*, sum_elements=SUMS[0]):
+    require_integer(sum_elements, "window sum elements", minimum=4)
     core = StageStorage("window", (
         FrameStorage("in", (WIN, K), T.BF16, 1),
         FrameStorage("second", (K, cw.N // 8), T.BFP8, 2),
@@ -43,10 +44,9 @@ def window_storage():
         FrameStorage("in", (cw.ROWS * WIN, K), T.BF16, 1),
         FrameStorage("second", (K, cw.N // 8), T.BFP8, 2),
         FrameStorage("out", (TILE_ELEMENTS,), T.BF16, 1)), 0)
-    # TODO: prune unused fragment state when a mixed program needs the room.
-    # The port keeps this 1-KiB sum block even without statistics/epilogue so
-    # existing streams retain their exact static buffer addresses.
-    return core, memory, PERSISTENT
+    # Compatibility keeps the full sum block to preserve its stream ABI.
+    # A separately keyed program may shrink it when no reduction uses it.
+    return core, memory, SUMS_AT + 4 * sum_elements
 
 
 class WindowPort(ArenaPort):
@@ -145,26 +145,31 @@ class BoundWindowCore:
 class WindowStage:
     kernels: dict
     worker: object
+    sum_elements: int = SUMS[0]
 
-    def bind(self, binding, core_plan, column, row):
+    def bind(self, binding, core_plan, column, row, *, done=None):
         base = core_plan.stack_bytes
         def persistent(shape, at, name):
             return buffer(binding.tile, np.ndarray[shape, np.dtype[np.int32]], name=f"{name}_{column}_{row}",
                           initial_value=np.zeros(shape, np.int32), address=base + at)
         state, geo, sums = persistent(STATE, STATE_AT, "state"), persistent(GEO, GEO_AT, "geo"), \
-            persistent(SUMS, SUMS_AT, "sums")
+            persistent((self.sum_elements,), SUMS_AT, "sums")
 
-        done = lock(binding.tile, lock_id=7, init=0)
+        if done is None:
+            done = lock(binding.tile, lock_id=7, init=0)
         return BoundWindowCore(binding, core_plan.stage("window"), self.kernels, self.worker, state, geo, sums, done)
 
 
-def declare_window_stage(kept, selection):
+def declare_window_stage(kept, selection, *, sum_elements=SUMS[0]):
+    require_integer(sum_elements, "window sum elements", minimum=4)
+    if sum_elements < SUMS[0] and (selection is None or {"stats", "epilogue"} & set(selection.fragments)):
+        raise ValueError("window reductions need the complete sum block")
     kernels = declare_window_kernels(
         cw.KERNEL_SRC,
         {"a": np.ndarray[(WIN, K), np.dtype[bfloat16]], "b": np.ndarray[(K, cw.N // 8), np.dtype[v8bfp16ebs8]],
          "c": np.ndarray[(cw.M_CORE, cw.N), np.dtype[bfloat16]],
          "rtp": np.ndarray[(PARAMETERS,), np.dtype[np.int32]], "state": np.ndarray[STATE, np.dtype[np.int32]],
-         "est": np.ndarray[SUMS, np.dtype[np.int32]], "geo": np.ndarray[GEO, np.dtype[np.int32]],
+         "est": np.ndarray[(sum_elements,), np.dtype[np.int32]], "geo": np.ndarray[GEO, np.dtype[np.int32]],
          "i32": np.int32},
         {"DIM_M": cw.M_CORE, "DIM_K": K, "DIM_N": cw.NH, "include": cw.default_aie_kernels(), "WIN_R": WIN,
          "GROUP_OUT": cw.GROUP_OUT_ROWS, "RTP_CORE": cw.RTP_CORE, "RTP_PSTEP": cw.RTP_PSTEP,
@@ -181,4 +186,4 @@ def declare_window_stage(kept, selection):
         "MINNER": cw.RTP_MINNER, "BDROP": cw.RTP_BDROP, "PCH": cw.RTP_PCH, "PIT": cw.RTP_PIT,
         "PNW": cw.RTP_PNW,
     }, WIN, len(cw.TAPS), selection)
-    return WindowStage(kernels, core_fn)
+    return WindowStage(kernels, core_fn, sum_elements)
