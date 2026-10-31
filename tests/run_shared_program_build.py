@@ -115,6 +115,21 @@ class GenericPublicationTest(unittest.TestCase):
             self.assertEqual(len(set(paths)), 2)
             self.assertEqual((out / "stage.bin").read_bytes(), b"complete stream")
 
+    def test_mismatched_stream_contract_is_rejected_before_lowering(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile_fixture), \
+                    patch("program_resources.collect_resource_facts", side_effect=observations):
+                self.build(out)
+            path = out / "program.resources.json"
+            report = json.loads(path.read_text())
+            report["stream_contract"] = {"arguments": 6}
+            path.write_text(json.dumps(report))
+            with patch("aie.utils.compile.utils.compile_mlir_module") as lower, \
+                    self.assertRaisesRegex(ValueError, "stream contract"):
+                self.build(out)
+            lower.assert_not_called()
+
     def test_mismatched_static_abi_is_rejected_before_lowering(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)

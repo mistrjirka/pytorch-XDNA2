@@ -38,8 +38,16 @@ for bo, size in ((pbo, sizes[1]), (fbo, sizes[3]), (dbo, sizes[4])):
 window_targets = {**context["window_targets"], 3: [(sbo, 0)]}
 optimizer_targets = {0: [(sbo, 0)], 1: [(pbo, 0)], 2: [(sbo, 0)], 3: [(fbo, 0)],
                      4: [(dbo, 0), (context["markers"], 0)]}
-words = join([bind_stream(np.fromfile(artifact / "window-dw-gstate.bin", np.uint32), window_targets, x),
-              bind_stream(np.fromfile(artifact / "optimizer.bin", np.uint32), optimizer_targets, x)])
+catalogue = layout.get("catalogue_streams")
+if catalogue:
+    window_only = {**window_targets, 2: [(y, context["margin"] * context["rs"] * 2)]}
+    gradient_only = {0: [(x, 0)], 1: [(y, 0)], 2: [(sbo, 0)], 4: [(context["markers"], 0), (context["markers"], 0)]}
+    words = join([bind_stream(np.fromfile(artifact / (catalogue["conv3x3w"] + ".bin"), np.uint32), window_only, x),
+                  bind_stream(np.fromfile(artifact / (catalogue["conv3x3w_dw"] + ".bin"), np.uint32), gradient_only, x),
+                  bind_stream(np.fromfile(artifact / (catalogue["adam"] + ".bin"), np.uint32), optimizer_targets, x)])
+else:
+    words = join([bind_stream(np.fromfile(artifact / "window-dw-gstate.bin", np.uint32), window_targets, x),
+                  bind_stream(np.fromfile(artifact / "optimizer.bin", np.uint32), optimizer_targets, x)])
 lr, b1, b2, eps = 1e-3, 0.9, 0.999, 1e-8
 
 

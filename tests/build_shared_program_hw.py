@@ -19,6 +19,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("output", type=Path)
 ap.add_argument("window_cache", type=Path)
 ap.add_argument("--optimizer", action="store_true")
+ap.add_argument("--catalogue", action="store_true")
 ap.add_argument("--window-engines", default="")
 ap.add_argument("--window-program", default="base")
 args = ap.parse_args()
@@ -44,6 +45,28 @@ _, adam = wu.adam_program(state_chunks, 128, 128, 21, 21)
 _, gstate = wu.dw_program(**{**{k: v for k, v in options.items() if k not in ("x_elems", "d_elems", "c_elems")}, "g_state": 1})
 gstate_types = (*types[:3], gstate._argument_types[2], types[4])
 adam_types = (*adam._argument_types[:4], np.ndarray[((1 << 28) + 128,), np.dtype[np.uint8]])
+
+
+request = None
+catalogue_streams = {}
+if args.catalogue:
+    from program_catalogue import DwRequest, OptimizerRequest, ProgramRequest, WindowRequest
+    from program_streams import build_catalogue_stream
+    if selection is None:
+        raise ValueError("catalogue requests use explicit window engines")
+    request = ProgramRequest((WindowRequest(selection), DwRequest(), *((OptimizerRequest(),) if args.optimizer else ())))
+    root = args.output
+    stream_options = {k: v for k, v in options.items() if k not in ("x_elems", "d_elems", "c_elems")}
+    families = [("conv3x3w", {"groups": 1, "wp": 18, "chunks": 2, "in_cin": 128}),
+                ("conv3x3w_dw", dict(stream_options, g_state=1))]
+    if args.optimizer:
+        families.append(("adam", dict(chunks=state_chunks, cin=128, cout=128, f_obs=21, d_obs=21)))
+    for family, settings in families:
+        directory, stream_key, _ = build_catalogue_stream(root, request, family, settings, keep_prj=True)
+        catalogue_streams[family] = stream_key
+    args.output = directory
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "program-location.txt").write_text(str(directory))
 
 
 def emit(kind):
@@ -92,10 +115,10 @@ def emit(kind):
 
 
 for kind in ("dw", "window-prefix", "window-reference", "window-dw", "dw-window"):
-    placement = build_program_stream(args.output, engines, types, emit(kind), kind, keep_prj=True)
+    placement = build_program_stream(args.output, engines, types, emit(kind), kind, keep_prj=True, contract=request.stream_contract if request else None)
 
 if args.optimizer:
-    build_program_stream(args.output, engines, gstate_types, emit("window-dw-gstate"), "window-dw-gstate", keep_prj=True)
+    build_program_stream(args.output, engines, gstate_types, emit("window-dw-gstate"), "window-dw-gstate", keep_prj=True, contract=request.stream_contract if request else None)
 
     def optimizer(program, dma, s, p, o, f, d):
         program.select_engine("state")
@@ -107,10 +130,10 @@ if args.optimizer:
                          core_layout=program.placement.core.stage("state"), memory_layout=program.placement.memory.stage("state"))
         program.complete_stage("state", dma, d, 1 << 28, element_bytes=1)
 
-    build_program_stream(args.output, engines, adam_types, optimizer, "optimizer", keep_prj=True)
+    build_program_stream(args.output, engines, adam_types, optimizer, "optimizer", keep_prj=True, contract=request.stream_contract if request else None)
 (args.output / "layout.json").write_text(json.dumps({
     "window": reference, "dw_elements": sizes, "groups": 1, "wp": 18, "row_stride": 128,
-    "selector": placement.selector, "static_identity": placement.identity,
+    "selector": placement.selector, "static_identity": placement.identity, "catalogue_streams": catalogue_streams,
     "core_arena": [placement.core.arena_offset, placement.core.arena_bytes],
     "optimizer": None if not args.optimizer else {
         "chunks": state_chunks,

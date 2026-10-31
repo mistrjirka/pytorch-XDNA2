@@ -409,6 +409,38 @@ current-cache repeats match all baseline losses and numerical bindings exactly.
 Keep the exact comparator. Revisit the multi-model replay/lifetime path before
 changing native program selection. This is not a performance result.
 
+### Catalogue program requests
+
+`program_catalogue.py` declares cold requests and the five-pointer runtime ABI.
+Requests distinguish selected window engines/fragments, dW and optimizer/pack.
+They reject unknown fields, engines, attachments and duplicate engine instances.
+Their identity includes target, profile, engine variants and dispatch order.
+Neither a compiler import nor an existing resource report defines this contract.
+`planner_catalogue.catalogue()` exports it alongside the current lowerings.
+
+`program_streams.py` builds any requested family's stream through that contract:
+`--out ROOT --request JSON conv3x3w|conv3x3w_dw|adam <shape options>`.
+It stores programs at `ROOT/<source-toolchain-id>/<request-id>/`. The verified
+report carries the cold contract and final static ABI identity. A cached image
+with a different contract fails before stream lowering. Streams for different
+requests cannot share files even when their shape keys match.
+
+The adapters keep the existing numerical argument order. dW adds two unused or
+private arguments to its three numerical pointers. Every family reserves region
+one of argument four for the same private completion BO. Window statistics use
+bf16 element offsets, optimizer packing uses bytes. The host contract specifies
+byte addresses, not a numerical tensor dtype.
+
+`tests/build_shared_program_hw.py --catalogue --optimizer --window-engines conv
+--window-program none` emits the independently built family streams as well as
+mixed-order checks. `tests/run_shared_program_hw.py` joins the catalogue streams
+with direct rows and canonical gradient state. `tests/run_program_streams_build.py`
+checks cold construction, request isolation and boundary validation without NPU
+execution. All fourteen managed publication/contract checks pass. The independently
+lowered catalogue sequence passes three changed-input/scalar steps with the same
+gradient, optimizer and exact pack results as the constructor proof. The native
+planner compatibility test passes. Native program selection is still unchanged.
+
 The production conv builder still uses its static FIFO profile, so the partition
 still reports a data-path boundary against the shared weight-update profile.
 Memory feasibility must use the composed image's measured stack and data

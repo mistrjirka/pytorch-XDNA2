@@ -157,7 +157,9 @@ def catalogue() -> dict:
     for name, executor in EXECUTORS.items():
         if executor["profile"] not in PROFILES:
             raise ValueError(f"executor {name}: unknown profile {executor['profile']}")
-    return {"schema": 2, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
+    from ._designs.program_catalogue import catalogue as programs
+
+    return {"schema": 2, "programs": programs(), "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
             "in_place_outputs": list(IN_PLACE_OUTPUTS), "profiles": {k: dict(v) for k, v in PROFILES.items()},
             "executors": {k: dict(v) for k, v in EXECUTORS.items()}}
 

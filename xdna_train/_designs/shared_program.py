@@ -6,6 +6,7 @@ import json
 from typing import Callable
 
 from stage_storage import StageStorage, StorageOverflow, StoragePlan, plan_stage_storage, require_integer
+from program_catalogue import PROFILE, STREAM_ABI
 
 
 @dataclass(frozen=True)
@@ -62,7 +63,7 @@ class ProgramPlacement:
     @property
     def identity(self):
         contract = {
-            "profile": "broadcast_split_one_hot_v1",
+            "profile": PROFILE,
             "engines": [(e.name, e.variant, e.parameter_words, e.input_depth) for e in self.engines],
             "core": asdict(self.core), "memory": asdict(self.memory), "selector": self.selector,
         }
@@ -167,7 +168,7 @@ def program_source_identity():
     return digest.hexdigest()[:16]
 
 
-def build_program_stream(out, engines, argument_types, emit_sequence, key, *, keep_prj=False):
+def build_program_stream(out, engines, argument_types, emit_sequence, key, *, keep_prj=False, contract=None):
     """Link, observe, rebudget and verify an image before publishing any stream.
 
     The initial small stack is a non-executable placement probe. Re-link with
@@ -188,7 +189,7 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
     from stage_storage import align_up
 
     engines = tuple(engines)
-    if len(argument_types) != 5:
+    if len(argument_types) != STREAM_ABI["arguments"]:
         raise ValueError("the shared program ABI requires five tensor arguments")
     if not key or Path(key).name != key or key in (".", ".."):
         raise ValueError("stream key must be one filename component")
@@ -258,6 +259,8 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
                 report = verify_resource_facts(facts)
                 report.update(program="shared_program", source_identity=source, request=request,
                               static_identity=placement.identity, stack_budget=budget)
+                if contract is not None:
+                    report["stream_contract"] = contract
                 temporary_report = out / ".program.resources.json.tmp"
                 temporary_report.write_text(json.dumps(report, indent=2) + "\n")
                 temporary_report.replace(report_path)
@@ -267,6 +270,8 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
         report = json.loads(report_path.read_text())
         if report["source_identity"] != source or report["request"] != request:
             raise ValueError("program sources or engine request differ from the cached image")
+        if report.get("stream_contract") != contract:
+            raise ValueError("stream contract differs from the cached program")
         placement = place_program(engines, stack_bytes=report["stack_budget"])
         if not isinstance(placement, ProgramPlacement) or placement.identity != report["static_identity"]:
             raise ValueError("stream placement differs from the cached program ABI")
