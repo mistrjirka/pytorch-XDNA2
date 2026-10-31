@@ -273,9 +273,20 @@ replays against the matching compatibility streams. Coefficient streams use
 
 The shared test covers plain/direct and multi-source conv, prologue, epilogue
 and dot sums, statistics, coefficients forward/backward, narrow and wide grids,
-materialize/sum, phase, pool and selected max. DMA-only layout movers, long
-standing-ring stages and the dispatch-tail barrier remain port work. The
-production conv builder still uses its static FIFO profile, so the partition
+materialize/sum, phase, pool, selected max and the DMA-only merge/split/fold/unfold
+movers. Standing rings keep descriptors stable across long stages. Terminal
+output drains bound their queue occupancy. Long copy patterns are sliced into
+drained rectangular transfers within the shim's descriptor bank.
+
+Each worker emits a completion marker after its tail, including dummy B reads.
+The stream awaits all 32 markers before the next stage writes parameters. Marker
+storage follows `Xe`'s real extent, aligned to four bytes, within the five-buffer
+instruction ABI. Copy and object broadcasts share memory-tile input 5 but count
+its locks differently, so each drained dispatch restores that path's free count.
+Use `--joined` on the runner with identical core images to check changed modes
+and shapes without a host boundary between stages.
+
+The production conv builder still uses its static FIFO profile, so the partition
 still reports a data-path boundary against the shared weight-update profile.
 Memory feasibility must use the composed image's measured stack and data
 placement, not the older 8 KB Adam stack reservation alone.

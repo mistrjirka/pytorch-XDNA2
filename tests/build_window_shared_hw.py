@@ -30,7 +30,7 @@ import split_transfers as transfers
 from stage_storage import FrameStorage, StageStorage, StoragePlan, StorageType as T, plan_stage_storage
 from window_kernels import declare_window_kernels
 from window_worker import WORKER_KERNELS, create_window_worker
-from aie.dialects.aie import AIEDevice, DMAChannelDir as D, LockAction, buffer, core, device, use_lock
+from aie.dialects.aie import AIEDevice, DMAChannelDir as D, LockAction, WireBundle, buffer, core, device, flow, lock, use_lock
 from aie.dialects.aiex import npu_write32, runtime_sequence, v8bfp16ebs8
 from aie.extras.context import mlir_mod_ctx
 from aie.iron.controlflow import range_
@@ -43,6 +43,10 @@ for name, parameter in inspect.signature(cw.stream_schedule).parameters.items():
 args = ap.parse_args()
 stream = {name: getattr(args, name) for name in inspect.signature(cw.stream_schedule).parameters}
 schedule = cw.stream_schedule(**stream)
+# The XRT instruction ABI has five tensor arguments. Reserve marker space
+# past Xe's real extent instead of introducing a sixth argument.
+COMPLETION_BASE = (schedule.Xe_ty.__args__[0][0] + 1) // 2 * 2  # DMA needs 4-byte alignment
+XE_TYPE = np.ndarray[(COMPLETION_BASE + 64,), np.dtype[bfloat16]]
 
 K, WIN, PARAMETERS = cw.K_STEP, cw.WIN_ROWS, cw.RTP_LEN
 WINDOW_ELEMENTS = cw.ROWS * WIN * K              # one memory-tile window frame (a column's 4 windows)
@@ -87,26 +91,32 @@ def transferred(op):
 
 def frames_per_column():
     """Objects per FIFO end over the stream: (A, C) per column and B."""
-    windows, tiles, objects = [0] * cw.COLS, [0] * cw.COLS, 0
+    windows, tiles, copies, objects = [0] * cw.COLS, [0] * cw.COLS, [0] * cw.COLS, 0
     for op in schedule.ops:
         if op.kind not in ("fill", "drain"):
             continue
         kind, column = op.fifo
         n = transferred(op)
-        unit = {"A": WINDOW_ELEMENTS, "C": TILE_ELEMENTS, "B": OBJECT_RECORDS}.get(kind)
-        if unit is None:
-            # TODO(A1): the DMA-only copy path (merge, split, fold, unfold)
-            # needs a memory-tile route to shim S2MM 1 in the profile.
-            raise NotImplementedError(f"{kind}: no copy path on the shared profile yet")
+        unit = {"A": WINDOW_ELEMENTS, "C": TILE_ELEMENTS, "B": OBJECT_RECORDS,
+                "M_IN": cw.MERGE_OBJ, "M_OUT": cw.MERGE_OBJ}[kind]
         if n % unit:
             raise ValueError(f"{kind} transfer of {n} is not whole frames of {unit}")
         if kind == "A":
             windows[column] += n // unit
         elif kind == "C":
             tiles[column] += n // unit
-        else:
+        elif kind == "B":
             objects += n // unit
-    return windows, tiles, objects
+        elif kind == "M_IN":
+            copies[column] += n // unit
+    for column in range(cw.COLS):
+        sent = sum(transferred(op) for op in schedule.ops
+                   if op.kind == "drain" and op.fifo == ("M_OUT", column))
+        if sent != copies[column] * cw.MERGE_OBJ:
+            raise ValueError("copy fills and drains must cover the same number of frames")
+        if copies[column] and (windows[column] or tiles[column] or objects):
+            raise ValueError("aliased copy frames require a drained window stage")
+    return windows, tiles, objects, copies
 
 
 class TilePort(ArenaPort):
@@ -148,29 +158,73 @@ def frame(data, count, offset=0, locks=None, dims=None, packet=None):
     return transfers.frame(data, count, offset, locks, dims, packet)
 
 
-def slot_tasks(tile, direction, channel, count, depth, slot_frames):
-    """`finite_slots` in pieces within one task's 256 runs."""
-    tasks, step = [], 256 * depth
-    for start in range(0, count, step):
-        tasks += transfers.finite_slots(dma, tile, direction, channel, min(step, count - start), depth, slot_frames)
-    return tasks
+class ChannelRing:
+    """Standing descriptors of one channel, driven by FIFO frame counts.
+
+    Starts always cover whole slot rings. Only the final tail starts at slot
+    zero separately. Completed output groups bound queue occupancy, without
+    rewriting descriptors which another start can still use.
+    """
+
+    def __init__(self, end, tile, direction, channel, count, depth, slot_frames, factor=1):
+        self.end, self.total, self.depth, self.factor = end, count, depth, factor
+        whole, tail = divmod(count, depth)
+        self.whole, self.tail, self.queued, self.tail_queued = whole, tail, 0, False
+        self.ring = dma.configure_ring(tile, direction, channel,
+            [f for slot in range(depth) for f in slot_frames(slot)]) if whole else None
+        self.last = dma.configure_ring(tile, direction, channel,
+            [f for slot in range(tail) for f in slot_frames(slot)]) if tail else None
+
+    @property
+    def tasks(self):
+        return [t for t in (self.ring, self.last) if t is not None]
+
+    def ensure(self, frames):
+        if frames > self.total:
+            raise ValueError("queued frames exceed the stream's FIFO contract")
+        needed = min((frames + self.depth - 1) // self.depth, self.whole)
+        if needed > self.queued:
+            dma.queue_ring(self.ring, (needed - self.queued) * self.factor)
+            self.queued = needed
+        if frames > self.whole * self.depth and not self.tail_queued:
+            dma.queue_ring(self.last, self.factor)
+            self.tail_queued = True
+
+    def progress(self, frames):
+        if self.ring is not None:
+            dma.ring_progress(self.ring, min(frames // self.depth, self.whole) * self.factor)
+        if self.last is not None and frames == self.total:
+            dma.ring_progress(self.last, self.factor)
 
 
-def column_stage(column, windows, tiles, objects):
+def slot_tasks(end, tile, direction, channel, count, depth, slot_frames, factor=1):
+    return [ChannelRing(end, tile, direction, channel, count, depth, slot_frames, factor)] if count else []
+
+
+def column_stage(column, windows, tiles, objects, copies):
     """Memory-tile and core tasks of one column for the whole stream."""
     tasks = []
     memory, ml = array.memory[column], array.memory[column].locks
     mi, mo = mc.frame("in"), mc.frame("out")
+    if copies:
+        # A DMA-only stage may alias the drained window arena. Two 512-byte
+        # slots use input 5 -> output 3, with no core or object-broadcast use.
+        for direction, channel, locks in ((D.S2MM, 5, DmaLocks(ml[10], ml[11])),
+                                           (D.MM2S, 3, DmaLocks(ml[11], ml[10]))):
+            tasks += slot_tasks(("M_IN" if direction == D.S2MM else "M_OUT", column),
+                                memory.tile, direction, channel, copies, 2, lambda slot, locks=locks: [
+                frame(memory.arena, cw.MERGE_OBJ * 2, mi.offset + slot * cw.MERGE_OBJ * 2, locks)])
+        return tasks
     part, row_bytes = mi.frame.frame_bytes // 4, mo.frame.frame_bytes // 4
-    tasks += slot_tasks(memory.tile, D.S2MM, 4, windows, mi.frame.depth, lambda slot: [
+    tasks += slot_tasks(("A", column), memory.tile, D.S2MM, 4, windows, mi.frame.depth, lambda slot: [
         frame(memory.arena, mi.frame.frame_bytes, mi.slot_offset(slot), DmaLocks(ml[0], ml[1], 4, 4))])
-    tasks += slot_tasks(memory.tile, D.MM2S, 0, windows, mi.frame.depth, lambda slot: [
+    tasks += slot_tasks(("A", column), memory.tile, D.MM2S, 0, windows, mi.frame.depth, lambda slot: [
         frame(memory.arena, part, mi.slot_offset(slot) + row * part, DmaLocks(ml[1], ml[0]),
               packet=(0, transfers.PACKET_ROWS[row])) for row in range(4)])
     for row in range(4):
-        tasks += slot_tasks(memory.tile, D.S2MM, row, tiles, mo.frame.depth, lambda slot, row=row: [
+        tasks += slot_tasks(("C", column), memory.tile, D.S2MM, row, tiles, mo.frame.depth, lambda slot, row=row: [
             frame(memory.arena, row_bytes, mo.slot_offset(slot) + row * row_bytes, DmaLocks(ml[2 + 2 * row], ml[3 + 2 * row]))])
-    tasks += slot_tasks(memory.tile, D.MM2S, 1, tiles, mo.frame.depth, lambda slot: [
+    tasks += slot_tasks(("C", column), memory.tile, D.MM2S, 1, tiles, mo.frame.depth, lambda slot: [
         frame(memory.arena, row_bytes, mo.slot_offset(slot) + row * row_bytes, DmaLocks(ml[3 + 2 * row], ml[2 + 2 * row]))
         for row in range(4)])
     inp, second, out = cc.frame("in"), cc.frame("second"), cc.frame("out")
@@ -179,36 +233,144 @@ def column_stage(column, windows, tiles, objects):
     window_dims = ((WIN, 16), (K // 8, WIN * 16), (16, 1))
     for binding in array.cores[column]:
         ie, iff, de, df, oe, of, _ = binding.locks
-        tasks += slot_tasks(binding.tile, D.S2MM, 0, windows, inp.frame.depth, lambda slot, b=binding, ie=ie, iff=iff: [
+        tasks += slot_tasks(("A", column), binding.tile, D.S2MM, 0, windows, inp.frame.depth, lambda slot, b=binding, ie=ie, iff=iff: [
             frame(b.arena, WINDOW, inp.slot_offset(slot), DmaLocks(ie, iff), window_dims)])
-        tasks += slot_tasks(binding.tile, D.S2MM, 1, objects, second.frame.depth, lambda slot, b=binding, de=de, df=df: [
+        tasks += slot_tasks(("B", 0), binding.tile, D.S2MM, 1, objects, second.frame.depth, lambda slot, b=binding, de=de, df=df: [
             frame(b.arena, OBJ, second.slot_offset(slot), DmaLocks(de, df))])
-        for start in range(0, tiles, 16):  # TODO(A1): rings for more than 4 tasks of 16 tiles
-            n = min(16, tiles - start)
-            tasks.append(dma.configure(binding.tile, D.MM2S, 0, [
+        tasks += slot_tasks(("C", column), binding.tile, D.MM2S, 0, tiles, 1,
+            lambda slot, binding=binding, of=of, oe=oe: [
                 frame(binding.arena, 1024, out.slot_offset(0), DmaLocks(of, oe),
-                      ((PARTS, 1024), (8, 16), (8, 128), (16, 1)))], repeat_count=PARTS * n - 1))
+                      ((PARTS, 1024), (8, 16), (8, 128), (16, 1)))], factor=PARTS)
     if column == 0:  # the object broadcast's memory-tile buffer
         ms = mc.frame("second")
-        tasks += slot_tasks(memory.tile, D.S2MM, 5, objects, ms.frame.depth, lambda slot: [
+        tasks += slot_tasks(("B", 0), memory.tile, D.S2MM, 5, objects, ms.frame.depth, lambda slot: [
             frame(memory.arena, OBJ, ms.slot_offset(slot), DmaLocks(ml[10], ml[11], 4, 4))])
-        tasks += slot_tasks(memory.tile, D.MM2S, 2, objects, ms.frame.depth, lambda slot: [
+        tasks += slot_tasks(("B", 0), memory.tile, D.MM2S, 2, objects, ms.frame.depth, lambda slot: [
             frame(memory.arena, OBJ, ms.slot_offset(slot), DmaLocks(ml[11], ml[10], 4, 4))])
     return tasks
+
+
+def tap_slice(data, tap, begin, end):
+    """Rectangular BDs for a logical interval of a DMA-only copy pattern.
+
+    A chained BD cannot repeat its fourth dimension with the pinned compiler.
+    Expand that dimension and retain at most three counted dimensions per BD.
+    """
+    sizes, strides = tuple(tap.sizes), tuple(tap.strides)
+    result = []
+
+    def visit(axis, base, lo, hi):
+        extent = int(np.prod(sizes[axis:]))
+        if lo == 0 and hi == extent and axis > 0:
+            result.append(frame(data, extent, base, dims=list(zip(sizes[axis:], strides[axis:]))))
+        elif axis == len(sizes) - 1:
+            result.append(frame(data, hi - lo, base + lo * strides[axis], dims=[(hi - lo, strides[axis])]))
+        else:
+            step = int(np.prod(sizes[axis + 1:]))
+            for i in range(lo // step, (hi - 1) // step + 1):
+                visit(axis + 1, base + i * strides[axis], max(lo - i * step, 0), min(hi - i * step, step))
+
+    visit(0, int(tap.offset), begin, end)
+    return result
+
+
+def copy_group(ops, tensors, counts, channels):
+    """Bound long copy stages by terminal drains, not by image size.
+
+    Keep each input/output pair within a shim's 16 descriptors. Each chunk
+    drains before the next reuses those descriptors; internal descriptors are
+    standing rings. No tensor goes through the host.
+    """
+    pairs = {}
+    for op in ops:
+        if op.chain is not None:
+            raise ValueError("copy schedules use rectangular fills and drains")
+        kind, column = op.fifo
+        pair = pairs.setdefault(column, {})
+        if kind in pair:
+            raise ValueError("a copy group needs one fill and one drain per column")
+        pair[kind] = op
+    left = {column: transferred(pair["M_IN"]) // cw.MERGE_OBJ for column, pair in pairs.items()}
+    offsets = {column: 0 for column in pairs}
+    while any(left.values()):
+        tasks, drains = [], []
+        for column, pair in pairs.items():
+            if not left[column]:
+                continue
+            n = min(512, left[column])
+            while True:
+                slices = {kind: tap_slice(tensors[op._rt_data], op.tap,
+                                         offsets[column] * cw.MERGE_OBJ, (offsets[column] + n) * cw.MERGE_OBJ)
+                          for kind, op in pair.items()}
+                if sum(map(len, slices.values())) <= 16:
+                    break
+                n //= 2
+                if not n:
+                    raise ValueError("one copy frame exceeds a shim's descriptor bank")
+            for kind, frames in slices.items():
+                end = (kind, column)
+                counts[end] = counts.get(end, 0) + n
+                for channel in channels:
+                    if channel.end == end:
+                        channel.ensure(counts[end])
+                output = kind == "M_OUT"
+                task = dma.configure(array.shims[column], D.S2MM if output else D.MM2S, 1,
+                                     frames, issue_token=output)
+                tasks.append(task)
+                if output:
+                    drains.append(task)
+            offsets[column] += n
+            left[column] -= n
+        dma.start(*tasks)
+        dma.retire_drained(tasks, drains)
+        for channel in channels:
+            if channel.end in counts:
+                channel.progress(counts[channel.end])
+
+
+def completion_tasks(completion):
+    """A 4-byte marker per core, after the entire worker including its tail.
+
+    Tile drains do not cover BDROP or the phase/pool loop's late RTP reads.
+    These markers share the drained output channels and use a separate core
+    lock. Awaiting their shim drains proves the worker no longer reads this
+    dispatch's parameters. Marker bytes have no numerical meaning.
+    """
+    tasks, drains = [], []
+    for column in range(cw.COLS):
+        memory, ml = array.memory[column], array.memory[column].locks
+        out = mc.frame("out")
+        row_bytes = out.frame.frame_bytes // cw.ROWS
+        for row, binding in enumerate(array.cores[column]):
+            done = completed[column, row]
+            tasks.append(dma.configure(binding.tile, D.MM2S, 0, [
+                frame(binding.arena, 4, cc.frame("out").offset, DmaLocks(done, done, 1, 0))]))
+            tasks.append(dma.configure(memory.tile, D.S2MM, row, [
+                frame(memory.arena, 4, out.offset + row * row_bytes,
+                      DmaLocks(ml[2 + 2 * row], ml[3 + 2 * row]))]))
+        tasks.append(dma.configure(memory.tile, D.MM2S, 1, [
+            frame(memory.arena, 4, out.offset + row * row_bytes,
+                  DmaLocks(ml[3 + 2 * row], ml[2 + 2 * row])) for row in range(cw.ROWS)]))
+        drain = dma.configure(array.shims[column], D.S2MM, 0,
+                              [frame(completion, 8, COMPLETION_BASE + column * 8)], issue_token=True)
+        tasks.append(drain)
+        drains.append(drain)
+    return tasks, drains
 
 
 def shim_task(op, tensors):
     """One schedule fill/drain as a shim task of the profile's channels."""
     kind, column = op.fifo
     shim = array.shims[column]
-    direction, channel = {"A": (D.MM2S, 0), "B": (D.MM2S, 1), "C": (D.S2MM, 0)}[kind]
+    direction, channel = {"A": (D.MM2S, 0), "B": (D.MM2S, 1), "C": (D.S2MM, 0),
+                          "M_IN": (D.MM2S, 1), "M_OUT": (D.S2MM, 1)}[kind]
 
     def bd(data, tap, whole):
         sizes, strides = list(tap.sizes), list(tap.strides)
         n = int(np.prod(sizes[1:])) if whole else int(np.prod(sizes[-3:]))
         return frame(data, n, int(tap.offset), dims=list(zip(sizes, strides)))
 
-    token = op.wait or kind == "C"
+    token = op.wait or kind in ("C", "M_OUT")
     if op.chain is None:  # one BD; its leading size repeats it (IRON's single-BD task)
         repeat = max(op.tap.sizes[0] - 1, 0)
         return dma.configure(shim, direction, channel, [bd(tensors[op._rt_data], op.tap, True)],
@@ -224,13 +386,17 @@ out = args.output
 out.mkdir(parents=True)
 project = out / "project"
 project.mkdir()
-windows, tiles, objects = frames_per_column()
+windows, tiles, objects, copies = frames_per_column()
 with mlir_mod_ctx() as ctx:
     @device(AIEDevice.npu2)
     def dev():
         global array, kernels
         array = create_broadcast_split_array(core_plan, memory_plan, input_depth=1, second_depth=2,
                                              output_depth=1, parameter_count=PARAMETERS)
+        # Keep this test-only until the full profile port is verified. It is
+        # the unused memory-tile output channel, not another core route.
+        for column in cw.MERGE_COLS:
+            flow(array.memory[column].tile, WireBundle.DMA, 3, array.shims[column], WireBundle.DMA, 1)
         kernels = declare_window_kernels(
             cw.KERNEL_SRC,
             {"a": np.ndarray[(WIN, K), np.dtype[bfloat16]], "b": np.ndarray[(K, cw.N // 8), np.dtype[v8bfp16ebs8]],
@@ -253,6 +419,8 @@ with mlir_mod_ctx() as ctx:
             "MINNER": cw.RTP_MINNER, "BDROP": cw.RTP_BDROP, "PCH": cw.RTP_PCH, "PIT": cw.RTP_PIT,
             "PNW": cw.RTP_PNW,
         }, WIN, len(cw.TAPS), schedule.selection)
+        global completed
+        completed = {}
         base = core_plan.stack_bytes
         for column in range(cw.COLS):
             for row, binding in enumerate(array.cores[column]):
@@ -261,6 +429,9 @@ with mlir_mod_ctx() as ctx:
                                   initial_value=np.zeros(shape, np.int32), address=base + at)
                 state, geo, sums = persistent(STATE, STATE_AT, "state"), persistent(GEO, GEO_AT, "geo"), \
                     persistent(SUMS, SUMS_AT, "sums")
+
+                done = lock(binding.tile, lock_id=7, init=0)
+                completed[column, row] = done
 
                 @core(binding.tile, stack_size=core_plan.stack_bytes)
                 def body():
@@ -272,14 +443,20 @@ with mlir_mod_ctx() as ctx:
                     for _ in range_(0xFFFFFFFF):
                         core_fn(xp, bp, cp, *[kernels.get(symbol) for symbol in WORKER_KERNELS],
                                 binding.parameters, state, sums, geo, gate)
+                        use_lock(done, LockAction.Release, value=1)
 
-        @runtime_sequence(schedule.X_ty, schedule.B_ty, schedule.C_ty, schedule.Xe_ty, schedule.S_ty)
+        @runtime_sequence(schedule.X_ty, schedule.B_ty, schedule.C_ty, XE_TYPE, schedule.S_ty)
         def sequence(x, b, c, xe, s):
             tensors = {"x": x, "b": b, "c": c, "xe": xe, "s": s}
             # The tile's free lock counts parts; valid only while drained.
             for column in range(cw.COLS):
                 for row in range(cw.ROWS):
                     npu_write32(address=lock_value_address(column, row + 2, 4), value=PARTS)
+            # Copy input 5 counts whole slots, object input 5 counts four
+            # row parts. The previous stage's completion markers prove both
+            # paths drained before their free-count interpretation changes.
+            for column in range(cw.COLS):
+                npu_write32(address=lock_value_address(column, 1, 10), value=2 if copies[column] else 8)
             for column in range(cw.COLS):
                 for row, binding in enumerate(array.cores[column]):
                     for index, value in schedule.params[row * cw.COLS + column]:
@@ -287,26 +464,51 @@ with mlir_mod_ctx() as ctx:
             for column in range(cw.COLS):
                 for row in range(cw.ROWS):
                     npu_write32(address=lock_value_address(column, row + 2, 6), value=1)
-            stage = [t for column in range(cw.COLS) for t in column_stage(column, windows[column], tiles[column], objects)]
-            dma.start(*stage)
-            groups, finishes = {}, [op.group for op in schedule.ops if op.kind == "finish"]
+            stage = [t for column in range(cw.COLS) for t in column_stage(column, windows[column], tiles[column], objects, copies[column])]
+            stage_tasks = [t for channel in stage for t in channel.tasks]
+            counts, bounds = {}, {}
+            groups = {}
             for op in schedule.ops:
                 if op.kind == "group":
                     groups[op.group] = []
+                    bounds[op.group] = {}
                 elif op.kind == "finish":
                     tasks = groups.pop(op.group)
+                    if any(copies):
+                        copy_group(tasks, tensors, counts, stage)
+                        del bounds[op.group]
+                        continue
                     drains = [t for t in tasks if t.lease.channel.direction.name == "S2MM"]
-                    if op.group == finishes[-1]:  # the stream's last barrier also retires the stage
-                        dma.retire_drained(tasks + stage, drains)
-                    elif drains:
+                    if drains:
                         dma.retire_drained(tasks, drains)
+                        for channel in stage:
+                            if channel.end in bounds[op.group]:
+                                n = bounds[op.group][channel.end]
+                                # A dummy B can follow the last tile. Do not
+                                # claim its transfer completed from that tile.
+                                channel.progress(max(0, n - 1) if channel.end[0] == "B" else n)
                     else:
                         dma.retire_sources(tasks)
+                    del bounds[op.group]
                 else:
+                    if any(copies):
+                        groups[op.group].append(op)
+                        continue
+                    kind = op.fifo[0]
+                    unit = {"A": WINDOW_ELEMENTS, "C": TILE_ELEMENTS, "B": OBJECT_RECORDS,
+                            "M_IN": cw.MERGE_OBJ, "M_OUT": cw.MERGE_OBJ}[kind]
+                    n = counts.get(op.fifo, 0) + transferred(op) // unit
+                    counts[op.fifo] = bounds[op.group][op.fifo] = n
+                    for channel in stage:
+                        if channel.end == op.fifo:
+                            channel.ensure(n)
                     task = shim_task(op, tensors)
                     dma.start(task)
                     groups[op.group].append(task)
             assert not groups, "every task group finishes"
+            markers, drains = completion_tasks(xe)
+            dma.start(*markers)
+            dma.retire_drained(markers + stage_tasks, drains)
     ctx.module.operation.verify()
     (out / "generated.mlir").write_text(str(ctx.module))
     for kernel in kernels.values():
@@ -327,7 +529,8 @@ def nbytes(ty):
     + ("__" + schedule.selection.identity if schedule.selection else ""),
     "compat_image": (f"conv3x3w-{schedule.selection.identity}.xclbin" if schedule.selection
                      else cw.xclbin_name(stream["program"])),
-    "bytes": [nbytes(t) for t in (schedule.X_ty, schedule.B_ty, schedule.C_ty, schedule.Xe_ty, schedule.S_ty)],
-    "windows": windows, "tiles": tiles, "objects": objects,
+    "bytes": [nbytes(t) for t in (schedule.X_ty, schedule.B_ty, schedule.C_ty, XE_TYPE, schedule.S_ty)],
+    "completion_bytes": 128,
+    "windows": windows, "tiles": tiles, "objects": objects, "copies": copies,
     "core_arena": [core_plan.arena_offset, core_plan.arena_bytes]}, indent=2))
 print("WINDOW SHARED IMAGE BUILT", flush=True)
