@@ -247,6 +247,7 @@ void log_submission(const ChainProgram& prog, const StreamList& stream, const st
 // freed after the run (never replayed).
 void submit(ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets, ShimBo* base,
             const char* phase, bool keep) {
+  std::lock_guard<std::mutex> program_lock(prog.mutex);
   log_submission(prog, stream, targets, base, phase);
   // Replay: the same keys and target addresses as this submission had last
   // time => its uploaded stream as it is (no join, patch or upload).

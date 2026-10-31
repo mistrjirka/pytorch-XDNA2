@@ -4317,6 +4317,9 @@ bool npu_adam_weight(const at::Tensor& weight);  // adam_engine: its optimizer s
 struct ChainProgram {
   std::string name;
   ShimKernel* kernel = nullptr;
+  // Guards words and instr: the weight-update program is also submitted from
+  // the async dW helper thread (run_dw_batch).
+  std::mutex mutex;
   std::map<std::string, std::vector<uint32_t>> words;
   std::vector<InstrPiece> instr;  // the last submission's dispatches (not replayed)
   bool xclbin_requested = false;
@@ -4351,7 +4354,6 @@ struct XdnaConv3x3wDwRuntime {
 
   std::mutex mutex;
   ShimKernel* kernel = nullptr;
-  std::map<std::string, std::pair<ShimBo*, size_t>> streams;  // instr, words
   ShimBo* c = nullptr;
   void* c_ptr = nullptr;
 
@@ -4525,87 +4527,41 @@ struct XdnaConv3x3wDwRuntime {
 
   // gw [cout][cin][3][3] bf16 (host memory) = dW of the conv, from the packed
   // operands of pack_operands().
-  void compute(uint16_t* gw, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
-    {
-      std::lock_guard<std::mutex> guard(mutex);
-      load_kernel();
-    }
-    xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
-    std::lock_guard<std::mutex> guard(mutex);
-    if (job.x_mat) job.x_mat->wait();
-    ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
-    ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
-    // Stride 2: dW' of the phase conv first, then its real taps.
-    std::vector<uint16_t> phase_dw(p.stride2 ? size_t(p.cout * p.cin * 9) : 0);
-    uint16_t* const gw_out = gw;
-    if (p.stride2) gw = phase_dw.data();
-    const int64_t co_passes = ceil_div(p.cochunks, 2);
-    for (size_t i = 0; i < p.passes.size(); ++i) {
-      const auto& key = p.passes[i].first;
-      auto it = streams.find(key);
-      if (it == streams.end()) {
-        auto blob = XdnaGemmRuntime::read_file(builder.path(key).string());
-        auto* instr = alloc_instr_bo(kernel, blob.size());
-        TORCH_CHECK(instr && shim_bo_write(instr, blob.data(), blob.size(), 0) == 0 &&
-                        shim_bo_sync_to_device(instr) == 0,
-                    "failed to upload conv3x3w_dw stream: ", shim_last_error());
-        it = streams.emplace(key, std::make_pair(instr, blob.size() / 4)).first;
-      }
-      {
-        ScopedMappedCpu run_phase("npu_conv3x3w.dw.run");
-        const auto t0 = std::chrono::steady_clock::now();
-        ShimBo* data[3] = {x_bo, d_bo, c};
-        note_dispatch(kernel, "dW");
-        TORCH_CHECK(shim_run_kernel(kernel, 3, it->second.first, it->second.second, data, 3) == 0,
-                    "conv3x3w_dw dispatch failed: ", shim_last_error());
-        TORCH_CHECK(shim_bo_sync_from_device(c) == 0,
-                    "failed to sync conv3x3w_dw output: ", shim_last_error());
-        static const bool trace = [] {
-          const char* e = std::getenv("XDNA_CONV3X3W_TRACE");
-          return e != nullptr && e[0] != 0 && e[0] != '0';
-        }();
-        if (trace)
-          std::fprintf(stderr, "TRACE dw %s run+sync %.3f ms\n", key.c_str(),
-                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-      }
-      // C [6 col][4 row][3 dx][8 ci blk][4 co blk][8 ci][8 co] fp32; column =
-      // 3 * local input chunk + dy, row = 32-channel slice of the 128 outputs.
-      ScopedMappedCpu unpack_phase("npu_conv3x3w.dw.unpack");
-      const float* cf = static_cast<const float*>(c_ptr);
-      const int64_t ci_pass = static_cast<int64_t>(i) / co_passes;
-      const int64_t co_pass = static_cast<int64_t>(i) % co_passes;
-      for (int64_t col = 0; col < kCols; ++col) {
-        // Stride 2 (--s2): column col holds phase kDwStride2Cols[col][0] of
-        // real chunk ci_pass at kernel row kDwStride2Cols[col][1].
-        const int64_t ci0 = p.stride2
-            ? (kDwStride2Cols[col][0] * (p.chunks / 4) + ci_pass) * 64
-            : (2 * ci_pass + col / 3) * 64;
-        const int64_t dy = p.stride2 ? kDwStride2Cols[col][1] : col % 3;
-        if (ci0 >= p.cin) continue;
-        for (int64_t row = 0; row < kRows; ++row) {
-          const int64_t co0 = 2 * co_pass * 64 + row * 32;
-          if (co0 >= p.cout) continue;
-          const float* t = cf + (col * kRows + row) * kAcc;
-          for (int64_t dx = 0; dx < 3; ++dx)
-            for (int64_t cib = 0; cib < 8; ++cib)
-              for (int64_t cob = 0; cob < 4; ++cob)
-                for (int64_t a = 0; a < 8; ++a) {
-                  const int64_t ci = ci0 + cib * 8 + a;
-                  if (ci >= p.cin) continue;
-                  const float* src = t + (((dx * 8 + cib) * 4 + cob) * 8 + a) * 8;
-                  for (int64_t e = 0; e < 8; ++e) {
-                    const int64_t co = co0 + cob * 8 + e;
-                    if (co >= p.cout) continue;
-                    gw[((co * p.cin + ci) * 3 + dy) * 3 + dx] =
-                        c10::BFloat16(src[e]).x;
-                  }
+  // C [6 col][4 row][3 dx][8 ci blk][4 co blk][8 ci][8 co] fp32 of pass i
+  // into gw [cout][cin][3][3] bf16 (stride 2: the phase conv's dW); column =
+  // 3 * local input chunk + dy, row = 32-channel slice of the 128 outputs.
+  static void unpack_pass(uint16_t* gw, const Conv3x3wDwPlan& p, size_t i, const float* cf) {
+    const int64_t ci_pass = static_cast<int64_t>(i) / ceil_div(p.cochunks, 2);
+    const int64_t co_pass = static_cast<int64_t>(i) % ceil_div(p.cochunks, 2);
+    for (int64_t col = 0; col < kCols; ++col) {
+      // Stride 2 (--s2): column col holds phase kDwStride2Cols[col][0] of
+      // real chunk ci_pass at kernel row kDwStride2Cols[col][1].
+      const int64_t ci0 = p.stride2
+          ? (kDwStride2Cols[col][0] * (p.chunks / 4) + ci_pass) * 64
+          : (2 * ci_pass + col / 3) * 64;
+      const int64_t dy = p.stride2 ? kDwStride2Cols[col][1] : col % 3;
+      if (ci0 >= p.cin) continue;
+      for (int64_t row = 0; row < kRows; ++row) {
+        const int64_t co0 = 2 * co_pass * 64 + row * 32;
+        if (co0 >= p.cout) continue;
+        const float* t = cf + (col * kRows + row) * kAcc;
+        for (int64_t dx = 0; dx < 3; ++dx)
+          for (int64_t cib = 0; cib < 8; ++cib)
+            for (int64_t cob = 0; cob < 4; ++cob)
+              for (int64_t a = 0; a < 8; ++a) {
+                const int64_t ci = ci0 + cib * 8 + a;
+                if (ci >= p.cin) continue;
+                const float* src = t + (((dx * 8 + cib) * 4 + cob) * 8 + a) * 8;
+                for (int64_t e = 0; e < 8; ++e) {
+                  const int64_t co = co0 + cob * 8 + e;
+                  if (co >= p.cout) continue;
+                  gw[((co * p.cin + ci) * 3 + dy) * 3 + dx] =
+                      c10::BFloat16(src[e]).x;
                 }
-        }
+              }
       }
     }
-    if (p.stride2) stride2_taps(gw_out, gw, p);
   }
-
   // The passes' _g streams (conv3x3w_dw --g-state): the dW written into the
   // G slots of a parameter's optimizer state s (adam.py's order), no
   // output sync or unpack.
@@ -4619,8 +4575,26 @@ struct XdnaConv3x3wDwRuntime {
   // moved onto `base` (any-BO patching, as the chains): one submission per
   // weight (compute_state), or every weight's and the optimizer step's
   // (adam_engine::run_fused).  The caller holds the mutex, the kernel loaded.
-  // The words of the _g stream `key` (guarded by mutex).
-  const std::vector<uint32_t>& state_words_of(const std::string& key) {
+  // One pass's output tile, C [6 col][4 row][3 dx][8 ci blk][4 co blk][8 ci][8 co] fp32.
+  static constexpr size_t kPassBytes = static_cast<size_t>(kCols * kRows * kAcc) * 4;
+  // A job's passes into C tiles, pass i at off + i * kPassBytes of c_out, as
+  // entries of a weight-update submission on `prog` ("dw:" keys).
+  void pass_entries(ChainProgram& prog, chain_exec::StreamList& stream, std::vector<chain_exec::Targets>& targets,
+                    ShimBo* c_out, uint64_t off, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
+    if (job.x_mat) job.x_mat->wait();
+    ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
+    ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
+    for (size_t i = 0; i < p.passes.size(); ++i) {
+      const auto& key = p.passes[i].first;
+      const auto name = "dw:" + key;
+      std::lock_guard<std::mutex> program_lock(prog.mutex);
+      if (!prog.words.count(name)) prog.words.emplace(name, words_of(key));
+      stream.emplace_back(name, "");
+      targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{c_out, off + i * kPassBytes}}}});
+    }
+  }
+  // The words of stream `key` (guarded by mutex).
+  const std::vector<uint32_t>& words_of(const std::string& key) {
     auto it = state_words.find(key);
     if (it == state_words.end()) {
       auto blob = XdnaGemmRuntime::read_file(builder.path(key).string());
@@ -4641,7 +4615,8 @@ struct XdnaConv3x3wDwRuntime {
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
     for (const auto& pass : p.passes) {
       const auto key = pass.first + "_g", name = "dw:" + key;
-      if (!prog.words.count(name)) prog.words.emplace(name, state_words_of(key));
+      std::lock_guard<std::mutex> program_lock(prog.mutex);
+      if (!prog.words.count(name)) prog.words.emplace(name, words_of(key));
       stream.emplace_back(name, "");
       targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}});
     }
@@ -4653,7 +4628,7 @@ struct XdnaConv3x3wDwRuntime {
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
     const chain_exec::Targets t{{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}};
     for (const auto& pass : p.passes) {
-      auto w = state_words_of(pass.first + "_g");
+      auto w = words_of(pass.first + "_g");
       chain_exec::patch_targets(w, t, base);
       chain_exec::join(joined, w);
     }
@@ -4683,20 +4658,18 @@ struct XdnaConv3x3wDwRuntime {
     TORCH_CHECK(shim_run_kernel(kernel, 3, joined_bo, joined.size(), data, 3) == 0, "conv3x3w_dw dispatch failed: ",
                 shim_last_error());
   }
-  // Instruction-memory pressure: the per-pass streams (compute() uploads a
-  // missing one again) and the joined buffer, when no dispatch is in flight.
+  // Instruction-memory pressure: the joined buffer, when no dispatch is in
+  // flight.
   bool evict_instr() {
     std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
     if (!lock) return false;
-    bool freed = joined_bo != nullptr || !streams.empty();
-    for (auto& [key, s] : streams) shim_bo_free(s.first);
-    streams.clear();
+    const bool freed = joined_bo != nullptr;
     if (joined_bo) shim_bo_free(joined_bo);
     joined_bo = nullptr;
     joined_bytes = 0;
     return freed;
   }
-  std::map<std::string, std::vector<uint32_t>> state_words;  // the _g streams' words (guarded by mutex)
+  std::map<std::string, std::vector<uint32_t>> state_words;  // the passes' stream words (guarded by mutex)
   ShimBo* joined_bo = nullptr;  // their joined submission (guarded by mutex)
   size_t joined_bytes = 0;
 
@@ -4719,6 +4692,149 @@ struct XdnaConv3x3wDwRuntime {
 std::unique_ptr<XdnaConv3x3wDwRuntime>& conv3x3w_dw_runtime_slot() {
   static auto* slot = new std::unique_ptr<XdnaConv3x3wDwRuntime>();
   return *slot;
+}
+
+// The weight-update program of a loaded kernel (dW and Adam streams share
+// it): one per kernel, process lifetime.
+ChainProgram& weight_update_program(ShimKernel* kernel) {
+  static auto* programs = new std::map<ShimKernel*, ChainProgram>();
+  static std::mutex mutex;  // main thread and the async dW helper
+  std::lock_guard<std::mutex> lock(mutex);
+  auto& prog = (*programs)[kernel];
+  prog.name = "weight_update";
+  prog.kernel = kernel;
+  return prog;
+}
+
+// Plan B4: the step's dW of weights without optimizer-engine state (64-channel,
+// 1x1, stem, 4x4 and transposed convs, a weight before its state exists) are
+// not started one by one.  They register here; the first one needed (the
+// weight-update submission, or a reader of one gradient) runs every pending
+// one as ONE submission after the last dX, each pass into its own C tile.
+struct PendingDw {
+  std::weak_ptr<DeferredHostJob> job;
+  XdnaConv3x3wDwRuntime* rt = nullptr;
+  Conv3x3wDwPlan plan;
+  std::shared_ptr<Conv3x3wDwJob> dw;
+  uint16_t* gw = nullptr;  // the gradient's host bytes [cout][cin][3][3]
+};
+struct PendingDws {
+  std::mutex m;
+  std::vector<PendingDw> v;
+};
+PendingDws& pending_dws() {
+  static auto* p = new PendingDws();  // process lifetime
+  return *p;
+}
+void register_pending_dw(PendingDw e) {
+  auto& p = pending_dws();
+  std::lock_guard<std::mutex> lock(p.m);
+  std::erase_if(p.v, [](const PendingDw& x) { return x.job.expired(); });
+  p.v.push_back(std::move(e));
+}
+
+// A batch of claimed dW jobs: each one's passes at `off` of the C tiles.
+struct DwBatch {
+  struct Item {
+    std::shared_ptr<DeferredHostJob> job;  // null: the caller's own (already running) job
+    PendingDw e;
+    uint64_t off = 0;
+  };
+  std::vector<Item> items;
+  std::shared_ptr<Conv3x3wPacked> c;
+};
+
+// Claims every registered dW of runtime rt still pending; `own` (the
+// caller's running job's dW) joins unclaimed.
+DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
+  DwBatch b;
+  auto& p = pending_dws();
+  std::lock_guard<std::mutex> lock(p.m);
+  std::erase_if(p.v, [&](const PendingDw& e) {
+    auto job = e.job.lock();
+    if (!job) return true;
+    if (e.dw.get() == own) {
+      b.items.push_back({nullptr, e});
+      return true;
+    }
+    if (e.rt != rt) return false;
+    if (!job->claim()) {
+      // Running: its own run_dw_batch (its claimer) still needs the entry.
+      std::lock_guard<std::mutex> job_lock(job->m);
+      return job->state != DeferredHostJob::State::Running;
+    }
+    b.items.push_back({std::move(job), e});
+    return true;
+  });
+  return b;
+}
+
+// The batch's passes as entries of a submission on prog.
+void add_dw_batch(DwBatch& b, ChainProgram& prog, chain_exec::StreamList& stream,
+                  std::vector<chain_exec::Targets>& targets) {
+  using R = XdnaConv3x3wDwRuntime;
+  size_t passes = 0;
+  for (const auto& it : b.items) passes += it.e.plan.passes.size();
+  if (!passes) return;
+  b.c = acquire_npu_out(passes * R::kPassBytes);
+  uint64_t off = 0;
+  for (auto& it : b.items) {
+    std::lock_guard<std::mutex> lock(it.e.rt->mutex);
+    it.off = off;
+    it.e.rt->pass_entries(prog, stream, targets, b.c->bo, off, it.e.plan, *it.e.dw);
+    off += it.e.plan.passes.size() * R::kPassBytes;
+  }
+}
+
+// After the submission: every gradient from its C tiles, the claimed jobs
+// done (with the failure, if any, which it returns).
+std::exception_ptr finish_dw_batch(DwBatch& b, std::exception_ptr failure) {
+  using R = XdnaConv3x3wDwRuntime;
+  if (!failure && b.c) {
+    try {
+      ScopedMappedCpu unpack_phase("npu_conv3x3w.dw.unpack");
+      TORCH_CHECK(shim_bo_sync_from_device(b.c->bo) == 0, "failed to sync conv3x3w_dw output: ", shim_last_error());
+      const auto* cf = static_cast<const uint8_t*>(b.c->ptr);
+      for (const auto& it : b.items) {
+        const auto& plan = it.e.plan;
+        // Stride 2: dW' of the phase conv first, then its real taps.
+        std::vector<uint16_t> phase_dw(plan.stride2 ? size_t(plan.cout * plan.cin * 9) : 0);
+        uint16_t* gw = plan.stride2 ? phase_dw.data() : it.e.gw;
+        for (size_t i = 0; i < plan.passes.size(); ++i)
+          R::unpack_pass(gw, plan, i, reinterpret_cast<const float*>(cf + it.off + i * R::kPassBytes));
+        if (plan.stride2) R::stride2_taps(it.e.gw, gw, plan);
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+  }
+  for (auto& it : b.items) {
+    *it.e.dw = Conv3x3wDwJob();  // drops the packed operands
+    if (it.job) it.job->complete_claimed(failure);
+  }
+  return failure;
+}
+
+// A reader needs one registered dW: every pending one of its runtime runs now,
+// as one submission.
+void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
+  {
+    std::lock_guard<std::mutex> lock(rt->mutex);
+    rt->load_kernel();
+  }
+  auto b = claim_pending_dws(rt, own);
+  auto& prog = weight_update_program(rt->kernel);
+  chain_exec::StreamList stream;
+  std::vector<chain_exec::Targets> targets;
+  std::exception_ptr failure;
+  try {
+    add_dw_batch(b, prog, stream, targets);
+    // Not kept: see the weight-update submission's comment (instruction pool).
+    if (!stream.empty()) chain_exec::submit(prog, stream, targets, b.c->bo, "npu_conv3x3w.dw.run", false);
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  if (auto f = finish_dw_batch(b, failure)) std::rethrow_exception(f);  // the caller's own job reports it
 }
 
 // ---- Optimizer engine (plan step 5; xdna_train/_designs/adam.py) ----
@@ -5192,10 +5308,20 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
         else q->g_job->run_or_wait();
         g_npu_adam_g_state.fetch_add(1, std::memory_order_relaxed);
         g_in_state[i] = true;
-      } else {
+      } else if (q) {
         ensure_host_current(gs[i]);
       }
     }
+  }
+  // Every other pending dW of the step (weights the host steps) joins this
+  // submission; their gradients are read after it (no switch back).
+  DwBatch host_dws;
+  if (auto& dwrt = conv3x3w_dw_runtime_slot()) {
+    {
+      std::lock_guard<std::mutex> lock(dwrt->mutex);
+      dwrt->load_kernel();
+    }
+    if (dwrt->kernel == slot->kernel) host_dws = claim_pending_dws(dwrt.get(), nullptr);
   }
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> runs;
   std::exception_ptr failure;
@@ -5207,17 +5333,13 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       step_prepare(*npu[i].first, ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw, g_in_state[i]);
       runs.push_back(npu[i]);
     }
-    // One submission on the weight-update program: every planned dW's
-    // passes, then each parameter's step (patched to its own S, P, F, D).
-    static auto* wu = new ChainProgram();  // process lifetime
-    wu->name = "weight_update";
-    if (wu->kernel != slot->kernel) {  // another cache's program: its words too
-      wu->kernel = slot->kernel;
-      wu->words.clear();
-      wu->instr.clear();  // (their BOs went with that kernel's group)
-    }
+    // One submission on the weight-update program: the host-stepped
+    // weights' dW, every planned dW's passes, then each parameter's step
+    // (patched to its own S, P, F, D).
+    auto* wu = &weight_update_program(slot->kernel);
     chain_exec::StreamList stream;
     std::vector<chain_exec::Targets> targets;
+    add_dw_batch(host_dws, *wu, stream, targets);
     for (const auto& pl : planned) {
       auto* dw = pl.q->g_rt;
       std::unique_lock<std::mutex> guard(dw->mutex);
@@ -5229,10 +5351,11 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
         dw->compute_state(pl.q->s->bo, pl.q->g_plan, *pl.dw);
       }
     }
-    if (!runs.empty()) {
+    {
       std::lock_guard<std::mutex> lock(slot->mutex);
       for (const auto& [q, words] : runs) {
         const auto name = "adam:" + q->key;
+        std::lock_guard<std::mutex> program_lock(wu->mutex);
         if (!wu->words.count(name)) wu->words.emplace(name, *words);
         stream.emplace_back(name, "");
         targets.push_back({{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}});
@@ -5241,16 +5364,21 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       // cannot hold it too (resnet18: keeping it made every chain stream
       // re-upload each step).  TODO(B5): count instruction memory in the
       // partition; replay it once the pool's budget is known.
-      chain_exec::submit(*wu, stream, targets, runs[0].first->s->bo, "npu_adam.run", false);
+      if (!stream.empty())
+        chain_exec::submit(*wu, stream, targets, runs.empty() ? host_dws.c->bo : runs[0].first->s->bo, "npu_adam.run",
+                           false);
     }
   } catch (...) {
     failure = std::current_exception();
   }
+  failure = finish_dw_batch(host_dws, failure);
   for (auto& pl : planned) {
     *pl.dw = Conv3x3wDwJob();  // drops the packed operands
     pl.job->complete_claimed(failure);
   }
   if (failure) std::rethrow_exception(failure);
+  for (size_t i = 0; i < ps.size(); ++i)
+    if (!npu[i].first) ensure_host_current(gs[i]);
   for (size_t i = 0; i < ps.size(); ++i)
     if (npu[i].first) step_finish(*npu[i].first, ps[i], ms[i], vs[i]);
   if (left == ps.size()) return false;
@@ -9382,15 +9510,13 @@ convolution_backward_overrideable_xdna(
       // dX; revisit when a measured gap between the last dX and the
       // optimizer node shows NPU idle time worth it.
     } else {
-      auto host_job = std::make_shared<DeferredHostJob>(
-          [job = w3_dw_job, gw_ptr, rt, plan = *w3_dw_plan]() {
-            rt->compute(gw_ptr, plan, *job);
-            *job = Conv3x3wDwJob();
-          });
+      // Plan B4: batched with the step's other dWs (run_dw_batch).  The async
+      // helper, when it starts one after the last dX, so starts the batch: it
+      // overlaps the rest of backward.
+      auto host_job = std::make_shared<DeferredHostJob>([job = w3_dw_job, rt]() { run_dw_batch(rt, job.get()); });
       set_pending_host_write(gw, host_job);
-      if (async_dw_enabled()) {
-        DeferredJobLauncher::instance().add(host_job);
-      }
+      register_pending_dw({host_job, rt, *w3_dw_plan, w3_dw_job, gw_ptr});
+      if (async_dw_enabled()) DeferredJobLauncher::instance().add(host_job);
     }
   }
   async_dw_maybe_kick();
