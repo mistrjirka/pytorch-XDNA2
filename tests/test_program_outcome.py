@@ -10,11 +10,13 @@ import tempfile
 import unittest
 
 from xdna_train._designs.program_catalogue import DwRequest, ProgramRequest
-from xdna_train._designs.program_outcome import export_program_outcome
+from xdna_train._designs.program_outcome import export_program_outcome, program_requirement
 
 SOURCE = "0123456789abcdef"
 REQUEST = ProgramRequest((DwRequest(),))
 CANONICAL = json.dumps(REQUEST.to_dict(), sort_keys=True, separators=(",", ":"))
+CAPABILITIES = program_requirement(REQUEST.to_dict())["capabilities"]
+CAPABILITY_BYTES = 4 + sum(4 + len(name.encode()) for name in CAPABILITIES)
 
 
 def report():
@@ -120,8 +122,18 @@ int main(int argc, char** argv) {
             path = export_program_outcome(folder, SOURCE, REQUEST.to_dict())
             original = path.read_bytes()
             cases = [original[:n] for n in (0, 8, 12, 51, len(original) - 1)]
-            cases += [original + b"extra", b"XDNAOUT2" + original[8:]]
-            first_core = 52 + len(CANONICAL.encode()) + 24
+            cases += [original + b"extra", b"XDNAOUT3" + original[8:]]
+            first_core = 52 + len(CANONICAL.encode()) + CAPABILITY_BYTES + 24
+            capabilities = 52 + len(CANONICAL.encode())
+            for offset, value in ((capabilities, 0), (capabilities, 0xffffffff), (capabilities + 4, 0)):
+                changed = bytearray(original)
+                struct.pack_into("<I", changed, offset, value)
+                cases.append(bytes(changed))
+            duplicate_caps = bytearray(original[:capabilities] + struct.pack("<I", 2) +
+                                       original[capabilities + 4:capabilities + CAPABILITY_BYTES] * 2 +
+                                       original[capabilities + CAPABILITY_BYTES:])
+            struct.pack_into("<I", duplicate_caps, 8, len(duplicate_caps))
+            cases.append(bytes(duplicate_caps))
             # Length, status, request length, stack budget, core count, duplicate
             # coordinates, code/data extent and reserved stack are independent.
             for offset, value in ((8, 0xffffffff), (12, 3), (48, 8193),
@@ -153,7 +165,7 @@ int main(int argc, char** argv) {
             path = export_program_outcome(folder, SOURCE, REQUEST.to_dict())
             original = path.read_bytes()
             self.decode(path, "conflict")
-            offset = 52 + len(CANONICAL.encode())
+            offset = 52 + len(CANONICAL.encode()) + CAPABILITY_BYTES
             for changed_offset, fmt, value in ((offset, "I", 3), (offset + 4, "Q", 65536),
                                                 (offset + 4, "Q", 1 << 63), (offset + 12, "Q", 1024)):
                 changed = bytearray(original)

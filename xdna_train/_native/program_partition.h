@@ -26,6 +26,14 @@ struct Stage {
 struct Unbuilt {};
 struct Verified {};
 enum class Resource { Code, CoreData, MemoryTileData };
+inline const char* resource_name(Resource resource) {
+  switch (resource) {
+    case Resource::Code: return "code";
+    case Resource::CoreData: return "core_data";
+    case Resource::MemoryTileData: return "memory_tile_data";
+  }
+  throw std::invalid_argument("unknown program resource");
+}
 struct Rejected {
   Resource resource;
   int64_t required = 0, capacity = 0;

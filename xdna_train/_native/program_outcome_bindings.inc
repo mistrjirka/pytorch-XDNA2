@@ -14,11 +14,7 @@ m.def("read_program_outcome", [](const std::string& path, const std::string& sou
   } else {
     const auto& conflict = std::get<program_partition::Rejected>(outcome->result);
     result["status"] = "conflict";
-    switch (conflict.resource) {
-      case program_partition::Resource::Code: result["resource"] = "code"; break;
-      case program_partition::Resource::CoreData: result["resource"] = "core_data"; break;
-      case program_partition::Resource::MemoryTileData: result["resource"] = "memory_tile_data"; break;
-    }
+    result["resource"] = program_partition::resource_name(conflict.resource);
     result["required"] = conflict.required;
     result["capacity"] = conflict.capacity;
   }

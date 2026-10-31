@@ -28,14 +28,6 @@ m.def("choose_programs", [](const pybind11::list& stage_data, const pybind11::li
     TORCH_CHECK(value == "memory_tile_data", "XDNA program partition: unknown resource ", value);
     return pp::Resource::MemoryTileData;
   };
-  auto resource_name = [](pp::Resource value) {
-    switch (value) {
-      case pp::Resource::Code: return "code";
-      case pp::Resource::CoreData: return "core_data";
-      case pp::Resource::MemoryTileData: return "memory_tile_data";
-    }
-    TORCH_CHECK(false, "XDNA program partition: invalid resource");
-  };
   std::vector<pp::Stage> stages;
   for (const auto& value : stage_data) {
     auto d = value.cast<py::dict>();
@@ -73,7 +65,7 @@ m.def("choose_programs", [](const pybind11::list& stage_data, const pybind11::li
       py::dict boundary;
       const auto& proof = ready->conflicts[i];
       boundary["stage"] = ready->switches[i];
-      boundary["resource"] = resource_name(proof.resource);
+      boundary["resource"] = pp::resource_name(proof.resource);
       boundary["required"] = proof.required;
       boundary["capacity"] = proof.capacity;
       boundaries.append(boundary);

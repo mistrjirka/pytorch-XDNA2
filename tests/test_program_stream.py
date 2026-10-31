@@ -1,5 +1,4 @@
 """Resolve emitted stream selectors from the compiler catalogue in native code."""
-import json
 import os
 from pathlib import Path
 import shutil
@@ -8,10 +7,7 @@ import tempfile
 import unittest
 
 from xdna_train._designs.program_catalogue import catalogue
-
-
-def strings(items):
-    return "{" + ",".join(json.dumps(item) for item in items) + "}"
+from cpp_program_catalogue import catalogue_setup
 
 
 class ProgramStreamTest(unittest.TestCase):
@@ -20,17 +16,7 @@ class ProgramStreamTest(unittest.TestCase):
         if compiler is None:
             self.skipTest("C++ compiler unavailable")
         data = catalogue()
-        window = data["window_stream"]
-        setup = [f'c.target = {json.dumps(data["target"])}; c.profile = {json.dumps(data["profile"])};']
-        for name, engine in data["engines"].items():
-            setup.append(f'c.engine_of.emplace({json.dumps(engine["family"])}, {json.dumps(name)});')
-        setup.append(f'c.fields = {strings(window["fields"])};')
-        for mode in window["modes"]:
-            setup.append(f'c.modes.push_back({{{json.dumps(mode["engine"])}, {strings(mode["any"])}}});')
-        for fragment, field in window["attachments"].items():
-            setup.append(f'c.attachments.emplace_back({json.dumps(fragment)}, {json.dumps(field)});')
-        for engine, fragments in window["compatible"].items():
-            setup.append(f'c.compatible.emplace({json.dumps(engine)}, std::set<std::string>{strings(fragments)});')
+        setup = catalogue_setup(data)
         source = r'''
 #include "program_stream.h"
 #include <cassert>
@@ -97,7 +83,7 @@ SETUP
   try { c.validate(); } catch (const std::invalid_argument&) { invalid = true; }
   assert(invalid);
 }
-'''.replace("SETUP", "\n".join(setup))
+'''.replace("SETUP", setup)
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as folder:
             cpp, binary = Path(folder) / "streams.cpp", Path(folder) / "streams"

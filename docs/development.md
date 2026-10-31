@@ -484,9 +484,11 @@ conflict. Missing and half-published images have no ready transport. Concurrent
 warm lowerings use owned temporary files and atomic replacement.
 
 The versioned little-endian transport is bounded to 16 KiB. It includes source
-and request identities, the exact canonical request bytes, and either the final
-static identity plus all 32 code/data/stack observations or a typed resource
-overflow. `program_outcome.h` checks lengths, identities, capacities, unique core
+and request identities, the exact canonical request bytes, sorted engine
+capabilities, and either the final static identity plus all 32 code/data/stack
+observations or a typed resource overflow. Version 2 adds capabilities for
+native cache discovery. The coordinator re-encodes those capabilities through
+the catalogue and checks exact agreement with the canonical request. `program_outcome.h` checks lengths, identities, capacities, unique core
 coordinates and agreement with image publication. Unknown versions, truncated
 or trailing bytes and malformed results fail rather than create a program cut.
 The image path comes from its cache directory, never from transport data.
@@ -503,6 +505,28 @@ foreign requests, malformed lengths, duplicate cores, invented capacities and
 inconsistent publication. All 20 managed build checks, mixed-engine numerics,
 full regression, six-step ResNet18 and quick_check pass. The intermittent
 StyleNet drift remains a separate open issue.
+
+### Native cold coordination
+
+`program_coordination.h` lowers the actual typed streams to canonical requests,
+forms unions of distinct requirements, prunes dominated coverage and calls the
+cyclic chooser. It reads source-bound native outcomes directly. A cache header
+supplies only a lookup key, never executable facts. Selected results must pass
+the complete decoder and image-publication checks.
+
+Known compatible images can contain extra engines. A later submission can
+reuse one at equal switch cost without rebuilding a smaller image. A larger
+rejected image does not prove that a smaller composition fails. Each ready
+boundary still needs its exact union's verified conflict. A missing union
+becomes another build proposal, not an invented cut. Build work carries a real
+emitted stream's family and shape arguments plus the selected canonical request.
+New registered image families do not need native coordinator cases.
+
+The pybind entry point tests this native service. The production build worker,
+active graph caller, generic executor and unified scheduling are still open.
+The Python coordinator is an equivalence reference during migration, not a
+second permanent policy. Kernel/context and in-flight instruction ownership
+must be preserved when active loading switches.
 
 ### Verified composition failures
 

@@ -56,6 +56,7 @@
 #include "program_partition.h"
 #include "program_stream.h"
 #include "program_outcome.h"
+#include "program_coordination.h"
 
 #include <algorithm>
 #include <atomic>
@@ -12354,6 +12355,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       const auto family = e.cast<py::dict>()["family"].cast<std::string>();
       TORCH_CHECK(streams.engine_of.emplace(family, name.cast<std::string>()).second,
                   "XDNA program stream catalogue: duplicate family ", family);
+      streams.image_order.push_back(name.cast<std::string>());
     }
     const auto window = programs["window_stream"].cast<py::dict>();
     auto names = [](const py::handle& value) {
@@ -12372,14 +12374,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     }
     for (const auto& [fragment, field] : window["attachments"].cast<py::dict>())
       streams.attachments.emplace_back(fragment.cast<std::string>(), field.cast<std::string>());
-    for (const auto& [engine, fragments] : window["compatible"].cast<py::dict>())
+    for (const auto& [engine, fragments] : window["compatible"].cast<py::dict>()) {
+      streams.window_order.push_back(engine.cast<std::string>());
       streams.compatible.emplace(engine.cast<std::string>(), names(fragments));
+    }
     streams.validate();
     step_plan::catalogue() = std::move(c);
     program_stream::catalogue() = std::move(streams);
   }, "The step planner's engine catalogue (xdna_train.planner_catalogue)");
 #include "program_partition_bindings.inc"
 #include "program_outcome_bindings.inc"
+#include "program_coordination_bindings.inc"
   m.def("set_program_resources", [](const std::map<std::string, std::map<std::string, int64_t>>& programs) {
     auto& r = step_plan::program_resources();
     r.clear();

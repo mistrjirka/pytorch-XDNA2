@@ -2,6 +2,8 @@
 
 #include "program_partition.h"
 #include <array>
+#include <codecvt>
+#include <locale>
 #include <map>
 #include <optional>
 
@@ -28,9 +30,36 @@ struct Selection {
   std::vector<std::string> fragments;
   program_partition::Requirement needs;
 };
+// Match the compiler's canonical JSON encoding, including Unicode registry
+// symbols. This encodes requests only. It is not a parser for compiler facts.
+inline std::string quote_json(const std::string& value) {
+  std::wstring_convert<std::codecvt_utf8<char32_t>, char32_t> converter;
+  std::string result = "\"";
+  auto unit = [&](uint32_t c) {
+    constexpr char digits[] = "0123456789abcdef";
+    result += "\\u";
+    for (int shift = 12; shift >= 0; shift -= 4) result += digits[(c >> shift) & 15];
+  };
+  for (char32_t c : converter.from_bytes(value)) {
+    if (c == '"' || c == '\\') { result += '\\'; result += char(c); }
+    else if (c == '\b') result += "\\b";
+    else if (c == '\f') result += "\\f";
+    else if (c == '\n') result += "\\n";
+    else if (c == '\r') result += "\\r";
+    else if (c == '\t') result += "\\t";
+    else if (c < 32 || c >= 127) {
+      if (c >= 0xd800 && c <= 0xdfff) throw std::invalid_argument("invalid UTF-8 catalogue symbol");
+      if (c <= 0xffff) unit(c);
+      else { c -= 0x10000; unit(0xd800 + (c >> 10)); unit(0xdc00 + (c & 1023)); }
+    } else result += char(c);
+  }
+  return result + '"';
+}
+
 struct Catalogue {
   std::string target, profile;
   std::map<std::string, std::string> engine_of;  // stream family -> image engine
+  std::vector<std::string> image_order, window_order;
   std::set<std::string> fields;
   std::vector<Mode> modes;
   std::vector<std::pair<std::string, std::string>> attachments;
@@ -42,6 +71,11 @@ struct Catalogue {
       throw std::invalid_argument("program stream catalogue needs target, profile, engines and a final default mode");
     if (fields != std::set<std::string>(kWindowFields.begin(), kWindowFields.end()))
       throw std::invalid_argument("window stream selector ABI differs from catalogue");
+    std::set<std::string> image_engines;
+    for (const auto& [family, engine] : engine_of) image_engines.insert(engine);
+    if (image_order.size() != image_engines.size() ||
+        std::set<std::string>(image_order.begin(), image_order.end()) != image_engines)
+      throw std::invalid_argument("invalid catalogue image order");
     std::set<std::string> used, engines;
     for (size_t i = 0; i < modes.size(); ++i) {
       const auto& mode = modes[i];
@@ -53,6 +87,8 @@ struct Catalogue {
         used.insert(field);
       }
     }
+    if (window_order.size() != engines.size() || std::set<std::string>(window_order.begin(), window_order.end()) != engines)
+      throw std::invalid_argument("invalid catalogue window order");
     for (const auto& [fragment, field] : attachments) {
       if (fragment.empty() || !fields.count(field)) throw std::invalid_argument("unknown window attachment selector");
       used.insert(field);
@@ -60,6 +96,37 @@ struct Catalogue {
     if (used != fields) throw std::invalid_argument("unused window stream selector");
     for (const auto& [family, engine] : engine_of)
       if (family.empty() || engine.empty()) throw std::invalid_argument("empty program stream family or engine");
+  }
+
+  std::string request_json(const program_partition::Requirement& needs) const {
+    if (needs.profile != target + "/" + profile || needs.capabilities.empty())
+      throw std::invalid_argument("program request profile or capabilities differ from catalogue");
+    auto remaining = needs.capabilities;
+    std::string engines;
+    for (const auto& image : image_order) {
+      std::string entry;
+      if (image == "window") {
+        std::string selected, fragments;
+        std::set<std::string> supported;
+        for (const auto& name : window_order) {
+          if (!remaining.erase("window/engine/" + name)) continue;
+          selected += (selected.empty() ? "" : ",") + quote_json(name);
+          supported.insert(compatible.at(name).begin(), compatible.at(name).end());
+        }
+        for (const auto& [name, field] : attachments) {
+          if (!remaining.erase("window/fragment/" + name)) continue;
+          if (!supported.count(name)) throw std::invalid_argument("program has no compatible attachment for " + name);
+          fragments += (fragments.empty() ? "" : ",") + quote_json(name);
+        }
+        if (!selected.empty())
+          entry = "{\"engine\":\"window\",\"engines\":[" + selected + "],\"fragments\":[" + fragments + "]}";
+      } else if (remaining.erase(image)) {
+        entry = "{\"engine\":" + quote_json(image) + "}";
+      }
+      if (!entry.empty()) engines += (engines.empty() ? "" : ",") + entry;
+    }
+    if (!remaining.empty() || engines.empty()) throw std::invalid_argument("unknown program request capability");
+    return "{\"engines\":[" + engines + "],\"profile\":" + quote_json(profile) + ",\"schema\":1,\"target\":" + quote_json(target) + "}";
   }
 
   Selection select(const Stream& stream) const {

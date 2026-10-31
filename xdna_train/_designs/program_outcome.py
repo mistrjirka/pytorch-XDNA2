@@ -107,6 +107,11 @@ def export_program_outcome(cache, source: str, request: dict):
     if len(canonical) > 8192:
         raise ValueError("program request exceeds native transport limit")
     body = struct.pack("<I16s16sI", 1 if status == "verified" else 2, source.encode(), parsed.identity.encode(), len(canonical)) + canonical
+    capabilities = candidate["capabilities"]
+    body += struct.pack("<I", len(capabilities))
+    for name in capabilities:
+        encoded_name = name.encode()
+        body += struct.pack("<I", len(encoded_name)) + encoded_name
     if status == "verified":
         body += struct.pack("<16sII", data["static_identity"].encode(), data["stack_budget"], len(data["cores"]))
         for core in data["cores"]:
@@ -118,7 +123,7 @@ def export_program_outcome(cache, source: str, request: dict):
             raise ValueError("program conflict exceeds native integer range")
         body += struct.pack("<IQQ", ("code", "core_data", "memory_tile_data").index(conflict["resource"]),
                             conflict["required"], conflict["capacity"])
-    encoded = b"XDNAOUT1" + struct.pack("<I", 12 + len(body)) + body
+    encoded = b"XDNAOUT2" + struct.pack("<I", 12 + len(body)) + body
     if len(encoded) > 16384:
         raise ValueError("program outcome exceeds native transport limit")
     directory = Path(cache) / source / parsed.identity
