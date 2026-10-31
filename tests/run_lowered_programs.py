@@ -1,0 +1,64 @@
+"""Record the zoo's actual lowered streams and propose whole-step cold programs."""
+import json
+from pathlib import Path
+import shlex
+import sys
+import tempfile
+
+import torch
+import xdna_train
+from xdna_train import device, planner_catalogue
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+import model_zoo
+
+xdna_train.register_xdna_device()
+C = device._C
+output = Path(sys.argv[1])
+names = sys.argv[2:] or ["resnet18", "vgg11_128", "unet", "conv_autoencoder", "style_net"]
+results = {}
+for name in names:
+    torch.manual_seed(0)
+    model, batch, loss_fn = model_zoo.MODELS[name]()
+    model = model.to("xdna", torch.bfloat16)
+    optimizer = torch.optim.Adam(model.parameters(), 1e-3)
+    x, y = batch(torch.Generator().manual_seed(0))
+    x = x.to("xdna", torch.bfloat16) if x.is_floating_point() else x.to("xdna")
+    y = y.to("xdna", torch.bfloat16) if y.is_floating_point() else y.to("xdna")
+    losses, fingerprints, lowered, proposals = [], [], [], []
+    for step in range(4):
+        C.record_submissions(step >= 2)
+        C.record_program_streams(step >= 2)
+        optimizer.zero_grad()
+        loss = loss_fn(model(x).float(), y.float() if y.is_floating_point() else y)
+        loss.backward()
+        optimizer.step()
+        losses.append(loss.item())
+        fingerprints.append(C.record_submissions(False))
+        records = C.record_program_streams(False)
+        lowered.append(records)
+        if not records:
+            continue
+        assert len(records) == len(fingerprints[-1])
+        for index, record in enumerate(records):
+            assert len(record["streams"]) == len(fingerprints[-1][index].splitlines()) - 1
+            for stream in record["streams"]:
+                tokens = shlex.split(stream["arguments"])
+                assert len(tokens) % 2 == 0 and "--program" not in tokens, stream
+                arguments = dict(zip(tokens[::2], tokens[1::2]))
+                if stream["family"] == "conv3x3w":
+                    for field, value in stream["selectors"].items():
+                        flag = "max" if field == "maxp" else field.replace("_", "-")
+                        assert value == int(arguments.get("--" + flag, 0)), (field, stream)
+        with tempfile.TemporaryDirectory() as cache:
+            proposal = planner_catalogue.partition_lowered_streams(records, cache, "0123456789abcdef", C.choose_programs)
+        assert proposal["status"] == "needs_build" and len(proposal["requests"]) == 1, proposal
+        stages, locations = planner_catalogue.lowered_program_stages(records)
+        assert len(stages) == sum(len(s["streams"]) for s in records)
+        assert proposal["requests"][0]["request"] == planner_catalogue.merge_program_requests([s["request"] for s in stages])
+        assert proposal["streams"] == locations
+        proposals.append(proposal)
+    results[name] = {"losses": losses, "subs": fingerprints, "lowered": lowered, "proposals": proposals}
+    output.write_text(json.dumps(results, indent=0))
+    print(name, "losses", losses, "lowered streams", [sum(len(s["streams"]) for s in step) for step in lowered], flush=True)
+print("LOWERED WHOLE-STEP PROGRAM PROPOSALS OK", flush=True)

@@ -54,6 +54,7 @@
 #include "conv_pack.h"
 #include "instruction_cache.h"
 #include "program_partition.h"
+#include "program_stream.h"
 
 #include <algorithm>
 #include <atomic>
@@ -4439,7 +4440,7 @@ struct Target {
 using Targets = std::map<uint32_t, std::vector<Target>>;
 void patch_targets(std::vector<uint32_t>& w, const Targets& t, ShimBo* base);
 void join(std::vector<uint32_t>& out, const std::vector<uint32_t>& s);
-using StreamList = std::vector<std::pair<std::string, std::string>>;  // key, build args
+using StreamList = program_stream::StreamList;
 void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& targets, ShimBo* base,
             const char* phase);
 }  // namespace chain_exec
@@ -4693,7 +4694,7 @@ struct XdnaConv3x3wDwRuntime {
       const auto name = "dw:" + key;
       std::lock_guard<std::mutex> program_lock(prog.mutex);
       if (!prog.words.count(name)) prog.words.emplace(name, words_of(key));
-      stream.emplace_back(name, "");
+      stream.push_back({"conv3x3w_dw", name, p.passes[i].second, {}});
       targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{c_out, off + i * kPassBytes}}}});
     }
   }
@@ -4721,7 +4722,7 @@ struct XdnaConv3x3wDwRuntime {
       const auto key = pass.first + "_g", name = "dw:" + key;
       std::lock_guard<std::mutex> program_lock(prog.mutex);
       if (!prog.words.count(name)) prog.words.emplace(name, words_of(key));
-      stream.emplace_back(name, "");
+      stream.push_back({"conv3x3w_dw", name, pass.second + " --g-state 1", {}});
       targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}});
     }
   }
@@ -5466,7 +5467,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
         const auto name = "adam:" + q->key;
         std::lock_guard<std::mutex> program_lock(wu->mutex);
         if (!wu->words.count(name)) wu->words.emplace(name, *words);
-        stream.emplace_back(name, "");
+        stream.push_back({"adam", name, q->args, {}});
         targets.push_back({{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}});
       }
       if (!stream.empty())
@@ -12042,6 +12043,57 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     log.on = on;
     return std::exchange(log.entries, {});
   });
+  // The actual lowered schedule, including pre-runs, for cold program planning.
+  // Convert after taking the records out of the execution log. No graph or
+  // runtime lock is held while Python objects are constructed.
+  m.def("record_program_streams", [](bool on) {
+    namespace py = pybind11;
+    std::vector<chain_exec::LoweredSubmission> records;
+    {
+      auto& log = chain_exec::submission_log();
+      std::lock_guard<std::mutex> lock(log.mutex);
+      log.lowered_on = on;
+      records = std::exchange(log.lowered, {});
+    }
+    const auto& catalogue = program_stream::catalogue();
+    py::list result;
+    for (const auto& record : records) {
+      py::dict submission;
+      submission["program"] = record.program;
+      submission["phase"] = record.phase;
+      py::list streams;
+      for (const auto& entry : record.streams) {
+        const auto selected = catalogue.select(entry);
+        py::dict engine;
+        engine["engine"] = selected.image_engine;
+        if (selected.image_engine == "window") {
+          engine["engines"] = std::vector<std::string>{selected.window_engine};
+          engine["fragments"] = selected.fragments;
+        }
+        py::dict request;
+        request["schema"] = 1;
+        request["target"] = catalogue.target;
+        request["profile"] = catalogue.profile;
+        py::list engines;
+        engines.append(engine);
+        request["engines"] = engines;
+        py::dict stream;
+        stream["family"] = entry.family;
+        stream["key"] = entry.key;
+        stream["arguments"] = entry.arguments;
+        py::dict selectors;
+        if (entry.selectors)
+          for (size_t i = 0; i < program_stream::kWindowFields.size(); ++i)
+            selectors[py::str(program_stream::kWindowFields[i])] = (*entry.selectors)[i];
+        stream["selectors"] = selectors;
+        stream["request"] = request;
+        streams.append(stream);
+      }
+      submission["streams"] = streams;
+      result.append(submission);
+    }
+    return result;
+  });
   m.def("conv3x3w_npu_runs", []() { return g_conv3x3w_npu_runs.load(); });
   m.def("iron_builds_pending", []() {
     int n = 0;
@@ -12290,7 +12342,40 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       c.lowerings.push_back(std::move(l));
     }
     for (const auto& op : d["in_place_outputs"]) c.in_place.insert(op.cast<std::string>());
+    // Parse compiler-owned stream selectors once. Execution and recording use
+    // native data only, never a Python callback while holding graph locks.
+    program_stream::Catalogue streams;
+    const auto programs = d["programs"].cast<py::dict>();
+    TORCH_CHECK(programs["schema"].cast<int>() == 1, "XDNA program stream catalogue: unknown schema");
+    streams.target = programs["target"].cast<std::string>();
+    streams.profile = programs["profile"].cast<std::string>();
+    for (const auto& [name, e] : programs["engines"].cast<py::dict>()) {
+      const auto family = e.cast<py::dict>()["family"].cast<std::string>();
+      TORCH_CHECK(streams.engine_of.emplace(family, name.cast<std::string>()).second,
+                  "XDNA program stream catalogue: duplicate family ", family);
+    }
+    const auto window = programs["window_stream"].cast<py::dict>();
+    auto names = [](const py::handle& value) {
+      TORCH_CHECK(py::isinstance<py::list>(value), "XDNA program stream catalogue: names must be a list");
+      std::set<std::string> result;
+      for (const auto& item : value.cast<py::list>()) {
+        const auto name = item.cast<std::string>();
+        TORCH_CHECK(!name.empty() && result.insert(name).second, "XDNA program stream catalogue: duplicate or empty name");
+      }
+      return result;
+    };
+    streams.fields = names(window["fields"]);
+    for (const auto& mode : window["modes"].cast<py::list>()) {
+      const auto value = mode.cast<py::dict>();
+      streams.modes.push_back({value["engine"].cast<std::string>(), value["any"].cast<std::vector<std::string>>()});
+    }
+    for (const auto& [fragment, field] : window["attachments"].cast<py::dict>())
+      streams.attachments.emplace_back(fragment.cast<std::string>(), field.cast<std::string>());
+    for (const auto& [engine, fragments] : window["compatible"].cast<py::dict>())
+      streams.compatible.emplace(engine.cast<std::string>(), names(fragments));
+    streams.validate();
     step_plan::catalogue() = std::move(c);
+    program_stream::catalogue() = std::move(streams);
   }, "The step planner's engine catalogue (xdna_train.planner_catalogue)");
 #include "program_partition_bindings.inc"
   m.def("set_program_resources", [](const std::map<std::string, std::map<std::string, int64_t>>& programs) {

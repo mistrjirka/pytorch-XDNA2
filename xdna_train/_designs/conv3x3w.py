@@ -154,7 +154,7 @@ from aie.iron import (Buffer, CompileTime, In, Out, Program,
 from aie.iron.device import Tile
 
 from dma_tasks import ChainDrain, ChainFill
-from engine_catalogue import select_window_program
+from engine_catalogue import select_window_program, window_stream_requirements
 from window_worker import WORKER_KERNELS, create_window_worker
 from program_build import build_stream
 from window_dataflow import create_window_data_path
@@ -622,10 +622,10 @@ def stream_schedule(*,
     selection = select_window_program(engines, program)
     kept = program_keeps(program) if selection is None else selection.bodies
     if selection is not None:
-        stage_engine = ("copy" if merge or split or fu else "coef" if coef else "phase" if phase else
-                        "pool" if pool else "sum" if add else "materialize" if mat else "max" if maxp else "conv")
-        attachments = tuple(name for name, needed in (("prologue", prologue), ("epilogue", epilogue), ("stats", stats))
-                            if needed)
+        stage_engine, attachments = window_stream_requirements({
+            "merge": merge, "split": split, "fold": fold, "unfold": unfold, "coef": coef, "phase": phase,
+            "pool": pool, "add": add, "mat": mat, "maxp": maxp, "prologue": prologue, "stats": stats,
+            "epilogue": epilogue})
         selection.require(stage_engine, attachments)
     drops = tuple(f for f in FRAGMENTS if f not in kept)
     assert not (phase and "phase" in drops), f"program {program} leaves out the phase fragment"

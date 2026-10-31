@@ -4,9 +4,9 @@ import hashlib
 import json
 
 if __package__:
-    from .engine_catalogue import ProgramSelection
+    from .engine_catalogue import ProgramSelection, WINDOW_STREAM_MODES, WINDOW_STREAM_ATTACHMENTS, WINDOW_STREAM_FIELDS, ENGINES
 else:
-    from engine_catalogue import ProgramSelection
+    from engine_catalogue import ProgramSelection, WINDOW_STREAM_MODES, WINDOW_STREAM_ATTACHMENTS, WINDOW_STREAM_FIELDS, ENGINES
 
 
 PROFILE = "broadcast_split_one_hot_v1"
@@ -131,6 +131,10 @@ class ProgramRequest:
 def catalogue():
     return {"schema": 1, "target": TARGET, "profile": PROFILE,
             "stream_abi": json.loads(json.dumps(STREAM_ABI)),
+            "window_stream": {"fields": list(WINDOW_STREAM_FIELDS),
+                              "modes": [{"engine": m["engine"], "any": list(m["any"])} for m in WINDOW_STREAM_MODES],
+                              "attachments": dict(WINDOW_STREAM_ATTACHMENTS),
+                              "compatible": {name: list(e.fragments) for name, e in ENGINES.items()}},
             "engines": {name: {"family": e.family, "adapter": e.adapter, "prefix": e.prefix}
                         for name, e in IMAGE_ENGINES.items()}}
 

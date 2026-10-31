@@ -35,7 +35,7 @@ constexpr uint64_t kRegion = uint64_t(1) << 28;  // conv3x3w.SRC_REGION elements
 constexpr size_t kSumBytes = static_cast<size_t>(R::kGroupOutRows + 64) * R::kN * 2;
 constexpr size_t kScratchBytes = 4 * 64 * 128 * 2 * 2;
 
-using StreamList = std::vector<std::pair<std::string, std::string>>;  // key, build args
+using StreamList = program_stream::StreamList;
 
 // One stream of the window design (conv3x3w.py): its build arguments as
 // data.  key() is conv3x3w.stream_key's name for them, which prebuild.py
@@ -109,7 +109,11 @@ struct WindowStream {
     return a;
   }
 };
-void add_stream(StreamList& list, const WindowStream& s) { list.emplace_back(s.key(), s.args()); }
+void add_stream(StreamList& list, const WindowStream& s) {
+  list.push_back({"conv3x3w", s.key(), s.args(),
+                  program_stream::WindowSelectors{s.merge, s.split, s.fold, s.unfold, s.coef, s.phase, s.pool,
+                                                  s.add, s.mat, s.max, s.prologue, s.stats, s.epilogue}});
+}
 
 // DDR_PATCH (12 words): opcode 0x81, size 48, argument at +8, 64-bit byte
 // offset at +10.  Patches of the arguments in t move to argument 0 (base):
@@ -163,10 +167,9 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
   prog.name = program;
   prog.scratch_binding = rt->scratch_binding;
   bool ready = true;
-  for (auto& [key, args] : stream) {
-    if (key.empty()) continue;
-    args += " --program " + program;
-    ready = rt->builder.ready(key, args) && ready;  // queue every missing one
+  for (const auto& entry : stream) {
+    if (entry.key.empty()) continue;
+    ready = rt->builder.ready(entry.key, entry.arguments + " --program " + program) && ready;  // queue every missing one
   }
   if (!ready) {
     *why = "streams building";
@@ -185,11 +188,12 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
       // Every stream exists, built for another program: one more build of
       // any of them writes this program's xclbin.
       prog.xclbin_requested = true;
-      for (const auto& [key, args] : stream)
-        if (!key.empty()) {
+      for (const auto& entry : stream)
+        if (!entry.key.empty()) {
           auto* b = &rt->builder;
-          if (b->sync) b->build(key, args);
-          else std::thread([b, key = key, args = args] { b->build(key, args); }).detach();
+          const auto args = entry.arguments + " --program " + program;
+          if (b->sync) b->build(entry.key, args);
+          else std::thread([b, key = entry.key, args] { b->build(key, args); }).detach();
           break;
         }
     }
@@ -200,11 +204,11 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
     prog.kernel = shim_kernel_load(xdna_device(), xclbin.c_str(), nullptr, QOS_PRIORITY_NONE);
     TORCH_CHECK(prog.kernel, "failed to load conv3x3w-", program, ".xclbin: ", shim_last_error());
   }
-  for (const auto& [key, args] : stream) {
-    if (key.empty() || prog.words.count(key)) continue;
-    auto blob = XdnaGemmRuntime::read_file(rt->builder.path(key).string());
-    TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "conv3x3w stream is not word aligned: ", key);
-    auto& w = prog.words[key];
+  for (const auto& entry : stream) {
+    if (entry.key.empty() || prog.words.count(entry.key)) continue;
+    auto blob = XdnaGemmRuntime::read_file(rt->builder.path(entry.key).string());
+    TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "conv3x3w stream is not word aligned: ", entry.key);
+    auto& w = prog.words[entry.key];
     w.resize(blob.size() / 4);
     std::memcpy(w.data(), blob.data(), blob.size());
   }
@@ -214,10 +218,15 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
 // Address-free fingerprints of the submissions (record_submissions): the
 // executor refactor (plan B3) must give every submission the same program,
 // streams and buffer bindings.  A buffer is its first-use ordinal and size.
+struct LoweredSubmission {
+  std::string program, phase;
+  StreamList streams;
+};
 struct SubmissionLog {
   std::mutex mutex;
-  bool on = false;
+  bool on = false, lowered_on = false;
   std::vector<std::string> entries;
+  std::vector<LoweredSubmission> lowered;
 };
 SubmissionLog& submission_log() {
   static auto* log = new SubmissionLog();
@@ -227,6 +236,7 @@ void log_submission(const ChainProgram& prog, const StreamList& stream, const st
                     ShimBo* base, const char* phase) {
   auto& log = submission_log();
   std::lock_guard<std::mutex> lock(log.mutex);
+  if (log.lowered_on) log.lowered.push_back({prog.name, phase, stream});
   if (!log.on) return;
   std::map<ShimBo*, size_t> ids;
   auto id = [&](ShimBo* bo) {
@@ -235,7 +245,7 @@ void log_submission(const ChainProgram& prog, const StreamList& stream, const st
   };
   std::string s = std::string(phase) + " " + prog.name + " base=" + id(base);
   for (size_t k = 0; k < stream.size(); ++k) {
-    s += "\n  " + (stream[k].first.empty() ? std::string("-") : stream[k].first);
+    s += "\n  " + (stream[k].key.empty() ? std::string("-") : stream[k].key);
     for (const auto& [arg, ts] : targets[k]) {
       s += " a" + std::to_string(arg) + "=";
       for (const auto& t : ts) s += id(t.bo) + "+" + std::to_string(t.off) + ",";
@@ -292,7 +302,7 @@ void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& 
     cached->last = ++g_replay_instr_clock;
     sig.push_back(shim_bo_address(base));
     for (size_t k = 0; k < stream.size(); ++k) {
-      sig.push_back(std::hash<std::string>{}(stream[k].first));
+      sig.push_back(std::hash<std::string>{}(stream[k].key));
       for (const auto& [arg, ts] : targets[k]) {
         sig.push_back(arg);
         for (const auto& t : ts) sig.push_back(shim_bo_address(t.bo) + t.off);
@@ -318,8 +328,8 @@ void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& 
     ScopedMappedCpu prep_phase("npu_chain.join_upload");
     std::vector<std::vector<uint32_t>> joined(1);
     for (size_t k = 0; k < stream.size(); ++k) {
-      if (stream[k].first.empty()) continue;
-      auto w = prog.words.at(stream[k].first);
+      if (stream[k].key.empty()) continue;
+      auto w = prog.words.at(stream[k].key);
       patch_targets(w, targets[k], base);
       if (!joined.back().empty() && (joined.back().size() + w.size()) * 4 > kMaxDispatchInstrBytes) joined.emplace_back();
       join(joined.back(), w);
@@ -1902,7 +1912,7 @@ struct Exec : ExecBase {
       s.phase = x.size(2);
       const auto key = s.key();
       for (size_t q = 0; q < pstream.size() && pidx[k] < 0; ++q)
-        if (pstream[q].first == key) pidx[k] = int(q);
+        if (pstream[q].key == key) pidx[k] = int(q);
       if (pidx[k] < 0) {
         pidx[k] = int(pstream.size());
         add_stream(pstream, s);
@@ -1920,7 +1930,7 @@ struct Exec : ExecBase {
       s.pool = x.size(2);
       const auto key = s.key();
       for (size_t q = 0; q < pstream.size() && pidx[k] < 0; ++q)
-        if (pstream[q].first == key) pidx[k] = int(q);
+        if (pstream[q].key == key) pidx[k] = int(q);
       if (pidx[k] < 0) {
         pidx[k] = int(pstream.size());
         add_stream(pstream, s);

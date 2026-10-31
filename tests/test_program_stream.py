@@ -1,0 +1,113 @@
+"""Resolve emitted stream selectors from the compiler catalogue in native code."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from xdna_train._designs.program_catalogue import catalogue
+
+
+def strings(items):
+    return "{" + ",".join(json.dumps(item) for item in items) + "}"
+
+
+class ProgramStreamTest(unittest.TestCase):
+    def test_native_stream_requirements_follow_catalogue_modes(self):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        data = catalogue()
+        window = data["window_stream"]
+        setup = [f'c.target = {json.dumps(data["target"])}; c.profile = {json.dumps(data["profile"])};']
+        for name, engine in data["engines"].items():
+            setup.append(f'c.engine_of.emplace({json.dumps(engine["family"])}, {json.dumps(name)});')
+        setup.append(f'c.fields = {strings(window["fields"])};')
+        for mode in window["modes"]:
+            setup.append(f'c.modes.push_back({{{json.dumps(mode["engine"])}, {strings(mode["any"])}}});')
+        for fragment, field in window["attachments"].items():
+            setup.append(f'c.attachments.emplace_back({json.dumps(fragment)}, {json.dumps(field)});')
+        for engine, fragments in window["compatible"].items():
+            setup.append(f'c.compatible.emplace({json.dumps(engine)}, std::set<std::string>{strings(fragments)});')
+        source = r'''
+#include "program_stream.h"
+#include <cassert>
+using namespace program_stream;
+int main() {
+  Catalogue c;
+SETUP
+  c.validate();
+  Stream stream{"conv3x3w", "key", "args", WindowSelectors{}};
+  auto set = [&](const std::string& field, int64_t value) {
+    auto it = std::find(kWindowFields.begin(), kWindowFields.end(), field);
+    assert(it != kWindowFields.end());
+    (*stream.selectors)[size_t(it - kWindowFields.begin())] = value;
+  };
+  assert(c.select(stream).window_engine == "conv");
+  // Every selector can change independently. DMA pre-runs have no matmul,
+  // even when the graph stage that emitted them is a convolution.
+  for (const auto& mode : c.modes) {
+    for (const auto& field : mode.any) {
+      *stream.selectors = {};
+      set(field, 16);
+      const auto selected = c.select(stream);
+      assert(selected.window_engine == mode.engine && selected.fragments.empty());
+      assert(selected.needs.capabilities == std::set<std::string>{"window/engine/" + mode.engine});
+    }
+  }
+  *stream.selectors = {};
+  set("prologue", 2); set("stats", 1); set("epilogue", 128);
+  auto selected = c.select(stream);
+  assert((selected.fragments == std::vector<std::string>{"prologue", "stats", "epilogue"}));
+  assert(selected.needs.capabilities.size() == 4);
+  assert(selected.needs.profile == c.target + "/" + c.profile);
+  bool invalid = false;
+  set("split", 16);
+  try { c.select(stream); } catch (const std::invalid_argument&) { invalid = true; }
+  assert(invalid);  // An attached arithmetic fragment cannot follow a DMA-only mode.
+  *stream.selectors = {};
+  set("mat", 1); set("maxp", 1);
+  assert(c.select(stream).window_engine == "materialize");
+  auto materialize = std::find_if(c.modes.begin(), c.modes.end(), [](const Mode& m) { return m.engine == "materialize"; });
+  auto maximum = std::find_if(c.modes.begin(), c.modes.end(), [](const Mode& m) { return m.engine == "max"; });
+  std::iter_swap(materialize, maximum);
+  c.validate();
+  assert(c.select(stream).window_engine == "max");  // Precedence is data, not a native mode ladder.
+  for (auto family : {"conv3x3w_dw", "adam"}) {
+    Stream fixed{family, "key", "args", {}};
+    assert(c.select(fixed).needs.capabilities == std::set<std::string>{c.engine_of.at(family)});
+    fixed.selectors = WindowSelectors{};
+    invalid = false;
+    try { c.select(fixed); } catch (const std::invalid_argument&) { invalid = true; }
+    assert(invalid);
+  }
+  for (Stream bad : {Stream{"missing", "key", "args", {}}, Stream{"conv3x3w", "key", "args", {}}}) {
+    invalid = false;
+    try { c.select(bad); } catch (const std::invalid_argument&) { invalid = true; }
+    assert(invalid);
+  }
+  set("mat", -1);
+  invalid = false;
+  try { c.select(stream); } catch (const std::invalid_argument&) { invalid = true; }
+  assert(invalid);
+  c.fields.insert("foreign");
+  invalid = false;
+  try { c.validate(); } catch (const std::invalid_argument&) { invalid = true; }
+  assert(invalid);
+}
+'''.replace("SETUP", "\n".join(setup))
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / "streams.cpp", Path(folder) / "streams"
+            cpp.write_text(source)
+            built = subprocess.run([compiler, "-std=c++17", "-O2", "-pthread", "-I", str(root / "xdna_train/_native"),
+                                    str(cpp), "-o", str(binary)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

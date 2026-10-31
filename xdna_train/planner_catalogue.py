@@ -319,3 +319,44 @@ def partition_program_requests(stages: list[dict], cache, source: str, choose) -
         result["requests"] = [{"identity": c["identity"], "request": requests[c["identity"].split("/")[-1]]}
                               for c in candidates if c["identity"] in selected]
     return result
+
+
+def lowered_program_stages(submissions: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Use emitted streams, not graph stage labels, as program requirements."""
+    from ._designs.engine_catalogue import window_stream_requirements
+    from ._designs.program_catalogue import IMAGE_ENGINES, PROFILE, TARGET, ProgramRequest
+
+    if not isinstance(submissions, list):
+        raise ValueError("lowered submissions must be a list")
+    families = {entry.family: name for name, entry in IMAGE_ENGINES.items()}
+    stages, streams = [], []
+    for i, submission in enumerate(submissions):
+        if (not isinstance(submission, dict) or set(submission) != {"program", "phase", "streams"} or
+                any(not isinstance(submission[name], str) or not submission[name] for name in ("program", "phase")) or
+                not isinstance(submission["streams"], list) or not submission["streams"]):
+            raise ValueError("invalid lowered submission")
+        for j, stream in enumerate(submission["streams"]):
+            if (not isinstance(stream, dict) or set(stream) != {"family", "key", "arguments", "selectors", "request"} or
+                    any(not isinstance(stream[name], str) or not stream[name] for name in ("family", "key", "arguments")) or
+                    stream["family"] not in families or not isinstance(stream["selectors"], dict)):
+                raise ValueError("invalid lowered stream")
+            engine = {"engine": families[stream["family"]]}
+            if engine["engine"] == "window":
+                name, fragments = window_stream_requirements(stream["selectors"])
+                engine.update(engines=[name], fragments=list(fragments))
+            elif stream["selectors"]:
+                raise ValueError("non-window stream has window selectors")
+            request = ProgramRequest.from_dict({"schema": 1, "target": TARGET, "profile": PROFILE, "engines": [engine]}).to_dict()
+            if ProgramRequest.from_dict(stream["request"]).to_dict() != request:
+                raise ValueError("native stream requirement differs from compiler catalogue")
+            # Generic streams finish with a full worker-tail barrier, including
+            # DMA-only movers. Host submission breaks do not require image cuts.
+            stages.append({"request": request, "cut_before": True})
+            streams.append({"submission": i, "stream": j, "family": stream["family"], "key": stream["key"],
+                            "arguments": stream["arguments"]})
+    return stages, streams
+
+
+def partition_lowered_streams(submissions: list[dict], cache, source: str, choose) -> dict:
+    stages, streams = lowered_program_stages(submissions)
+    return {**partition_program_requests(stages, cache, source, choose), "streams": streams}

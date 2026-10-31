@@ -436,9 +436,31 @@ produce only the compiler requests needed by the best proposal. Exact conflicts
 remain available as boundary evidence. Equal-cost verified programs avoid
 unnecessary compilation. Request generation has no forward/backward/dW cases.
 
-This core is not yet called by the training graph executor. Request generation
-from lowered streams, including pre-runs, and loading compiler outcomes remain
-integration work. The existing fixed-profile selection is still active.
+The training executor now carries typed stream descriptors: family, key,
+unchanged build arguments and fixed-size window selector values. The compiler
+and native resolver read the same mode/attachment rules exported by
+`engine_catalogue.py`. Requirements come from each emitted stream, including
+copy, phase and pool pre-runs, not the graph stage's Conv/Epi label. dW and
+optimizer entries retain their own family build arguments.
+
+`_C.record_program_streams()` records this ordered schedule beside the existing
+submission fingerprints. It copies native data only during execution. Python
+objects and cold request dictionaries are made after taking the records out of
+the log, outside graph/runtime locks. Recording is off by default.
+`partition_lowered_streams()` validates those requests against the compiler
+catalogue and sends the whole observed schedule to the native chooser. A host
+flush stays a submission boundary, not a mandatory program switch.
+`tests/run_lowered_programs.py` checks real zoo streams and cold proposals.
+The verified steady-step traces contain 398 streams for ResNet18, 101 for
+VGG11, 51 for U-Net, 46 for the autoencoder and 145 for StyleNet. Each stream's
+selectors agree with its build arguments. Full regression and quick_check pass.
+All five losses and numerical bindings match the baseline in this run. This
+passing run does not close the intermittent multi-model drift recorded above.
+
+Active image selection and execution still use the existing fixed-profile
+path. Moving cold build/result transport and loading into graph execution,
+then running selected streams at their final ABI, remains integration work.
+No Python callback under the lazy-graph lock is permitted as a shortcut.
 
 Verification covers actual ready and rejected compiler manifests, cyclic native
 selection, cold whole-step build proposals and cached rejection without another

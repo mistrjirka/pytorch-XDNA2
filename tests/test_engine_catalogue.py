@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train/_designs"))
-from engine_catalogue import ProgramSelection, select_window_program
+from engine_catalogue import ProgramSelection, select_window_program, window_stream_requirements, WINDOW_STREAM_FIELDS
 from program_resources import collect_code_resources, data_placement, parse_allocated_sections, stack_use, observe_stack, ResourceOverflow
 
 
@@ -20,6 +20,21 @@ def elf_report(file, sections):
 
 
 class EngineCatalogueTest(unittest.TestCase):
+    def test_stream_modes_include_layout_preruns_and_only_live_attachments(self):
+        fields = dict.fromkeys(WINDOW_STREAM_FIELDS, 0)
+        for flag, engine in (("merge", "copy"), ("split", "copy"), ("fold", "copy"), ("unfold", "copy"),
+                             ("coef", "coef"), ("phase", "phase"), ("pool", "pool"), ("add", "sum"),
+                             ("mat", "materialize"), ("maxp", "max")):
+            with self.subTest(flag=flag):
+                self.assertEqual(window_stream_requirements(dict(fields, **{flag: 1})), (engine, ()))
+        self.assertEqual(window_stream_requirements(dict(fields, prologue=2, stats=1, epilogue=128)),
+                         ("conv", ("prologue", "stats", "epilogue")))
+        # A copy run does not carry conv code even if another mode flag is set.
+        self.assertEqual(window_stream_requirements(dict(fields, split=16, coef=2)), ("copy", ()))
+        for bad in ({}, {**fields, "foreign": 1}, dict(fields, phase=-1), dict(fields, phase="16")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                window_stream_requirements(bad)
+
     def test_sum_has_no_conv_code(self):
         selection = select_window_program("sum", "base")
         self.assertEqual(selection.kernels, {"materialize_half"})

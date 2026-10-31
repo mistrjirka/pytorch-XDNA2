@@ -40,6 +40,34 @@ FRAGMENT_KERNELS = {
 }
 
 
+# First match wins, as in the window scheduler. Layout pre-runs must name
+# their own engine instead of inheriting the consuming graph stage's needs.
+WINDOW_STREAM_MODES = (
+    {"engine": "copy", "any": ("merge", "split", "fold", "unfold")},
+    {"engine": "coef", "any": ("coef",)},
+    {"engine": "phase", "any": ("phase",)},
+    {"engine": "pool", "any": ("pool",)},
+    {"engine": "sum", "any": ("add",)},
+    {"engine": "materialize", "any": ("mat",)},
+    {"engine": "max", "any": ("maxp",)},
+    {"engine": "conv", "any": ()},
+)
+WINDOW_STREAM_ATTACHMENTS = {"prologue": "prologue", "stats": "stats", "epilogue": "epilogue"}
+WINDOW_STREAM_FIELDS = tuple(dict.fromkeys((*[field for mode in WINDOW_STREAM_MODES for field in mode["any"]],
+                                          *WINDOW_STREAM_ATTACHMENTS.values())))
+
+
+def window_stream_requirements(options):
+    if set(options) != set(WINDOW_STREAM_FIELDS):
+        raise ValueError("window stream requires every catalogue selector")
+    if any(type(value) not in (int, bool) or value < 0 for value in options.values()):
+        raise ValueError("window stream selectors must be nonnegative integers")
+    engine = next(mode["engine"] for mode in WINDOW_STREAM_MODES
+                  if not mode["any"] or any(options[field] for field in mode["any"]))
+    fragments = tuple(name for name, field in WINDOW_STREAM_ATTACHMENTS.items() if options[field])
+    return engine, fragments
+
+
 @dataclass(frozen=True)
 class ProgramSelection:
     engines: tuple[str, ...]

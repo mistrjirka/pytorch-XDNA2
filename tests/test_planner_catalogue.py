@@ -122,6 +122,41 @@ class PlannerCatalogueTest(unittest.TestCase):
         merged = pc.merge_program_requests([coef, conv])
         self.assertEqual(merged["engines"], [{"engine": "window", "engines": ["conv", "coef"], "fragments": ["prologue", "stats"]}])
 
+    def test_lowered_streams_keep_preruns_and_ignore_old_program_labels(self):
+        from xdna_train._designs.engine_catalogue import WINDOW_STREAM_FIELDS
+        from xdna_train._designs.program_catalogue import PROFILE
+
+        base = {"schema": 1, "target": "npu2", "profile": PROFILE}
+        copy_request = {**base, "engines": [{"engine": "window", "engines": ["copy"], "fragments": []}]}
+        state_request = {**base, "engines": [{"engine": "state"}]}
+        copy_stream = {"family": "conv3x3w", "key": "copy", "arguments": "--split 16", "selectors":
+                       dict.fromkeys(WINDOW_STREAM_FIELDS, 0), "request": copy_request}
+        copy_stream["selectors"]["split"] = 16
+        update_stream = {"family": "adam", "key": "adam:step", "arguments": "--chunks 32", "selectors": {},
+                         "request": state_request}
+        submissions = [{"program": "old-family", "phase": "old-phase", "streams": [copy_stream]},
+                       {"program": "different", "phase": "host-flush", "streams": [update_stream, copy_stream]}]
+        stages, locations = pc.lowered_program_stages(submissions)
+        self.assertEqual(stages, [{"request": request, "cut_before": True}
+                                  for request in (copy_request, state_request, copy_request)])
+        self.assertEqual([(s["submission"], s["stream"]) for s in locations], [(0, 0), (1, 0), (1, 1)])
+        with tempfile.TemporaryDirectory() as cache:
+            def choose(needs, candidates):
+                self.assertEqual([n["capabilities"] for n in needs], [["window/engine/copy"], ["state"], ["window/engine/copy"]])
+                self.assertEqual(len(candidates), 1)
+                return {"status": "needs_build", "programs": [candidates[0]["identity"]]}
+            result = pc.partition_lowered_streams(submissions, cache, "0123456789abcdef", choose)
+        self.assertEqual(result["streams"], locations)
+        self.assertEqual(result["requests"][0]["request"]["engines"], [*copy_request["engines"], {"engine": "state"}])
+        for bad_stream in (dict(copy_stream, family="missing"), dict(copy_stream, selectors={}),
+                           dict(copy_stream, request=state_request), dict(update_stream, selectors={"split": 16}),
+                           dict(copy_stream, arguments="")):
+            with self.subTest(stream=bad_stream), self.assertRaises(ValueError):
+                pc.lowered_program_stages([{**submissions[0], "streams": [bad_stream]}])
+        for bad in (None, [{"streams": []}], [{**submissions[0], "streams": []}]):
+            with self.subTest(submissions=bad), self.assertRaises(ValueError):
+                pc.lowered_program_stages(bad)
+
     def test_shared_families_name_their_image(self):
         # device.py configures these families from shared_image: a family
         # missing from the profiles would get its own program silently.
