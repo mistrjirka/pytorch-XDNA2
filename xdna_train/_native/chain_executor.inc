@@ -2325,6 +2325,8 @@ struct Exec : ExecBase {
     int t, dy, dx;
   };
 
+  std::vector<window_inputs::Inputs> inputs = per_stage<window_inputs::Inputs>();
+
   std::vector<int64_t> x0;
   // cw / cdy: the padded widths the streams and buffers use (Grid::pad);
   // cw_r / cdy_r: the tensors' channels; cdx_r: a dX stage's dX channels.
@@ -2368,6 +2370,7 @@ struct Exec : ExecBase {
 
   bool run() {
   if (!prepare()) return false;
+  lower_inputs();
   streams();
   if (!programs()) return false;
   if (!host_objects() || !bind()) return false;
@@ -2460,6 +2463,49 @@ struct Exec : ExecBase {
     if (S[k].grad == BackwardStage::FromDxT) return Rows{{dxt_rows[k]->bo, 0}, 4 * Grid::bw(cdy[k])};
     return std::nullopt;
   }
+  // TODO(B2/B3): this adapter preserves legacy compositions while stream,
+  // weight and binding phases move to one input list. Retained planner terms
+  // must replace it, including explicit results for prerequisite stages.
+  void lower_inputs() {
+    using namespace window_inputs;
+    for (size_t k = 0; k < n_st; ++k) {
+      if (S[k].kind == BackwardStage::Bn || S[k].kind == BackwardStage::Up ||
+          (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT)) continue;
+      const int64_t c = cw[k], cb = Grid::bw(c);
+      auto& list = inputs[k];
+      if (dense_of(k))
+        for (int64_t i = 0; i < Grid::blocks(cdy[k]); ++i)
+          list.push_back({StageRows{size_t(S[k].dz), i, false}, Grid::bw(cdy[k]) / 64,
+                          Grid::bw(cdy[k]), Weights::Dense, pro[k]});
+      const bool identity_prologue = idn_prologue(k);
+      if (own_idn(k)) {
+        const int64_t rs = S[k].grad == BackwardStage::FromDx2 ? cb
+                         : S[k].grad == BackwardStage::FromSlice ? Grid::bw(cw[size_t(S[k].dz)])
+                         : S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromOutside
+                             ? rows_rs(*outside_rows[k], c) : cb;
+        const int64_t phases = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromUp ? 4 : 1;
+        list.push_back({OwnRows{}, phases * cb / 64, phases * rs, Weights::Identity, identity_prologue});
+      }
+      for (size_t e = 0, outside = 0; e < S[k].extras.size(); ++e) {
+        const int stage = S[k].extra_src[e];
+        if (stage >= 0) {
+          list.push_back({StageRows{size_t(stage), S[k].extra_c0[e] / 128, true}, cb / 64,
+                          Grid::bw(cw[size_t(stage)]), Weights::Identity, identity_prologue});
+        } else {
+          const auto rs = rows_rs(*extra[k][outside], c);
+          list.push_back({OutsideRows{outside++}, cb / 64, rs, Weights::Identity, identity_prologue});
+        }
+      }
+    }
+  }
+  std::optional<Rows> input_rows(size_t k, const window_inputs::Input& input, int64_t block) {
+    if (const auto* source = std::get_if<window_inputs::StageRows>(&input.source))
+      return out_block(out, source->stage, source->block + (source->follows_output_block ? block : 0));
+    if (const auto* source = std::get_if<window_inputs::OutsideRows>(&input.source))
+      return rows_block(*extra[k][source->index], cw[k], block);
+    return idn_src(k, block);
+  }
+
   // FromDx2 of a 4x4 conv (its phases all of class 4).
   bool dx_k4(size_t k) {
     return S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2 &&
@@ -2607,18 +2653,18 @@ struct Exec : ExecBase {
         continue;
       }
       auto& t = targets[s];
-      const bool dense = dense_of(k);
-      if (dense)
-        for (int64_t i = 0; i < Grid::blocks(cdy[k]); ++i) t[0].push_back(out_block(out, size_t(S[k].dz), i).at);
-      if (auto is = idn_src(k, ob)) t[0].push_back(is->at);
-      for (size_t e = 0, x = 0; e < S[k].extras.size(); ++e) {
-        if (const int l = S[k].extra_src[e]; l >= 0) {
-          t[0].push_back(out_block(out, size_t(l), S[k].extra_c0[e] / 128 + ob).at);
-          continue;
+      if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT) {
+        // Its four-class controller remains a migration handler, not part
+        // of the normal dense/identity input-list conversion yet.
+        const auto rows = idn_src(k, ob);
+        TORCH_CHECK(rows, "transposed dX stage has no split input");
+        t[0].push_back(rows->at);
+      } else {
+        for (const auto& input : inputs[k]) {
+          auto rows = input_rows(k, input, ob);
+          if (!rows) return skip("a gradient input not in NPU rows");
+          t[0].push_back(rows->at);
         }
-        auto r = rows_block(*extra[k][x++], cw[k], ob);
-        if (!r) return skip("an added gradient not in NPU rows");
-        t[0].push_back(r->at);
       }
       t[1] = {{bbuf[k][size_t(ob)]->bo, 0}};
       t[2] = {g.block(out[k], cw[k], ob, true)};
@@ -2634,35 +2680,25 @@ struct Exec : ExecBase {
     const int64_t c = cw[k], cb = Grid::bw(c), nc = cb / 64;
     const bool epilogue = S[k].kind == BackwardStage::Epi;
     const int64_t ay = cdy[k] / 64;
-    const bool idn_only = S[k].grad == BackwardStage::FromOutside || S[k].grad == BackwardStage::FromDx2 ||
-                          S[k].grad == BackwardStage::FromEpi || S[k].grad == BackwardStage::FromPool ||
-                          S[k].grad == BackwardStage::FromUp || S[k].grad == BackwardStage::FromSlice;
-    const size_t dense = epilogue && idn_only ? 0
-                       : static_cast<size_t>((pro[k] ? 10 : 9) * ay);  // + a prologue object per chunk
-    // FromDx2, FromPool: per identity chunk its prologue object first
-    // (FromPool's outside gradient: as many chunks again).
-    // FromUp: the 4 phases' chunks.
-    // Identity chunks: its own (FromUp: the 4 phases') and the extras'; with
-    // the identity prologue each one a (prologue, tap) pair.
-    const size_t own_chunks = !own_idn(k) ? 0
-                            : S[k].grad == BackwardStage::FromUp && epilogue ? static_cast<size_t>(4 * nc)
-                                                                               : static_cast<size_t>(nc);
-    const size_t idn_all = own_chunks + static_cast<size_t>(nc) * S[k].extras.size();
-    const size_t idn_pro = idn_prologue(k) ? idn_all : 0;
-    const size_t idn = idn_prologue(k) ? 0 : idn_all;
+    const auto input_layout = window_inputs::layout(inputs[k]);
+    const size_t dense = input_layout.dense_objects;
+    const bool dense_prologue = (input_layout.prologue_mask & 1) != 0;
+    const size_t idn_all = size_t(input_layout.identity_chunks);
+    const size_t idn_pro = (input_layout.prologue_mask & 2) ? idn_all : 0;
+    const size_t idn = idn_pro ? 0 : idn_all;
     std::vector<uint8_t> wpk;
     at::Tensor w;
     const at::Tensor* dx_weight = dense ? &*tensor_arg(*order[S[k].conv], 2) : nullptr;
-    if (dense) adam_engine::note_dx_layout(*dx_weight, pro[k] ? 10 : 9);
+    if (dense) adam_engine::note_dx_layout(*dx_weight, dense_prologue ? 10 : 9);
     // B: the dX weights of output block ob (dense chunks), the identity
     // centre taps (skip / outside gradient chunks), the epilogue object.
     // Identity objects: idn taps, or with prologues idn_pro (prologue, tap) pairs.
-    const size_t idn_objs = idn_pro ? 2 * idn_pro : idn;
+    const size_t idn_objs = input_layout.identity_objects;
     const size_t b_bytes = (dense + idn_objs + (epilogue ? 1 : 0)) * kObj;
     // Every block's taps from D: no host weight (unless its identity objects
     // do not fit D's spare room: the weights packed here).
     const bool w_on_npu = dense && ay == dx_weight->size(0) / 64 &&
-                          npu_adam_current(*dx_weight, true, pro[k] ? 10 : 9, 0, b_bytes);
+                          npu_adam_current(*dx_weight, true, dense_prologue ? 10 : 9, 0, b_bytes);
     if (dense && !w_on_npu) {
       ensure_host_current(*dx_weight);
       w = cpu_alias(*dx_weight).contiguous();
@@ -2673,7 +2709,7 @@ struct Exec : ExecBase {
       // Plan step 5: the optimizer engine's packed dX weights (D) when it
       // stepped this weight last and packed them in this stage's layout.
       auto bb = dense && ay == dx_weight->size(0) / 64
-                    ? npu_adam_b(*dx_weight, true, S[k].c0 / 128 + ob, b_bytes, pro[k] ? 10 : 9)
+                    ? npu_adam_b(*dx_weight, true, S[k].c0 / 128 + ob, b_bytes, dense_prologue ? 10 : 9)
                     : nullptr;
       const bool taps_ready = bb != nullptr;
       TORCH_CHECK(taps_ready || !w_on_npu, "conv chain: the optimizer engine's D does not fit the stage");
@@ -2684,7 +2720,7 @@ struct Exec : ExecBase {
         if (!taps_ready)
           xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
                                               int(cdx_r[k]), int(ay), int(S[k].c0 / 128 + ob));
-        if (!pro[k]) {
+        if (!dense_prologue) {
           if (!taps_ready) std::memcpy(b, wpk.data(), dense * kObj);
         } else {
           // Per chunk: the identity prologue object, then its 9 taps.
@@ -3423,41 +3459,15 @@ struct Exec : ExecBase {
           add_stream(stream, s);
           continue;
         }
-        // Sources: the dz stage's blocks (dense), the identity source.
-        const bool dense = dense_of(k);
-        std::vector<std::pair<int64_t, int64_t>> srcs;  // (chunks, row stride)
-        int64_t a = 0, b = 0;
-        if (dense) {
-          const int64_t cy = cdy[k], nby = Grid::blocks(cy);
-          for (int64_t i = 0; i < nby; ++i) srcs.emplace_back(Grid::bw(cy) / 64, Grid::bw(cy));
-          a = cy / 64;
+        const auto input_layout = window_inputs::layout(inputs[k]);
+        s.chunks = input_layout.chunks;
+        if (input_layout.direct_dense) s.in_cin = input_layout.sources[0].second;
+        else {
+          s.srcs = input_layout.sources;
+          if (input_layout.identity_chunks)
+            s.classes = {input_layout.dense_chunks, input_layout.identity_chunks, 0, 0, 0};
         }
-        if (own_idn(k)) {
-          // identity chunks (idn_src)
-          const int64_t rs = S[k].grad == BackwardStage::FromDx2 ? cb  // the merge's block rows
-                           : S[k].grad == BackwardStage::FromSlice ? Grid::bw(cw[size_t(S[k].dz)])  // the Dx stage's block rows
-                           : S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromOutside
-                               ? rows_rs(*outside_rows[k], c)
-                               : cb;
-          // FromUp: the split's 4 phases, c channels each.
-          const int64_t nph = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromUp ? 4 : 1;
-          srcs.emplace_back(nph * cb / 64, nph * rs);
-          b = nph * cb / 64;
-        }
-        for (size_t e = 0, x = 0; e < S[k].extras.size(); ++e) {  // the gradients added to it: more identity chunks
-          const int l = S[k].extra_src[e];
-          srcs.emplace_back(cb / 64, l >= 0 ? Grid::bw(cw[size_t(l)]) : rows_rs(*extra[k][x++], c));
-          b += cb / 64;
-        }
-        s.chunks = a + b;
-        if (srcs.size() == 1 && b == 0) {
-          s.in_cin = srcs[0].second;
-        } else {
-          s.srcs = srcs;
-          if (b) s.classes = {a, b, 0, 0, 0};
-        }
-        // Class 0 (dense dY chunks) and class 1 (identity chunks) prologues.
-        s.prologue = (pro[k] ? 1 : 0) | (idn_prologue(k) ? 2 : 0);
+        s.prologue = input_layout.prologue_mask;
         add_stream(stream, s);
       }
     }

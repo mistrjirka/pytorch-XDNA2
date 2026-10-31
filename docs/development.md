@@ -528,6 +528,33 @@ The Python coordinator is an equivalence reference during migration, not a
 second permanent policy. Kernel/context and in-flight instruction ownership
 must be preserved when active loading switches.
 
+### Shared backward window inputs
+
+The normal backward window path has one typed input list per stage. Stream
+arguments, weight-object counts and buffer bindings consume the same list.
+Each input names its rows, channel block, chunk count, row stride, dense or
+identity weights and padding prologue. A four-phase upsample identity retains
+four times the chunks and row stride. A lone identity source remains a source
+list, not the lone-dense direct-input ABI.
+
+`window_inputs.h` checks source order and the existing controller's class-wide
+prologue contract. `tests/test_window_inputs.py` checks weight spans, source
+order, phases and invalid layouts without an NPU.
+
+Verification: a fresh four-step run of all five zoo models has exact baseline
+losses and numerical buffer bindings. Typed stream counts and cold coordination
+also match. Full native regression, six-step ResNet18 and quick_check pass.
+Offline discovery has 151 passes and the same two missing-pytest imports.
+The known U-Net wide three-source fallback remains unchanged. This passing
+StyleNet run does not resolve its previously reproduced intermittent drift.
+
+TODO(B2/B3): the list still comes from a temporary Grad adapter. Retained planner
+term records must replace that adapter and its `OwnRows` reference. BatchNorm's
+coefficient/sum pair, Up pre-runs and the four-class transposed-dX controller
+remain migration handlers. This is not the complete generic executor. Separate
+pre-run lowering from program loading and keep B4's single whole-step schedule,
+general engine coverage and compatibility retirement open.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

@@ -1,0 +1,69 @@
+"""A window source list fixes the stream, weight slots and binding order."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+class WindowInputsTest(unittest.TestCase):
+    def test_layout_preserves_dense_identity_phases_and_padding_contracts(self):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        source = r'''
+#include "window_inputs.h"
+#include <cassert>
+using namespace window_inputs;
+int main() {
+  Inputs inputs{{StageRows{3, 0, false}, 2, 128, Weights::Dense, false}};
+  auto normal = layout(inputs);
+  assert(normal.chunks == 2 && normal.dense_objects == 18 && normal.direct_dense);
+  assert(normal.identity_objects == 0 && normal.prologue_mask == 0);
+  inputs.push_back({OwnRows{}, 2, 128, Weights::Identity, false});
+  inputs.push_back({OutsideRows{0}, 2, 256, Weights::Identity, false});
+  const auto sum = layout(inputs);
+  assert(sum.chunks == 6 && sum.dense_chunks == 2 && sum.identity_chunks == 4);
+  assert(sum.dense_objects == 18 && sum.identity_objects == 4 && !sum.direct_dense);
+  assert((sum.sources == std::vector<std::pair<int64_t, int64_t>>{{2, 128}, {2, 128}, {2, 256}}));
+  assert(std::get<StageRows>(inputs[0].source).stage == 3);
+  assert(std::get<OutsideRows>(inputs[2].source).index == 0);
+  for (auto& input : inputs) input.prologue = true;
+  const auto masked = layout(inputs);
+  assert(masked.prologue_mask == 3 && masked.dense_objects == 20 && masked.identity_objects == 8);
+  const auto up = layout({{OwnRows{}, 8, 512, Weights::Identity, true},
+                          {StageRows{4, 1, true}, 2, 128, Weights::Identity, true}});
+  assert(up.chunks == 10 && up.dense_chunks == 0 && up.identity_objects == 20);
+  assert(up.prologue_mask == 2 && !up.direct_dense && up.sources[0].second == 512);
+  const auto narrow = layout({{OwnRows{}, 1, 64, Weights::Identity, false}});
+  assert(narrow.chunks == 1 && narrow.identity_objects == 1 && !narrow.direct_dense);
+  const auto blocks = layout({{StageRows{3, 0, false}, 2, 128, Weights::Dense, false},
+                              {StageRows{3, 1, false}, 2, 128, Weights::Dense, false}});
+  assert(blocks.dense_chunks == 4 && blocks.dense_objects == 36 && !blocks.direct_dense);
+  auto invalid = [](Inputs values) {
+    bool rejected = false;
+    try { layout(values); } catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+  };
+  invalid({});
+  invalid({{OwnRows{}, 0, 128, Weights::Identity, false}});
+  invalid({{OwnRows{}, 2, 0, Weights::Identity, false}});
+  invalid({{OwnRows{}, 2, 128, Weights::Identity, false}, {StageRows{3, 0, false}, 2, 128, Weights::Dense, false}});
+  inputs[2].prologue = false;
+  invalid(inputs);
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / "inputs.cpp", Path(folder) / "inputs"
+            cpp.write_text(source)
+            root = Path(__file__).resolve().parents[1]
+            built = subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(root / "xdna_train/_native"),
+                                    str(cpp), "-o", str(binary)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
