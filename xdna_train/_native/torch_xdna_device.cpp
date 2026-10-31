@@ -12159,15 +12159,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // Plan step 4: the step planner over captured nodes (tests, no NPU needed).
   m.def("set_planner_catalogue", [](const pybind11::dict& d) {
     namespace py = pybind11;
-    TORCH_CHECK(d["schema"].cast<int>() == 1, "XDNA planner catalogue: unknown schema");
+    TORCH_CHECK(d["schema"].cast<int>() == 2, "XDNA planner catalogue: unknown schema");
     step_plan::Catalogue c;
+    for (const auto& [name, p] : d["profiles"].cast<py::dict>()) {
+      const auto pd = p.cast<py::dict>();
+      c.image_of[name.cast<std::string>()] = pd.contains("image") ? pd["image"].cast<std::string>() : "";
+    }
+    for (const auto& [name, e] : d["executors"].cast<py::dict>()) {
+      const auto profile = e.cast<py::dict>()["profile"].cast<std::string>();
+      TORCH_CHECK(c.image_of.count(profile), "XDNA planner catalogue: executor ", name.cast<std::string>(),
+                  ": unknown profile ", profile);
+      c.profile_of[name.cast<std::string>()] = profile;
+    }
     for (const auto& e : d["lowerings"]) {
       step_plan::Lowering l;
       l.name = e["name"].cast<std::string>();
       l.check = e["check"].cast<std::string>();
       l.executor = e["executor"].cast<std::string>();
       TORCH_CHECK(step_plan::kChecks.count(l.check), "XDNA planner catalogue: ", l.name, ": unknown check ", l.check);
-      TORCH_CHECK(l.executor == "fwd" || l.executor == "bwd" || l.executor == "weight_update",
+      // The executors are native code: a catalogue names only these.
+      TORCH_CHECK((l.executor == "fwd" || l.executor == "bwd" || l.executor == "weight_update") &&
+                      c.profile_of.count(l.executor),
                   "XDNA planner catalogue: ", l.name, ": executor");
       for (const auto& s : e["stages"]) l.stages.push_back(s.cast<std::string>());
       for (const auto& f : e["needs"]) l.needs |= step_plan::fragment_bit(f.cast<std::string>());
@@ -12188,8 +12200,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     for (const auto& op : d["in_place_outputs"]) c.in_place.insert(op.cast<std::string>());
     step_plan::catalogue() = std::move(c);
   }, "The step planner's engine catalogue (xdna_train.planner_catalogue)");
-  m.def("set_program_code", [](const std::map<std::string, int64_t>& code) { step_plan::program_code() = code; },
-        "Linked code bytes per conv-family program (build resource reports), for the step planner");
+  m.def("set_program_resources", [](const std::map<std::string, std::map<std::string, int64_t>>& programs) {
+    auto& r = step_plan::program_resources();
+    r.clear();
+    for (const auto& [name, v] : programs)
+      r[name] = {v.at("code"), v.at("data"), v.at("stack"), v.at("stack_reserved")};
+  }, "Per conv-family program its worst core's code, data, stack and reserved stack bytes (build resource reports), for the step planner");
   m.def("plan_step_graph", [](const pybind11::list& nodes) {
     auto g = step_plan::graph_of(nodes);
     return step_plan::describe(g, step_plan::plan_step(g));

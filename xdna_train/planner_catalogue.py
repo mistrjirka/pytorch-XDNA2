@@ -23,8 +23,8 @@ FRAGMENTS = ("stats", "coef", "epilogue", "phase", "pool", "max")
 
 # One entry per lowering. stages: the stage kinds its check may make (the C++
 # executors run them);
-# executor: what runs it ("fwd" or "bwd": the chain executors, "weight_update":
-# the optimizer node itself); needs: fragments
+# executor: what runs it (EXECUTORS: "fwd" or "bwd": the chain executors,
+# "weight_update": the optimizer node itself); needs: fragments
 # the stage always adds; check: the named C++ rule that accepts the node and
 # fills the stage (its own reasons when it does not).
 LOWERINGS = (
@@ -65,10 +65,39 @@ LOWERINGS = (
 )
 
 STAGE_KINDS = ("conv", "bn", "act", "add", "pool", "epi", "bnb", "sum", "dx", "up", "dw", "opt")
-EXECUTORS = ("fwd", "bwd", "weight_update")
+
+# Data-path profiles. A program's static configuration (FIFOs, routes, DMA
+# channels) belongs to one profile; submissions of two profiles cannot share a
+# program (a data-path boundary). "window": the conv family's static FIFOs, its
+# program chosen from the union of the stages' fragments (conv3x3w-<set>.xclbin,
+# checked against the build's resource reports). "shared": the finite-task
+# profile; every engine of it is built into one image, and `families` names
+# the IRON family whose streams run there and its stage subcommand. The window
+# port (plan A1) moves the window engines onto "shared".
+PROFILES = {
+    "window": {},
+    "shared": {"image": "weight_update", "families": {"conv3x3w_dw": "dw", "adam": "adam"}},
+}
+
+# The native executors (code, not data) and the profile each one's
+# submissions run on.
+EXECUTORS = {
+    "fwd": {"profile": "window"},
+    "bwd": {"profile": "window"},
+    "weight_update": {"profile": "shared"},
+}
 
 # In-place ops whose written self a later reader takes as the stage's output.
 IN_PLACE_OUTPUTS = ("aten::relu_.", "aten::leaky_relu_.", "aten::add_.Tensor")
+
+
+def shared_image(family: str) -> tuple[str, str]:
+    """The image a family's streams are built into and its stage subcommand,
+    or ("", "") when the family has its own program."""
+    for profile in PROFILES.values():
+        if family in profile.get("families", {}):
+            return profile["image"], profile["families"][family]
+    return "", ""
 
 
 def catalogue() -> dict:
@@ -82,8 +111,12 @@ def catalogue() -> dict:
             raise ValueError(f"{entry['name']}: unknown stage kinds {sorted(unknown_kinds)}")
         if unknown := set(entry["needs"]) - set(FRAGMENTS):
             raise ValueError(f"{entry['name']}: unknown fragments {sorted(unknown)}")
-    return {"schema": 1, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
-            "in_place_outputs": list(IN_PLACE_OUTPUTS)}
+    for name, executor in EXECUTORS.items():
+        if executor["profile"] not in PROFILES:
+            raise ValueError(f"executor {name}: unknown profile {executor['profile']}")
+    return {"schema": 2, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
+            "in_place_outputs": list(IN_PLACE_OUTPUTS), "profiles": {k: dict(v) for k, v in PROFILES.items()},
+            "executors": {k: dict(v) for k, v in EXECUTORS.items()}}
 
 
 def catalogue_json() -> str:

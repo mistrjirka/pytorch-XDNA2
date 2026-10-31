@@ -43,6 +43,18 @@ class PlannerCatalogueTest(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, reason):
                 pc.catalogue()
 
+    def test_executor_of_an_unknown_profile_is_rejected(self):
+        bad = dict(pc.EXECUTORS, fwd={"profile": "missing"})
+        with unittest.mock.patch.object(pc, "EXECUTORS", bad), self.assertRaisesRegex(ValueError, "unknown profile"):
+            pc.catalogue()
+
+    def test_shared_families_name_their_image(self):
+        # device.py configures these families from shared_image: a family
+        # missing from the profiles would get its own program silently.
+        self.assertEqual(pc.shared_image("conv3x3w_dw"), ("weight_update", "dw"))
+        self.assertEqual(pc.shared_image("adam"), ("weight_update", "adam"))
+        self.assertEqual(pc.shared_image("conv3x3w"), ("", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,8 @@
 // crossing) splits them.  Programs: each stage needs some optional code
 // fragments (stats, coef, epilogue); a submission runs on the program of
 // exactly its stages' fragments (program_for), and a stage whose fragments
-// would overflow the program memory starts a new submission (design case A).
+// would overflow the program's code, data or stack starts a new submission
+// (design case A).
 // Channels: every handoff is 64 (narrow rows) or 128 channels wide, each
 // stage reading and writing its tensors' own widths.
 namespace step_plan {
@@ -38,35 +39,63 @@ enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4, kPhase = 8, kPo
 constexpr const char* kFragmentNames[] = {"stats", "coef", "epilogue", "phase", "pool", "max"};
 constexpr int kFragments = 6;
 constexpr int64_t kProgramBytes = 16384;
-// Linked code bytes per program name (its largest core), from the build
-// reports in the conv cache (set_program_code): exact for a built program.
-// An unbuilt set is estimated from the probes: "none" (no fragment) plus
-// each single-fragment program's increment.  Shared helpers are counted per
-// fragment, so the estimate errs high; alignment can make it err low by a
-// few bytes, which the program's own build check catches (case A).
+constexpr int64_t kDataBytes = 65536;
+// Per program name, its worst core's resources from the build reports in the
+// conv cache (set_program_resources): linked code end, data placement end,
+// worst-case stack (static call graph) and the stack the program reserves.
+// Exact for a built program.  An unbuilt set is estimated from the probes:
+// "none" (no fragment) plus each single-fragment program's code and data
+// increment, and the largest fragment stack (each fragment's kernels are their
+// own call chains).  Shared helpers count per fragment, so code errs high;
+// alignment can make it err low by a few bytes, which the program's own build
+// check catches (case A).
 // TODO: a set estimated to fit but failing its build falls back per op;
-// revisit when the whole-step partition (plan B5) caches verified results.
-std::map<std::string, int64_t>& program_code() {
-  static auto* code = new std::map<std::string, int64_t>();  // set once at configure time
-  return *code;
+// revisit when a verified-partition cache exists (the build would record it).
+struct ProgramResources {
+  int64_t code = 0, data = 0, stack = 0, stack_reserved = 0;
+};
+std::map<std::string, ProgramResources>& program_resources() {
+  static auto* r = new std::map<std::string, ProgramResources>();  // set once at configure time
+  return *r;
 }
-std::string program_for(unsigned needs) {
+// The first resource a set overflows, "" if it fits.
+std::string overflow_of(const ProgramResources& r) {
+  if (r.code > kProgramBytes) return "code memory: " + std::to_string(r.code) + " > " + std::to_string(kProgramBytes) + " B";
+  if (r.data > kDataBytes) return "data memory: " + std::to_string(r.data) + " > " + std::to_string(kDataBytes) + " B";
+  if (r.stack > r.stack_reserved)
+    return "stack: " + std::to_string(r.stack) + " > " + std::to_string(r.stack_reserved) + " B reserved";
+  return "";
+}
+// The program of exactly these fragments, "" (with *why) when it does not
+// fit or its resources are unknown (never counted as zero).
+std::string program_for(unsigned needs, std::string* why = nullptr) {
   if ((needs & ~unsigned(kEpilogue)) == 0) return "base";
   std::string name;
   for (int f = 0; f < kFragments; ++f)
     if (needs & (1u << f)) name += (name.empty() ? "" : "+") + std::string(kFragmentNames[f]);
-  const auto& code = program_code();
-  if (auto it = code.find(name); it != code.end()) return it->second <= kProgramBytes ? name : "";
-  auto core = code.find("none");
-  if (core == code.end()) return "";
-  int64_t bytes = core->second;
-  for (int f = 0; f < kFragments; ++f) {
-    if (!(needs & (1u << f))) continue;
-    auto one = code.find(kFragmentNames[f]);
-    if (one == code.end()) return "";
-    bytes += one->second - core->second;
+  auto fail = [&](std::string reason) {
+    if (why) *why = reason + " (" + name + ")";
+    return std::string();
+  };
+  const auto& known = program_resources();
+  ProgramResources r;
+  if (auto it = known.find(name); it != known.end()) {
+    r = it->second;
+  } else {
+    auto core = known.find("none");
+    if (core == known.end()) return fail("resources: unknown");
+    r = core->second;
+    for (int f = 0; f < kFragments; ++f) {
+      if (!(needs & (1u << f))) continue;
+      auto one = known.find(kFragmentNames[f]);
+      if (one == known.end()) return fail("resources: unknown");
+      r.code += one->second.code - core->second.code;
+      r.data += one->second.data - core->second.data;
+      r.stack = std::max(r.stack, one->second.stack);
+    }
   }
-  return bytes <= kProgramBytes ? name : "";
+  if (auto o = overflow_of(r); !o.empty()) return fail(o);
+  return name;
 }
 
 // The engine catalogue (xdna_train/planner_catalogue.py, set by
@@ -82,6 +111,12 @@ struct Lowering {
 };
 struct Catalogue {
   std::vector<Lowering> lowerings;
+  // Per executor its data-path profile; per profile the one image its engines
+  // are built into, or "" when its program is chosen by fragments
+  // (program_for).  Another profile is a data-path boundary.
+  std::map<std::string, std::string> profile_of, image_of;
+  const std::string& profile(const std::string& executor) const { return profile_of.at(executor); }
+  bool by_fragments(const std::string& executor) const { return image_of.at(profile(executor)).empty(); }
   std::unordered_map<std::string, size_t> by_op;
   std::unordered_set<std::string> in_place;  // ops whose written self is the stage's output
   const Lowering* find(const std::string& op) const {
@@ -644,7 +679,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                           : st.node;
     auto can_join = [&](int k) {
       const auto& sub = p.subs[size_t(k)];
-      if (program_for(sub.needs | needs).empty()) return false;  // code memory: case A
+      if (program_for(sub.needs | needs).empty()) return false;  // resources: case A
       if (sub.start > start) return false;
       for (int l : must_local)
         if (l < 0 || p.stages[size_t(l)].sub != k) return false;
@@ -1164,7 +1199,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       else if (!stepped) why = "optimizer: no parameter the engine steps";
       if (plain && (stepped || !dws.empty())) {
         const int k = int(p.subs.size());
-        p.subs.push_back({"weight_update", "", low->executor, "", low->needs, i, {}});
+        p.subs.push_back({cat.image_of.at(cat.profile(low->executor)), "", low->executor, "", low->needs, i, {}});
         for (int c : dws) {
           Stage d;
           d.kind = Kind::Dw;
@@ -1198,7 +1233,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
   // before the host sigmoid).
   for (size_t k = 0; k < p.subs.size(); ++k) {
     auto& sub = p.subs[k];
-    if (sub.executor == "weight_update") continue;
+    if (!cat.by_fragments(sub.executor)) continue;  // an image's own submission (the optimizer)
     bool engine = false, lone_ok = false;
     for (int s : sub.stages) {
       const auto& st = p.stages[size_t(s)];
@@ -1218,14 +1253,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     sub.stages.clear();
   }
   // Consecutive submissions share one program while the union of their
-  // fragments fits program memory: another xclbin is a program switch even
+  // fragments fits its resources: another xclbin is a program switch even
   // when it holds a subset (a pool's max fragment beside stats + coef).
   std::vector<size_t> run_order;
   for (size_t k = 0; k < p.subs.size(); ++k)
     if (!p.subs[k].stages.empty()) run_order.push_back(k);
   std::stable_sort(run_order.begin(), run_order.end(),
                    [&](size_t a, size_t b) { return p.subs[a].start < p.subs[b].start; });
-  auto window = [&](size_t k) { return p.subs[k].executor != "weight_update"; };
+  auto window = [&](size_t k) { return cat.by_fragments(p.subs[k].executor); };
   for (size_t i = 0; i < run_order.size();) {
     unsigned all = p.subs[run_order[i]].needs;
     size_t j = i + 1;
@@ -1237,20 +1272,23 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     i = j;
   }
   for (auto& sub : p.subs)
-    if (sub.executor != "weight_update") sub.program = program_for(sub.needs);
+    if (cat.by_fragments(sub.executor)) sub.program = program_for(sub.needs);
   // Why each program switch happens (plan rule: every boundary has a reason).
-  // The window family runs on its static FIFO profile, the weight-update
-  // program on the shared one: a data-path conflict until the window port
-  // (plan A1).  Between window programs: their fragments' code overflows.
-  // The wrap-around to the next step's first submission counts too.
+  // Another data-path profile (the window family's static FIFOs vs the shared
+  // weight-update profile, until the window port, plan A1), or the union of
+  // the two programs' fragments overflows a resource.  The wrap-around to the
+  // next step's first submission counts too.
   for (size_t q = 0; q < run_order.size(); ++q) {
     auto& cur = p.subs[run_order[q]];
     const auto& prev = p.subs[run_order[(q + run_order.size() - 1) % run_order.size()]];
     if (run_order.size() < 2 || prev.program == cur.program) continue;
-    cur.boundary = window(run_order[q]) != (prev.executor != "weight_update")
-                       ? "data path: window static FIFOs vs the shared weight-update profile"
-                       : "code memory: " + prev.program + " + " + cur.program + " exceeds " +
-                             std::to_string(kProgramBytes) + " B";
+    if (cat.profile(prev.executor) != cat.profile(cur.executor)) {
+      cur.boundary = "data path: " + cat.profile(prev.executor) + " vs " + cat.profile(cur.executor) + " profile";
+    } else {
+      std::string why = "resources: unknown";
+      program_for(prev.needs | cur.needs, &why);
+      cur.boundary = why;
+    }
   }
   const auto& kinds = kKindNames;
   for (const auto& st : p.stages) {

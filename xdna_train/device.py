@@ -210,11 +210,12 @@ def _configure_iron_family(name: str, configure, *, program: str = "", stage: st
     return cache
 
 
-def _program_code(cache: Path, family: str) -> dict[str, int]:
-    """Linked code bytes per program of a family (its largest core), from the
-    resource reports its builds wrote. Reports without stack and data
-    placement (schema < 2) come from older builds and are not trusted."""
-    code = {}
+def _program_resources(cache: Path, family: str) -> dict[str, dict[str, int]]:
+    """Per program of a family its worst core's linked code end, data
+    placement end, worst-case stack and reserved stack, from the resource
+    reports its builds wrote. Reports without stack and data placement
+    (schema < 2) come from older builds and are not trusted."""
+    programs = {}
     for report in cache.glob(f"{family}*.resources.json"):
         stem = report.name[: -len(".resources.json")]
         name = "base" if stem == family else stem.removeprefix(f"{family}-")
@@ -223,10 +224,16 @@ def _program_code(cache: Path, family: str) -> dict[str, int]:
         try:
             data = json.loads(report.read_text())
             if data.get("schema", 0) >= 2:
-                code[name] = max(core["code_end"] for core in data["cores"])
+                cores = data["cores"]
+                programs[name] = {
+                    "code": max(core["code_end"] for core in cores),
+                    "data": max(core["data"]["end"] for core in cores),
+                    "stack": max(core["stack"]["worst_case"] for core in cores),
+                    "stack_reserved": min(core["stack"]["reserved"] for core in cores),
+                }
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise RuntimeError(f"{report}: unreadable resource report") from error
-    return code
+    return programs
 
 
 def _load_native():
@@ -305,21 +312,23 @@ def register_xdna_device() -> None:
     # General 3x3 conv family (BFP16 weights); XDNA_CONV3X3W=0 disables it.
     # Every shape it supports runs on the NPU (no size floor or cost model).
     # Before any family: the step planner dispatches every flush through it.
-    from .planner_catalogue import catalogue
+    from .planner_catalogue import catalogue, shared_image
     _C.set_planner_catalogue(catalogue())
     if os.environ.get("XDNA_CONV3X3W", "1") == "1":
         conv_cache = _configure_iron_family("conv3x3w", _C.configure_conv3x3w)
         if conv_cache is not None:
-            _C.set_program_code(_program_code(conv_cache, "conv3x3w"))
+            _C.set_program_resources(_program_resources(conv_cache, "conv3x3w"))
         # Its weight gradient (BFP16 operands, fp32 sums), batched after the
-        # step's last dX on the weight-update program; XDNA_CONV3X3W_DW=0 keeps
-        # every dW on the CPU.
+        # step's last dX; XDNA_CONV3X3W_DW=0 keeps every dW on the CPU.  The
+        # image its streams run on comes from the catalogue's profiles.
         if os.environ.get("XDNA_CONV3X3W_DW", "1") == "1":
-            _configure_iron_family("conv3x3w_dw", _C.configure_conv3x3w_dw, program="weight_update", stage="dw")
+            image, stage = shared_image("conv3x3w_dw")
+            _configure_iron_family("conv3x3w_dw", _C.configure_conv3x3w_dw, program=image, stage=stage)
         # The optimizer engine (plan step 5): Adam / AdamW of eligible 3x3
-        # conv weights with their state on the NPU.  It shares one program
-        # with the dW, so a step's dW passes and Adam need no switch.
-        _configure_iron_family("adam", _C.configure_adam, program="weight_update", stage="adam")
+        # conv weights with their state on the NPU.  In the same image as the
+        # dW, so a step's dW passes and Adam need no switch.
+        image, stage = shared_image("adam")
+        _configure_iron_family("adam", _C.configure_adam, program=image, stage=stage)
 
     # Full-frame (B4, 584x564) families.  Each has a kill switch for A/B runs and
     # an artifact-directory override.  Weights stay resident in the "fast" q4
