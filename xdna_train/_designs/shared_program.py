@@ -160,13 +160,9 @@ def emit_program(placement):
 
 def program_source_identity():
     from pathlib import Path
-    from xdna_tools.design_sources import design_sources
-    from xdna_tools.toolchain import toolchain_id
+    from xdna_tools.design_sources import program_source_identity as identity
 
-    digest = hashlib.sha256(toolchain_id().encode())
-    for path in design_sources(Path(__file__).parent, "shared_program"):
-        digest.update(path.name.encode() + b"\0" + path.read_bytes())
-    return digest.hexdigest()[:16]
+    return identity(Path(__file__).parent)
 
 
 def verified_link_data_overflow(project, error, measured, budget):

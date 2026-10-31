@@ -1,15 +1,27 @@
 """Guard compiler cache invalidation without importing PyTorch or IRON."""
 import ast
+import tempfile
 from pathlib import Path
 import unittest
 
-from xdna_tools.design_sources import design_sources
+from xdna_tools.design_sources import design_sources, program_source_identity
 
 
 DESIGNS = Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"
 
 
 class DesignSourcesTest(unittest.TestCase):
+    def test_program_source_identity_tracks_every_compiler_input(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            for source in design_sources(DESIGNS, "shared_program"):
+                (directory / source.name).write_bytes(source.read_bytes())
+            first = program_source_identity(directory)
+            self.assertEqual(first, program_source_identity(DESIGNS))
+            source = directory / "program_catalogue.py"
+            source.write_text(source.read_text() + "\n# changed contract\n")
+            self.assertNotEqual(first, program_source_identity(directory))
+
     def test_transitive_local_imports_are_hashed(self):
         for family in ("conv3x3w", "conv3x3w_dw", "adam", "weight_update", "window_shared", "shared_program"):
             sources = design_sources(DESIGNS, family)

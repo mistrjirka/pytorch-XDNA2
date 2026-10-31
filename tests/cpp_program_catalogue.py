@@ -15,6 +15,8 @@ def catalogue_setup(data, name="c"):
     lines = [f'{name}.target = {cpp_string(data["target"])}; {name}.profile = {cpp_string(data["profile"])};']
     for engine, entry in data["engines"].items():
         lines.append(f'{name}.engine_of.emplace({cpp_string(entry["family"])}, {cpp_string(engine)});')
+        lines.append(f'{name}.keys.emplace({cpp_string(entry["family"])}, program_stream::StreamKeys{{'
+                     f'{cpp_string(entry["prefix"])}, {cpp_string(entry.get("submission_prefix", ""))}}});')
     lines.append(f'{name}.image_order = {strings(data["engines"])};')
     lines.append(f'{name}.fields = {strings(window["fields"])};')
     for mode in window["modes"]:

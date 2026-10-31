@@ -56,9 +56,13 @@ inline std::string quote_json(const std::string& value) {
   return result + '"';
 }
 
+struct StreamKeys {
+  std::string compiler, submission;
+};
 struct Catalogue {
   std::string target, profile;
   std::map<std::string, std::string> engine_of;  // stream family -> image engine
+  std::map<std::string, StreamKeys> keys;
   std::vector<std::string> image_order, window_order;
   std::set<std::string> fields;
   std::vector<Mode> modes;
@@ -71,6 +75,9 @@ struct Catalogue {
       throw std::invalid_argument("program stream catalogue needs target, profile, engines and a final default mode");
     if (fields != std::set<std::string>(kWindowFields.begin(), kWindowFields.end()))
       throw std::invalid_argument("window stream selector ABI differs from catalogue");
+    if (keys.size() != engine_of.size()) throw std::invalid_argument("missing program stream key contract");
+    for (const auto& [family, engine] : engine_of)
+      if (!keys.count(family)) throw std::invalid_argument("missing program stream key contract");
     std::set<std::string> image_engines;
     for (const auto& [family, engine] : engine_of) image_engines.insert(engine);
     if (image_order.size() != image_engines.size() ||
@@ -96,6 +103,20 @@ struct Catalogue {
     if (used != fields) throw std::invalid_argument("unused window stream selector");
     for (const auto& [family, engine] : engine_of)
       if (family.empty() || engine.empty()) throw std::invalid_argument("empty program stream family or engine");
+  }
+
+  std::string submission_key(const std::string& family, const std::string& key) const {
+    return keys.at(family).submission + key;
+  }
+
+  // Compatibility replay names are not compiler filenames. Keep their
+  // translation in the catalogue until the generic executor retires them.
+  std::string compiler_key(const Stream& stream) const {
+    const auto& format = keys.at(stream.family);
+    if (stream.key.compare(0, format.submission.size(), format.submission) != 0 ||
+        stream.key.size() == format.submission.size())
+      throw std::invalid_argument("stream key differs from catalogue submission format");
+    return format.compiler + stream.key.substr(format.submission.size());
   }
 
   std::string request_json(const program_partition::Requirement& needs) const {

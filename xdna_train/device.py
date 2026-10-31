@@ -155,6 +155,43 @@ def _iron_python() -> str:
     return ""
 
 
+def _iron_compiler(*, prepare: bool = True) -> tuple[str, bool]:
+    from xdna_tools import toolchain
+
+    managed = False
+    explicit = "XDNA_IRON_PYTHON" in os.environ
+    cached = toolchain.managed_python() if not explicit else None
+    python = str(cached) if cached else _iron_python()
+    if cached:
+        managed = True
+    elif not python and not explicit and prepare:
+        managed = True
+        prepared = toolchain.automatic_python()
+        python = str(prepared) if prepared else ""
+    return python, managed
+
+
+def _iron_command(python: str, managed: bool, source: Path) -> list[str]:
+    if not python:
+        return []
+    if managed:
+        from xdna_tools import toolchain
+
+        runner = Path(toolchain.__file__).with_name("_run_iron.py")
+        return ["nice", "-n", "10", sys.executable, str(runner), "--python", python, str(source)]
+    return ["nice", "-n", "10", str(Path(python).expanduser()), str(source)]
+
+
+def _configure_program_compiler() -> None:
+    from xdna_tools.design_sources import program_source_identity
+    from ._build import _cache_root
+
+    python, managed = _iron_compiler(prepare=False)
+    designs = _ROOT / "_designs"
+    _C.configure_program_compiler(str(_cache_root() / "programs"), program_source_identity(designs),
+                                  _iron_command(python, managed, designs / "program_streams.py"))
+
+
 def _configure_iron_family(name: str, configure, *, program: str = "", stage: str = "") -> Path | None:
     """Configure an on-demand IRON family and hash all its source dependencies.
 
@@ -176,16 +213,7 @@ def _configure_iron_family(name: str, configure, *, program: str = "", stage: st
     from xdna_tools import toolchain
     from ._build import _cache_root
     env = design.upper()
-    managed = False
-    explicit = "XDNA_IRON_PYTHON" in os.environ
-    cached = toolchain.managed_python() if not explicit else None
-    python = str(cached) if cached else _iron_python()
-    if cached:
-        managed = True
-    elif not python and not explicit:
-        managed = True
-        prepared = toolchain.automatic_python()
-        python = str(prepared) if prepared else ""
+    python, managed = _iron_compiler()
     if managed:
         # Never mix programs built by a different compiler with these streams.
         h.update(toolchain.toolchain_id().encode())
@@ -209,14 +237,7 @@ def _configure_iron_family(name: str, configure, *, program: str = "", stage: st
                         raise ValueError("shared window builder sources missing")
             except (OSError, ValueError, TypeError, AttributeError) as error:
                 raise RuntimeError(f"{report}: unreadable stream contract") from error
-    build_cmd = ""
-    if python:
-        if managed:
-            runner = Path(toolchain.__file__).with_name("_run_iron.py")
-            command = ["nice", "-n", "10", sys.executable, str(runner), "--python", python, str(sources[0])]
-        else:
-            command = ["nice", "-n", "10", str(Path(python).expanduser()), str(sources[0])]
-        build_cmd = shlex.join(command)
+    build_cmd = shlex.join(_iron_command(python, managed, sources[0]))
     if not build_cmd and not (cache / f"{design}.xclbin").is_file():
         return None
     shared = {"program": f"{design}.xclbin", "prefix": stage} if program else {}
@@ -349,6 +370,8 @@ def register_xdna_device() -> None:
         # dW, so a step's dW passes and Adam need no switch.
         image, stage = shared_image("adam")
         _configure_iron_family("adam", _C.configure_adam, program=image, stage=stage)
+
+    _configure_program_compiler()
 
     # Full-frame (B4, 584x564) families.  Each has a kill switch for A/B runs and
     # an artifact-directory override.  Weights stay resident in the "fast" q4

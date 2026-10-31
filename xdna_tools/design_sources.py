@@ -41,3 +41,14 @@ def design_sources(directory: Path, name: str) -> tuple[Path, ...]:
         return tuple(directory / source for source in (f"{name}.py", *_PROGRAM_SOURCES[name]))
     return tuple(directory / source for source in
                  (f"{name}.py", f"{name}_kernel.cc", *_DESIGN_MODULES.get(name, ())))
+
+
+def program_source_identity(directory: Path) -> str:
+    """One source/toolchain identity for native requests and compiler results."""
+    import hashlib
+    from .toolchain import toolchain_id
+
+    digest = hashlib.sha256(toolchain_id().encode())
+    for path in design_sources(directory, "shared_program"):
+        digest.update(path.name.encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()[:16]

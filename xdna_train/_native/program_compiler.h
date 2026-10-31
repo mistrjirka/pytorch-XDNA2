@@ -1,0 +1,256 @@
+#pragma once
+
+#include "program_coordination.h"
+#include <cerrno>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <functional>
+#include <future>
+#include <mutex>
+#include <spawn.h>
+#include <sstream>
+#include <sys/wait.h>
+#include <thread>
+#include <tuple>
+#include <unistd.h>
+
+extern char** environ;
+namespace program_build {
+
+struct Exit {
+  int status;
+  bool success() const { return WIFEXITED(status) && WEXITSTATUS(status) == 0; }
+};
+
+// No shell and no fork. A fork can move this process's pinned XRT pages
+// through copy-on-write, leaving the device reading their former contents.
+inline Exit spawn_compiler(const std::vector<std::string>& command, int log_fd) {
+  if (command.empty() || command.front().empty() || log_fd <= STDERR_FILENO)
+    throw std::invalid_argument("compiler command needs an executable and an owned log descriptor");
+  std::vector<char*> argv;
+  for (const auto& value : command) {
+    if (value.find('\0') != std::string::npos) throw std::invalid_argument("compiler argument contains a NUL byte");
+    argv.push_back(const_cast<char*>(value.c_str()));
+  }
+  argv.push_back(nullptr);
+  posix_spawn_file_actions_t actions;
+  int error = posix_spawn_file_actions_init(&actions);
+  if (error) throw std::runtime_error(std::string("cannot prepare compiler child: ") + std::strerror(error));
+  struct Actions {
+    posix_spawn_file_actions_t* value;
+    ~Actions() { posix_spawn_file_actions_destroy(value); }
+  } cleanup{&actions};
+  error = posix_spawn_file_actions_adddup2(&actions, log_fd, STDOUT_FILENO);
+  if (!error) error = posix_spawn_file_actions_adddup2(&actions, log_fd, STDERR_FILENO);
+  if (!error) error = posix_spawn_file_actions_addclose(&actions, log_fd);
+  if (error) throw std::runtime_error(std::string("cannot redirect compiler output: ") + std::strerror(error));
+  pid_t child;
+  error = posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(), environ);
+  if (error) throw std::runtime_error(std::string("cannot start compiler: ") + std::strerror(error));
+  int status;
+  pid_t waited;
+  do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  if (waited < 0) throw std::runtime_error(std::string("cannot wait for compiler: ") + std::strerror(errno));
+  return {status};
+}
+
+struct Compiler {
+  std::filesystem::path root;
+  std::string source;
+  std::vector<std::string> command;
+};
+struct Job {
+  Compiler compiler;
+  program_stream::Catalogue catalogue;
+  std::string request;
+  program_stream::Stream seed;
+};
+
+inline std::optional<program_coordination::Cached> completed(const Job& job) {
+  auto proposals = program_coordination::propose({job.seed}, job.catalogue);
+  auto cache = program_coordination::load_cache(job.compiler.root, job.compiler.source, job.catalogue, proposals);
+  const auto found = cache.find(job.request);
+  if (found == cache.end()) return std::nullopt;
+  if (std::holds_alternative<program_outcome::Image>(found->second.outcome.result) &&
+      !std::filesystem::is_regular_file(found->second.directory / (job.catalogue.compiler_key(job.seed) + ".bin"))) return std::nullopt;
+  return found->second;
+}
+
+inline program_coordination::Cached compile(const Job& job) {
+  if (job.request.empty() || job.request.size() > program_outcome::kMaxRequestBytes ||
+      !program_outcome::identity(job.compiler.source) || job.compiler.root.empty() ||
+      job.seed.key.empty() || std::filesystem::path(job.seed.key).filename() != job.seed.key ||
+      job.seed.key == "." || job.seed.key == ".." || job.seed.key.find('\0') != std::string::npos)
+    throw std::invalid_argument("invalid source-bound compiler job");
+  job.catalogue.select(job.seed);
+  std::vector<std::string> options;
+  std::istringstream arguments(job.seed.arguments);
+  std::string flag, value;
+  while (arguments >> flag) {
+    if (flag.size() < 3 || flag.substr(0, 2) != "--" || !(arguments >> value) || value.substr(0, 2) == "--")
+      throw std::invalid_argument("compiler stream arguments must be flat flag/value pairs");
+    options.insert(options.end(), {flag, value});
+  }
+  if (options.empty()) throw std::invalid_argument("compiler seed needs stream arguments");
+  if (auto cached = completed(job)) return *cached;
+  if (job.compiler.command.empty()) throw std::runtime_error("program compiler is not configured");
+  auto command = job.compiler.command;
+  command.insert(command.end(), {"--out", job.compiler.root.string(), "--request", job.request, job.seed.family});
+  command.insert(command.end(), options.begin(), options.end());
+  const auto directory = job.compiler.root / job.compiler.source;
+  std::filesystem::create_directories(directory);
+  auto pattern = (directory / "build-XXXXXX.log").string();
+  std::vector<char> name(pattern.begin(), pattern.end());
+  name.push_back('\0');
+  int descriptor = mkstemps(name.data(), 4);
+  if (descriptor < 0) throw std::runtime_error(std::string("cannot create compiler log: ") + std::strerror(errno));
+  if (descriptor <= STDERR_FILENO) {
+    const int copy = fcntl(descriptor, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    const int error = errno;
+    close(descriptor);
+    if (copy < 0) throw std::runtime_error(std::string("cannot retain compiler log: ") + std::strerror(error));
+    descriptor = copy;
+  }
+  struct Log {
+    int descriptor;
+    ~Log() { close(descriptor); }
+  } log{descriptor};
+  if (fcntl(descriptor, F_SETFD, FD_CLOEXEC) < 0)
+    throw std::runtime_error(std::string("cannot protect compiler log descriptor: ") + std::strerror(errno));
+  const auto child = spawn_compiler(command, descriptor);
+  auto result = completed(job);
+  // A verified conflict is the only expected nonzero compiler result. A
+  // signal or ordinary error cannot become a partition boundary.
+  if (!WIFEXITED(child.status) || !result ||
+      (!child.success() && !std::holds_alternative<program_partition::Rejected>(result->outcome.result)))
+    throw std::runtime_error("program compiler failed or published no checked result. See " + std::string(name.data()));
+  return *result;
+}
+
+// Jobs retain all compiler/canonical/source inputs. No worker enters Python
+// or loads an NPU context. The supplied compiler also owns the shared build slot.
+class Service {
+ public:
+  using Compile = std::function<program_coordination::Cached(const Job&)>;
+  using Future = std::shared_future<program_coordination::Cached>;
+
+  program_coordination::Plan prepare(const program_stream::StreamList& streams,
+                                     const program_stream::Catalogue& catalogue,
+                                     const std::vector<bool>& cuts = {}) {
+    for (;;) {
+      auto plan = program_coordination::coordinate(streams, catalogue, compiler_.root, compiler_.source, cuts);
+      if (plan.builds.empty()) {
+        if (auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result)) {
+          std::vector<std::pair<Job, Future>> jobs;
+          for (size_t i = 0; i < streams.size(); ++i) {
+            const auto& canonical = plan.choice.candidates.at(ready->programs.at(i)).identity;
+            Job job{compiler_, catalogue, canonical, streams[i]};
+            auto current = completed(job);
+            if (current) require_image(*current, plan.cached.at(canonical));
+            else jobs.emplace_back(job, request(job));
+          }
+          for (auto& [job, result] : jobs) {
+            result.get();
+            const auto current = completed(job);
+            if (!current) throw std::runtime_error("selected stream disappeared during compilation");
+            require_image(*current, plan.cached.at(job.request));
+          }
+        }
+        return plan;
+      }
+      std::vector<std::pair<Job, Future>> jobs;
+      for (const auto& build : plan.builds) {
+        Job job{compiler_, catalogue, build.request, streams.at(build.seed)};
+        jobs.emplace_back(job, request(job));
+      }
+      for (auto& [job, result] : jobs) {
+        result.get();
+        if (!completed(job)) throw std::runtime_error("compiler result disappeared after completion");
+      }
+    }
+  }
+
+  Service(Compiler compiler, size_t workers, Compile compile_job = compile)
+      : compiler_(std::move(compiler)), compile_(std::move(compile_job)), max_workers_(workers) {
+    if (!workers || !compile_ || compiler_.root.empty() || !program_outcome::identity(compiler_.source))
+      throw std::invalid_argument("compiler service needs source-bound configuration and workers");
+    workers_.reserve(workers);
+  }
+  Service(const Service&) = delete;
+  Service& operator=(const Service&) = delete;
+  ~Service() { stop(); }
+
+ private:
+  using Key = std::tuple<std::string, std::string, std::string, std::string>;
+  struct Pending {
+    Job job;
+    std::promise<program_coordination::Cached> promise;
+  };
+  Compiler compiler_;
+  Compile compile_;
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  std::deque<Pending> pending_;
+  std::map<Key, Future> results_;
+  std::vector<std::thread> workers_;
+  bool stopping_ = false;
+  size_t max_workers_;
+
+  static void require_image(const program_coordination::Cached& current, const program_coordination::Cached& selected) {
+    const auto* image = std::get_if<program_outcome::Image>(&current.outcome.result);
+    if (!image || image->static_identity != std::get<program_outcome::Image>(selected.outcome.result).static_identity)
+      throw std::runtime_error("selected program changed during compilation");
+  }
+
+  Future request(Job job) {
+    const Key key{job.request, job.seed.family, job.seed.key, job.seed.arguments};
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_) throw std::logic_error("compiler queue is stopping");
+    const auto known = results_.find(key);
+    if (known != results_.end()) return known->second;
+    std::promise<program_coordination::Cached> promise;
+    auto result = promise.get_future().share();
+    results_.emplace(key, result);
+    try { pending_.push_back({std::move(job), std::move(promise)}); }
+    catch (...) { results_.erase(key); throw; }
+    // Warm caches need no worker threads. Grow only as real jobs arrive.
+    try {
+      if (workers_.size() < max_workers_) workers_.emplace_back([this] { work(); });
+    } catch (...) {
+      pending_.pop_back();
+      results_.erase(key);
+      throw;
+    }
+    ready_.notify_one();
+    return result;
+  }
+  void work() {
+    for (;;) {
+      auto pending = take();
+      if (!pending) return;
+      try { pending->promise.set_value(compile_(pending->job)); }
+      catch (...) { pending->promise.set_exception(std::current_exception()); }
+    }
+  }
+  std::optional<Pending> take() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    ready_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
+    if (pending_.empty()) return std::nullopt;
+    auto next = std::move(pending_.front());
+    pending_.pop_front();
+    return next;
+  }
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    ready_.notify_all();
+    for (auto& worker : workers_) worker.join();
+  }
+};
+
+}  // namespace program_build

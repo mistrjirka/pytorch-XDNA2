@@ -57,6 +57,8 @@
 #include "program_stream.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
+#include "program_compiler.h"
+#include "program_coordination_bindings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2410,6 +2412,19 @@ IronBuildReport& iron_build_report() {
   return *r;
 }
 
+std::mutex& program_compiler_mutex() {
+  static auto* value = new std::mutex();
+  return *value;
+}
+std::shared_ptr<program_build::Service>& program_compiler_slot() {
+  static auto* value = new std::shared_ptr<program_build::Service>();
+  return *value;
+}
+std::shared_ptr<program_build::Service> program_compiler_service() {
+  std::lock_guard<std::mutex> lock(program_compiler_mutex());
+  return program_compiler_slot();
+}
+
 // Compiles IRON instruction streams in the background, up to
 // XDNA_BUILD_JOBS at a time (shared by all families), each key at most once
 // per process.  `cmd` is the design script invocation; a build appends
@@ -4693,7 +4708,7 @@ struct XdnaConv3x3wDwRuntime {
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
     for (size_t i = 0; i < p.passes.size(); ++i) {
       const auto& key = p.passes[i].first;
-      const auto name = "dw:" + key;
+      const auto name = program_stream::catalogue().submission_key("conv3x3w_dw", key);
       std::lock_guard<std::mutex> program_lock(prog.mutex);
       if (!prog.words.count(name)) prog.words.emplace(name, words_of(key));
       stream.push_back({"conv3x3w_dw", name, p.passes[i].second, {}});
@@ -4721,7 +4736,7 @@ struct XdnaConv3x3wDwRuntime {
     ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
     for (const auto& pass : p.passes) {
-      const auto key = pass.first + "_g", name = "dw:" + key;
+      const auto key = pass.first + "_g", name = program_stream::catalogue().submission_key("conv3x3w_dw", key);
       std::lock_guard<std::mutex> program_lock(prog.mutex);
       if (!prog.words.count(name)) prog.words.emplace(name, words_of(key));
       stream.push_back({"conv3x3w_dw", name, pass.second + " --g-state 1", {}});
@@ -5466,7 +5481,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
     {
       std::lock_guard<std::mutex> lock(slot->mutex);
       for (const auto& [q, words] : runs) {
-        const auto name = "adam:" + q->key;
+        const auto name = program_stream::catalogue().submission_key("adam", q->key);
         std::lock_guard<std::mutex> program_lock(wu->mutex);
         if (!wu->words.count(name)) wu->words.emplace(name, *words);
         stream.push_back({"adam", name, q->args, {}});
@@ -12355,6 +12370,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       const auto family = e.cast<py::dict>()["family"].cast<std::string>();
       TORCH_CHECK(streams.engine_of.emplace(family, name.cast<std::string>()).second,
                   "XDNA program stream catalogue: duplicate family ", family);
+      const auto entry = e.cast<py::dict>();
+      streams.keys.emplace(family, program_stream::StreamKeys{entry["prefix"].cast<std::string>(),
+          entry.contains("submission_prefix") ? entry["submission_prefix"].cast<std::string>() : std::string{}});
       streams.image_order.push_back(name.cast<std::string>());
     }
     const auto window = programs["window_stream"].cast<py::dict>();

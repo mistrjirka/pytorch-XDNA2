@@ -522,11 +522,59 @@ becomes another build proposal, not an invented cut. Build work carries a real
 emitted stream's family and shape arguments plus the selected canonical request.
 New registered image families do not need native coordinator cases.
 
-The pybind entry point tests this native service. The production build worker,
-active graph caller, generic executor and unified scheduling are still open.
+The pybind entry point tests this native service. The compiler service is described below. The active graph caller, generic
+executor and unified scheduling are still open.
 The Python coordinator is an equivalence reference during migration, not a
 second permanent policy. Kernel/context and in-flight instruction ownership
 must be preserved when active loading switches.
+
+### Native compiler service
+
+`program_compiler.h` consumes the coordinator's selected jobs, then asks the
+coordinator again after checked ready/conflict publication. Once the partition
+is ready it lowers every missing selected stream, not only each image's bootstrap
+seed. All streams use that image's measured final static ABI.
+
+Each configured service owns immutable cache/source/command inputs, a lazy
+worker pool and deduplicated futures. Concurrent callers share work. Workers
+use the existing global compiler slot budget. Ordinary errors stay exceptions,
+not resource cuts. A nonzero child exit is accepted only with a fully checked
+resource conflict. Missing or removed results fail rather than spin on a cached
+future. Reconfiguration preserves a service held by an existing caller, and
+shutdown drains owned work.
+
+Children start through `posix_spawn` with literal argv values and one owned log
+per job. No shell, fork, Python callback or NPU context is used by a worker.
+The Python entry point releases the GIL before waiting. Graph callers must also
+release graph/runtime locks before waiting on cold work.
+
+Replay keys and compiler filenames are distinct. Catalogue fields `prefix` and
+`submission_prefix` translate compatibility names such as `dw:<key>` to
+`dw_<key>.bin`. This translation is migration data, not a new fixed family
+boundary. `xdna_tools.design_sources.program_source_identity` supplies the same
+source/toolchain identity at runtime configuration and compiler publication.
+No new environment switch selects this service.
+
+`tests/test_program_compiler.py` checks concurrent deduplication, typed-conflict
+replanning, all selected stream builds, warm reuse, removed files and ordinary
+child failures with non-executed fixtures. `tests/run_program_compiler.py` uses
+actual warm programs, missing shape streams and one deliberately cold dW image.
+These checks compile only. They do not activate selected programs in training.
+
+Verified results: real cold dW construction, warm three-engine reuse and one
+missing shape stream pass. All family and generic cached instructions and core
+ELF/data/stack observations remain exact. All 20 managed build checks,
+mixed-engine numerics, full regression, six-step ResNet18 and quick_check pass.
+Offline discovery has 150 passes and the same two missing-pytest import errors.
+The retained earlier five-model exact comparison is not a fresh training run
+or a fix for the intermittent StyleNet issue.
+
+The active graph caller still needs lowering separated from loading, including
+phase/pool pre-runs. B2/B3 term-based generic stages and B4 unified scheduling
+remain open. The current process-lifetime compatibility contexts must become
+safely retained and retired before active image loading changes. C1 per-op
+plans, D general head/loss/optimizer/layout coverage and E cleanup/evaluation
+also remain open. The recorded StyleNet correctness issue is not fixed here.
 
 ### Verified composition failures
 

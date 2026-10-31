@@ -25,6 +25,8 @@ int main() {
   Catalogue c;
 SETUP
   c.validate();
+  assert(c.compiler_key({"conv3x3w_dw", "dw:gradient", "--groups 1", {}}) == "dw_gradient");
+  assert(c.compiler_key({"adam", "adam:state", "--chunks 1", {}}) == "adam_state");
   Stream stream{"conv3x3w", "key", "args", WindowSelectors{}};
   auto set = [&](const std::string& field, int64_t value) {
     auto it = std::find(kWindowFields.begin(), kWindowFields.end(), field);

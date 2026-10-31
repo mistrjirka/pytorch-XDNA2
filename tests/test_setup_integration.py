@@ -12,7 +12,7 @@ import types
 import unittest
 from unittest.mock import Mock,patch
 from xdna_tools import toolchain
-from xdna_tools.design_sources import design_sources
+from xdna_tools.design_sources import design_sources, program_source_identity
 
 
 class SelectionTests(unittest.TestCase):
@@ -24,13 +24,25 @@ class SelectionTests(unittest.TestCase):
         env=patch.dict(os.environ,{'TORCH_XDNA2_CACHE':str(Path(self.temp.name)/'cache')},clear=True)
         env.start();self.addCleanup(env.stop)
         tree=ast.parse((Path(__file__).resolve().parents[1]/'xdna_train/device.py').read_text())
-        functions=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='_configure_iron_family']
+        names={'_iron_compiler','_iron_command','_configure_iron_family','_configure_program_compiler'}
+        functions=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
         self.state={'__name__':'test_backend.device','__package__':'test_backend','_ROOT':self.root,
                     'Path':Path,'os':os,'sys':sys,'hashlib':hashlib,'_iron_python':Mock(return_value='')}
         fake=types.ModuleType('test_backend._build');fake._cache_root=toolchain.cache_root
         modules=patch.dict(sys.modules,{'test_backend._build':fake});modules.start();self.addCleanup(modules.stop)
         exec(compile(ast.Module(body=functions,type_ignores=[]),'<device-selection>','exec'),self.state)
         self.fn=self.state['_configure_iron_family'];self.configure=Mock()
+
+    def test_program_service_configuration_does_not_install_or_load_a_family(self):
+        for source in design_sources(self.root/'_designs','shared_program'):
+            if not source.exists():source.write_text('source')
+        configure=Mock();self.state['_C']=types.SimpleNamespace(configure_program_compiler=configure)
+        with patch.object(toolchain,'managed_python',return_value=None),patch.object(toolchain,'automatic_python') as auto:
+            self.state['_configure_program_compiler']()
+        auto.assert_not_called()
+        self.assertEqual(configure.call_args.args,(str(toolchain.cache_root()/'programs'),
+                         program_source_identity(self.root/'_designs'),[]))
+        self.configure.assert_not_called()
 
     def test_empty_explicit_disables_auto(self):
         os.environ['XDNA_IRON_PYTHON']=''

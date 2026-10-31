@@ -21,12 +21,13 @@ class ImageEngineSpec:
     family: str
     adapter: str
     prefix: str
+    submission_prefix: str = ""
 
 
 IMAGE_ENGINES = {
     "window": ImageEngineSpec("conv3x3w", "window_engine", ""),
-    "dw": ImageEngineSpec("conv3x3w_dw", "dw_engine", "dw_"),
-    "state": ImageEngineSpec("adam", "optimizer_engine", "adam_"),
+    "dw": ImageEngineSpec("conv3x3w_dw", "dw_engine", "dw_", "dw:"),
+    "state": ImageEngineSpec("adam", "optimizer_engine", "adam_", "adam:"),
 }
 
 
@@ -135,7 +136,8 @@ def catalogue():
                               "modes": [{"engine": m["engine"], "any": list(m["any"])} for m in WINDOW_STREAM_MODES],
                               "attachments": dict(WINDOW_STREAM_ATTACHMENTS),
                               "compatible": {name: list(e.fragments) for name, e in ENGINES.items()}},
-            "engines": {name: {"family": e.family, "adapter": e.adapter, "prefix": e.prefix}
+            "engines": {name: {"family": e.family, "adapter": e.adapter, "prefix": e.prefix,
+                                "submission_prefix": e.submission_prefix}
                         for name, e in IMAGE_ENGINES.items()}}
 
 
