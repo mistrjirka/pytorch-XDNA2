@@ -2337,6 +2337,15 @@ struct Exec : ExecBase {
   };
 
   std::vector<window_inputs::Inputs> inputs = per_stage<window_inputs::Inputs>();
+  std::vector<std::optional<window_inputs::Source>> prerequisite_input = per_stage<std::optional<window_inputs::Source>>();
+  std::vector<std::shared_ptr<XdnaConvRows>> tensor_values;
+  struct BufferValue {
+    const std::shared_ptr<Conv3x3wPacked>* slot;
+    std::optional<int64_t> block_channels;
+  };
+  // Prerequisite buffers are allocated after lowering. Per-stage slots stay
+  // stable for this Exec's lifetime, so views resolve their final allocations.
+  std::vector<BufferValue> buffer_values;
 
   std::vector<int64_t> x0;
   // cw / cdy: the padded widths the streams and buffers use (Grid::pad);
@@ -2438,7 +2447,7 @@ struct Exec : ExecBase {
   // an identity prologue zeroes them (a BatchNorm backward's sum stream
   // zeroes its own).
   // A stage whose conv reads the dz stage's blocks as dense dY chunks.
-  // Its conv's own identity source (idn_src), besides the extras.
+  // Its conv's own identity source, besides the finished added terms.
   bool own_idn(size_t k) {
     return S[k].kind == BackwardStage::Sum ||
            (S[k].kind == BackwardStage::Epi && S[k].grad != BackwardStage::FromDx && !S[k].extras_only);
@@ -2461,28 +2470,39 @@ struct Exec : ExecBase {
     return S[k].kind == BackwardStage::Sum || S[k].kind == BackwardStage::Dx ||
            (S[k].kind == BackwardStage::Epi && (S[k].grad == BackwardStage::FromDx || S[k].grad == BackwardStage::FromSkip));
   }
-  std::optional<Rows> idn_src(size_t k, int64_t ob) {
-    if (S[k].kind == BackwardStage::Dx || !own_idn(k)) return std::nullopt;
-    if (S[k].grad == BackwardStage::FromSlice) return out_block(out, size_t(S[k].dz), S[k].c0 / 128 + ob);
-    if (S[k].kind == BackwardStage::Sum || S[k].grad == BackwardStage::FromSkip || S[k].grad == BackwardStage::FromEpi) {
-      return out_block(out, size_t(S[k].skip), ob);
-    }
-    if (S[k].grad == BackwardStage::FromOutside) return rows_block(*outside_rows[k], cw[k], ob);
-    if (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool) {
-      return Rows{{g.block(merged[k], cw[k], ob)}, Grid::bw(cw[k])};
-    }
-    if (S[k].grad == BackwardStage::FromUp) return Rows{{up_rows[k]->bo, 0}, 4 * Grid::bw(cw[k])};
-    if (S[k].grad == BackwardStage::FromDxT) return Rows{{dxt_rows[k]->bo, 0}, 4 * Grid::bw(cdy[k])};
-    return std::nullopt;
+  window_inputs::Source tensor_source(std::shared_ptr<XdnaConvRows> rows) {
+    const size_t value = tensor_values.size();
+    tensor_values.push_back(std::move(rows));
+    return window_inputs::TensorRows{value};
+  }
+  window_inputs::Source buffer_source(const std::shared_ptr<Conv3x3wPacked>& slot,
+                                      std::optional<int64_t> block_channels = {}) {
+    const size_t value = buffer_values.size();
+    buffer_values.push_back({&slot, block_channels});
+    return window_inputs::BufferRows{value};
+  }
+  window_inputs::Source identity_source(size_t k) {
+    using window_inputs::StageRows;
+    if (S[k].grad == BackwardStage::FromSlice) return StageRows{size_t(S[k].dz), S[k].c0 / 128, true};
+    if (S[k].kind == BackwardStage::Sum || S[k].grad == BackwardStage::FromSkip || S[k].grad == BackwardStage::FromEpi)
+      return StageRows{size_t(S[k].skip), 0, true};
+    if (S[k].grad == BackwardStage::FromOutside) return tensor_source(outside_rows[k]);
+    if (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool)
+      return buffer_source(merged[k], cw[k]);
+    if (S[k].grad == BackwardStage::FromUp) return buffer_source(up_rows[k]);
+    TORCH_CHECK(false, "backward stage has no identity input source");
   }
   // TODO(B2/B3): this adapter preserves legacy compositions while stream,
-  // weight and binding phases move to one input list. Retained planner terms
-  // must replace it, including explicit results for prerequisite stages.
+  // weight and binding phases consume one input list. Remaining dense and
+  // prerequisite planner terms must replace this composition adapter.
   void lower_inputs() {
     using namespace window_inputs;
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind == BackwardStage::Bn || S[k].kind == BackwardStage::Up ||
-          (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT)) continue;
+      if (S[k].kind == BackwardStage::Bn || S[k].kind == BackwardStage::Up) continue;
+      if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT) {
+        prerequisite_input[k] = buffer_source(dxt_rows[k]);
+        continue;
+      }
       const int64_t c = cw[k], cb = Grid::bw(c);
       auto& list = inputs[k];
       if (dense_of(k))
@@ -2496,7 +2516,7 @@ struct Exec : ExecBase {
                          : S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromOutside
                              ? rows_rs(*outside_rows[k], c) : cb;
         const int64_t phases = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromUp ? 4 : 1;
-        list.push_back({OwnRows{}, phases * cb / 64, phases * rs, Weights::Identity, identity_prologue});
+        list.push_back({identity_source(k), phases * cb / 64, phases * rs, Weights::Identity, identity_prologue});
       }
       size_t outside = 0;
       for (const auto& term : S[k].extras) {
@@ -2505,17 +2525,21 @@ struct Exec : ExecBase {
                           Grid::bw(cw[size_t(rows->stage)]), Weights::Identity, identity_prologue});
         } else {
           const auto rs = rows_rs(*extra[k][outside], c);
-          list.push_back({OutsideRows{outside++}, cb / 64, rs, Weights::Identity, identity_prologue});
+          list.push_back({tensor_source(extra[k][outside++]), cb / 64, rs, Weights::Identity, identity_prologue});
         }
       }
     }
   }
-  std::optional<Rows> input_rows(size_t k, const window_inputs::Input& input, int64_t block) {
-    if (const auto* source = std::get_if<window_inputs::StageRows>(&input.source))
-      return out_block(out, source->stage, source->block + (source->follows_output_block ? block : 0));
-    if (const auto* source = std::get_if<window_inputs::OutsideRows>(&input.source))
-      return rows_block(*extra[k][source->index], cw[k], block);
-    return idn_src(k, block);
+  std::optional<Rows> source_rows(size_t k, const window_inputs::Source& source, int64_t block, int64_t row_stride) {
+    if (const auto* rows = std::get_if<window_inputs::StageRows>(&source))
+      return out_block(out, rows->stage, rows->block + (rows->follows_output_block ? block : 0));
+    if (const auto* rows = std::get_if<window_inputs::TensorRows>(&source))
+      return rows_block(*tensor_values.at(rows->value), cw[k], block);
+    const auto& value = buffer_values.at(std::get<window_inputs::BufferRows>(source).value);
+    const auto& buffer = *value.slot;
+    TORCH_CHECK(buffer, "backward prerequisite buffer not bound");
+    const auto target = value.block_channels ? g.block(buffer, *value.block_channels, block) : Target{buffer->bo, 0};
+    return Rows{target, row_stride};
   }
 
   // FromDx2 of a 4x4 conv (its phases all of class 4).
@@ -2667,12 +2691,12 @@ struct Exec : ExecBase {
       if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT) {
         // Its four-class controller remains a migration handler, not part
         // of the normal dense/identity input-list conversion yet.
-        const auto rows = idn_src(k, ob);
-        TORCH_CHECK(rows, "transposed dX stage has no split input");
+        TORCH_CHECK(prerequisite_input[k], "transposed dX stage has no split input");
+        const auto rows = source_rows(k, *prerequisite_input[k], ob, 4 * Grid::bw(cdy[k]));
         t[0].push_back(rows->at);
       } else {
         for (const auto& input : inputs[k]) {
-          auto rows = input_rows(k, input, ob);
+          auto rows = source_rows(k, input.source, ob, input.row_stride);
           if (!rows) return skip("a gradient input not in NPU rows");
           t[0].push_back(rows->at);
         }

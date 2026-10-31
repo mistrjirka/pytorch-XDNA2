@@ -21,22 +21,23 @@ int main() {
   auto normal = layout(inputs);
   assert(normal.chunks == 2 && normal.dense_objects == 18 && normal.direct_dense);
   assert(normal.identity_objects == 0 && normal.prologue_mask == 0);
-  inputs.push_back({OwnRows{}, 2, 128, Weights::Identity, false});
-  inputs.push_back({OutsideRows{0}, 2, 256, Weights::Identity, false});
+  inputs.push_back({BufferRows{0}, 2, 128, Weights::Identity, false});
+  inputs.push_back({TensorRows{0}, 2, 256, Weights::Identity, false});
   const auto sum = layout(inputs);
   assert(sum.chunks == 6 && sum.dense_chunks == 2 && sum.identity_chunks == 4);
   assert(sum.dense_objects == 18 && sum.identity_objects == 4 && !sum.direct_dense);
   assert((sum.sources == std::vector<std::pair<int64_t, int64_t>>{{2, 128}, {2, 128}, {2, 256}}));
   assert(std::get<StageRows>(inputs[0].source).stage == 3);
-  assert(std::get<OutsideRows>(inputs[2].source).index == 0);
+  assert(std::get<TensorRows>(inputs[2].source).value == 0);
+  assert(std::get<BufferRows>(inputs[1].source).value == 0);
   for (auto& input : inputs) input.prologue = true;
   const auto masked = layout(inputs);
   assert(masked.prologue_mask == 3 && masked.dense_objects == 20 && masked.identity_objects == 8);
-  const auto up = layout({{OwnRows{}, 8, 512, Weights::Identity, true},
+  const auto up = layout({{BufferRows{0}, 8, 512, Weights::Identity, true},
                           {StageRows{4, 1, true}, 2, 128, Weights::Identity, true}});
   assert(up.chunks == 10 && up.dense_chunks == 0 && up.identity_objects == 20);
   assert(up.prologue_mask == 2 && !up.direct_dense && up.sources[0].second == 512);
-  const auto narrow = layout({{OwnRows{}, 1, 64, Weights::Identity, false}});
+  const auto narrow = layout({{BufferRows{0}, 1, 64, Weights::Identity, false}});
   assert(narrow.chunks == 1 && narrow.identity_objects == 1 && !narrow.direct_dense);
   const auto blocks = layout({{StageRows{3, 0, false}, 2, 128, Weights::Dense, false},
                               {StageRows{3, 1, false}, 2, 128, Weights::Dense, false}});
@@ -47,9 +48,9 @@ int main() {
     assert(rejected);
   };
   invalid({});
-  invalid({{OwnRows{}, 0, 128, Weights::Identity, false}});
-  invalid({{OwnRows{}, 2, 0, Weights::Identity, false}});
-  invalid({{OwnRows{}, 2, 128, Weights::Identity, false}, {StageRows{3, 0, false}, 2, 128, Weights::Dense, false}});
+  invalid({{BufferRows{0}, 0, 128, Weights::Identity, false}});
+  invalid({{BufferRows{0}, 2, 0, Weights::Identity, false}});
+  invalid({{BufferRows{0}, 2, 128, Weights::Identity, false}, {StageRows{3, 0, false}, 2, 128, Weights::Dense, false}});
   inputs[2].prologue = false;
   invalid(inputs);
 }
