@@ -12182,6 +12182,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                       c.profile_of.count(l.executor),
                   "XDNA planner catalogue: ", l.name, ": executor");
       for (const auto& s : e["stages"]) l.stages.push_back(s.cast<std::string>());
+      if (e.contains("link")) {
+        const auto link = e["link"].cast<py::dict>();
+        l.link_arg = link["arg"].cast<int>();
+        l.link_local = link["local"].cast<bool>();
+        l.label = link["label"].cast<std::string>();
+        if (link.contains("grid_arg")) l.grid_arg = link["grid_arg"].cast<int>();
+        if (link.contains("why_producer")) l.why_producer = link["why_producer"].cast<std::string>();
+        if (link.contains("why_place")) l.why_place = link["why_place"].cast<std::string>();
+        for (const auto& k : link["producers"]) {
+          l.link_producers.push_back(k.cast<std::string>());
+          TORCH_CHECK(std::find(std::begin(step_plan::kKindNames), std::end(step_plan::kKindNames),
+                                l.link_producers.back()) != std::end(step_plan::kKindNames),
+                      "XDNA planner catalogue: ", l.name, ": unknown producer kind ", l.link_producers.back());
+        }
+      }
       for (const auto& f : e["needs"]) l.needs |= step_plan::fragment_bit(f.cast<std::string>());
       if (e.contains("gradient_sources")) {
         for (const auto& s : e["gradient_sources"]) {

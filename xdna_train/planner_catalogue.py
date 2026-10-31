@@ -26,7 +26,11 @@ FRAGMENTS = ("stats", "coef", "epilogue", "phase", "pool", "max")
 # executor: what runs it (EXECUTORS: "fwd" or "bwd": the chain executors,
 # "weight_update": the optimizer node itself); needs: fragments
 # the stage always adds; check: the named C++ rule that accepts the node and
-# fills the stage (its own reasons when it does not).
+# fills the stage (its own reasons when it does not); link (optional): the
+# argument the stage reads from another stage, the stage kinds that may make
+# it, whether that stage must share the submission, the label of its
+# reasons (the planner then links and places it generically), and optionally
+# the argument whose grid it runs on and its own reason texts.
 LOWERINGS = (
     {"name": "convolution", "ops": ("aten::convolution_overrideable.",), "stages": ("conv",), "executor": "fwd",
      "needs": (), "check": "convolution"},
@@ -34,10 +38,15 @@ LOWERINGS = (
     # check reports which).
     {"name": "max_pool", "ops": ("aten::max_pool2d_with_indices.",), "stages": ("pool",), "executor": "fwd",
      "needs": (), "check": "max_pool"},
+    # Its statistics are the producing conv's epilogue: that conv must be in
+    # the same submission.
     {"name": "batch_norm", "ops": ("aten::native_batch_norm.",), "stages": ("bn",), "executor": "fwd",
-     "needs": ("stats", "coef"), "check": "batch_norm"},
+     "needs": ("stats", "coef"), "check": "batch_norm",
+     "link": {"arg": 0, "producers": ("conv",), "local": True, "label": "BN"}},
+    # The consumer's prologue applies it: its input is a stage's output.
     {"name": "activation", "ops": ("aten::leaky_relu.", "aten::relu.", "aten::leaky_relu_.", "aten::relu_."),
-     "stages": ("act",), "executor": "fwd", "needs": (), "check": "activation"},
+     "stages": ("act",), "executor": "fwd", "needs": (), "check": "activation",
+     "link": {"arg": 0, "producers": ("conv", "bn", "add"), "local": True, "label": "act"}},
     # An activation backward is an epilogue of the stage that made its
     # gradient. gradient_sources: the producers it can follow, tried in
     # order (first match wins); "outside" (an identity pass) is the fallback.
@@ -46,8 +55,13 @@ LOWERINGS = (
      "gradient_sources": ("slice", "dx", "up", "skip", "dx2", "dxt", "dx2_pair", "pool", "add")},
     # A second BatchNorm backward of one gradient adds an identity pass with
     # the epilogue (an "epi" stage) before its own stage.
+    # Its sums come from the act-backward epilogue that made its gradient
+    # (same submission); it runs on the grid of its input z (argument 1).
     {"name": "batch_norm_backward", "ops": ("aten::native_batch_norm_backward.",), "stages": ("bnb", "epi"), "executor": "bwd",
-     "needs": ("coef",), "check": "batch_norm_backward"},
+     "needs": ("coef",), "check": "batch_norm_backward",
+     "link": {"arg": 0, "producers": ("epi",), "local": True, "label": "BN backward", "grid_arg": 1,
+              "why_producer": "gradient not from an NPU act-backward epilogue",
+              "why_place": "its gradient in another submission"}},
     # A forward residual add, or a backward skip sum no activation backward takes.
     {"name": "add", "ops": ("aten::add.Tensor", "aten::add_.Tensor"), "stages": ("add", "sum"), "executor": "fwd",
      "needs": (), "check": "add"},
@@ -111,6 +125,8 @@ def catalogue() -> dict:
             raise ValueError(f"{entry['name']}: unknown stage kinds {sorted(unknown_kinds)}")
         if unknown := set(entry["needs"]) - set(FRAGMENTS):
             raise ValueError(f"{entry['name']}: unknown fragments {sorted(unknown)}")
+        if unknown := set(entry.get("link", {}).get("producers", ())) - set(STAGE_KINDS):
+            raise ValueError(f"{entry['name']}: unknown producer kinds {sorted(unknown)}")
     for name, executor in EXECUTORS.items():
         if executor["profile"] not in PROFILES:
             raise ValueError(f"executor {name}: unknown profile {executor['profile']}")

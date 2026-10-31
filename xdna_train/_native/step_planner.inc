@@ -107,6 +107,14 @@ std::string program_for(unsigned needs, std::string* why = nullptr) {
 struct Lowering {
   std::string name, check, executor;
   std::vector<std::string> stages, sources;
+  // Plan B2: the stage's link as data.  The stage reads argument link_arg
+  // from a stage of one of link_producers (kinds), which must be in the same
+  // submission when link_local; label names it in the reasons.  link_arg < 0:
+  // the check links the stage itself.
+  int link_arg = -1, grid_arg = -1;  // grid_arg: the tensor whose grid it runs on (default link_arg)
+  std::vector<std::string> link_producers;
+  bool link_local = false;
+  std::string label, why_producer, why_place;  // reasons ("" = generic)
   unsigned needs = 0;
 };
 struct Catalogue {
@@ -823,6 +831,29 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
 
   const auto& cat = catalogue();
   TORCH_CHECK(!cat.lowerings.empty(), "XDNA step planner: no engine catalogue (set_planner_catalogue)");
+  // The catalogue's link of a stage (Lowering::link_*): sets st.src, "" when
+  // a stage of an allowed kind makes the argument.
+  auto linked = [&](Stage& st, const Lowering& low, const Node& n) -> std::string {
+    st.src = from(int(&n - &g[0]), T(n, size_t(low.link_arg)));
+    const int k = kind_of(st.src);
+    for (const auto& kind : low.link_producers)
+      if (k >= 0 && kind == kKindNames[k]) return "";
+    if (!low.why_producer.empty()) return low.label + ": " + low.why_producer;
+    std::string names;
+    for (const auto& kind : low.link_producers)
+      names += (names.empty() ? "" : " / ") + std::string(kind == "bn" ? "BN" : kind);
+    return low.label + ": input not an NPU " + names + " stage";
+  };
+  // Placed in its input's grid, beside its producer when the link is local.
+  auto place_linked = [&](Stage& st, const Lowering& low, const Node& n, int* s = nullptr) -> std::string {
+    std::vector<int> local;
+    if (low.link_local) local.push_back(st.src);
+    const int k = place(st, low.executor, grid_of(*T(n, size_t(low.grid_arg >= 0 ? low.grid_arg : low.link_arg))),
+                        local, low.needs);
+    if (s) *s = k;
+    if (k < 0) return low.label + ": " + (low.why_place.empty() ? "input in another submission" : low.why_place);
+    return "";
+  };
   auto no_engine = [](const Node& n) {
     auto dot = n.op.find("::");
     std::string why = "no engine (" + n.op.substr(dot == std::string::npos ? 0 : dot + 2) + ")";
@@ -882,26 +913,21 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     } else if (check == "batch_norm") {
       const bool train = n.args.size() >= 8 && num(n.args[5]) != 0;
       st.kind = Kind::Bn;
-      st.src = from(i, T(n, 0));
       if (!train) why = "BN: eval mode";
       else if (const int64_t c = T(n, 0) ? T(n, 0)->sizes[1] : 0;
                !per_channel(T(n, 1), c) || !per_channel(T(n, 2), c) || !per_channel(T(n, 3), c) ||
                !per_channel(T(n, 4), c)) {
         why = "BN: parameters not bf16 per channel";
-      } else if (kind_of(st.src) != int(Kind::Conv)) why = "BN: input not an NPU conv stage";
-      else if (p.stages[size_t(st.src)].tconv) why = "BN: of a transposed conv";  // TODO: stats over the merged rows
-      else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}, low->needs) < 0) why = "BN: its conv in another submission";
+      } else if (why = linked(st, *low, n); why.empty() && p.stages[size_t(st.src)].tconv) {
+        why = "BN: of a transposed conv";  // TODO: stats over the merged rows
+      }
+      if (why.empty()) why = place_linked(st, *low, n);
     } else if (check == "activation") {
       // In place too: a consumer then reads the act's input storage, last
       // written by this node (from()).
       st.kind = Kind::Act;
-      st.src = from(i, T(n, 0));
       if (n.op.rfind("aten::leaky_relu", 0) == 0 && num(n.args[1]) > 1.0) why = "act: slope > 1";
-      else if (st.src < 0 || kind_of(st.src) == int(Kind::Act) || kind_of(st.src) >= int(Kind::Pool)) {
-        why = "act: input not an NPU conv / BN / add stage";
-      } else if (place(st, "fwd", grid_of(*T(n, 0)), {st.src}, low->needs) < 0) {
-        why = "act: input in another submission";
-      }
+      else if (why = linked(st, *low, n); why.empty()) why = place_linked(st, *low, n);
     } else if (check == "activation_backward") {
       // ReLU's backward is threshold_backward(grad, result, 0).
       const auto *gt = T(n, 0), *x = T(n, 1);
@@ -1084,12 +1110,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       }
     } else if (check == "batch_norm_backward") {
       st.kind = Kind::BnB;
-      st.src = from(i, T(n, 0));
       const auto* z = T(n, 1);
       if (n.args.size() < 10 || num(n.args[7]) == 0) why = "BN backward: eval mode";
       else if (!grid_ok(z) || !per_channel(T(n, 2), z->sizes[1])) why = "BN backward: not a 64 / 128-ch bf16 grid";
-      else if (kind_of(st.src) != int(Kind::Epi)) {
-        why = "BN backward: gradient not from an NPU act-backward epilogue";
+      else if (why = linked(st, *low, n); !why.empty()) {
       } else if (p.stages[size_t(st.src)].consumer >= 0 &&
                  [&] {
                    Stage d;  // a second BatchNorm of that gradient (FromEpi)
@@ -1102,9 +1126,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                    return ds < 0;
                  }()) {
         why = "BN backward: its gradient's second reader in another submission";
-      } else if (int s = place(st, "bwd", grid_of(*z), {st.src}, low->needs); s < 0) {
-        why = "BN backward: its gradient in another submission";
-      } else {
+      } else if (int s = -1; (why = place_linked(st, *low, n, &s)).empty()) {
         p.stages[size_t(st.src)].consumer = s;
       }
     } else if (check == "add" && n.op == "aten::add_.Tensor" && !grid_ok(T(n, 0))) {
