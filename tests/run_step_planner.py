@@ -109,8 +109,9 @@ subs = _C.plan_step_graph(nodes)["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
 check("mixed widths: one forward submission", kinds[:1] == [["conv"] + fwd[1:8] + ["conv"] + fwd[1:8]], str(kinds[:1]))
 check("mixed widths: one backward submission", kinds[1:2] == [["epi", "bnb", "epi", "bnb", "sum"] * 2], str(kinds[1:2]))
-# Only the 128-channel block's two weights are engine parameters.
-check("mixed widths: their dW and the step", kinds[2:] == [["dw", "dw", "opt"]], str(kinds[2:]))
+# Every conv's dW joins the weight update (the host-stepped 64-channel
+# weights' too); only the 128-channel block's weights are engine parameters.
+check("mixed widths: their dW and the step", kinds[2:] == [["dw"] * 6 + ["opt"]], str(kinds[2:]))
 
 # A stride-2 transition: its forward runs in the half grid's submission (the
 # phase run reads its input), its dX in the full grid's backward submission

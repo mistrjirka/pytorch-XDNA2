@@ -1137,9 +1137,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       // _fused_adam_ / _fused_adamw_: self, grads, exp_avgs, exp_avg_sqs,
       // max_exp_avg_sqs, state_steps, lr, beta1, beta2, weight_decay, eps,
       // amsgrad, maximize, grad_scale, found_inf.  One weight-update
-      // submission at this node: each engine parameter's dW (when a conv
-      // backward of this graph made its gradient), then the optimizer step.
-      // The other parameters take the host optimizer.
+      // submission at this node: every parameter's dW that a conv backward of
+      // this graph made (the host-stepped ones' too: run_dw_batch joins them),
+      // then the optimizer step of the engine's parameters.  The other
+      // parameters take the host optimizer.
       const bool plain = n.args.size() >= 15 && !num(n.args[11]) && !num(n.args[12]) &&
                          n.args[13].kind == Value::None && n.args[14].kind == Value::None;
       std::vector<int> dws;
@@ -1147,11 +1148,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       for (size_t k = 0; plain && k < n.args[0].list.size(); ++k) {
         auto at = [&](size_t a) -> const Value& { return n.args[a].list[k]; };
         if (n.args[1].list.size() <= k || n.args[2].list.size() <= k || n.args[3].list.size() <= k) break;
-        if (at(0).kind != Value::Tensor_ || at(1).kind != Value::Tensor_ || at(2).kind != Value::Tensor_ ||
-            at(3).kind != Value::Tensor_ || !optimizer_param_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
-          continue;
+        if (at(1).kind != Value::Tensor_) continue;
+        if (at(0).kind == Value::Tensor_ && at(2).kind == Value::Tensor_ && at(3).kind == Value::Tensor_ &&
+            optimizer_param_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
+          ++stepped;
         }
-        ++stepped;
         auto f = fresh.find(at(1).t.sid);
         const int c = producer_of(i, &at(1).t);
         if (c >= 0 && f != fresh.end() && f->second == std::make_pair(c, 1) &&
@@ -1161,7 +1162,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       }
       if (!plain) why = "optimizer: amsgrad / maximize / grad scaling";
       else if (!stepped) why = "optimizer: no parameter the engine steps";
-      else {
+      if (plain && (stepped || !dws.empty())) {
         const int k = int(p.subs.size());
         p.subs.push_back({"weight_update", "", low->executor, "", low->needs, i, {}});
         for (int c : dws) {
@@ -1173,11 +1174,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           p.subs.back().stages.push_back(int(p.stages.size()));
           p.stages.push_back(d);
         }
-        st.kind = Kind::Opt;
-        st.sub = k;
-        p.subs.back().stages.push_back(int(p.stages.size()));
-        stage_of[size_t(i)] = int(p.stages.size());
-        p.stages.push_back(st);
+        if (stepped) {
+          st.kind = Kind::Opt;
+          st.sub = k;
+          p.subs.back().stages.push_back(int(p.stages.size()));
+          stage_of[size_t(i)] = int(p.stages.size());
+          p.stages.push_back(st);
+        }
       }
     } else {
       why = no_engine(n);
