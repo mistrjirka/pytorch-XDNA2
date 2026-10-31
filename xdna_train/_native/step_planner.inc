@@ -242,12 +242,9 @@ struct Stage {
   int64_t c0 = 0;                    // FromDx, FromUp, FromSlice: the first dX channel of the gradient
   bool dx_rows = false;              // FromUp, Up: its dX a Dx stage's rows
   std::string terms;                 // Epi of an act backward: its gradient's terms (gradient_terms)
-  // Epi: the gradients added to its own, each as (add node, operand index):
-  // extra identity sources of its conv; extra_src: the stage of this
-  // submission that makes it (read as its rows), or -1 (a finished tensor).
-  std::vector<std::pair<int, int>> extras;
-  std::vector<int> extra_src;
-  std::vector<int64_t> extra_c0;  // per extra from a stage: its first channel in that stage's rows
+  // Finished terms retain their tensor read and optional producing-stage
+  // slice together, through placement and executor lowering.
+  std::vector<gradient_source::Finished> extras;
   std::vector<int> sum_adds;      // every add of its gradient's sum (their results lazy)
   bool extras_only = false;       // FromOutside: no gradient of its own, only the extras
   bool im2col = false;               // Conv: a KxK conv of an outside input as a 1x1 conv of its im2col
@@ -642,8 +639,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           r.push_back({cv, T(g[size_t(cv)], 0)});
           r.push_back({cv, T(g[size_t(cv)], 2)});
         }
-        for (size_t e = 0; e < st.extras.size(); ++e)
-          if (st.extra_src[e] < 0) r.push_back({st.extras[e].first, T(g[size_t(st.extras[e].first)], size_t(st.extras[e].second))});
+        for (const auto& term : st.extras)
+          if (std::holds_alternative<gradient_source::Outside>(term.source))
+            r.push_back({term.reader, T(g[size_t(term.reader)], size_t(term.operand))});
         break;
       case Kind::BnB:
         for (size_t a : {1, 2, 5, 6}) r.push_back({st.node, T(n, a)});
@@ -693,7 +691,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                       : st.kind == Kind::Up && !st.dx_rows ? std::min(st.node, st.conv)
                       : st.kind == Kind::Epi && st.grad == Grad::FromOutside && st.add >= 0 ? std::min(st.node, st.add)
                           : st.node;
-    for (auto [a, u] : st.extras) start = std::min(start, a);  // its extra adds' results are lazy
+    for (const auto& term : st.extras) start = std::min(start, term.reader);  // its extra adds' results are lazy
     for (int a : st.sum_adds) start = std::min(start, a);
     auto can_join = [&](int k) {
       const auto& sub = p.subs[size_t(k)];
@@ -1067,9 +1065,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                              other->sizes == T(an, u)->sizes) {
                            st.conv = c;
                            st.add = pg;
-                           st.extras = {{pg, int(1 - u)}};
-                           st.extra_src = {-1};
-                           st.extra_c0 = {0};
+                           st.extras = {gradient_source::finished(pg, int(1 - u))};
                            return true;
                          }
                        }
@@ -1096,18 +1092,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                            st.conv = c;
                            st.add = pg;
                            st.grad = Grad::FromDx2;
-                           st.extras = {{pg, int(1 - u)}};
-                           st.extra_src = {-1};
-                           st.extra_c0 = {0};
+                           st.extras = {gradient_source::finished(pg, int(1 - u))};
                            return true;
                          }
                        }
                        if (channel_slice(T(an, 0)) < 0 || channel_slice(T(an, 1)) < 0) return false;
                        st.add = pg;
                        st.grad = Grad::FromOutside;
-                       st.extras = {{pg, 1}};  // operand 0: the stage's own outside gradient
-                       st.extra_src = {-1};
-                       st.extra_c0 = {0};
+                       st.extras = {gradient_source::finished(pg, 1)};  // operand 0: its own gradient
                        return true;
                              };
           // The gradient's producer, in the catalogue's order (first match
@@ -1219,9 +1211,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                 st.extras.clear();
                 break;
               }
-              st.extras.emplace_back(recs[e].reader, recs[e].operand);
-              st.extra_src.push_back(ps);
-              st.extra_c0.push_back(ec0);
+              st.extras.push_back(gradient_source::finished(recs[e].reader, recs[e].operand, ps, ec0));
               if (ps >= 0) local.push_back(ps);
             }
             matched = st.extras.size() + (by_dx ? 1 : 0) == recs.size();
@@ -1293,9 +1283,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               const int pr = producer_of(a, T(g[size_t(a)], size_t(u)));
               const int ps = pr >= 0 ? stage_of[size_t(pr)] : -1;
               const auto* et = T(g[size_t(a)], size_t(u));
-              st.extras.emplace_back(a, u);
-              st.extra_src.push_back(ps);
-              st.extra_c0.push_back(whole(et) ? 0 : channel_slice(et));
+              st.extras.push_back(gradient_source::finished(a, u, ps, whole(et) ? 0 : channel_slice(et)));
               if (ps >= 0) local.push_back(ps);
             }
           }
@@ -1322,7 +1310,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                st.grad == Grad::FromOutside) && st.add >= 0) {
             fused_adds.insert(st.add);
           }
-          for (auto [a, u] : st.extras) fused_adds.insert(a);
+          for (const auto& term : st.extras) fused_adds.insert(term.reader);
           for (int a : st.sum_adds) fused_adds.insert(a);
         }
       }
@@ -1550,7 +1538,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       p.placement[size_t(st.add)] = "skip sum in #" + std::to_string(st.sub) + " (lazy)";
     }
     if (st.kind == Kind::Epi)
-      for (auto [a, u] : st.extras) p.placement[size_t(a)] = "skip sum in #" + std::to_string(st.sub) + " (lazy)";
+      for (const auto& term : st.extras) p.placement[size_t(term.reader)] = "skip sum in #" + std::to_string(st.sub) + " (lazy)";
     if (st.kind == Kind::Epi)
       for (int a : st.sum_adds) p.placement[size_t(a)] = "skip sum in #" + std::to_string(st.sub) + " (lazy)";
   }

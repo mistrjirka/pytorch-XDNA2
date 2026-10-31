@@ -56,6 +56,7 @@
 #include "program_partition.h"
 #include "program_stream.h"
 #include "window_inputs.h"
+#include "gradient_sources.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
 #include "program_compiler.h"

@@ -547,6 +547,29 @@ bindings, with unchanged typed streams and native cold coordination. Offline
 checks retain only the two known missing-pytest imports. The existing U-Net
 fallback and the previously reproduced intermittent StyleNet issue remain open.
 
+### Finished gradient source records
+
+`gradient_sources.h` carries each finished gradient term as one record: its
+reader node and operand, plus either an outside tensor or a producer-stage
+channel slice. Outside means outside the current submission, not CPU placement.
+Planner dependencies, fused-add bookkeeping and the executor's input list use
+that record. The parallel `extras` / `extra_src` / `extra_c0` arrays are gone.
+
+When a producer belongs to another submission, lowering keeps the original
+tensor read and drops the stage-relative slice. That tensor already represents
+the slice, so applying its offset again would be wrong. Stage zero is a valid
+producer. `tests/test_gradient_sources.py` checks both cases without an NPU.
+
+Verification: full native regression, six-step ResNet18 and quick_check pass.
+Fresh four-step runs of all five zoo models keep exact baseline losses and
+numerical bindings, unchanged streams and valid native coordination. Offline
+checks have 152 passes and the same two missing-pytest import errors. The known
+U-Net fallback and intermittent StyleNet issue remain open.
+
+This migrates finished terms only. Dense dX and prerequisite-producing terms
+still use the documented Grad adapter. Their retained term representation,
+`OwnRows` removal, generic handlers and the single B4 schedule remain open.
+
 ### Shared backward window inputs
 
 The normal backward window path has one typed input list per stage. Stream

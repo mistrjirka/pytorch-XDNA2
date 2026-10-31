@@ -2272,9 +2272,7 @@ struct BackwardStage {
   size_t node = 0;           // the activation / BatchNorm backward node, the Sum's add node
   size_t conv = 0;           // FromDx, FromSkip, FromDx2: the conv backward node; FromPool: the pool backward
   int padd = -1;             // FromPool, FromDx2, FromOutside: the add of its gradient and an outside one
-  std::vector<std::pair<size_t, int>> extras;  // Epi: gradients added to it, as (add node, operand)
-  std::vector<int> extra_src;                  // per extra: the stage making it (its rows), or -1
-  std::vector<int64_t> extra_c0;               // per extra from a stage: its first channel there
+  std::vector<gradient_source::Finished> extras;  // retained finished gradient terms
   std::vector<size_t> sum_adds;                // every add of its gradient's sum (lazy results)
   bool extras_only = false;                    // FromOutside: no gradient of its own, only the extras
   int conv2 = -1;            // FromDx2: the 1x1 stride-2 conv backward added to it (add: that add)
@@ -2454,8 +2452,9 @@ struct Exec : ExecBase {
         S[k].grad == BackwardStage::FromSlice) {
       return true;
     }
-    for (int l : S[k].extra_src)
-      if (l >= 0 && S[size_t(l)].kind != BackwardStage::Epi) return true;  // Dx, Up or Sum rows
+    for (const auto& term : S[k].extras)
+      if (const auto* rows = std::get_if<gradient_source::StageRows>(&term.source);
+          rows && S[size_t(rows->stage)].kind != BackwardStage::Epi) return true;  // Dx, Up or Sum rows
     return false;
   }
   bool dense_of(size_t k) {
@@ -2499,11 +2498,11 @@ struct Exec : ExecBase {
         const int64_t phases = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromUp ? 4 : 1;
         list.push_back({OwnRows{}, phases * cb / 64, phases * rs, Weights::Identity, identity_prologue});
       }
-      for (size_t e = 0, outside = 0; e < S[k].extras.size(); ++e) {
-        const int stage = S[k].extra_src[e];
-        if (stage >= 0) {
-          list.push_back({StageRows{size_t(stage), S[k].extra_c0[e] / 128, true}, cb / 64,
-                          Grid::bw(cw[size_t(stage)]), Weights::Identity, identity_prologue});
+      size_t outside = 0;
+      for (const auto& term : S[k].extras) {
+        if (const auto* rows = std::get_if<gradient_source::StageRows>(&term.source)) {
+          list.push_back({StageRows{size_t(rows->stage), rows->channel / 128, true}, cb / 64,
+                          Grid::bw(cw[size_t(rows->stage)]), Weights::Identity, identity_prologue});
         } else {
           const auto rs = rows_rs(*extra[k][outside], c);
           list.push_back({OutsideRows{outside++}, cb / 64, rs, Weights::Identity, identity_prologue});
@@ -2577,10 +2576,9 @@ struct Exec : ExecBase {
   // phases below, which dispatch on the variant.
   // --- epi ---
   bool prepare_extra(size_t k) {
-    for (size_t e = 0; e < S[k].extras.size(); ++e) {
-      if (S[k].extra_src[e] >= 0) continue;  // a stage's rows (bind_stage)
-      auto [a, u] = S[k].extras[e];
-      const at::Tensor* ot = tensor_arg(*order[a], size_t(u));
+    for (const auto& term : S[k].extras) {
+      if (std::holds_alternative<gradient_source::StageRows>(term.source)) continue;
+      const at::Tensor* ot = tensor_arg(*order[size_t(term.reader)], size_t(term.operand));
       if (!ot) return skip("a gradient add without an outside operand");
       extra[k].push_back(grad_rows(*ot, cw[k]));
     }
@@ -3561,7 +3559,7 @@ struct Exec : ExecBase {
     phase.emplace("npu_chain.bwd_results");
     for (const auto& st : S) {
       if (st.kind == BackwardStage::Epi && st.padd >= 0 && st.grad != BackwardStage::FromPool) lazy[size_t(st.padd)] = LazyResult::Add;
-      for (auto [a, u] : st.extras) lazy[a] = LazyResult::Add;
+      for (const auto& term : st.extras) lazy[size_t(term.reader)] = LazyResult::Add;
       for (size_t a : st.sum_adds) lazy[a] = LazyResult::Add;
       if (st.kind == BackwardStage::Bn ||
           (st.kind == BackwardStage::Epi && (st.grad == BackwardStage::FromOutside || st.grad == BackwardStage::FromEpi))) {
@@ -3706,10 +3704,9 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
     if (st.add >= 0 && (st.grad == Grad::FromPool || st.grad == Grad::FromOutside || (st.grad == Grad::FromDx2 && st.conv2 < 0))) {
       bs.padd = st.add;
     }
-    for (size_t e = 0; e < st.extras.size(); ++e) {
-      bs.extras.emplace_back(size_t(st.extras[e].first), st.extras[e].second);
-      bs.extra_src.push_back(local_index(sub, st.extra_src[e]));
-      bs.extra_c0.push_back(st.extra_c0[e]);
+    for (const auto& term : st.extras) {
+      const auto* rows = std::get_if<gradient_source::StageRows>(&term.source);
+      bs.extras.push_back(gradient_source::localize(term, rows ? local_index(sub, rows->stage) : -1));
     }
     for (int a : st.sum_adds) bs.sum_adds.push_back(size_t(a));
     bs.extras_only = st.extras_only;

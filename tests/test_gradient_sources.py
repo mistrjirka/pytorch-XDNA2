@@ -1,0 +1,54 @@
+"""Finished gradient reads keep producer slices through submission lowering."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+class GradientSourcesTest(unittest.TestCase):
+    def test_finished_terms_keep_tensor_reads_and_localize_only_stage_slices(self):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        source = r'''
+#include "gradient_sources.h"
+#include <cassert>
+#include <array>
+using namespace gradient_source;
+int main() {
+  auto external = finished(17, 1);
+  assert(external.reader == 17 && external.operand == 1 && std::holds_alternative<Outside>(external.source));
+  auto global = finished(19, 0, 0, 128);
+  assert(std::get<StageRows>(global.source).stage == 0 && std::get<StageRows>(global.source).channel == 128);
+  auto local = localize(global, 3);
+  assert(local.reader == 19 && local.operand == 0);
+  assert(std::get<StageRows>(local.source).stage == 3 && std::get<StageRows>(local.source).channel == 128);
+  assert(std::get<StageRows>(global.source).stage == 0);
+  auto other_submission = localize(global, -1);
+  assert(other_submission.reader == 19 && other_submission.operand == 0);
+  assert(std::holds_alternative<Outside>(other_submission.source));
+  assert(std::holds_alternative<Outside>(localize(external, -1).source));
+  for (auto values : {std::array<int, 4>{-1, 0, -1, 0}, {1, -1, -1, 0}, {1, 0, -2, 0},
+                      {1, 0, 2, -1}, {1, 0, -1, 128}}) {
+    bool invalid = false;
+    try { finished(values[0], values[1], values[2], values[3]); }
+    catch (const std::invalid_argument&) { invalid = true; }
+    assert(invalid);
+  }
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / "gradient.cpp", Path(folder) / "gradient"
+            cpp.write_text(source)
+            root = Path(__file__).resolve().parents[1]
+            built = subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(root / "xdna_train/_native"),
+                                    str(cpp), "-o", str(binary)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
