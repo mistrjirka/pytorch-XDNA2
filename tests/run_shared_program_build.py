@@ -1,5 +1,6 @@
 """Check generic rebudgeting and publication with real MLIR, no hardware."""
 from pathlib import Path
+from dataclasses import replace
 import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -12,7 +13,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "xdna_train/_designs")]
-from program_resources import CoreResources, DataPlacement, ResourceFacts, StackUse
+from program_resources import CoreResources, DataPlacement, ResourceFacts, ResourceOverflow, StackUse
 from shared_program import ImageEngine, PreparedEngine, build_program_stream
 from stage_storage import FrameStorage, StageStorage, StorageType as T
 
@@ -94,6 +95,79 @@ class GenericPublicationTest(unittest.TestCase):
                 self.build(out)
             self.assertFalse((out / "program.xclbin").exists())
             self.assertFalse((out / "stage.bin").exists())
+
+    def test_code_overflow_is_verified_at_the_final_stack_layout(self):
+        def facts(project, readelf):
+            code = 16385 if ".stack64." in str(project) else 32
+            return observations(project, readelf, code=code)
+
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile_fixture) as lower, \
+                    patch("program_resources.collect_resource_facts", side_effect=facts):
+                self.build(out)
+            self.assertEqual(lower.call_count, 2)
+            self.assertTrue((out / "program.xclbin").exists())
+            self.assertFalse((out / "program.conflict.json").exists())
+
+    def test_verified_conflict_is_reused_without_recompilation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile_fixture), \
+                    patch("program_resources.collect_resource_facts", side_effect=lambda *args: observations(*args, code=16385)), \
+                    self.assertRaises(ResourceOverflow):
+                self.build(out)
+            failure = json.loads((out / "program.conflict.json").read_text())
+            self.assertEqual(failure["conflict"]["required"], 16385)
+            self.assertEqual(failure["conflict"]["evidence"]["stack_budget"], 128)
+            with patch("aie.utils.compile.utils.compile_mlir_module") as lower, self.assertRaises(ResourceOverflow):
+                self.build(out)
+            lower.assert_not_called()
+            failure["source_identity"] = "other source"
+            (out / "program.conflict.json").write_text(json.dumps(failure))
+            with patch("aie.utils.compile.utils.compile_mlir_module") as lower, self.assertRaisesRegex(ValueError, "cached conflict differs"):
+                self.build(out)
+            lower.assert_not_called()
+
+    def test_same_variant_cannot_reuse_another_storage_footprints_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile_fixture), \
+                    patch("program_resources.collect_resource_facts", side_effect=lambda *args: observations(*args, code=16385)), \
+                    self.assertRaises(ResourceOverflow):
+                self.build(out)
+            changed = engine()
+            changed = replace(changed, core=StageStorage("test", (FrameStorage("out", (32,), T.BYTE),), 512))
+            with patch(__name__ + ".engine", return_value=changed), \
+                    patch("aie.utils.compile.utils.compile_mlir_module") as lower, \
+                    self.assertRaisesRegex(ValueError, "cached conflict differs") as error:
+                self.build(out)
+            self.assertNotIsInstance(error.exception, ResourceOverflow)
+            lower.assert_not_called()
+
+    def test_measured_stack_can_prove_a_storage_conflict(self):
+        big = engine()
+        big = replace(big, core=StageStorage("test", (FrameStorage("out", (65408,), T.BYTE),), 512))
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch(__name__ + ".engine", return_value=big), \
+                    patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile_fixture) as lower, \
+                    patch("program_resources.collect_resource_facts", side_effect=observations), self.assertRaises(ResourceOverflow):
+                self.build(out)
+            self.assertEqual(lower.call_count, 1)
+            failure = json.loads((out / "program.conflict.json").read_text())
+            self.assertEqual(failure["conflict"]["resource"], "core_data")
+            self.assertEqual(failure["conflict"]["evidence"]["measured_stack"], 128)
+            self.assertFalse((out / "program.xclbin").exists())
+
+    def test_unrelated_compile_failure_is_not_a_resource_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=RuntimeError("compiler failed")), \
+                    self.assertRaisesRegex(RuntimeError, "compiler failed"):
+                self.build(out)
+            self.assertFalse((out / "program.conflict.json").exists())
+            self.assertFalse((out / "program.xclbin").exists())
 
     def test_same_key_lowerings_own_distinct_temporary_streams(self):
         with tempfile.TemporaryDirectory() as directory:

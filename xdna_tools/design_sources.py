@@ -14,6 +14,10 @@ _DESIGN_MODULES = {
 }
 
 
+for _family, _modules in _DESIGN_MODULES.items():
+    _DESIGN_MODULES[_family] = tuple(dict.fromkeys((*_modules, "program_catalogue.py", "engine_catalogue.py")))
+
+
 # Programs without a kernel file of their own list every source.
 _PROGRAM_SOURCES = {
     "window_shared": ("conv3x3w.py", "conv3x3w_kernel.cc", *_DESIGN_MODULES["conv3x3w"],
@@ -22,7 +26,7 @@ _PROGRAM_SOURCES = {
     "weight_update": ("adam.py", "adam_engine.py", "adam_kernel.cc", "arena_port.py", "broadcast_split_dataflow.py",
                       "conv3x3w_dw.py", "conv3x3w_dw_kernel.cc", "core_stages.py", "dma_program.py",
                       "dma_resources.py", "dw_engine.py", "kernel_declarations.py", "program_build.py",
-                      "program_resources.py", "split_transfers.py", "stage_storage.py"),
+                      "program_resources.py", "split_transfers.py", "stage_storage.py", "program_catalogue.py", "engine_catalogue.py"),
 }
 
 # The generic image can contain any registered engine. Source identity and

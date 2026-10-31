@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train/_designs"))
 from engine_catalogue import ProgramSelection
-from program_catalogue import DwRequest, OptimizerRequest, ProgramRequest, WindowRequest, catalogue
+from program_catalogue import DwRequest, OptimizerRequest, ProgramRequest, WindowRequest, ResourceConflict, catalogue
 
 
 class ProgramRequestTest(unittest.TestCase):
@@ -42,6 +42,13 @@ class ProgramRequestTest(unittest.TestCase):
                 request.engine_for(family)
         with self.assertRaisesRegex(ValueError, "unique"):
             ProgramRequest((DwRequest(), DwRequest()))
+
+    def test_cached_resource_conflicts_cannot_claim_a_fit_or_an_unknown_resource(self):
+        conflict = ResourceConflict("code", 18048, 16384, {"linked_code": "fixture"})
+        self.assertEqual(ResourceConflict.from_dict(conflict.to_dict()), conflict)
+        for fields in ({"required": 16384}, {"required": True}, {"capacity": 0}, {"resource": "compiler_error"}, {"evidence": {}}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                ResourceConflict.from_dict({**conflict.to_dict(), **fields})
 
     def test_malformed_external_requests_fail_at_the_boundary(self):
         good = self.request.to_dict()

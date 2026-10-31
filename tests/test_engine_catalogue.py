@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train/_designs"))
 from engine_catalogue import ProgramSelection, select_window_program
-from program_resources import collect_code_resources, data_placement, parse_allocated_sections, stack_use, observe_stack
+from program_resources import collect_code_resources, data_placement, parse_allocated_sections, stack_use, observe_stack, ResourceOverflow
 
 
 def elf_report(file, sections):
@@ -89,8 +89,10 @@ class CodeResourcesTest(unittest.TestCase):
             report = elf_report(elf, [(".text", 0, 100, 6), (".init", 16380, 16, 6)])
             with patch("program_resources.subprocess.run") as run:
                 run.side_effect = [Mock(stdout=json.dumps([report])), Mock(stdout=LISTING), Mock(stdout="v")]
-                with self.assertRaisesRegex(ValueError, "linked code exceeds"):
+                with self.assertRaisesRegex(ResourceOverflow, "linked code exceeds") as error:
                     collect_code_resources(project, "readelf")
+                self.assertEqual(error.exception.conflict.resource, "code")
+                self.assertEqual(error.exception.conflict.required, 16396)
 
     def test_no_linked_elf_is_not_a_verified_program(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):

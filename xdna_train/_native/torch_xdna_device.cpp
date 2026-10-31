@@ -53,6 +53,7 @@
 #include "xrt_shim.h"
 #include "conv_pack.h"
 #include "instruction_cache.h"
+#include "program_partition.h"
 
 #include <algorithm>
 #include <atomic>
@@ -12291,6 +12292,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     for (const auto& op : d["in_place_outputs"]) c.in_place.insert(op.cast<std::string>());
     step_plan::catalogue() = std::move(c);
   }, "The step planner's engine catalogue (xdna_train.planner_catalogue)");
+#include "program_partition_bindings.inc"
   m.def("set_program_resources", [](const std::map<std::string, std::map<std::string, int64_t>>& programs) {
     auto& r = step_plan::program_resources();
     r.clear();

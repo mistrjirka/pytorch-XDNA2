@@ -133,3 +133,29 @@ def catalogue():
             "stream_abi": json.loads(json.dumps(STREAM_ABI)),
             "engines": {name: {"family": e.family, "adapter": e.adapter, "prefix": e.prefix}
                         for name, e in IMAGE_ENGINES.items()}}
+
+
+@dataclass(frozen=True)
+class ResourceConflict:
+    resource: str
+    required: int
+    capacity: int
+    evidence: dict
+
+    def __post_init__(self):
+        if self.resource not in ("code", "core_data", "memory_tile_data"):
+            raise ValueError("unknown program resource")
+        if (type(self.required) is not int or type(self.capacity) is not int or
+                self.capacity <= 0 or self.required <= self.capacity):
+            raise ValueError("a resource conflict must exceed its positive capacity")
+        if not isinstance(self.evidence, dict) or not self.evidence:
+            raise ValueError("a resource conflict needs verified evidence")
+
+    def to_dict(self):
+        return {"resource": self.resource, "required": self.required, "capacity": self.capacity,
+                "evidence": self.evidence}
+
+    @classmethod
+    def from_dict(cls, value):
+        obj = _object(value, ("resource", "required", "capacity", "evidence"), "resource conflict")
+        return cls(**obj)

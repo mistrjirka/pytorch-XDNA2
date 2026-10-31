@@ -15,6 +15,15 @@ import re
 import subprocess
 
 
+from program_catalogue import ResourceConflict
+
+
+class ResourceOverflow(ValueError):
+    def __init__(self, conflict, message):
+        super().__init__(message)
+        self.conflict = conflict
+
+
 @dataclass(frozen=True)
 class AllocatedSection:
     name: str
@@ -170,10 +179,11 @@ def data_placement(script, data_sections):
         if la + ls > ra:
             raise ValueError(f"data regions overlap: {left} and {right}")
     end = max((a + s for a, s in regions.values()), default=0)
-    if end > _DATA_BYTES:
-        raise ValueError(f"data placement ends at {end} B, past the {_DATA_BYTES} B data memory")
     if "stack" not in regions:
         raise ValueError("linker script has no stack reservation")
+    if end > _DATA_BYTES:
+        conflict = ResourceConflict("core_data", end, _DATA_BYTES, {"regions": regions})
+        raise ResourceOverflow(conflict, f"data placement ends at {end} B, past the {_DATA_BYTES} B data memory")
     return DataPlacement({name: list(region) for name, region in ordered}, end)
 
 
@@ -268,7 +278,11 @@ def verify_resource_facts(facts, code_limit=16384):
     # code memory when the linker introduces another executable section.
     overflow = [f"({c.column},{c.row}): {c.code_end}" for c in cores if c.code_end > code_limit]
     if overflow:
-        raise ValueError(f"linked code exceeds {code_limit} bytes: " + ", ".join(overflow))
+        conflict = ResourceConflict("code", max(c.code_end for c in cores), code_limit,
+                                    {"link_inputs_sha256": facts.link_inputs_sha256,
+                                     "readelf_version": facts.readelf_version,
+                                     "cores": [{"column": c.column, "row": c.row, "code_end": c.code_end} for c in cores]})
+        raise ResourceOverflow(conflict, f"linked code exceeds {code_limit} bytes: " + ", ".join(overflow))
     for core in cores:
         use = core.stack
         if use.worst_case > use.reserved:

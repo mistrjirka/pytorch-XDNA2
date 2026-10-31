@@ -409,6 +409,63 @@ current-cache repeats match all baseline losses and numerical bindings exactly.
 Keep the exact comparator. Revisit the multi-model replay/lifetime path before
 changing native program selection. This is not a performance result.
 
+### Native program candidate selection
+
+`program_partition.h` supplies the pure whole-step chooser exposed as
+`_C.choose_programs`. It uses catalogue capabilities and compiler outcomes,
+not forward/backward/optimizer labels. It minimizes switches among the supplied
+candidates, including the final -> first transition. A host flush does not by
+itself require a different program. Cuts are allowed only at supplied barriers.
+
+An unbuilt candidate can trigger a build request, never execution. A limited
+candidate pool cannot justify a cut: the chooser requests the missing union.
+Every ready boundary includes that exact union's verified resource overflow.
+Equal-switch ties prefer verified images. `run_program_partition.py` exercises
+the native boundary through schema-checked catalogue requests. The standalone
+C++ test also compares the chooser with exhaustive small schedules.
+`planner_catalogue.load_program_candidate()` reads source/request-bound outcomes.
+A missing or half-published image remains unbuilt. A ready report must cover all
+32 cores and verify code, data and stack. Malformed reports fail rather than
+turning into a resource split. The native check can consume real image and
+conflict reports without loading another NPU context.
+
+`partition_program_requests()` forms canonical unions of distinct stage requests,
+not shapes or layers. It removes proposals whose stage coverage is already
+provided by a better candidate, then calls the native chooser. Unknown candidates
+produce only the compiler requests needed by the best proposal. Exact conflicts
+remain available as boundary evidence. Equal-cost verified programs avoid
+unnecessary compilation. Request generation has no forward/backward/dW cases.
+
+This core is not yet called by the training graph executor. Request generation
+from lowered streams, including pre-runs, and loading compiler outcomes remain
+integration work. The existing fixed-profile selection is still active.
+
+Verification covers actual ready and rejected compiler manifests, cyclic native
+selection, cold whole-step build proposals and cached rejection without another
+compile. All 19 managed build checks pass. Existing cached instructions and core
+resources remain exact. Full regression and quick_check pass. The separate
+five-model exact-loss check still reports the recorded `style_net` drift. All
+five models retain exact numerical submission bindings.
+
+### Verified composition failures
+
+`program_resources.ResourceOverflow` carries a typed resource conflict with the
+measured requirement, hardware capacity and link or placement evidence. Other
+compiler failures remain errors, not partition boundaries. The generic builder
+re-links at the measured stack before recording code overflow, because changing
+placement can change code size. An initial storage proposal alone is not cached
+as a verified conflict.
+
+A rejected composition writes `program.conflict.json` under the same image lock.
+It includes source/toolchain identity, engine request, initial storage proposal
+identity and stream contract. Changing frames under the same engine variant
+cannot reuse another proposal's conflict. A later
+attempt with the same inputs returns that conflict without compiling again.
+Mismatched or malformed evidence fails closed. No image or ready stream is
+published for a rejected composition. This record supplies Case A facts to the
+native partition. It does not turn a missing engine or an unknown compiler error
+into permission to split.
+
 ### Catalogue program requests
 
 `program_catalogue.py` declares cold requests and the five-pointer runtime ABI.

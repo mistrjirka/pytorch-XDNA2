@@ -6,7 +6,7 @@ import json
 from typing import Callable
 
 from stage_storage import StageStorage, StorageOverflow, StoragePlan, plan_stage_storage, require_integer
-from program_catalogue import PROFILE, STREAM_ABI
+from program_catalogue import PROFILE, STREAM_ABI, ResourceConflict
 
 
 @dataclass(frozen=True)
@@ -185,7 +185,7 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
     from aie.extras.context import mlir_mod_ctx
     from aie.utils.compile.utils import compile_external_kernel, compile_mlir_module
     from dma_program import ProgramDma
-    from program_resources import collect_resource_facts, verify_resource_facts
+    from program_resources import ResourceOverflow, collect_resource_facts, verify_resource_facts
     from stage_storage import align_up
 
     engines = tuple(engines)
@@ -197,9 +197,12 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
     out.mkdir(parents=True, exist_ok=True)
     image, report_path = out / "program.xclbin", out / "program.resources.json"
     source = program_source_identity()
+    conflict_path = out / "program.conflict.json"
     request = [(e.name, e.variant) for e in engines]
     # JSON round-tripping normalizes tuples before comparing persisted data.
     request = json.loads(json.dumps(request))
+    proposal = place_program(engines, stack_bytes=64)
+    proposal_identity = proposal.identity if isinstance(proposal, ProgramPlacement) else None
     # Same-key lowerings may overlap after the image lock is released. Each
     # job owns its stream and compiler workspace until the final atomic rename.
     # Keep failed jobs for diagnostics, never reuse their possibly stale ELFs.
@@ -225,48 +228,85 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
     built_stream = False
     with (out / ".program.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if conflict_path.exists():
+            failure = json.loads(conflict_path.read_text())
+            if (not isinstance(failure, dict) or set(failure) != {"schema", "source_identity", "request", "proposal_identity", "stream_contract", "conflict", "message"} or
+                    type(failure["schema"]) is not int or failure["schema"] != 1 or
+                    failure["source_identity"] != source or failure["request"] != request or
+                    proposal_identity is None or failure["proposal_identity"] != proposal_identity or
+                    failure["stream_contract"] != contract or not isinstance(failure["message"], str)):
+                raise ValueError("cached conflict differs from the program request or sources")
+            conflict = ResourceConflict.from_dict(failure["conflict"])
+            if image.exists():
+                raise ValueError("a program cannot have both a verified image and a resource conflict")
+            raise ResourceOverflow(conflict, failure["message"])
         if not image.exists():
-            budget = 64
-            while True:
-                placement = place_program(engines, stack_bytes=budget)
-                if isinstance(placement, ProgramMemoryConflict):
-                    raise ValueError("program storage proposal exceeds capacity", placement)
-                work = job / f".{key}.stack{budget}.prj"
-                work.mkdir(exist_ok=True)
-                candidate = work / "candidate.xclbin"
-                module = generate(placement, work)
-                (work / "generated.mlir").write_text(module)
-                compile_error = None
-                try:
-                    compile_mlir_module(module, insts_path=str(temporary_stream), xclbin_path=str(candidate),
-                                        work_dir=str(work), options=flags)
-                except Exception as error:
-                    # The pinned CDO step rejects code overflow after linking.
-                    # Use those ELFs only to report a verified resource failure,
-                    # never to hide an unrelated compiler error.
-                    compile_error = error
-                    if not list(work.glob("main_core_*_*.elf")):
-                        raise
-                facts = collect_resource_facts(work, Path(config.peano_install_dir()) / "bin/llvm-readelf")
-                if max(c.code_end for c in facts.cores) > 16384:
-                    verify_resource_facts(facts)
-                if compile_error is not None:
-                    raise compile_error
-                needed = align_up(facts.required_stack, 64)
-                if needed > budget:
-                    budget = needed
-                    continue
-                report = verify_resource_facts(facts)
-                report.update(program="shared_program", source_identity=source, request=request,
-                              static_identity=placement.identity, stack_budget=budget)
-                if contract is not None:
-                    report["stream_contract"] = contract
-                temporary_report = out / ".program.resources.json.tmp"
-                temporary_report.write_text(json.dumps(report, indent=2) + "\n")
-                temporary_report.replace(report_path)
-                candidate.replace(image)
-                built_stream = True
-                break
+            try:
+                budget = 64
+                measured = None
+                while True:
+                    placement = proposal if budget == 64 else place_program(engines, stack_bytes=budget)
+                    if isinstance(placement, ProgramMemoryConflict):
+                        if measured is None:
+                            raise ValueError("program storage proposal exceeds capacity", placement)
+                        kind = "core_data" if placement.memory is MemoryKind.CORE else "memory_tile_data"
+                        conflict = ResourceConflict(kind, placement.overflow.required_bytes, placement.overflow.capacity_bytes,
+                                                    {"measured_stack": measured.required_stack,
+                                                     "stack_budget": budget,
+                                                     "link_inputs_sha256": measured.link_inputs_sha256,
+                                                     "storage_lower_bound": asdict(placement.overflow)})
+                        raise ResourceOverflow(conflict, f"measured program storage exceeds capacity: {conflict.required} > {conflict.capacity} B")
+                    work = job / f".{key}.stack{budget}.prj"
+                    work.mkdir(exist_ok=True)
+                    candidate = work / "candidate.xclbin"
+                    module = generate(placement, work)
+                    (work / "generated.mlir").write_text(module)
+                    compile_error = None
+                    try:
+                        compile_mlir_module(module, insts_path=str(temporary_stream), xclbin_path=str(candidate),
+                                            work_dir=str(work), options=flags)
+                    except Exception as error:
+                        # The pinned CDO step rejects code overflow after linking.
+                        # Use those ELFs only to report a verified resource failure,
+                        # never to hide an unrelated compiler error.
+                        compile_error = error
+                        if not list(work.glob("main_core_*_*.elf")):
+                            raise
+                    facts = collect_resource_facts(work, Path(config.peano_install_dir()) / "bin/llvm-readelf")
+                    code_overflow = max(c.code_end for c in facts.cores) > 16384
+                    if compile_error is not None and not code_overflow:
+                        raise compile_error
+                    needed = align_up(facts.required_stack, 64)
+                    if needed > budget:
+                        # Code can change with placement. A small-stack probe is
+                        # not the final code-conflict proof, even if CDO rejected it.
+                        measured, budget = facts, needed
+                        continue
+                    report = verify_resource_facts(facts)
+                    if compile_error is not None:
+                        raise compile_error
+                    report.update(program="shared_program", source_identity=source, request=request,
+                                  static_identity=placement.identity, stack_budget=budget)
+                    if contract is not None:
+                        report["stream_contract"] = contract
+                    temporary_report = out / ".program.resources.json.tmp"
+                    temporary_report.write_text(json.dumps(report, indent=2) + "\n")
+                    temporary_report.replace(report_path)
+                    candidate.replace(image)
+                    built_stream = True
+                    break
+            except ResourceOverflow as error:
+                conflict = error.conflict
+                if isinstance(placement, ProgramPlacement):
+                    conflict = replace(conflict, evidence={**conflict.evidence, "static_identity": placement.identity,
+                                                          "stack_budget": budget})
+                failure = {"schema": 1, "source_identity": source, "request": request, "proposal_identity": proposal_identity,
+                           "stream_contract": contract,
+                           "conflict": conflict.to_dict(), "message": str(error)}
+                temporary = job / "conflict.json"
+                temporary.write_text(json.dumps(failure, indent=2) + "\n")
+                temporary.replace(conflict_path)
+                raise
         report = json.loads(report_path.read_text())
         if report["source_identity"] != source or report["request"] != request:
             raise ValueError("program sources or engine request differ from the cached image")
