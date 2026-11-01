@@ -118,6 +118,16 @@ tail = copy.deepcopy(without_optimizer[-1])
 tail.update(op="test::host_tail.", seq=max(n["seq"] for n in without_optimizer) + 1)
 check("host tail does not move the batch barrier",
       _C.plan_step_graph([*without_optimizer, tail])["batch_starts"] == expected_batch)
+trailing_producer = copy.deepcopy(backward_nodes[-1])
+trailing_producer["seq"] = max(n["seq"] for n in nodes) + 1
+for output in trailing_producer["out"]:
+    if isinstance(output, dict):
+        output["s"] += 1000000
+trailing_plan = _C.plan_step_graph([*nodes, trailing_producer])
+check("earlier optimizer does not consume a later backward batch", trailing_plan["batch_starts"] ==
+      [{"after": trailing_producer["seq"], "engine": "dw"}], str(trailing_plan["batch_starts"]))
+check("later backward batch follows its node in the timeline", trailing_plan["timeline"][-1] ==
+      {"kind": "batch", "node": trailing_producer["seq"], "engine": "dw"})
 from xdna_train import planner_catalogue
 original_catalogue = planner_catalogue.catalogue()
 try:
@@ -133,7 +143,8 @@ try:
           _C.plan_step_graph(without_optimizer)["batch_starts"] == [{"after": forward_nodes[-1]["seq"], "engine": "dw"}])
     changed["executors"]["fwd"]["consumes_batches"] = ["dw"]
     _C.set_planner_catalogue(changed)
-    check("batch ownership is executor catalogue data", _C.plan_step_graph(without_optimizer)["batch_starts"] == [])
+    check("consumers cannot swallow later catalogue producers", _C.plan_step_graph(without_optimizer)["batch_starts"] ==
+          [{"after": forward_nodes[-1]["seq"], "engine": "dw"}])
     changed["executors"]["fwd"]["consumes_batches"] = ["missing"]
     rejected = False
     try:

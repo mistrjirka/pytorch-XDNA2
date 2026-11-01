@@ -290,7 +290,11 @@ std::vector<BatchStart> plan_batch_starts(const Graph& graph, const std::vector<
     if (submission.stages.empty()) continue;
     const auto consumed = cat.consumed_batches.find(submission.executor);
     if (consumed != cat.consumed_batches.end())
-      for (const auto& engine : consumed->second) last.erase(engine);
+      for (const auto& engine : consumed->second) {
+        // A before-node consumer cannot own work registered at/after it.
+        const auto producer = last.find(engine);
+        if (producer != last.end() && producer->second < submission.start) last.erase(producer);
+      }
   }
   std::vector<BatchStart> result;
   for (const auto& [engine, node] : last) result.push_back({node, engine});

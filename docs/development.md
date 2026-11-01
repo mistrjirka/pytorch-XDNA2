@@ -1588,6 +1588,10 @@ and after-node batch starts into one typed timeline. Prepared events drain all
 same-start owners in their existing insertion order. Node events keep lazy
 result execution and publication together. Batch events follow the final producer.
 Optimizer work remains at its original node, with its declared parameter requests.
+A consumer suppresses a separate batch start only when its start follows the
+final producer. Earlier or same-node before-node consumers cannot consume work
+that is not registered yet. This preserves tail batches in interleaved graphs,
+including backward work after an earlier optimizer.
 
 The immutable cached timeline retains no tensors or device buffers. A flush
 holds only its shared metadata owner, so nested cache activity cannot invalidate
