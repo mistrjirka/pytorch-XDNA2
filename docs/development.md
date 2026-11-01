@@ -576,9 +576,10 @@ loader rejects unknown, missing or wrong-kind handlers before replacing the
 live catalogue. Chain stages retain stable registry pointers, not per-step
 callback allocations or Python objects.
 
-This is the first handler migration, not a unified executor. Forward binding
-and preparation, backward variants, the Kind/Grad adapter and optimizer
-scheduling still need to move to the common stage protocol. Whole-step program
+Forward handlers now also own primary declarations, allocation, normal source
+preparation and normal buffer bindings. Prerequisite preparation/binding,
+backward variants, the Kind/Grad controllers and optimizer scheduling still
+need to move to the common stage protocol. This is not a unified executor. Whole-step program
 selection remains inactive. No numerical kernel or stream-cache source changes.
 
 The handler gate checks captured-plan equivalence, registry validation, full
@@ -594,10 +595,11 @@ of the term kinds, never the execution reads. The temporary Grad matcher
 consumes this same decomposition. `gradient_reads` and `gradient_adds` in the
 pure plan report expose those origins for equivalence and dependency checks.
 
-This does not replace Grad, Kind or the parked explicit-row resolver. A failed
-speculative Grad match still resets its legacy form label. Retained origins
-survive independently, without changing that fallback or placement policy.
-The generic stage handlers must eventually consume these records directly.
+This does not replace Grad or Kind. A failed speculative match still resets
+its legacy form label. Retained origins survive independently, without changing
+that fallback or placement policy. Selected primitive inputs are now retained
+separately at matching, as described below. They drive input projection, while
+prerequisite controllers still need full operand recipes.
 
 Verification preserves every old plan-report field on the five captured zoo
 graphs. Nested and in-place-add origin tests, full native regression, six-step
@@ -755,8 +757,8 @@ numerical bindings, unchanged streams and valid native coordination. Offline
 checks have 152 passes and the same two missing-pytest import errors. The known
 U-Net fallback remains. This check predates the prologue ownership correction.
 
-This migrates finished terms only. Dense dX and prerequisite-producing terms
-still use the documented Grad adapter. Their retained term representation,
+Finished terms and selected dense/prerequisite-result inputs now retain their
+source records through input projection. Prerequisite-producing computations,
 generic handlers and the single B4 schedule remain open.
 
 ### Explicit row-value bindings
@@ -777,7 +779,8 @@ The value table refers to fixed per-stage buffer slots owned by the current
 executor. It does not borrow an allocation that can disappear before completion.
 Tensor-row values retain their owners. The four-class transposed-dX handler uses
 an explicit buffer value too, but its control/weights are not generalized here.
-The composition adapter still needs replacement by remaining planner terms.
+Selected planner inputs now replace the composition adapter in input
+projection. Prerequisite controllers still need complete operand recipes.
 
 ### Shared backward window inputs
 
@@ -799,10 +802,9 @@ Offline discovery has 151 passes and the same two missing-pytest imports.
 The known U-Net wide three-source fallback remains unchanged. This passing
 StyleNet run does not resolve its previously reproduced intermittent drift.
 
-TODO(B2/B3): the list still comes from a temporary Grad adapter. Retained planner
-term records must replace that adapter. BatchNorm's
-coefficient/sum pair, Up pre-runs and the four-class transposed-dX controller
-remain migration handlers. This is not the complete generic executor. Forward pre-run lowering and loading are separate, but whole-step graph
+TODO(B2/B3): the list now comes from retained selected planner inputs, but
+BatchNorm's coefficient/sum pair, Up pre-runs and the four-class transposed-dX
+controller remain migration handlers. This is not the complete generic executor. Forward pre-run lowering and loading are separate, but whole-step graph
 lowering and B4's single schedule, general engine coverage and compatibility
 retirement remain open.
 
@@ -898,7 +900,7 @@ complete whole-step source lowering or active program selection.
 ### Selected backward input recipes
 
 `backward_stage.h` holds the submission-local backward stage model and its
-pure input-plan adapter. Each selected composition declares dense stage reads,
+pure input projection. Each selected input record declares dense stage reads,
 identity reads from stage rows or named tensor slots, merge/upsample prerequisite
 results, or the separate transposed split controller. Tensor reads retain the
 original reader/operand. A decomposed gradient also retains its root read,
@@ -910,11 +912,11 @@ existing materialization points. Input lowering consumes the recipe, not
 `Grad` predicates. Dense-before-identity order, read widths, phase multipliers
 and padding-prologue policy remain explicit and unchanged.
 
-This removes composition reconstruction from stream/weight/binding input
-lowering. It does not retire the legacy adapter or its remaining prerequisite
-controllers. The retained dense/prerequisite terms must replace that adapter,
-and backward geometry/source preparation is still effectful. B4 parameter
-state/hazards and active B5 execution remain unfinished.
+Input projection no longer reconstructs a composition from `Grad`. The
+remaining prerequisite controllers still use legacy fields and need full
+operand recipes. Primary backward geometry is planned early, but external
+source preparation remains effectful. B4 parameter state/hazards and active B5
+execution remain unfinished.
 
 ### Backward metadata preparation at a flush
 
@@ -995,6 +997,28 @@ run. Transformed 1x1/KxK/4x4/transposed dW still needs its effective-operand
 recipes. This separation preserves all existing shapes, pass order and keys,
 not a new coverage or program-selection claim.
 
+### Retained selected backward inputs
+
+A matched gradient form now retains its selected primitive inputs in the pure
+plan: dense stage rows, finished tensor reads, stage-row views or prerequisite
+results. Selection writes these records while it resolves the graph. It does
+not convert `Grad` into a second composition enum during executor preparation.
+Original gradient leaves and add origins remain separate provenance, because a
+fallback can read a finished root instead of recomputing those leaves.
+
+Submission conversion localizes selected stage references once and rejects a
+missing local producer. Input projection consumes these records, then appends
+retained finished terms in their existing order. Dense padding policy is
+selected with its producer. Identity padding and consumer-versus-producer row
+widths preserve the current ABI. Synthetic coefficient readers and bare skip
+sums/dX stages declare inputs too, without assuming an activation-gradient root.
+
+`Grad` still controls prerequisite preparation, masks, stream controllers,
+placement and result publication. Those phases must migrate to complete
+operand/prerequisite recipes before the enum or separate controllers can
+retire. This increment removes source reconstruction from input projection,
+not all backward composition cases or the whole-step scheduling gap.
+
 ### Handler-owned forward declarations and allocation
 
 The catalogue-selected forward handlers now own output declaration, allocation
@@ -1033,9 +1057,9 @@ must not move while a declaration exists.
 
 The executor's outside-row slots and completed extra-row vectors stay stable
 through dispatch. This removes a tensor-value snapshot from the input table;
-it does not yet move geometry or gradient-term composition before preparation.
-Those effects and the remaining Grad adapter still need the metadata-only
-whole-step lowering described above. Pure tests cover delayed allocation,
+geometry and selected input composition are now declared before preparation.
+Source-specific geometry and the remaining Grad prerequisite controllers still
+need the metadata-only whole-step lowering described above. Pure tests cover delayed allocation,
 replacement without retaining an old owner, reset and temporary rejection.
 
 ### Native compiler service

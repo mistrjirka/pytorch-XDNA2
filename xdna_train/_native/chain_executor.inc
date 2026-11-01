@@ -3844,7 +3844,7 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
             : st.grad == Grad::FromUp ? BackwardStage::FromUp : st.grad == Grad::FromSlice ? BackwardStage::FromSlice
             : st.grad == Grad::FromEpi ? BackwardStage::FromEpi : st.grad == Grad::FromDxT ? BackwardStage::FromDxT
                                        : BackwardStage::FromOutside;
-    bs.gradient = st.gradient;
+    bs.gradient_inputs = gradient_source::localize(st.gradient_inputs, [&](int stage) { return local_index(sub, stage); });
     bs.conv2 = st.conv2;
     if (st.add >= 0 && (st.grad == Grad::FromPool || st.grad == Grad::FromOutside || (st.grad == Grad::FromDx2 && st.conv2 < 0))) {
       bs.padd = st.add;

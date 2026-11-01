@@ -35,7 +35,7 @@ struct BackwardStage {
   size_t node = 0;           // the activation / BatchNorm backward node, the Sum's add node
   size_t conv = 0;           // FromDx, FromSkip, FromDx2: the conv backward node; FromPool: the pool backward
   int padd = -1;             // FromPool, FromDx2, FromOutside: the add of its gradient and an outside one
-  gradient_source::Sum gradient;
+  gradient_source::Selected gradient_inputs;
   backward_inputs::Plan input_plan;
   std::vector<gradient_source::Finished> extras;  // retained finished gradient terms
   std::vector<size_t> sum_adds;                // every add of its gradient's sum (lazy results)
@@ -54,55 +54,51 @@ struct BackwardChain {
   std::string program;
 };
 
-// TODO(B2): retained term lowerings must replace this legacy composition
-// adapter. Execution already consumes its explicit sources, not Grad cases.
+// The planner retains selected primitive inputs when a catalogue form matches.
+// Grad remains only for prerequisite controllers not yet migrated to recipes.
 inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStage>& stages, size_t k) {
-  using B = BackwardStage;
   using namespace backward_inputs;
   const auto& stage = stages.at(k);
   Plan plan;
-  if (stage.kind == B::Bn || stage.kind == B::Up) return plan;
-  if (stage.kind == B::Epi && stage.grad == B::FromDxT) {
+  if (std::holds_alternative<gradient_source::TransposedSplit>(stage.gradient_inputs)) {
     plan.recipe = TransposedSplit{};
     return plan;
   }
-  auto& inputs = std::get<Window>(plan.recipe);
-  const bool dense = stage.kind == B::Sum || stage.kind == B::Dx ||
-                     (stage.kind == B::Epi && (stage.grad == B::FromDx || stage.grad == B::FromSkip));
-  if (dense) {
-    const bool prologue = ((stage.kind == B::Epi && stage.grad == B::FromDx) || stage.kind == B::Dx) &&
-                          stages.at(size_t(stage.dz)).kind == B::Sum;
-    inputs.push_back(Dense{size_t(stage.dz), prologue});
-  }
-  bool prologue = false;
-  if (stage.kind == B::Epi) {
-    prologue = stage.grad == B::FromDx2 || stage.grad == B::FromPool || stage.grad == B::FromUp || stage.grad == B::FromSlice;
+  const auto& selected = std::get<gradient_source::Window>(stage.gradient_inputs);
+  bool prologue = selected.prologue;
+  if (stage.kind == BackwardStage::Epi)
     for (const auto& term : stage.extras)
       if (const auto* rows = std::get_if<gradient_source::StageRows>(&term.source))
-        prologue = prologue || stages.at(size_t(rows->stage)).kind != B::Epi;
-  }
+        prologue = prologue || stages.at(size_t(rows->stage)).kind != BackwardStage::Epi;
   auto tensor = [&](gradient_source::Read read) {
     if (read.reader < 0 || read.operand < 0) throw std::invalid_argument("invalid backward tensor read");
     const size_t value = plan.tensors.size();
     plan.tensors.push_back(read);
     return Tensor{value};
   };
-  const bool own_identity = stage.kind == B::Sum ||
-                            (stage.kind == B::Epi && stage.grad != B::FromDx && !stage.extras_only);
-  if (own_identity) {
+  auto& inputs = std::get<Window>(plan.recipe);
+  for (const auto& input : selected.inputs) {
+    if (const auto* dense = std::get_if<gradient_source::Dense>(&input)) {
+      if (dense->stage < 0 || size_t(dense->stage) >= stages.size())
+        throw std::invalid_argument("invalid backward dense producer");
+      inputs.push_back(Dense{size_t(dense->stage), dense->prologue});
+      continue;
+    }
+    const auto& selected_source = std::get<gradient_source::Identity>(input).source;
     Source source;
-    if (stage.grad == B::FromSlice) source = StageRows{size_t(stage.dz), stage.c0};
-    else if (stage.kind == B::Sum || stage.grad == B::FromSkip || stage.grad == B::FromEpi)
-      source = StageRows{size_t(stage.skip), 0};
-    else if (stage.grad == B::FromOutside) {
-      const auto read = stage.padd >= 0 ? gradient_source::Read{stage.padd, 0}
-                                       : stage.gradient.root.value_or(gradient_source::Read{int(stage.node), 0});
-      source = tensor(read);
+    size_t width = k;
+    if (const auto* rows = std::get_if<gradient_source::StageRead>(&selected_source)) {
+      if (rows->rows.stage < 0 || size_t(rows->rows.stage) >= stages.size() || rows->rows.channel < 0)
+        throw std::invalid_argument("invalid backward row producer");
+      source = StageRows{size_t(rows->rows.stage), rows->rows.channel};
+      if (rows->producer_width) width = size_t(rows->rows.stage);
+    } else if (const auto* read = std::get_if<gradient_source::Read>(&selected_source)) {
+      if (plan.gradient) throw std::invalid_argument("multiple primary backward tensor reads");
+      source = tensor(*read);
       plan.gradient = std::get<Tensor>(source).value;
-    } else if (stage.grad == B::FromDx2 || stage.grad == B::FromPool) source = Merged{};
-    else if (stage.grad == B::FromUp) source = UpsampleSplit{};
-    else throw std::invalid_argument("backward stage has no identity source");
-    inputs.push_back(Identity{source, prologue, stage.grad == B::FromSlice ? size_t(stage.dz) : k});
+    } else if (std::holds_alternative<gradient_source::Merged>(selected_source)) source = Merged{};
+    else source = UpsampleSplit{};
+    inputs.push_back(Identity{source, prologue, width});
   }
   for (const auto& term : stage.extras) {
     Source source;

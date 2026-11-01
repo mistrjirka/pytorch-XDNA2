@@ -245,7 +245,8 @@ struct Stage {
   int64_t c0 = 0;                    // FromDx, FromUp, FromSlice: the first dX channel of the gradient
   bool dx_rows = false;              // FromUp, Up: its dX a Dx stage's rows
   std::string terms;                 // Epi of an act backward: its gradient's terms (gradient_terms)
-  gradient_source::Sum gradient;     // original dense/prerequisite/finished reads, before the Grad adapter
+  gradient_source::Sum gradient;     // original dense/prerequisite/finished reads
+  gradient_source::Selected gradient_inputs;
   // Finished terms retain their tensor read and optional producing-stage
   // slice together, through placement and executor lowering.
   std::vector<gradient_source::Finished> extras;
@@ -814,6 +815,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         st.dz = b;
         st.skip = e;
         st.add = a;
+        auto inputs = gradient_source::dense(b, false);
+        inputs.inputs.push_back(gradient_source::Identity{gradient_source::StageRead{{e, 0}, false}});
+        st.gradient_inputs = std::move(inputs);
         return true;
       }
     }
@@ -1023,6 +1027,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       // ReLU's backward is threshold_backward(grad, result, 0).
       const auto *gt = T(n, 0), *x = T(n, 1);
       st.kind = Kind::Epi;
+      st.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
       const bool relu = n.op == "aten::threshold_backward.";
       if (relu ? num(n.args[2]) != 0 : num(n.args[3]) != 0 || num(n.args[2]) > 1.0) {
         why = "act backward: result form / slope / threshold";
@@ -1115,6 +1120,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                            st.conv = c;
                            st.add = pg;
                            st.grad = Grad::FromDx2;
+                           st.gradient_inputs = gradient_source::identity({gradient_source::Merged{}}, true);
                            st.extras = {gradient_source::finished(pg, int(1 - u))};
                            return true;
                          }
@@ -1122,6 +1128,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                        if (channel_slice(T(an, 0)) < 0 || channel_slice(T(an, 1)) < 0) return false;
                        st.add = pg;
                        st.grad = Grad::FromOutside;
+                       st.gradient_inputs = gradient_source::identity({gradient_source::Read{pg, 0}});
                        st.extras = {gradient_source::finished(pg, 1)};  // operand 0: its own gradient
                        return true;
                              };
@@ -1134,6 +1141,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               st.grad = Grad::FromSlice;
               st.dz = pdx;
               st.c0 = gc0;
+              st.gradient_inputs = gradient_source::identity({gradient_source::StageRead{{pdx, gc0}, true}}, true);
               local = {pdx};
               return true;
             }
@@ -1144,12 +1152,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               st.conv = pg;
               st.c0 = gc0;
               st.dz = b;
+              st.gradient_inputs = gradient_source::dense(b, p.stages[size_t(b)].kind == Kind::Sum);
               local = {b};
               return true;
             }
             if (source == "up") {
               if (!from_up()) return false;
               st.grad = Grad::FromUp;
+              st.gradient_inputs = gradient_source::identity({gradient_source::UpsampleSplit{}}, true);
               return true;
             }
             if (sliced) return false;
@@ -1162,23 +1172,27 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
             if (source == "dx2") {
               if (!(dx_of_pg && conv_bwd_s2_alone_ok(g[size_t(pg)]))) return false;
               st.grad = Grad::FromDx2;
+              st.gradient_inputs = gradient_source::identity({gradient_source::Merged{}}, true);
               st.conv = pg;
               return true;
             }
             if (source == "dxt") {
               if (!(dx_of_pg && tconv_bwd_ok(g[size_t(pg)]))) return false;
               st.grad = Grad::FromDxT;
+              st.gradient_inputs = gradient_source::TransposedSplit{};
               st.conv = pg;
               return true;
             }
             if (source == "dx2_pair") {
               if (!s2_dx_pair(pg, st)) return false;
               st.grad = Grad::FromDx2;  // resnet's downsample block: conv1 + the 1x1 shortcut
+              st.gradient_inputs = gradient_source::identity({gradient_source::Merged{}}, true);
               return true;
             }
             if (source == "pool") {
               if (!(pg >= 0 && from_pool())) return false;
               st.grad = Grad::FromPool;
+              st.gradient_inputs = gradient_source::identity({gradient_source::Merged{}}, true);
               return true;
             }
             if (source == "add") return pg >= 0 && from_add();  // sets FromDx2 or FromOutside
@@ -1219,9 +1233,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               st.grad = Grad::FromDx;
               st.conv = cv;
               st.dz = dz_of(cv);
+              st.gradient_inputs = gradient_source::dense(st.dz, p.stages[size_t(st.dz)].kind == Kind::Sum);
               local.push_back(st.dz);
             } else {
               st.grad = Grad::FromOutside;
+              st.gradient_inputs = gradient_source::Window{};
               st.extras_only = true;
             }
             for (size_t e = 0; e < recs.size(); ++e) {
@@ -1244,6 +1260,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               st = Stage();
               st.kind = Kind::Epi;
               st.node = i;
+              st.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
               local.clear();
             }
           }
@@ -1330,6 +1347,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           o.kind = Kind::Epi;
           o.node = i;
           o.gradient = st.gradient;
+          o.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
           if (place(o, "bwd", grid_of(*gt), {}, low->needs) < 0) why = "act backward: gradient not ready";
         } else if (s < 0) {
           why = "act backward: gradient not ready";
@@ -1355,6 +1373,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                    d.node = i;
                    d.grad = Grad::FromEpi;
                    d.skip = st.src;
+                   d.gradient_inputs = gradient_source::identity({gradient_source::StageRead{{st.src, 0}, false}});
                    const int ds = place(d, "bwd", grid_of(*z), {st.src}, cat.stage_needs("epi"));
                    if (ds >= 0) st.src = ds;
                    return ds < 0;
@@ -1416,6 +1435,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         st.kind = Kind::Dx;
         st.conv = i;
         st.dz = b;
+        st.gradient_inputs = gradient_source::dense(b, p.stages[size_t(b)].kind == Kind::Sum);
         if (place(st, "bwd", grid_of(*T(n, 1)), {b}, low->needs) >= 0) why = "";
       }
     } else if (check == "optimizer") {

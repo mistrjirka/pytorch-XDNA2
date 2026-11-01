@@ -23,8 +23,11 @@ int main() {
   stages[1].kind = B::Epi;
   auto& stage = stages[2];
   stage.kind = B::Epi;
-  stage.grad = B::FromDx;
-  stage.dz = 0;
+  // Legacy fields deliberately disagree. Selected primitives own the input
+  // plan even while prerequisite controllers still consume those fields.
+  stage.grad = B::FromDxT;
+  stage.dz = -1;
+  stage.gradient_inputs = gradient_source::dense(0, true);
   stage.extras = {gradient_source::finished(8, 1, 1, 128)};
   auto planned = plan_backward_inputs(stages, 2);
   auto& inputs = std::get<Window>(planned.recipe);
@@ -34,51 +37,65 @@ int main() {
   assert(std::get<StageRows>(extra.source).stage == 1 && std::get<StageRows>(extra.source).channel == 128);
   assert(extra.width_stage == 1 && !extra.prologue);
 
-  stage.grad = B::FromSkip;
-  stage.skip = 1;
+  auto selected = gradient_source::dense(0, false);
+  selected.inputs.push_back(gradient_source::Identity{gradient_source::StageRead{{1, 0}, false}});
+  stage.gradient_inputs = selected;
   stage.extras.clear();
   planned = plan_backward_inputs(stages, 2);
   assert(!std::get<Dense>(std::get<Window>(planned.recipe)[0]).prologue);
   const auto& skip = std::get<Identity>(std::get<Window>(planned.recipe)[1]);
   assert(std::get<StageRows>(skip.source).stage == 1 && skip.width_stage == 2);
 
-  stage.grad = B::FromOutside;
-  stage.gradient.root = gradient_source::Read{14, 1};
+  stage.gradient_inputs = gradient_source::identity({gradient_source::Read{14, 1}});
+  stage.padd = 98;
   stage.extras = {gradient_source::finished(15, 0), gradient_source::finished(16, 1)};
   planned = plan_backward_inputs(stages, 2);
   assert(planned.gradient == 0 && planned.tensors.size() == 3);
   assert(planned.tensors[0].reader == 14 && planned.tensors[0].operand == 1);
   assert(planned.tensors[1].reader == 15 && planned.tensors[2].operand == 1);
   assert(std::get<Tensor>(std::get<Identity>(std::get<Window>(planned.recipe)[2]).source).value == 2);
-  stage.padd = 20;
-  planned = plan_backward_inputs(stages, 2);
-  assert(planned.tensors[0].reader == 20 && planned.tensors[0].operand == 0);
 
   stage.extras.clear();
-  stage.grad = B::FromDx2;
+  stage.gradient_inputs = gradient_source::identity({gradient_source::Merged{}}, true);
   planned = plan_backward_inputs(stages, 2);
   assert(planned.tensors.empty() && !planned.gradient);
   assert(std::holds_alternative<Merged>(std::get<Identity>(std::get<Window>(planned.recipe)[0]).source));
   assert(std::get<Identity>(std::get<Window>(planned.recipe)[0]).prologue);
-  stage.grad = B::FromUp;
+  stage.gradient_inputs = gradient_source::identity({gradient_source::UpsampleSplit{}}, true);
   planned = plan_backward_inputs(stages, 2);
   assert(std::holds_alternative<UpsampleSplit>(std::get<Identity>(std::get<Window>(planned.recipe)[0]).source));
-  stage.grad = B::FromSlice;
-  stage.c0 = 128;
+  stage.gradient_inputs = gradient_source::identity({gradient_source::StageRead{{0, 128}, true}}, true);
   planned = plan_backward_inputs(stages, 2);
   const auto& slice = std::get<Identity>(std::get<Window>(planned.recipe)[0]);
   assert(slice.width_stage == 0 && std::get<StageRows>(slice.source).channel == 128);
-  stage.grad = B::FromDxT;
+  stage.grad = B::FromOutside;
+  stage.gradient_inputs = gradient_source::TransposedSplit{};
   assert(std::holds_alternative<TransposedSplit>(plan_backward_inputs(stages, 2).recipe));
   stage.kind = B::Bn;
+  stage.gradient_inputs = gradient_source::Window{};
   assert(std::get<Window>(plan_backward_inputs(stages, 2).recipe).empty());
   stage.kind = B::Epi;
-  stage.grad = B::FromOutside;
-  stage.extras_only = true;
   stage.extras = {gradient_source::finished(25, 1)};
   planned = plan_backward_inputs(stages, 2);
   assert(!planned.gradient && planned.tensors.size() == 1 && planned.tensors[0].reader == 25);
+
+  // Every identity source of this window shares padding policy. A non-Epi
+  // producer must turn it on for both the primary read and extra rows.
+  stage.gradient_inputs = gradient_source::identity({gradient_source::Read{14, 0}});
+  stage.extras = {gradient_source::finished(25, 1, 0)};
+  planned = plan_backward_inputs(stages, 2);
+  for (const auto& input : std::get<Window>(planned.recipe)) assert(std::get<Identity>(input).prologue);
+  for (const auto& invalid : {gradient_source::Selected{gradient_source::dense(-1, false)},
+                              gradient_source::Selected{gradient_source::identity({gradient_source::StageRead{{3, 0}, true}})},
+                              gradient_source::Selected{gradient_source::identity({gradient_source::Read{-1, 0}})}}) {
+    stage.gradient_inputs = invalid;
+    bool rejected = false;
+    try { plan_backward_inputs(stages, 2); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+  }
 }
+
 '''
         with tempfile.TemporaryDirectory() as folder:
             cpp, binary = Path(folder) / "inputs.cpp", Path(folder) / "inputs"

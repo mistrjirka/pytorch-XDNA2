@@ -61,4 +61,41 @@ inline Finished localize(Finished term, int stage) {
   return term;
 }
 
+// Selected inputs are execution data. Original Sum leaves remain provenance:
+// matching can instead select a finished root or a prerequisite's result.
+struct Dense { int stage; bool prologue; };
+struct StageRead { StageRows rows; bool producer_width; };
+struct Merged {};
+struct UpsampleSplit {};
+struct Identity {
+  std::variant<Read, StageRead, Merged, UpsampleSplit> source;
+};
+struct Window {
+  std::vector<std::variant<Dense, Identity>> inputs;
+  bool prologue = false;
+};
+struct TransposedSplit {};
+using Selected = std::variant<Window, TransposedSplit>;
+
+inline Window identity(Identity source, bool prologue = false) {
+  return {{source}, prologue};
+}
+inline Window dense(int stage, bool prologue) { return {{Dense{stage, prologue}}, false}; }
+
+template <class Index>
+Selected localize(Selected selected, Index index) {
+  auto stage = [&](int global) {
+    const int local = index(global);
+    if (local < 0) throw std::invalid_argument("selected gradient producer is outside its submission");
+    return local;
+  };
+  if (auto* window = std::get_if<Window>(&selected))
+    for (auto& input : window->inputs) {
+      if (auto* dense = std::get_if<Dense>(&input)) dense->stage = stage(dense->stage);
+      else if (auto* rows = std::get_if<StageRead>(&std::get<Identity>(input).source))
+        rows->rows.stage = stage(rows->rows.stage);
+    }
+  return selected;
+}
+
 }  // namespace gradient_source

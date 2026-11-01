@@ -35,6 +35,21 @@ int main() {
   assert(other_submission.reader == 19 && other_submission.operand == 0);
   assert(std::holds_alternative<Outside>(other_submission.source));
   assert(std::holds_alternative<Outside>(localize(external, -1).source));
+  Selected selected = dense(19, true);
+  std::get<Window>(selected).inputs.push_back(Identity{StageRead{{27, 128}, true}});
+  auto mapped = localize(selected, [](int stage) { return stage == 19 ? 1 : stage == 27 ? 2 : -1; });
+  const auto& inputs = std::get<Window>(mapped).inputs;
+  assert(std::get<Dense>(inputs[0]).stage == 1 && std::get<Dense>(inputs[0]).prologue);
+  const auto& read = std::get<StageRead>(std::get<Identity>(inputs[1]).source);
+  assert(read.rows.stage == 2 && read.rows.channel == 128 && read.producer_width);
+  assert(std::get<Dense>(std::get<Window>(selected).inputs[0]).stage == 19);
+  bool missing = false;
+  try { localize(selected, [](int) { return -1; }); }
+  catch (const std::invalid_argument&) { missing = true; }
+  assert(missing);
+  auto untouched = localize(Selected{identity({Read{31, 1}})}, [](int) -> int { assert(false); return -1; });
+  assert(std::get<Read>(std::get<Identity>(std::get<Window>(untouched).inputs[0]).source).reader == 31);
+  assert(std::holds_alternative<TransposedSplit>(localize(Selected{TransposedSplit{}}, [](int) -> int { assert(false); return -1; })));
   for (auto values : {std::array<int, 4>{-1, 0, -1, 0}, {1, -1, -1, 0}, {1, 0, -2, 0},
                       {1, 0, 2, -1}, {1, 0, -1, 128}}) {
     bool invalid = false;
