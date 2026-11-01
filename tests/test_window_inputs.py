@@ -15,8 +15,28 @@ class WindowInputsTest(unittest.TestCase):
         source = r'''
 #include "window_inputs.h"
 #include <cassert>
+#include <type_traits>
 using namespace window_inputs;
 int main() {
+  std::shared_ptr<int> slot;
+  const auto declared = value_slot(slot);
+  auto unbound = [&] {
+    bool rejected = false;
+    try { bound_value(declared); } catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected);
+  };
+  unbound();
+  slot = std::make_shared<int>(42);
+  assert(*bound_value(declared) == 42 && slot.use_count() == 1);
+  std::weak_ptr<int> previous = slot;
+  slot = std::make_shared<int>(19);
+  assert(previous.expired() && *bound_value(declared) == 19);
+  const std::vector<ValueSlot<int>> table{declared};
+  assert(&bound_value(table[0]) == &slot);
+  slot.reset();
+  unbound();
+  static_assert(std::is_invocable_v<decltype(&value_slot<int>), std::shared_ptr<int>&>);
+  static_assert(!std::is_invocable_v<decltype(&value_slot<int>), std::shared_ptr<int>&&>);
   Inputs inputs{{StageRows{3, 0, false}, 2, 128, Weights::Dense, false}};
   auto normal = layout(inputs);
   assert(normal.chunks == 2 && normal.dense_objects == 18 && normal.direct_dense);

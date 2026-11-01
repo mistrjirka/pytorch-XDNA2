@@ -2364,13 +2364,13 @@ struct Exec : ExecBase {
 
   std::vector<window_inputs::Inputs> inputs = per_stage<window_inputs::Inputs>();
   std::vector<std::optional<window_inputs::Source>> prerequisite_input = per_stage<std::optional<window_inputs::Source>>();
-  std::vector<std::shared_ptr<XdnaConvRows>> tensor_values;
+  std::vector<window_inputs::ValueSlot<XdnaConvRows>> tensor_values;
   struct BufferValue {
-    const std::shared_ptr<Conv3x3wPacked>* slot;
+    window_inputs::ValueSlot<Conv3x3wPacked> slot;
     std::optional<int64_t> block_channels;
   };
-  // Prerequisite buffers are allocated after lowering. Per-stage slots stay
-  // stable for this Exec's lifetime, so views resolve their final allocations.
+  // Producers own their rows. Slots stay stable through dispatch; declarations
+  // resolve the allocated tensor/prerequisite value rather than owning a copy.
   std::vector<BufferValue> buffer_values;
 
   std::vector<int64_t> x0;
@@ -2496,15 +2496,15 @@ struct Exec : ExecBase {
     return S[k].kind == BackwardStage::Sum || S[k].kind == BackwardStage::Dx ||
            (S[k].kind == BackwardStage::Epi && (S[k].grad == BackwardStage::FromDx || S[k].grad == BackwardStage::FromSkip));
   }
-  window_inputs::Source tensor_source(std::shared_ptr<XdnaConvRows> rows) {
+  window_inputs::Source tensor_source(std::shared_ptr<XdnaConvRows>& slot) {
     const size_t value = tensor_values.size();
-    tensor_values.push_back(std::move(rows));
+    tensor_values.push_back(window_inputs::value_slot(slot));
     return window_inputs::TensorRows{value};
   }
-  window_inputs::Source buffer_source(const std::shared_ptr<Conv3x3wPacked>& slot,
+  window_inputs::Source buffer_source(std::shared_ptr<Conv3x3wPacked>& slot,
                                       std::optional<int64_t> block_channels = {}) {
     const size_t value = buffer_values.size();
-    buffer_values.push_back({&slot, block_channels});
+    buffer_values.push_back({window_inputs::value_slot(slot), block_channels});
     return window_inputs::BufferRows{value};
   }
   window_inputs::Source identity_source(size_t k) {
@@ -2560,10 +2560,9 @@ struct Exec : ExecBase {
     if (const auto* rows = std::get_if<window_inputs::StageRows>(&source))
       return out_block(out, rows->stage, rows->block + (rows->follows_output_block ? block : 0));
     if (const auto* rows = std::get_if<window_inputs::TensorRows>(&source))
-      return rows_block(*tensor_values.at(rows->value), cw[k], block);
+      return rows_block(*window_inputs::bound_value(tensor_values.at(rows->value)), cw[k], block);
     const auto& value = buffer_values.at(std::get<window_inputs::BufferRows>(source).value);
-    const auto& buffer = *value.slot;
-    TORCH_CHECK(buffer, "backward prerequisite buffer not bound");
+    const auto& buffer = window_inputs::bound_value(value.slot);
     const auto target = value.block_channels ? g.block(buffer, *value.block_channels, block) : Target{buffer->bo, 0};
     return Rows{target, row_stride};
   }
@@ -3306,9 +3305,6 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       if (S[k].kind != BackwardStage::Epi) continue;
       if (!prepare_epi_mask(k)) return false;
-    }
-
-    for (size_t k = 0; k < n_st; ++k) {
     }
 
     // Outside gradients (FromOutside of an add: its first operand, the second

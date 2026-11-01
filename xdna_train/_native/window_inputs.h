@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -26,6 +28,22 @@ struct Input {
   bool prologue;
 };
 using Inputs = std::vector<Input>;
+
+// A declaration can precede allocation. Its producer owns the stable slot,
+// so binding must read that slot rather than retain a stale pointer snapshot.
+template <typename T>
+using ValueSlot = std::reference_wrapper<const std::shared_ptr<T>>;
+
+template <typename T>
+inline const std::shared_ptr<T>& bound_value(ValueSlot<T> slot) {
+  if (!slot.get()) throw std::runtime_error("window source value is not bound");
+  return slot.get();
+}
+
+template <typename T>
+inline ValueSlot<T> value_slot(std::shared_ptr<T>& slot) {
+  return std::cref(slot);
+}
 struct Layout {
   int64_t chunks = 0, dense_chunks = 0, identity_chunks = 0;
   size_t dense_objects = 0, identity_objects = 0;

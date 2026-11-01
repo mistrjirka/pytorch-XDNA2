@@ -806,6 +806,22 @@ remain migration handlers. This is not the complete generic executor. Forward pr
 lowering and B4's single schedule, general engine coverage and compatibility
 retirement remain open.
 
+### Prepared row-value slots
+
+Tensor and prerequisite inputs both refer to stable producer-owned slots through
+`window_inputs::ValueSlot`. Declaring an input does not allocate rows or retain
+an old allocation. Binding reads the current slot after preparation and rejects
+an unbound value before accessing its rows. The factory accepts only lvalue
+slots, not temporary shared pointers. A slot must outlive its declaration and
+must not move while a declaration exists.
+
+The executor's outside-row slots and completed extra-row vectors stay stable
+through dispatch. This removes a tensor-value snapshot from the input table;
+it does not yet move geometry or gradient-term composition before preparation.
+Those effects and the remaining Grad adapter still need the metadata-only
+whole-step lowering described above. Pure tests cover delayed allocation,
+replacement without retaining an old owner, reset and temporary rejection.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the
