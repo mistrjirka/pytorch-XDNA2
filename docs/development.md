@@ -1439,6 +1439,33 @@ path. Do not treat conditional declarations as ready whole-step streams. The
 `lazy_graph_merge_plans_used` diagnostic and U-Net gate prove real merge-plan
 consumption, not NPU residency or pack removal. Active B5/C1/D/E remain open.
 
+### Bounded composite-source snapshots
+
+`scheduled_values.h` retains only requested publications until their final
+planned consumer. Requirements contain no tensor or buffer. Publication happens
+only after the actual producer node completes. Duplicate requests do not add
+phantom uses, and duplicate publications cannot replace a version.
+
+For declared composite inputs, runtime snapshots hold published NPU row buffer
+owners and scalar row geometry, not source tensors or producing executors.
+Capture uses raw allocation/sidecar metadata and rejects pending or unsupported
+sources without waiting, synchronizing or running a callback. The original
+virtual value is referenced weakly. Sources not yet published stay unresolved,
+not absent work.
+
+At the existing binding point, a live matching snapshot checks channel/resize
+geometry and exact BO, offset and row stride. Real source binding and affine
+payloads still use the existing path. `lazy_graph_saved_source_bindings` and the
+U-Net gate verify this bridge. TODO(B3/B4): finish direct binding from published
+values and cover materialization/mutation/state/deferred-dW lifetimes before
+retiring the compatibility binder. No new pack removal is claimed.
+
+Consumer completion releases snapshots before the execution owner's normal
+destruction, preserving its existing keepers and scope order. Disabled/failed
+owners complete their uses too. Prepared owners outlive neither the store nor
+its context. This does not keep every buffer until flush end or replace the
+existing deferred-work schedule.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

@@ -68,6 +68,7 @@
 #include "step_graph.h"
 #include "value_views.h"
 #include "row_declarations.h"
+#include "scheduled_values.h"
 #include "adam_layout.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
@@ -10585,6 +10586,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // planner missed) runs its nodes per op, never a chain again.
   thread_local bool in_chain = false;
   std::unordered_map<size_t, LazyResult> lazy;
+  chain_exec::SavedSources saved_sources;
   // Multiple submissions may share an event. Keep preparation insertion order,
   // and release each owner before the next submission. lazy outlives them.
   std::multimap<size_t, std::unique_ptr<chain_exec::ExecBase>> prepared;
@@ -10603,6 +10605,11 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       if (execution) execution->declare_values(values);
     for (const auto& [start, execution] : prepared)
       if (execution) execution->plan_composite_outputs(values);
+    size_t consumer = 0;
+    for (const auto& [start, execution] : prepared) {
+      if (execution) execution->connect_saved_sources(saved_sources, consumer, start);
+      ++consumer;
+    }
   }
   // Batch starts belong to the pure plan. Deferred jobs only execute them.
   struct PlanStart {
@@ -10621,11 +10628,16 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       // never writers recorded later (the optimizer's update of a weight).
       LazyInside inside;
       execution_pipeline::run_submissions_at(prepared, i, chain_exec::run_prepared);
+    } else {
+      execution_pipeline::run_submissions_at(prepared, i, [](auto& execution) { execution.reset(); });
     }
     if (auto it = lazy.find(i); it != lazy.end() && !order[i]->done) {
       run_lazy_result(*order[i], it->second);
     } else {
       execute_node(*order[i]);
+    }
+    if (saved_sources.wanted({i, 0})) {
+      if (auto value = chain_exec::capture_composite_source(*order[i])) saved_sources.publish({i, 0}, std::move(*value));
     }
     if (const auto starts = batches_after.find(i); starts != batches_after.end())
       for (const auto& engine : starts->second) deferred_batch_starters().at(engine)();
@@ -12293,6 +12305,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_boundary_source_snapshots"] = pybind11::int_(g_boundary_source_snapshots.load());
     out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
     out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());
+    out["lazy_graph_saved_source_bindings"] = pybind11::int_(g_saved_source_bindings.load());
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());
     out["npu_adam_params"] = pybind11::int_(g_npu_adam_params.load());
     out["npu_adam_g_state"] = pybind11::int_(g_npu_adam_g_state.load());

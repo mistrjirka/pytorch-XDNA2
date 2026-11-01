@@ -19,6 +19,7 @@ using Source = std::variant<StageValue, BoundaryValue>;
 struct Part { Source source; int64_t channels, up; };
 struct Parts {
   std::vector<Part> inputs;
+  std::optional<size_t> producer;
   bool fixed() const {
     for (const auto& input : inputs)
       if (std::holds_alternative<BoundaryValue>(input.source)) return false;
@@ -168,6 +169,6 @@ inline Projection project(const step_graph::Graph& graph, const step_graph::Data
   if (const auto* failure = std::get_if<Unsupported>(&result)) return {root, *failure};
   auto expansion = std::get<Expansion>(std::move(result));
   if (!expansion.composite) return {root, Direct{}};
-  return {root, Parts{std::move(expansion.inputs)}};
+  return {root, Parts{std::move(expansion.inputs), initial->producer}};
 }
 }  // namespace value_views

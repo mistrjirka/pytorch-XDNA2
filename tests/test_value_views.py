@@ -50,7 +50,7 @@ int main() {
   const std::unordered_set<size_t> known{0, 1};
   auto projected = value_views::project(nodes, flow, {4, {0, {}}}, catalogue, known);
   const auto& parts = std::get<value_views::Parts>(projected.value);
-  assert(parts.fixed() && parts.inputs.size() == 2);
+  assert(parts.fixed() && parts.inputs.size() == 2 && parts.producer == 3);
   const auto& declared_source = std::get<value_views::StageValue>(parts.inputs[0].source);
   assert(declared_source.producer == 0 && declared_source.view.sizes[1] == 64);
   assert(declared_source.view.offset == 0 && declared_source.view.dtype == "BFloat16");

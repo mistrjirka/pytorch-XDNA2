@@ -30,6 +30,7 @@ for name in names:
     boundary_before = before["lazy_graph_boundary_source_snapshots"]
     dw_before = before["lazy_graph_dw_operand_uses"]
     merge_before = before["lazy_graph_merge_plans_used"]
+    saved_before = before["lazy_graph_saved_source_bindings"]
     for step in range(4):
         C.record_submissions(step >= 2)
         C.record_program_streams(step >= 2)
@@ -66,8 +67,10 @@ for name in names:
     boundary_snapshots = after["lazy_graph_boundary_source_snapshots"] - boundary_before
     dw_uses = after["lazy_graph_dw_operand_uses"] - dw_before
     merge_plans = after["lazy_graph_merge_plans_used"] - merge_before
+    saved_bindings = after["lazy_graph_saved_source_bindings"] - saved_before
     if name == "unet":
         assert merge_plans > 0, "graph-global merge output plans were not consumed"
+        assert saved_bindings > 0, "bounded saved-source bindings were not validated"
     if name == "conv_autoencoder":
         assert dw_uses > 0, "planned transformed dW operands were not consumed"
     if name == "style_net":
@@ -75,5 +78,6 @@ for name in names:
     results[name] = {"losses": losses, "subs": fingerprints, "lowered": lowered, "proposals": proposals}
     output.write_text(json.dumps(results, indent=0))
     print(name, "losses", losses, "lowered streams", [sum(len(s["streams"]) for s in step) for step in lowered],
-          "ready boundary snapshots", boundary_snapshots, "planned dW operands", dw_uses, "global merge plans", merge_plans, flush=True)
+          "ready boundary snapshots", boundary_snapshots, "planned dW operands", dw_uses, "global merge plans", merge_plans,
+          "saved source bindings", saved_bindings, flush=True)
 print("LOWERED WHOLE-STEP PROGRAM PROPOSALS OK", flush=True)

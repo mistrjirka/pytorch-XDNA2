@@ -1,0 +1,72 @@
+"""Only requested values stay owned, until their last scheduled consumer."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+class ScheduledValuesTest(unittest.TestCase):
+    def test_publication_demand_and_last_use(self):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        source = r'''
+#include "scheduled_values.h"
+#include <cassert>
+#include <memory>
+#include <utility>
+struct Resource {
+  int& destroyed;
+  explicit Resource(int& value) : destroyed(value) {}
+  ~Resource() { ++destroyed; }
+};
+struct Value { std::shared_ptr<Resource> owner; };
+int main() {
+  using Key = std::pair<size_t,size_t>;
+  scheduled_values::Store<Key, Value> values;
+  int destroyed = 0;
+  const Key first{3,0}, future{8,0};
+  values.require(first, 4);
+  values.require(first, 4);
+  values.require(first, 9);
+  values.require(future, 9);
+  assert(values.wanted(first) && !values.find(first));
+  assert(!values.publish({2,0}, Value{std::make_shared<Resource>(destroyed)}));
+  assert(destroyed == 1);
+  auto resource = std::make_shared<Resource>(destroyed);
+  std::weak_ptr<Resource> weak = resource;
+  assert(values.publish(first, Value{std::move(resource)}));
+  assert(!resource && !weak.expired() && values.find(first));
+  assert(!values.publish(first, Value{std::make_shared<Resource>(destroyed)}));
+  assert(destroyed == 2 && values.find(first)->owner == weak.lock());
+  values.complete(4);
+  assert(!weak.expired() && values.wanted(first));
+  values.complete(4);
+  values.complete(123);
+  assert(!weak.expired());
+  values.complete(9);
+  assert(weak.expired() && destroyed == 3);
+  assert(!values.wanted(first) && !values.find(first) && !values.wanted(future));
+  assert(!values.publish(first, Value{std::make_shared<Resource>(destroyed)}));
+  assert(destroyed == 4);
+  values.require(first, 10);
+  assert(values.wanted(first) && !values.find(first));
+  values.complete(10);
+  assert(!values.wanted(first));
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / "values.cpp", Path(folder) / "values"
+            cpp.write_text(source)
+            root = Path(__file__).resolve().parents[1]
+            built = subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(root / "xdna_train/_native"),
+                                    str(cpp), "-o", str(binary)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

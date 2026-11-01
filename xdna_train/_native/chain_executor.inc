@@ -18,7 +18,7 @@
 // the per-op ops around a chain keep working.
 // TODO(d): weights are packed and streams joined at every run; cache them per
 // structure key when the replay lands.
-std::atomic<uint64_t> g_chain_runs{0}, g_chain_stages{0}, g_chain_bwd_runs{0}, g_boundary_source_snapshots{0}, g_merge_plans_used{0};
+std::atomic<uint64_t> g_chain_runs{0}, g_chain_stages{0}, g_chain_bwd_runs{0}, g_boundary_source_snapshots{0}, g_merge_plans_used{0}, g_saved_source_bindings{0};
 std::atomic<uint64_t> g_chain_replays{0};  // submissions run from their cached stream (ReplayArena)
 bool& chain_exec_enabled() {
   static bool on = true;  // lazy_chain_exec (tests compare the graph bit for bit with it off)
@@ -897,6 +897,66 @@ namespace chain_exec {
 // Plan B3: what every chain executor shares: the flush's nodes, the window
 // runtime, the submission being built (streams, their bindings, program) and
 // its host inputs.  A stage-kind executor adds its stages' state and phases.
+struct SavedPart {
+  XdnaConvRows rows;
+  int64_t channels, up;
+};
+struct CompositeSource {
+  std::weak_ptr<XdnaVirtualValue> value;
+  std::vector<SavedPart> parts;
+};
+using SavedSources = scheduled_values::Store<row_declarations::Output, CompositeSource>;
+
+std::optional<CompositeSource> capture_composite_source(const DeferredNode& node) {
+  if (!node.done || node.outputs.empty()) return std::nullopt;
+  const auto storage = node.outputs[0].lock();
+  auto* allocation = storage ? xdna_allocation_of(storage.get()) : nullptr;
+  auto pending = [](XdnaAllocation* owner) {
+    if (!owner || owner->pending_value.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lock(owner->pending_mutex);
+    return bool(owner->pending_host_write);
+  };
+  if (pending(allocation)) return std::nullopt;
+  std::shared_ptr<XdnaVirtualValue> value;
+  {
+    std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+    value = allocation->virtual_value;
+  }
+  if (!value || value->pending_dx || value->rows || value->composite != XdnaVirtualValue::Composite::None ||
+      value->segments.empty()) return std::nullopt;
+  CompositeSource saved{value, {}};
+  for (const auto& segment : value->segments) {
+    const auto& source = segment.source;
+    if (!source.defined() || source.device().type() != kXdnaType || !lazy_layout_ok(source) ||
+        segment.dy || segment.dx || segment.up <= 0) return std::nullopt;
+    auto* owner = xdna_allocation_of(source.storage().unsafeGetStorageImpl());
+    if (pending(owner) || owner->write_epoch.load(std::memory_order_acquire) != segment.source_epoch) return std::nullopt;
+    std::shared_ptr<XdnaVirtualValue> raw;
+    {
+      std::lock_guard<std::mutex> lock(owner->virtual_mutex);
+      raw = owner->virtual_value;
+    }
+    if (!raw || raw->pending_dx || !raw->rows || !raw->rows->npu || !raw->rows->buffer ||
+        source.sizes() != c10::IntArrayRef(raw->sizes) || source.strides() != c10::IntArrayRef(raw->strides) ||
+        source.storage_offset() != raw->storage_offset) return std::nullopt;
+    // Only the published rows' buffer owner survives. No Tensor or producer
+    // execution is retained, and this read never resolves/synchronizes work.
+    saved.parts.push_back({*raw->rows, source.size(1), segment.up});
+  }
+  return saved;
+}
+
+bool saved_binding_matches(const SavedPart& saved, const OutsideSource& source, const Grid& grid, int64_t channels) {
+  if (saved.rows.row_stride != source.rs) return false;
+  const size_t blocks = channels <= source.rs ? 1 : size_t(channels / 128);
+  if (source.at.size() != blocks) return false;
+  for (size_t b = 0; b < blocks; ++b) {
+    const auto offset = grid.row_offset(saved.rows, channels, 0, int64_t(b));
+    if (!offset || source.at[b].bo != saved.rows.npu->bo || source.at[b].off != *offset) return false;
+  }
+  return true;
+}
+
 struct ExecutorContract {
   const char* what;
   const char* metadata_label;
@@ -913,6 +973,8 @@ struct ExecBase {
   R* rt;
   const size_t n_st;
   const ExecutorContract& contract;
+  SavedSources* saved_sources = nullptr;
+  size_t saved_consumer = 0;
   HostInputs host;
   StreamList stream;
   std::vector<Targets> targets;
@@ -925,12 +987,22 @@ struct ExecBase {
   // Stage-slot references point into this object. Move only its unique owner.
   ExecBase(const ExecBase&) = delete;
   ExecBase& operator=(const ExecBase&) = delete;
-  virtual ~ExecBase() = default;
+  virtual ~ExecBase() { finish_saved_sources(); }
   virtual bool prepare_metadata() = 0;
   virtual bool run() = 0;
   virtual void declare_values(row_declarations::Table& values) const = 0;
   // Local backward prerequisites already declare their outputs in metadata.
   virtual void plan_composite_outputs(const row_declarations::Table&) {}
+  virtual void require_saved_sources(SavedSources&, size_t, size_t) const {}
+  void connect_saved_sources(SavedSources& values, size_t consumer, size_t event) {
+    saved_sources = &values;
+    saved_consumer = consumer;
+    require_saved_sources(values, consumer, event);
+  }
+  void finish_saved_sources() {
+    if (saved_sources) saved_sources->complete(saved_consumer);
+    saved_sources = nullptr;
+  }
   std::optional<step_graph::Tensor> primary_view(size_t node, std::optional<size_t> same_view_argument = std::nullopt) const {
     const auto& source = *order.at(node);
     if (source.out_meta.empty()) return std::nullopt;
@@ -991,11 +1063,18 @@ std::unique_ptr<ExecBase> prepare(const ExecutorContract& contract, Args&&... ar
 bool run_prepared(std::unique_ptr<ExecBase>& prepared) {
   if (!prepared) return false;
   auto* rt = conv3x3w_runtime_slot().get();
-  if (!rt || !execution_enabled(prepared->contract)) return false;
+  if (!rt || !execution_enabled(prepared->contract)) {
+    prepared->finish_saved_sources();
+    return false;
+  }
   ScopedMappedCpu prep_phase(prepared->contract.prepare_label);
   // Release execution state before its preparation scope and the next event.
   auto execution = std::move(prepared);
   execution->rt = rt;
+  struct CompleteSources {
+    ExecBase& execution;
+    ~CompleteSources() { execution.finish_saved_sources(); }
+  } complete{*execution};
   return execution->run();
 }
 }  // namespace chain_exec
@@ -1255,6 +1334,12 @@ struct Exec : ExecBase {
     return plan_inputs();
   }
 
+  void require_saved_sources(SavedSources& values, size_t consumer, size_t event) const override {
+    for (const auto& stage : S)
+      if (stage.parts && stage.parts->fixed() && stage.parts->producer && *stage.parts->producer < event)
+        values.require({*stage.parts->producer, 0}, consumer);
+  }
+
   void declare_values(row_declarations::Table& values) const override {
     std::vector<size_t> nodes;
     for (const auto& stage : S) nodes.push_back(stage.node);
@@ -1387,6 +1472,9 @@ struct Exec : ExecBase {
     // need recipes. Keep their binder until metadata can describe expansion.
     const auto* declared = declared_parts[k] ? &*declared_parts[k] : nullptr;
     TORCH_CHECK(!declared || declared->size() == v->segments.size(), "forward composite part count changed");
+    const auto* saved = saved_sources && S[k].parts && S[k].parts->producer
+        ? saved_sources->find({*S[k].parts->producer, 0}) : nullptr;
+    if (saved && (saved->value.lock() != v || saved->parts.size() != v->segments.size())) saved = nullptr;
     size_t part = 0;
     for (const auto& sg : v->segments) {
       if (sg.dy || sg.dx || (sg.up != 1 && sg.up != 2) || (sg.up == 2 && (g.H % 2 || g.W % 2))) return false;
@@ -1398,6 +1486,12 @@ struct Exec : ExecBase {
       pt.ch0 = part_chunks[k];
       auto o = outside_source(sg.source, sg.up == 2 ? ghalf : g, Grid::pad(pt.c), host, keep);
       if (!o || o->seg) return false;
+      if (saved) {
+        const auto& captured = saved->parts[part - 1];
+        if (captured.channels == pt.c && captured.up == sg.up &&
+            saved_binding_matches(captured, *o, sg.up == 2 ? ghalf : g, Grid::pad(pt.c)))
+          g_saved_source_bindings.fetch_add(1, std::memory_order_relaxed);
+      }
       if (!sg.scale.empty() || sg.act != XdnaAct::None) pt.src.seg = sg;
       pt.src.rs = o->rs;
       if (sg.up == 1) {
