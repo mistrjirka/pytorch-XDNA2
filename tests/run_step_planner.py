@@ -140,19 +140,23 @@ finally:
 # Registry contracts reject missing, unknown and wrong-kind handlers before
 # replacing the live catalogue. No dispatch reaches a null or foreign handler.
 try:
-    for replacement in ({"conv": "missing"}, {"conv": "window.sum"}, {"pool": None}):
-        changed = copy.deepcopy(original_catalogue)
-        for kind, handler in replacement.items():
-            if handler is None:
-                changed["stage_handlers"]["fwd"].pop(kind)
-            else:
-                changed["stage_handlers"]["fwd"][kind] = handler
-        rejected = False
-        try:
-            _C.set_planner_catalogue(changed)
-        except (RuntimeError, ValueError):
-            rejected = True
-        check("invalid forward handler rejected", rejected, str(replacement))
+    cases = {"fwd": ({"conv": "missing"}, {"conv": "window.sum"}, {"pool": None}),
+             "bwd": ({"epi": "missing"}, {"epi": "window.dx"}, {"bnb": None}, {"up": "window.conv"})}
+    for executor, replacements in cases.items():
+        for replacement in replacements:
+            changed = copy.deepcopy(original_catalogue)
+            for kind, handler in replacement.items():
+                if handler is None:
+                    changed["stage_handlers"][executor].pop(kind)
+                else:
+                    changed["stage_handlers"][executor][kind] = handler
+            rejected = False
+            try:
+                _C.set_planner_catalogue(changed)
+            except (RuntimeError, ValueError):
+                rejected = True
+            check(f"invalid {executor} handler rejected", rejected, str(replacement))
+
 finally:
     _C.set_planner_catalogue(original_catalogue)
 

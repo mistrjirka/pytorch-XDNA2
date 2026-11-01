@@ -133,7 +133,9 @@ EXECUTORS = {
 # Forward stage phases now use registered handlers. Backward variants remain
 # on their explicit migration adapter until they share this stage protocol.
 STAGE_HANDLERS = {"fwd": {"conv": "window.conv", "bn": "window.coef", "act": "window.affine",
-                          "add": "window.sum", "pool": "window.max"}}
+                          "add": "window.sum", "pool": "window.max"},
+                  "bwd": {"epi": "window.epilogue", "bnb": "window.backward_coef", "sum": "window.gradient_sum",
+                          "dx": "window.dx", "up": "window.upsample"}}
 
 # In-place ops whose written self a later reader takes as the stage's output.
 IN_PLACE_OUTPUTS = ("aten::relu_.", "aten::leaky_relu_.", "aten::add_.Tensor")
@@ -175,11 +177,15 @@ def catalogue() -> dict:
                 len(set(batches)) != len(batches) or not set(batches) <= engines):
             raise ValueError(f"executor {name}: unknown or duplicate consumed batch")
 
-    forward_kinds = set(STAGE_KINDS[:STAGE_KINDS.index("epi")])
-    if set(STAGE_HANDLERS) != {"fwd"} or set(STAGE_HANDLERS["fwd"]) != forward_kinds:
-        raise ValueError("forward stage handlers must cover every forward stage kind")
-    if any(not isinstance(handler, str) or not handler for handler in STAGE_HANDLERS["fwd"].values()):
-        raise ValueError("stage handler must be a nonempty name")
+    handler_kinds = {"fwd": set(STAGE_KINDS[:STAGE_KINDS.index("epi")]),
+                     "bwd": set(STAGE_KINDS[STAGE_KINDS.index("epi"):STAGE_KINDS.index("dw")])}
+    if set(STAGE_HANDLERS) != set(handler_kinds):
+        raise ValueError("stage handlers must cover forward and backward executors")
+    for executor, kinds in handler_kinds.items():
+        if set(STAGE_HANDLERS[executor]) != kinds:
+            raise ValueError(f"{executor} stage handlers must cover every stage kind")
+        if any(not isinstance(handler, str) or not handler for handler in STAGE_HANDLERS[executor].values()):
+            raise ValueError("stage handler must be a nonempty name")
 
     return {"schema": 2, "programs": program_data, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
             "in_place_outputs": list(IN_PLACE_OUTPUTS), "profiles": {k: dict(v) for k, v in PROFILES.items()},

@@ -12333,19 +12333,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         }
     }
     const auto handlers = d["stage_handlers"].cast<py::dict>();
-    TORCH_CHECK(handlers.size() == 1 && handlers.contains("fwd"),
-                "XDNA planner catalogue: expected forward stage handlers");
-    for (const auto& [kind, name] : handlers["fwd"].cast<py::dict>()) {
-      const auto stage_kind = kind.cast<std::string>(), id = name.cast<std::string>();
-      const auto& registered = forward_exec::handlers();
-      const auto it = registered.find(id);
-      TORCH_CHECK(it != registered.end() && it->second.kind == stage_kind,
-                  "XDNA planner catalogue: incompatible or unknown forward stage handler ", id, " for ", stage_kind);
-      c.stage_handlers["fwd"].emplace(stage_kind, id);
-    }
-    for (int kind = 0; kind < int(step_plan::Kind::Epi); ++kind)
-      TORCH_CHECK(c.stage_handlers["fwd"].count(step_plan::kKindNames[kind]),
-                  "XDNA planner catalogue: missing forward stage handler ", step_plan::kKindNames[kind]);
+    TORCH_CHECK(handlers.size() == 2 && handlers.contains("fwd") && handlers.contains("bwd"),
+                "XDNA planner catalogue: expected forward and backward stage handlers");
+    auto load_handlers = [&](const char* executor, const auto& registered, int first, int end) {
+      for (const auto& [kind, name] : handlers[executor].cast<py::dict>()) {
+        const auto stage_kind = kind.cast<std::string>(), id = name.cast<std::string>();
+        const auto it = registered.find(id);
+        TORCH_CHECK(it != registered.end() && it->second.kind == stage_kind,
+                    "XDNA planner catalogue: incompatible or unknown ", executor, " stage handler ", id, " for ", stage_kind);
+        c.stage_handlers[executor].emplace(stage_kind, id);
+      }
+      for (int kind = first; kind < end; ++kind)
+        TORCH_CHECK(c.stage_handlers[executor].count(step_plan::kKindNames[kind]),
+                    "XDNA planner catalogue: missing ", executor, " stage handler ", step_plan::kKindNames[kind]);
+    };
+    load_handlers("fwd", forward_exec::handlers(), 0, int(step_plan::Kind::Epi));
+    load_handlers("bwd", backward_exec::handlers(), int(step_plan::Kind::Epi), int(step_plan::Kind::Dw));
     for (const auto& e : d["lowerings"]) {
       step_plan::Lowering l;
       l.name = e["name"].cast<std::string>();

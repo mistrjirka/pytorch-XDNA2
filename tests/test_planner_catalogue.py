@@ -51,15 +51,26 @@ class PlannerCatalogueTest(unittest.TestCase):
         with unittest.mock.patch.object(pc, "EXECUTORS", bad), self.assertRaisesRegex(ValueError, "unknown profile"):
             pc.catalogue()
 
-    def test_stage_handlers_require_complete_forward_kinds_and_names(self):
-        cases = [{"fwd": {k: v for k, v in pc.STAGE_HANDLERS["fwd"].items() if k != "pool"}},
-                 {"fwd": {**pc.STAGE_HANDLERS["fwd"], "other": "window.sum"}},
-                 {"fwd": {**pc.STAGE_HANDLERS["fwd"], "conv": ""}},
-                 {"fwd": {**pc.STAGE_HANDLERS["fwd"], "conv": 1}}]
-        for handlers in cases:
-            with self.subTest(handlers=handlers), unittest.mock.patch.object(pc, "STAGE_HANDLERS", handlers), \
+    def test_stage_handlers_require_complete_kinds_and_names(self):
+        for executor, kind in (("fwd", "pool"), ("bwd", "epi")):
+            for replacement in (None, "", 1):
+                handlers = copy.deepcopy(pc.STAGE_HANDLERS)
+                if replacement is None:
+                    handlers[executor].pop(kind)
+                else:
+                    handlers[executor][kind] = replacement
+                with self.subTest(executor=executor, replacement=replacement), \
+                        unittest.mock.patch.object(pc, "STAGE_HANDLERS", handlers), \
+                        self.assertRaisesRegex(ValueError, "stage handler"):
+                    pc.catalogue()
+            handlers = copy.deepcopy(pc.STAGE_HANDLERS)
+            handlers[executor]["other"] = "window.sum"
+            with unittest.mock.patch.object(pc, "STAGE_HANDLERS", handlers), \
                     self.assertRaisesRegex(ValueError, "stage handler"):
                 pc.catalogue()
+        with unittest.mock.patch.object(pc, "STAGE_HANDLERS", {"fwd": pc.STAGE_HANDLERS["fwd"]}), \
+                self.assertRaisesRegex(ValueError, "stage handler"):
+            pc.catalogue()
 
     def test_batch_metadata_rejects_unknown_or_malformed_engines(self):
         for batch in ("unknown", "", ["dw"]):

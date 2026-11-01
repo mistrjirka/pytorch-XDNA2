@@ -135,6 +135,7 @@ inline const char* deferred_name(LazyResult kind) {
 
 struct BackwardStage {
   enum Kind { Epi, Bn, Sum, Dx, Up } kind = Epi;
+  std::string handler;  // Catalogue ID, resolved by the runtime owner.
   size_t node = 0;
   gradient_source::Selected gradient_inputs;
   std::optional<backward_mask::Plan> mask;

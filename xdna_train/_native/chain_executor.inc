@@ -2331,8 +2331,8 @@ struct Exec : ExecBase {
 };
 // The registry owns stable handler objects. A catalogue picks a handler by
 // stage kind, while its numerical variants remain the existing runtime data.
-// TODO(B3): move prerequisite preparation/binding and backward variants to
-// this protocol, then retire the separate chain controllers and Kind/Grad adapter.
+// TODO(B3): unify prerequisite preparation/binding and both handler families,
+// then retire the separate chain owners and planner compatibility adapters.
 const std::map<std::string, Handler>& handlers() {
   static const std::map<std::string, Handler> registered{
     {"window.conv", {"conv", &Exec::lower_conv, &Exec::host_window, &Exec::results_rows,
@@ -2436,6 +2436,19 @@ namespace backward_exec {
 using namespace chain_match;
 using namespace chain_exec;
 
+struct Exec;
+struct Handler {
+  const char* kind;
+  bool epilogue;
+  void (Exec::*declare_output)(size_t);
+  bool (Exec::*prepare_mask)(size_t);
+  bool (Exec::*prepare_rows)(size_t);
+  void (Exec::*lower)(size_t);
+  bool (Exec::*host)(size_t);
+  bool (Exec::*bind)(size_t);
+};
+const std::map<std::string, Handler>& handlers();
+
 // Plan B3: the backward chain executor as phases (inputs and plan,
 // streams, program, host objects, bindings, submission, results), its
 // state as members.
@@ -2443,6 +2456,7 @@ struct Exec : ExecBase {
   const BackwardChain& c;
   std::unordered_map<size_t, LazyResult>& lazy;
   const std::vector<BackwardStage>& S = c.stages;
+  std::vector<const Handler*> stage_handlers = per_stage<const Handler*>(nullptr);
 
   // C > 128: per 128-channel block (Grid::blocks).  A dX stage runs one
   // stream per output block (all dY chunks, that block's identity chunks,
@@ -2520,15 +2534,21 @@ struct Exec : ExecBase {
   Exec(const BackwardChain& chain, const std::vector<std::shared_ptr<DeferredNode>>& o,
      std::unordered_map<size_t, LazyResult>& l, R* runtime)
     : ExecBase(o, runtime, chain.stages.size(), "backward chain"), c(chain), lazy(l) {
-      for (size_t k = 0; k < n_st; ++k) tensor_rows[k].resize(S[k].input_plan.tensors.size());
+      for (size_t k = 0; k < n_st; ++k) {
+        stage_handlers[k] = &handlers().at(S[k].handler);
+        tensor_rows[k].resize(S[k].input_plan.tensors.size());
+      }
     }
+
+  void declare_window_output(size_t k) { output_plans[k] = g.output_plan(g.conv_groups(cw[k]) * R::kGroupOutRows, cw[k]); }
+  void declare_sum_output(size_t k) { output_plans[k] = g.output_plan(g.gs * kSumGroupRows, cw[k]); }
+  bool no_stage_data(size_t) { return true; }
+  bool host_window(size_t k) { return S[k].input_plan.transposed() ? host_dxt(k) : host_stage(k); }
 
   bool prepare_metadata() {
     if (!geometry()) return false;
     for (size_t k = 0; k < n_st; ++k) {
-      const auto rows = S[k].kind == BackwardStage::Bn ? g.gs * kSumGroupRows
-                                                      : g.conv_groups(cw[k]) * R::kGroupOutRows;
-      output_plans[k] = g.output_plan(rows, cw[k]);
+      (this->*stage_handlers[k]->declare_output)(k);
       if (const auto* pool = S[k].input_plan.pool()) pool3[k] = pool->kernel == 3;
     }
     return true;
@@ -2791,22 +2811,26 @@ struct Exec : ExecBase {
   }
 
   // --- stage ---
+  bool bind_bn(size_t k) {
+    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
+      const size_t s = sk[k][size_t(ob)];
+      const size_t e = size_t(S[k].src);
+      const auto z = rows_block(*rows_of(*tensor_arg(node(k), 1)), cw[k], ob);
+      if (!z || z->rs != Grid::bw(cw[k])) return skip("a BatchNorm input of wide rows");  // TODO: a sum source of rs rows
+      targets[s][0] = {{sums[e][size_t(ob)]->bo, 0}};
+      targets[s][1] = {{param[k][size_t(ob)]->bo, 0}};
+      targets[s][2] = {{bbuf[k][size_t(ob)]->bo, 0}};
+      targets[s][3] = {{scratch->bo, 0}};
+      targets[s + 1][0] = {out_block(out, e, ob).at, z->at};
+      targets[s + 1][1] = {{bbuf[k][size_t(ob)]->bo, 0}};
+      targets[s + 1][2] = {g.block(out[k], cw[k], ob, true)};
+    }
+    return true;
+  }
+
   bool bind_stage(size_t k) {
     for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
       const size_t s = sk[k][size_t(ob)];
-      if (S[k].kind == BackwardStage::Bn) {
-        const size_t e = size_t(S[k].src);
-        const auto z = rows_block(*rows_of(*tensor_arg(node(k), 1)), cw[k], ob);
-        if (!z || z->rs != Grid::bw(cw[k])) return skip("a BatchNorm input of wide rows");  // TODO: a sum source of rs rows
-        targets[s][0] = {{sums[e][size_t(ob)]->bo, 0}};
-        targets[s][1] = {{param[k][size_t(ob)]->bo, 0}};
-        targets[s][2] = {{bbuf[k][size_t(ob)]->bo, 0}};
-        targets[s][3] = {{scratch->bo, 0}};
-        targets[s + 1][0] = {out_block(out, e, ob).at, z->at};
-        targets[s + 1][1] = {{bbuf[k][size_t(ob)]->bo, 0}};
-        targets[s + 1][2] = {g.block(out[k], cw[k], ob, true)};
-        continue;
-      }
       auto& t = targets[s];
       if (S[k].input_plan.transposed()) {
         // Its four-class controller remains a migration handler, not part
@@ -2823,7 +2847,7 @@ struct Exec : ExecBase {
       }
       t[1] = {{bbuf[k][size_t(ob)]->bo, 0}};
       t[2] = {g.block(out[k], cw[k], ob, true)};
-      if (S[k].kind == BackwardStage::Sum || S[k].kind == BackwardStage::Dx) continue;
+      if (!stage_handlers[k]->epilogue) continue;
       t[3] = {mrows[k][size_t(ob)].at};
       if (dot[k]) t[3].push_back(drows[k][size_t(ob)].at);
       t[4] = {{sums[k][size_t(ob)]->bo, 0}};
@@ -2833,7 +2857,7 @@ struct Exec : ExecBase {
 
   bool host_stage(size_t k) {
     const int64_t c = cw[k], cb = Grid::bw(c), nc = cb / 64;
-    const bool epilogue = S[k].kind == BackwardStage::Epi;
+    const bool epilogue = stage_handlers[k]->epilogue;
     const int64_t ay = cdy[k] / 64;
     const auto input_layout = window_inputs::layout(inputs[k]);
     const size_t dense = input_layout.dense_objects;
@@ -3424,8 +3448,7 @@ struct Exec : ExecBase {
     // Each Epi stage's mask (the activation input's rows and BatchNorm affine)
     // and the rows its dot phase reads (its consumer's input, if another).
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi) continue;
-      if (!prepare_epi_mask(k)) return false;
+      if (!(this->*stage_handlers[k]->prepare_mask)(k)) return false;
     }
 
     // Outside gradients (FromOutside of an add: its first operand, the second
@@ -3440,8 +3463,7 @@ struct Exec : ExecBase {
     // stage's output; FromOutside: the outside gradient; FromDx2: the merge's).
     // Epi stage k block ob's mask / dot rows.
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi) continue;
-      if (!prepare_epi_rows(k)) return false;
+      if (!(this->*stage_handlers[k]->prepare_rows)(k)) return false;
     }
     // FromDx2: dY's grid and the first of its 5 streams (4 phases, the merge);
     // dY (and the 1x1 shortcut's dY2) as sources (one buffer or blocks), with
@@ -3513,26 +3535,79 @@ struct Exec : ExecBase {
     return true;
   }
 
+  void lower_upsample(size_t k) {
+    const int64_t c = cw[k], cb = Grid::bw(c);
+    const int64_t n4 = 4 * cb / 64;
+    auto s = g.conv(c);
+    s.chunks = n4;
+    s.srcs = {{n4, 4 * cb}};
+    s.classes = {0, n4, 0, 0, 0};
+    s.prologue = 2;
+    s.narrow = Grid::narrow(c);
+    for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
+      up_pre[k].push_back(stream.size());
+      if (S[k].input_plan.upsample_dx()) emit_up_dx(k);
+      split(gf, cb / 64, up_xrs[k]);
+      sk[k].push_back(stream.size());
+      add_stream(stream, s);
+    }
+  }
+  void lower_bn(size_t k) {
+    const int64_t c = cw[k], cb = Grid::bw(c);
+    for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
+      sk[k].push_back(stream.size());
+      WindowStream s;
+      s.groups = 1;
+      s.wp = 18;
+      s.chunks = s.coef = cb / 64;
+      s.coef_bwd = true;
+      add_stream(stream, s);
+      add_stream(stream, g.sum(cb));
+    }
+  }
+  void lower_window(size_t k) {
+    const int64_t c = cw[k];
+    for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
+      sk[k].push_back(stream.size());
+      auto s = g.conv(c);
+      s.narrow = Grid::narrow(c);
+      if (stage_handlers[k]->epilogue) {
+        s.epilogue = mrows[k][size_t(ob)].rs;
+        s.epi_dot = dot[k] ? drows[k][size_t(ob)].rs : 0;
+      }
+      if (S[k].input_plan.transposed()) {
+        // The split's 4 phases of dY in classes 1-4 (conv3x3w TAPS4), each
+        // chunk with an identity prologue (zeroes the split's unwritten
+        // pads), then the epilogue.
+        const int64_t cyb = Grid::bw(cdy[k]), n = cyb / 64;
+        s.chunks = 4 * n;
+        s.in_cin = 4 * cyb;
+        s.classes = {0, n, n, n, n};
+        s.prologue = 30;
+        s.kernel = 4;
+        add_stream(stream, s);
+        continue;
+      }
+      const auto input_layout = window_inputs::layout(inputs[k]);
+      s.chunks = input_layout.chunks;
+      if (input_layout.direct_dense) s.in_cin = input_layout.sources[0].second;
+      else {
+        s.srcs = input_layout.sources;
+        if (input_layout.identity_chunks)
+          s.classes = {input_layout.dense_chunks, input_layout.identity_chunks, 0, 0, 0};
+      }
+      s.prologue = input_layout.prologue_mask;
+      add_stream(stream, s);
+    }
+  }
+
   void streams() {
     // Up: per block [the dX conv,] the split, the identity sum (sk[k][b]);
     // up_pre[k][b] its block's first stream.
     for (size_t k = 0; k < n_st; ++k) {
       const int64_t c = cw[k], cb = Grid::bw(c);
       if (S[k].input_plan.upsample_stage()) {
-        const int64_t n4 = 4 * cb / 64;
-        auto s = g.conv(c);
-        s.chunks = n4;
-        s.srcs = {{n4, 4 * cb}};
-        s.classes = {0, n4, 0, 0, 0};
-        s.prologue = 2;
-        s.narrow = Grid::narrow(c);
-        for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
-          up_pre[k].push_back(stream.size());
-          if (S[k].input_plan.upsample_dx()) emit_up_dx(k);
-          split(gf, cb / 64, up_xrs[k]);
-          sk[k].push_back(stream.size());
-          add_stream(stream, s);
-        }
+        (this->*stage_handlers[k]->lower)(k);
         continue;
       }
       if (S[k].input_plan.upsample()) {
@@ -3598,48 +3673,7 @@ struct Exec : ExecBase {
         add_stream(stream, g.merge(cb / 64));
         }
       }
-      for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
-        sk[k].push_back(stream.size());
-        if (S[k].kind == BackwardStage::Bn) {
-          WindowStream s;
-          s.groups = 1;
-          s.wp = 18;
-          s.chunks = s.coef = cb / 64;
-          s.coef_bwd = true;
-          add_stream(stream, s);
-          add_stream(stream, g.sum(cb));
-          continue;
-        }
-        auto s = g.conv(c);
-        s.narrow = Grid::narrow(c);
-        if (S[k].kind == BackwardStage::Epi) {
-          s.epilogue = mrows[k][size_t(ob)].rs;
-          s.epi_dot = dot[k] ? drows[k][size_t(ob)].rs : 0;
-        }
-        if (S[k].input_plan.transposed()) {
-          // The split's 4 phases of dY in classes 1-4 (conv3x3w TAPS4), each
-          // chunk with an identity prologue (zeroes the split's unwritten
-          // pads), then the epilogue.
-          const int64_t cyb = Grid::bw(cdy[k]), n = cyb / 64;
-          s.chunks = 4 * n;
-          s.in_cin = 4 * cyb;
-          s.classes = {0, n, n, n, n};
-          s.prologue = 30;
-          s.kernel = 4;
-          add_stream(stream, s);
-          continue;
-        }
-        const auto input_layout = window_inputs::layout(inputs[k]);
-        s.chunks = input_layout.chunks;
-        if (input_layout.direct_dense) s.in_cin = input_layout.sources[0].second;
-        else {
-          s.srcs = input_layout.sources;
-          if (input_layout.identity_chunks)
-            s.classes = {input_layout.dense_chunks, input_layout.identity_chunks, 0, 0, 0};
-        }
-        s.prologue = input_layout.prologue_mask;
-        add_stream(stream, s);
-      }
+      (this->*stage_handlers[k]->lower)(k);
     }
   }
 
@@ -3654,10 +3688,7 @@ struct Exec : ExecBase {
     phase.emplace("npu_chain.bwd_buffers_weights");
     scratch = acquire_npu_out(kScratchBytes);
     for (size_t k = 0; k < n_st; ++k) {
-      const bool ok = S[k].input_plan.upsample_stage() ? host_up(k)
-                      : S[k].input_plan.transposed() ? host_dxt(k)
-                      : S[k].kind != BackwardStage::Bn ? host_stage(k)
-                           : host_bn(k);
+      const bool ok = (this->*stage_handlers[k]->host)(k);
       if (!ok) return false;
     }
 
@@ -3707,8 +3738,7 @@ struct Exec : ExecBase {
       if (!bind_dxt(k)) return false;
     }
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].input_plan.upsample_stage()) continue;  // above
-      if (!bind_stage(k)) return false;
+      if (!(this->*stage_handlers[k]->bind)(k)) return false;
     }
     return true;
   }
@@ -3782,6 +3812,23 @@ struct Exec : ExecBase {
   }
 
 };
+// Source prerequisites remain explicit recipes. These handlers own normal
+// stage phases, not separate forward/backward program-selection policy.
+const std::map<std::string, Handler>& handlers() {
+  static const std::map<std::string, Handler> registered{
+    {"window.epilogue", {"epi", true, &Exec::declare_window_output, &Exec::prepare_epi_mask, &Exec::prepare_epi_rows,
+                         &Exec::lower_window, &Exec::host_window, &Exec::bind_stage}},
+    {"window.backward_coef", {"bnb", false, &Exec::declare_sum_output, &Exec::no_stage_data, &Exec::no_stage_data,
+                              &Exec::lower_bn, &Exec::host_bn, &Exec::bind_bn}},
+    {"window.gradient_sum", {"sum", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
+                             &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage}},
+    {"window.dx", {"dx", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
+                   &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage}},
+    {"window.upsample", {"up", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
+                         &Exec::lower_upsample, &Exec::host_up, &Exec::no_stage_data}},
+  };
+  return registered;
+}
 }  // namespace backward_exec
 
 std::unique_ptr<backward_exec::Exec> prepare_backward_chain(
@@ -3841,6 +3888,8 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
     BackwardStage bs;
     bs.kind = st.kind == Kind::Epi ? BackwardStage::Epi : st.kind == Kind::BnB ? BackwardStage::Bn
             : st.kind == Kind::Dx ? BackwardStage::Dx : st.kind == Kind::Up ? BackwardStage::Up : BackwardStage::Sum;
+    const auto& id = catalogue().stage_handlers.at("bwd").at(kKindNames[int(st.kind)]);
+    bs.handler = id;
     bs.gradient_inputs = gradient_source::localize(st.gradient_inputs, [&](int stage) { return local_index(sub, stage); });
     bs.mask = st.mask;
     TORCH_CHECK(bs.kind != BackwardStage::Epi || bs.mask, "backward epilogue has no planned mask");

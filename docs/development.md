@@ -578,8 +578,8 @@ callback allocations or Python objects.
 
 Forward handlers now also own primary declarations, allocation, normal source
 preparation and normal buffer bindings. Prerequisite preparation/binding,
-backward variants, the Kind/Grad controllers and optimizer scheduling still
-need to move to the common stage protocol. This is not a unified executor. Whole-step program
+remaining prerequisite controllers, legacy matching policies and optimizer
+scheduling still need to move to the common stage protocol. This is not a unified executor. Whole-step program
 selection remains inactive. No numerical kernel or stream-cache source changes.
 
 The handler gate checks captured-plan equivalence, registry validation, full
@@ -1171,6 +1171,30 @@ coefficient destinations. Prerequisite preparation/binding, coefficient
 consumer slots, geometry predicates and backward variants still need migration.
 These handlers are a migrated family, not completion of B2/B3 or active
 whole-step selection.
+
+### Catalogue-selected backward phase handlers
+
+`stage_handlers.bwd` names native handlers for epilogue windows, backward
+coefficients, gradient sums, plain dX and upsample reduction. Each handler owns
+primary output declaration, mask/saved-row preparation, normal stream lowering,
+host objects and normal bindings. A registered capability states whether its
+window carries an epilogue. The backward executor no longer switches on its
+legacy stage kind for these phases.
+
+The native loader validates both forward and backward handler maps before
+publishing the catalogue. Missing, unknown, wrong-kind and foreign-family
+handlers reject. Python validation requires complete kind coverage and nonempty
+names for both maps. Logical backward records keep catalogue IDs. Their runtime
+owner resolves them once into a stable pointer table, not callback allocations.
+The pure header does not name the executor's anonymous-namespace types. This
+catalogue module is not a compiler input.
+
+Prerequisite recipes still determine their ordered phase/pool/split pre-runs.
+Handlers preserve the previous declaration, allocation, stream and binding
+order. Publication continues to consume the pure result plan. Separate
+forward/backward owners, remaining forward geometry/binding adapters, complete
+metadata-only source/auxiliary layouts and whole-step scheduling/selection still
+need migration. These are handler families, not the final unified executor.
 
 ### Prepared row-value slots
 
