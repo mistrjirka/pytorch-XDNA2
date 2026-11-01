@@ -1,0 +1,95 @@
+"""Selected backward inputs retain read identities and prerequisite roles."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+class BackwardStageTest(unittest.TestCase):
+    def test_input_recipes_without_runtime_rows(self):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        source = r'''
+#include "backward_stage.h"
+#include <cassert>
+using namespace backward_inputs;
+using B = BackwardStage;
+int main() {
+  std::vector<B> stages(3);
+  stages[0].kind = B::Sum;
+  stages[1].kind = B::Epi;
+  auto& stage = stages[2];
+  stage.kind = B::Epi;
+  stage.grad = B::FromDx;
+  stage.dz = 0;
+  stage.extras = {gradient_source::finished(8, 1, 1, 128)};
+  auto planned = plan_backward_inputs(stages, 2);
+  auto& inputs = std::get<Window>(planned.recipe);
+  assert(inputs.size() == 2 && planned.tensors.empty());
+  assert(std::get<Dense>(inputs[0]).stage == 0 && std::get<Dense>(inputs[0]).prologue);
+  const auto& extra = std::get<Identity>(inputs[1]);
+  assert(std::get<StageRows>(extra.source).stage == 1 && std::get<StageRows>(extra.source).channel == 128);
+  assert(extra.width_stage == 1 && !extra.prologue);
+
+  stage.grad = B::FromSkip;
+  stage.skip = 1;
+  stage.extras.clear();
+  planned = plan_backward_inputs(stages, 2);
+  assert(!std::get<Dense>(std::get<Window>(planned.recipe)[0]).prologue);
+  const auto& skip = std::get<Identity>(std::get<Window>(planned.recipe)[1]);
+  assert(std::get<StageRows>(skip.source).stage == 1 && skip.width_stage == 2);
+
+  stage.grad = B::FromOutside;
+  stage.gradient.root = gradient_source::Read{14, 1};
+  stage.extras = {gradient_source::finished(15, 0), gradient_source::finished(16, 1)};
+  planned = plan_backward_inputs(stages, 2);
+  assert(planned.gradient == 0 && planned.tensors.size() == 3);
+  assert(planned.tensors[0].reader == 14 && planned.tensors[0].operand == 1);
+  assert(planned.tensors[1].reader == 15 && planned.tensors[2].operand == 1);
+  assert(std::get<Tensor>(std::get<Identity>(std::get<Window>(planned.recipe)[2]).source).value == 2);
+  stage.padd = 20;
+  planned = plan_backward_inputs(stages, 2);
+  assert(planned.tensors[0].reader == 20 && planned.tensors[0].operand == 0);
+
+  stage.extras.clear();
+  stage.grad = B::FromDx2;
+  planned = plan_backward_inputs(stages, 2);
+  assert(planned.tensors.empty() && !planned.gradient);
+  assert(std::holds_alternative<Merged>(std::get<Identity>(std::get<Window>(planned.recipe)[0]).source));
+  assert(std::get<Identity>(std::get<Window>(planned.recipe)[0]).prologue);
+  stage.grad = B::FromUp;
+  planned = plan_backward_inputs(stages, 2);
+  assert(std::holds_alternative<UpsampleSplit>(std::get<Identity>(std::get<Window>(planned.recipe)[0]).source));
+  stage.grad = B::FromSlice;
+  stage.c0 = 128;
+  planned = plan_backward_inputs(stages, 2);
+  const auto& slice = std::get<Identity>(std::get<Window>(planned.recipe)[0]);
+  assert(slice.width_stage == 0 && std::get<StageRows>(slice.source).channel == 128);
+  stage.grad = B::FromDxT;
+  assert(std::holds_alternative<TransposedSplit>(plan_backward_inputs(stages, 2).recipe));
+  stage.kind = B::Bn;
+  assert(std::get<Window>(plan_backward_inputs(stages, 2).recipe).empty());
+  stage.kind = B::Epi;
+  stage.grad = B::FromOutside;
+  stage.extras_only = true;
+  stage.extras = {gradient_source::finished(25, 1)};
+  planned = plan_backward_inputs(stages, 2);
+  assert(!planned.gradient && planned.tensors.size() == 1 && planned.tensors[0].reader == 25);
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / "inputs.cpp", Path(folder) / "inputs"
+            cpp.write_text(source)
+            root = Path(__file__).resolve().parents[1]
+            built = subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(root / "xdna_train/_native"),
+                                    str(cpp), "-o", str(binary)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

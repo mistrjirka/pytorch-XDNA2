@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 #include <stdexcept>
@@ -12,6 +13,7 @@ namespace gradient_source {
 // Reader/operand identifies the original tensor, including slices and the
 // inputs of prerequisite computations. Keep graph order for execution, while
 // catalogue form matching uses a separately sorted key.
+struct Read { int reader, operand; };
 struct Term {
   std::string kind;
   int reader, operand;
@@ -19,6 +21,8 @@ struct Term {
 struct Sum {
   std::vector<Term> terms;
   std::vector<int> adds;
+  // A fallback can read the finished sum instead of executing its leaves.
+  std::optional<Read> root;
 };
 inline std::string form_key(const std::vector<Term>& terms) {
   std::vector<std::string> kinds;

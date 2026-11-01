@@ -2387,34 +2387,6 @@ bool run_forward_chain(std::unique_ptr<forward_exec::Exec>& prepared) {
 // backward nodes still run per op for their dW; their dX and the skip adds'
 // sums, which nothing in the chain reads, become lazy results computed only
 // if something else reads them (run_lazy_result).
-// TODO: ReLU (threshold_backward reads the activation's result).
-struct BackwardStage {
-  // Dx, Up: step_plan::Kind::Dx / Up (node: the conv / upsample backward;
-  // conv: that conv backward).
-  enum Kind { Epi, Bn, Sum, Dx, Up } kind = Epi;
-  // FromEpi (step_plan::Grad::FromEpi): node is its BatchNorm backward, skip
-  // the Epi stage whose gradient it sums against that BatchNorm's input.
-  enum Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi, FromPool, FromUp, FromSlice, FromDxT } grad = FromOutside;
-  size_t node = 0;           // the activation / BatchNorm backward node, the Sum's add node
-  size_t conv = 0;           // FromDx, FromSkip, FromDx2: the conv backward node; FromPool: the pool backward
-  int padd = -1;             // FromPool, FromDx2, FromOutside: the add of its gradient and an outside one
-  std::vector<gradient_source::Finished> extras;  // retained finished gradient terms
-  std::vector<size_t> sum_adds;                // every add of its gradient's sum (lazy results)
-  bool extras_only = false;                    // FromOutside: no gradient of its own, only the extras
-  int conv2 = -1;            // FromDx2: the 1x1 stride-2 conv backward added to it (add: that add)
-  int up = -1;               // FromUp: the upsample backward
-  int64_t c0 = 0;            // FromDx, FromUp, FromSlice: the first dX channel its gradient reads (step_plan::Stage::c0)
-  bool dx_rows = false;      // FromUp, Up: its dX a Dx stage's rows (the conv's result)
-  size_t add = 0;            // FromSkip: the add node
-  int dz = -1, skip = -1;    // Epi, Sum: the Bn stage of the conv's dY, the skip's Epi stage
-  int src = -1;              // Bn: the Epi stage of its gradient
-  int consumer = -1;         // Epi: the Bn stage reading its result
-};
-struct BackwardChain {
-  std::vector<BackwardStage> stages;
-  std::string program;
-};
-
 // Runs backward chain c as one submission on the backward program, and gives
 // its activation backward nodes (NPU rows with the epilogue's channel sums)
 // and BatchNorm backward nodes (dz rows, dgamma, dbeta) their results.  The
@@ -2481,7 +2453,7 @@ struct Exec : ExecBase {
   Grid g = Grid(0, 0, 0), gh = Grid(0, 0, 0), gf = Grid(0, 0, 0);
   std::vector<std::shared_ptr<XdnaConvRows>> mask = per_stage<std::shared_ptr<XdnaConvRows>>(), dot = per_stage<std::shared_ptr<XdnaConvRows>>();
   std::vector<XdnaLazySegment> epi = per_stage<XdnaLazySegment>();
-  std::vector<std::shared_ptr<XdnaConvRows>> outside_rows = per_stage<std::shared_ptr<XdnaConvRows>>();
+  std::vector<std::vector<std::shared_ptr<XdnaConvRows>>> tensor_rows = per_stage<std::vector<std::shared_ptr<XdnaConvRows>>>();
   std::vector<std::vector<size_t>> sk = per_stage<std::vector<size_t>>();
   std::vector<bool> pro = per_stage<bool>(false);
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
@@ -2501,8 +2473,6 @@ struct Exec : ExecBase {
   std::vector<int64_t> dxt_rs = per_stage<int64_t>(0);
   std::vector<bool> pool3 = per_stage<bool>(false);
   std::vector<std::optional<Rows>> pidx_rows = per_stage<std::optional<Rows>>();
-  // Per stage the rows of the outside gradients added to its own (extras).
-  std::vector<std::vector<std::shared_ptr<XdnaConvRows>>> extra = per_stage<std::vector<std::shared_ptr<XdnaConvRows>>>();
   std::vector<std::vector<size_t>> up_pre = per_stage<std::vector<size_t>>();
   std::vector<std::vector<std::shared_ptr<Conv3x3wPacked>>> sums = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(), bbuf = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(), param = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> pool_sums = per_stage<std::shared_ptr<Conv3x3wPacked>>();
@@ -2512,7 +2482,9 @@ struct Exec : ExecBase {
 
   Exec(const BackwardChain& chain, const std::vector<std::shared_ptr<DeferredNode>>& o,
      std::unordered_map<size_t, LazyResult>& l, R* runtime)
-    : ExecBase(o, runtime, chain.stages.size(), "backward chain"), c(chain), lazy(l) {}
+    : ExecBase(o, runtime, chain.stages.size(), "backward chain"), c(chain), lazy(l) {
+      for (size_t k = 0; k < n_st; ++k) tensor_rows[k].resize(S[k].input_plan.tensors.size());
+    }
 
   bool run() {
   if (!prepare()) return false;
@@ -2566,36 +2538,6 @@ struct Exec : ExecBase {
   }
   // Its row stride as a stage reads it (rows_block).
   static int64_t rows_rs(const XdnaConvRows& r, int64_t c) { return r.row_stride >= c ? r.row_stride : int64_t(128); }
-  // A dX stage's input chunks: a = dY chunks (dense, its weights, from the
-  // dz stage's blocks), the block's c-channel skip / outside gradient chunks
-  // (1-tap identity class).  A dY from a Sum stage (a dX stream itself) holds
-  // the border outputs in its padding rows, where the taps must read zeros:
-  // an identity prologue zeroes them (a BatchNorm backward's sum stream
-  // zeroes its own).
-  // A stage whose conv reads the dz stage's blocks as dense dY chunks.
-  // Its conv's own identity source, besides the finished added terms.
-  bool own_idn(size_t k) {
-    return S[k].kind == BackwardStage::Sum ||
-           (S[k].kind == BackwardStage::Epi && S[k].grad != BackwardStage::FromDx && !S[k].extras_only);
-  }
-  // Its identity chunks need the identity prologue: rows a stream wrote whose
-  // padding rows hold border outputs (a merge's, a split's, a dX's or a sum
-  // stage's rows; the taps must read zeros there).
-  bool idn_prologue(size_t k) {
-    if (S[k].kind != BackwardStage::Epi) return false;
-    if (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool || S[k].grad == BackwardStage::FromUp ||
-        S[k].grad == BackwardStage::FromSlice) {
-      return true;
-    }
-    for (const auto& term : S[k].extras)
-      if (const auto* rows = std::get_if<gradient_source::StageRows>(&term.source);
-          rows && S[size_t(rows->stage)].kind != BackwardStage::Epi) return true;  // Dx, Up or Sum rows
-    return false;
-  }
-  bool dense_of(size_t k) {
-    return S[k].kind == BackwardStage::Sum || S[k].kind == BackwardStage::Dx ||
-           (S[k].kind == BackwardStage::Epi && (S[k].grad == BackwardStage::FromDx || S[k].grad == BackwardStage::FromSkip));
-  }
   window_inputs::Source tensor_source(std::shared_ptr<XdnaConvRows>& slot) {
     const size_t value = tensor_values.size();
     tensor_values.push_back(window_inputs::value_slot(slot));
@@ -2607,52 +2549,40 @@ struct Exec : ExecBase {
     buffer_values.push_back({window_inputs::value_slot(slot), block_channels});
     return window_inputs::BufferRows{value};
   }
-  window_inputs::Source identity_source(size_t k) {
-    using window_inputs::StageRows;
-    if (S[k].grad == BackwardStage::FromSlice) return StageRows{size_t(S[k].dz), S[k].c0 / 128, true};
-    if (S[k].kind == BackwardStage::Sum || S[k].grad == BackwardStage::FromSkip || S[k].grad == BackwardStage::FromEpi)
-      return StageRows{size_t(S[k].skip), 0, true};
-    if (S[k].grad == BackwardStage::FromOutside) return tensor_source(outside_rows[k]);
-    if (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool)
-      return buffer_source(merged[k], cw[k]);
-    if (S[k].grad == BackwardStage::FromUp) return buffer_source(up_rows[k]);
-    TORCH_CHECK(false, "backward stage has no identity input source");
-  }
-  // TODO(B2/B3): this adapter preserves legacy compositions while stream,
-  // weight and binding phases consume one input list. Remaining dense and
-  // prerequisite planner terms must replace this composition adapter.
   void lower_inputs() {
     using namespace window_inputs;
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind == BackwardStage::Bn || S[k].kind == BackwardStage::Up) continue;
-      if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT) {
+      const auto& recipe = S[k].input_plan.recipe;
+      if (std::holds_alternative<backward_inputs::TransposedSplit>(recipe)) {
         prerequisite_input[k] = buffer_source(dxt_rows[k]);
         continue;
       }
       const int64_t c = cw[k], cb = Grid::bw(c);
-      auto& list = inputs[k];
-      if (dense_of(k))
-        for (int64_t i = 0; i < Grid::blocks(cdy[k]); ++i)
-          list.push_back({StageRows{size_t(S[k].dz), i, false}, Grid::bw(cdy[k]) / 64,
-                          Grid::bw(cdy[k]), Weights::Dense, pro[k]});
-      const bool identity_prologue = idn_prologue(k);
-      if (own_idn(k)) {
-        const int64_t rs = S[k].grad == BackwardStage::FromDx2 ? cb
-                         : S[k].grad == BackwardStage::FromSlice ? Grid::bw(cw[size_t(S[k].dz)])
-                         : S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromOutside
-                             ? rows_rs(*outside_rows[k], c) : cb;
-        const int64_t phases = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromUp ? 4 : 1;
-        list.push_back({identity_source(k), phases * cb / 64, phases * rs, Weights::Identity, identity_prologue});
-      }
-      size_t outside = 0;
-      for (const auto& term : S[k].extras) {
-        if (const auto* rows = std::get_if<gradient_source::StageRows>(&term.source)) {
-          list.push_back({StageRows{size_t(rows->stage), rows->channel / 128, true}, cb / 64,
-                          Grid::bw(cw[size_t(rows->stage)]), Weights::Identity, identity_prologue});
-        } else {
-          const auto rs = rows_rs(*extra[k][outside], c);
-          list.push_back({tensor_source(extra[k][outside++]), cb / 64, rs, Weights::Identity, identity_prologue});
+      for (const auto& input : std::get<backward_inputs::Window>(recipe)) {
+        if (const auto* dense = std::get_if<backward_inputs::Dense>(&input)) {
+          for (int64_t block = 0; block < Grid::blocks(cdy[k]); ++block)
+            inputs[k].push_back({StageRows{dense->stage, block, false}, Grid::bw(cdy[k]) / 64,
+                                 Grid::bw(cdy[k]), Weights::Dense, dense->prologue});
+          continue;
         }
+        const auto& identity = std::get<backward_inputs::Identity>(input);
+        std::optional<Source> source;
+        int64_t stride = cb, phases = 1;
+        if (const auto* rows = std::get_if<backward_inputs::StageRows>(&identity.source)) {
+          source = StageRows{rows->stage, rows->channel / 128, true};
+          stride = Grid::bw(cw[identity.width_stage]);
+        } else if (const auto* tensor = std::get_if<backward_inputs::Tensor>(&identity.source)) {
+          auto& slot = tensor_rows[k].at(tensor->value);
+          TORCH_CHECK(slot, "backward tensor input is not prepared");
+          source = tensor_source(slot);
+          stride = rows_rs(*slot, c);
+        } else if (std::holds_alternative<backward_inputs::Merged>(identity.source)) {
+          source = buffer_source(merged[k], c);
+        } else {
+          source = buffer_source(up_rows[k]);
+          phases = 4;
+        }
+        inputs[k].push_back({*source, phases * cb / 64, phases * stride, Weights::Identity, identity.prologue});
       }
     }
   }
@@ -2725,11 +2655,13 @@ struct Exec : ExecBase {
   // phases below, which dispatch on the variant.
   // --- epi ---
   bool prepare_extra(size_t k) {
-    for (const auto& term : S[k].extras) {
-      if (std::holds_alternative<gradient_source::StageRows>(term.source)) continue;
-      const at::Tensor* ot = tensor_arg(*order[size_t(term.reader)], size_t(term.operand));
-      if (!ot) return skip("a gradient add without an outside operand");
-      extra[k].push_back(grad_rows(*ot, cw[k]));
+    const auto& plan = S[k].input_plan;
+    for (size_t value = 0; value < plan.tensors.size(); ++value) {
+      if (plan.gradient && value == *plan.gradient) continue;
+      const auto read = plan.tensors[value];
+      const at::Tensor* tensor = tensor_arg(*order[size_t(read.reader)], size_t(read.operand));
+      if (!tensor) return skip("a gradient add without an outside operand");
+      tensor_rows[k][value] = grad_rows(*tensor, cw[k]);
     }
     return true;
   }
@@ -2789,9 +2721,12 @@ struct Exec : ExecBase {
 
   // --- outside ---
   bool prepare_outside(size_t k) {
-    const auto* gt = S[k].padd >= 0 ? tensor_arg(*order[size_t(S[k].padd)], 0) : tensor_arg(node(k), 0);
+    const auto& plan = S[k].input_plan;
+    TORCH_CHECK(plan.gradient, "backward stage has no planned gradient read");
+    const auto read = plan.tensors.at(*plan.gradient);
+    const auto* gt = tensor_arg(*order[size_t(read.reader)], size_t(read.operand));
     if (!gt) return skip("an outside gradient the stages cannot read");
-    outside_rows[k] = grad_rows(*gt, cw[k]);
+    tensor_rows[k][*plan.gradient] = grad_rows(*gt, cw[k]);
     return true;
   }
 
@@ -3417,8 +3352,9 @@ struct Exec : ExecBase {
     // Per (stage, block) its streams' first index; a Bn block has two (coef
     // bwd, sum).
     for (size_t k = 0; k < n_st; ++k)
-      pro[k] = ((S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx) || S[k].kind == BackwardStage::Dx) &&
-               S[size_t(S[k].dz)].kind == BackwardStage::Sum;
+      if (const auto* recipe = std::get_if<backward_inputs::Window>(&S[k].input_plan.recipe))
+        for (const auto& input : *recipe)
+          if (const auto* dense = std::get_if<backward_inputs::Dense>(&input)) pro[k] = dense->prologue;
     for (size_t k = 0; k < n_st; ++k)
       out[k] = S[k].kind == BackwardStage::Bn ? g.out(g.gs * kSumGroupRows, cw[k])
                                               : g.out(g.conv_groups(cw[k]) * R::kGroupOutRows, cw[k]);
@@ -3848,6 +3784,7 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
             : st.grad == Grad::FromUp ? BackwardStage::FromUp : st.grad == Grad::FromSlice ? BackwardStage::FromSlice
             : st.grad == Grad::FromEpi ? BackwardStage::FromEpi : st.grad == Grad::FromDxT ? BackwardStage::FromDxT
                                        : BackwardStage::FromOutside;
+    bs.gradient = st.gradient;
     bs.conv2 = st.conv2;
     if (st.add >= 0 && (st.grad == Grad::FromPool || st.grad == Grad::FromOutside || (st.grad == Grad::FromDx2 && st.conv2 < 0))) {
       bs.padd = st.add;
@@ -3870,6 +3807,7 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
     bs.consumer = local_index(sub, st.consumer);
     c.stages.push_back(bs);
   }
+  for (size_t k = 0; k < c.stages.size(); ++k) c.stages[k].input_plan = plan_backward_inputs(c.stages, k);
   return c;
 }
 // "kind#seq ..." (lazy_chain_dry_run).

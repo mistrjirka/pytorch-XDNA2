@@ -895,6 +895,27 @@ full recipes. The legacy forward adapter builds these value declarations until
 all prepare/bind phases join the catalogue handler protocol. This is not yet
 complete whole-step source lowering or active program selection.
 
+### Selected backward input recipes
+
+`backward_stage.h` holds the submission-local backward stage model and its
+pure input-plan adapter. Each selected composition declares dense stage reads,
+identity reads from stage rows or named tensor slots, merge/upsample prerequisite
+results, or the separate transposed split controller. Tensor reads retain the
+original reader/operand. A decomposed gradient also retains its root read,
+because a fallback can consume the finished sum rather than execute its leaves.
+
+The executor allocates stable row-value slots from these declarations before
+preparation. Primary gradients and finished terms fill their named slots at the
+existing materialization points. Input lowering consumes the recipe, not
+`Grad` predicates. Dense-before-identity order, read widths, phase multipliers
+and padding-prologue policy remain explicit and unchanged.
+
+This removes composition reconstruction from stream/weight/binding input
+lowering. It does not retire the legacy adapter or its remaining prerequisite
+controllers. The retained dense/prerequisite terms must replace that adapter,
+and backward geometry/source preparation is still effectful. B4 parameter
+state/hazards and active B5 execution remain unfinished.
+
 ### Prepared row-value slots
 
 Tensor and prerequisite inputs both refer to stable producer-owned slots through

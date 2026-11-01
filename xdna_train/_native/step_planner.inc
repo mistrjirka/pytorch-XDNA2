@@ -856,6 +856,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       };
   auto gradient_sum = [&](int r, int operand, const Tensor* t) {
     gradient_source::Sum sum;
+    sum.root = gradient_source::Read{r, operand};
     decompose(r, operand, t, sum);
     return sum;
   };
