@@ -15,11 +15,9 @@ struct StageRows {
   int64_t block;
   bool follows_output_block;
 };
-struct OutsideRows { size_t index; };
-// TODO(B2/B3): replace this migration reference with the prerequisite stage's
-// explicit result when retained planner terms replace the Grad adapter.
-struct OwnRows {};
-using Source = std::variant<StageRows, OutsideRows, OwnRows>;
+struct TensorRows { size_t value; };
+struct BufferRows { size_t value; };
+using Source = std::variant<StageRows, TensorRows, BufferRows>;
 enum class Weights { Dense, Identity };
 struct Input {
   Source source;

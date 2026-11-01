@@ -713,7 +713,27 @@ U-Net fallback and intermittent StyleNet issue remain open.
 
 This migrates finished terms only. Dense dX and prerequisite-producing terms
 still use the documented Grad adapter. Their retained term representation,
-`OwnRows` removal, generic handlers and the single B4 schedule remain open.
+generic handlers and the single B4 schedule remain open.
+
+### Explicit row-value bindings
+
+Experimental WIP only: full regression passes, but the uninstrumented strict
+StyleNet loss comparison fails. A frozen old binary passes while the new one
+drifts. All lowered streams, bindings and actual row views match the previous
+resolver. Instrumentation masks or fails to reproduce the loss issue, so it is
+not a fix. This increment is not merged into the verified work branch.
+
+Backward inputs name producer-stage rows, retained tensor rows or a
+prerequisite-buffer value. There is no implicit `OwnRows` reference or
+Grad-dependent lookup while binding. A merged buffer carries its block width,
+while a split buffer can expose one contiguous multi-phase view. Prerequisite
+values resolve after their handlers allocate them, before dispatch.
+
+The value table refers to fixed per-stage buffer slots owned by the current
+executor. It does not borrow an allocation that can disappear before completion.
+Tensor-row values retain their owners. The four-class transposed-dX handler uses
+an explicit buffer value too, but its control/weights are not generalized here.
+The composition adapter still needs replacement by remaining planner terms.
 
 ### Shared backward window inputs
 
@@ -736,7 +756,7 @@ The known U-Net wide three-source fallback remains unchanged. This passing
 StyleNet run does not resolve its previously reproduced intermittent drift.
 
 TODO(B2/B3): the list still comes from a temporary Grad adapter. Retained planner
-term records must replace that adapter and its `OwnRows` reference. BatchNorm's
+term records must replace that adapter. BatchNorm's
 coefficient/sum pair, Up pre-runs and the four-class transposed-dX controller
 remain migration handlers. This is not the complete generic executor. Forward pre-run lowering and loading are separate, but whole-step graph
 lowering and B4's single schedule, general engine coverage and compatibility
