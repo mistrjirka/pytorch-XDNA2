@@ -979,6 +979,22 @@ selection and metadata-only full-source lowering remain B5 work. This handoff
 makes parameter selection plan-owned without moving existing mutation points
 or claiming the optimizer schedule is complete.
 
+### dW shape and pass-description boundary
+
+The dW runtime now separates three steps: static `geometry` validates tensor
+metadata and describes its effective grid/channel passes, `prepare_row_inputs`
+resolves currently published input/gradient rows, and static `describe_passes`
+creates exact stream keys/arguments from the declared strides. The old `plan`
+entry point is only the execution shell over those steps.
+
+Geometry and pass rendering require no runtime instance, registered deferred
+job or optimizer state. Source preparation can still run pending values and is
+explicitly not a metadata query. The whole-step lowerer must provide declared
+producer layouts instead of calling that preparation step before producers
+run. Transformed 1x1/KxK/4x4/transposed dW still needs its effective-operand
+recipes. This separation preserves all existing shapes, pass order and keys,
+not a new coverage or program-selection claim.
+
 ### Prepared row-value slots
 
 Tensor and prerequisite inputs both refer to stable producer-owned slots through

@@ -4470,7 +4470,7 @@ struct XdnaConv3x3wDwRuntime {
 
   static int64_t ceil_div(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
-  std::optional<Conv3x3wDwPlan> plan(
+  static std::optional<Conv3x3wDwPlan> geometry(
       const at::Tensor& input,
       const at::Tensor& grad_output,
       const at::Tensor& weight,
@@ -4479,7 +4479,7 @@ struct XdnaConv3x3wDwRuntime {
       c10::SymIntArrayRef dilation,
       bool transposed,
       c10::SymIntArrayRef output_padding,
-      const c10::SymInt& groups) const {
+      const c10::SymInt& groups) {
     if (input.scalar_type() != at::ScalarType::BFloat16 ||
         grad_output.scalar_type() != at::ScalarType::BFloat16 ||
         weight.scalar_type() != at::ScalarType::BFloat16 ||
@@ -4524,6 +4524,12 @@ struct XdnaConv3x3wDwRuntime {
     const std::string base = "g" + std::to_string(p.groups) + "_w" + std::to_string(p.wp) +
         "_c" + std::to_string(p.chunks) + "_d" + std::to_string(p.cochunks);
     p.buf_key = base;
+    return p;
+  }
+
+  // Actual published rows can run pending materialization. This is execution
+  // preparation, never a shape/layout query during whole-step lowering.
+  static void prepare_row_inputs(Conv3x3wDwPlan& p, const at::Tensor& input, const at::Tensor& grad_output) {
     // Stage 6: operands still in directly readable rows are read there (the
     // forward or dX conv read them the same way and packed nothing).  Only
     // rows on this plan's grid: a wide-grid forward (W 128: one strip of 130)
@@ -4539,6 +4545,11 @@ struct XdnaConv3x3wDwRuntime {
       p.x_rs = m->rows->row_stride;  // P1: the forward's materialized rows
     }
     if (auto r = conv_direct_input(grad_output); r && on_grid(*r)) p.d_rs = r->row_stride;
+  }
+
+  static void describe_passes(Conv3x3wDwPlan& p) {
+    const auto& base = p.buf_key;
+    p.passes.clear();
     const std::string direct_key = (p.x_rs ? "_xr" + std::to_string(p.x_rs) : "") +
         (p.d_rs ? "_dr" + std::to_string(p.d_rs) : "");
     const std::string direct_args = (p.x_rs ? " --x-rs " + std::to_string(p.x_rs) : "") +
@@ -4556,6 +4567,22 @@ struct XdnaConv3x3wDwRuntime {
                 " --co-pass " + std::to_string(co) + direct_args + (p.stride2 ? " --s2 1" : ""));
       }
     }
+  }
+
+  std::optional<Conv3x3wDwPlan> plan(
+      const at::Tensor& input,
+      const at::Tensor& grad_output,
+      const at::Tensor& weight,
+      c10::SymIntArrayRef stride,
+      c10::SymIntArrayRef padding,
+      c10::SymIntArrayRef dilation,
+      bool transposed,
+      c10::SymIntArrayRef output_padding,
+      const c10::SymInt& groups) const {
+    auto p = geometry(input, grad_output, weight, stride, padding, dilation, transposed, output_padding, groups);
+    if (!p) return std::nullopt;
+    prepare_row_inputs(*p, input, grad_output);
+    describe_passes(*p);
     return p;
   }
 
