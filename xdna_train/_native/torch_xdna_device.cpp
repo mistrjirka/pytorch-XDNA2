@@ -744,6 +744,8 @@ const std::vector<adam_layout::ParameterRequest>* planned_optimizer_parameters()
 const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request);
 std::atomic<uint64_t> g_planned_dw_operand_uses{0};
 std::atomic<uint64_t> g_planned_optimizer_state_requests{0};
+std::optional<uint64_t> planned_deferred_producer(const char* engine);
+std::atomic<uint64_t> g_planned_dw_job_origins{0};
 
 // Recorded nodes that touch one storage, guarded by lazy_graph_mutex().
 // Readers run before the next write to it; writers (pending, in record order)
@@ -4373,6 +4375,9 @@ std::unique_ptr<XdnaConv3x3wRuntime>& conv3x3w_runtime_slot() {
 // the gradient's first reader runs it.  No tensors: the operands are
 // snapshotted when backward runs.
 struct Conv3x3wDwJob {
+  // A scalar invocation identity, not a retained node. Clearing completed
+  // operands also clears this origin; missing origin never means no work.
+  std::optional<uint64_t> producer;
   std::shared_ptr<Conv3x3wPacked> x_buf, d_buf;
   std::shared_ptr<XdnaConvRows> x_rows, d_rows;
   std::shared_ptr<Conv3x3wMatRows> x_mat;  // x_rows came from it: wait before reading
@@ -9455,6 +9460,8 @@ convolution_backward_overrideable_xdna(
     // below: a cycle); gw's deleter also waits on it.  d_buf is filled in by the
     // dX run.
     w3_dw_job = std::make_shared<Conv3x3wDwJob>();
+    w3_dw_job->producer = planned_deferred_producer("dw");
+    if (w3_dw_job->producer) g_planned_dw_job_origins.fetch_add(1, std::memory_order_relaxed);
     if (!w3_dw_plan->x_rs) w3_dw_job->x_buf = take_packed(input, w3_dw_plan->chunks);
     cpu_mask[1] = false;
   } else if (overlap_cpu_dw && have_npu_dx && output_mask[1]) {
@@ -9924,6 +9931,7 @@ struct DeferredNode {
   // compatibility path, including execution with the chain planner disabled.
   std::optional<std::vector<adam_layout::ParameterRequest>> optimizer_parameters;
   std::optional<dw_operand_geometry::Choices> transformed_dw;
+  std::optional<std::string> deferred_engine;
   // Output (out=) arguments, held weakly: their storage owns this node
   // (pending writer), so a strong reference would be a cycle, and a write
   // into a storage nobody holds need not run.  The view is rebuilt when it
@@ -9954,6 +9962,12 @@ struct DeferredNode {
   bool done = false;  // ran, or failed (error set)
   std::exception_ptr error;
 };
+
+std::optional<uint64_t> planned_deferred_producer(const char* engine) {
+  if (!g_lazy_running || !g_lazy_running->deferred_engine || *g_lazy_running->deferred_engine != engine)
+    return std::nullopt;
+  return g_lazy_running->seq;
+}
 
 const std::vector<adam_layout::ParameterRequest>* planned_optimizer_parameters() {
   return g_lazy_running && g_lazy_running->optimizer_parameters ? &*g_lazy_running->optimizer_parameters : nullptr;
@@ -10470,6 +10484,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   for (const auto& node : order) {
     node->optimizer_parameters.reset();
     node->transformed_dw.reset();
+    node->deferred_engine.reset();
   }
   g_lg_flushes.fetch_add(1, std::memory_order_relaxed);
   // The step plan's submissions, each run at its start node (its first
@@ -10552,6 +10567,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     const auto& plan = entry.plan;
     if (has_plan) {
       timeline = plan.timeline;
+      for (const auto& producer : plan.deferred_producers) order[size_t(producer.node)]->deferred_engine = producer.engine;
       for (const auto& step : plan.optimizer_steps) order[size_t(step.node)]->optimizer_parameters = step.parameters;
       for (const auto& dw : plan.transformed_dws) order[size_t(dw.node)]->transformed_dw = dw.operands;
     }
@@ -12325,6 +12341,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_boundary_source_snapshots"] = pybind11::int_(g_boundary_source_snapshots.load());
     out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
     out["lazy_graph_optimizer_state_requests"] = pybind11::int_(g_planned_optimizer_state_requests.load());
+    out["lazy_graph_dw_job_origins"] = pybind11::int_(g_planned_dw_job_origins.load());
     out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());
     out["lazy_graph_saved_source_bindings"] = pybind11::int_(g_saved_source_bindings.load());
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());

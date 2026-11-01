@@ -1603,6 +1603,24 @@ The report exposes `timeline`. This is event-order authority, not completion of
 all dW job/optimizer scheduling, source/state mutation hazards or active program
 selection. Those execution details still need their planned dependency handoff.
 
+### Declared deferred producers and job origins
+
+The pure plan retains catalogue-declared deferred producers before jobs exist.
+Batch timing consumes those same records instead of rescanning graph schemas.
+`deferred_producers` exposes their node and engine identities in the report.
+At replay binding, local node indices map to the current invocation's sequence.
+
+Actual dW jobs retain that scalar origin when their current node declares the
+same engine. They keep no node or tensor owner for provenance. Direct/per-op
+work can have no planned origin and still requires execution. Completed job
+operand cleanup clears the origin too. `lazy_graph_dw_job_origins` counts real
+job bindings, not merely declared nodes.
+
+TODO(B4): bind declared producer demands and external gradient prerequisites to
+claim/run/wait, then retire global claim-all and separate optimizer authority.
+Host-output jobs and state-output jobs have different registries today. This
+increment does not change claims or infer missing work from an absent job.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

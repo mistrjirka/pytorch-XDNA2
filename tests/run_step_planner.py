@@ -108,6 +108,8 @@ check("optimizer submission owns its dW batch", plan["batch_starts"] == [], str(
 without_optimizer = [n for n in nodes if not n["op"].startswith("aten::_fused_adam")]
 backward_nodes = [n for n in without_optimizer if n["op"] == "aten::convolution_backward_overrideable."]
 expected_batch = [{"after": backward_nodes[-1]["seq"], "engine": "dw"}]
+check("deferred producer declarations need no runtime jobs", plan["deferred_producers"] ==
+      [{"node": n["seq"], "engine": "dw"} for n in backward_nodes])
 check("backward-only flush: one final producer barrier",
       _C.plan_step_graph(without_optimizer)["batch_starts"] == expected_batch, str(expected_batch))
 backward_timeline = _C.plan_step_graph(without_optimizer)["timeline"]
@@ -141,6 +143,8 @@ try:
     forward_nodes = [n for n in without_optimizer if n["op"] == "aten::convolution_overrideable."]
     check("batch producer selection is catalogue data",
           _C.plan_step_graph(without_optimizer)["batch_starts"] == [{"after": forward_nodes[-1]["seq"], "engine": "dw"}])
+    check("declared producers follow changed catalogue data", _C.plan_step_graph(without_optimizer)["deferred_producers"] ==
+          [{"node": n["seq"], "engine": "dw"} for n in forward_nodes])
     changed["executors"]["fwd"]["consumes_batches"] = ["dw"]
     _C.set_planner_catalogue(changed)
     check("consumers cannot swallow later catalogue producers", _C.plan_step_graph(without_optimizer)["batch_starts"] ==

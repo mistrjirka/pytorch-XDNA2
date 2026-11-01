@@ -251,6 +251,7 @@ struct Submission {
   int start = 0;  // node: the submission runs before it
   std::vector<int> stages;
 };
+struct DeferredProducer { int node; std::string engine; };
 struct BatchStart {
   int after;
   std::string engine;
@@ -271,6 +272,7 @@ struct Plan {
   std::vector<Stage> stages;
   std::vector<Submission> subs;
   std::vector<BatchStart> batch_starts;
+  std::vector<DeferredProducer> deferred_producers;
   std::vector<OptimizerStep> optimizer_steps;
   std::vector<TransformedDw> transformed_dws;
   std::vector<std::string> placement;  // per node
@@ -280,12 +282,18 @@ struct Plan {
 // Batch timing is plan data, not a second schema scan in the executor.
 // A consuming submission owns its batch. Otherwise start after the final
 // producer has registered its work, preserving the last-dX barrier.
-std::vector<BatchStart> plan_batch_starts(const Graph& graph, const std::vector<Submission>& submissions) {
+std::vector<DeferredProducer> plan_deferred_producers(const Graph& graph) {
+  std::vector<DeferredProducer> producers;
+  for (size_t i = 0; i < graph.size(); ++i)
+    if (const auto* lowering = catalogue().find(graph[i].op); lowering && !lowering->deferred_batch.empty())
+      producers.push_back({int(i), lowering->deferred_batch});
+  return producers;
+}
+std::vector<BatchStart> plan_batch_starts(const std::vector<DeferredProducer>& producers,
+                                        const std::vector<Submission>& submissions) {
   const auto& cat = catalogue();
   std::map<std::string, int> last;
-  for (size_t i = 0; i < graph.size(); ++i)
-    if (const auto* lowering = cat.find(graph[i].op); lowering && !lowering->deferred_batch.empty())
-      last[lowering->deferred_batch] = int(i);
+  for (const auto& producer : producers) last[producer.engine] = producer.node;
   for (const auto& submission : submissions) {
     if (submission.stages.empty()) continue;
     const auto consumed = cat.consumed_batches.find(submission.executor);
@@ -1550,7 +1558,8 @@ Plan plan_step(const Graph& g) {
   for (;;) {
     Plan p = plan_pass(g, banned, dataflow);
     if (p.dropped.empty()) {
-      p.batch_starts = plan_batch_starts(g, p.subs);
+      p.deferred_producers = plan_deferred_producers(g);
+      p.batch_starts = plan_batch_starts(p.deferred_producers, p.subs);
       std::vector<size_t> before;
       for (const auto& sub : p.subs)
         if (!sub.stages.empty() && catalogue().stage_handlers.count(sub.executor)) before.push_back(size_t(sub.start));
@@ -2008,6 +2017,14 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     timeline.append(action);
   }
   out["timeline"] = timeline;
+  py::list deferred_producers;
+  for (const auto& producer : p.deferred_producers) {
+    py::dict value;
+    value["node"] = g[size_t(producer.node)].seq;
+    value["engine"] = producer.engine;
+    deferred_producers.append(value);
+  }
+  out["deferred_producers"] = deferred_producers;
   out["stages"] = stages;
   return out;
 }
