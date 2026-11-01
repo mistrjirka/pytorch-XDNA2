@@ -114,6 +114,51 @@ inline Window dense(int stage, bool prologue, DxOperands operands) {
   return {{Dense{stage, prologue, operands}}, false};
 }
 
+namespace detail {
+struct ExternalReads {
+  std::vector<Read> reads;
+  void operator()(Read read) {
+    if (read.reader < 0 || read.operand < 0) throw std::invalid_argument("invalid external gradient read");
+    reads.push_back(read);
+  }
+  void operator()(const DxOperands& dx) {
+    validate_dx_operands(dx);
+    (*this)(dx.gradient);
+    (*this)(dx.weight);
+  }
+  void operator()(const Dense& dense) {
+    validate_dx_operands(dense.operands);
+    (*this)(dense.operands.weight);
+  }
+  void operator()(const StageRead&) {}  // Required stage links carry these rows.
+  void operator()(const PhaseDx& phase) {
+    (*this)(phase.primary);
+    if (phase.shortcut) (*this)(*phase.shortcut);
+  }
+  void operator()(const PoolDx& pool) {
+    (*this)(pool.gradient);
+    (*this)(pool.indices);
+  }
+  void operator()(const Merged& merged) { std::visit(*this, merged.prerequisite); }
+  void operator()(const UpsampleSplit& upsample) { std::visit(*this, upsample.source); }
+  void operator()(const Identity& identity) { std::visit(*this, identity.source); }
+  void operator()(const Window& window) {
+    for (const auto& input : window.inputs) std::visit(*this, input);
+  }
+  void operator()(const TransposedSplit& split) { (*this)(split.operands); }
+  void operator()(const Upsample& upsample) { (*this)(upsample.input); }
+};
+}  // namespace detail
+// Shape-only input reads do not consume data. Outside extras still do, even
+// when the primary gradient is a local row view or a finished upsample input.
+inline std::vector<Read> external_reads(const Selected& selected, const std::vector<Finished>& extras) {
+  detail::ExternalReads collect;
+  std::visit(collect, selected);
+  for (const auto& term : extras)
+    if (std::holds_alternative<Outside>(term.source)) collect(Read{term.reader, term.operand});
+  return std::move(collect.reads);
+}
+
 template <class Index>
 Selected localize(Selected selected, Index index) {
   auto stage = [&](int global) {

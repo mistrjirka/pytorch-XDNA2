@@ -617,62 +617,21 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       case Kind::Pool:
         r.push_back({st.node, T(n, 0)});
         break;
-      case Kind::Epi:
-        r.push_back({st.node, T(n, 1)});
-        if (st.grad == Grad::FromEpi || st.grad == Grad::FromSlice) break;
-        if (st.grad == Grad::FromUp && st.dx_rows) {  // the Dx stage's rows, through the upsample backward's input
-          r.push_back({st.up, T(g[size_t(st.up)], 0)});
-          break;
-        }
-        if (st.grad == Grad::FromPool) {
-          const auto& pn = g[size_t(st.conv)];
-          for (size_t a : {0, 7}) r.push_back({st.conv, T(pn, a)});  // dY, indices
-          if (st.add >= 0) {  // the outside gradient added to it
-            const auto& an = g[size_t(st.add)];
-            for (size_t u : {0, 1})
-              if (T(an, u) && !(pn.out.size() && pn.out[0] && T(an, u)->sid == pn.out[0]->sid)) r.push_back({st.add, T(an, u)});
-          }
-          break;
-        }
-        if (st.add >= 0 && (st.grad == Grad::FromOutside || (st.grad == Grad::FromDx2 && st.conv2 < 0))) {
-          // The add's operands, but the stride-2 dX the stage computes.
-          const auto& an = g[size_t(st.add)];
-          const auto* own = st.grad == Grad::FromDx2 && g[size_t(st.conv)].out[0] ? &*g[size_t(st.conv)].out[0] : nullptr;
-          for (size_t u : {0, 1})
-            if (T(an, u) && !(own && T(an, u)->sid == own->sid)) r.push_back({st.add, T(an, u)});
-        }
-        if (st.grad == Grad::FromOutside) {
-          if (st.add < 0 && !st.extras_only) r.push_back({st.node, T(n, 0)});
-        } else {
-          r.push_back({st.conv, T(g[size_t(st.conv)], 2)});
-        }
-        for (int cv : {st.grad == Grad::FromDx2 || st.grad == Grad::FromUp || st.grad == Grad::FromDxT ? st.conv : -1,
-                       st.conv2}) {  // dY, weight: from outside
-          if (cv < 0) continue;
-          r.push_back({cv, T(g[size_t(cv)], 0)});
-          r.push_back({cv, T(g[size_t(cv)], 2)});
-        }
-        for (const auto& term : st.extras)
-          if (std::holds_alternative<gradient_source::Outside>(term.source))
-            r.push_back({term.reader, T(g[size_t(term.reader)], size_t(term.operand))});
+      case Kind::Epi: {
+        const auto read = st.mask->read();
+        r.push_back({read.reader, T(g[size_t(read.reader)], size_t(read.operand))});
         break;
+      }
       case Kind::BnB:
         for (size_t a : {1, 2, 5, 6}) r.push_back({st.node, T(n, a)});
         break;
       case Kind::Sum:
-        r.push_back({st.conv, T(g[size_t(st.conv)], 2)});
-        break;
       case Kind::Dx:
-        r.push_back({st.node, T(n, 2)});
-        break;
       case Kind::Up:
-        if (st.dx_rows) {
-          r.push_back({st.node, T(n, 0)});
-        } else {
-          for (size_t a : {0, 2}) r.push_back({st.conv, T(g[size_t(st.conv)], a)});
-        }
         break;
     }
+    for (const auto& read : gradient_source::external_reads(st.gradient_inputs, st.extras))
+      r.push_back({read.reader, T(g[size_t(read.reader)], size_t(read.operand))});
     return r;
   };
   // Stage s (not yet in p.stages) joins submission k, or opens one.  Links

@@ -1499,6 +1499,21 @@ therefore keeps the already-composed plan instead of rebuilding it. Optimizer
 and dW schedule placeholders retain their existing empty result plans.
 Placement read/hazard and matching/report adapters still need retirement.
 
+### Selected backward read dependencies
+
+Placement reads data operands from the same selected sources as execution:
+linked dense inputs read weights, computed dX prerequisites read gradients and
+weights, pools read gradients and indices, and finished sources keep their exact
+reader/operand. Shape-only inputs do not consume data. Required stage links
+carry internal rows. Masks keep their declared graph read.
+
+Outside extras are included for every source, including local row views and
+finished upsample inputs. The old composition branches could return before
+checking those extras. Stage-only extras remain links, not outside reads.
+Forward and BatchNorm parameter-read rules still use their existing handlers.
+This retires backward `Grad` read reconstruction, not all matching/report or
+complete mutation/state/optimizer scheduling authority.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

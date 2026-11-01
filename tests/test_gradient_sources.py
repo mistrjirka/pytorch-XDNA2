@@ -18,6 +18,29 @@ class GradientSourcesTest(unittest.TestCase):
 #include <array>
 using namespace gradient_source;
 int main() {
+  {
+    auto check_reads = [](const Selected& source, const std::vector<Finished>& extras,
+                          const std::vector<std::pair<int,int>>& expected) {
+      auto reads = external_reads(source, extras);
+      assert(reads.size() == expected.size());
+      for (size_t i = 0; i < reads.size(); ++i)
+        assert(reads[i].reader == expected[i].first && reads[i].operand == expected[i].second);
+    };
+    check_reads(dense(0, false, dx_operands(7)), {finished(13, 1), finished(17, 0, 0)}, {{7,2},{13,1}});
+    check_reads(identity({StageRead{{0,128},true}}), {finished(19,1)}, {{19,1}});
+    check_reads(identity({Read{23,1}}), {}, {{23,1}});
+    check_reads(identity({Merged{PoolDx{{29,0},{29,1},{29,7},3}}}), {finished(31,1)}, {{29,0},{29,7},{31,1}});
+    check_reads(identity({Merged{PhaseDx{dx_operands(37),dx_operands(41),3}}}), {}, {{37,0},{37,2},{41,0},{41,2}});
+    check_reads(identity({UpsampleSplit{Read{43,0}}}), {finished(47,1)}, {{43,0},{47,1}});
+    check_reads(Upsample{UpsampleSplit{dx_operands(53,128)}}, {}, {{53,0},{53,2}});
+    check_reads(TransposedSplit{dx_operands(59)}, {}, {{59,0},{59,2}});
+    check_reads(Window{}, {}, {});
+    bool invalid_read = false;
+    try { external_reads(identity({Read{}}), {}); }
+    catch (const std::invalid_argument&) { invalid_read = true; }
+    assert(invalid_read);
+  }
+
   std::vector<Term> terms{{"stage", 19, 1}, {"dx", 7, 0}, {"dx", 11, 0}, {"outside", 4, 1}};
   assert(form_key(terms) == "dx+dx+outside+stage");
   assert(terms[0].kind == "stage" && terms[0].reader == 19 && terms[0].operand == 1);
