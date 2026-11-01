@@ -132,6 +132,7 @@ struct Catalogue {
   std::map<std::string, std::set<std::string>> consumed_batches;
   std::map<std::string, std::map<std::string, std::string>> stage_handlers;
   value_views::Catalogue value_views;
+  std::map<std::string, std::vector<stage_reads::Rule>> read_rules;
   const std::string& profile(const std::string& executor) const { return profile_of.at(executor); }
   bool by_fragments(const std::string& executor) const { return image_of.at(profile(executor)).empty(); }
   std::unordered_map<std::string, size_t> by_op;
@@ -598,34 +599,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   // What stage s reads from outside its links: (reader node, operand).
   auto outside_reads = [&](const Stage& st) {
     std::vector<gradient_source::Read> r;
-    switch (st.kind) {
-      case Kind::Conv:
-        if (st.src < 0) r.push_back({st.node, 0});
-        r.push_back({st.node, 1});
-        break;
-      case Kind::Bn:
-        for (int a : {1, 2}) r.push_back({st.node, a});
-        break;
-      case Kind::Add:
-        if (st.src < 0) r.push_back({st.node, 0});
-        if (st.src2 < 0) r.push_back({st.node, 1});
-        break;
-      case Kind::Act:
-        break;
-      case Kind::Pool:
-        r.push_back({st.node, 0});
-        break;
-      case Kind::Epi:
-        r.push_back(st.mask->read());
-        break;
-      case Kind::BnB:
-        for (int a : {1, 2, 5, 6}) r.push_back({st.node, a});
-        break;
-      case Kind::Sum:
-      case Kind::Dx:
-      case Kind::Up:
-        break;
-    }
+    for (int argument : stage_reads::external_arguments(catalogue().read_rules.at(kKindNames[int(st.kind)]), {st.src, st.src2}))
+      r.push_back({st.node, argument});
+    if (st.mask) r.push_back(st.mask->read());
     for (const auto& read : gradient_source::external_reads(st.gradient_inputs, st.extras))
       r.push_back(read);
     return r;

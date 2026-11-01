@@ -131,11 +131,23 @@ EXECUTORS = {
 }
 
 # Both normal stage families use registered handlers. Prerequisite recipes
-# and separate runtime owners still need the unified stage protocol.
+# and family-specific state adapters still need the unified stage protocol.
 STAGE_HANDLERS = {"fwd": {"conv": "window.conv", "bn": "window.coef", "act": "window.affine",
                           "add": "window.sum", "pool": "window.max"},
                   "bwd": {"epi": "window.epilogue", "bnb": "window.backward_coef", "sum": "window.gradient_sum",
                           "dx": "window.dx", "up": "window.upsample"}}
+
+# Static data reads; link slots are the current primary/secondary stage links.
+# Selected backward operands and masks declare their reads separately.
+STAGE_READS = {
+    "conv": ({"argument": 0, "link": 0}, {"argument": 1}),
+    "bn": ({"argument": 1}, {"argument": 2}),
+    "act": (),
+    "add": ({"argument": 0, "link": 0}, {"argument": 1, "link": 1}),
+    "pool": ({"argument": 0},),
+    "epi": (), "bnb": tuple({"argument": a} for a in (1, 2, 5, 6)),
+    "sum": (), "dx": (), "up": (),
+}
 
 # Logical value views do not place a new engine or execute a host read.
 VALUE_VIEWS = {
@@ -193,6 +205,25 @@ def catalogue() -> dict:
         if any(not isinstance(handler, str) or not handler for handler in STAGE_HANDLERS[executor].values()):
             raise ValueError("stage handler must be a nonempty name")
 
+    read_kinds = set().union(*handler_kinds.values())
+    if not isinstance(STAGE_READS, dict) or set(STAGE_READS) != read_kinds:
+        raise ValueError("stage reads must cover every handler kind")
+    stage_reads = {}
+    for kind, rules in STAGE_READS.items():
+        if not isinstance(rules, (tuple, list)):
+            raise ValueError("stage reads must be argument rules")
+        arguments = set()
+        for rule in rules:
+            if not isinstance(rule, dict) or set(rule) not in ({"argument"}, {"argument", "link"}):
+                raise ValueError("stage read needs argument and optional link")
+            argument = rule["argument"]
+            if type(argument) is not int or not 0 <= argument <= 2**31 - 1 or argument in arguments:
+                raise ValueError("stage reads need distinct nonnegative integer arguments")
+            if "link" in rule and (type(rule["link"]) is not int or rule["link"] not in (0, 1)):
+                raise ValueError("stage read needs a valid link slot")
+            arguments.add(argument)
+        stage_reads[kind] = [dict(rule) for rule in rules]
+
     value_views = {}
     for op, view in VALUE_VIEWS.items():
         if not isinstance(op, str) or not op or not isinstance(view, dict):
@@ -214,7 +245,7 @@ def catalogue() -> dict:
     return {"schema": 2, "value_views": value_views, "programs": program_data, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
             "in_place_outputs": list(IN_PLACE_OUTPUTS), "profiles": {k: dict(v) for k, v in PROFILES.items()},
             "executors": {k: dict(v) for k, v in EXECUTORS.items()},
-            "stage_handlers": {k: dict(v) for k, v in STAGE_HANDLERS.items()}}
+            "stage_handlers": {k: dict(v) for k, v in STAGE_HANDLERS.items()}, "stage_reads": stage_reads}
 
 
 def catalogue_json() -> str:

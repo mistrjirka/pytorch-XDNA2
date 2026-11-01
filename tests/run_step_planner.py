@@ -137,6 +137,27 @@ try:
 finally:
     _C.set_planner_catalogue(original_catalogue)
 
+# Read rules are catalogue data, and failed publication leaves old rules intact.
+try:
+    changed = copy.deepcopy(original_catalogue)
+    changed["stage_reads"]["act"] = [{"argument": 0}]
+    _C.set_planner_catalogue(changed)
+    check("catalogue read rules control stage availability", _C.plan_step_graph(nodes)["submissions"] != plan["submissions"])
+    _C.set_planner_catalogue(original_catalogue)
+    for rules in ([{"argument": True}], [{"argument": -1}], [{"argument": 0, "link": 2}],
+                  [{"argument": 0}, {"argument": 0}], [{"other": 0}]):
+        changed = copy.deepcopy(original_catalogue)
+        changed["stage_reads"]["conv"] = rules
+        rejected = False
+        try:
+            _C.set_planner_catalogue(changed)
+        except (RuntimeError, ValueError, TypeError):
+            rejected = True
+        check("invalid native stage read rejected", rejected, str(rules))
+    check("rejected read rules preserve live catalogue", _C.plan_step_graph(nodes)["submissions"] == plan["submissions"])
+finally:
+    _C.set_planner_catalogue(original_catalogue)
+
 # Registry contracts reject missing, unknown and wrong-kind handlers before
 # replacing the live catalogue. No dispatch reaches a null or foreign handler.
 try:

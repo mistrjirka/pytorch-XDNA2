@@ -1510,7 +1510,7 @@ carry internal rows. Masks keep their declared graph read.
 Outside extras are included for every source, including local row views and
 finished upsample inputs. The old composition branches could return before
 checking those extras. Stage-only extras remain links, not outside reads.
-Forward and BatchNorm parameter-read rules still use their existing handlers.
+Static forward and BatchNorm parameter reads now come from the catalogue.
 This retires backward `Grad` read reconstruction, not all matching/report or
 complete mutation/state/optimizer scheduling authority.
 
@@ -1559,6 +1559,24 @@ counts consumed/validated requests, including existing state, not new allocation
 TODO(B4): complete initialization/mutation/read/accumulation/clipping scheduling
 and state lifetimes, then retire the separate optimizer/deferred policy. This
 handoff does not complete that authority or active whole-step selection.
+
+### Catalogue-owned placement reads
+
+`stage_reads` declares each handler role's static argument reads. An argument
+can be unconditional or supplied by a local primary/secondary link. When that
+link crosses a submission, the original argument becomes an outside read.
+Masks and dynamic selected backward operands add their exact reads separately.
+The placement read controller no longer switches on stage kind.
+
+Python and native boundaries reject missing/foreign roles, duplicate or invalid
+arguments, invalid link slots and extra fields before publishing a catalogue.
+Exported rules own their nested dictionaries. Pure linked-read tests and native
+catalogue-only availability/rejection tests guard the contract.
+
+TODO(B1/B3): replace the two legacy link slots and role-key adapter with the
+common stage-input model. These rules cover current handler data reads, not
+complete optimizer/mutation hazards or WU placeholders. New engine interfaces
+still need their execution/layout support, not merely another read rule.
 
 ### Native compiler service
 

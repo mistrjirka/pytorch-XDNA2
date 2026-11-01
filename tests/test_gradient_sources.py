@@ -14,10 +14,27 @@ class GradientSourcesTest(unittest.TestCase):
             self.skipTest("C++ compiler unavailable")
         source = r'''
 #include "gradient_sources.h"
+#include "stage_reads.h"
 #include <cassert>
 #include <array>
 using namespace gradient_source;
 int main() {
+  {
+    const std::vector<stage_reads::Rule> rules{stage_reads::Linked{0,0}, stage_reads::Argument{2}, stage_reads::Linked{1,1}};
+    assert((stage_reads::external_arguments(rules, {-1,-1}) == std::vector<int>{0,2,1}));
+    assert((stage_reads::external_arguments(rules, {0,-1}) == std::vector<int>{2,1}));
+    assert((stage_reads::external_arguments(rules, {-1,0}) == std::vector<int>{0,2}));
+    assert((stage_reads::external_arguments(rules, {0,1}) == std::vector<int>{2}));
+    assert(stage_reads::external_arguments({}, {-1,-1}).empty());
+    bool rejected = false;
+    try { stage_reads::external_arguments({stage_reads::Argument{-1}}, {-1,-1}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    rejected = false;
+    try { stage_reads::external_arguments({stage_reads::Linked{0,2}}, {-1,-1}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+  }
   {
     auto check_reads = [](const Selected& source, const std::vector<Finished>& extras,
                           const std::vector<std::pair<int,int>>& expected) {

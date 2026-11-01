@@ -66,6 +66,7 @@
 #include "gradient_sources.h"
 #include "backward_stage.h"
 #include "step_graph.h"
+#include "stage_reads.h"
 #include "value_views.h"
 #include "row_declarations.h"
 #include "scheduled_values.h"
@@ -12388,6 +12389,38 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     };
     load_handlers("fwd", forward_exec::handlers(), 0, int(step_plan::Kind::Epi));
     load_handlers("bwd", backward_exec::handlers(), int(step_plan::Kind::Epi), int(step_plan::Kind::Dw));
+    std::set<std::string> read_kinds;
+    for (const auto& [executor, kinds] : c.stage_handlers)
+      for (const auto& [kind, handler] : kinds) read_kinds.insert(kind);
+    const auto read_rules = d["stage_reads"].cast<py::dict>();
+    TORCH_CHECK(read_rules.size() == read_kinds.size(), "XDNA stage reads: missing or foreign handler kind");
+    for (const auto& [kind, values] : read_rules) {
+      const auto name = kind.cast<std::string>();
+      TORCH_CHECK(read_kinds.count(name), "XDNA stage reads: foreign handler kind ", name);
+      auto& rules = c.read_rules[name];
+      std::set<int> arguments;
+      auto index = [](py::handle value) {
+        TORCH_CHECK(py::isinstance<py::int_>(value) && !py::isinstance<py::bool_>(value),
+                    "XDNA stage reads: index is not an integer");
+        const auto index = value.cast<int64_t>();
+        TORCH_CHECK(index >= 0 && index <= std::numeric_limits<int>::max(), "XDNA stage reads: index out of range");
+        return int(index);
+      };
+      for (const auto& value : values.cast<py::list>()) {
+        const auto rule = value.cast<py::dict>();
+        std::set<std::string> fields;
+        for (const auto& [key, unused] : rule) fields.insert(key.cast<std::string>());
+        TORCH_CHECK((fields == std::set<std::string>{"argument"} || fields == std::set<std::string>{"argument", "link"}),
+                    "XDNA stage reads: invalid rule fields");
+        const int argument = index(rule["argument"]);
+        TORCH_CHECK(arguments.insert(argument).second, "XDNA stage reads: duplicate argument");
+        if (rule.contains("link")) {
+          const int link = index(rule["link"]);
+          TORCH_CHECK(link < 2, "XDNA stage reads: invalid link slot");
+          rules.push_back(stage_reads::Linked{argument, size_t(link)});
+        } else rules.push_back(stage_reads::Argument{argument});
+      }
+    }
     for (const auto& [op, value] : d["value_views"].cast<py::dict>()) {
       const auto name = op.cast<std::string>();
       const auto rule = value.cast<py::dict>();

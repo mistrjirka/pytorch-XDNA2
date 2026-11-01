@@ -72,6 +72,20 @@ class PlannerCatalogueTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "stage handler"):
             pc.catalogue()
 
+    def test_stage_read_rules_validate_indices_links_and_own_their_data(self):
+        for rules in (({"argument": True},), ({"argument": -1},), ({"argument": 2**31},),
+                      ({"argument": 0, "link": True},), ({"argument": 0, "link": 2},),
+                      ({"argument": 0}, {"argument": 0}), ({"other": 0},)):
+            with self.subTest(rules=rules), unittest.mock.patch.object(pc, "STAGE_READS", dict(pc.STAGE_READS, conv=rules)), \
+                    self.assertRaisesRegex(ValueError, "stage read"):
+                pc.catalogue()
+        for kinds in ({k: v for k, v in pc.STAGE_READS.items() if k != "conv"}, dict(pc.STAGE_READS, other=())):
+            with unittest.mock.patch.object(pc, "STAGE_READS", kinds), self.assertRaisesRegex(ValueError, "stage read"):
+                pc.catalogue()
+        exported = pc.catalogue()["stage_reads"]
+        exported["conv"][0]["argument"] = 99
+        self.assertEqual(pc.STAGE_READS["conv"][0]["argument"], 0)
+
     def test_value_view_rules_reject_malformed_arguments_and_copy_arrays(self):
         rules = ({"kind": "missing", "input": 0}, {"kind": "concat", "input": 0, "dimension": 0},
                  {"kind": "concat", "input": True, "dimension": 1},
