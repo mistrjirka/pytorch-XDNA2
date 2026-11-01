@@ -577,6 +577,34 @@ six-step ResNet18, quick_check and fresh four-step five-model loss/binding/
 stream equivalence pass. Offline checks have 155 passes and the same two
 missing-pytest imports. Existing StyleNet failure evidence remains open.
 
+### Production context leases in migration
+
+Window, dW, Adam and shared submissions now retain image identities instead
+of raw context pointers. They acquire physical leases through instruction
+allocation and dispatch completion. Escaping asynchronous materializations
+keep their lease in the completion object until every run ends. Window and
+weight-update metadata caches use image identity, not a reused kernel address.
+Instruction replay checks that same image contract, independent of a reload.
+
+Compatibility is an explicit contract variant, never invented cold-result
+source/request/ABI values. The native `retire_idle_program_contexts` operation
+releases only unleased entries. A timed-out poisoned device cannot use it.
+`run_program_contexts.py` compares untouched and forcibly retired execution in
+serial per-op and graph-mode processes, including optimizer state and replay.
+
+Verification is incomplete: forced retirement has exact six-step losses and
+model/optimizer state in per-op and graph modes (12 and 22 retired contexts,
+9 graph replays). Standalone reload, units and full native regression pass.
+The unchanged strict five-model gate fails on StyleNet steps 3/4, while all
+five numerical bindings and streams match. This migration remains isolated,
+not merged or cleared by its passing lifetime tests.
+
+TODO(B5): clear the strict numerical gate before integrating this migration. Older GEMM/full-frame/
+region holders still have their own lifetime rules and do not join this cache.
+Automatic capacity-pressure recovery and active whole-step image selection
+remain unfinished. No guessed firmware limit or new runtime switch is added.
+The B4 parameter hazards and B2/B3 term/handler work remain open.
+
 ### Planned deferred batch starts
 
 The pure step plan owns after-node batch-start actions. Lowerings declare

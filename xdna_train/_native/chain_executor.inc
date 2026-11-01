@@ -149,8 +149,10 @@ XdnaLazySegment act_segment(float slope) {
 // The program's kernel and its streams' words once every stream and the
 // xclbin exist (queues the missing builds), else null with *why set.
 ChainProgram* ready_program(R* rt, const std::string& program, StreamList& stream, const char** why) {
-  static auto* programs = new std::map<std::string, ChainProgram>();  // process lifetime
-  auto& prog = (*programs)[program];
+  const auto identity = compatibility_program(program == "base" ? rt->xclbin_path() :
+      std::filesystem::path(rt->builder.dir) / ("conv3x3w-" + program + ".xclbin"));
+  static auto* programs = new std::map<program_kernel::Identity, ChainProgram>();  // process lifetime
+  auto& prog = (*programs)[identity];
   register_chain_program(&prog);
   prog.name = program;
   prog.scratch_binding = rt->scratch_binding;
@@ -163,14 +165,14 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
     *why = "streams building";
     return nullptr;
   }
-  if (!prog.kernel && program == "base") {
+  if (!prog.program && program == "base") {
     // The per-op convs' program: their hardware context, so running it after
     // them is no program switch.
     R::Guard lock(*rt);
     rt->load_kernel_locked();
-    prog.kernel = rt->kernel;
+    prog.program = rt->program;
   }
-  if (!prog.kernel) {
+  if (!prog.program) {
     const auto xclbin = std::filesystem::path(rt->builder.dir) / ("conv3x3w-" + program + ".xclbin");
     if (!std::filesystem::exists(xclbin) && !prog.xclbin_requested && !rt->builder.cmd.empty()) {
       // Every stream exists, built for another program: one more build of
@@ -189,8 +191,7 @@ ChainProgram* ready_program(R* rt, const std::string& program, StreamList& strea
       *why = "program building";
       return nullptr;
     }
-    prog.kernel = shim_kernel_load(xdna_device(), xclbin.c_str(), nullptr, QOS_PRIORITY_NONE);
-    TORCH_CHECK(prog.kernel, "failed to load conv3x3w-", program, ".xclbin: ", shim_last_error());
+    prog.program = compatibility_program(xclbin);
   }
   for (const auto& entry : stream) {
     if (entry.key.empty() || prog.words.count(entry.key)) continue;
@@ -249,6 +250,9 @@ void log_submission(const ChainProgram& prog, const StreamList& stream, const st
 void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& targets, ShimBo* base,
             const char* phase) {
   std::lock_guard<std::mutex> program_lock(prog.mutex);
+  TORCH_CHECK(prog.program, "XDNA submission has no program identity");
+  const auto context = program_contexts().acquire(*prog.program);
+  auto* kernel = context.get();
   struct Submitting {
     ChainProgram* was = g_submitting;
     explicit Submitting(ChainProgram* p) { g_submitting = p; }
@@ -307,7 +311,7 @@ void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& 
     prog.instr.clear();
   }
   auto& pieces = cached ? cached->pieces : prog.instr;
-  if (cached && cached->uploaded() && cached->program == prog.name && cached->sig == sig) {
+  if (cached && cached->can_replay(*prog.program, sig)) {
     g_chain_replays.fetch_add(1, std::memory_order_relaxed);
   } else {
     // A failed allocation or upload must not leave the old signature paired
@@ -324,7 +328,7 @@ void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& 
     }
     if (joined.back().empty()) joined.pop_back();
     // Another program's kernel group, or fewer dispatches: those BOs go.
-    if (cached && cached->program != prog.name) cached->free();
+    if (cached && (!cached->image || !(*cached->image == *prog.program))) cached->free();
     while (pieces.size() > joined.size()) {
       if (pieces.back().bo) shim_bo_free(pieces.back().bo);
       pieces.pop_back();
@@ -336,7 +340,7 @@ void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& 
       if (bytes > pc.bytes) {
         if (pc.bo) shim_bo_free(pc.bo);
         pc = {};
-        pc.bo = alloc_instr_bo(prog.kernel, bytes);
+        pc.bo = alloc_instr_bo(kernel, bytes);
         if (!pc.bo) {
           size_t arena_bytes = 0, program_bytes = 0;
           if (g_replay) {
@@ -362,6 +366,7 @@ void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& 
     }
     if (cached) {
       cached->program = prog.name;
+      cached->image = prog.program;
       cached->sig = std::move(sig);
     }
   }
@@ -369,8 +374,8 @@ void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& 
   ShimBo* data[5] = {base, base, base, base, base};
   for (const auto& pc : pieces) {
     Conv3x3wRun run;
-    note_dispatch(prog.kernel, prog.name);
-    run.r = shim_run_kernel_start(prog.kernel, 3, pc.bo, pc.words, data, 5);
+    note_dispatch(kernel, prog.name);
+    run.r = shim_run_kernel_start(kernel, 3, pc.bo, pc.words, data, 5);
     TORCH_CHECK(run.r, prog.name, " dispatch failed: ", shim_last_error());
     run.wait();
   }

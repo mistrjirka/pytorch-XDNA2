@@ -1,10 +1,12 @@
 #pragma once
 
 #include "xrt_shim.h"
+#include "program_kernel.h"
 #include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,6 +23,7 @@ struct Record {
   // alone does not mean these BOs are in flight.
   std::mutex mutex;
   std::string program;
+  std::optional<program_kernel::Identity> image;
   std::vector<uint64_t> sig;
   std::vector<Piece> pieces;
   uint64_t last = 0;
@@ -29,6 +32,9 @@ struct Record {
       return piece.bo && piece.words > 0;
     });
   }
+  bool can_replay(const program_kernel::Identity& target, const std::vector<uint64_t>& signature) const {
+    return uploaded() && image && *image == target && sig == signature;
+  }
   bool has_buffers() const {
     return std::any_of(pieces.begin(), pieces.end(), [](const auto& piece) { return piece.bo != nullptr; });
   }
@@ -36,6 +42,7 @@ struct Record {
     for (auto& piece : pieces)
       if (piece.bo) shim_bo_free(piece.bo);
     pieces.clear();
+    image.reset();
   }
   ~Record() { free(); }
 };

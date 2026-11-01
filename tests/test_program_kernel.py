@@ -31,7 +31,7 @@ int main() {
     if (key.image == "empty") return program_kernel::Lease{};
     return std::make_shared<ShimKernel>(live);
   });
-  const program_kernel::Identity key{"image", "source", "request", "abi"};
+  const auto key = program_kernel::Identity::compiled("image", "source", "request", "abi");
   auto lease = cache.acquire(key);
   assert(loads == 1 && live == 1 && cache.retire_idle() == 0);
   std::vector<std::future<program_kernel::Lease>> callers;
@@ -45,25 +45,27 @@ int main() {
   assert(cache.retire_idle() == 1 && live == 0);
   lease = cache.acquire(key);
   assert(loads == 2 && live == 1);
-  for (const auto& distinct : std::vector<program_kernel::Identity>{{"other", "source", "request", "abi"},
-            {"image", "source2", "request", "abi"}, {"image", "source", "request2", "abi"},
-            {"image", "source", "request", "abi2"}}) {
+  using Identity = program_kernel::Identity;
+  for (const auto& distinct : std::vector<Identity>{Identity::compiled("other", "source", "request", "abi"),
+            Identity::compiled("image", "source2", "request", "abi"), Identity::compiled("image", "source", "request2", "abi"),
+            Identity::compiled("image", "source", "request", "abi2"), Identity::compatibility("image")}) {
     auto other = cache.acquire(distinct);
     assert(other != lease);
+    assert(cache.acquire(distinct) == other);
   }
-  assert(cache.retire_idle() == 4 && live == 1);
+  assert(cache.retire_idle() == 5 && live == 1);
   for (const char* path : {"bad", "empty"}) {
     const int before = loads;
     for (int attempt = 0; attempt < 2; ++attempt) {
       bool failed = false;
-      try { cache.acquire({path, "source", "request", "abi"}); }
+      try { cache.acquire(Identity::compiled(path, "source", "request", "abi")); }
       catch (const std::runtime_error&) { failed = true; }
       assert(failed && live == 1);
     }
     assert(loads == before + 2);
   }
   bool invalid = false;
-  try { cache.acquire({"image", "", "request", "abi"}); }
+  try { cache.acquire(Identity::compiled("image", "", "request", "abi")); }
   catch (const std::invalid_argument&) { invalid = true; }
   assert(invalid);
   lease.reset();

@@ -91,5 +91,21 @@ int main() {
     assert(evict_completed({{partial, true}}, nullptr));
     assert(releases == 1 && !partial->has_buffers());
   }
+  {
+    std::atomic<int> releases{0};
+    auto saved = record(releases, 1);
+    using Identity = program_kernel::Identity;
+    const auto image = Identity::compiled("image", "source", "request", "abi");
+    saved->image = image;
+    saved->sig = {1, 2, 3};
+    assert(saved->can_replay(image, {1, 2, 3}));
+    assert(!saved->can_replay(image, {1, 2, 4}));
+    for (const auto& other : std::vector<Identity>{Identity::compiled("other", "source", "request", "abi"),
+              Identity::compiled("image", "source2", "request", "abi"), Identity::compiled("image", "source", "request2", "abi"),
+              Identity::compiled("image", "source", "request", "abi2"), Identity::compatibility("image")})
+      assert(!saved->can_replay(other, {1, 2, 3}));
+    saved->free();
+    assert(!saved->image && !saved->can_replay(image, {1, 2, 3}));
+  }
   std::cout << "instruction ownership and concurrent eviction OK\n";
 }
