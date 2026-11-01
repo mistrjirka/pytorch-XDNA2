@@ -54,6 +54,7 @@
 #include "conv_pack.h"
 #include "instruction_cache.h"
 #include "instruction_binding.h"
+#include "packed_buffer.h"
 #include "program_partition.h"
 #include "program_stream.h"
 #include "window_inputs.h"
@@ -199,7 +200,6 @@ struct LazyInside {
 // (plan C2: a CPU path that times faster while the step is mixed CPU / NPU
 // measures the unfinished design, not the engine).
 at::Tensor xdna_empty_like_layout(const at::Tensor& reference);
-struct Conv3x3wPacked;
 // Set by stride2_input_grad around its phase plans (Conv3x3wPlan::tap_class).
 thread_local int g_conv_tap_class = 0;
 // A packed input for the next run() on this thread whose input shape matches
@@ -635,7 +635,6 @@ struct XdnaLazySegment {
   int dy = 0, dx = 0;
 };
 
-struct Conv3x3wPacked;
 
 // Stage 4: a conv3x3w output kept as the NPU wrote it, or a host-computed
 // tensor on the same grid, unpacked to NCHW only when something reads it that
@@ -2579,37 +2578,6 @@ struct IronStreamBuilder {
     if (exists(key)) return true;
     request(key, args);
     return exists(key);
-  }
-};
-
-// Packed conv3x3w input [groups][chunks][2182][64] bf16 in an XRT BO.  Packing
-// writes only real pixels and channels, so a buffer is zeroed when created and
-// again whenever the packed (B, C, H, W) changes; released buffers go back to
-// a pool by size.  Forward and dX hand theirs to the deferred dW, which needs
-// exactly these layouts (no repacking).
-struct Conv3x3wPacked {
-  ShimBo* bo = nullptr;
-  void* ptr = nullptr;
-  size_t bytes = 0;
-  std::array<int64_t, 5> shape{};  // B, C, H, W, chunks of the last pack
-  std::map<std::pair<size_t, size_t>, ShimBo*> subs;  // (offset, size)
-  // Rows buffers (stage 6) are read by the deferred dW thread and by convs on
-  // the main thread at the same time.
-  std::mutex subs_mutex;
-  // The CPU may hold dirty lines of it (flush_for_npu_read; guarded by
-  // subs_mutex).
-  bool host_dirty = true;
-
-  // A device-side window of this buffer (cached).
-  ShimBo* sub(size_t offset, size_t size) {
-    if (offset == 0 && size == bytes) return bo;
-    std::lock_guard<std::mutex> lock(subs_mutex);
-    auto& b = subs[{offset, size}];
-    if (!b) {
-      b = shim_bo_subbuffer(bo, size, offset);
-      TORCH_CHECK(b, "failed to create conv3x3w sub-buffer: ", shim_last_error());
-    }
-    return b;
   }
 };
 
@@ -5263,12 +5231,7 @@ std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, in
     for (int64_t b = 0; b < nb; ++b)
       for (int p = 0; p < parts; ++p) {
         const size_t off = parts == 1 ? 0 : static_cast<size_t>(adam_engine::s2_dx_base(q.cout / 64, s2, p)) * adam_engine::kObj;
-        auto v = std::make_shared<Conv3x3wPacked>();  // a view: not pooled, the buffer outlives it
-        v->bo = buf->sub(size_t(b) * block + off, block - off);
-        v->ptr = static_cast<uint8_t*>(buf->ptr) + size_t(b) * block + off;
-        v->bytes = block - off;
-        v->host_dirty = false;
-        views.push_back(std::move(v));
+        views.push_back(packed_buffer::device_view(buf, size_t(b) * block + off, block - off));
       }
   }
   (dx ? g_npu_adam_d_reads : g_npu_adam_f_reads).fetch_add(1, std::memory_order_relaxed);

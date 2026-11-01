@@ -547,6 +547,26 @@ bindings, with unchanged typed streams and native cold coordination. Offline
 checks retain only the two known missing-pytest imports. The existing U-Net
 fallback and the previously reproduced intermittent StyleNet issue remain open.
 
+### Pooled device-view ownership
+
+`packed_buffer.h` owns common packed-buffer metadata and cached sub-BOs.
+`device_view` retains the pooled parent as well as its native sub-BO. An XRT
+sub-BO keeps device storage alive, but does not keep our parent object out of
+the reuse pool. F/D layout changes and expired parameter state must therefore
+not recycle a buffer while an executor still holds one of its views.
+
+A compiled CPU regression covers live and nested views, last-strong-reference
+pool return, weak handles, cached sub-BO release and invalid extents. The
+old production constructor independently reproduced parent reuse changing a
+saved view from 0x42 to 0x19. No live-view replacement occurred in the
+instrumented five-model trace. Its exact losses/bindings do not establish a
+StyleNet fix or clear any parked increment. Temporary diagnostics were removed
+before final verification. The diagnostic-free native build passed the compiled
+ownership tests, host-view regression, full hardware/lazy regression, six-step
+ResNet18, quick_check and native coordination over retained five-model traces.
+Offline discovery ran 158 tests: 156 passed, with only the two known missing
+pytest imports failing. The strict StyleNet failures remain open.
+
 ### Program-context ownership foundation
 
 `program_kernel.h` caches an owned context by image, source, request and final
