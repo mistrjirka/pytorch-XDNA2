@@ -1666,6 +1666,21 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### State-gradient reader submissions
+
+Reader-triggered state dW uses the same typed pass descriptors and submission
+service as optimizer-joined dW. The runtime locks only program/stream preparation.
+The common service owns the dispatch lease and bounded instruction pieces until
+completion. Private state-reader stream joining, instruction buffers and their
+separate evictor are removed. State reads now appear in actual lowered-stream
+records with their original G-state keys, arguments and buffer targets.
+
+This does not change batch admission or move dW ahead of its dependencies.
+State-job claim/completion still needs common batch ownership. Per-op scheduling,
+opaque dependency resolution and full B4 mutation/version/optimizer authority
+remain unfinished. The registered saved-gradient test requires one recorded
+G-state stream and exact data after its parameter entry is collected.
+
 ### Saved optimizer gradient ownership
 
 A deferred G read retains its actual state buffer and immutable channel counts.

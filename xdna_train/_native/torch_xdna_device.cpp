@@ -4821,59 +4821,8 @@ struct XdnaConv3x3wDwRuntime {
       targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}});
     }
   }
-  void append_state_passes(std::vector<uint32_t>& joined, ShimBo* base, ShimBo* s, const Conv3x3wDwPlan& p,
-                           const Conv3x3wDwJob& job) {
-    if (job.x_mat) job.x_mat->wait();
-    ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
-    ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
-    const chain_exec::Targets t{{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}};
-    for (const auto& pass : p.passes) {
-      auto w = words_of(pass.first + "_g");
-      chain_exec::patch_targets(w, t, base);
-      chain_exec::join(joined, w);
-    }
-  }
-  void compute_state(ShimBo* s, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
-    {
-      std::lock_guard<std::mutex> guard(mutex);
-      load_kernel();
-    }
-    std::lock_guard<std::mutex> guard(mutex);
-    const auto context = load_kernel();
-    auto* kernel = context.get();
-    // Every pass in one submission: one dispatch per weight, not per pass.
-    std::vector<uint32_t> joined;
-    ShimBo* base = s;
-    append_state_passes(joined, base, s, p, job);
-    const size_t bytes = joined.size() * 4;
-    if (bytes > joined_bytes) {
-      if (joined_bo) shim_bo_free(joined_bo);
-      joined_bo = alloc_instr_bo(kernel, bytes);
-      TORCH_CHECK(joined_bo, "failed to allocate the conv3x3w_dw stream: ", shim_last_error());
-      joined_bytes = bytes;
-    }
-    TORCH_CHECK(shim_bo_write(joined_bo, joined.data(), bytes, 0) == 0 && shim_bo_sync_to_device(joined_bo) == 0,
-                "failed to upload the conv3x3w_dw stream: ", shim_last_error());
-    ScopedMappedCpu run_phase("npu_conv3x3w.dw.run");
-    ShimBo* data[3] = {base, base, base};
-    note_dispatch(kernel, "dW");
-    TORCH_CHECK(shim_run_kernel(kernel, 3, joined_bo, joined.size(), data, 3) == 0, "conv3x3w_dw dispatch failed: ",
-                shim_last_error());
-  }
-  // Instruction-memory pressure: the joined buffer, when no dispatch is in
-  // flight.
-  bool evict_instr() {
-    std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
-    if (!lock) return false;
-    const bool freed = joined_bo != nullptr;
-    if (joined_bo) shim_bo_free(joined_bo);
-    joined_bo = nullptr;
-    joined_bytes = 0;
-    return freed;
-  }
+  void compute_state(ShimBo* s, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job);
   std::map<std::string, std::vector<uint32_t>> state_words;  // the passes' stream words (guarded by mutex)
-  ShimBo* joined_bo = nullptr;  // their joined submission (guarded by mutex)
-  size_t joined_bytes = 0;
 
   // w[co][ci][dy][dx] is the phase conv's weight at the one (phase, tap)
   // that reads kernel index (dy, dx).
@@ -4909,6 +4858,21 @@ ChainProgram& weight_update_program(const program_kernel::Identity& program) {
     register_chain_program(&prog);
   }
   return prog;
+}
+
+void XdnaConv3x3wDwRuntime::compute_state(ShimBo* s, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
+  chain_exec::StreamList stream;
+  std::vector<chain_exec::Targets> targets;
+  ChainProgram* prog;
+  {
+    std::lock_guard<std::mutex> guard(mutex);
+    load_kernel();
+    prog = &weight_update_program(*program);
+    state_pass_entries(*prog, stream, targets, s, p, job);
+  }
+  // The shared service owns the physical lease and instruction storage
+  // through completion, including reader-triggered state dWs.
+  if (!stream.empty()) chain_exec::submit(*prog, stream, targets, s, "npu_conv3x3w.dw.run");
 }
 
 // Plan B4: the step's dW of weights without optimizer-engine state (64-channel,
@@ -12059,14 +12023,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         runtime->builder.prefix = prefix;
         runtime->builder.sync = sync_build;
         conv3x3w_dw_runtime_slot() = std::move(runtime);
-        static const bool evictor = [] {
-          instr_evictors().push_back([] {
-            auto& rt = conv3x3w_dw_runtime_slot();
-            return rt && rt->evict_instr();
-          });
-          return true;
-        }();
-        (void)evictor;
       },
       py::arg("dir"), py::arg("build_cmd"), py::arg("sync_build") = false, py::arg("program") = "",
       py::arg("prefix") = "");

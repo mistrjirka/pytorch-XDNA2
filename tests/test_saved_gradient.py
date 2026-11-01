@@ -119,5 +119,101 @@ int main(){
             self.assertEqual(run.returncode, 0, run.stderr)
 
 
+    def test_actual_state_submission_releases_runtime_lock(self):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        root = Path(__file__).resolve().parents[1]
+        native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
+        begin = native.index("void XdnaConv3x3wDwRuntime::compute_state(")
+        method = native[begin:native.index("\n// Plan B4:", begin)]
+        source = r'''
+#include <cassert>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+struct ShimBo {};
+struct Conv3x3wDwPlan {};
+struct Conv3x3wDwJob {};
+struct ChainProgram {};
+namespace chain_exec {
+using StreamList=std::vector<int>;
+using Targets=int;
+void submit(ChainProgram&,const StreamList&,std::vector<Targets>&,ShimBo*,const char*);
+}
+std::mutex* runtime_mutex;
+std::vector<int> events;
+int fail=0;
+bool emit=true;
+bool other_thread_can_lock(){
+  bool acquired=false;
+  std::thread probe([&]{acquired=runtime_mutex->try_lock();if(acquired)runtime_mutex->unlock();});
+  probe.join();return acquired;
+}
+ChainProgram& weight_update_program(int image){
+  assert(image==17 && !other_thread_can_lock());events.push_back(2);
+  static ChainProgram program;return program;
+}
+struct XdnaConv3x3wDwRuntime {
+  std::mutex mutex;
+  std::optional<int> program;
+  ShimBo* state=nullptr;
+  const Conv3x3wDwPlan* expected_plan=nullptr;
+  const Conv3x3wDwJob* expected_job=nullptr;
+  void load_kernel(){
+    assert(!other_thread_can_lock());events.push_back(1);
+    if(fail==1)throw std::runtime_error("load failed");program=17;
+  }
+  void state_pass_entries(ChainProgram&,chain_exec::StreamList& streams,std::vector<int>& targets,
+                          ShimBo* s,const Conv3x3wDwPlan& p,const Conv3x3wDwJob& job){
+    assert(!other_thread_can_lock() && s==state && &p==expected_plan && &job==expected_job);
+    events.push_back(3);
+    if(fail==2)throw std::runtime_error("lower failed");
+    if(emit){streams={4,9};targets={12,13};}
+  }
+  void compute_state(ShimBo*,const Conv3x3wDwPlan&,const Conv3x3wDwJob&);
+};
+ShimBo* expected_state;
+void chain_exec::submit(ChainProgram&,const StreamList& streams,std::vector<Targets>& targets,
+                       ShimBo* base,const char* phase){
+  // Submission can acquire instruction/context resources without nesting the runtime lock.
+  assert(other_thread_can_lock() && base==expected_state && std::string(phase)=="npu_conv3x3w.dw.run");
+  assert((streams==std::vector<int>{4,9}) && (targets==std::vector<int>{12,13}));
+  events.push_back(4);
+  if(fail==3)throw std::runtime_error("dispatch failed");
+}
+''' + method + r'''
+int main(){
+  XdnaConv3x3wDwRuntime runtime;
+  ShimBo state;
+  Conv3x3wDwPlan plan;
+  Conv3x3wDwJob job;
+  runtime_mutex=&runtime.mutex;expected_state=runtime.state=&state;
+  runtime.expected_plan=&plan;runtime.expected_job=&job;
+  for(fail=0;fail<=3;++fail){
+    events.clear();bool caught=false;
+    try{runtime.compute_state(&state,plan,job);}catch(const std::runtime_error&){caught=true;}
+    assert(caught==(fail!=0) && other_thread_can_lock());
+    if(fail==1)assert((events==std::vector<int>{1}));
+    else if(fail==2)assert((events==std::vector<int>{1,2,3}));
+    else assert((events==std::vector<int>{1,2,3,4}));
+  }
+  fail=0;emit=false;events.clear();runtime.compute_state(&state,plan,job);
+  assert((events==std::vector<int>{1,2,3}) && other_thread_can_lock());
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / "state_submission.cpp", Path(folder) / "state_submission"
+            cpp.write_text(source)
+            built = subprocess.run([compiler, "-std=c++17", "-O2", "-pthread", str(cpp), "-o", str(binary)],
+                                   capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

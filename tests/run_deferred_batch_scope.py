@@ -108,8 +108,13 @@ opt_c.step()
 xdna_train.synchronize()
 assert _C.allocator_stats()["lazy_graph_optimizer_state_requests"] - before == 1, "new state was not planned"
 runs_before = dw_runs()
+_C.record_program_streams(True)
 got = saved_gradient.cpu()
+records = _C.record_program_streams(False)
 assert torch.equal(got, reference_gradient), "saved gradient changed after parameter collection"
 assert dw_runs() - runs_before == 1, "saved state dW was not deferred"
+assert dw_count(records) == 1, "state reader bypassed the common submission service"
+stream = records[0]["streams"][0]
+assert stream["key"].endswith("_g") and "--g-state 1" in stream["arguments"], stream
 print("Saved gradient exact after parameter/state-entry collection", flush=True)
 print("DEFERRED BATCH SCOPE OK", flush=True)
