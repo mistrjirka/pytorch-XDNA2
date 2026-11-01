@@ -1453,12 +1453,15 @@ sources without waiting, synchronizing or running a callback. The original
 virtual value is referenced weakly. Sources not yet published stay unresolved,
 not absent work.
 
-At the existing binding point, a live matching snapshot checks channel/resize
-geometry and exact BO, offset and row stride. Real source binding and affine
-payloads still use the existing path. `lazy_graph_saved_source_bindings` and the
-U-Net gate verify this bridge. TODO(B3/B4): finish direct binding from published
-values and cover materialization/mutation/state/deferred-dW lifetimes before
-retiring the compatibility binder. No new pack removal is claimed.
+At the existing binding point, the live source admission query stays unchanged.
+A matching publication must have the same owner, NPU buffer, base, strides,
+strip/grid geometry and margin. Its saved rows then supply the actual DMA
+targets. Existing keepers and flush order remain unchanged. Other formats stay
+on the old path. Affine payloads still come from the compatible virtual value.
+`lazy_graph_saved_source_bindings` and the U-Net gate verify real published-row
+binding. TODO(B3/B4): finish all global source formats and their materialization,
+mutation, state and deferred-dW lifetimes, then retire live discovery and the
+compatibility binder. No new pack removal is claimed.
 
 Consumer completion releases snapshots before the execution owner's normal
 destruction, preserving its existing keepers and scope order. Disabled/failed

@@ -693,8 +693,14 @@ struct OutsideSource {
   int64_t rs = 0;
   std::optional<XdnaLazySegment> seg;
 };
+bool same_row_publication(const XdnaConvRows& a, const XdnaConvRows& b) {
+  return a.buffer == b.buffer && a.npu == b.npu && a.base == b.base && a.block_stride == b.block_stride &&
+         a.row_stride == b.row_stride && a.strips == b.strips && a.strip_out == b.strip_out &&
+         a.wp == b.wp && a.rows == b.rows && a.margin == b.margin;
+}
 std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, int64_t c, HostInputs& host,
-                                            std::vector<std::shared_ptr<void>>& keep, int64_t rows = 0) {
+                                            std::vector<std::shared_ptr<void>>& keep, int64_t rows = 0,
+                                            const XdnaConvRows* published = nullptr) {
   OutsideSource s;
   auto pro = conv_prologue_input(t);
   if (!pro) {
@@ -709,9 +715,13 @@ std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, 
   }
   bool host_pass = false;
   if (pro) {
-    s.rs = pro->rows->row_stride;
+    // Keep live source admission unchanged. Only an exact physical publication
+    // can supply targets, so this does not broaden supported source formats.
+    const bool use_published = published && !pro->seg && same_row_publication(*published, *pro->rows);
+    const auto& input = use_published ? *published : *pro->rows;
+    s.rs = input.row_stride;
     for (int64_t b = 0; b < (c <= s.rs ? 1 : c / 128) && !host_pass; ++b) {
-      auto at = g.npu_rows(*pro->rows, c, rows, b);
+      auto at = g.npu_rows(input, c, rows, b);
       if (!at && !pro->seg) {
         // Plain rows of another layout (the per-op path's strips, W > 64):
         // through the host.  TODO: one host pack per use; gone once its
@@ -730,6 +740,7 @@ std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, 
       if (pro->seg) s.seg = *pro->seg;
       keep.push_back(pro->rows);
       keep.push_back(pro->keep);
+      if (use_published) g_saved_source_bindings.fetch_add(1, std::memory_order_relaxed);
       return s;
     }
     ensure_host_current(t);
@@ -944,17 +955,6 @@ std::optional<CompositeSource> capture_composite_source(const DeferredNode& node
     saved.parts.push_back({*raw->rows, source.size(1), segment.up});
   }
   return saved;
-}
-
-bool saved_binding_matches(const SavedPart& saved, const OutsideSource& source, const Grid& grid, int64_t channels) {
-  if (saved.rows.row_stride != source.rs) return false;
-  const size_t blocks = channels <= source.rs ? 1 : size_t(channels / 128);
-  if (source.at.size() != blocks) return false;
-  for (size_t b = 0; b < blocks; ++b) {
-    const auto offset = grid.row_offset(saved.rows, channels, 0, int64_t(b));
-    if (!offset || source.at[b].bo != saved.rows.npu->bo || source.at[b].off != *offset) return false;
-  }
-  return true;
 }
 
 struct ExecutorContract {
@@ -1484,14 +1484,10 @@ struct Exec : ExecBase {
                   "forward composite geometry changed after declaration");
       ++part;
       pt.ch0 = part_chunks[k];
-      auto o = outside_source(sg.source, sg.up == 2 ? ghalf : g, Grid::pad(pt.c), host, keep);
+      const auto* captured = saved ? &saved->parts[part - 1] : nullptr;
+      const auto* published = captured && captured->channels == pt.c && captured->up == sg.up ? &captured->rows : nullptr;
+      auto o = outside_source(sg.source, sg.up == 2 ? ghalf : g, Grid::pad(pt.c), host, keep, 0, published);
       if (!o || o->seg) return false;
-      if (saved) {
-        const auto& captured = saved->parts[part - 1];
-        if (captured.channels == pt.c && captured.up == sg.up &&
-            saved_binding_matches(captured, *o, sg.up == 2 ? ghalf : g, Grid::pad(pt.c)))
-          g_saved_source_bindings.fetch_add(1, std::memory_order_relaxed);
-      }
       if (!sg.scale.empty() || sg.act != XdnaAct::None) pt.src.seg = sg;
       pt.src.rs = o->rs;
       if (sg.up == 1) {
