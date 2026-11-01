@@ -897,12 +897,22 @@ namespace chain_exec {
 // Plan B3: what every chain executor shares: the flush's nodes, the window
 // runtime, the submission being built (streams, their bindings, program) and
 // its host inputs.  A stage-kind executor adds its stages' state and phases.
+struct ExecutorContract {
+  const char* what;
+  const char* metadata_label;
+  const char* prepare_label;
+  const char* submission_label;
+  bool (*fragments_enabled)();
+};
+bool execution_enabled(const ExecutorContract& contract) {
+  return g_npu_mode.load(std::memory_order_relaxed) != 0 && contract.fragments_enabled() && lazy_pointwise_enabled();
+}
+
 struct ExecBase {
   const std::vector<std::shared_ptr<DeferredNode>>& order;
   R* rt;
   const size_t n_st;
-  const char* what;  // for the debug reason a chain did not run
-  const char* submission_label;
+  const ExecutorContract& contract;
   HostInputs host;
   StreamList stream;
   std::vector<Targets> targets;
@@ -910,21 +920,46 @@ struct ExecBase {
   std::optional<ScopedMappedCpu> phase;
   std::shared_ptr<Conv3x3wPacked> scratch;
 
-  ExecBase(const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime, size_t stages, const char* kind, const char* label)
-      : order(o), rt(runtime), n_st(stages), what(kind), submission_label(label) {}
+  ExecBase(const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime, size_t stages, const ExecutorContract& spec)
+      : order(o), rt(runtime), n_st(stages), contract(spec) {}
+  // Stage-slot references point into this object. Move only its unique owner.
+  ExecBase(const ExecBase&) = delete;
+  ExecBase& operator=(const ExecBase&) = delete;
+  virtual ~ExecBase() = default;
+  virtual bool prepare_metadata() = 0;
+  virtual bool run() = 0;
   void dispatch() {
     phase.reset();
-    chain_exec::submit(*prog, stream, targets, scratch->bo, submission_label);
+    chain_exec::submit(*prog, stream, targets, scratch->bo, contract.submission_label);
   }
   template <class T> std::vector<T> per_stage(T v = T()) const { return std::vector<T>(n_st, v); }
   bool skip(const char* why) const {
-    if (lazy_debug()) std::fprintf(stderr, "lazy %s of %zu stages not run: %s\n", what, n_st, why);
+    if (lazy_debug()) std::fprintf(stderr, "lazy %s of %zu stages not run: %s\n", contract.what, n_st, why);
     return false;
   }
   static void sync(const std::shared_ptr<Conv3x3wPacked>& bb) {
     TORCH_CHECK(shim_bo_sync_to_device(bb->bo) == 0, "failed to sync conv chain parameters: ", shim_last_error());
   }
 };
+template <class Execution, class... Args>
+std::unique_ptr<ExecBase> prepare(const ExecutorContract& contract, Args&&... args) {
+  if (!execution_enabled(contract)) return nullptr;
+  ScopedMappedCpu phase(contract.metadata_label);
+  auto execution = std::make_unique<Execution>(std::forward<Args>(args)...);
+  if (!execution->prepare_metadata()) return nullptr;
+  return execution;
+}
+
+bool run_prepared(std::unique_ptr<ExecBase>& prepared) {
+  if (!prepared) return false;
+  auto* rt = conv3x3w_runtime_slot().get();
+  if (!rt || !execution_enabled(prepared->contract)) return false;
+  ScopedMappedCpu prep_phase(prepared->contract.prepare_label);
+  // Release execution state before its preparation scope and the next event.
+  auto execution = std::move(prepared);
+  execution->rt = rt;
+  return execution->run();
+}
 }  // namespace chain_exec
 
 namespace forward_exec {
@@ -948,8 +983,10 @@ using namespace chain_exec;
 // Plan B3: the forward chain executor as phases (geometry, buffers, sources,
 // streams, programs and pre-runs, host objects, bindings, submission,
 // results), its state as members.
+const ExecutorContract contract{"chain", "npu_chain.fwd_metadata", "npu_chain.fwd_prepare", "npu_chain.fwd",
+                                [] { return conv_prologue_enabled(); }};
 struct Exec : ExecBase {
-  const ForwardChain& c;
+  ForwardChain c;
   const std::vector<ChainStage>& S = c.stages;
 
   struct CoefTarget {
@@ -1069,8 +1106,8 @@ struct Exec : ExecBase {
   ChainProgram* pprog = nullptr;
   std::vector<std::shared_ptr<Conv3x3wPacked>> phased = per_stage<std::shared_ptr<Conv3x3wPacked>>();
 
-  Exec(const ForwardChain& chain, const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime)
-    : ExecBase(o, runtime, chain.stages.size(), "chain", "npu_chain.fwd"), c(chain) {}
+  Exec(ForwardChain chain, const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime)
+    : ExecBase(o, runtime, chain.stages.size(), forward_exec::contract), c(std::move(chain)) {}
 
   static size_t row_bytes(int64_t rows, int64_t channels) {
     const auto bytes = window_inputs::rows_bytes(rows, channels);
@@ -1162,7 +1199,7 @@ struct Exec : ExecBase {
         });
   }
 
-  bool prepare_metadata() {
+  bool prepare_metadata() override {
     if (!geometry()) return false;
     ghalf = Grid(g.B, g.H / 2, g.W / 2);
     gup = Grid(g.B, g.H / 2, g.W / 2);
@@ -1178,7 +1215,7 @@ struct Exec : ExecBase {
     return buffers() && sources();
   }
 
-  bool run() {
+  bool run() override {
     TORCH_CHECK(rt, "forward execution needs a runtime after metadata preparation");
     return execution_pipeline::run(*this);
   }
@@ -2446,7 +2483,7 @@ struct Exec : ExecBase {
 // The registry owns stable handler objects. A catalogue picks a handler by
 // stage kind, while its numerical variants remain the existing runtime data.
 // TODO(B3): unify prerequisite preparation/binding and both handler families,
-// then retire the separate chain owners and planner compatibility adapters.
+// then retire family-specific state and planner compatibility adapters.
 const std::map<std::string, Handler>& handlers() {
   static const std::map<std::string, Handler> registered{
     {"window.conv", {"conv", &Exec::lower_conv, &Exec::host_window, &Exec::results_rows,
@@ -2469,26 +2506,9 @@ const std::map<std::string, Handler>& handlers() {
 }
 }  // namespace forward_exec
 
-std::unique_ptr<forward_exec::Exec> prepare_forward_chain(
-    const ForwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order) {
-  if (g_npu_mode.load(std::memory_order_relaxed) == 0 || !conv_prologue_enabled() || !lazy_pointwise_enabled())
-    return nullptr;
-  ScopedMappedCpu phase("npu_chain.fwd_metadata");
-  auto execution = std::make_unique<forward_exec::Exec>(c, order, nullptr);
-  if (!execution->prepare_metadata()) return nullptr;
-  return execution;
-}
-
-bool run_forward_chain(std::unique_ptr<forward_exec::Exec>& prepared) {
-  auto* rt = conv3x3w_runtime_slot().get();
-  if (!rt || g_npu_mode.load(std::memory_order_relaxed) == 0 || !conv_prologue_enabled() ||
-      !lazy_pointwise_enabled()) {
-    return false;
-  }
-  ScopedMappedCpu prep_phase("npu_chain.fwd_prepare");  // includes the submission
-  auto execution = std::move(prepared);
-  execution->rt = rt;
-  return execution->run();
+std::unique_ptr<chain_exec::ExecBase> prepare_forward_chain(
+    ForwardChain c, const std::vector<std::shared_ptr<DeferredNode>>& order) {
+  return chain_exec::prepare<forward_exec::Exec>(forward_exec::contract, std::move(c), order, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -2566,8 +2586,10 @@ const std::map<std::string, Handler>& handlers();
 // Plan B3: the backward chain executor as phases (inputs and plan,
 // streams, program, host objects, bindings, submission, results), its
 // state as members.
+const ExecutorContract contract{"backward chain", "npu_chain.bwd_metadata", "npu_chain.bwd_prepare", "npu_chain.bwd",
+                                [] { return conv_epilogue_enabled(); }};
 struct Exec : ExecBase {
-  const BackwardChain& c;
+  BackwardChain c;
   std::unordered_map<size_t, LazyResult>& lazy;
   const std::vector<BackwardStage>& S = c.stages;
   std::vector<const Handler*> stage_handlers = per_stage<const Handler*>(nullptr);
@@ -2661,9 +2683,9 @@ struct Exec : ExecBase {
                                                           p3m = per_stage<std::array<std::shared_ptr<Conv3x3wPacked>, 9>>();
   std::vector<std::array<std::shared_ptr<Conv3x3wPacked>, 3>> p3sum = per_stage<std::array<std::shared_ptr<Conv3x3wPacked>, 3>>();
 
-  Exec(const BackwardChain& chain, const std::vector<std::shared_ptr<DeferredNode>>& o,
+  Exec(BackwardChain chain, const std::vector<std::shared_ptr<DeferredNode>>& o,
      std::unordered_map<size_t, LazyResult>& l, R* runtime)
-    : ExecBase(o, runtime, chain.stages.size(), "backward chain", "npu_chain.bwd"), c(chain), lazy(l) {
+    : ExecBase(o, runtime, chain.stages.size(), backward_exec::contract), c(std::move(chain)), lazy(l) {
       for (size_t k = 0; k < n_st; ++k) {
         stage_handlers[k] = &handlers().at(S[k].handler);
         tensor_rows[k].resize(S[k].input_plan.tensors.size());
@@ -2706,7 +2728,7 @@ struct Exec : ExecBase {
     return true;
   }
 
-  bool prepare_metadata() {
+  bool prepare_metadata() override {
     if (!geometry()) return false;
     for (size_t k = 0; k < n_st; ++k) {
       (this->*stage_handlers[k]->declare_output)(k);
@@ -2721,7 +2743,7 @@ struct Exec : ExecBase {
   // Backward prerequisites are already stages of its main joined stream.
   bool run_prerequisites() { return true; }
 
-  bool run() {
+  bool run() override {
     TORCH_CHECK(rt, "backward execution needs a runtime after metadata preparation");
     return execution_pipeline::run(*this);
   }
@@ -3991,27 +4013,10 @@ const std::map<std::string, Handler>& handlers() {
 }
 }  // namespace backward_exec
 
-std::unique_ptr<backward_exec::Exec> prepare_backward_chain(
-    const BackwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order,
+std::unique_ptr<chain_exec::ExecBase> prepare_backward_chain(
+    BackwardChain c, const std::vector<std::shared_ptr<DeferredNode>>& order,
     std::unordered_map<size_t, LazyResult>& lazy) {
-  if (g_npu_mode.load(std::memory_order_relaxed) == 0 || !conv_epilogue_enabled() || !lazy_pointwise_enabled())
-    return nullptr;
-  ScopedMappedCpu phase("npu_chain.bwd_metadata");
-  auto execution = std::make_unique<backward_exec::Exec>(c, order, lazy, nullptr);
-  if (!execution->prepare_metadata()) return nullptr;
-  return execution;
-}
-
-bool run_backward_chain(std::unique_ptr<backward_exec::Exec>& prepared) {
-  auto* rt = conv3x3w_runtime_slot().get();
-  if (!rt || g_npu_mode.load(std::memory_order_relaxed) == 0 || !conv_epilogue_enabled() ||
-      !lazy_pointwise_enabled()) {
-    return false;
-  }
-  ScopedMappedCpu prep_phase("npu_chain.bwd_prepare");  // includes the submission
-  auto execution = std::move(prepared);
-  execution->rt = rt;
-  return execution->run();
+  return chain_exec::prepare<backward_exec::Exec>(backward_exec::contract, std::move(c), order, lazy, nullptr);
 }
 
 namespace step_plan {

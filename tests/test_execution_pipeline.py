@@ -17,6 +17,8 @@ class ExecutionPipelineTest(unittest.TestCase):
 #include <cassert>
 #include <stdexcept>
 #include <vector>
+#include <memory>
+#include <algorithm>
 struct Execution {
   std::vector<int> events;
   int failure = -1;
@@ -30,6 +32,17 @@ struct Execution {
   bool bind() { return step(5); }
   void dispatch() { step(6); if (throw_dispatch) throw std::runtime_error("dispatch failed"); }
   void results() { step(7); }
+};
+struct OwnedBase {
+  virtual ~OwnedBase() = default;
+  virtual int id() const = 0;
+};
+struct Owned : OwnedBase {
+  int value;
+  std::vector<int>& events;
+  Owned(int n, std::vector<int>& out) : value(n), events(out) {}
+  ~Owned() override { events.push_back(100 + value); }
+  int id() const override { return value; }
 };
 int main() {
   Execution good;
@@ -48,6 +61,35 @@ int main() {
   bool caught = false;
   try { execution_pipeline::run(bad); } catch (const std::runtime_error&) { caught = true; }
   assert(caught && bad.events.back() == 6 && bad.events.size() == 7);
+
+  std::vector<int> events;
+  std::multimap<size_t, std::unique_ptr<OwnedBase>> prepared;
+  prepared.emplace(3, std::make_unique<Owned>(1, events));
+  prepared.emplace(3, nullptr);
+  prepared.emplace(3, std::make_unique<Owned>(2, events));
+  prepared.emplace(5, std::make_unique<Owned>(3, events));
+  auto disabled = [&](auto& owner) { events.push_back(owner->id()); return false; };
+  execution_pipeline::run_submissions_at(prepared, 2, disabled);
+  assert(events.empty() && prepared.size() == 4);
+  execution_pipeline::run_submissions_at(prepared, 3, disabled);
+  assert((events == std::vector<int>{1,101,2,102}));
+  assert(prepared.size() == 1);
+  execution_pipeline::run_submissions_at(prepared, 5, [&](auto& owner) {
+    auto local = std::move(owner);
+    events.push_back(local->id());
+  });
+  assert(prepared.empty() && (events == std::vector<int>{1,101,2,102,3,103}));
+  prepared.emplace(6, std::make_unique<Owned>(4, events));
+  prepared.emplace(6, std::make_unique<Owned>(5, events));
+  caught = false;
+  try {
+    execution_pipeline::run_submissions_at(prepared, 6, [&](auto&) { throw std::runtime_error("prepare failed"); });
+  } catch (const std::runtime_error&) { caught = true; }
+  assert(caught && prepared.size() == 2 && events.back() == 103);
+  prepared.clear();
+  assert(events.size() == 8);
+  std::sort(events.begin() + 6, events.end());
+  assert(events[6] == 104 && events[7] == 105);
 }
 '''
         with tempfile.TemporaryDirectory() as folder:

@@ -10465,11 +10465,8 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // The step plan's submissions, each run at its start node (its first
   // stage's, or a FromDx2 stage's conv backward before it; the planner put
   // everything it reads before that); their conv and add nodes are then done.
-  std::unordered_map<size_t, ForwardChain> chains;
-  std::unordered_map<size_t, BackwardChain> bchains;
-  // These reference chains/order and die before them. Erase each after its
-  // submission so preparation does not extend device-buffer lifetimes.
-  std::unordered_map<size_t, std::unique_ptr<forward_exec::Exec>> prepared_forward;
+  std::multimap<size_t, ForwardChain> chains;
+  std::multimap<size_t, BackwardChain> bchains;
   // Replay: per graph structure its plan and buffers (ReplayArena).
   struct ReplayEntry {
     step_plan::Plan plan;
@@ -10587,14 +10584,16 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // planner missed) runs its nodes per op, never a chain again.
   thread_local bool in_chain = false;
   std::unordered_map<size_t, LazyResult> lazy;
-  std::unordered_map<size_t, std::unique_ptr<backward_exec::Exec>> prepared_backward;
+  // Multiple submissions may share an event. Keep preparation insertion order,
+  // and release each owner before the next submission. lazy outlives them.
+  std::multimap<size_t, std::unique_ptr<chain_exec::ExecBase>> prepared;
   if (has_plan && !in_chain) {
     // No graph node, pending writer, input pack or hardware context load may
     // run while constructing forward/backward geometry/output declarations.
-    for (const auto& [start, chain] : chains)
-      prepared_forward.emplace(start, prepare_forward_chain(chain, order));
-    for (const auto& [start, chain] : bchains)
-      prepared_backward.emplace(start, prepare_backward_chain(chain, order, lazy));
+    for (auto& [start, chain] : chains)
+      prepared.emplace(start, prepare_forward_chain(std::move(chain), order));
+    for (auto& [start, chain] : bchains)
+      prepared.emplace(start, prepare_backward_chain(std::move(chain), order, lazy));
   }
   // Batch starts belong to the pure plan. Deferred jobs only execute them.
   struct PlanStart {
@@ -10612,14 +10611,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       // its producer if pending (the planner put those before the chain),
       // never writers recorded later (the optimizer's update of a weight).
       LazyInside inside;
-      if (auto it = prepared_forward.find(i); it != prepared_forward.end()) {
-        if (it->second) run_forward_chain(it->second);
-        prepared_forward.erase(it);
-      }
-      if (auto it = prepared_backward.find(i); it != prepared_backward.end()) {
-        if (it->second) run_backward_chain(it->second);
-        prepared_backward.erase(it);
-      }
+      execution_pipeline::run_submissions_at(prepared, i, chain_exec::run_prepared);
     }
     if (auto it = lazy.find(i); it != lazy.end() && !order[i]->done) {
       run_lazy_result(*order[i], it->second);

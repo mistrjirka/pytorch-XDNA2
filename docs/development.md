@@ -1371,10 +1371,30 @@ profiler scope at the same point and keeps the original submission labels.
 Backward copy/phase prerequisites already belong to its main joined stream,
 so its external-prerequisite hook is empty, not a claim that no work exists.
 
-Forward/backward state owners and stage handler families remain separate.
-This shares the phase controller, not the complete executor or optimizer
-schedule. B4 authority, graph-global value lifetimes/layouts, active B5, C1 and
+Forward/backward still have specialized state classes and stage handler
+families. Their lifecycle uses the common owner below. The phase controller
+is not the complete executor or optimizer schedule. B4 authority, graph-global value lifetimes/layouts, active B5, C1 and
 remaining engines still need migration.
+
+### Common prepared-execution ownership
+
+One prepared-event container owns forward and backward execution through the
+common base interface. Stable executor contracts carry enable checks and the
+unchanged metadata/prepare/submission labels. Shared preparation stays outside
+the replay-map lock and after the active-arena guard.
+
+Each executor owns its moved chain metadata, so stage and slot references do
+not borrow a caller container. The executor itself never moves. The event map
+preserves multiple submissions at one start, with forwards before backwards as
+before. Each owner dies before the next submission, even when execution is
+disabled. A running owner still dies inside its prepare profiler scope.
+The lazy-result map outlives all prepared owners.
+
+Pure tests cover duplicate events, null/disabled owners, move-consumption,
+immediate destruction, future events and exception propagation. Specialized
+family state/model adapters and weight-update ownership remain migration work.
+This does not complete common stage lowering, bounded saved-value lifetimes,
+B4 scheduling/hazards, active B5 or C1.
 
 ### Native compiler service
 
