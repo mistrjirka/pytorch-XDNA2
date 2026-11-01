@@ -1324,6 +1324,25 @@ sources do not invoke the boundary callback, and reject missing, mismatched or
 overflowing expansions. Row strides, future opaque formats, full source-layout
 propagation, transformed dW and B4 hazards remain unfinished.
 
+### Transformed dW operand declarations
+
+`dw_operand_geometry.h` describes effective activation, gradient and 3x3 weight
+shapes before phase or image transforms run. It represents center-tap, phase00,
+image columns, four phase channels and transposed phase channels as typed
+operations. The existing execution shell consumes those shapes and validates
+its prepared operands before allocating the dummy 3x3 weight. Source data work,
+pending result remapping and bias reduction keep their original order.
+
+A column transform also describes a reusable 64-channel stem alternative when
+that layout can exist. Availability still resolves at the existing publisher
+lookup point. A future whole-step caller must connect it to the declared
+forward publisher, not inspect a future stem tag or infer no work from an
+absent job. This is shape description, not completed early dW scheduling.
+
+The old host phase/image transforms and result remap remain D3 coverage work.
+Source row strides, bounded saved-value lifetimes, state initialization/hazards,
+active whole-step selection and the shared executor are still unfinished.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

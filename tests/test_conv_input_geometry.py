@@ -65,6 +65,63 @@ int main() {
             run = subprocess.run([str(binary)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
 
+    def test_effective_weight_gradient_operands(self):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        source = r'''
+#include "dw_operand_geometry.h"
+#include <cassert>
+using namespace dw_operand_geometry;
+int main() {
+  auto direct = plan({2, 96, 12, 10}, {2, 32, 12, 10}, {32, 96, 1, 1}, 1, 0, false);
+  assert(direct && std::holds_alternative<Center>(direct->primary.transform) && !direct->stem);
+  assert((direct->primary.weight == Shape{32, 96, 3, 3}));
+  auto odd = plan({2, 96, 17, 11}, {2, 32, 9, 6}, {32, 96, 1, 1}, 2, 0, false);
+  assert(odd && std::holds_alternative<Phase00>(odd->primary.transform));
+  assert((odd->primary.input == Shape{2, 96, 9, 6}));
+  auto four = plan({2, 64, 12, 10}, {2, 128, 6, 5}, {128, 64, 4, 4}, 2, 1, false);
+  assert(four && std::holds_alternative<Phases>(four->primary.transform));
+  assert((four->primary.input == Shape{2, 256, 6, 5}));
+  assert((four->primary.weight == Shape{128, 256, 3, 3}));
+  auto transposed = plan({2, 128, 6, 5}, {2, 64, 12, 10}, {128, 64, 4, 4}, 2, 1, true);
+  assert(transposed && std::holds_alternative<TransposedPhases>(transposed->primary.transform));
+  assert((transposed->primary.input == Shape{2, 256, 6, 5}));
+  assert((transposed->primary.gradient == Shape{2, 128, 6, 5}));
+  assert((transposed->primary.weight == Shape{128, 256, 3, 3}));
+  auto resnet = plan({16, 3, 224, 224}, {16, 64, 112, 112}, {64, 3, 7, 7}, 2, 3, false);
+  assert(resnet && std::holds_alternative<Columns>(resnet->primary.transform));
+  assert((resnet->primary.input == Shape{16, 147, 112, 112}));
+  assert(resnet->stem && std::holds_alternative<StemRows>(resnet->stem->transform));
+  assert((resnet->stem->input == Shape{16, 64, 112, 112}));
+  assert((resnet->stem->weight == Shape{64, 64, 3, 3}));
+  auto style = plan({40, 3, 144, 144}, {40, 32, 144, 144}, {32, 3, 9, 9}, 1, 4, false);
+  assert(style && style->stem);
+  assert((style->primary.input == Shape{40, 243, 144, 144}));
+  auto wide = plan({2, 8, 32, 32}, {2, 64, 16, 16}, {64, 8, 7, 7}, 2, 3, false);
+  assert(wide && !wide->stem && wide->primary.input[1] == 392);
+  assert(!plan({2, 64, 13, 10}, {2, 128, 6, 5}, {128, 64, 4, 4}, 2, 1, false));
+  assert(!plan({2, 128, 6, 5}, {2, 64, 13, 10}, {128, 64, 4, 4}, 2, 1, true));
+  assert(!plan({2, 96, 17, 11}, {2, 32, 8, 6}, {32, 96, 1, 1}, 2, 0, false));
+  assert(!plan({2, 96, 17, 11}, {2, 32, 9, 6}, {32, 95, 1, 1}, 2, 0, false));
+  assert(!plan({2, 96, 17, 11}, {3, 32, 9, 6}, {32, 96, 1, 1}, 2, 0, false));
+  assert(!plan({2, 64, 12, 10}, {2, 128, 12, 10}, {128, 64, 3, 3}, 1, 1, false));
+  assert(!plan({2, 64, 12, 10}, {2, 128, 12, 10}, {128, 64, 1, 1}, 0, 0, false));
+  assert(!plan({1, 1, 12, 10}, {1, 1, 12, 10}, {1, 1, 1, 1}, 1,
+               std::numeric_limits<int64_t>::max(), false));
+  assert(!valid_shape({std::numeric_limits<int64_t>::max(), 2, 1, 1}));
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / "dw_geometry.cpp", Path(folder) / "dw_geometry"
+            cpp.write_text(source)
+            root = Path(__file__).resolve().parents[1]
+            built = subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(root / "xdna_train/_native"),
+                                    str(cpp), "-o", str(binary)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

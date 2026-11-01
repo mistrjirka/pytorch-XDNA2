@@ -1,0 +1,75 @@
+#pragma once
+
+#include "conv_input_geometry.h"
+#include <optional>
+
+namespace dw_operand_geometry {
+using conv_input_geometry::Shape;
+struct Center {};
+struct Phase00 {};
+struct Columns {};
+struct Phases {};
+struct TransposedPhases {};
+struct StemRows {};
+using Transform = std::variant<Center, Phase00, Columns, Phases, TransposedPhases, StemRows>;
+struct Plan {
+  Transform transform;
+  Shape input, gradient, weight;
+};
+struct Choices {
+  Plan primary;
+  // Availability belongs to the forward publisher, not a guessed future tag.
+  std::optional<Plan> stem;
+};
+inline bool valid_shape(const Shape& shape) {
+  int64_t count = 1;
+  for (int64_t size : shape) {
+    if (size <= 0 || count > std::numeric_limits<int64_t>::max() / size) return false;
+    count *= size;
+  }
+  return true;
+}
+inline std::optional<Choices> plan(const Shape& input, const Shape& gradient, const Shape& weight,
+                                   int64_t stride, int64_t padding, bool transposed) {
+  if (!valid_shape(input) || !valid_shape(gradient) || !valid_shape(weight) || weight[2] != weight[3] ||
+      input[0] != gradient[0] || stride <= 0 || padding < 0) return std::nullopt;
+  const int64_t kernel = weight[2];
+  if (input[1] != weight[transposed ? 0 : 1] || gradient[1] != weight[transposed ? 1 : 0]) return std::nullopt;
+  Plan result{Center{}, input, gradient, {gradient[1], input[1], 3, 3}};
+  if (!transposed) {
+    try {
+      if (gradient[2] != conv_input_geometry::output_axis(input[2], kernel, stride, padding) ||
+          gradient[3] != conv_input_geometry::output_axis(input[3], kernel, stride, padding)) return std::nullopt;
+    } catch (const std::invalid_argument&) { return std::nullopt; }
+  }
+  if (!transposed && kernel == 1 && padding == 0 && (stride == 1 || stride == 2)) {
+    if (stride == 2) {
+      result.transform = Phase00{};
+      result.input[2] = (input[2] - 1) / 2 + 1;
+      result.input[3] = (input[3] - 1) / 2 + 1;
+    }
+  } else if (kernel == 4 && stride == 2 && padding == 1) {
+    const auto& source = transposed ? gradient : input;
+    if (source[2] % 2 || source[3] % 2 || source[1] > std::numeric_limits<int64_t>::max() / 4) return std::nullopt;
+    result.transform = transposed ? Transform{TransposedPhases{}} : Transform{Phases{}};
+    result.input = {source[0], 4 * source[1], source[2] / 2, source[3] / 2};
+    result.gradient = transposed ? input : gradient;
+    if (result.input[2] != result.gradient[2] || result.input[3] != result.gradient[3]) return std::nullopt;
+    result.weight = {result.gradient[1], result.input[1], 3, 3};
+  } else if (!transposed && kernel != 3 && input[1] <= (512 / kernel) / kernel) {
+    result.transform = Columns{};
+    result.input = {input[0], input[1] * kernel * kernel, gradient[2], gradient[3]};
+    result.weight = {gradient[1], result.input[1], 3, 3};
+  } else return std::nullopt;
+  if (!valid_shape(result.input) || !valid_shape(result.weight)) return std::nullopt;
+  Choices choices{result, std::nullopt};
+  if (std::holds_alternative<Columns>(result.transform) && stride <= (64 / input[1]) / stride) {
+    const auto shift = conv_input_geometry::stem_shift(kernel, stride, padding, input[1]);
+    if (shift.channels <= 64) {
+      Plan stem{StemRows{}, {input[0], 64, gradient[2], gradient[3]}, gradient, {gradient[1], 64, 3, 3}};
+      if (valid_shape(stem.input) && valid_shape(stem.weight)) choices.stem = stem;
+    }
+  }
+  return choices;
+}
+}  // namespace dw_operand_geometry

@@ -60,6 +60,7 @@
 #include "program_stream.h"
 #include "window_inputs.h"
 #include "conv_input_geometry.h"
+#include "dw_operand_geometry.h"
 #include "forward_row_values.h"
 #include "gradient_sources.h"
 #include "backward_stage.h"
@@ -9272,47 +9273,36 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
       stride.size() != 2 || stride[0] != stride[1] || padding.size() != 2 || padding[0] != padding[1]) {
     return std::nullopt;
   }
+  using namespace dw_operand_geometry;
   const int64_t K = weight.size(2), s = stride[0].expect_int(), pd = padding[0].expect_int();
-  enum class Kind { K1, Im2col, K4, K4T, Stem } kind;
-  if (!transposed && K == 1 && pd == 0 && (s == 1 || s == 2)) {
-    kind = Kind::K1;
-  } else if (!transposed && K == 4 && s == 2 && pd == 1) {
-    kind = Kind::K4;
-  } else if (transposed && K == 4 && s == 2 && pd == 1 && output_padding.size() == 2 && output_padding[0] == 0 &&
-             output_padding[1] == 0) {
-    kind = Kind::K4T;
-  } else if (!transposed && K != 3 && input.size(1) * K * K <= 512) {
-    kind = Kind::Im2col;
-  } else {
-    return std::nullopt;
-  }
-  // The 3x3 stride-1 dW's operands: x3, dy3 (its grad_output).
+  if (transposed && (output_padding.size() != 2 || output_padding[0] != 0 || output_padding[1] != 0)) return std::nullopt;
+  auto shape = [](const at::Tensor& tensor) { return Shape{tensor.size(0), tensor.size(1), tensor.size(2), tensor.size(3)}; };
+  const auto choices = dw_operand_geometry::plan(shape(input), shape(grad_output), shape(weight), s, pd, transposed);
+  if (!choices) return std::nullopt;
+  auto selected = choices->primary;
   at::Tensor x3, dy3;
-  if (kind == Kind::K1) {
-    x3 = s == 2 ? phase00(input) : input;
-    dy3 = grad_output;
-  } else if (kind == Kind::Im2col) {
-    // The forward's stem rows when it made them (their pad ring is data: only
-    // the dW's direct read, never a host pack, may take them).
-    auto sr = s == stride[1].expect_int() && pd == padding[1].expect_int() ? stem_rows_of(input, K, s, pd) : nullptr;
+  if (std::holds_alternative<Center>(selected.transform)) { x3 = input; dy3 = grad_output; }
+  else if (std::holds_alternative<Phase00>(selected.transform)) { x3 = phase00(input); dy3 = grad_output; }
+  else if (std::holds_alternative<Columns>(selected.transform)) {
+    // The publisher chooses whether reusable stem rows exist. Describing both
+    // shapes does not run that publisher or make an absent tag mean no work.
+    auto sr = stem_rows_of(input, K, s, pd);
     if (sr && conv_direct_input(sr->rows) && conv3x3w_strips(sr->rows.size(3)).s == 1) {
-      kind = Kind::Stem;
+      if (!choices->stem || shape(sr->rows) != choices->stem->input) return std::nullopt;
+      selected = *choices->stem;
       x3 = sr->rows;
-    } else {
-      x3 = im2col_operands(input, weight, stride, padding).first;
-    }
+    } else x3 = im2col_operands(input, weight, stride, padding).first;
     dy3 = grad_output;
-  } else if (kind == Kind::K4) {
-    if (input.size(2) % 2 || input.size(3) % 2) return std::nullopt;
-    x3 = phase_channels(input);
-    dy3 = grad_output;
-  } else {
-    if (grad_output.size(2) % 2 || grad_output.size(3) % 2) return std::nullopt;
+  } else if (std::holds_alternative<Phases>(selected.transform)) { x3 = phase_channels(input); dy3 = grad_output; }
+  else {
     x3 = phase_channels(grad_output);
     dy3 = input;
   }
-  const int64_t co = dy3.size(1), ci = x3.size(1);
-  auto w3 = xdna_empty_like_shape({c10::SymInt(co), c10::SymInt(ci), c10::SymInt(3), c10::SymInt(3)}, weight.scalar_type());
+  TORCH_CHECK(shape(x3) == selected.input && shape(dy3) == selected.gradient,
+              "transformed dW operands do not match their declared geometry");
+  const auto& wshape = selected.weight;
+  auto w3 = xdna_empty_like_shape({c10::SymInt(wshape[0]), c10::SymInt(wshape[1]), c10::SymInt(wshape[2]), c10::SymInt(wshape[3])},
+                                 weight.scalar_type());
   const std::vector<c10::SymInt> one = {1, 1}, zero = {0, 0};
   auto plan = dw_slot->plan(x3, dy3, w3, one, one, one, false, zero, 1);
   if (!plan || !dw_slot->ready(*plan)) return std::nullopt;
@@ -9322,16 +9312,16 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
   const int64_t C = weight.size(1);  // a transposed conv's weight is (cin, cout, 4, 4): C = cout
   auto gw = xdna_empty_like_shape(weight.sym_sizes(), weight.scalar_type());
   auto dst = cpu_alias_unchecked(gw);
-  auto job = std::make_shared<DeferredHostJob>([gw3, dst, kind, K, C, s, pd]() mutable {
+  auto job = std::make_shared<DeferredHostJob>([gw3, dst, transform = selected.transform, K, C, s, pd]() mutable {
     ensure_host_current(gw3);
     const auto src = cpu_alias(gw3);  // (co, ci, 3, 3)
-    if (kind == Kind::Stem) {
+    if (std::holds_alternative<StemRows>(transform)) {
       stem_shift_taps(K, s, pd, C, [&](int64_t ch0, int64_t ty, int64_t tx, int64_t ky, int64_t kx) {
         dst.select(3, kx).select(2, ky).copy_(src.narrow(1, ch0, C).select(3, tx).select(2, ty));
       });
-    } else if (kind == Kind::K1) {
+    } else if (std::holds_alternative<Center>(transform) || std::holds_alternative<Phase00>(transform)) {
       dst.copy_(src.narrow(2, 1, 1).narrow(3, 1, 1));
-    } else if (kind == Kind::Im2col) {
+    } else if (std::holds_alternative<Columns>(transform)) {
       dst.copy_(src.select(3, 1).select(2, 1).reshape(dst.sizes()));
     } else {
       // (co, ph C + c, ty, tx) -> (co, c, 2 ty - 1 + a, 2 tx - 1 + b), the
