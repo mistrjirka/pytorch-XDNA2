@@ -25,7 +25,9 @@ class DeferredBatchesTest(unittest.TestCase):
 #include <vector>
 struct XdnaConv3x3wDwRuntime {};
 struct Conv3x3wDwJob {};
+uint64_t next_job=0;
 struct DeferredHostJob {
+  const uint64_t id=next_job++;
   enum class State {Pending,Running,Done,Dropped};
   State state = State::Pending;
   std::mutex m;
@@ -69,20 +71,21 @@ int main(){
   add(0,State::Pending,&other);
   add(4,State::Done,&rt);
   add(4,State::Dropped,&rt);
+  add(123,State::Pending,&rt);
   pending_dws().v.push_back({{},&rt,std::make_shared<Conv3x3wDwJob>(),0});
-  const deferred_batches::Demand demand({0,2,4},{0,2});
+  const deferred_batches::Bound demand(deferred_batches::Demand({0,2,4},{0,2}), {keep[3]->id,keep[4]->id});
   auto selected=claim_pending_dws(&rt,nullptr,&demand);
   assert(selected.items.size()==3 && g_planned_dw_claims==1);
-  assert(pending_dws().v.size()==3);
+  assert(pending_dws().v.size()==4);
   assert(keep[1]->state==State::Running && keep[2]->state==State::Pending);
   assert(keep[6]->state==State::Pending);
   // A direct reader already owns its job, even if outside this batch demand.
   assert(keep[2]->claim());
   auto own=claim_pending_dws(&rt,future.get(),&demand);
-  assert(own.items.size()==1 && !own.items[0].job && pending_dws().v.size()==2);
+  assert(own.items.size()==1 && !own.items[0].job && pending_dws().v.size()==3);
   add(4,State::Pending,&rt);
   auto legacy=claim_pending_dws(&rt,nullptr);
-  assert(legacy.items.size()==1 && pending_dws().v.size()==2);
+  assert(legacy.items.size()==2 && pending_dws().v.size()==2);
   assert(keep[1]->state==State::Running && keep[6]->state==State::Pending);
 }
 '''

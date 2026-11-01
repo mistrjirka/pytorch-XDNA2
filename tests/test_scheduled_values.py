@@ -15,6 +15,7 @@ class ScheduledValuesTest(unittest.TestCase):
         source = r'''
 #include "scheduled_values.h"
 #include "deferred_batches.h"
+#include "deferred_jobs.h"
 #include <cassert>
 #include <memory>
 #include <utility>
@@ -35,6 +36,16 @@ int main() {
     bool rejected = false;
     try { Demand({0},{1}); } catch (const std::invalid_argument&) { rejected = true; }
     assert(rejected);
+    const Bound bound(demand,{9,0,9});
+    assert(bound.classify(99,9) == Disposition::External);
+    assert(bound.classify(std::nullopt,0) == Disposition::External);
+    assert(bound.classify(99,8) == Disposition::Unrequested);
+    assert(bound.classify(4,9) == Disposition::Later);
+    assert(bound.classify(0,8) == Disposition::Planned);
+    const auto known = deferred_jobs::merge({deferred_jobs::Known{{3,0}}, deferred_jobs::Known{{0,2}}});
+    assert((std::get<deferred_jobs::Known>(known).jobs == std::vector<uint64_t>{0,2,3}));
+    assert(std::holds_alternative<deferred_jobs::Opaque>(deferred_jobs::merge({known,deferred_jobs::Opaque{}})));
+    assert(std::get<deferred_jobs::Known>(deferred_jobs::merge({})).jobs.empty());
   }
   using Key = std::pair<size_t,size_t>;
   scheduled_values::Store<Key, Value> values;

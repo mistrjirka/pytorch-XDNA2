@@ -71,6 +71,7 @@
 #include "row_declarations.h"
 #include "scheduled_values.h"
 #include "deferred_batches.h"
+#include "deferred_jobs.h"
 #include "adam_layout.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
@@ -427,10 +428,12 @@ XdnaBoCache& bo_cache() {
 // always reports "deferred", the state here says whether the job has started,
 // so the allocator can drop a job nobody started but must wait for a running
 // one (it writes into the BO that is being released).
+std::atomic<uint64_t> g_deferred_job_ids{0};
 struct DeferredHostJob {
   enum class State { Pending, Running, Done, Dropped };
 
-  explicit DeferredHostJob(std::function<void()> work) : fn(std::move(work)) {}
+  explicit DeferredHostJob(std::function<void()> work, deferred_jobs::Inputs inputs = deferred_jobs::Opaque{})
+      : id(g_deferred_job_ids.fetch_add(1, std::memory_order_relaxed)), inputs(std::move(inputs)), fn(std::move(work)) {}
 
   // True if the caller now owns the run (Pending -> Running).
   bool claim() {
@@ -496,6 +499,8 @@ struct DeferredHostJob {
   std::condition_variable cv;
   State state = State::Pending;
   std::exception_ptr err;
+  const uint64_t id;
+  deferred_jobs::Inputs inputs;  // finalized before publication, no resource owners
   std::function<void()> fn;
   std::atomic<bool> consumed{false};  // a reader has asked for it (epoch bookkeeping)
   bool ends_dw_epoch = true;  // a dW: its first reader ends the async dW epoch
@@ -1437,6 +1442,27 @@ XdnaAllocation* xdna_allocation_of(c10::StorageImpl* storage) {
   return a != nullptr && a->magic == kXdnaAllocationMagic ? a : nullptr;
 }
 
+// Prerequisite inspection must not execute pending graph or tensor work.
+deferred_jobs::Inputs pending_dw_inputs(const at::Tensor& tensor) {
+  if (!tensor.defined() || tensor.device().type() != kXdnaType) return deferred_jobs::Known{};
+  auto* allocation = xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
+  if (!allocation) return deferred_jobs::Opaque{};
+  std::shared_ptr<DeferredHostJob> job;
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    job = allocation->pending_host_write;
+  }
+  if (job) {
+    std::lock_guard<std::mutex> lock(job->m);
+    if (job->state == DeferredHostJob::State::Done && !job->err) return deferred_jobs::Known{};
+    return job->inputs;
+  }
+  if (allocation->pending_value.load(std::memory_order_acquire)) return deferred_jobs::Opaque{};
+  std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+  return allocation->virtual_value ? deferred_jobs::Inputs{deferred_jobs::Opaque{}}
+                                   : deferred_jobs::Inputs{deferred_jobs::Known{}};
+}
+
 // Output adoption for host compute.
 //
 // Many XDNA ops run a CPU kernel on aliases of XRT memory.  CPU kernels that
@@ -1970,6 +1996,7 @@ bool defer_copy_behind_pending_write(const at::Tensor& src, const at::Tensor& ds
         src_job->run_or_wait();
         dst_view.copy_(src_view, false);
       });
+  job->inputs = src_job->inputs;
   set_pending_host_write(dst, job);
   DeferredJobLauncher::instance().add(job);
   return true;
@@ -4381,6 +4408,7 @@ struct Conv3x3wDwJob {
   // A scalar invocation identity, not a retained node. Clearing completed
   // operands also clears this origin; missing origin never means no work.
   std::optional<uint64_t> producer;
+  std::shared_ptr<const deferred_batches::Bound> batch;  // metadata only, bound before a pending job is claimed
   std::shared_ptr<Conv3x3wPacked> x_buf, d_buf;
   std::shared_ptr<XdnaConvRows> x_rows, d_rows;
   std::shared_ptr<Conv3x3wMatRows> x_mat;  // x_rows came from it: wait before reading
@@ -4898,6 +4926,19 @@ void register_pending_dw(PendingDw e) {
   p.v.push_back(std::move(e));
 }
 
+void bind_pending_dw_inputs(const std::shared_ptr<const deferred_batches::Bound>& demand) {
+  auto& pending = pending_dws();
+  std::lock_guard<std::mutex> lock(pending.m);
+  for (auto& entry : pending.v) {
+    auto job = entry.job.lock();
+    if (!job) continue;
+    const auto disposition = demand->classify(entry.producer, job->id);
+    if (disposition != deferred_batches::Disposition::Planned && disposition != deferred_batches::Disposition::External) continue;
+    std::lock_guard<std::mutex> job_lock(job->m);
+    if (job->state == DeferredHostJob::State::Pending) entry.dw->batch = demand;
+  }
+}
+
 // A batch of claimed dW jobs: each one's passes at `off` of the C tiles.
 struct DwBatch {
   struct Item {
@@ -4912,7 +4953,7 @@ struct DwBatch {
 // Planned consumers claim their declared current-invocation work. Direct
 // readers keep the old all-pending behavior and always include their own job.
 DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own,
-                          const deferred_batches::Demand* demand = nullptr) {
+                          const deferred_batches::Bound* demand = nullptr) {
   DwBatch b;
   auto& p = pending_dws();
   std::lock_guard<std::mutex> lock(p.m);
@@ -4924,13 +4965,11 @@ DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own,
       return true;
     }
     if (e.rt != rt) return false;
-    const auto disposition = demand ? demand->classify(e.producer) : deferred_batches::Disposition::External;
-    if (disposition == deferred_batches::Disposition::Later) {
+    const auto disposition = demand ? demand->classify(e.producer, job->id) : deferred_batches::Disposition::External;
+    if (disposition == deferred_batches::Disposition::Later || disposition == deferred_batches::Disposition::Unrequested) {
       std::lock_guard<std::mutex> job_lock(job->m);
       return job->state == DeferredHostJob::State::Done || job->state == DeferredHostJob::State::Dropped;
     }
-    // TODO(B4/C1): replace foreign/unplanned compatibility admission with
-    // explicit external gradient prerequisites, including transformed copies.
     if (!job->claim()) {
       // Running: its own run_dw_batch (its claimer) still needs the entry.
       std::lock_guard<std::mutex> job_lock(job->m);
@@ -4997,7 +5036,8 @@ void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
     std::lock_guard<std::mutex> lock(rt->mutex);
     rt->load_kernel();
   }
-  auto b = claim_pending_dws(rt, own);
+  const auto demand = own ? own->batch : nullptr;
+  auto b = claim_pending_dws(rt, own, demand.get());
   auto& prog = weight_update_program(*rt->program);
   chain_exec::StreamList stream;
   std::vector<chain_exec::Targets> targets;
@@ -5386,7 +5426,7 @@ void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const a
       const auto* st = static_cast<const uint16_t*>(s->ptr);
       for_each_value(geo, [&](int64_t base, int64_t j, int64_t w) { dst[w] = st[base + (2 + int64_t(i)) * kChunk + j]; });
       g_npu_adam_host_fills.fetch_add(1, std::memory_order_relaxed);
-    }));
+    }, deferred_jobs::Known{}));
     q.pmv_alloc[i] = allocation_from_tensor(*pmv[i]);
     q.pmv_epoch[i] = write_epoch_of(*pmv[i]);
   }
@@ -5437,6 +5477,23 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   // something else already started (a reader of its gradient) is awaited;
   // a gradient the step packs from the tensor is read here (the host
   // fallback's too: it would read them after the NPU step, a switch back).
+  std::shared_ptr<const deferred_batches::Bound> bound_batch;
+  if (const auto* demand = planned_optimizer_batch("dw")) {
+    std::vector<deferred_jobs::Inputs> inputs;
+    for (const auto& gradient : gs) {
+      auto input = pending_dw_inputs(gradient);
+      if (std::holds_alternative<deferred_jobs::Opaque>(input)) {
+        // Opaque callbacks are real input work, not permission to claim all
+        // foreign jobs. Resolve this value before changing any parameter.
+        ensure_host_current(gradient);
+        input = deferred_jobs::Known{};
+      }
+      inputs.push_back(std::move(input));
+    }
+    auto merged = deferred_jobs::merge(inputs);
+    bound_batch = std::make_shared<const deferred_batches::Bound>(*demand, std::get<deferred_jobs::Known>(merged).jobs);
+    bind_pending_dw_inputs(bound_batch);
+  }
   std::vector<bool> g_in_state(ps.size(), false);
   // The claimed dW jobs, held here: step_prepare drops q.g_job ("G consumed")
   // before the joined run does their work.
@@ -5471,9 +5528,8 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       std::lock_guard<std::mutex> lock(dwrt->mutex);
       dwrt->load_kernel();
     }
-    const auto* demand = planned_optimizer_batch("dw");
-    if (dwrt->program == slot->program && (!selected || demand))
-      host_dws = claim_pending_dws(dwrt.get(), nullptr, demand);
+    if (dwrt->program == slot->program && (!selected || bound_batch))
+      host_dws = claim_pending_dws(dwrt.get(), nullptr, bound_batch.get());
   }
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> runs;
   std::exception_ptr failure;
@@ -8170,7 +8226,7 @@ std::tuple<at::Tensor, at::Tensor> max_pool2d_with_indices_xdna(
             xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
             xdna_rows_maxpool2x2_bf16(&gi, &rx, opt_data(scale), opt_data(shift), act, slope, &go, 1,
                                       nullptr, ip, nullptr, nullptr);
-          });
+          }, deferred_jobs::Known{});
       set_pending_host_write(idx, job);
       return std::make_tuple(out, idx);
     }
@@ -9372,7 +9428,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
             for (int tx : R4[b]) dst.select(3, 2 * tx - 1 + b).select(2, 2 * ty - 1 + a).copy_(ph.select(3, tx).select(2, ty));
         }
     }
-  });
+  }, pending_dw_inputs(gw3));
   set_pending_host_write(gw, job);
   at::Tensor gb;
   if (output_mask[2]) {
@@ -9634,11 +9690,12 @@ convolution_backward_overrideable_xdna(
         rt->compute_state(s->bo, plan, *job);
         *job = Conv3x3wDwJob();
       });
+      into_state->inputs = deferred_jobs::Known{{into_state->id}};
       into_state->ends_dw_epoch = false;  // its reader (g_read or the engine) ends it
       auto read = std::make_shared<DeferredHostJob>([into_state, q, gw_ptr]() {
         into_state->run_or_wait();
         adam_engine::unpack_g(*q, gw_ptr);
-      });
+      }, into_state->inputs);
       set_pending_host_write(gw, read);
       q->g_job = into_state;
       q->g_read = read;
@@ -9657,6 +9714,7 @@ convolution_backward_overrideable_xdna(
       // helper, when it starts one after the last dX, so starts the batch: it
       // overlaps the rest of backward.
       auto host_job = std::make_shared<DeferredHostJob>([job = w3_dw_job, rt]() { run_dw_batch(rt, job.get()); });
+      host_job->inputs = deferred_jobs::Known{{host_job->id}};
       set_pending_host_write(gw, host_job);
       register_pending_dw({host_job, rt, *w3_dw_plan, w3_dw_job, gw_ptr});
       if (async_dw_enabled()) DeferredJobLauncher::instance().add(host_job);

@@ -1641,6 +1641,31 @@ still admits foreign jobs, while direct per-op readers keep the old batch path.
 State-output jobs still follow selected gradient allocation/epoch dependencies.
 This is not complete job/optimizer authority or active program selection.
 
+### External gradient prerequisite binding
+
+Deferred callbacks now distinguish known dW job IDs from opaque prerequisites.
+Base dW jobs name their unique job ID. G reads, transformed gradients and copies
+inherit those IDs without keeping new node/tensor/buffer owners. CPU-only state
+views and saved-row index conversion explicitly have no dW prerequisite. Other
+callbacks remain opaque until described. Known-empty never means no callback work.
+
+A planned optimizer binds its actual gradient prerequisites before any gradient
+read or parameter update. Opaque values resolve as explicit input work. Bound
+claims admit declared current producers and requested external job IDs, leaving
+unrelated foreign jobs pending. Pending base dW jobs also receive that immutable
+metadata before they are claimed, under existing registry/job locks. Their reader
+path retains the binding while running, so first-state reads cannot escape into
+a global batch. Running jobs are never redirected retroactively.
+
+The durable deferred-batch-scope test warms a schema, creates fresh A/B
+optimizers and leaves both gradients pending across a flush. Each optimizer
+must run exactly its own dW and match first-step CPU fused Adam state. The
+existing async switch is disabled only in this test to expose pending work.
+
+Direct/per-op readers and opaque prerequisite execution still need the common
+C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
+Full saved-value mutation/version authority and active program selection remain open.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the
