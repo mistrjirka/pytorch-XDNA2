@@ -132,6 +132,11 @@ inline Plan compose(const Recipe& recipe, const std::vector<gradient_source::Fin
   for (const auto& effect : recipe.sources) append(effect);
   return plan;
 }
+inline int before_node(int node, const Plan& plan) {
+  if (node < 0) throw std::invalid_argument("backward result has an invalid deadline node");
+  for (const auto& effect : plan.deferred) node = std::min(node, effect.node);
+  return node;
+}
 inline const char* publication_name(const Publication& publication) {
   if (std::holds_alternative<NoNode>(publication)) return "none";
   if (std::holds_alternative<DxRows>(publication)) return "dx";

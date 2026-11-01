@@ -1128,7 +1128,8 @@ selection remain unfinished.
 ### Plan-owned backward result effects
 
 Source selection retains each backward stage's publication mode and lazy
-result recipe. The pure plan composes the ordered actions after placement stabilizes. Publication distinguishes no
+result recipe. Placement composes the ordered actions before checking where
+the stage can run. Publication distinguishes no
 node, adopted dX rows, ordinary rows, epilogue rows with channel statistics and
 BatchNorm results. Lazy actions name graph nodes and their deferred behavior.
 The plan report exposes these as each backward stage's `result` field.
@@ -1485,6 +1486,18 @@ source's effects. Existing execution consumes the same final result plan.
 
 `Grad` still remains in matching, placement/hazard and legacy report adapters.
 This retires result-policy reconstruction, not complete B2/B4 or active B5.
+
+### Effect-owned submission deadlines
+
+Placement composes a stage's result plan once, then runs no later than its
+earliest replaced graph node. This keeps original ops from releasing inputs
+before fused work uses them. Prefix, extra, sum and source effects all contribute,
+including dW-only actions. The deadline rule has no `Kind` or `Grad` cases.
+
+Later coefficient-consumer links do not modify result effects. Final planning
+therefore keeps the already-composed plan instead of rebuilding it. Optimizer
+and dW schedule placeholders retain their existing empty result plans.
+Placement read/hazard and matching/report adapters still need retirement.
 
 ### Native compiler service
 

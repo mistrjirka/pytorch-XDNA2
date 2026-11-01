@@ -681,6 +681,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   // fragments the stage adds to its submission.
   auto place = [&](Stage st, const std::string& family, const std::string& grid,
                    const std::vector<int>& must_local, unsigned needs = 0) -> int {
+    st.results = backward_results::compose(st.result_recipe, st.extras, st.sum_adds);
     std::string key = family + "/" + grid;
     auto it = open.find(key);
     // st with its links into other submissions dropped (they read the
@@ -691,21 +692,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         if (*l >= 0 && p.stages[size_t(*l)].sub != k) *l = -1;
       return e;
     };
-    // A FromDx2 / FromDxT stage replaces its conv backward node's dX: the
-    // submission must run before that node (which would read and release its
-    // inputs).  FromPool likewise: before its pool backward and add nodes.
-    int start = st.kind == Kind::Epi && st.grad == Grad::FromDx2
-                          ? std::min({st.node, st.conv, st.conv2 < 0 ? st.conv : st.conv2})
-                      : st.kind == Kind::Epi && st.grad == Grad::FromDxT ? std::min(st.node, st.conv)
-                      : st.kind == Kind::Epi && st.grad == Grad::FromPool
-                          ? std::min({st.node, st.conv, st.add < 0 ? st.conv : st.add})
-                      : st.kind == Kind::Epi && st.grad == Grad::FromUp
-                          ? std::min({st.node, st.dx_rows ? st.up : st.conv, st.up})
-                      : st.kind == Kind::Up && !st.dx_rows ? std::min(st.node, st.conv)
-                      : st.kind == Kind::Epi && st.grad == Grad::FromOutside && st.add >= 0 ? std::min(st.node, st.add)
-                          : st.node;
-    for (const auto& term : st.extras) start = std::min(start, term.reader);  // its extra adds' results are lazy
-    for (int a : st.sum_adds) start = std::min(start, a);
+    // Replacing work must run before the original node releases its inputs.
+    const int start = backward_results::before_node(st.node, st.results);
     auto can_join = [&](int k) {
       const auto& sub = p.subs[size_t(k)];
       if (program_for(sub.needs | needs).empty()) return false;  // resources: case A
@@ -1634,8 +1622,6 @@ Plan plan_step(const Graph& g) {
     Plan p = plan_pass(g, banned, dataflow);
     if (p.dropped.empty()) {
       p.batch_starts = plan_batch_starts(g, p.subs);
-      for (auto& stage : p.stages)
-        if (!stage.dropped) stage.results = backward_results::compose(stage.result_recipe, stage.extras, stage.sum_adds);
       std::unordered_set<size_t> single_values;
       for (const auto& stage : p.stages)
         if (!stage.dropped && catalogue().stage_handlers.at("fwd").count(kKindNames[int(stage.kind)]))

@@ -30,6 +30,11 @@ int main() {
     assert(results.deferred[5].kind == LazyResult::Op);
     const auto synthetic = compose(Recipe{}, {}, {});
     assert(std::holds_alternative<NoNode>(synthetic.publication) && synthetic.deferred.empty());
+    assert(before_node(61, results) == 31 && before_node(19, results) == 19);
+    assert(before_node(23, synthetic) == 23);
+    bool invalid_deadline = false;
+    try { before_node(-1, synthetic); } catch (const std::invalid_argument&) { invalid_deadline = true; }
+    assert(invalid_deadline);
     bool rejected = false;
     try { compose(Recipe{Rows{}, {}, {{-1, LazyResult::ConvDx}}}, {}, {}); }
     catch (const std::invalid_argument&) { rejected = true; }
