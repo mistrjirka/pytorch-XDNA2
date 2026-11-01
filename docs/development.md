@@ -1009,9 +1009,18 @@ recipe, then the common loop allocates that stage's statistics buffers. Pool
 prefix/tail flush ordering remains distinct and unchanged. Metadata handlers
 must not load images, resolve pending values or allocate device buffers.
 
-Geometry predicates, boundary/prerequisite source preparation, binding and
-backward variants still need migration into the common protocol. These handlers
-are a migrated family, not completion of B2/B3 or active whole-step selection.
+The handlers also prepare normal sources and bind primary window inputs and
+outputs. The convolution handler prepares cat/upsample parts before ordinary
+sources. The sum handler validates its source row widths. Both consume the
+existing logical source declarations. Preparation remains effectful and runs
+only at the submission's execution point, not during metadata declaration.
+
+The common controller preserves the original phase order: normal bindings,
+split bindings, max-pool objects/bindings, transposed phases, merged parts and
+coefficient destinations. Prerequisite preparation/binding, coefficient
+consumer slots, geometry predicates and backward variants still need migration.
+These handlers are a migrated family, not completion of B2/B3 or active
+whole-step selection.
 
 ### Prepared row-value slots
 

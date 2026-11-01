@@ -931,6 +931,8 @@ struct Handler {
   void (Exec::*result)(size_t);
   void (Exec::*declare_output)(size_t);
   void (Exec::*allocate_output)(size_t);
+  bool (Exec::*prepare_inputs)(size_t);
+  void (Exec::*bind_inputs)(size_t);
   size_t inputs;
 };
 const std::map<std::string, Handler>& handlers();
@@ -1930,25 +1932,36 @@ struct Exec : ExecBase {
     return true;
   }
 
+  bool prepare_inputs(size_t k) {
+    for (size_t i = 0; i < source_count(k); ++i) {
+      auto s = source(k, i);
+      if (!s) return skip("an outside input the stages cannot read");
+      src[k][i] = std::move(*s);
+    }
+    if (shifted_input(k)) src[k][0].raw = true;
+    return true;
+  }
+  bool prepare_conv_inputs(size_t k) {
+    if (S[k].src < 0) {
+      if (!cat_parts(k)) return skip("a cat / upsample input the parts cannot read");
+      if (!parts[k].empty()) return true;
+    }
+    return prepare_inputs(k);
+  }
+  bool prepare_sum_inputs(size_t k) {
+    if (!prepare_inputs(k)) return false;
+    // A sum stream reads block b of each source with the block's row stride.
+    if (Grid::blocks(cin[k]) > 1)
+      for (const auto& sr : src[k])
+        if (sr.rs != 128) return skip("an add of wide host rows");  // TODO: a sum source of rs-channel rows
+    return true;
+  }
+
   bool sources() {
     phase.emplace("npu_chain.fwd_inputs");
     ghalf = Grid(g.B, g.H / 2, g.W / 2);
-    for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind == ChainStage::Conv && S[k].src < 0) {
-        if (!cat_parts(k)) return skip("a cat / upsample input the parts cannot read");
-        if (!parts[k].empty()) continue;
-      }
-      for (size_t i = 0; i < source_count(k); ++i) {
-        auto s = source(k, i);
-        if (!s) return skip("an outside input the stages cannot read");
-        src[k][size_t(i)] = std::move(*s);
-      }
-      if (shifted_input(k)) src[k][0].raw = true;
-      // A sum stream reads block b of each source with the block's row stride.
-      if (S[k].kind == ChainStage::Add && Grid::blocks(cin[k]) > 1)
-        for (const auto& sr : src[k])
-          if (sr.rs != 128) return skip("an add of wide host rows");  // TODO: a sum source of rs-channel rows
-    }
+    for (size_t k = 0; k < n_st; ++k)
+      if (!(this->*S[k].handler->prepare_inputs)(k)) return false;
 
     gup = Grid(g.B, g.H / 2, g.W / 2);
     for (size_t k = 0; k < n_st; ++k) {
@@ -2160,33 +2173,36 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->host)(k);
   }
 
+  void bind_conv_inputs(size_t k) {
+    for (size_t ob = 0; ob < sk[k].size(); ++ob) {
+      auto& t = targets[sk[k][ob]];
+      if (s2[k] && bias[k]) {
+        // The stream key's sources: phase (0, 0)'s chunks, the ones, the rest.
+        const auto& ph = src[k][0].at[0];
+        t[0] = {ph, {ones_rows(g)->bo, 0}};
+        if (!k1[k]) t[0].push_back({ph.bo, ph.off + static_cast<uint64_t>(cin[k] * 2)});
+      } else {
+        t[0] = src[k][0].at;
+        for (const auto& pt : parts[k]) t[0].insert(t[0].end(), pt.src.at.begin(), pt.src.at.end());
+        if (bias[k]) t[0].push_back({ones_rows(g)->bo, 0});
+      }
+      t[1] = {{bbuf[k][ob]->bo, 0}};
+      t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
+      if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
+    }
+  }
+  void bind_sum_inputs(size_t k) {
+    for (size_t ob = 0; ob < sk[k].size(); ++ob) {
+      auto& t = targets[sk[k][ob]];
+      t[0] = {src[k][0].at[ob], src[k][1].at[ob]};
+      t[1] = {{bbuf[k][ob]->bo, 0}};
+      t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
+    }
+  }
+
   void bind() {
     targets = std::vector<Targets>(stream.size());
-    for (size_t k = 0; k < n_st; ++k) {
-      for (size_t ob = 0; ob < sk[k].size(); ++ob) {
-        auto& t = targets[sk[k][ob]];
-        if (S[k].kind == ChainStage::Conv && s2[k] && bias[k]) {
-          // The stream key's sources: phase (0, 0)'s chunks, the ones, the rest.
-          const auto& ph = src[k][0].at[0];
-          t[0] = {ph, {ones_rows(g)->bo, 0}};
-          if (!k1[k]) t[0].push_back({ph.bo, ph.off + static_cast<uint64_t>(cin[k] * 2)});
-          t[1] = {{bbuf[k][ob]->bo, 0}};
-          t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
-          if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
-        } else if (S[k].kind == ChainStage::Conv) {
-          t[0] = src[k][0].at;
-          for (const auto& pt : parts[k]) t[0].insert(t[0].end(), pt.src.at.begin(), pt.src.at.end());
-          if (bias[k]) t[0].push_back({ones_rows(g)->bo, 0});
-          t[1] = {{bbuf[k][ob]->bo, 0}};
-          t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
-          if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
-        } else if (S[k].kind == ChainStage::Add) {
-          t[0] = {src[k][0].at[ob], src[k][1].at[ob]};
-          t[1] = {{bbuf[k][ob]->bo, 0}};
-          t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
-        }
-      }
-    }
+    for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->bind_inputs)(k);
     for (size_t k = 0; k < n_st; ++k) {
       if (split_of[k] != int(k)) continue;
       // Input from conv output row 0; output from padded half-grid row 0
@@ -2315,20 +2331,25 @@ struct Exec : ExecBase {
 };
 // The registry owns stable handler objects. A catalogue picks a handler by
 // stage kind, while its numerical variants remain the existing runtime data.
-// TODO(B3): move backward variants and binding/prepare phases to this same
-// protocol, then retire the separate chain controllers and Kind/Grad adapter.
+// TODO(B3): move prerequisite preparation/binding and backward variants to
+// this protocol, then retire the separate chain controllers and Kind/Grad adapter.
 const std::map<std::string, Handler>& handlers() {
   static const std::map<std::string, Handler> registered{
     {"window.conv", {"conv", &Exec::lower_conv, &Exec::host_window, &Exec::results_rows,
-                     &Exec::declare_conv_output, &Exec::allocate_rows, 1}},
+                     &Exec::declare_conv_output, &Exec::allocate_rows,
+                     &Exec::prepare_conv_inputs, &Exec::bind_conv_inputs, 1}},
     {"window.coef", {"bn", &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
-                     &Exec::declare_coef_output, &Exec::no_stage_work, 0}},
+                     &Exec::declare_coef_output, &Exec::no_stage_work,
+                     &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
     {"window.affine", {"act", &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_rows,
-                       &Exec::declare_activation_output, &Exec::no_stage_work, 0}},
+                       &Exec::declare_activation_output, &Exec::no_stage_work,
+                       &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
     {"window.sum", {"add", &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
-                    &Exec::declare_sum_output, &Exec::allocate_rows, 2}},
+                    &Exec::declare_sum_output, &Exec::allocate_rows,
+                    &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2}},
     {"window.max", {"pool", &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
-                     &Exec::declare_pool_output, &Exec::allocate_pool, 0}},
+                     &Exec::declare_pool_output, &Exec::allocate_pool,
+                     &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
   };
   return registered;
 }
