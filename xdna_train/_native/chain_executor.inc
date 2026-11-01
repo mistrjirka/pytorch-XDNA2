@@ -902,6 +902,7 @@ struct ExecBase {
   R* rt;
   const size_t n_st;
   const char* what;  // for the debug reason a chain did not run
+  const char* submission_label;
   HostInputs host;
   StreamList stream;
   std::vector<Targets> targets;
@@ -909,8 +910,12 @@ struct ExecBase {
   std::optional<ScopedMappedCpu> phase;
   std::shared_ptr<Conv3x3wPacked> scratch;
 
-  ExecBase(const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime, size_t stages, const char* kind)
-      : order(o), rt(runtime), n_st(stages), what(kind) {}
+  ExecBase(const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime, size_t stages, const char* kind, const char* label)
+      : order(o), rt(runtime), n_st(stages), what(kind), submission_label(label) {}
+  void dispatch() {
+    phase.reset();
+    chain_exec::submit(*prog, stream, targets, scratch->bo, submission_label);
+  }
   template <class T> std::vector<T> per_stage(T v = T()) const { return std::vector<T>(n_st, v); }
   bool skip(const char* why) const {
     if (lazy_debug()) std::fprintf(stderr, "lazy %s of %zu stages not run: %s\n", what, n_st, why);
@@ -1065,7 +1070,7 @@ struct Exec : ExecBase {
   std::vector<std::shared_ptr<Conv3x3wPacked>> phased = per_stage<std::shared_ptr<Conv3x3wPacked>>();
 
   Exec(const ForwardChain& chain, const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime)
-    : ExecBase(o, runtime, chain.stages.size(), "chain"), c(chain) {}
+    : ExecBase(o, runtime, chain.stages.size(), "chain", "npu_chain.fwd"), c(chain) {}
 
   static size_t row_bytes(int64_t rows, int64_t channels) {
     const auto bytes = window_inputs::rows_bytes(rows, channels);
@@ -1168,18 +1173,14 @@ struct Exec : ExecBase {
     return plan_inputs();
   }
 
+  bool prepare_data() {
+    prepare_transforms();
+    return buffers() && sources();
+  }
+
   bool run() {
-  TORCH_CHECK(rt, "forward execution needs a runtime after metadata preparation");
-  prepare_transforms();
-  if (!buffers() || !sources()) return false;
-  lower();
-  if (!load_programs() || !run_prerequisites()) return false;
-  host_objects();
-  bind();
-  phase.reset();
-  submit(*prog, stream, targets, scratch->bo, "npu_chain.fwd");
-  results();
-  return true;
+    TORCH_CHECK(rt, "forward execution needs a runtime after metadata preparation");
+    return execution_pipeline::run(*this);
   }
 
   DeferredNode& node(size_t k) const { return *order[S[k].node]; }
@@ -2279,9 +2280,10 @@ struct Exec : ExecBase {
     return true;
   }
 
-  void host_objects() {
+  bool host_objects() {
     phase.emplace("npu_chain.fwd_weights");
     for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->host)(k);
+    return true;
   }
 
   void bind_conv_inputs(size_t k) {
@@ -2311,7 +2313,7 @@ struct Exec : ExecBase {
     }
   }
 
-  void bind() {
+  bool bind() {
     targets = std::vector<Targets>(stream.size());
     for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->bind_inputs)(k);
     for (size_t k = 0; k < n_st; ++k) {
@@ -2427,6 +2429,7 @@ struct Exec : ExecBase {
       t[4] = {run.cblk == (S[u].kind == ChainStage::Conv ? 0 : run.blk) ? Target{saved[k][size_t(run.blk)]->bo, 0}
                                                                        : Target{scratch->bo, 0}};
     }
+    return true;
   }
 
   void results() {
@@ -2660,7 +2663,7 @@ struct Exec : ExecBase {
 
   Exec(const BackwardChain& chain, const std::vector<std::shared_ptr<DeferredNode>>& o,
      std::unordered_map<size_t, LazyResult>& l, R* runtime)
-    : ExecBase(o, runtime, chain.stages.size(), "backward chain"), c(chain), lazy(l) {
+    : ExecBase(o, runtime, chain.stages.size(), "backward chain", "npu_chain.bwd"), c(chain), lazy(l) {
       for (size_t k = 0; k < n_st; ++k) {
         stage_handlers[k] = &handlers().at(S[k].handler);
         tensor_rows[k].resize(S[k].input_plan.tensors.size());
@@ -2713,17 +2716,14 @@ struct Exec : ExecBase {
     return true;
   }
 
+  bool prepare_data() { return prepare(); }
+  void lower() { lower_inputs(); streams(); }
+  // Backward prerequisites are already stages of its main joined stream.
+  bool run_prerequisites() { return true; }
+
   bool run() {
-  TORCH_CHECK(rt, "backward execution needs a runtime after metadata preparation");
-  if (!prepare()) return false;
-  lower_inputs();
-  streams();
-  if (!programs()) return false;
-  if (!host_objects() || !bind()) return false;
-  phase.reset();
-  submit(*prog, stream, targets, scratch->bo, "npu_chain.bwd");
-  results();
-  return true;
+    TORCH_CHECK(rt, "backward execution needs a runtime after metadata preparation");
+    return execution_pipeline::run(*this);
   }
 
   DeferredNode& node(size_t k) const { return *order[S[k].node]; }
@@ -3837,7 +3837,7 @@ struct Exec : ExecBase {
     }
   }
 
-  bool programs() {
+  bool load_programs() {
     const char* why = nullptr;
     prog = ready_program(rt, c.program, stream, &why);
     if (!prog) return skip(why);

@@ -1361,6 +1361,21 @@ This metadata does not schedule jobs or prove stream readiness. Row strides,
 producer-backed stem selection, bounded saved-value lifetime and B4 mutation,
 initialization, accumulation, clipping and read deadlines still need integration.
 
+### Common submission phase controller
+
+Both window executor families use `execution_pipeline.h`: prepare data -> lower
+-> load programs -> run external prerequisites -> host objects -> bind ->
+dispatch -> results. A failed preparation/load/bind stops later phases. A
+failed dispatch cannot publish results. Shared dispatch resets the prepare
+profiler scope at the same point and keeps the original submission labels.
+Backward copy/phase prerequisites already belong to its main joined stream,
+so its external-prerequisite hook is empty, not a claim that no work exists.
+
+Forward/backward state owners and stage handler families remain separate.
+This shares the phase controller, not the complete executor or optimizer
+schedule. B4 authority, graph-global value lifetimes/layouts, active B5, C1 and
+remaining engines still need migration.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

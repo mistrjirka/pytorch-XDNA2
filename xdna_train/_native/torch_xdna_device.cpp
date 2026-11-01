@@ -59,6 +59,7 @@
 #include "program_partition.h"
 #include "program_stream.h"
 #include "window_inputs.h"
+#include "execution_pipeline.h"
 #include "conv_input_geometry.h"
 #include "dw_operand_geometry.h"
 #include "forward_row_values.h"
