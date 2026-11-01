@@ -567,8 +567,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     std::vector<size_t> elements;
     step_graph::tensor_leaves(value, elements, [&](const Tensor& tensor, const std::vector<size_t>&) { visit(tensor); });
   };
-  // Compatibility placement still matches by storage. New value lowering
-  // uses Dataflow::read with its argument/list path and complete tensor view.
+  // Compatibility form matching still asks by storage. Placement and value
+  // lowering retain exact argument identities through Dataflow::read.
   auto read_of = [&](int i, const Tensor* t) -> const step_graph::Read* {
     for (const auto& read : reads[size_t(i)])
       if (t && read.view.sid == t->sid) return &read;
@@ -596,34 +596,31 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   auto kind_of = [&](int s) { return s < 0 ? -1 : int(p.stages[size_t(s)].kind); };
   std::map<std::string, int> open;  // program + grid -> submission
 
-  // What stage s reads from outside its links: (reader node, tensor).
+  // What stage s reads from outside its links: (reader node, operand).
   auto outside_reads = [&](const Stage& st) {
-    std::vector<std::pair<int, const Tensor*>> r;
-    const auto& n = g[size_t(st.node)];
+    std::vector<gradient_source::Read> r;
     switch (st.kind) {
       case Kind::Conv:
-        if (st.src < 0) r.push_back({st.node, T(n, 0)});
-        r.push_back({st.node, T(n, 1)});
+        if (st.src < 0) r.push_back({st.node, 0});
+        r.push_back({st.node, 1});
         break;
       case Kind::Bn:
-        for (size_t a : {1, 2}) r.push_back({st.node, T(n, a)});
+        for (int a : {1, 2}) r.push_back({st.node, a});
         break;
       case Kind::Add:
-        if (st.src < 0) r.push_back({st.node, T(n, 0)});
-        if (st.src2 < 0) r.push_back({st.node, T(n, 1)});
+        if (st.src < 0) r.push_back({st.node, 0});
+        if (st.src2 < 0) r.push_back({st.node, 1});
         break;
       case Kind::Act:
         break;
       case Kind::Pool:
-        r.push_back({st.node, T(n, 0)});
+        r.push_back({st.node, 0});
         break;
-      case Kind::Epi: {
-        const auto read = st.mask->read();
-        r.push_back({read.reader, T(g[size_t(read.reader)], size_t(read.operand))});
+      case Kind::Epi:
+        r.push_back(st.mask->read());
         break;
-      }
       case Kind::BnB:
-        for (size_t a : {1, 2, 5, 6}) r.push_back({st.node, T(n, a)});
+        for (int a : {1, 2, 5, 6}) r.push_back({st.node, a});
         break;
       case Kind::Sum:
       case Kind::Dx:
@@ -631,7 +628,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         break;
     }
     for (const auto& read : gradient_source::external_reads(st.gradient_inputs, st.extras))
-      r.push_back({read.reader, T(g[size_t(read.reader)], size_t(read.operand))});
+      r.push_back(read);
     return r;
   };
   // Stage s (not yet in p.stages) joins submission k, or opens one.  Links
@@ -660,9 +657,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       for (int l : must_local)
         if (l < 0 || p.stages[size_t(l)].sub != k) return false;
       const Stage e = local_to(k);
-      for (auto [reader, t] : outside_reads(e)) {
-        if (!t) continue;
-        auto r = read_of(reader, t);
+      for (const auto& read : outside_reads(e)) {
+        const auto* r = dataflow.read(size_t(read.reader), size_t(read.operand));
         if (!r) continue;
         if (r->writer() < 0) {
           if (r->view.pending) return false;
@@ -676,8 +672,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       }
       // No other node between the start and this stage writes what it reads.
       std::unordered_set<int64_t> rd;
-      for (auto [reader, t] : outside_reads(e))
-        if (t) rd.insert(t->sid);
+      for (const auto& read : outside_reads(e))
+        if (const auto* r = dataflow.read(size_t(read.reader), size_t(read.operand))) rd.insert(r->view.sid);
       for (int i = sub.start; i < st.node; ++i) {
         if (stage_of[size_t(i)] >= 0) continue;
         for (const auto& write : writes[size_t(i)])
@@ -691,9 +687,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     } else {
       // A new submission at this node; local links cannot cross into it.
       if (!must_local.empty() || program_for(needs).empty()) return -1;
-      for (auto [reader, t] : outside_reads(local_to(-1))) {
-        if (!t) continue;
-        auto r = read_of(reader, t);
+      for (const auto& read : outside_reads(local_to(-1))) {
+        const auto* r = dataflow.read(size_t(read.reader), size_t(read.operand));
         if (r && r->writer() < 0 && r->view.pending) return -1;
       }
       k = int(p.subs.size());

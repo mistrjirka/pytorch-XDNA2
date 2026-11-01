@@ -1514,6 +1514,18 @@ Forward and BatchNorm parameter-read rules still use their existing handlers.
 This retires backward `Grad` read reconstruction, not all matching/report or
 complete mutation/state/optimizer scheduling authority.
 
+### Exact placement argument identities
+
+Placement keeps each outside read's reader/operand identity through its ledger
+lookup. It no longer converts that read to a tensor and then selects the first
+argument with matching storage. Availability and pending checks use that exact
+argument's retained view and writer version. Non-tensor/missing arguments keep
+the existing skip behavior.
+
+Mutation checks still conservatively compare storage IDs. Compatibility form
+matching also keeps its old storage query until matching migrates. Exact read
+identity is not complete view-overlap or optimizer hazard analysis.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the
