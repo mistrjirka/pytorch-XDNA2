@@ -114,6 +114,24 @@ struct Plan {
   Publication publication;
   std::vector<Deferred> deferred;
 };
+// Selected sources, not original sum leaves, own the work replaced by fusion.
+struct Recipe {
+  Publication publication;
+  std::vector<Deferred> before_inputs, sources;
+};
+inline Plan compose(const Recipe& recipe, const std::vector<gradient_source::Finished>& extras,
+                    const std::vector<int>& sums) {
+  Plan plan{recipe.publication, {}};
+  auto append = [&](Deferred effect) {
+    if (effect.node < 0) throw std::invalid_argument("backward result has an invalid graph node");
+    plan.deferred.push_back(effect);
+  };
+  for (const auto& effect : recipe.before_inputs) append(effect);
+  for (const auto& term : extras) append({term.reader, LazyResult::Add});
+  for (int node : sums) append({node, LazyResult::Add});
+  for (const auto& effect : recipe.sources) append(effect);
+  return plan;
+}
 inline const char* publication_name(const Publication& publication) {
   if (std::holds_alternative<NoNode>(publication)) return "none";
   if (std::holds_alternative<DxRows>(publication)) return "dx";

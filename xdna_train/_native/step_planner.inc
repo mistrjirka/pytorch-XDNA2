@@ -229,6 +229,7 @@ struct Stage {
   gradient_source::Selected gradient_inputs;
   std::optional<backward_mask::Plan> mask;
   backward_results::Plan results;
+  backward_results::Recipe result_recipe;
   std::optional<value_views::Parts> forward_parts;
   // Finished terms retain their tensor read and optional producing-stage
   // slice together, through placement and executor lowering.
@@ -242,49 +243,6 @@ struct Stage {
   int sub = -1;
   bool dropped = false;
 };
-// TODO(B2/B4): retain result/hazard effects during catalogue matching, then
-// retire this legacy-policy adapter. Execution consumes the declared actions.
-backward_results::Plan plan_backward_results(const Stage& st) {
-  using namespace backward_results;
-  backward_results::Plan plan;
-  if (st.kind == Kind::Epi) {
-    if (st.grad != Grad::FromEpi) plan.publication = EpilogueRows{};
-  } else if (st.kind == Kind::BnB) plan.publication = BatchNormRows{};
-  else if (st.kind == Kind::Dx) plan.publication = DxRows{};
-  else if (st.kind == Kind::Sum || st.kind == Kind::Up) plan.publication = Rows{};
-  else return plan;
-  auto defer = [&](int node, LazyResult kind) {
-    if (node < 0) throw std::invalid_argument("backward result has an invalid graph node");
-    plan.deferred.push_back({node, kind});
-  };
-  const int padd = st.add >= 0 && (st.grad == Grad::FromPool || st.grad == Grad::FromOutside ||
-                                  (st.grad == Grad::FromDx2 && st.conv2 < 0)) ? st.add : -1;
-  if (st.kind == Kind::Epi && padd >= 0 && st.grad != Grad::FromPool) defer(padd, LazyResult::Add);
-  for (const auto& term : st.extras) defer(term.reader, LazyResult::Add);
-  for (int add : st.sum_adds) defer(add, LazyResult::Add);
-  if (st.kind == Kind::BnB ||
-      (st.kind == Kind::Epi && (st.grad == Grad::FromOutside || st.grad == Grad::FromEpi))) return plan;
-  if (st.kind == Kind::Dx) {
-    defer(st.node, LazyResult::DwOnly);
-    return plan;
-  }
-  if ((st.kind == Kind::Epi && st.grad == Grad::FromSlice) || (st.kind == Kind::Up && st.dx_rows)) return plan;
-  if (st.kind == Kind::Epi && st.grad == Grad::FromUp && st.dx_rows) {
-    defer(st.up, LazyResult::Op);
-    return plan;
-  }
-  if (st.kind == Kind::Epi && st.grad == Grad::FromPool) {
-    defer(st.conv, LazyResult::PoolDx);
-    if (padd >= 0) defer(padd, LazyResult::Add);
-    return plan;
-  }
-  defer(st.conv, LazyResult::ConvDx);
-  if (st.conv2 >= 0) defer(st.conv2, LazyResult::ConvDx);
-  if (st.up >= 0) defer(st.up, LazyResult::Op);
-  if (st.kind == Kind::Epi && (st.grad == Grad::FromSkip || st.conv2 >= 0)) defer(st.add, LazyResult::Add);
-  return plan;
-}
-
 struct Submission {
   std::string program, grid;
   std::string executor;  // the lowering's: "fwd", "bwd" (chain executors) or "weight_update"
@@ -835,6 +793,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         auto inputs = gradient_source::dense(b, false, gradient_source::dx_operands(fu->second.first));
         inputs.inputs.push_back(gradient_source::Identity{gradient_source::StageRead{{e, 0}, false}});
         st.gradient_inputs = std::move(inputs);
+        st.result_recipe.sources = {{st.conv, LazyResult::ConvDx}};
         return true;
       }
     }
@@ -912,6 +871,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     st.conv = cv[0];
     st.conv2 = cv[1];
     st.add = a;
+    st.result_recipe.sources = {{cv[0], LazyResult::ConvDx}, {cv[1], LazyResult::ConvDx}, {a, LazyResult::Add}};
     return true;
   };
   auto phase_inputs = [&](int convolution, int shortcut = -1) {
@@ -1055,6 +1015,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // ReLU's backward is threshold_backward(grad, result, 0).
       const auto *gt = T(n, 0), *x = T(n, 1);
       st.kind = Kind::Epi;
+      st.result_recipe.publication = backward_results::EpilogueRows{};
       st.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
       const bool relu = n.op == "aten::threshold_backward.";
       const auto mask_plan = relu ? backward_mask::Plan{{i, 1}, backward_mask::Relu{}}
@@ -1076,6 +1037,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         // The source's stage fields for gradient gt read by node r (the act
         // backward, or an add whose other operand is an extra term).
         auto match_at = [&](int r, const Tensor* gt, const std::string& source) -> bool {
+          st.result_recipe.before_inputs.clear();
+          st.result_recipe.sources.clear();
           const int pg = producer_of(r, gt);
           auto fg = fresh.find(gt->sid);
           const bool dx_of_pg = pg >= 0 && fg != fresh.end() && fg->second == std::make_pair(pg, 0);
@@ -1108,6 +1071,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
                        };
                        if (dx_of_pg && pool_bwd_ok(g[size_t(pg)])) {
                          st.conv = pg;
+                         st.result_recipe.sources = {{pg, LazyResult::PoolDx}};
                          return true;
                        }
                        const auto& an = g[size_t(pg)];
@@ -1125,6 +1089,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
                            st.conv = c;
                            st.add = pg;
                            st.extras = {gradient_source::finished(pg, int(1 - u))};
+                           st.result_recipe.sources = {{c, LazyResult::PoolDx}, {pg, LazyResult::Add}};
                            return true;
                          }
                        }
@@ -1153,6 +1118,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
                            st.grad = Grad::FromDx2;
                            st.gradient_inputs = phase_inputs(c);
                            st.extras = {gradient_source::finished(pg, int(1 - u))};
+                           st.result_recipe.before_inputs = {{pg, LazyResult::Add}};
+                           st.result_recipe.sources = {{c, LazyResult::ConvDx}};
                            return true;
                          }
                        }
@@ -1161,6 +1128,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
                        st.grad = Grad::FromOutside;
                        st.gradient_inputs = gradient_source::identity({gradient_source::Read{pg, 0}});
                        st.extras = {gradient_source::finished(pg, 1)};  // operand 0: its own gradient
+                       st.result_recipe.before_inputs = {{pg, LazyResult::Add}};
                        return true;
                              };
           // The gradient's producer, in the catalogue's order (first match
@@ -1180,6 +1148,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
               const int b = dx_of_pg && gc0 % 128 == 0 ? dz_of(pg) : -1;
               if (b < 0) return false;
               st.grad = Grad::FromDx;
+              st.result_recipe.sources = {{pg, LazyResult::ConvDx}};
               st.conv = pg;
               st.c0 = gc0;
               st.dz = b;
@@ -1191,6 +1160,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             if (source == "up") {
               if (!from_up()) return false;
               st.grad = Grad::FromUp;
+              if (!st.dx_rows) st.result_recipe.sources.push_back({st.conv, LazyResult::ConvDx});
+              st.result_recipe.sources.push_back({st.up, LazyResult::Op});
               const auto input = st.dx_rows ? gradient_source::UpsampleSplit{gradient_source::Read{pg, 0}}
                                             : gradient_source::UpsampleSplit{gradient_source::dx_operands(st.conv, st.c0)};
               st.gradient_inputs = gradient_source::identity({input}, true);
@@ -1200,12 +1171,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             if (source == "skip") {
               if (!(pg >= 0 && skip_add(pg, st))) return false;
               st.grad = Grad::FromSkip;
+              st.result_recipe.sources.push_back({st.add, LazyResult::Add});
               local = {st.dz, st.skip};
               return true;
             }
             if (source == "dx2") {
               if (!(dx_of_pg && conv_bwd_s2_alone_ok(g[size_t(pg)]))) return false;
               st.grad = Grad::FromDx2;
+              st.result_recipe.sources = {{pg, LazyResult::ConvDx}};
               st.gradient_inputs = phase_inputs(pg);
               st.conv = pg;
               return true;
@@ -1213,6 +1186,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             if (source == "dxt") {
               if (!(dx_of_pg && tconv_bwd_ok(g[size_t(pg)]))) return false;
               st.grad = Grad::FromDxT;
+              st.result_recipe.sources = {{pg, LazyResult::ConvDx}};
               st.gradient_inputs = gradient_source::TransposedSplit{gradient_source::dx_operands(pg)};
               st.conv = pg;
               return true;
@@ -1268,6 +1242,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
               const int cv = producer_of(recs[size_t(dx)].reader, at_of(recs[size_t(dx)]));
               st.grad = Grad::FromDx;
               st.conv = cv;
+              st.result_recipe.sources = {{cv, LazyResult::ConvDx}};
               st.dz = dz_of(cv);
               st.gradient_inputs = gradient_source::dense(
                   st.dz, p.stages[size_t(st.dz)].kind == Kind::Sum, gradient_source::dx_operands(cv));
@@ -1296,6 +1271,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             } else {
               st = Stage();
               st.kind = Kind::Epi;
+              st.result_recipe.publication = backward_results::EpilogueRows{};
               st.node = i;
               st.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
               st.mask = mask_plan;
@@ -1383,6 +1359,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           // Its dX in another submission: the gradient as an outside input.
           Stage o;
           o.kind = Kind::Epi;
+          o.result_recipe.publication = backward_results::EpilogueRows{};
           o.node = i;
           o.gradient = st.gradient;
           o.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
@@ -1401,6 +1378,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       }
     } else if (check == "batch_norm_backward") {
       st.kind = Kind::BnB;
+      st.result_recipe.publication = backward_results::BatchNormRows{};
       const auto* z = T(n, 1);
       if (n.args.size() < 10 || num(n.args[7]) == 0) why = "BN backward: eval mode";
       else if (!grid_ok(z) || !per_channel(T(n, 2), z->sizes[1])) why = "BN backward: not a 64 / 128-ch bf16 grid";
@@ -1411,6 +1389,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
                    d.kind = Kind::Epi;
                    d.node = i;
                    d.grad = Grad::FromEpi;
+                   d.result_recipe.publication = backward_results::NoNode{};
                    d.mask = backward_mask::Plan{{i, 1}, backward_mask::Linear{}};
                    d.skip = st.src;
                    d.gradient_inputs = gradient_source::identity({gradient_source::StageRead{{st.src, 0}, false}});
@@ -1432,6 +1411,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       sk.node = i;
       if (n.op == "aten::add.Tensor" && skip_add(i, sk) && !read_by_act_bwd(i)) {
         sk.kind = Kind::Sum;
+        sk.result_recipe.publication = backward_results::Rows{};
         if (place(sk, "bwd", grid_of(*T(n, 0)), {sk.dz, sk.skip}, low->needs) < 0) {
           why = "skip add: operands in another submission";
         }
@@ -1456,9 +1436,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
                    return false;
                  }
                  st.kind = Kind::Up;
+                 st.result_recipe.publication = backward_results::Rows{};
                  st.conv = cv;
                  st.c0 = uc0;
                  st.dx_rows = kind_of(stage_of[size_t(cv)]) == int(Kind::Dx);
+                 if (!st.dx_rows) st.result_recipe.sources = {{cv, LazyResult::ConvDx}};
                  const auto input = st.dx_rows ? gradient_source::UpsampleSplit{gradient_source::Read{i, 0}}
                                                : gradient_source::UpsampleSplit{gradient_source::dx_operands(cv, uc0)};
                  st.gradient_inputs = gradient_source::Upsample{input};
@@ -1476,6 +1458,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // followed by a BatchNorm).
       if (int b = read_sliced(i) ? dz_of(i) : -1; b >= 0) {
         st.kind = Kind::Dx;
+        st.result_recipe.publication = backward_results::DxRows{};
+        st.result_recipe.sources = {{i, LazyResult::DwOnly}};
         st.conv = i;
         st.dz = b;
         st.gradient_inputs = gradient_source::dense(b, p.stages[size_t(b)].kind == Kind::Sum, gradient_source::dx_operands(i));
@@ -1651,7 +1635,7 @@ Plan plan_step(const Graph& g) {
     if (p.dropped.empty()) {
       p.batch_starts = plan_batch_starts(g, p.subs);
       for (auto& stage : p.stages)
-        if (!stage.dropped) stage.results = plan_backward_results(stage);
+        if (!stage.dropped) stage.results = backward_results::compose(stage.result_recipe, stage.extras, stage.sum_adds);
       std::unordered_set<size_t> single_values;
       for (const auto& stage : p.stages)
         if (!stage.dropped && catalogue().stage_handlers.at("fwd").count(kKindNames[int(stage.kind)]))

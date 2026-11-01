@@ -18,6 +18,31 @@ class BackwardStageTest(unittest.TestCase):
 using namespace backward_inputs;
 using B = BackwardStage;
 int main() {
+  {
+    using namespace backward_results;
+    Recipe recipe{EpilogueRows{}, {{31, LazyResult::Add}}, {{41, LazyResult::ConvDx}, {47, LazyResult::Op}}};
+    const auto results = compose(recipe, {gradient_source::finished(37, 0), gradient_source::finished(31, 1)}, {39});
+    assert(std::holds_alternative<EpilogueRows>(results.publication));
+    assert(results.deferred.size() == 6);
+    const int nodes[] = {31,37,31,39,41,47};
+    for (size_t i = 0; i < 6; ++i) assert(results.deferred[i].node == nodes[i]);
+    assert(results.deferred[2].kind == LazyResult::Add && results.deferred[4].kind == LazyResult::ConvDx);
+    assert(results.deferred[5].kind == LazyResult::Op);
+    const auto synthetic = compose(Recipe{}, {}, {});
+    assert(std::holds_alternative<NoNode>(synthetic.publication) && synthetic.deferred.empty());
+    bool rejected = false;
+    try { compose(Recipe{Rows{}, {}, {{-1, LazyResult::ConvDx}}}, {}, {}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    rejected = false;
+    try { compose(Recipe{}, {}, {-1}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    rejected = false;
+    try { compose(Recipe{Rows{}, {{-1, LazyResult::Add}}, {}}, {}, {}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+  }
   backward_mask::Plan relu{{17, 1}, backward_mask::Relu{}};
   backward_mask::Plan leaky{{19, 1}, backward_mask::Leaky{0.2f}};
   backward_mask::Plan linear{{23, 1}, backward_mask::Linear{}};

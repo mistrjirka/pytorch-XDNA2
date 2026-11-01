@@ -936,7 +936,8 @@ Both directions now declare primary row geometry before node execution.
 Auxiliary parameter/statistics buffers, masks, external source layouts and dW/optimizer
 state still need complete recipes before the whole-step compiler can choose and
 execute selected programs. The planner's legacy `Grad` matching and
-result-policy adapters remain temporary.
+placement/dependency adapters remain temporary. Result effects are retained
+during matching rather than reconstructed from that enum.
 
 ### Optimizer state storage recipes
 
@@ -1023,8 +1024,8 @@ Submission localization changes producer-stage indices, not graph reads or
 channel offsets. Projection rejects invalid reads, unaligned slices and more
 than one dense matrix, which the current window weight controller cannot pack.
 
-The planner still uses `Grad` for matching, placement and a temporary pure
-result-policy adapter. The backward executor no longer has that enum.
+The planner still uses `Grad` for matching and placement/dependency adapters.
+Result effects use a retained recipe. The backward executor no longer has that enum.
 Source/weight phases, masks and outside-gradient preparation use selected
 operand recipes, and result publication consumes the plan described below. Those phases must migrate to complete
 operand/prerequisite recipes before the enum or separate controllers can
@@ -1118,16 +1119,16 @@ separate `extras_only` flag or dispatches these reads through `FromOutside`.
 Materialization and mask/gradient ordering stay at their existing execution
 points. No mask tensor is resolved during pure planning.
 
-`Grad` now remains only in the planner's legacy matching/dependency and
-result-policy adapters. The backward executor consumes result declarations,
-not that enum. Common backward handlers, complete hazard recipes, full
+`Grad` remains in the planner's legacy matching/dependency/report adapters.
+The backward executor consumes result declarations, not that enum.
+Common handler/model unification, complete hazard recipes, full
 auxiliary/source-layout metadata, B4 scheduling authority and active B5
 selection remain unfinished.
 
 ### Plan-owned backward result effects
 
-The pure plan declares each backward stage's publication mode and ordered
-lazy-result actions after placement stabilizes. Publication distinguishes no
+Source selection retains each backward stage's publication mode and lazy
+result recipe. The pure plan composes the ordered actions after placement stabilizes. Publication distinguishes no
 node, adopted dX rows, ordinary rows, epilogue rows with channel statistics and
 BatchNorm results. Lazy actions name graph nodes and their deferred behavior.
 The plan report exposes these as each backward stage's `result` field.
@@ -1139,10 +1140,10 @@ or `sum_adds` fields. Tensor-slot declarations also decide whether extra
 materialization is needed. Graph result-node identities are not localized as
 producer-stage indices.
 
-The pure `plan_backward_results` adapter preserves the old matching policy.
-TODO(B2/B4): declare these effects directly during catalogue lowering and feed
-them into complete mutation/host-read hazard analysis, then remove this adapter.
-This migration gives execution one result authority. It does not complete the
+`backward_results::compose` reads the retained source recipe and input/add
+origins, not legacy composition flags. TODO(B2/B4): feed those explicit effects
+into complete mutation/host-read hazard analysis and retire the remaining
+matching/dependency adapters. Execution has one result authority. It does not complete the
 whole-step schedule, optimizer initialization/hazards or active program choice.
 
 ### Handler-owned forward declarations and allocation
@@ -1468,6 +1469,22 @@ destruction, preserving its existing keepers and scope order. Disabled/failed
 owners complete their uses too. Prepared owners outlive neither the store nor
 its context. This does not keep every buffer until flush end or replace the
 existing deferred-work schedule.
+
+### Retained backward result effects
+
+Source matching retains the publication and ordered lazy actions when it selects
+actual producers. A pure composer emits before-input actions -> extras -> sum
+adds -> source actions. It validates node identities and preserves duplicates.
+The result compiler no longer reconstructs policy from `Grad`, `conv`, `up` or
+other composition fields.
+
+Synthetic coefficient-only epilogues explicitly publish no node. Speculative
+stage resets and outside-placement fallback restore their publication recipe.
+Original gradient sums remain provenance, not a substitute for the selected
+source's effects. Existing execution consumes the same final result plan.
+
+`Grad` still remains in matching, placement/hazard and legacy report adapters.
+This retires result-policy reconstruction, not complete B2/B4 or active B5.
 
 ### Native compiler service
 
