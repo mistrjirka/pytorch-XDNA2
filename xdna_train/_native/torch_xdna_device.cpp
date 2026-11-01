@@ -10509,7 +10509,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   (void)evictor;
   ReplayArena* arena = nullptr;
   bool has_plan = false;
-  std::map<size_t, std::vector<std::string>> batches_after;
+  std::shared_ptr<const execution_pipeline::Timeline> timeline;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");
     std::lock_guard<std::mutex> replays_lock(replays_mutex);
@@ -10551,7 +10551,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     }
     const auto& plan = entry.plan;
     if (has_plan) {
-      for (const auto& start : plan.batch_starts) batches_after[size_t(start.after)].push_back(start.engine);
+      timeline = plan.timeline;
       for (const auto& step : plan.optimizer_steps) order[size_t(step.node)]->optimizer_parameters = step.parameters;
       for (const auto& dw : plan.transformed_dws) order[size_t(dw.node)]->transformed_dw = dw.operands;
     }
@@ -10625,20 +10625,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     explicit PlanStart(bool on) { g_dw_start_by_plan = on; }
     ~PlanStart() { g_dw_start_by_plan = was; }
   } plan_start(has_plan);
-  for (size_t i = 0; i < order.size(); ++i) {
-    if (chain_exec_enabled() && !in_chain) {
-      in_chain = true;
-      struct Reset {
-        ~Reset() { in_chain = false; }
-      } reset;
-      // As a node's execution: a host read of a chain input then runs only
-      // its producer if pending (the planner put those before the chain),
-      // never writers recorded later (the optimizer's update of a weight).
-      LazyInside inside;
-      execution_pipeline::run_submissions_at(prepared, i, chain_exec::run_prepared);
-    } else {
-      execution_pipeline::run_submissions_at(prepared, i, [](auto& execution) { execution.reset(); });
-    }
+  auto execute_planned_node = [&](size_t i) {
     if (auto it = lazy.find(i); it != lazy.end() && !order[i]->done) {
       run_lazy_result(*order[i], it->second);
     } else {
@@ -10647,8 +10634,33 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     if (saved_sources.wanted({i, 0})) {
       if (auto value = chain_exec::capture_composite_source(*order[i])) saved_sources.publish({i, 0}, std::move(*value));
     }
-    if (const auto starts = batches_after.find(i); starts != batches_after.end())
-      for (const auto& engine : starts->second) deferred_batch_starters().at(engine)();
+  };
+  if (!timeline) {
+    for (size_t i = 0; i < order.size(); ++i) execute_planned_node(i);
+    return;
+  }
+  for (const auto& event : *timeline) {
+    if (const auto* prepared_event = std::get_if<execution_pipeline::Prepared>(&event)) {
+      const size_t i = prepared_event->node;
+      if (chain_exec_enabled() && !in_chain) {
+        in_chain = true;
+        struct Reset {
+          ~Reset() { in_chain = false; }
+        } reset;
+        // As a node's execution: a host read of a chain input then runs only
+        // its producer if pending (the planner put those before the chain),
+        // never writers recorded later (the optimizer's update of a weight).
+        LazyInside inside;
+        execution_pipeline::run_submissions_at(prepared, i, chain_exec::run_prepared);
+      } else {
+        execution_pipeline::run_submissions_at(prepared, i, [](auto& execution) { execution.reset(); });
+      }
+    } else if (const auto* node = std::get_if<execution_pipeline::Node>(&event)) {
+      execute_planned_node(node->node);
+    } else {
+      const auto& batch = std::get<execution_pipeline::Batch>(event);
+      deferred_batch_starters().at(batch.engine)();
+    }
   }
 }
 

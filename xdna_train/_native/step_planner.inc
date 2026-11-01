@@ -265,6 +265,7 @@ struct TransformedDw {
   dw_operand_geometry::Choices operands;
 };
 struct Plan {
+  std::shared_ptr<const execution_pipeline::Timeline> timeline;
   step_graph::Dataflow dataflow;
   std::vector<value_views::Projection> value_parts;
   std::vector<Stage> stages;
@@ -1546,6 +1547,13 @@ Plan plan_step(const Graph& g) {
     Plan p = plan_pass(g, banned, dataflow);
     if (p.dropped.empty()) {
       p.batch_starts = plan_batch_starts(g, p.subs);
+      std::vector<size_t> before;
+      for (const auto& sub : p.subs)
+        if (!sub.stages.empty() && catalogue().stage_handlers.count(sub.executor)) before.push_back(size_t(sub.start));
+      std::vector<execution_pipeline::Batch> after;
+      for (const auto& start : p.batch_starts) after.push_back({size_t(start.after), start.engine});
+      p.timeline = std::make_shared<const execution_pipeline::Timeline>(
+          execution_pipeline::timeline(g.size(), std::move(before), std::move(after)));
       std::unordered_set<size_t> single_values;
       for (const auto& stage : p.stages)
         if (!stage.dropped && catalogue().stage_handlers.at("fwd").count(kKindNames[int(stage.kind)]))
@@ -1984,6 +1992,18 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
   }
   out["dw_operands"] = dw_operands;
   out["optimizer_steps"] = optimizers;
+  py::list timeline;
+  if (p.timeline) for (const auto& event : *p.timeline) {
+    py::dict action;
+    const size_t node = std::visit([](const auto& value) { return value.node; }, event);
+    action["node"] = g[node].seq;
+    if (const auto* batch = std::get_if<execution_pipeline::Batch>(&event)) {
+      action["kind"] = "batch";
+      action["engine"] = batch->engine;
+    } else action["kind"] = std::holds_alternative<execution_pipeline::Prepared>(event) ? "prepared" : "node";
+    timeline.append(action);
+  }
+  out["timeline"] = timeline;
   out["stages"] = stages;
   return out;
 }

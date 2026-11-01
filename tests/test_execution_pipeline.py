@@ -45,6 +45,35 @@ struct Owned : OwnedBase {
   int id() const override { return value; }
 };
 int main() {
+  {
+    using namespace execution_pipeline;
+    const auto events = timeline(4, {2,0,2}, {{2,"state"},{1,"dw"},{2,"dw"}});
+    assert(events.size() == 9);
+    assert(std::get<Prepared>(events[0]).node == 0 && std::get<Node>(events[1]).node == 0);
+    assert(std::get<Node>(events[2]).node == 1 && std::get<Batch>(events[3]).engine == "dw");
+    assert(std::get<Prepared>(events[4]).node == 2 && std::get<Node>(events[5]).node == 2);
+    assert(std::get<Batch>(events[6]).engine == "state" && std::get<Batch>(events[7]).engine == "dw");
+    assert(std::get<Node>(events[8]).node == 3 && timeline(0,{},{}).empty());
+    bool rejected = false;
+    try { timeline(1,{1},{}); } catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    rejected = false;
+    try { timeline(1,{},{{1,"dw"}}); } catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    rejected = false;
+    try { timeline(1,{},{{0,""}}); } catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    std::vector<int> completed;
+    try {
+      for (const auto& event : events) {
+        if (const auto* node = std::get_if<Node>(&event)) {
+          completed.push_back(int(node->node));
+          if (node->node == 1) throw std::runtime_error("node failed");
+        } else if (std::holds_alternative<Batch>(event)) completed.push_back(99);
+      }
+    } catch (const std::runtime_error&) {}
+    assert((completed == std::vector<int>{0,1}));
+  }
   Execution good;
   assert(execution_pipeline::run(good));
   assert((good.events == std::vector<int>{0,1,2,3,4,5,6,7}));

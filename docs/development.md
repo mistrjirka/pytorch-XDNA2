@@ -1581,6 +1581,24 @@ common stage-input model. These rules cover current handler data reads, not
 complete optimizer/mutation hazards or WU placeholders. New engine interfaces
 still need their execution/layout support, not merely another read rule.
 
+### One graph event timeline
+
+The pure plan compiles prepared-submission starts, every original graph node
+and after-node batch starts into one typed timeline. Prepared events drain all
+same-start owners in their existing insertion order. Node events keep lazy
+result execution and publication together. Batch events follow the final producer.
+Optimizer work remains at its original node, with its declared parameter requests.
+
+The immutable cached timeline retains no tensors or device buffers. A flush
+holds only its shared metadata owner, so nested cache activity cannot invalidate
+it. The runtime interprets this timeline instead of maintaining another batch
+map and interleaving policy in its node loop. Without a plan, it executes the
+same node body directly. Exceptions stop later batch events.
+
+The report exposes `timeline`. This is event-order authority, not completion of
+all dW job/optimizer scheduling, source/state mutation hazards or active program
+selection. Those execution details still need their planned dependency handoff.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

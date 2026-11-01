@@ -99,6 +99,9 @@ expected_dx = sorted(seq for seq, op, where in plan["placement"]
 planned_dx = sorted(effect["node"] for stage in result_stages for effect in stage["result"]["deferred"]
                     if effect["kind"] == "conv_dx")
 check("every fused dX declares its lazy result exactly once", planned_dx == expected_dx, str(planned_dx))
+check("timeline executes every graph node once", [e["node"] for e in plan["timeline"] if e["kind"] == "node"] ==
+      [n["seq"] for n in nodes])
+check("optimizer timeline keeps batch consumption at its node", not any(e["kind"] == "batch" for e in plan["timeline"]))
 # The pure plan owns deferred batch timing. A consuming submission suppresses
 # a separate start, while a backward-only flush starts after its last producer.
 check("optimizer submission owns its dW batch", plan["batch_starts"] == [], str(plan["batch_starts"]))
@@ -107,6 +110,10 @@ backward_nodes = [n for n in without_optimizer if n["op"] == "aten::convolution_
 expected_batch = [{"after": backward_nodes[-1]["seq"], "engine": "dw"}]
 check("backward-only flush: one final producer barrier",
       _C.plan_step_graph(without_optimizer)["batch_starts"] == expected_batch, str(expected_batch))
+backward_timeline = _C.plan_step_graph(without_optimizer)["timeline"]
+batch_at = next(i for i, e in enumerate(backward_timeline) if e["kind"] == "batch")
+check("timeline starts dW after its final producer", backward_timeline[batch_at - 1] ==
+      {"kind": "node", "node": expected_batch[0]["after"]} and backward_timeline[batch_at]["engine"] == "dw")
 tail = copy.deepcopy(without_optimizer[-1])
 tail.update(op="test::host_tail.", seq=max(n["seq"] for n in without_optimizer) + 1)
 check("host tail does not move the batch barrier",
