@@ -1666,6 +1666,33 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Common dW execution ownership
+
+One output type distinguishes host-gradient tiles from an owned state-G buffer.
+Both use `DwBatch` records containing runtime, immutable plan, packed operands
+and completion job. Claimed state execution no longer points through `Param`.
+The existing host-first/state-second/optimizer-last stream order is unchanged.
+Only host-gradient passes allocate C tiles or run host unpacking. State-G passes
+write the retained buffer directly. Another compatibility image still executes
+before the joined submission, through the common submission service.
+
+Prepare allocating copies and reserve item storage before claiming a job.
+A later claim/preparation/emission/dispatch/unpack failure completes every
+already-claimed job with the same error. Failed registry claims release the
+registry lock before completion drops callback resources. The direct reader
+still owns completion of its own already-running callback.
+
+The host registry remains host-only. The optimizer still selects state jobs
+through its matching gradient allocation/epoch, then uses the common execution
+protocol. Moving that selection, opaque dependencies, mutation/version hazards
+and optimizer authority into the declared schedule remains B4 work. The two
+ordered batch groups preserve existing order, not independent scheduling policy.
+
+The CPU contract compiles actual output records, state claim, registry claim,
+emission, completion and reader shell with sanitizers. It covers mixed offsets,
+state-only no-host-work behavior, retained state after parameter-entry deletion,
+other-image lock release, failed plan copies and failure completion.
+
 ### State-gradient reader submissions
 
 Reader-triggered state dW uses the same typed pass descriptors and submission
@@ -1676,9 +1703,9 @@ separate evictor are removed. State reads now appear in actual lowered-stream
 records with their original G-state keys, arguments and buffer targets.
 
 This does not change batch admission or move dW ahead of its dependencies.
-State-job claim/completion still needs common batch ownership. Per-op scheduling,
-opaque dependency resolution and full B4 mutation/version/optimizer authority
-remain unfinished. The registered saved-gradient test requires one recorded
+Host/state dW now share batch execution ownership and completion. Per-op
+scheduling, opaque dependency resolution and full B4 mutation/version/optimizer
+authority remain unfinished. The registered saved-gradient test requires one recorded
 G-state stream and exact data after its parameter entry is collected.
 
 ### Saved optimizer gradient ownership
@@ -1713,9 +1740,10 @@ jobs; the ready queue owns selected work. Dead pending entries expire without
 retaining resources. Direct per-op kicks keep their compatibility behavior.
 
 The plan therefore owns current-graph after-node admission as well as optimizer
-host-dW admission. State-dW execution still needs common joined ownership, and
-opaque/per-op dependencies, full mutation/version hazards and active whole-step
-selection remain unfinished.
+host-dW admission. Host/state dW share joined execution ownership. State-job
+selection still uses live gradient allocation/epoch checks. Opaque/per-op
+dependencies, full mutation/version hazards and active whole-step selection
+remain unfinished.
 
 ### Native compiler service
 

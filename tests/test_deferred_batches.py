@@ -14,6 +14,8 @@ class DeferredBatchesTest(unittest.TestCase):
             self.skipTest("C++ compiler unavailable")
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
+        complete_begin = native.index("void complete_dw_batch(")
+        complete = native[complete_begin:native.index("\n// Planned consumers", complete_begin)]
         begin = native.index("DwBatch claim_pending_dws(")
         end = native.index("\n// The batch's passes", begin)
         source = r'''
@@ -23,6 +25,7 @@ class DeferredBatchesTest(unittest.TestCase):
 #include <memory>
 #include <mutex>
 #include <vector>
+#include <type_traits>
 struct XdnaConv3x3wDwRuntime {};
 struct Conv3x3wDwJob {};
 uint64_t next_job=0;
@@ -37,6 +40,7 @@ struct DeferredHostJob {
     state = State::Running;
     return true;
   }
+  void complete_claimed(std::exception_ptr) {state=State::Done;}
 };
 struct PendingDw {
   std::weak_ptr<DeferredHostJob> job;
@@ -51,7 +55,7 @@ struct DwBatch {
   std::vector<Item> items;
 };
 std::atomic<uint64_t> g_planned_dw_claims{0};
-''' + native[begin:end] + r'''
+''' + complete + native[begin:end] + r'''
 int main(){
   XdnaConv3x3wDwRuntime rt, other;
   std::vector<std::shared_ptr<DeferredHostJob>> keep;
