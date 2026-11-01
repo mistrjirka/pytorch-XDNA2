@@ -100,29 +100,49 @@ struct Plan {
 };
 }  // namespace backward_inputs
 
+// Deferred host readers need either the original op or only its dW work.
+enum class LazyResult { ConvDx, Add, PoolDx, Op, DwOnly };
+namespace backward_results {
+struct Deferred { int node; LazyResult kind; };
+struct NoNode {};
+struct DxRows {};
+struct Rows {};
+struct EpilogueRows {};
+struct BatchNormRows {};
+using Publication = std::variant<NoNode, DxRows, Rows, EpilogueRows, BatchNormRows>;
+struct Plan {
+  Publication publication;
+  std::vector<Deferred> deferred;
+};
+inline const char* publication_name(const Publication& publication) {
+  if (std::holds_alternative<NoNode>(publication)) return "none";
+  if (std::holds_alternative<DxRows>(publication)) return "dx";
+  if (std::holds_alternative<Rows>(publication)) return "rows";
+  if (std::holds_alternative<EpilogueRows>(publication)) return "epilogue";
+  return "batch_norm";
+}
+inline const char* deferred_name(LazyResult kind) {
+  switch (kind) {
+    case LazyResult::ConvDx: return "conv_dx";
+    case LazyResult::Add: return "add";
+    case LazyResult::PoolDx: return "pool_dx";
+    case LazyResult::Op: return "op";
+    case LazyResult::DwOnly: return "dw_only";
+  }
+  throw std::invalid_argument("invalid deferred result kind");
+}
+}  // namespace backward_results
+
 struct BackwardStage {
-  // Dx, Up: step_plan::Kind::Dx / Up (node: the conv / upsample backward;
-  // conv: that conv backward).
   enum Kind { Epi, Bn, Sum, Dx, Up } kind = Epi;
-  // FromEpi (step_plan::Grad::FromEpi): node is its BatchNorm backward, skip
-  // the Epi stage whose gradient it sums against that BatchNorm's input.
-  enum Grad { FromDx, FromSkip, FromOutside, FromDx2, FromEpi, FromPool, FromUp, FromSlice, FromDxT } grad = FromOutside;
-  size_t node = 0;           // the activation / BatchNorm backward node, the Sum's add node
-  size_t conv = 0;           // FromDx, FromSkip, FromDx2: the conv backward node; FromPool: the pool backward
-  int padd = -1;             // FromPool, FromDx2, FromOutside: the add of its gradient and an outside one
+  size_t node = 0;
   gradient_source::Selected gradient_inputs;
   std::optional<backward_mask::Plan> mask;
   backward_inputs::Plan input_plan;
-  std::vector<gradient_source::Finished> extras;  // retained finished gradient terms
-  std::vector<size_t> sum_adds;                // every add of its gradient's sum (lazy results)
-  int conv2 = -1;            // FromDx2: the 1x1 stride-2 conv backward added to it (add: that add)
-  int up = -1;               // FromUp: the upsample backward
-  int64_t c0 = 0;            // FromDx, FromUp, FromSlice: the first dX channel its gradient reads (step_plan::Stage::c0)
-  bool dx_rows = false;      // FromUp, Up: its dX a Dx stage's rows (the conv's result)
-  size_t add = 0;            // FromSkip: the add node
-  int dz = -1, skip = -1;    // Epi, Sum: the Bn stage of the conv's dY, the skip's Epi stage
-  int src = -1;              // Bn: the Epi stage of its gradient
-  int consumer = -1;         // Epi: the Bn stage reading its result
+  backward_results::Plan results;
+  std::vector<gradient_source::Finished> extras;
+  int src = -1;       // Bn: the Epi stage of its gradient
+  int consumer = -1;  // Epi: the Bn stage reading its result
 };
 struct BackwardChain {
   std::vector<BackwardStage> stages;
@@ -130,7 +150,7 @@ struct BackwardChain {
 };
 
 // The planner retains selected primitive inputs when a catalogue form matches.
-// Grad remains for legacy lazy-result policy, not input or mask preparation.
+// Legacy matching/result-policy adaptation remains in the pure step planner.
 inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStage>& stages, size_t k) {
   using namespace backward_inputs;
   const auto& stage = stages.at(k);

@@ -88,6 +88,17 @@ allowed = {"aten::add_.Tensor", "aten::_fused_adam_.", "aten::mean.", "aten::pow
 check("only loss, optimizer and counters on the host", host <= allowed, str(sorted(host - allowed)))
 dx = [where for _, op, where in plan["placement"] if op == "aten::convolution_backward_overrideable."]
 check("block conv dX inside the backward submission", sum(w.startswith("dX in") for w in dx) == 4, str(dx))
+# Result effects are plan data, before tensor execution or optimizer state.
+result_stages = [stage for stage in plan["stages"] if "result" in stage]
+expected_publish = {"epi": "epilogue", "bnb": "batch_norm", "sum": "rows", "dx": "dx", "up": "rows"}
+check("backward publication modes are explicit", all(
+    stage["result"]["publish"] == ("none" if stage["kind"] == "epi" and stage["grad"] == "epi"
+                                    else expected_publish[stage["kind"]]) for stage in result_stages))
+expected_dx = sorted(seq for seq, op, where in plan["placement"]
+                     if op == "aten::convolution_backward_overrideable." and where.startswith("dX in"))
+planned_dx = sorted(effect["node"] for stage in result_stages for effect in stage["result"]["deferred"]
+                    if effect["kind"] == "conv_dx")
+check("every fused dX declares its lazy result exactly once", planned_dx == expected_dx, str(planned_dx))
 # The pure plan owns deferred batch timing. A consuming submission suppresses
 # a separate start, while a backward-only flush starts after its last producer.
 check("optimizer submission owns its dW batch", plan["batch_starts"] == [], str(plan["batch_starts"]))
@@ -272,6 +283,10 @@ for reverse, inplace in [(False, False), (True, False), (False, True)]:
               {"kind": "outside", "reader": 41, "operand": 1},
               {"kind": "outside", "reader": 47, "operand": 1}], str(epi))
     check("gradient add origins stay outermost first", epi["gradient_adds"] == [47, 41], str(epi))
+    check("finished-gradient fallback declares only lazy add effects",
+          epi["result"]["publish"] == "epilogue" and
+          bool(epi["result"]["deferred"]) and
+          all(effect == {"node": 47, "kind": "add"} for effect in epi["result"]["deferred"]), str(epi["result"]))
 
 # Eligibility is plan data even before runtime state exists. An empty plan
 # must not turn back into the runtime hook's independent parameter selection.

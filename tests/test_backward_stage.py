@@ -36,12 +36,7 @@ int main() {
   stages[1].kind = B::Epi;
   auto& stage = stages[2];
   stage.kind = B::Epi;
-  // Legacy fields deliberately disagree. Selected primitives own the input
-  // plan even while prerequisite controllers still consume those fields.
-  stage.grad = B::FromDxT;
-  stage.dz = -1;
-  stage.conv = 99;
-  stage.c0 = 9999;
+  // Inputs retain their own producer, weight read and channel slice.
   stage.gradient_inputs = gradient_source::dense(0, true, gradient_source::dx_operands(7, 128));
   stage.extras = {gradient_source::finished(8, 1, 1, 128)};
   auto planned = plan_backward_inputs(stages, 2);
@@ -65,7 +60,6 @@ int main() {
   assert(std::get<StageRows>(skip.source).stage == 1 && skip.width_stage == 2);
 
   stage.gradient_inputs = gradient_source::identity({gradient_source::Read{14, 1}});
-  stage.padd = 98;
   stage.extras = {gradient_source::finished(15, 0), gradient_source::finished(16, 1)};
   planned = plan_backward_inputs(stages, 2);
   assert(planned.gradient == 0 && planned.tensors.size() == 3);
@@ -99,12 +93,10 @@ int main() {
   assert(std::get<Identity>(std::get<Window>(planned.recipe)[0]).prologue);
   stage.gradient_inputs = gradient_source::identity(
       {gradient_source::UpsampleSplit{gradient_source::dx_operands(41, 256)}}, true);
-  stage.dx_rows = true;
   planned = plan_backward_inputs(stages, 2);
   assert(std::holds_alternative<UpsampleSplit>(std::get<Identity>(std::get<Window>(planned.recipe)[0]).source));
   assert(planned.upsample_dx()->weight.reader == 41 && planned.upsample_dx()->channel == 256);
   assert(!planned.upsample_stage());
-  stage.dx_rows = false;
   stage.gradient_inputs = gradient_source::identity({gradient_source::UpsampleSplit{gradient_source::Read{47, 1}}}, true);
   planned = plan_backward_inputs(stages, 2);
   assert(planned.upsample() && !planned.upsample_dx());
@@ -120,7 +112,6 @@ int main() {
   planned = plan_backward_inputs(stages, 2);
   const auto& slice = std::get<Identity>(std::get<Window>(planned.recipe)[0]);
   assert(slice.width_stage == 0 && std::get<StageRows>(slice.source).channel == 128);
-  stage.grad = B::FromOutside;
   stage.gradient_inputs = gradient_source::TransposedSplit{gradient_source::dx_operands(43)};
   planned = plan_backward_inputs(stages, 2);
   assert(std::holds_alternative<TransposedSplit>(planned.recipe));

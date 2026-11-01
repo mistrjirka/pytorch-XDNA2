@@ -2432,7 +2432,6 @@ bool run_forward_chain(std::unique_ptr<forward_exec::Exec>& prepared) {
 // PoolDx: a max pool backward (its result has its input's shape); Op: any
 // node of one result (the shape it recorded); DwOnly: a conv backward whose
 // dX a Dx stage gave (its dW / dB still to run).
-enum class LazyResult { ConvDx, Add, PoolDx, Op, DwOnly };
 namespace backward_exec {
 using namespace chain_match;
 using namespace chain_exec;
@@ -3503,7 +3502,8 @@ struct Exec : ExecBase {
     // an outside gradient (padd): the operand its own computation (the pool or
     // stride-2 conv backward; FromOutside: the first operand) does not give.
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi || S[k].extras.empty()) continue;
+      const auto& plan = S[k].input_plan;
+      if (plan.tensors.size() == size_t(bool(plan.gradient))) continue;
       if (!prepare_extra(k)) return false;
     }
     for (size_t k = 0; k < n_st; ++k) {
@@ -3716,53 +3716,27 @@ struct Exec : ExecBase {
   void results() {
     g_chain_bwd_runs.fetch_add(1, std::memory_order_relaxed);
     phase.emplace("npu_chain.bwd_results");
-    for (const auto& st : S) {
-      if (st.kind == BackwardStage::Epi && st.padd >= 0 && st.grad != BackwardStage::FromPool) lazy[size_t(st.padd)] = LazyResult::Add;
-      for (const auto& term : st.extras) lazy[size_t(term.reader)] = LazyResult::Add;
-      for (size_t a : st.sum_adds) lazy[a] = LazyResult::Add;
-      if (st.kind == BackwardStage::Bn ||
-          (st.kind == BackwardStage::Epi && (st.grad == BackwardStage::FromOutside || st.grad == BackwardStage::FromEpi))) {
-        continue;
-      }
-      if (st.kind == BackwardStage::Dx) {
-        lazy[st.node] = LazyResult::DwOnly;
-        continue;
-      }
-      if ((st.kind == BackwardStage::Epi && st.grad == BackwardStage::FromSlice) || (st.kind == BackwardStage::Up && st.dx_rows)) {
-        continue;
-      }
-      if (st.kind == BackwardStage::Epi && st.grad == BackwardStage::FromUp && st.dx_rows) {
-        lazy[size_t(st.up)] = LazyResult::Op;
-        continue;
-      }
-      if (st.kind == BackwardStage::Epi && st.grad == BackwardStage::FromPool) {
-        lazy[st.conv] = LazyResult::PoolDx;
-        if (st.padd >= 0) lazy[size_t(st.padd)] = LazyResult::Add;
-        continue;
-      }
-      lazy[st.conv] = LazyResult::ConvDx;
-      if (st.conv2 >= 0) lazy[size_t(st.conv2)] = LazyResult::ConvDx;
-      if (st.up >= 0) lazy[size_t(st.up)] = LazyResult::Op;
-      if (st.kind == BackwardStage::Epi && (st.grad == BackwardStage::FromSkip || st.conv2 >= 0)) lazy[st.add] = LazyResult::Add;
-    }
+    for (const auto& st : S)
+      for (const auto& effect : st.results.deferred) lazy[size_t(effect.node)] = effect.kind;
 
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromEpi) continue;  // no node of its own
+      const auto& publication = S[k].results.publication;
+      if (std::holds_alternative<backward_results::NoNode>(publication)) continue;
       auto& n = node(k);
       auto r = g.rows_tensor(out[k], cw_r[k]);
-      if (S[k].kind == BackwardStage::Dx) {
+      if (std::holds_alternative<backward_results::DxRows>(publication)) {
         // The dX now (its slices' readers may run before the node, which then
         // runs for its dW only: LazyResult::DwOnly).
         if (auto so = n.outputs[0].lock()) adopt_result(so, n.out_meta[0], std::move(r), n.op);
         continue;
       }
-      if (S[k].kind == BackwardStage::Sum || S[k].kind == BackwardStage::Up) {
+      if (std::holds_alternative<backward_results::Rows>(publication)) {
         std::vector<at::Tensor> res;
         res.push_back(std::move(r));
         finish_node(n, std::move(res));
         continue;
       }
-      if (S[k].kind == BackwardStage::Epi) {
+      if (std::holds_alternative<backward_results::EpilogueRows>(publication)) {
         // Sums of g and of g times the BatchNorm input, for a per-op
         // BatchNorm backward (as act_backward_by_epilogue gives them).
         auto st = std::make_shared<XdnaChannelStats>();
@@ -3867,32 +3841,16 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
     BackwardStage bs;
     bs.kind = st.kind == Kind::Epi ? BackwardStage::Epi : st.kind == Kind::BnB ? BackwardStage::Bn
             : st.kind == Kind::Dx ? BackwardStage::Dx : st.kind == Kind::Up ? BackwardStage::Up : BackwardStage::Sum;
-    bs.grad = st.grad == Grad::FromDx ? BackwardStage::FromDx : st.grad == Grad::FromSkip ? BackwardStage::FromSkip
-            : st.grad == Grad::FromDx2 ? BackwardStage::FromDx2 : st.grad == Grad::FromPool ? BackwardStage::FromPool
-            : st.grad == Grad::FromUp ? BackwardStage::FromUp : st.grad == Grad::FromSlice ? BackwardStage::FromSlice
-            : st.grad == Grad::FromEpi ? BackwardStage::FromEpi : st.grad == Grad::FromDxT ? BackwardStage::FromDxT
-                                       : BackwardStage::FromOutside;
     bs.gradient_inputs = gradient_source::localize(st.gradient_inputs, [&](int stage) { return local_index(sub, stage); });
     bs.mask = st.mask;
     TORCH_CHECK(bs.kind != BackwardStage::Epi || bs.mask, "backward epilogue has no planned mask");
     if (bs.mask) bs.mask->read();
-    bs.conv2 = st.conv2;
-    if (st.add >= 0 && (st.grad == Grad::FromPool || st.grad == Grad::FromOutside || (st.grad == Grad::FromDx2 && st.conv2 < 0))) {
-      bs.padd = st.add;
-    }
+    bs.results = st.results;
     for (const auto& term : st.extras) {
       const auto* rows = std::get_if<gradient_source::StageRows>(&term.source);
       bs.extras.push_back(gradient_source::localize(term, rows ? local_index(sub, rows->stage) : -1));
     }
-    for (int a : st.sum_adds) bs.sum_adds.push_back(size_t(a));
-    bs.up = st.up;
-    bs.c0 = st.c0;
-    bs.dx_rows = st.dx_rows;
     bs.node = size_t(st.node);
-    if (st.conv >= 0) bs.conv = size_t(st.conv);
-    if (st.add >= 0) bs.add = size_t(st.add);
-    bs.dz = local_index(sub, st.dz);
-    bs.skip = local_index(sub, st.skip);
     bs.src = local_index(sub, st.kind == Kind::BnB ? st.src : -1);
     bs.consumer = local_index(sub, st.consumer);
     c.stages.push_back(bs);

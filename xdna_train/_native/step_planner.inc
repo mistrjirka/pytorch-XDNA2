@@ -248,6 +248,7 @@ struct Stage {
   gradient_source::Sum gradient;     // original dense/prerequisite/finished reads
   gradient_source::Selected gradient_inputs;
   std::optional<backward_mask::Plan> mask;
+  backward_results::Plan results;
   // Finished terms retain their tensor read and optional producing-stage
   // slice together, through placement and executor lowering.
   std::vector<gradient_source::Finished> extras;
@@ -260,6 +261,49 @@ struct Stage {
   int sub = -1;
   bool dropped = false;
 };
+// TODO(B2/B4): retain result/hazard effects during catalogue matching, then
+// retire this legacy-policy adapter. Execution consumes the declared actions.
+backward_results::Plan plan_backward_results(const Stage& st) {
+  using namespace backward_results;
+  backward_results::Plan plan;
+  if (st.kind == Kind::Epi) {
+    if (st.grad != Grad::FromEpi) plan.publication = EpilogueRows{};
+  } else if (st.kind == Kind::BnB) plan.publication = BatchNormRows{};
+  else if (st.kind == Kind::Dx) plan.publication = DxRows{};
+  else if (st.kind == Kind::Sum || st.kind == Kind::Up) plan.publication = Rows{};
+  else return plan;
+  auto defer = [&](int node, LazyResult kind) {
+    if (node < 0) throw std::invalid_argument("backward result has an invalid graph node");
+    plan.deferred.push_back({node, kind});
+  };
+  const int padd = st.add >= 0 && (st.grad == Grad::FromPool || st.grad == Grad::FromOutside ||
+                                  (st.grad == Grad::FromDx2 && st.conv2 < 0)) ? st.add : -1;
+  if (st.kind == Kind::Epi && padd >= 0 && st.grad != Grad::FromPool) defer(padd, LazyResult::Add);
+  for (const auto& term : st.extras) defer(term.reader, LazyResult::Add);
+  for (int add : st.sum_adds) defer(add, LazyResult::Add);
+  if (st.kind == Kind::BnB ||
+      (st.kind == Kind::Epi && (st.grad == Grad::FromOutside || st.grad == Grad::FromEpi))) return plan;
+  if (st.kind == Kind::Dx) {
+    defer(st.node, LazyResult::DwOnly);
+    return plan;
+  }
+  if ((st.kind == Kind::Epi && st.grad == Grad::FromSlice) || (st.kind == Kind::Up && st.dx_rows)) return plan;
+  if (st.kind == Kind::Epi && st.grad == Grad::FromUp && st.dx_rows) {
+    defer(st.up, LazyResult::Op);
+    return plan;
+  }
+  if (st.kind == Kind::Epi && st.grad == Grad::FromPool) {
+    defer(st.conv, LazyResult::PoolDx);
+    if (padd >= 0) defer(padd, LazyResult::Add);
+    return plan;
+  }
+  defer(st.conv, LazyResult::ConvDx);
+  if (st.conv2 >= 0) defer(st.conv2, LazyResult::ConvDx);
+  if (st.up >= 0) defer(st.up, LazyResult::Op);
+  if (st.kind == Kind::Epi && (st.grad == Grad::FromSkip || st.conv2 >= 0)) defer(st.add, LazyResult::Add);
+  return plan;
+}
+
 struct Submission {
   std::string program, grid;
   std::string executor;  // the lowering's: "fwd", "bwd" (chain executors) or "weight_update"
@@ -1629,6 +1673,8 @@ Plan plan_step(const Graph& g) {
     Plan p = plan_pass(g, banned);
     if (p.dropped.empty()) {
       p.batch_starts = plan_batch_starts(g, p.subs);
+      for (auto& stage : p.stages)
+        if (!stage.dropped) stage.results = plan_backward_results(stage);
       return p;
     }
     banned.insert(p.dropped.begin(), p.dropped.end());
@@ -1928,6 +1974,19 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     d["dx_rows"] = x.dx_rows;
     d["im2col"] = x.im2col;
     d["tconv"] = x.tconv;
+    if (x.kind == Kind::Epi || x.kind == Kind::BnB || x.kind == Kind::Sum || x.kind == Kind::Dx || x.kind == Kind::Up) {
+      py::dict result;
+      result["publish"] = backward_results::publication_name(x.results.publication);
+      py::list deferred;
+      for (const auto& effect : x.results.deferred) {
+        py::dict action;
+        action["node"] = seq(effect.node);
+        action["kind"] = backward_results::deferred_name(effect.kind);
+        deferred.append(action);
+      }
+      result["deferred"] = deferred;
+      d["result"] = result;
+    }
     if (!x.terms.empty()) d["terms"] = x.terms;
     if (!x.gradient.terms.empty()) {
       py::list terms, adds;

@@ -935,7 +935,8 @@ so metadata preparation does not retain completed device buffers.
 Both directions now declare primary row geometry before node execution.
 Auxiliary/prerequisite buffers, masks, external source layouts and dW/optimizer
 state still need complete recipes before the whole-step compiler can choose and
-execute selected programs. Backward `Grad` controllers remain temporary.
+execute selected programs. The planner's legacy `Grad` matching and
+result-policy adapters remain temporary.
 
 ### Optimizer state storage recipes
 
@@ -1022,8 +1023,10 @@ Submission localization changes producer-stage indices, not graph reads or
 channel offsets. Projection rejects invalid reads, unaligned slices and more
 than one dense matrix, which the current window weight controller cannot pack.
 
-`Grad` still controls placement and result publication. Source/weight phases,
-masks and outside-gradient preparation now use selected operand recipes. Those phases must migrate to complete
+The planner still uses `Grad` for matching, placement and a temporary pure
+result-policy adapter. The backward executor no longer has that enum.
+Source/weight phases, masks and outside-gradient preparation use selected
+operand recipes, and result publication consumes the plan described below. Those phases must migrate to complete
 operand/prerequisite recipes before the enum or separate controllers can
 retire. This increment removes source reconstruction from input projection,
 not all backward composition cases or the whole-step scheduling gap.
@@ -1040,8 +1043,8 @@ consume this recipe instead of dispatching on `FromPool`. The 3x3 phase-sum
 choice is declared with primary output metadata. Existing preparation,
 allocation, synchronization and select/merge ordering remain unchanged.
 
-Pool result publication and the planner's legacy dependency rules still use
-compatibility fields. Phase-dX operands now use the recipe described below.
+Pool result effects are declared by the planner's temporary policy adapter.
+The planner's legacy dependency rules still use compatibility fields. Phase-dX operands now use the recipe described below.
 Upsample and transposed operands now use the recipes below. These
 source recipes do not yet describe every auxiliary buffer or provide complete
 metadata-only whole-step lowering.
@@ -1061,8 +1064,9 @@ still precede the merge, with unchanged block order, allocation and sync order.
 Neither graph reads nor channel offsets are submission-local stage indices.
 
 The source and weight phases no longer dispatch on `FromDx2`. Result
-publication and planner dependency rules still use legacy fields. Mask/result
-handlers, auxiliary extents and whole-step selection remain unfinished. This is not a new numerical implementation or a claim that
+effects are declared by the planner's temporary policy adapter. Planner
+dependency rules still use legacy fields. Common handlers, auxiliary extents
+and whole-step selection remain unfinished. This is not a new numerical implementation or a claim that
 the complete prerequisite schedule is metadata-only.
 
 ### Selected transposed-dX split
@@ -1075,9 +1079,9 @@ the current transposed controller cannot execute.
 
 The split and class-1..4 convolution keep their existing stream, allocation and
 synchronization order. This is the same 4x4 transposed-dX computation, not a
-new kernel. Its result policy still uses legacy graph fields. Mask/result
-handlers, complete auxiliary declarations, unified scheduling and active
-whole-step program selection remain unfinished.
+new kernel. Its result policy is now a pure-plan declaration. Common handlers,
+complete auxiliary declarations, unified scheduling and active whole-step
+program selection remain unfinished.
 
 ### Selected upsample-backward source
 
@@ -1094,8 +1098,9 @@ still resolved only at execution, after their producer has run. The existing
 allocation, pack, sync and stream order is unchanged.
 
 The backward geometry phase no longer reconstructs dX operand reads from Grad.
-Lazy results and planner hazard rules still need migration. Masks and
-outside-gradient preparation now use the declarations below. All auxiliary extents and external row strides are
+Lazy results are now declared by the pure plan. Planner hazard rules still
+need migration. Masks and outside-gradient preparation use the declarations
+below. All auxiliary extents and external row strides are
 not yet available before effects. These recipes therefore do not complete the
 generic executor, unified optimizer schedule or active whole-step selection.
 
@@ -1113,11 +1118,32 @@ separate `extras_only` flag or dispatches these reads through `FromOutside`.
 Materialization and mask/gradient ordering stay at their existing execution
 points. No mask tensor is resolved during pure planning.
 
-Backward `Grad` now remains in lazy-result policy and the planner's legacy
-matching/dependency rules, not in operand geometry, source preparation, weights
-or split/phase binding. Common backward handlers, result/hazard recipes, full
+`Grad` now remains only in the planner's legacy matching/dependency and
+result-policy adapters. The backward executor consumes result declarations,
+not that enum. Common backward handlers, complete hazard recipes, full
 auxiliary/source-layout metadata, B4 scheduling authority and active B5
 selection remain unfinished.
+
+### Plan-owned backward result effects
+
+The pure plan declares each backward stage's publication mode and ordered
+lazy-result actions after placement stabilizes. Publication distinguishes no
+node, adopted dX rows, ordinary rows, epilogue rows with channel statistics and
+BatchNorm results. Lazy actions name graph nodes and their deferred behavior.
+The plan report exposes these as each backward stage's `result` field.
+
+Execution applies those actions, then publishes rows in the same stage order.
+It no longer reconstructs result behavior from `Grad`. `BackwardStage` therefore
+has no `Grad`, `conv`, `conv2`, `up`, `add`, `padd`, `c0`, `dx_rows`, `dz`, `skip`
+or `sum_adds` fields. Tensor-slot declarations also decide whether extra
+materialization is needed. Graph result-node identities are not localized as
+producer-stage indices.
+
+The pure `plan_backward_results` adapter preserves the old matching policy.
+TODO(B2/B4): declare these effects directly during catalogue lowering and feed
+them into complete mutation/host-read hazard analysis, then remove this adapter.
+This migration gives execution one result authority. It does not complete the
+whole-step schedule, optimizer initialization/hazards or active program choice.
 
 ### Handler-owned forward declarations and allocation
 
@@ -1158,8 +1184,8 @@ must not move while a declaration exists.
 The executor's outside-row slots and completed extra-row vectors stay stable
 through dispatch. This removes a tensor-value snapshot from the input table;
 geometry and selected input composition are now declared before preparation.
-Source-specific geometry and the remaining Grad prerequisite controllers still
-need the metadata-only whole-step lowering described above. Pure tests cover delayed allocation,
+Source-specific geometry and the planner's remaining compatibility policies
+still need the metadata-only whole-step lowering described above. Pure tests cover delayed allocation,
 replacement without retaining an old owner, reset and temporary rejection.
 
 ### Native compiler service
