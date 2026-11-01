@@ -35,6 +35,13 @@ Value list(std::vector<Value> values) {
 int main() {
   Graph graph(4);
   auto large = tensor(10, 256), prefix = tensor(10, 128), slice = tensor(10, 64, 128);
+  assert(contiguous(large.t));
+  auto malformed = large.t;
+  malformed.strides.pop_back();
+  assert(!contiguous(malformed));
+  malformed.sizes = {std::numeric_limits<int64_t>::max(), 2};
+  malformed.strides = {2, 1};
+  assert(!contiguous(malformed));
   large.t.pending = true;
   graph[0].args = {large, prefix};
   graph[0].out.resize(3);

@@ -310,6 +310,50 @@ check("read ledger keeps nested-list identity", reads[2]["argument"] == 2 and re
       reads[2]["offset"] == 128)
 check("read ledger keeps mutation versions", reads[3]["producer"] == -1 and reads[4]["producer"] == 82)
 
+# View interpretation is catalogue data. This host-only op name has no
+# engine lowering, but can describe the same logical cat to its conv reader.
+def view_image(sid, channels, side):
+    return {"s": sid, "sh": [2, channels, side, side], "st": [channels * side * side, side * side, side, 1],
+            "o": 0, "dt": "BFloat16", "x": 1}
+
+
+def view_conv(seq, source, weight, output):
+    return {"seq": seq, "op": "aten::convolution_overrideable.",
+            "args": [view_image(source, 128, 8),
+                     {"s": weight, "sh": [128, 128, 3, 3], "st": [1152, 9, 3, 1], "o": 0, "dt": "BFloat16", "x": 1},
+                     None, [1, 1], [1, 1], [1, 1], False, [0, 0], 1],
+            "w": [], "out": [view_image(output, 128, 8)]}
+
+
+composite_graph = [
+    {"seq": 91, "op": "test::concat.", "args": [[view_image(901, 64, 4), view_image(902, 64, 4)], 1],
+     "w": [], "out": [view_image(903, 128, 4)]},
+    {"seq": 92, "op": "aten::upsample_nearest2d.", "args": [view_image(903, 128, 4), [8, 8], None, None],
+     "w": [], "out": [view_image(904, 128, 8)]},
+    view_conv(93, 904, 905, 906), view_conv(94, 906, 907, 908),
+]
+try:
+    changed = copy.deepcopy(original_catalogue)
+    changed["value_views"]["test::concat."] = {"kind": "concat", "input": 0, "dimension": 1}
+    _C.set_planner_catalogue(changed)
+    projected = next(value for value in _C.plan_step_graph(composite_graph)["value_parts"] if value["reader"] == 93)
+    check("new compatible view is catalogue data", len(projected["parts"]) == 2 and
+          all(part["channels"] == 64 and part["up"] == 2 for part in projected["parts"]), str(projected))
+    check("boundary segment encoding stays explicit", not projected["fixed_parts"] and
+          all(part["kind"] == "boundary" for part in projected["parts"]))
+    for rule in ({"kind": "missing"}, {"kind": "concat", "input": True, "dimension": 1},
+                 {"kind": "nearest2x", "input": 0, "size": 1, "scales": [2, 2]}):
+        changed = copy.deepcopy(original_catalogue)
+        changed["value_views"]["test::view."] = rule
+        rejected = False
+        try:
+            _C.set_planner_catalogue(changed)
+        except (RuntimeError, ValueError):
+            rejected = True
+        check("invalid native value view rejected", rejected, str(rule))
+finally:
+    _C.set_planner_catalogue(original_catalogue)
+
 # Eligibility is plan data even before runtime state exists. An empty plan
 # must not turn back into the runtime hook's independent parameter selection.
 def optimizer_tensor(sid, channels=128):

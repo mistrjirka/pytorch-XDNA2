@@ -64,6 +64,7 @@
 #include "gradient_sources.h"
 #include "backward_stage.h"
 #include "step_graph.h"
+#include "value_views.h"
 #include "adam_layout.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
@@ -10322,6 +10323,7 @@ struct ChainStage {
   int src = -1, src2 = -1;  // stages feeding it (-1: a tensor from outside)
   bool im2col = false;      // Conv: a 1x1 conv of its input's im2col (im2col_operands)
   bool tconv = false;       // Conv: a 4x4 stride-2 transposed conv (step_plan::tconv_node)
+  std::optional<value_views::Parts> parts;
 };
 struct ForwardChain {
   std::vector<ChainStage> stages;
@@ -12350,6 +12352,36 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     };
     load_handlers("fwd", forward_exec::handlers(), 0, int(step_plan::Kind::Epi));
     load_handlers("bwd", backward_exec::handlers(), int(step_plan::Kind::Epi), int(step_plan::Kind::Dw));
+    for (const auto& [op, value] : d["value_views"].cast<py::dict>()) {
+      const auto name = op.cast<std::string>();
+      const auto rule = value.cast<py::dict>();
+      TORCH_CHECK(!name.empty(), "XDNA value view: empty op name");
+      std::set<std::string> fields;
+      for (const auto& [key, unused] : rule) fields.insert(key.cast<std::string>());
+      auto index = [&](py::handle value) {
+        TORCH_CHECK(py::isinstance<py::int_>(value) && !py::isinstance<py::bool_>(value),
+                    "XDNA value view: argument index is not an integer");
+        const auto argument = value.cast<int64_t>();
+        TORCH_CHECK(argument >= 0, "XDNA value view: negative argument index");
+        return size_t(argument);
+      };
+      TORCH_CHECK(rule.contains("kind"), "XDNA value view: missing kind");
+      const auto kind = rule["kind"].cast<std::string>();
+      if (kind == "concat") {
+        TORCH_CHECK((fields == std::set<std::string>{"kind", "input", "dimension"}), "XDNA value view: concat fields");
+        const size_t input = index(rule["input"]), dimension = index(rule["dimension"]);
+        TORCH_CHECK(input != dimension, "XDNA value view: duplicate argument");
+        c.value_views.emplace(name, value_views::Concat{input, dimension});
+      } else if (kind == "nearest2x") {
+        TORCH_CHECK((fields == std::set<std::string>{"kind", "input", "size", "scales"}), "XDNA value view: upsample fields");
+        const auto scales = rule["scales"].cast<py::list>();
+        TORCH_CHECK(scales.size() == 2, "XDNA value view: expected two scale arguments");
+        const size_t input = index(rule["input"]), size = index(rule["size"]);
+        const std::array<size_t, 2> scale{index(scales[0]), index(scales[1])};
+        TORCH_CHECK((std::set<size_t>{input, size, scale[0], scale[1]}.size() == 4), "XDNA value view: duplicate argument");
+        c.value_views.emplace(name, value_views::Nearest2x{input, size, scale});
+      } else TORCH_CHECK(false, "XDNA value view: unknown kind ", kind);
+    }
     for (const auto& e : d["lowerings"]) {
       step_plan::Lowering l;
       l.name = e["name"].cast<std::string>();

@@ -1198,10 +1198,18 @@ struct Exec : ExecBase {
     // benchmark set's census).
     if (k1[k] || s2[k] || tc[k]) return false;
     keep.push_back(v);
+    // TODO(B3/B5): boundary/opaque segment encodings still need declarations.
+    // Keep their existing binder until metadata can describe their expansion.
+    const auto* declared = S[k].parts && S[k].parts->fixed() ? &*S[k].parts : nullptr;
+    TORCH_CHECK(!declared || declared->inputs.size() == v->segments.size(), "forward composite part count changed");
+    size_t part = 0;
     for (const auto& sg : v->segments) {
       if (sg.dy || sg.dx || (sg.up != 1 && sg.up != 2) || (sg.up == 2 && (g.H % 2 || g.W % 2))) return false;
       Part pt;
-      pt.c = sg.source.size(1);
+      pt.c = declared ? declared->inputs[part].channels : sg.source.size(1);
+      TORCH_CHECK(!declared || (pt.c == sg.source.size(1) && declared->inputs[part].up == sg.up),
+                  "forward composite geometry changed after declaration");
+      ++part;
       pt.ch0 = part_chunks[k];
       auto o = outside_source(sg.source, sg.up == 2 ? ghalf : g, Grid::pad(pt.c), host, keep);
       if (!o || o->seg) return false;
@@ -3958,6 +3966,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.src2 = local_index(sub, st.src2);
     cs.im2col = st.im2col;
     cs.tconv = st.tconv;
+    cs.parts = st.forward_parts;
     c.stages.push_back(cs);
   }
   return c;

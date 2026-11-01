@@ -72,6 +72,20 @@ class PlannerCatalogueTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "stage handler"):
             pc.catalogue()
 
+    def test_value_view_rules_reject_malformed_arguments_and_copy_arrays(self):
+        rules = ({"kind": "missing", "input": 0}, {"kind": "concat", "input": 0, "dimension": 0},
+                 {"kind": "concat", "input": True, "dimension": 1},
+                 {"kind": "concat", "input": -1, "dimension": 1},
+                 {"kind": "nearest2x", "input": 0, "size": 1, "scales": [2]},
+                 {"kind": "nearest2x", "input": 0, "size": 1, "scales": [2, 1]})
+        for rule in rules:
+            with self.subTest(rule=rule), unittest.mock.patch.object(pc, "VALUE_VIEWS", {"test::view": rule}), \
+                    self.assertRaisesRegex(ValueError, "value view"):
+                pc.catalogue()
+        exported = pc.catalogue()
+        exported["value_views"]["aten::upsample_nearest2d."]["scales"].append(99)
+        self.assertEqual(pc.VALUE_VIEWS["aten::upsample_nearest2d."]["scales"], [2, 3])
+
     def test_batch_metadata_rejects_unknown_or_malformed_engines(self):
         for batch in ("unknown", "", ["dw"]):
             bad = (dict(pc.LOWERINGS[0], deferred_batch=batch), *pc.LOWERINGS[1:])

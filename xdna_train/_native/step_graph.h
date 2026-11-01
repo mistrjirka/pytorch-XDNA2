@@ -39,6 +39,18 @@ struct Node {
 };
 using Graph = std::vector<Node>;
 
+inline bool contiguous(const Tensor& tensor) {
+  if (tensor.strides.size() != tensor.sizes.size()) return false;
+  int64_t stride = 1;
+  for (size_t d = tensor.sizes.size(); d-- > 0;) {
+    const int64_t size = tensor.sizes[d];
+    if (size < 0 || (size != 1 && tensor.strides[d] != stride)) return false;
+    if (size && stride > std::numeric_limits<int64_t>::max() / size) return false;
+    stride *= size;
+  }
+  return true;
+}
+
 struct Argument {
   size_t index;
   std::vector<size_t> elements;

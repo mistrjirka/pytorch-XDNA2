@@ -137,6 +137,12 @@ STAGE_HANDLERS = {"fwd": {"conv": "window.conv", "bn": "window.coef", "act": "wi
                   "bwd": {"epi": "window.epilogue", "bnb": "window.backward_coef", "sum": "window.gradient_sum",
                           "dx": "window.dx", "up": "window.upsample"}}
 
+# Logical value views do not place a new engine or execute a host read.
+VALUE_VIEWS = {
+    "aten::cat.": {"kind": "concat", "input": 0, "dimension": 1},
+    "aten::upsample_nearest2d.": {"kind": "nearest2x", "input": 0, "size": 1, "scales": [2, 3]},
+}
+
 # In-place ops whose written self a later reader takes as the stage's output.
 IN_PLACE_OUTPUTS = ("aten::relu_.", "aten::leaky_relu_.", "aten::add_.Tensor")
 
@@ -187,7 +193,25 @@ def catalogue() -> dict:
         if any(not isinstance(handler, str) or not handler for handler in STAGE_HANDLERS[executor].values()):
             raise ValueError("stage handler must be a nonempty name")
 
-    return {"schema": 2, "programs": program_data, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
+    value_views = {}
+    for op, view in VALUE_VIEWS.items():
+        if not isinstance(op, str) or not op or not isinstance(view, dict):
+            raise ValueError("value view needs an op and rule")
+        if view.get("kind") == "concat" and set(view) == {"kind", "input", "dimension"}:
+            arguments = [view["input"], view["dimension"]]
+        elif view.get("kind") == "nearest2x" and set(view) == {"kind", "input", "size", "scales"}:
+            if not isinstance(view["scales"], list) or len(view["scales"]) != 2:
+                raise ValueError("value view needs two scale arguments")
+            arguments = [view["input"], view["size"], *view["scales"]]
+        else:
+            raise ValueError("unknown or malformed value view")
+        if any(type(argument) is not int or argument < 0 for argument in arguments) or len(set(arguments)) != len(arguments):
+            raise ValueError("value view needs distinct nonnegative argument indices")
+        value_views[op] = dict(view)
+        if "scales" in view:
+            value_views[op]["scales"] = list(view["scales"])
+
+    return {"schema": 2, "value_views": value_views, "programs": program_data, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
             "in_place_outputs": list(IN_PLACE_OUTPUTS), "profiles": {k: dict(v) for k, v in PROFILES.items()},
             "executors": {k: dict(v) for k, v in EXECUTORS.items()},
             "stage_handlers": {k: dict(v) for k, v in STAGE_HANDLERS.items()}}

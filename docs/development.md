@@ -1271,6 +1271,36 @@ propagation's completion. Cat/composite lowering, exact future source strides,
 transformed dW operands and complete B4 mutation/read hazards remain open. No
 runtime producer is inspected or materialized while building this trace.
 
+### Catalogue-driven composite part declarations
+
+`value_views` declares logical channel-concat and exact nearest-2x rules. The
+native loader checks rule kinds, fields and argument indices before publishing
+the catalogue. A compatible op name can reuse a rule without another planner
+branch. These are logical views, not guessed engine/program requirements.
+
+For selected convolution inputs, the pure projector follows retained graph
+reads through those views. Each part keeps its source read, logical channels
+and resize factor. Shape checks bound expansion by the consumer's channel
+extent. It does not flatten a sliced composite output as if it were whole.
+The report exposes `value_parts`, including unsupported projection reasons.
+
+Forward stage outputs have fixed single-value part cardinality. When every
+leaf has that declaration, source preparation consumes the declared channel
+geometry and checks the actual resolved segment count/factors. Affine payloads,
+row buffers and ownership still resolve at their existing effectful points.
+No physical source or coefficient value is invented by the projector.
+
+Boundary/opaque leaves remain explicit. TODO(B3/B5): snapshot ready boundary
+encodings with the existing side-effect-free `virtual_value_peek`, declare
+remaining lazy view operations and replace the compatibility segment-expansion
+binder. Never use `virtual_value_of` or `consumable_value_of` to inspect a future
+producer. Those calls can execute or synchronize pending work.
+
+Current row strides and cat/upsample merge-output layouts are not yet fully
+propagated globally. Host materialization/lifetimes, transformed dW operands,
+B4 mutation/read hazards and active whole-step selection remain open. The
+existing compatibility binder is migration scaffolding, not the final design.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

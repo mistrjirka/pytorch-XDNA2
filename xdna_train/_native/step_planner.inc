@@ -131,6 +131,7 @@ struct Catalogue {
   std::map<std::string, std::string> profile_of, image_of;
   std::map<std::string, std::set<std::string>> consumed_batches;
   std::map<std::string, std::map<std::string, std::string>> stage_handlers;
+  value_views::Catalogue value_views;
   const std::string& profile(const std::string& executor) const { return profile_of.at(executor); }
   bool by_fragments(const std::string& executor) const { return image_of.at(profile(executor)).empty(); }
   std::unordered_map<std::string, size_t> by_op;
@@ -166,6 +167,7 @@ using step_graph::Tensor;
 using step_graph::Value;
 using step_graph::Node;
 using step_graph::Graph;
+using step_graph::contiguous;
 
 // Pool: a 2x2 max pool, its output grid's stage (a pool run before the
 // submission reads its input, as a stride-2 conv's phase run does).  Forward
@@ -227,6 +229,7 @@ struct Stage {
   gradient_source::Selected gradient_inputs;
   std::optional<backward_mask::Plan> mask;
   backward_results::Plan results;
+  std::optional<value_views::Parts> forward_parts;
   // Finished terms retain their tensor read and optional producing-stage
   // slice together, through placement and executor lowering.
   std::vector<gradient_source::Finished> extras;
@@ -300,6 +303,7 @@ struct OptimizerStep {
 };
 struct Plan {
   step_graph::Dataflow dataflow;
+  std::vector<value_views::Projection> value_parts;
   std::vector<Stage> stages;
   std::vector<Submission> subs;
   std::vector<BatchStart> batch_starts;
@@ -341,15 +345,6 @@ bool ints_are(const Value& v, int64_t x) {
   return true;
 }
 double num(const Value& v) { return v.kind == Value::Bool ? double(v.b) : v.num; }
-bool contiguous(const Tensor& t) {
-  int64_t st = 1;
-  for (size_t d = t.sizes.size(); d-- > 0;) {
-    if (t.sizes[d] != 1 && t.strides[d] != st) return false;
-    st *= t.sizes[d];
-  }
-  return true;
-}
-// The whole of a 4-D bf16 NPU tensor (a stage's input or output).
 bool whole(const Tensor* t) {
   return t && t->sizes.size() == 4 && t->dtype == "BFloat16" && t->xdna && t->offset == 0 && contiguous(*t);
 }
@@ -1624,6 +1619,18 @@ Plan plan_step(const Graph& g) {
       p.batch_starts = plan_batch_starts(g, p.subs);
       for (auto& stage : p.stages)
         if (!stage.dropped) stage.results = plan_backward_results(stage);
+      std::unordered_set<size_t> single_values;
+      for (const auto& stage : p.stages)
+        if (!stage.dropped && catalogue().stage_handlers.at("fwd").count(kKindNames[int(stage.kind)]))
+          single_values.insert(size_t(stage.node));
+      for (auto& stage : p.stages) {
+        if (stage.dropped || stage.kind != Kind::Conv || stage.src >= 0) continue;
+        const size_t node = size_t(stage.node);
+        if (!dataflow.read(node, 0)) continue;
+        auto projected = value_views::project(g, dataflow, {node, {0, {}}}, catalogue().value_views, single_values);
+        if (const auto* parts = std::get_if<value_views::Parts>(&projected.value)) stage.forward_parts = *parts;
+        if (!std::holds_alternative<value_views::Direct>(projected.value)) p.value_parts.push_back(std::move(projected));
+      }
       p.dataflow = std::move(dataflow);
       return p;
     }
@@ -1970,6 +1977,31 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
       value_reads.append(value);
     }
   py::dict out;
+  py::list value_parts;
+  auto read_ref = [&](const value_views::Read& read) {
+    py::dict source;
+    source["reader"] = g[read.node].seq;
+    source["argument"] = read.argument.index;
+    source["elements"] = read.argument.elements;
+    return source;
+  };
+  for (const auto& projected : p.value_parts) {
+    py::dict value = read_ref(projected.read);
+    if (const auto* parts = std::get_if<value_views::Parts>(&projected.value)) {
+      py::list inputs;
+      for (const auto& part : parts->inputs) {
+        py::dict input = read_ref(value_views::source_read(part.source));
+        input["channels"] = part.channels;
+        input["up"] = part.up;
+        input["kind"] = std::holds_alternative<value_views::StageValue>(part.source) ? "stage" : "boundary";
+        inputs.append(input);
+      }
+      value["parts"] = inputs;
+      value["fixed_parts"] = parts->fixed();
+    } else value["unsupported"] = std::get<value_views::Unsupported>(projected.value).why;
+    value_parts.append(value);
+  }
+  out["value_parts"] = value_parts;
   out["value_reads"] = value_reads;
   out["placement"] = placement;
   out["submissions"] = subs;
