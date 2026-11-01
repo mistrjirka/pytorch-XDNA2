@@ -522,23 +522,35 @@ class DeferredJobLauncher {
     queue_.push_back(std::move(job));
   }
 
-  // Wake the thread for everything registered so far.
-  void kick() {
+  // Planned kicks select prerequisite producers; direct kicks retain the
+  // per-op compatibility path. Destination allocations own unstarted jobs.
+  void kick(const deferred_batches::Demand* demand = nullptr) {
     {
       std::lock_guard<std::mutex> lock(m_);
-      if (queue_.empty()) return;
+      const size_t before = ready_.size();
+      for (auto entry = queue_.begin(); entry != queue_.end();) {
+        auto job = entry->lock();
+        if (!job) { entry = queue_.erase(entry); continue; }
+        if (demand && !deferred_jobs::matches_producers(job->inputs, [&](uint64_t producer) {
+              return demand->classify(producer) == deferred_batches::Disposition::Planned;
+            })) {
+          ++entry;
+          continue;
+        }
+        ready_.push_back(std::move(job));
+        entry = queue_.erase(entry);
+      }
+      if (ready_.size() == before) return;
       if (!thread_started_) {
         thread_started_ = true;
         std::thread([this] { loop(); }).detach();
       }
-      for (auto& job : queue_) ready_.push_back(std::move(job));
-      queue_.clear();
       ++kicks_;
     }
     cv_.notify_one();
   }
 
-  // Jobs registered but not yet kicked are dropped from the list once they ran.
+  // Epoch cleanup drops pending metadata, not destination-owned work.
   void forget_unkicked() {
     std::lock_guard<std::mutex> lock(m_);
     queue_.clear();
@@ -566,7 +578,8 @@ class DeferredJobLauncher {
 
   std::mutex m_;
   std::condition_variable cv_;
-  std::deque<std::shared_ptr<DeferredHostJob>> queue_, ready_;
+  std::deque<std::weak_ptr<DeferredHostJob>> queue_;
+  std::deque<std::shared_ptr<DeferredHostJob>> ready_;
   bool thread_started_ = false;
   std::atomic<uint64_t> kicks_{0};
   std::atomic<uint64_t> started_{0};
@@ -631,9 +644,10 @@ void async_dw_maybe_kick() {
 }
 
 // Engine runtimes supply the effects. The planner chooses their timing.
-const std::map<std::string, std::function<void()>>& deferred_batch_starters() {
-  static const auto* handlers = new std::map<std::string, std::function<void()>>{
-      {"dw", [] { if (async_dw_enabled()) DeferredJobLauncher::instance().kick(); }}};
+void start_planned_dw_batch(const deferred_batches::Demand& demand);
+const std::map<std::string, std::function<void(const deferred_batches::Demand&)>>& deferred_batch_starters() {
+  static const auto* handlers = new std::map<std::string, std::function<void(const deferred_batches::Demand&)>>{
+      {"dw", [](const deferred_batches::Demand& demand) { if (async_dw_enabled()) start_planned_dw_batch(demand); }}};
   return *handlers;
 }
 
@@ -4939,6 +4953,12 @@ void bind_pending_dw_inputs(const std::shared_ptr<const deferred_batches::Bound>
   }
 }
 
+void start_planned_dw_batch(const deferred_batches::Demand& demand) {
+  auto bound = std::make_shared<const deferred_batches::Bound>(demand, std::vector<uint64_t>{});
+  bind_pending_dw_inputs(bound);
+  DeferredJobLauncher::instance().kick(&demand);
+}
+
 // A batch of claimed dW jobs: each one's passes at `off` of the C tiles.
 struct DwBatch {
   struct Item {
@@ -5491,7 +5511,9 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       inputs.push_back(std::move(input));
     }
     auto merged = deferred_jobs::merge(inputs);
-    bound_batch = std::make_shared<const deferred_batches::Bound>(*demand, std::get<deferred_jobs::Known>(merged).jobs);
+    std::vector<uint64_t> jobs;
+    for (const auto& job : std::get<deferred_jobs::Known>(merged).jobs) jobs.push_back(job.id);
+    bound_batch = std::make_shared<const deferred_batches::Bound>(*demand, std::move(jobs));
     bind_pending_dw_inputs(bound_batch);
   }
   std::vector<bool> g_in_state(ps.size(), false);
@@ -9690,7 +9712,7 @@ convolution_backward_overrideable_xdna(
         rt->compute_state(s->bo, plan, *job);
         *job = Conv3x3wDwJob();
       });
-      into_state->inputs = deferred_jobs::Known{{into_state->id}};
+      into_state->inputs = deferred_jobs::Known{{{into_state->id, w3_dw_job->producer}}};
       into_state->ends_dw_epoch = false;  // its reader (g_read or the engine) ends it
       auto read = std::make_shared<DeferredHostJob>([into_state, q, gw_ptr]() {
         into_state->run_or_wait();
@@ -9714,7 +9736,7 @@ convolution_backward_overrideable_xdna(
       // helper, when it starts one after the last dX, so starts the batch: it
       // overlaps the rest of backward.
       auto host_job = std::make_shared<DeferredHostJob>([job = w3_dw_job, rt]() { run_dw_batch(rt, job.get()); });
-      host_job->inputs = deferred_jobs::Known{{host_job->id}};
+      host_job->inputs = deferred_jobs::Known{{{host_job->id, w3_dw_job->producer}}};
       set_pending_host_write(gw, host_job);
       register_pending_dw({host_job, rt, *w3_dw_plan, w3_dw_job, gw_ptr});
       if (async_dw_enabled()) DeferredJobLauncher::instance().add(host_job);
@@ -10608,6 +10630,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   ReplayArena* arena = nullptr;
   bool has_plan = false;
   std::shared_ptr<const execution_pipeline::Timeline> timeline;
+  std::map<std::string, std::vector<std::pair<size_t,uint64_t>>> batch_scope;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");
     std::lock_guard<std::mutex> replays_lock(replays_mutex);
@@ -10650,7 +10673,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     const auto& plan = entry.plan;
     if (has_plan) {
       timeline = plan.timeline;
-      for (const auto& producer : plan.deferred_producers) order[size_t(producer.node)]->deferred_engine = producer.engine;
+      for (const auto& producer : plan.deferred_producers) {
+        order[size_t(producer.node)]->deferred_engine = producer.engine;
+        batch_scope[producer.engine].push_back({size_t(producer.node), order[size_t(producer.node)]->seq});
+      }
       for (const auto& step : plan.optimizer_steps) {
         auto& node = *order[size_t(step.node)];
         node.optimizer_parameters = step.parameters;
@@ -10768,7 +10794,12 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       execute_planned_node(node->node);
     } else {
       const auto& batch = std::get<execution_pipeline::Batch>(event);
-      deferred_batch_starters().at(batch.engine)();
+      std::vector<uint64_t> scope, available;
+      for (const auto& [node, sequence] : batch_scope.at(batch.engine)) {
+        scope.push_back(sequence);
+        if (node <= batch.node) available.push_back(sequence);
+      }
+      deferred_batch_starters().at(batch.engine)(deferred_batches::Demand(std::move(scope), std::move(available)));
     }
   }
 }

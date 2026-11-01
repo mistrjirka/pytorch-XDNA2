@@ -42,8 +42,17 @@ int main() {
     assert(bound.classify(99,8) == Disposition::Unrequested);
     assert(bound.classify(4,9) == Disposition::Later);
     assert(bound.classify(0,8) == Disposition::Planned);
-    const auto known = deferred_jobs::merge({deferred_jobs::Known{{3,0}}, deferred_jobs::Known{{0,2}}});
-    assert((std::get<deferred_jobs::Known>(known).jobs == std::vector<uint64_t>{0,2,3}));
+    const auto known = deferred_jobs::merge({deferred_jobs::Known{{{3,2},{0,0}}}, deferred_jobs::Known{{{0,0},{2,2}}}});
+    const auto& jobs = std::get<deferred_jobs::Known>(known).jobs;
+    assert(jobs.size() == 3 && jobs[0].id == 0 && jobs[1].id == 2 && jobs[2].id == 3);
+    assert(!deferred_jobs::matches_producers(known, [](uint64_t node) { return node == 0; }));
+    assert(deferred_jobs::matches_producers(known, [](uint64_t node) { return node == 0 || node == 2; }));
+    assert(!deferred_jobs::matches_producers(deferred_jobs::Known{}, [](uint64_t) { return true; }));
+    assert(!deferred_jobs::matches_producers(deferred_jobs::Known{{{9,std::nullopt}}}, [](uint64_t) { return true; }));
+    rejected = false;
+    try { deferred_jobs::merge({deferred_jobs::Known{{{0,0},{0,1}}}}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
     assert(std::holds_alternative<deferred_jobs::Opaque>(deferred_jobs::merge({known,deferred_jobs::Opaque{}})));
     assert(std::get<deferred_jobs::Known>(deferred_jobs::merge({})).jobs.empty());
   }

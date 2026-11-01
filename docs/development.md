@@ -1666,6 +1666,25 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Scoped after-node launch
+
+Known prerequisites now retain each base job's ID and optional producer together.
+The after-node batch event binds current sequence IDs and admits only callbacks
+whose complete known producer set belongs to that declared batch. Copies inherit
+those records, including state-dW prerequisites. Opaque, unrelated and known-empty
+CPU callbacks remain pending for their real readers, not silently dropped.
+
+Before kicking, admitted pending host-dW jobs receive the same bound claim data
+used by optimizer consumers. Their reader path cannot widen the batch. The
+pending launcher queue is weak because destination allocations own unstarted
+jobs; the ready queue owns selected work. Dead pending entries expire without
+retaining resources. Direct per-op kicks keep their compatibility behavior.
+
+The plan therefore owns current-graph after-node admission as well as optimizer
+host-dW admission. State-dW execution still needs common joined ownership, and
+opaque/per-op dependencies, full mutation/version hazards and active whole-step
+selection remain unfinished.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the
