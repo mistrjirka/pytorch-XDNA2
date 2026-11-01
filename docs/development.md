@@ -1343,6 +1343,24 @@ The old host phase/image transforms and result remap remain D3 coverage work.
 Source row strides, bounded saved-value lifetimes, state initialization/hazards,
 active whole-step selection and the shared executor are still unfinished.
 
+### Plan-owned transformed dW operands
+
+The existing convolution-backward catalogue predicate retains requested
+transformed dW operands on the pure plan, even when dX placement drops or no
+optimizer state exists. `dw_operands` reports their exact tensor reads, original
+geometry request and effective alternatives. The runtime copies declarations
+onto their `DeferredNode` before execution, without reading source data.
+
+The dW adapter consumes the current node's declaration only when its original
+shapes/stride/padding/transpose request matches. Its recursive base-3x3 call
+cannot reuse the outer transform. Per-op execution without a declaration uses
+the same pure shape core until C1 unifies that path. The allocator diagnostic
+`lazy_graph_dw_operand_uses` and autoencoder gate verify real consumption.
+
+This metadata does not schedule jobs or prove stream readiness. Row strides,
+producer-backed stem selection, bounded saved-value lifetime and B4 mutation,
+initialization, accumulation, clipping and read deadlines still need integration.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

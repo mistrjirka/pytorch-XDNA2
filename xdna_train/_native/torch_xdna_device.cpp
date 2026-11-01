@@ -737,6 +737,8 @@ struct XdnaChannelStats {
 // outputs are not computed yet.
 struct DeferredNode;
 const std::vector<size_t>* planned_optimizer_parameters();
+const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request);
+std::atomic<uint64_t> g_planned_dw_operand_uses{0};
 
 // Recorded nodes that touch one storage, guarded by lazy_graph_mutex().
 // Readers run before the next write to it; writers (pending, in record order)
@@ -9277,7 +9279,10 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
   const int64_t K = weight.size(2), s = stride[0].expect_int(), pd = padding[0].expect_int();
   if (transposed && (output_padding.size() != 2 || output_padding[0] != 0 || output_padding[1] != 0)) return std::nullopt;
   auto shape = [](const at::Tensor& tensor) { return Shape{tensor.size(0), tensor.size(1), tensor.size(2), tensor.size(3)}; };
-  const auto choices = dw_operand_geometry::plan(shape(input), shape(grad_output), shape(weight), s, pd, transposed);
+  const Request request{shape(input), shape(grad_output), shape(weight), s, pd, transposed};
+  const auto* retained = planned_dw_operands(request);
+  const auto choices = retained ? std::optional<Choices>{*retained}
+                                : dw_operand_geometry::plan(request.input, request.gradient, request.weight, s, pd, transposed);
   if (!choices) return std::nullopt;
   auto selected = choices->primary;
   at::Tensor x3, dy3;
@@ -9907,6 +9912,7 @@ struct DeferredNode {
   // An empty selection is still authoritative. No selection is the per-op
   // compatibility path, including execution with the chain planner disabled.
   std::optional<std::vector<size_t>> optimizer_parameters;
+  std::optional<dw_operand_geometry::Choices> transformed_dw;
   // Output (out=) arguments, held weakly: their storage owns this node
   // (pending writer), so a strong reference would be a cycle, and a write
   // into a storage nobody holds need not run.  The view is rebuilt when it
@@ -9940,6 +9946,14 @@ struct DeferredNode {
 
 const std::vector<size_t>* planned_optimizer_parameters() {
   return g_lazy_running && g_lazy_running->optimizer_parameters ? &*g_lazy_running->optimizer_parameters : nullptr;
+}
+
+const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request) {
+  if (!g_lazy_running || !g_lazy_running->transformed_dw ||
+      !dw_operand_geometry::same_request(g_lazy_running->transformed_dw->request, request)) return nullptr;
+  // A recursive base-3x3 adapter call must not reuse its outer declaration.
+  g_planned_dw_operand_uses.fetch_add(1, std::memory_order_relaxed);
+  return &*g_lazy_running->transformed_dw;
 }
 
 void deferred_marker_deleter(void* ctx) {
@@ -10442,7 +10456,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   std::sort(order.begin(), order.end(),
             [](const auto& a, const auto& b) { return a->seq < b->seq; });
   if (order.empty()) return;
-  for (const auto& node : order) node->optimizer_parameters.reset();
+  for (const auto& node : order) {
+    node->optimizer_parameters.reset();
+    node->transformed_dw.reset();
+  }
   g_lg_flushes.fetch_add(1, std::memory_order_relaxed);
   // The step plan's submissions, each run at its start node (its first
   // stage's, or a FromDx2 stage's conv backward before it; the planner put
@@ -10528,6 +10545,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     if (has_plan) {
       for (const auto& start : plan.batch_starts) batches_after[size_t(start.after)].push_back(start.engine);
       for (const auto& step : plan.optimizer_steps) order[size_t(step.node)]->optimizer_parameters = step.parameters;
+      for (const auto& dw : plan.transformed_dws) order[size_t(dw.node)]->transformed_dw = dw.operands;
     }
     for (const auto& sub : plan.subs) {
       if (sub.stages.empty()) continue;
@@ -12271,6 +12289,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_chain_stages"] = pybind11::int_(g_chain_stages.load());
     out["lazy_graph_backward_chains"] = pybind11::int_(g_chain_bwd_runs.load());
     out["lazy_graph_boundary_source_snapshots"] = pybind11::int_(g_boundary_source_snapshots.load());
+    out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());
     out["npu_adam_params"] = pybind11::int_(g_npu_adam_params.load());
     out["npu_adam_g_state"] = pybind11::int_(g_npu_adam_g_state.load());

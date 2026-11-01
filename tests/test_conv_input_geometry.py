@@ -77,6 +77,14 @@ int main() {
   auto direct = plan({2, 96, 12, 10}, {2, 32, 12, 10}, {32, 96, 1, 1}, 1, 0, false);
   assert(direct && std::holds_alternative<Center>(direct->primary.transform) && !direct->stem);
   assert((direct->primary.weight == Shape{32, 96, 3, 3}));
+  assert(same_request(direct->request, direct->request));
+  auto nested = direct->request;
+  nested.weight = direct->primary.weight;
+  assert(!same_request(direct->request, nested));
+  nested = direct->request; nested.transposed = true;
+  assert(!same_request(direct->request, nested));
+  nested = direct->request; nested.padding = 1;
+  assert(!same_request(direct->request, nested));
   auto odd = plan({2, 96, 17, 11}, {2, 32, 9, 6}, {32, 96, 1, 1}, 2, 0, false);
   assert(odd && std::holds_alternative<Phase00>(odd->primary.transform));
   assert((odd->primary.input == Shape{2, 96, 9, 6}));

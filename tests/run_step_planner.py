@@ -377,5 +377,32 @@ changed["args"][11] = True
 check("optimizer plan: unsupported semantics stay on compatibility path",
       _C.plan_step_graph([changed])["optimizer_steps"] == [])
 
+# Weight-gradient declarations do not require optimizer state or a placed dX.
+weight4 = {"s": 913, "sh": [64, 32, 4, 4], "st": [512, 16, 4, 1], "o": 0, "dt": "BFloat16", "x": 1}
+dw_node = {"seq": 81, "op": "aten::convolution_backward_overrideable.",
+           "args": [view_image(911, 64, 6), view_image(912, 32, 12), weight4,
+                    [2, 2], [1, 1], [1, 1], False, [0, 0], 1, [True, True, False]],
+           "w": [], "out": [view_image(914, 32, 12), {**weight4, "s": 915}, None]}
+declarations = _C.plan_step_graph([dw_node])["dw_operands"]
+check("dW operands without optimizer state or a dX stage", len(declarations) == 1, str(declarations))
+if declarations:
+    declared = declarations[0]
+    check("dW effective phase shapes", declared["primary"] == {
+        "transform": "phases", "input": [2, 128, 6, 6], "gradient": [2, 64, 6, 6], "weight": [64, 128, 3, 3]}, str(declared))
+    check("dW exact operand reads", declared["reads"] == [{"reader": 81, "operand": i} for i in range(3)])
+changed = copy.deepcopy(dw_node)
+changed["args"][9][1] = False
+check("no declaration for an unrequested dW", _C.plan_step_graph([changed])["dw_operands"] == [])
+changed = copy.deepcopy(dw_node)
+changed["args"][0], changed["args"][1] = view_image(916, 32, 12), view_image(917, 64, 6)
+changed["args"][6] = True
+changed["out"][0] = view_image(918, 64, 6)
+declarations = _C.plan_step_graph([changed])["dw_operands"]
+check("transposed dW declaration uses reversed operands", len(declarations) == 1 and
+      declarations[0]["primary"]["transform"] == "transposed_phases" and
+      declarations[0]["primary"]["gradient"] == [2, 64, 6, 6], str(declarations))
+changed["args"][7] = [1, 0]
+check("unsupported output padding has no transformed declaration", _C.plan_step_graph([changed])["dw_operands"] == [])
+
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

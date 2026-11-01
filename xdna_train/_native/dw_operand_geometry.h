@@ -16,7 +16,22 @@ struct Plan {
   Transform transform;
   Shape input, gradient, weight;
 };
+struct Request {
+  Shape input, gradient, weight;
+  int64_t stride, padding;
+  bool transposed;
+};
+inline bool same_request(const Request& a, const Request& b) {
+  return a.input == b.input && a.gradient == b.gradient && a.weight == b.weight &&
+         a.stride == b.stride && a.padding == b.padding && a.transposed == b.transposed;
+}
+inline const char* transform_name(const Transform& transform) {
+  static const char* names[] = {"center", "phase00", "columns", "phases", "transposed_phases", "stem"};
+  static_assert(sizeof(names) / sizeof(*names) == std::variant_size<Transform>::value);
+  return names[transform.index()];
+}
 struct Choices {
+  Request request;
   Plan primary;
   // Availability belongs to the forward publisher, not a guessed future tag.
   std::optional<Plan> stem;
@@ -62,7 +77,7 @@ inline std::optional<Choices> plan(const Shape& input, const Shape& gradient, co
     result.weight = {gradient[1], result.input[1], 3, 3};
   } else return std::nullopt;
   if (!valid_shape(result.input) || !valid_shape(result.weight)) return std::nullopt;
-  Choices choices{result, std::nullopt};
+  Choices choices{{input, gradient, weight, stride, padding, transposed}, result, std::nullopt};
   if (std::holds_alternative<Columns>(result.transform) && stride <= (64 / input[1]) / stride) {
     const auto shift = conv_input_geometry::stem_shift(kernel, stride, padding, input[1]);
     if (shift.channels <= 64) {

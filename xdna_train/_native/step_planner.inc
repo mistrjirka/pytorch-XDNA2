@@ -301,6 +301,11 @@ struct OptimizerStep {
   int node;
   std::vector<size_t> parameters;
 };
+struct TransformedDw {
+  int node;
+  gradient_source::DxOperands inputs;
+  dw_operand_geometry::Choices operands;
+};
 struct Plan {
   step_graph::Dataflow dataflow;
   std::vector<value_views::Projection> value_parts;
@@ -308,6 +313,7 @@ struct Plan {
   std::vector<Submission> subs;
   std::vector<BatchStart> batch_starts;
   std::vector<OptimizerStep> optimizer_steps;
+  std::vector<TransformedDw> transformed_dws;
   std::vector<std::string> placement;  // per node
   std::vector<int> dropped;            // nodes of submissions without an engine (plan_step reruns)
 };
@@ -345,6 +351,29 @@ bool ints_are(const Value& v, int64_t x) {
   return true;
 }
 double num(const Value& v) { return v.kind == Value::Bool ? double(v.b) : v.num; }
+std::optional<dw_operand_geometry::Choices> transformed_dw_operands(const Node& node) {
+  const auto* gradient = T(node, 0);
+  const auto* input = T(node, 1);
+  const auto* weight = T(node, 2);
+  if (node.args.size() < 10 || !gradient || !input || !weight || gradient->sizes.size() != 4 ||
+      input->sizes.size() != 4 || weight->sizes.size() != 4 || weight->dtype != "BFloat16" ||
+      node.args[8].kind != Value::Scalar || num(node.args[8]) != 1 || node.args[9].kind != Value::Bools ||
+      node.args[9].bools.size() != 3 || !node.args[9].bools[1]) return std::nullopt;
+  for (size_t i : {size_t(3), size_t(4), size_t(5)})
+    if (node.args[i].kind != Value::Ints || node.args[i].ints.size() != 2) return std::nullopt;
+  const auto& stride = node.args[3].ints;
+  const auto& padding = node.args[4].ints;
+  if (stride[0] != stride[1] || padding[0] != padding[1] || !ints_are(node.args[5], 1) ||
+      node.args[6].kind != Value::Bool) return std::nullopt;
+  const bool transposed = node.args[6].b;
+  if (transposed && (node.args[7].kind != Value::Ints || node.args[7].ints.size() != 2 || !ints_are(node.args[7], 0)))
+    return std::nullopt;
+  auto shape = [](const Tensor& tensor) {
+    return dw_operand_geometry::Shape{tensor.sizes[0], tensor.sizes[1], tensor.sizes[2], tensor.sizes[3]};
+  };
+  return dw_operand_geometry::plan(shape(*input), shape(*gradient), shape(*weight), stride[0], padding[0], transposed);
+}
+
 bool whole(const Tensor* t) {
   return t && t->sizes.size() == 4 && t->dtype == "BFloat16" && t->xdna && t->offset == 0 && contiguous(*t);
 }
@@ -965,12 +994,16 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     Stage st;
     st.node = i;
     std::string why;
+    const Lowering* low = cat.find(n.op);
+    const std::string check = low ? low->check : "";
+    // Dropping a dX stage does not erase its requested weight gradient.
+    if (check == "convolution_backward")
+      if (auto operands = transformed_dw_operands(n))
+        p.transformed_dws.push_back({i, gradient_source::dx_operands(i), std::move(*operands)});
     if (banned.count(i)) {
       p.placement[size_t(i)] = "host: alone in its submission";
       continue;
     }
-    const Lowering* low = cat.find(n.op);
-    const std::string check = low ? low->check : "";
     if (check == "convolution") {
       why = conv_reason(n);
       if (why.empty()) {
@@ -2006,6 +2039,39 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
   out["placement"] = placement;
   out["submissions"] = subs;
   out["batch_starts"] = batches;
+  py::list dw_operands;
+  auto operand_plan = [](const dw_operand_geometry::Plan& plan) {
+    py::dict value;
+    value["transform"] = dw_operand_geometry::transform_name(plan.transform);
+    value["input"] = plan.input;
+    value["gradient"] = plan.gradient;
+    value["weight"] = plan.weight;
+    return value;
+  };
+  for (const auto& dw : p.transformed_dws) {
+    py::dict value, request;
+    const auto& source = dw.operands.request;
+    request["input"] = source.input;
+    request["gradient"] = source.gradient;
+    request["weight"] = source.weight;
+    request["stride"] = source.stride;
+    request["padding"] = source.padding;
+    request["transposed"] = source.transposed;
+    value["node"] = g[size_t(dw.node)].seq;
+    value["request"] = request;
+    value["primary"] = operand_plan(dw.operands.primary);
+    value["stem"] = dw.operands.stem ? py::object(operand_plan(*dw.operands.stem)) : py::none();
+    py::list reads;
+    for (const auto& read : {dw.inputs.gradient, dw.inputs.input, dw.inputs.weight}) {
+      py::dict input;
+      input["reader"] = g[size_t(read.reader)].seq;
+      input["operand"] = read.operand;
+      reads.append(input);
+    }
+    value["reads"] = reads;
+    dw_operands.append(value);
+  }
+  out["dw_operands"] = dw_operands;
   out["optimizer_steps"] = optimizers;
   out["stages"] = stages;
   return out;
