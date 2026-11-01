@@ -1047,9 +1047,14 @@ struct Exec : ExecBase {
   Exec(const ForwardChain& chain, const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime)
     : ExecBase(o, runtime, chain.stages.size(), "chain"), c(chain) {}
 
+  bool prepare_metadata() {
+    if (!geometry()) return false;
+    plan_buffers();
+    return true;
+  }
+
   bool run() {
-  if (!geometry()) return false;
-  plan_buffers();
+  TORCH_CHECK(rt, "forward execution needs a runtime after metadata preparation");
   prepare_transforms();
   if (!buffers() || !sources()) return false;
   lower();
@@ -2289,15 +2294,26 @@ const std::map<std::string, Handler>& handlers() {
 }
 }  // namespace forward_exec
 
-bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order) {
+std::unique_ptr<forward_exec::Exec> prepare_forward_chain(
+    const ForwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order) {
+  if (g_npu_mode.load(std::memory_order_relaxed) == 0 || !conv_prologue_enabled() || !lazy_pointwise_enabled())
+    return nullptr;
+  ScopedMappedCpu phase("npu_chain.fwd_metadata");
+  auto execution = std::make_unique<forward_exec::Exec>(c, order, nullptr);
+  if (!execution->prepare_metadata()) return nullptr;
+  return execution;
+}
+
+bool run_forward_chain(std::unique_ptr<forward_exec::Exec>& prepared) {
   auto* rt = conv3x3w_runtime_slot().get();
   if (!rt || g_npu_mode.load(std::memory_order_relaxed) == 0 || !conv_prologue_enabled() ||
       !lazy_pointwise_enabled()) {
     return false;
   }
   ScopedMappedCpu prep_phase("npu_chain.fwd_prepare");  // includes the submission
-  forward_exec::Exec e(c, order, rt);
-  return e.run();
+  auto execution = std::move(prepared);
+  execution->rt = rt;
+  return execution->run();
 }
 
 // ---------------------------------------------------------------------------

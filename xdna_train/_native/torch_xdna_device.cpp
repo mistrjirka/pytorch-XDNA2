@@ -10441,6 +10441,9 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // everything it reads before that); their conv and add nodes are then done.
   std::unordered_map<size_t, ForwardChain> chains;
   std::unordered_map<size_t, BackwardChain> bchains;
+  // These reference chains/order and die before them. Erase each after its
+  // submission so preparation does not extend device-buffer lifetimes.
+  std::unordered_map<size_t, std::unique_ptr<forward_exec::Exec>> prepared_forward;
   // Replay: per graph structure its plan and buffers (ReplayArena).
   struct ReplayEntry {
     step_plan::Plan plan;
@@ -10554,6 +10557,12 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // A flush inside a chain's preparation (a read of a pending input the
   // planner missed) runs its nodes per op, never a chain again.
   thread_local bool in_chain = false;
+  if (has_plan && !in_chain) {
+    // No graph node, pending writer, input pack or hardware context load may
+    // run while constructing the forward geometry/output declarations.
+    for (const auto& [start, chain] : chains)
+      prepared_forward.emplace(start, prepare_forward_chain(chain, order));
+  }
   std::unordered_map<size_t, LazyResult> lazy;
   // Batch starts belong to the pure plan. Deferred jobs only execute them.
   struct PlanStart {
@@ -10571,7 +10580,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       // its producer if pending (the planner put those before the chain),
       // never writers recorded later (the optimizer's update of a weight).
       LazyInside inside;
-      if (auto it = chains.find(i); it != chains.end()) run_forward_chain(it->second, order);
+      if (auto it = prepared_forward.find(i); it != prepared_forward.end()) {
+        if (it->second) run_forward_chain(it->second);
+        prepared_forward.erase(it);
+      }
       if (auto it = bchains.find(i); it != bchains.end()) run_backward_chain(it->second, order, lazy);
     }
     if (auto it = lazy.find(i); it != lazy.end() && !order[i]->done) {

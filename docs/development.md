@@ -853,6 +853,25 @@ choice. Source lookup, including lazy composite materialization, is still an
 effectful preparation phase. Do not mistake this geometry separation for active
 whole-step selection or a complete metadata-only source plan.
 
+### Forward metadata preparation at a flush
+
+Before running any node of a planned flush, the graph caller prepares every
+forward chain's geometry and primary output declarations with no runtime.
+This happens outside the replay-plan map lock and after acquiring the active
+replay-arena guard. No pending writer, input pack or image load runs in that
+phase. The executor receives its runtime only at the chain's execution point.
+
+Prepared executors refer to this flush's stable chains and node order. Each is
+consumed and destroyed immediately after its submission, before a backward
+chain at the same node can run. Keeping completed executors until flush end
+would retain buffers and change replay/pool lifetimes. Metadata failures leave
+that chain on its existing per-op path.
+
+This is the production entry point for forward metadata, not the complete B5
+selector. External source recipes, backward prerequisites and optimizer/state
+work must join the same lowered schedule before choosing compiled programs.
+The current execution-side source preparation still has effects.
+
 ### Prepared row-value slots
 
 Tensor and prerequisite inputs both refer to stable producer-owned slots through
