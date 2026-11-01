@@ -13,7 +13,7 @@ struct Nearest2x { size_t input, size; std::array<size_t, 2> scales; };
 using Rule = std::variant<Concat, Nearest2x>;
 using Catalogue = std::map<std::string, Rule>;
 struct Read { size_t node; step_graph::Argument argument; };
-struct StageValue { Read read; };
+struct StageValue { Read read; size_t producer; step_graph::Tensor view; };
 struct BoundaryValue { Read read; std::optional<size_t> producer; };
 using Source = std::variant<StageValue, BoundaryValue>;
 struct Part { Source source; int64_t channels, up; };
@@ -83,9 +83,23 @@ inline Projection project(const step_graph::Graph& graph, const step_graph::Data
   std::function<Result(const Read&)> expand = [&](const Read& ref) -> Result {
     const auto* read = flow.read(ref.node, ref.argument.index, ref.argument.elements);
     if (!read || !layout_ok(read->view)) return Unsupported{"value is not contiguous 4-D bf16"};
-    const bool single = read->producer && single_values.count(*read->producer);
+    bool primary = false;
+    if (read->producer) {
+      size_t candidates = 0;
+      for (const auto& write : flow.writes.at(*read->producer)) {
+        if (write.view.sid != read->view.sid) continue;
+        std::optional<size_t> output;
+        if (const auto* fresh = std::get_if<step_graph::Output>(&write.origin)) output = fresh->index;
+        else if (const auto* alias = std::get_if<step_graph::AliasedOutput>(&write.origin)) output = alias->index;
+        if (!output) continue;
+        ++candidates;
+        primary = *output == 0;
+      }
+      primary = primary && candidates == 1;
+    }
+    const bool single = read->producer && single_values.count(*read->producer) && primary;
     auto leaf = [&]() -> Result {
-      Source source = single ? Source{StageValue{ref}} : Source{BoundaryValue{ref, read->producer}};
+      Source source = single ? Source{StageValue{ref, *read->producer, read->view}} : Source{BoundaryValue{ref, read->producer}};
       return Expansion{{Part{source, read->view.sizes[1], 1}}, false};
     };
     if (single || !read->producer) return leaf();

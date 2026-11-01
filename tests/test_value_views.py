@@ -51,6 +51,9 @@ int main() {
   auto projected = value_views::project(nodes, flow, {4, {0, {}}}, catalogue, known);
   const auto& parts = std::get<value_views::Parts>(projected.value);
   assert(parts.fixed() && parts.inputs.size() == 2);
+  const auto& declared_source = std::get<value_views::StageValue>(parts.inputs[0].source);
+  assert(declared_source.producer == 0 && declared_source.view.sizes[1] == 64);
+  assert(declared_source.view.offset == 0 && declared_source.view.dtype == "BFloat16");
   assert(parts.inputs[0].channels == 64 && parts.inputs[1].channels == 128);
   assert(parts.inputs[0].up == 2 && parts.inputs[1].up == 2);
   assert(value_views::source_read(parts.inputs[0].source).node == 2);
@@ -86,6 +89,13 @@ int main() {
   auto direct = value_views::project(nodes, flow, {4, {0, {}}}, catalogue, {3});
   assert(std::holds_alternative<value_views::Direct>(direct.value));
 
+  // Another same-shaped result is not the stage's primary row output.
+  nodes[0].out.push_back(tensor(10, 64, 4).t);
+  nodes[2].args[0].list[0] = tensor(10, 64, 4);
+  auto secondary = value_views::project(nodes, trace(nodes), {4, {0, {}}}, catalogue, known);
+  assert(!std::get<value_views::Parts>(secondary.value).fixed());
+  assert(std::holds_alternative<value_views::BoundaryValue>(std::get<value_views::Parts>(secondary.value).inputs[0].source));
+  nodes = graph();
   nodes[2].args[1] = scalar(-3);
   assert(std::holds_alternative<value_views::Parts>(value_views::project(nodes, trace(nodes), {4, {0, {}}}, catalogue, known).value));
   nodes[2].args[1] = scalar(0);

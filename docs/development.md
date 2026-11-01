@@ -1284,8 +1284,8 @@ and resize factor. Shape checks bound expansion by the consumer's channel
 extent. It does not flatten a sliced composite output as if it were whole.
 The report exposes `value_parts`, including unsupported projection reasons.
 
-Forward stage outputs have fixed single-value part cardinality. When every
-leaf has that declaration, source preparation consumes the declared channel
+A forward stage's unambiguous primary output has fixed single-value part
+cardinality. When every leaf has that declaration, source preparation consumes the declared channel
 geometry and checks the actual resolved segment count/factors. Affine payloads,
 row buffers and ownership still resolve at their existing effectful points.
 No physical source or coefficient value is invented by the projector.
@@ -1408,6 +1408,36 @@ including stage zero. It does not apply activation again. This separates logical
 meaning from one consumer's folded control payload before graph-global row
 expressions are propagated. Global publication/ownership and physical source
 strides still need integration.
+
+### Graph-global row declarations and merge outputs
+
+After local metadata preparation, both executor families export owner-free
+primary row declarations. A second pass resolves composite outputs against the
+complete table, before graph execution. Declarations name graph-global physical
+producers and semantic coefficient/activation references, not local stage slots.
+They describe a layout, not proof that a physical tensor still has that format.
+
+Output roles are explicit. Source projection requires an unambiguous primary
+write origin. Another same-shaped result is not assumed to be output zero.
+Resolution checks the returned view, including offset, strides, dtype and
+device. For self-view aliases, only an explicit handler result contract permits
+using the argument's view. An alias marker alone is not sufficient. Unknown
+alias layouts remain unresolved. Duplicate declarations become ambiguous rather than replacing
+one writer with another. No output is inferred from storage identity alone.
+
+A known upsample source can declare its merge `OutputBuffer` from row geometry.
+The source row width can exceed logical channels, for example pool max/index
+planes. Bounds checks cover the first and last block. At the old binding point,
+matching row width/block count consumes that exact output plan, preserving buffer
+allocation/clear/flush order. Existing source targets and affine payloads still
+come from the original execution path.
+
+Materialized, opaque, boundary-expanded and otherwise unmatched formats remain
+explicit compatibility gaps. TODO(B3/B4): connect actual publications to bounded
+saved-value lifetimes and finish source-format planning before retiring that
+path. Do not treat conditional declarations as ready whole-step streams. The
+`lazy_graph_merge_plans_used` diagnostic and U-Net gate prove real merge-plan
+consumption, not NPU residency or pack removal. Active B5/C1/D/E remain open.
 
 ### Native compiler service
 

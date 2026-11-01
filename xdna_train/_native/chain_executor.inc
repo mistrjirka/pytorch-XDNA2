@@ -18,7 +18,7 @@
 // the per-op ops around a chain keep working.
 // TODO(d): weights are packed and streams joined at every run; cache them per
 // structure key when the replay lands.
-std::atomic<uint64_t> g_chain_runs{0}, g_chain_stages{0}, g_chain_bwd_runs{0}, g_boundary_source_snapshots{0};
+std::atomic<uint64_t> g_chain_runs{0}, g_chain_stages{0}, g_chain_bwd_runs{0}, g_boundary_source_snapshots{0}, g_merge_plans_used{0};
 std::atomic<uint64_t> g_chain_replays{0};  // submissions run from their cached stream (ReplayArena)
 bool& chain_exec_enabled() {
   static bool on = true;  // lazy_chain_exec (tests compare the graph bit for bit with it off)
@@ -928,6 +928,44 @@ struct ExecBase {
   virtual ~ExecBase() = default;
   virtual bool prepare_metadata() = 0;
   virtual bool run() = 0;
+  virtual void declare_values(row_declarations::Table& values) const = 0;
+  // Local backward prerequisites already declare their outputs in metadata.
+  virtual void plan_composite_outputs(const row_declarations::Table&) {}
+  std::optional<step_graph::Tensor> primary_view(size_t node, std::optional<size_t> same_view_argument = std::nullopt) const {
+    const auto& source = *order.at(node);
+    if (source.out_meta.empty()) return std::nullopt;
+    const auto& meta = source.out_meta[0];
+    step_graph::Tensor view;
+    if (meta.alias_arg >= 0) {
+      // An alias marker alone does not describe the returned view. Only an
+      // explicit handler contract permits the mutable argument's exact view.
+      const size_t argument = size_t(meta.alias_arg);
+      if (!same_view_argument || *same_view_argument != argument) return std::nullopt;
+      if (const auto* tensor = chain_match::tensor_arg(source, argument); tensor && tensor->defined()) {
+        view.sizes = tensor->sizes().vec();
+        view.strides = tensor->strides().vec();
+        view.offset = tensor->storage_offset();
+        view.dtype = c10::toString(tensor->scalar_type());
+        view.xdna = tensor->device().type() == kXdnaType;
+      } else {
+        const auto weak = std::find_if(source.weak_writes.begin(), source.weak_writes.end(),
+                                       [&](const auto& write) { return write.arg == argument; });
+        if (weak == source.weak_writes.end() || weak->list || weak->views.size() != 1 || !weak->views[0].defined)
+          return std::nullopt;
+        const auto& saved = weak->views[0];
+        view.sizes = saved.sizes;
+        view.strides = saved.strides;
+        view.offset = saved.offset;
+        view.dtype = c10::toString(saved.dtype);
+      }
+    } else {
+      if (!meta.defined) return std::nullopt;
+      view.sizes = meta.sizes;
+      view.strides = meta.strides;
+      view.dtype = c10::toString(meta.dtype);
+    }
+    return view;
+  }
   void dispatch() {
     phase.reset();
     chain_exec::submit(*prog, stream, targets, scratch->bo, contract.submission_label);
@@ -974,6 +1012,7 @@ struct Handler {
   bool (Exec::*prepare_inputs)(size_t);
   void (Exec::*bind_inputs)(size_t);
   size_t inputs;
+  std::optional<size_t> same_view_argument = std::nullopt;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -1058,6 +1097,12 @@ struct Exec : ExecBase {
   std::vector<AuxiliaryRows> auxiliary = per_stage<AuxiliaryRows>();
   std::vector<std::optional<value_views::GeometryParts>> declared_parts =
       per_stage<std::optional<value_views::GeometryParts>>();
+  struct MergePlan {
+    row_declarations::MergeSource source;
+    window_inputs::OutputBuffer output;
+  };
+  std::vector<std::vector<std::optional<MergePlan>>> merge_plans =
+      per_stage<std::vector<std::optional<MergePlan>>>();
 
   // An im2col conv (a KxK stem): a 1x1 conv of these host operands.
   std::vector<std::optional<std::pair<at::Tensor, at::Tensor>>> ic = per_stage<std::optional<std::pair<at::Tensor, at::Tensor>>>();
@@ -1210,6 +1255,38 @@ struct Exec : ExecBase {
     return plan_inputs();
   }
 
+  void declare_values(row_declarations::Table& values) const override {
+    std::vector<size_t> nodes;
+    for (const auto& stage : S) nodes.push_back(stage.node);
+    for (size_t k = 0; k < n_st; ++k) {
+      if (!row_values[k]) continue;
+      const auto view = primary_view(S[k].node, S[k].handler->same_view_argument);
+      const auto value = row_declarations::globalize(*row_values[k], nodes);
+      if (view && value) values.declare({S[k].node, 0}, {*view, *value});
+    }
+  }
+  void plan_composite_outputs(const row_declarations::Table& values) override {
+    for (size_t k = 0; k < n_st; ++k) {
+      if (!S[k].parts || !S[k].parts->fixed() || k1[k] || s2[k] || tc[k] || g.H % 2 || g.W % 2) continue;
+      const auto& inputs = S[k].parts->inputs;
+      merge_plans[k].resize(inputs.size());
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& part = inputs[i];
+        if (part.up != 2) continue;
+        const auto& stage = std::get<value_views::StageValue>(part.source);
+        const auto* value = values.read({stage.producer, 0}, stage.view);
+        if (!value) continue;
+        const auto source = row_declarations::merge_source(*value,
+            {ghalf.wp, ghalf.m_total, Grid::pad(part.channels), ghalf.read_rows, 0});
+        if (!source) continue;
+        int64_t alignment = (g.B % 256) * (ghalf.H % 256) % 256;
+        alignment = alignment * (ghalf.W % 256) % 256;
+        if (alignment * (source->row_stride % 256) % 256) continue;
+        merge_plans[k][i] = MergePlan{*source, g.output_plan(g.m_total, source->output_width)};
+      }
+    }
+  }
+
   bool prepare_data() {
     prepare_transforms();
     return buffers() && sources();
@@ -1329,7 +1406,15 @@ struct Exec : ExecBase {
         if ((o->rs != 64 && o->rs != 128) || g.B * ghalf.H * ghalf.W * o->rs % 256) return false;  // conv3x3w MERGE_OBJ
         pt.half = o->at;
         pt.cm = o->at.size() > 1 ? Grid::pad(pt.c) : o->rs;
-        pt.merged = g.out(g.m_total, pt.cm);
+        const auto* plan = part <= merge_plans[k].size() && merge_plans[k][part - 1] ? &*merge_plans[k][part - 1] : nullptr;
+        if (plan && plan->source.row_stride == o->rs && plan->source.blocks == o->at.size() && plan->source.output_width == pt.cm) {
+          pt.merged = g.out(plan->output);
+          g_merge_plans_used.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          // TODO(B3/B4): materialized/opaque source formats still need global
+          // publication and bounded lifetimes, not a guessed producer layout.
+          pt.merged = g.out(g.m_total, pt.cm);
+        }
         for (size_t b = 0; b < o->at.size(); ++b) pt.src.at.push_back(g.block(pt.merged, pt.cm, int64_t(b)));
       }
       part_chunks[k] += Grid::pad(pt.c) / 64;
@@ -2494,10 +2579,10 @@ const std::map<std::string, Handler>& handlers() {
                      &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
     {"window.affine", {"act", &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_rows,
                        &Exec::declare_activation_output, &Exec::no_stage_work,
-                       &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
+                       &Exec::prepare_inputs, &Exec::no_stage_work, 0, size_t(0)}},
     {"window.sum", {"add", &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
                     &Exec::declare_sum_output, &Exec::allocate_rows,
-                    &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2}},
+                    &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0)}},
     {"window.max", {"pool", &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,
                      &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
@@ -2736,6 +2821,16 @@ struct Exec : ExecBase {
       if (!declare_auxiliary(k)) return false;
     }
     return true;
+  }
+
+  void declare_values(row_declarations::Table& values) const override {
+    for (size_t k = 0; k < n_st; ++k) {
+      if (std::holds_alternative<backward_results::NoNode>(S[k].results.publication)) continue;
+      const auto view = primary_view(S[k].node);
+      const auto& output = output_plans[k];
+      if (view) values.declare({S[k].node, 0}, {*view,
+          {S[k].node, output.rows, output.blocks, forward_row_values::Identity{}}});
+    }
   }
 
   bool prepare_data() { return prepare(); }

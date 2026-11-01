@@ -67,6 +67,7 @@
 #include "backward_stage.h"
 #include "step_graph.h"
 #include "value_views.h"
+#include "row_declarations.h"
 #include "adam_layout.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
@@ -10594,6 +10595,14 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       prepared.emplace(start, prepare_forward_chain(std::move(chain), order));
     for (auto& [start, chain] : bchains)
       prepared.emplace(start, prepare_backward_chain(std::move(chain), order, lazy));
+    // Declarations have no device owners. Build the global table only after
+    // every local producer layout exists, before resolving composite outputs.
+    ScopedMappedCpu values_phase("npu_chain.value_metadata");
+    row_declarations::Table values;
+    for (const auto& [start, execution] : prepared)
+      if (execution) execution->declare_values(values);
+    for (const auto& [start, execution] : prepared)
+      if (execution) execution->plan_composite_outputs(values);
   }
   // Batch starts belong to the pure plan. Deferred jobs only execute them.
   struct PlanStart {
@@ -12283,6 +12292,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_backward_chains"] = pybind11::int_(g_chain_bwd_runs.load());
     out["lazy_graph_boundary_source_snapshots"] = pybind11::int_(g_boundary_source_snapshots.load());
     out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
+    out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());
     out["npu_adam_params"] = pybind11::int_(g_npu_adam_params.load());
     out["npu_adam_g_state"] = pybind11::int_(g_npu_adam_g_state.load());
