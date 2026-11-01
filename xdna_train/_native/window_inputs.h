@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -74,6 +75,16 @@ inline std::optional<size_t> read_offset(const RowStorage& storage, const RowRea
   // Compare element extents before multiplying, including malformed metadata.
   if (uint64_t(read.read_rows) > (capacity - offset) / stride) return std::nullopt;
   return size_t(offset * sizeof(uint16_t));
+}
+
+inline std::optional<RowStorage> output_rows(int64_t wp, int64_t rows, int64_t row_stride,
+                                              int64_t block_stride, size_t bytes) {
+  if (wp <= 0 || wp == std::numeric_limits<int64_t>::max() || row_stride <= 0) return std::nullopt;
+  const int64_t margin = wp + 1;
+  if (margin > std::numeric_limits<int64_t>::max() / row_stride) return std::nullopt;
+  RowStorage storage{1, wp, rows, row_stride, block_stride, margin, margin * row_stride, bytes};
+  if (!read_offset(storage, {wp, rows, row_stride, rows, 0})) return std::nullopt;
+  return storage;
 }
 
 struct Layout {

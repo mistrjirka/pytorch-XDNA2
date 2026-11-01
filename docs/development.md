@@ -815,6 +815,12 @@ channel blocking, margins and the complete requested span. Element-count
 comparisons reject negative offsets and multiplication overflow before a byte
 address is formed.
 
+`output_rows` describes producer rows from grid, stride and declared byte
+extent alone. `Grid::row_storage` can therefore describe a planned output
+before allocation. Result publication uses that same description, including
+narrow rows, blocked channels and wider max/index views, rather than rebuilding
+its fields independently. Invalid output footprints reject before publication.
+
 `Grid::row_offset` adapts existing published rows to that pure contract.
 `Grid::npu_rows` still performs the device-read flush at the same successful
 call sites. Separating a valid view from synchronizing it is required for

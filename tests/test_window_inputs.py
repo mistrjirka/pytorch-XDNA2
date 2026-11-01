@@ -38,7 +38,16 @@ int main() {
   unbound();
   static_assert(std::is_invocable_v<decltype(&value_slot<int>), std::shared_ptr<int>&>);
   static_assert(!std::is_invocable_v<decltype(&value_slot<int>), std::shared_ptr<int>&&>);
-  RowStorage storage{1, 18, 324, 128, 51200, 19, 19 * 128, 2 * 51200 * 2};
+  const auto produced = output_rows(18, 324, 128, 51200, 2 * 51200 * 2);
+  assert(produced && produced->base == 19 * 128 && produced->margin == 19);
+  auto storage = *produced;
+  const auto narrow_output = output_rows(18, 324, 64, 25600, 25600 * 2);
+  assert(narrow_output && narrow_output->base == 19 * 64 && narrow_output->row_stride == 64);
+  const auto pool_output = output_rows(18, 324, 256, 51200, 2 * 51200 * 2);
+  assert(pool_output && pool_output->base == 19 * 256 && pool_output->block_stride == 51200);
+  assert(!output_rows(18, 324, 128, 51200, 324 * 128 * 2 - 2));
+  assert(!output_rows(std::numeric_limits<int64_t>::max(), 1, 128, 51200, 2 * 51200 * 2));
+  assert(!output_rows(18, 1, std::numeric_limits<int64_t>::max(), 51200, 2 * 51200 * 2));
   RowRead read{18, 324, 128, 384, 0};
   assert(read_offset(storage, read) == 0);
   auto slice = storage;

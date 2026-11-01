@@ -538,20 +538,27 @@ struct Grid {
     flush_for_npu_read(*r.npu, "conv chain input");
     return Target{r.npu->bo, uint64_t(*offset)};
   }
+  // The producer's row contract is available before allocation or readback.
+  window_inputs::RowStorage row_storage(int64_t c, size_t bytes, int64_t rs = 0) const {
+    auto layout = window_inputs::output_rows(wp, m_total, rs ? rs : bw(c), int64_t(dbytes(c) / 2), bytes);
+    TORCH_CHECK(layout, "conv chain output does not fit its declared row layout");
+    return *layout;
+  }
   // A stage's output buffer (c-channel rows) as the rows of a new tensor.
   // rs: rows of rs channels from padded grid row 0 at offset 0 instead (a
   // pool's: max, then index).
   at::Tensor rows_tensor(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c, int64_t rs = 0) const {
     TORCH_CHECK(shim_bo_sync_from_device(o->bo) == 0, "failed to sync conv chain output: ", shim_last_error());
     o->host_dirty = false;
+    const auto layout = row_storage(c, o->bytes, rs);
     auto rows = std::make_shared<XdnaConvRows>();
-    rows->base = static_cast<const uint16_t*>(o->ptr) + (rs ? (wp + 1) * rs : int64_t(margin(c) / 2));
+    rows->base = static_cast<const uint16_t*>(o->ptr) + layout.base;
     rows->npu = o.get();
-    rows->margin = wp + 1;
-    rows->block_stride = static_cast<int64_t>(dbytes(c) / 2);
-    rows->row_stride = rs ? rs : bw(c);  // c: the tensor's channels (the layout pads them)
-    rows->wp = wp;
-    rows->rows = m_total;
+    rows->margin = layout.margin;
+    rows->block_stride = layout.block_stride;
+    rows->row_stride = layout.row_stride;
+    rows->wp = layout.wp;
+    rows->rows = layout.rows;
     rows->buffer = o;
     auto value = std::make_shared<XdnaVirtualValue>();
     value->rows = std::move(rows);
