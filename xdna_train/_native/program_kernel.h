@@ -7,15 +7,40 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <variant>
 
 struct ShimKernel;
 
 namespace program_kernel {
 
+// Compatibility images have no cold-result identity yet. Keep that migration
+// state explicit instead of inventing source/request/static-ABI values.
+struct Compatibility {
+  bool operator<(const Compatibility&) const { return false; }
+  bool operator==(const Compatibility&) const { return true; }
+};
+struct Compiled {
+  std::string source, request, abi;
+  bool operator<(const Compiled& other) const {
+    return std::tie(source, request, abi) < std::tie(other.source, other.request, other.abi);
+  }
+  bool operator==(const Compiled& other) const {
+    return std::tie(source, request, abi) == std::tie(other.source, other.request, other.abi);
+  }
+};
 struct Identity {
-  std::string image, source, request, abi;
+  std::string image;
+  std::variant<Compatibility, Compiled> contract;
+  static Identity compiled(std::string image, std::string source, std::string request, std::string abi) {
+    return {std::move(image), Compiled{std::move(source), std::move(request), std::move(abi)}};
+  }
+  static Identity compatibility(std::string image) { return {std::move(image), Compatibility{}}; }
   bool operator<(const Identity& other) const {
-    return std::tie(image, source, request, abi) < std::tie(other.image, other.source, other.request, other.abi);
+    return std::tie(image, contract) < std::tie(other.image, other.contract);
+  }
+  bool operator==(const Identity& other) const {
+    return std::tie(image, contract) == std::tie(other.image, other.contract);
   }
 };
 using Lease = std::shared_ptr<ShimKernel>;
@@ -27,8 +52,9 @@ class Cache {
   using Load = std::function<Lease(const Identity&)>;
 
   Lease acquire(const Identity& identity) {
-    if (identity.image.empty() || identity.source.empty() || identity.request.empty() || identity.abi.empty())
-      throw std::invalid_argument("program kernel needs image, source, request and static ABI identity");
+    const auto* compiled = std::get_if<Compiled>(&identity.contract);
+    if (identity.image.empty() || (compiled && (compiled->source.empty() || compiled->request.empty() || compiled->abi.empty())))
+      throw std::invalid_argument("program kernel needs image and its complete contract identity");
     std::lock_guard<std::mutex> lock(mutex_);
     const auto known = kernels_.find(identity);
     if (known != kernels_.end()) return known->second;

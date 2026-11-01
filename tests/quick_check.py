@@ -111,7 +111,7 @@ if r.returncode != 0:
 ok = r.returncode == 0
 for name in ("run_view_safety.py", "run_gemm_safety.py", "run_tensor_semantics.py",
              "run_deferred_dw.py", "run_import_scope.py", "run_cpu_islands.py",
-             "run_conv3x3w_pack.py", "run_coherency_lifetime.py", "run_conv_rows_views.py",
+             "run_conv3x3w_pack.py", "run_coherency_lifetime.py", "run_program_contexts.py", "run_conv_rows_views.py",
              "run_set_storage_pending.py", "run_pending_writes.py", "run_host_rows_cache.py",
              "run_cpu_island_higher_order.py",
              "run_set_storage_variants.py", "run_gru_dropout_grad.py",

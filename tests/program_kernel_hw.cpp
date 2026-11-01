@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
       ++loads;
       return program_kernel::Lease(kernel, shim_kernel_close);
     });
-    const program_kernel::Identity identity{argv[1], argv[3], argv[4], argv[5]};
+    const auto identity = program_kernel::Identity::compiled(argv[1], argv[3], argv[4], argv[5]);
     auto lease = cache.acquire(identity);
     std::array<std::shared_ptr<ShimBo>, 5> buffers;
     std::array<size_t, 5> sizes;

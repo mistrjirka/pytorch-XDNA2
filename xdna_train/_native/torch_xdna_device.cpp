@@ -55,6 +55,7 @@
 #include "instruction_cache.h"
 #include "instruction_binding.h"
 #include "packed_buffer.h"
+#include "program_kernel.h"
 #include "program_partition.h"
 #include "program_stream.h"
 #include "window_inputs.h"
@@ -259,16 +260,17 @@ void sync_host_threads() {
 
 ShimDevice* xdna_device();
 
-// One hardware context per program file: families whose streams share a
-// program (dW and Adam on weight_update.xclbin) then dispatch without a
-// switch between them.  Contexts live as long as the process.
-ShimKernel* load_program_kernel(const std::filesystem::path& xclbin) {
-  static std::mutex mutex;
-  static auto* kernels = new std::map<std::string, ShimKernel*>();
-  std::lock_guard<std::mutex> lock(mutex);
-  auto& kernel = (*kernels)[xclbin.string()];
-  if (!kernel) kernel = shim_kernel_load(xdna_device(), xclbin.c_str(), nullptr, QOS_PRIORITY_NONE);
-  return kernel;
+program_kernel::Cache& program_contexts() {
+  static auto* cache = new program_kernel::Cache([](const program_kernel::Identity& identity) {
+    TORCH_CHECK(!shim_dispatch_poisoned(), "NPU context load refused after an incomplete timeout; restart the process");
+    auto* kernel = shim_kernel_load(xdna_device(), identity.image.c_str(), nullptr, QOS_PRIORITY_NONE);
+    TORCH_CHECK(kernel, "failed to load ", identity.image, ": ", shim_last_error());
+    return program_kernel::Lease(kernel, shim_kernel_close);
+  });
+  return *cache;
+}
+program_kernel::Identity compatibility_program(const std::filesystem::path& image) {
+  return program_kernel::Identity::compatibility(std::filesystem::absolute(image).lexically_normal().string());
 }
 
 // Instruction buffers come from one limited driver pool shared by every
@@ -3099,6 +3101,7 @@ struct Conv3x3wRun {
 // so neither the forward nor the dW packs x on the host.  The dispatch runs
 // while the CPU goes on; the dW waits for it (wait()).
 struct Conv3x3wMatRows {
+  program_kernel::Lease context;
   std::shared_ptr<XdnaConvRows> rows;
   // Kept until the runs end: the input rows they read, their prologue
   // objects and patched instruction streams (one run per chunk pair).
@@ -3115,6 +3118,7 @@ struct Conv3x3wMatRows {
       shim_run_free(r);  // see Conv3x3wRun::wait
     }
     runs.clear();
+    context.reset();
     TORCH_CHECK(rc == 0, "conv3x3w materialize dispatch failed: ", shim_last_error());
   }
   ~Conv3x3wMatRows() {
@@ -3258,7 +3262,7 @@ struct XdnaConv3x3wRuntime {
     explicit Guard(XdnaConv3x3wRuntime& runtime) : held(runtime.mutex) { g_locked_conv_runtime = &runtime; }
     ~Guard() { g_locked_conv_runtime = was; }
   };
-  ShimKernel* kernel = nullptr;
+  std::optional<program_kernel::Identity> program;
   std::map<std::string, std::unique_ptr<Conv3x3wStream>> streams;
   std::optional<StreamScratchBinding> scratch_binding;
   std::shared_ptr<Conv3x3wPacked> scratch;
@@ -3417,7 +3421,7 @@ struct XdnaConv3x3wRuntime {
   // keeps at most one in flight per stream; two copies for slack).
   // TODO(C1): one-stage plans remove this per-op re-patch/upload path, using
   // the submission service's address-signature replay for scratch as well.
-  ShimBo* patched_instr(Conv3x3wStream& st, ShimBo* x_arg, int64_t g0, const ConvMultiInput* mi) {
+  ShimBo* patched_instr(Conv3x3wStream& st, ShimBo* x_arg, int64_t g0, const ConvMultiInput* mi, ShimKernel* kernel) {
     if (!mi && !scratch_binding) return st.instr;
     auto w = st.words;
     if (mi) {
@@ -3494,6 +3498,8 @@ struct XdnaConv3x3wRuntime {
     if (mi) for (const auto& src : mi->srcs) mr->src.push_back(src.rows);
     for (const auto& src : mr->src) flush_for_npu_read(*src->npu, "conv3x3w materialize input");
     Guard guard(*this);
+    mr->context = load_kernel_locked();
+    auto* kernel = mr->context.get();
     for (size_t pr = 0; pr < plans.size(); ++pr) {
       const auto& m = plans[pr];
       auto b = acquire_packed(static_cast<size_t>(m.chunks) * kProObj);
@@ -3600,15 +3606,14 @@ struct XdnaConv3x3wRuntime {
     return load_stream_locked(key);
   }
 
-  void load_kernel_locked() {
-    if (kernel) return;
-    kernel = shim_kernel_load(
-        xdna_device(), xclbin_path().c_str(), nullptr, QOS_PRIORITY_NONE);
-    TORCH_CHECK(kernel != nullptr, "failed to load conv3x3w xclbin: ", shim_last_error());
+  program_kernel::Lease load_kernel_locked() {
+    if (!program) program = compatibility_program(xclbin_path());
+    return program_contexts().acquire(*program);
   }
 
   void upload_instr_locked(Conv3x3wStream& s, const std::vector<char>& blob) {
-    s.instr = alloc_instr_bo(kernel, blob.size());
+    const auto context = load_kernel_locked();
+    s.instr = alloc_instr_bo(context.get(), blob.size());
     TORCH_CHECK(s.instr, "failed to allocate conv3x3w stream: ", shim_last_error());
     TORCH_CHECK(shim_bo_write(s.instr, blob.data(), blob.size(), 0) == 0 && shim_bo_sync_to_device(s.instr) == 0,
                 "failed to upload conv3x3w stream: ", shim_last_error());
@@ -3641,7 +3646,6 @@ struct XdnaConv3x3wRuntime {
   Conv3x3wStream* load_stream_locked(const std::string& key) {
     auto it = streams.find(key);  // another thread may have loaded it
     if (it != streams.end()) return it->second.get();
-    load_kernel_locked();
     auto blob = XdnaGemmRuntime::read_file(builder.path(key).string());
     TORCH_CHECK(blob.size() % 4 == 0, "conv3x3w stream is not word aligned: ", key);
     auto s = std::make_unique<Conv3x3wStream>();
@@ -3697,7 +3701,7 @@ struct XdnaConv3x3wRuntime {
       }
     }
     if (!slot && s.wslots.size() < kMaxSlots) {
-      auto* bo = shim_bo_alloc(xdna_device(), kernel, b_bytes, 2, 0);
+      auto* bo = shim_bo_alloc(xdna_device(), nullptr, b_bytes, 2, 0);
       TORCH_CHECK(bo, "failed to allocate conv3x3w weights: ", shim_last_error());
       void* ptr = shim_bo_map(bo);
       TORCH_CHECK(ptr, "failed to map conv3x3w weights: ", shim_last_error());
@@ -3994,6 +3998,8 @@ struct XdnaConv3x3wRuntime {
     };
     if (keep_input) *keep_input = xin;
     Guard guard(*this);
+    const auto context = load_kernel_locked();
+    auto* kernel = context.get();
     for (auto& pc : pieces) ensure_instr_locked(*pc.stream);
     const uint64_t call_start = s.use_clock + 1;
     std::optional<at::Tensor> w_cpu;
@@ -4129,7 +4135,7 @@ struct XdnaConv3x3wRuntime {
       ShimBo* c_bo = raw->sub(slot_of(t.nb) + pc.g0 * out_group, pc.ng * out_group);
       // Xe and S are unused without the epilogue (any buffer will do).
       ShimBo* data[5] = {x_sub(pc), b_bo, c_bo, epi ? xe_sub(t) : c_bo, epi ? s_sub(t) : c_bo};
-      ShimBo* instr = patched_instr(*pc.stream, data[0], pc.g0, multi);
+      ShimBo* instr = patched_instr(*pc.stream, data[0], pc.g0, multi, kernel);
       note_dispatch(kernel, "conv");
       run.r = shim_run_kernel_start(kernel, 3, instr, pc.stream->instr_words, data, 5);
       TORCH_CHECK(run.r, "conv3x3w dispatch failed: ", shim_last_error());
@@ -4383,7 +4389,7 @@ bool npu_adam_weight(const at::Tensor& weight);  // adam_engine: its optimizer s
 // streams, "dw:" / "adam:" keys).
 struct ChainProgram {
   std::string name;
-  ShimKernel* kernel = nullptr;
+  std::optional<program_kernel::Identity> program;
   // Guards words and instr: the weight-update program is also submitted from
   // the async dW helper thread (run_dw_batch).
   std::mutex mutex;
@@ -4453,7 +4459,7 @@ struct XdnaConv3x3wDwRuntime {
   IronStreamBuilder builder;
 
   std::mutex mutex;
-  ShimKernel* kernel = nullptr;
+  std::optional<program_kernel::Identity> program;
   ShimBo* c = nullptr;
   void* c_ptr = nullptr;
 
@@ -4556,7 +4562,7 @@ struct XdnaConv3x3wDwRuntime {
   }
 
   ShimBo* alloc(size_t bytes, void** ptr) {
-    auto* bo = shim_bo_alloc(xdna_device(), kernel, bytes, 2, 0);
+    auto* bo = shim_bo_alloc(xdna_device(), nullptr, bytes, 2, 0);
     TORCH_CHECK(bo, "failed to allocate conv3x3w_dw buffer: ", shim_last_error());
     *ptr = shim_bo_map(bo);
     TORCH_CHECK(*ptr, "failed to map conv3x3w_dw buffer: ", shim_last_error());
@@ -4568,11 +4574,11 @@ struct XdnaConv3x3wDwRuntime {
     return bo;
   }
 
-  void load_kernel() {
-    if (kernel) return;
-    kernel = load_program_kernel(std::filesystem::path(builder.dir) / builder.xclbin);
-    TORCH_CHECK(kernel != nullptr, "failed to load conv3x3w_dw xclbin: ", shim_last_error());
-    c = alloc(static_cast<size_t>(kCols * kRows * kAcc * 4), &c_ptr);
+  program_kernel::Lease load_kernel() {
+    if (!program) program = compatibility_program(std::filesystem::path(builder.dir) / builder.xclbin);
+    auto context = program_contexts().acquire(*program);
+    if (!c) c = alloc(static_cast<size_t>(kCols * kRows * kAcc * 4), &c_ptr);
+    return context;
   }
 
   // X and dY packed for the kernel, snapshots taken while backward runs: the
@@ -4739,6 +4745,8 @@ struct XdnaConv3x3wDwRuntime {
       load_kernel();
     }
     std::lock_guard<std::mutex> guard(mutex);
+    const auto context = load_kernel();
+    auto* kernel = context.get();
     // Every pass in one submission: one dispatch per weight, not per pass.
     std::vector<uint32_t> joined;
     ShimBo* base = s;
@@ -4794,16 +4802,18 @@ std::unique_ptr<XdnaConv3x3wDwRuntime>& conv3x3w_dw_runtime_slot() {
   return *slot;
 }
 
-// The weight-update program of a loaded kernel (dW and Adam streams share
-// it): one per kernel, process lifetime.
-ChainProgram& weight_update_program(ShimKernel* kernel) {
-  static auto* programs = new std::map<ShimKernel*, ChainProgram>();
+// Compatibility dW/Adam grouping remains until the plan supplies each
+// stream's selected image. Physical context addresses are not identities.
+ChainProgram& weight_update_program(const program_kernel::Identity& program) {
+  static auto* programs = new std::map<program_kernel::Identity, ChainProgram>();
   static std::mutex mutex;  // main thread and the async dW helper
   std::lock_guard<std::mutex> lock(mutex);
-  auto& prog = (*programs)[kernel];
-  register_chain_program(&prog);
-  prog.name = "weight_update";
-  prog.kernel = kernel;
+  auto& prog = (*programs)[program];
+  if (!prog.program) {
+    prog.name = "weight_update";
+    prog.program = program;
+    register_chain_program(&prog);
+  }
   return prog;
 }
 
@@ -4924,7 +4934,7 @@ void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
     rt->load_kernel();
   }
   auto b = claim_pending_dws(rt, own);
-  auto& prog = weight_update_program(rt->kernel);
+  auto& prog = weight_update_program(*rt->program);
   chain_exec::StreamList stream;
   std::vector<chain_exec::Targets> targets;
   std::exception_ptr failure;
@@ -4951,7 +4961,7 @@ void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
 struct XdnaAdamRuntime {
   IronStreamBuilder builder;
   std::mutex mutex;
-  ShimKernel* kernel = nullptr;
+  std::optional<program_kernel::Identity> program;
   std::map<std::string, std::vector<uint32_t>> words;  // per stream key
 };
 std::unique_ptr<XdnaAdamRuntime>& adam_runtime_slot() {
@@ -5162,11 +5172,7 @@ void note_fwd_layout(const at::Tensor& weight, int64_t f_s2) {
 const std::vector<uint32_t>* stream(XdnaAdamRuntime& rt, const Param& q) {
   if (!rt.builder.ready(q.key, q.args)) return nullptr;
   std::lock_guard<std::mutex> lock(rt.mutex);
-  if (!rt.kernel) {
-    const auto xclbin = std::filesystem::path(rt.builder.dir) / rt.builder.xclbin;
-    rt.kernel = load_program_kernel(xclbin);
-    TORCH_CHECK(rt.kernel, "failed to load ", xclbin.string(), ": ", shim_last_error());
-  }
+  if (!rt.program) rt.program = compatibility_program(std::filesystem::path(rt.builder.dir) / rt.builder.xclbin);
   auto it = rt.words.find(q.key);
   if (it == rt.words.end()) {
     auto blob = XdnaGemmRuntime::read_file(rt.builder.path(q.key).string());
@@ -5421,7 +5427,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       std::lock_guard<std::mutex> lock(dwrt->mutex);
       dwrt->load_kernel();
     }
-    if (dwrt->kernel == slot->kernel) host_dws = claim_pending_dws(dwrt.get(), nullptr);
+    if (dwrt->program == slot->program) host_dws = claim_pending_dws(dwrt.get(), nullptr);
   }
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> runs;
   std::exception_ptr failure;
@@ -5436,32 +5442,34 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
     // One submission on the weight-update program: the host-stepped
     // weights' dW, every planned dW's passes, then each parameter's step
     // (patched to its own S, P, F, D).
-    auto* wu = &weight_update_program(slot->kernel);
-    chain_exec::StreamList stream;
-    std::vector<chain_exec::Targets> targets;
-    add_dw_batch(host_dws, *wu, stream, targets);
-    for (const auto& pl : planned) {
-      auto* dw = pl.q->g_rt;
-      std::unique_lock<std::mutex> guard(dw->mutex);
-      dw->load_kernel();
-      if (dw->kernel == slot->kernel) {
-        dw->state_pass_entries(*wu, stream, targets, pl.q->s->bo, pl.q->g_plan, *pl.dw);
-      } else {  // not one program (another cache): its own dispatch first
-        guard.unlock();
-        dw->compute_state(pl.q->s->bo, pl.q->g_plan, *pl.dw);
+    if (slot->program) {
+      auto* wu = &weight_update_program(*slot->program);
+      chain_exec::StreamList stream;
+      std::vector<chain_exec::Targets> targets;
+      add_dw_batch(host_dws, *wu, stream, targets);
+      for (const auto& pl : planned) {
+        auto* dw = pl.q->g_rt;
+        std::unique_lock<std::mutex> guard(dw->mutex);
+        dw->load_kernel();
+        if (dw->program == slot->program) {
+          dw->state_pass_entries(*wu, stream, targets, pl.q->s->bo, pl.q->g_plan, *pl.dw);
+        } else {  // not one program (another cache): its own dispatch first
+          guard.unlock();
+          dw->compute_state(pl.q->s->bo, pl.q->g_plan, *pl.dw);
+        }
       }
-    }
-    {
-      std::lock_guard<std::mutex> lock(slot->mutex);
-      for (const auto& [q, words] : runs) {
-        const auto name = program_stream::catalogue().submission_key("adam", q->key);
-        std::lock_guard<std::mutex> program_lock(wu->mutex);
-        if (!wu->words.count(name)) wu->words.emplace(name, *words);
-        stream.push_back({"adam", name, q->args, {}});
-        targets.push_back({{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}});
+      {
+        std::lock_guard<std::mutex> lock(slot->mutex);
+        for (const auto& [q, words] : runs) {
+          const auto name = program_stream::catalogue().submission_key("adam", q->key);
+          std::lock_guard<std::mutex> program_lock(wu->mutex);
+          if (!wu->words.count(name)) wu->words.emplace(name, *words);
+          stream.push_back({"adam", name, q->args, {}});
+          targets.push_back({{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}});
+        }
+        if (!stream.empty())
+          chain_exec::submit(*wu, stream, targets, runs.empty() ? host_dws.c->bo : runs[0].first->s->bo, "npu_adam.run");
       }
-      if (!stream.empty())
-        chain_exec::submit(*wu, stream, targets, runs.empty() ? host_dws.c->bo : runs[0].first->s->bo, "npu_adam.run");
     }
   } catch (...) {
     failure = std::current_exception();
@@ -11769,6 +11777,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         runtime->open(xclbin, {fwd, dx, dw});
         gemm_runtime_slot() = std::move(runtime);
       });
+  m.def("retire_idle_program_contexts", []() {
+    py::gil_scoped_release release;
+    TORCH_CHECK(!shim_dispatch_poisoned(), "NPU context retirement refused after an incomplete timeout; restart the process");
+    return program_contexts().retire_idle();
+  });
   m.def("gemm_family_configured", []() {
     return static_cast<bool>(gemm_runtime_slot());
   });
