@@ -61,11 +61,21 @@ int main() {
   assert(std::get<Tensor>(std::get<Identity>(std::get<Window>(planned.recipe)[2]).source).value == 2);
 
   stage.extras.clear();
-  stage.gradient_inputs = gradient_source::identity({gradient_source::Merged{}}, true);
+  stage.gradient_inputs = gradient_source::identity(
+      {gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), {}, 3}}}, true);
   planned = plan_backward_inputs(stages, 2);
   assert(planned.tensors.empty() && !planned.gradient);
   assert(std::holds_alternative<Merged>(std::get<Identity>(std::get<Window>(planned.recipe)[0]).source));
   assert(std::get<Identity>(std::get<Window>(planned.recipe)[0]).prologue);
+  assert(planned.phase() && planned.phase()->primary.weight.reader == 31 && planned.phase()->kernel == 3);
+  assert(!planned.phase()->shortcut && !planned.pool());
+  stage.gradient_inputs = gradient_source::identity(
+      {gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), gradient_source::dx_operands(37), 3}}}, true);
+  planned = plan_backward_inputs(stages, 2);
+  assert(planned.phase()->shortcut && planned.phase()->shortcut->gradient.reader == 37);
+  stage.gradient_inputs = gradient_source::identity(
+      {gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), {}, 4}}}, true);
+  assert(plan_backward_inputs(stages, 2).phase()->kernel == 4);
   stage.gradient_inputs = gradient_source::identity(
       {gradient_source::Merged{gradient_source::PoolDx{{31, 0}, {31, 1}, {31, 7}, 3}}}, true);
   planned = plan_backward_inputs(stages, 2);
@@ -104,7 +114,10 @@ int main() {
                               gradient_source::Selected{gradient_source::dense(0, false, gradient_source::dx_operands(-1))},
                               gradient_source::Selected{gradient_source::dense(0, false, gradient_source::dx_operands(7, 1))},
                               gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PoolDx{{-1, 0}, {31, 1}, {31, 7}, 3}}})},
-                              gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PoolDx{{31, 0}, {31, 1}, {31, 7}, 5}}})}}) {
+                              gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PoolDx{{31, 0}, {31, 1}, {31, 7}, 5}}})},
+                              gradient_source::Selected{gradient_source::identity({gradient_source::Merged{}})},
+                              gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), {}, 1}}})},
+                              gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), gradient_source::dx_operands(37), 4}}})}}) {
     stage.gradient_inputs = invalid;
     bool rejected = false;
     try { plan_backward_inputs(stages, 2); }
@@ -115,6 +128,15 @@ int main() {
   multiple.inputs.push_back(gradient_source::Dense{1, false, gradient_source::dx_operands(8)});
   stage.gradient_inputs = multiple;
   bool rejected = false;
+  try { plan_backward_inputs(stages, 2); }
+  catch (const std::invalid_argument&) { rejected = true; }
+  assert(rejected);
+  auto duplicate_merge = gradient_source::identity(
+      {gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), {}, 3}}}, true);
+  duplicate_merge.inputs.push_back(gradient_source::Identity{
+      gradient_source::Merged{gradient_source::PoolDx{{37, 0}, {37, 1}, {37, 7}, 2}}});
+  stage.gradient_inputs = duplicate_merge;
+  rejected = false;
   try { plan_backward_inputs(stages, 2); }
   catch (const std::invalid_argument&) { rejected = true; }
   assert(rejected);

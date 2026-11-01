@@ -2656,8 +2656,8 @@ struct Exec : ExecBase {
 
   // FromDx2 of a 4x4 conv (its phases all of class 4).
   bool dx_k4(size_t k) {
-    return S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2 &&
-           tensor_arg(*order[S[k].conv], 2)->size(2) == 4;
+    const auto* phase = S[k].input_plan.phase();
+    return phase && phase->kernel == 4;
   }
   static std::vector<Pool3Term> pool3_terms(int a, int b) {
     std::vector<std::pair<int, int>> ra = a ? std::vector<std::pair<int, int>>{{2, 0}, {0, 1}} : std::vector<std::pair<int, int>>{{1, 0}};
@@ -2672,7 +2672,8 @@ struct Exec : ExecBase {
     std::vector<std::pair<int64_t, int64_t>> v;
     for (const OutsideSource* o : {&pdx[k].dy, with2 ? &pdx[k].dy2 : nullptr}) {
       if (!o || o->at.empty()) continue;
-      const int64_t c = o == &pdx[k].dy ? cdy[k] : Grid::pad(tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1));
+      const int64_t c = o == &pdx[k].dy ? cdy[k]
+          : Grid::pad(planned_tensor(S[k].input_plan.phase()->shortcut->gradient).size(1));
       for (size_t j = 0; j < o->at.size(); ++j) v.emplace_back(c / int64_t(o->at.size()) / 64, o->rs);
     }
     return v;
@@ -3261,12 +3262,14 @@ struct Exec : ExecBase {
   bool host_dx2(size_t k) {
     const int64_t c = cw[k], O = cdy[k], ay = O / 64;
     const auto* dy = &pdx[k].dy;
-    const auto& weight = *tensor_arg(*order[S[k].conv], 2);
+    const auto* phase = S[k].input_plan.phase();
+    TORCH_CHECK(phase, "backward phase has no selected prerequisite");
+    const auto& weight = planned_tensor(phase->primary.weight);
     // The optimizer engine's D in FromDx2's phase layout (adam.py --d-s2:
     // phase (0, 0)'s B has the 1x1 shortcut's 2 objects per chunk after it),
     // written by the next step once noted here.
     const int64_t d_s2 =
-        1 + (S[k].conv2 >= 0 ? 2 * (Grid::pad(tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1)) / 64) : 0);
+        1 + (phase->shortcut ? 2 * (Grid::pad(planned_tensor(phase->shortcut->gradient).size(1)) / 64) : 0);
     const bool whole = !dx_k4(k) && ay * 64 == weight.size(0) && c == weight.size(1);
     if (whole) adam_engine::note_dx_layout(weight, adam_engine::kSlot, d_s2);
     const bool w_on_npu = whole && npu_adam_current(weight, true, adam_engine::kSlot, d_s2);
@@ -3281,11 +3284,10 @@ struct Exec : ExecBase {
     const int64_t nob = Grid::blocks(c);
     std::vector<std::vector<uint8_t>> w2pk(static_cast<size_t>(nob));
     int64_t ay2 = 0;
-    if (S[k].conv2 >= 0) {
-      auto& cn = *order[size_t(S[k].conv2)];
-      const int64_t O2 = tensor_arg(cn, 0)->size(1);
+    if (phase->shortcut) {
+      const int64_t O2 = planned_tensor(phase->shortcut->gradient).size(1);
       ay2 = Grid::pad(O2) / 64;
-      const auto& w2t = *tensor_arg(cn, 2);
+      const auto& w2t = planned_tensor(phase->shortcut->weight);
       ensure_host_current(w2t);
       const auto w2 = cpu_alias(w2t).contiguous();
       auto wt2 = at::zeros({cw_r[k], O2, 3, 3}, w2.options());
@@ -3345,7 +3347,7 @@ struct Exec : ExecBase {
         for (int64_t ch = 0; ch < extra; ++ch) {
           auto* o = pb + (static_cast<size_t>(ay) * (nt + 1) + size_t(ch) * 2) * kObj;
           write_prologue_object(o, dy2->seg ? &*dy2->seg : nullptr, ch * R::kKStep,
-                                tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1), gh.wp, gh.H, gh.m_total, 0);
+                                planned_tensor(phase->shortcut->gradient).size(1), gh.wp, gh.H, gh.m_total, 0);
           std::memcpy(o + kObj, w2pk[size_t(ob)].data() + size_t(ch) * kObj, kObj);
         }
         sync(bo);
@@ -3360,12 +3362,14 @@ struct Exec : ExecBase {
   }
 
   bool prepare_dx2(size_t k) {
-    for (int cv : {int(S[k].conv), S[k].conv2}) {
-      if (cv < 0) continue;
-      const auto& t = *tensor_arg(*order[size_t(cv)], 0);
+    const auto* phase = S[k].input_plan.phase();
+    TORCH_CHECK(phase, "backward phase has no selected prerequisite");
+    for (const auto* operands : {&phase->primary, phase->shortcut ? &*phase->shortcut : nullptr}) {
+      if (!operands) continue;
+      const auto& t = planned_tensor(operands->gradient);
       auto o = outside_source(t, gh, t.size(1), host, host.keep);
       if (!o) return skip("a stride-2 dY the phase convs cannot read");
-      (cv == int(S[k].conv) ? pdx[k].dy : pdx[k].dy2) = std::move(*o);
+      (operands == &phase->primary ? pdx[k].dy : pdx[k].dy2) = std::move(*o);
     }
     return true;
   }
@@ -3390,14 +3394,16 @@ struct Exec : ExecBase {
       } else if (const auto* pool = S[k].input_plan.pool()) {
         cdy_r[k] = planned_tensor(pool->gradient).size(1);
         cdx_r[k] = planned_tensor(pool->input).size(1);
+      } else if (const auto* phase = S[k].input_plan.phase()) {
+        cdy_r[k] = planned_tensor(phase->primary.gradient).size(1);
+        cdx_r[k] = planned_tensor(phase->primary.input).size(1);
       } else {
         // Prerequisite controllers still use legacy conv fields. A dx_rows
         // producer can have run already and released that node's inputs.
         const bool prerequisite_dx = !S[k].dx_rows &&
             (S[k].kind == BackwardStage::Up ||
              (S[k].kind == BackwardStage::Epi &&
-              (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromUp ||
-               S[k].grad == BackwardStage::FromDxT)));
+              (S[k].grad == BackwardStage::FromUp || S[k].grad == BackwardStage::FromDxT)));
         if (prerequisite_dx) cdy_r[k] = tensor_arg(*order[S[k].conv], 0)->size(1);
         if (prerequisite_dx) cdx_r[k] = tensor_arg(*order[S[k].conv], 1)->size(1);
       }
@@ -3494,7 +3500,7 @@ struct Exec : ExecBase {
       if (!prepare_extra(k)) return false;
     }
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromDx2) continue;
+      if (!S[k].input_plan.phase()) continue;
       if (!prepare_dx2(k)) return false;
     }
     return true;
@@ -3560,11 +3566,11 @@ struct Exec : ExecBase {
         pre_stream[k] = stream.size();
         split(gf, Grid::bw(cdy[k]) / 64, dxt_rs[k]);
       }
-      if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDx2) {
+      if (const auto* phase = S[k].input_plan.phase()) {
         // With a 1x1 shortcut (conv2): its dX lands on phase (0, 0) only, as
         // more class-1 chunks of phase 0's conv (dY2, the transposed 1x1).
         // Per dX block: the 4 phase convs, the merge of that block.
-        const int64_t cy2 = S[k].conv2 >= 0 ? Grid::pad(tensor_arg(*order[size_t(S[k].conv2)], 0)->size(1)) : 0;
+        const int64_t cy2 = phase->shortcut ? Grid::pad(planned_tensor(phase->shortcut->gradient).size(1)) : 0;
         pre_stream[k] = stream.size();
         for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
         for (int ph = 0; ph < 4; ++ph) {
@@ -3658,7 +3664,7 @@ struct Exec : ExecBase {
     // FromDx2: per phase the weights and output rows, the merge's output (the
     // identity conv's input).
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromDx2) continue;
+      if (!S[k].input_plan.phase()) continue;
       if (!host_dx2(k)) return false;
     }
     // FromUp: the dX block's B (per dY chunk its prologue object, then its 9

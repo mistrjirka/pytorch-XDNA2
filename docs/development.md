@@ -1041,9 +1041,30 @@ choice is declared with primary output metadata. Existing preparation,
 allocation, synchronization and select/merge ordering remain unchanged.
 
 Pool result publication and the planner's legacy dependency rules still use
-compatibility fields. Phase-dX and upsample operands remain to migrate. These
+compatibility fields. Phase-dX operands now use the recipe described below.
+Upsample and transposed operands remain to migrate. These
 source recipes do not yet describe every auxiliary buffer or provide complete
 metadata-only whole-step lowering.
+
+### Selected phase-dX prerequisite
+
+Phase-dX records now retain primary gradient/input/weight reads, kernel size
+and an optional 1x1 shortcut's operands. The planner selects these records with
+the existing catalogue form. Input projection validates 3x3/4x4 primary modes,
+3x3 plus shortcut, whole-output channel coverage and the current single-merge
+controller contract. Default unset reads reject instead of naming graph node 0.
+
+Phase geometry, source preparation, tap-class choice, shortcut stream geometry
+and weight-object preparation consume that record. The optimizer's packed
+layout notification remains at the original use point. Four phase convolutions
+still precede the merge, with unchanged block order, allocation and sync order.
+Neither graph reads nor channel offsets are submission-local stage indices.
+
+The source and weight phases no longer dispatch on `FromDx2`. Result
+publication and planner dependency rules still use legacy fields. Upsample,
+transposed, mask/result handlers, auxiliary extents and whole-step selection
+remain unfinished. This is not a new numerical implementation or a claim that
+the complete prerequisite schedule is metadata-only.
 
 ### Handler-owned forward declarations and allocation
 

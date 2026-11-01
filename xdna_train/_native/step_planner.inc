@@ -897,6 +897,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
     st.add = a;
     return true;
   };
+  auto phase_inputs = [&](int convolution, int shortcut = -1) {
+    std::optional<gradient_source::DxOperands> extra;
+    if (shortcut >= 0) extra = gradient_source::dx_operands(shortcut);
+    return gradient_source::identity(
+        {gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(convolution), extra,
+                                                         T(g[size_t(convolution)], 2)->sizes[2]}}}, true);
+  };
   // Whether add node a is read by a LeakyReLU backward later (that stage then
   // takes the sum as FromSkip).
   auto read_by_act_bwd = [&](int a) {
@@ -1120,7 +1127,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                            st.conv = c;
                            st.add = pg;
                            st.grad = Grad::FromDx2;
-                           st.gradient_inputs = gradient_source::identity({gradient_source::Merged{}}, true);
+                           st.gradient_inputs = phase_inputs(c);
                            st.extras = {gradient_source::finished(pg, int(1 - u))};
                            return true;
                          }
@@ -1173,7 +1180,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
             if (source == "dx2") {
               if (!(dx_of_pg && conv_bwd_s2_alone_ok(g[size_t(pg)]))) return false;
               st.grad = Grad::FromDx2;
-              st.gradient_inputs = gradient_source::identity({gradient_source::Merged{}}, true);
+              st.gradient_inputs = phase_inputs(pg);
               st.conv = pg;
               return true;
             }
@@ -1187,7 +1194,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
             if (source == "dx2_pair") {
               if (!s2_dx_pair(pg, st)) return false;
               st.grad = Grad::FromDx2;  // resnet's downsample block: conv1 + the 1x1 shortcut
-              st.gradient_inputs = gradient_source::identity({gradient_source::Merged{}}, true);
+              st.gradient_inputs = phase_inputs(st.conv, st.conv2);
               return true;
             }
             if (source == "pool") {

@@ -58,6 +58,11 @@ int main() {
   const auto& pool_input = std::get<Identity>(std::get<Window>(pool_local).inputs[0]);
   const auto& pool = std::get<PoolDx>(std::get<Merged>(pool_input.source).prerequisite);
   assert(pool.gradient.reader == 51 && pool.indices.operand == 7 && pool.kernel == 2);
+  auto phases = Selected{identity({Merged{PhaseDx{dx_operands(61), dx_operands(67), 3}}}, true)};
+  auto phase_local = localize(phases, [](int) -> int { assert(false); return -1; });
+  const auto& phase_input = std::get<Identity>(std::get<Window>(phase_local).inputs[0]);
+  const auto& phase = std::get<PhaseDx>(std::get<Merged>(phase_input.source).prerequisite);
+  assert(phase.primary.weight.reader == 61 && phase.shortcut->gradient.reader == 67 && phase.kernel == 3);
   assert(std::holds_alternative<TransposedSplit>(localize(Selected{TransposedSplit{}}, [](int) -> int { assert(false); return -1; })));
   for (auto values : {std::array<int, 4>{-1, 0, -1, 0}, {1, -1, -1, 0}, {1, 0, -2, 0},
                       {1, 0, 2, -1}, {1, 0, -1, 128}}) {

@@ -13,7 +13,7 @@ namespace gradient_source {
 // Reader/operand identifies the original tensor, including slices and the
 // inputs of prerequisite computations. Keep graph order for execution, while
 // catalogue form matching uses a separately sorted key.
-struct Read { int reader, operand; };
+struct Read { int reader = -1, operand = -1; };
 struct Term {
   std::string kind;
   int reader, operand;
@@ -65,21 +65,29 @@ inline Finished localize(Finished term, int stage) {
 // matching can instead select a finished root or a prerequisite's result.
 struct DxOperands {
   Read gradient, input, weight;
-  int64_t channel;
+  int64_t channel = 0;
 };
 inline DxOperands dx_operands(int convolution, int64_t channel = 0) {
   return {{convolution, 0}, {convolution, 1}, {convolution, 2}, channel};
+}
+inline void validate_dx_operands(const DxOperands& operands) {
+  for (const auto& read : {operands.gradient, operands.input, operands.weight})
+    if (read.reader < 0 || read.operand < 0) throw std::invalid_argument("invalid backward dX operand");
+  if (operands.channel < 0 || operands.channel % 128)
+    throw std::invalid_argument("backward dX channel is not block aligned");
 }
 struct Dense { int stage; bool prologue; DxOperands operands; };
 struct StageRead { StageRows rows; bool producer_width; };
 struct PoolDx {
   Read gradient, input, indices;
-  int64_t kernel;
+  int64_t kernel = 0;
 };
-// TODO(B2): retain phase-dX operands before moving its legacy preparation
-// into metadata-only lowering. This marker names its existing result only.
-struct PhaseMerge {};
-struct Merged { std::variant<PhaseMerge, PoolDx> prerequisite; };
+struct PhaseDx {
+  DxOperands primary;
+  std::optional<DxOperands> shortcut;
+  int64_t kernel = 0;
+};
+struct Merged { std::variant<PhaseDx, PoolDx> prerequisite; };
 struct UpsampleSplit {};
 struct Identity {
   std::variant<Read, StageRead, Merged, UpsampleSplit> source;

@@ -23,14 +23,25 @@ struct Plan {
   std::vector<gradient_source::Read> tensors;
   std::optional<size_t> gradient;
 
-  const gradient_source::PoolDx* pool() const {
+  const gradient_source::Merged* merged() const {
     const auto* window = std::get_if<Window>(&recipe);
+    const gradient_source::Merged* found = nullptr;
     if (window)
       for (const auto& input : *window)
         if (const auto* identity = std::get_if<Identity>(&input))
-          if (const auto* merged = std::get_if<Merged>(&identity->source))
-            if (const auto* pool = std::get_if<gradient_source::PoolDx>(&merged->declaration.prerequisite)) return pool;
-    return nullptr;
+          if (const auto* merged = std::get_if<Merged>(&identity->source)) {
+            if (found) throw std::invalid_argument("backward window has multiple merged prerequisites");
+            found = &merged->declaration;
+          }
+    return found;
+  }
+  const gradient_source::PoolDx* pool() const {
+    const auto* source = merged();
+    return source ? std::get_if<gradient_source::PoolDx>(&source->prerequisite) : nullptr;
+  }
+  const gradient_source::PhaseDx* phase() const {
+    const auto* source = merged();
+    return source ? std::get_if<gradient_source::PhaseDx>(&source->prerequisite) : nullptr;
   }
 
   const Dense* dense() const {
@@ -104,10 +115,7 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
       if (dense->stage < 0 || size_t(dense->stage) >= stages.size())
         throw std::invalid_argument("invalid backward dense producer");
       const auto& operands = dense->operands;
-      for (const auto& read : {operands.gradient, operands.input, operands.weight})
-        if (read.reader < 0 || read.operand < 0) throw std::invalid_argument("invalid backward dense operand");
-      if (operands.channel < 0 || operands.channel % 128)
-        throw std::invalid_argument("backward dense channel is not block aligned");
+      gradient_source::validate_dx_operands(operands);
       inputs.push_back(Dense{size_t(dense->stage), dense->prologue, operands});
       continue;
     }
@@ -128,6 +136,13 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
         for (const auto& read : {pool->gradient, pool->input, pool->indices})
           if (read.reader < 0 || read.operand < 0) throw std::invalid_argument("invalid backward pool operand");
         if (pool->kernel != 2 && pool->kernel != 3) throw std::invalid_argument("unsupported backward pool kernel");
+      } else {
+        const auto& phase = std::get<gradient_source::PhaseDx>(merged->prerequisite);
+        gradient_source::validate_dx_operands(phase.primary);
+        if (phase.shortcut) gradient_source::validate_dx_operands(*phase.shortcut);
+        if ((phase.kernel != 3 && phase.kernel != 4) || (phase.shortcut && phase.kernel != 3) ||
+            phase.primary.channel || (phase.shortcut && phase.shortcut->channel))
+          throw std::invalid_argument("unsupported backward phase composition");
       }
       source = Merged{*merged};
     } else source = UpsampleSplit{};
@@ -142,5 +157,6 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
     inputs.push_back(Identity{source, prologue, rows ? size_t(rows->stage) : k});
   }
   plan.dense();  // This window controller packs one dense matrix per output block.
+  plan.merged();
   return plan;
 }
