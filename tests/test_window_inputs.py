@@ -48,6 +48,21 @@ int main() {
   assert(!output_rows(18, 324, 128, 51200, 324 * 128 * 2 - 2));
   assert(!output_rows(std::numeric_limits<int64_t>::max(), 1, 128, 51200, 2 * 51200 * 2));
   assert(!output_rows(18, 1, std::numeric_limits<int64_t>::max(), 51200, 2 * 51200 * 2));
+  const auto allocation = output_buffer(storage, 2, 51200 * 2, 19 * 128 * 2, (19 + 324) * 128 * 2);
+  assert(allocation);
+  const auto [head0, tail0] = allocation->clear_ranges(0);
+  const auto [head1, tail1] = allocation->clear_ranges(1);
+  assert(head0.offset == 0 && head0.bytes == 19 * 128 * 2);
+  assert(tail0.offset == (19 + 324) * 128 * 2 && tail0.offset + tail0.bytes == 51200 * 2);
+  assert(head1.offset == 51200 * 2 && tail1.offset == head1.offset + tail0.offset);
+  assert(tail1.offset + tail1.bytes == storage.bytes);
+  assert(!output_buffer(storage, 0, 51200 * 2, 0, 0));
+  assert(!output_buffer(storage, 2, 51200 * 2, 20, 19));
+  assert(!output_buffer(storage, 2, 51200 * 2, 0, 51200 * 2 + 1));
+  assert(!output_buffer(storage, 3, 51200 * 2, 0, 0));
+  bool invalid_block = false;
+  try { allocation->clear_ranges(2); } catch (const std::out_of_range&) { invalid_block = true; }
+  assert(invalid_block);
   RowRead read{18, 324, 128, 384, 0};
   assert(read_offset(storage, read) == 0);
   auto slice = storage;

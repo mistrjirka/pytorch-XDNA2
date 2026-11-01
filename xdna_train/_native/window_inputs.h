@@ -87,6 +87,27 @@ inline std::optional<RowStorage> output_rows(int64_t wp, int64_t rows, int64_t r
   return storage;
 }
 
+struct ByteRange { size_t offset, bytes; };
+struct OutputBuffer {
+  RowStorage rows;
+  size_t blocks, block_bytes, lead, written;
+
+  std::pair<ByteRange, ByteRange> clear_ranges(size_t block) const {
+    if (block >= blocks) throw std::out_of_range("output block is outside its declaration");
+    const size_t offset = block * block_bytes;
+    return {{offset, lead}, {offset + written, block_bytes - written}};
+  }
+};
+
+inline std::optional<OutputBuffer> output_buffer(const RowStorage& rows, size_t blocks, size_t block_bytes,
+                                                 size_t lead, size_t written) {
+  if (!blocks || !block_bytes || lead > written || written > block_bytes ||
+      rows.bytes % block_bytes || rows.bytes / block_bytes != blocks)
+    return std::nullopt;
+  if (!read_offset(rows, {rows.wp, rows.rows, rows.row_stride, rows.rows, 0})) return std::nullopt;
+  return OutputBuffer{rows, blocks, block_bytes, lead, written};
+}
+
 struct Layout {
   int64_t chunks = 0, dense_chunks = 0, identity_chunks = 0;
   size_t dense_objects = 0, identity_objects = 0;

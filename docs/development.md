@@ -829,6 +829,14 @@ That helper may materialize composite values or synchronize segment sources.
 Whole-step recipes must use planned producer layouts, not call those effectful
 readers while selecting programs.
 
+Forward output buffers are declared by `OutputBuffer` recipes before allocation.
+A recipe records row geometry, the block footprint and its head/tail clear
+ranges. Convolution, add and max/index output allocation consumes those exact
+recipes, preserving existing allocation and flush order. Block-count, byte-size
+and write-span checks run without creating a buffer. The forward geometry path
+still transforms KxK boundary inputs, so this is not yet an effect-free whole-
+graph lowering pass. Auxiliary buffers and external input recipes remain work.
+
 ### Prepared row-value slots
 
 Tensor and prerequisite inputs both refer to stable producer-owned slots through

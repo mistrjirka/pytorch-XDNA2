@@ -500,19 +500,29 @@ struct Grid {
   // An output buffer of c-channel rows a stage writes `rows` rows of after
   // the margin; zero what it leaves (a pooled buffer holds another layout's
   // rows there, and NaN * 0 would poison sums).
-  std::shared_ptr<Conv3x3wPacked> out(int64_t rows, int64_t c) const {
-    const size_t bytes = dbytes(c), m = margin(c);
-    auto o = acquire_npu_out(bytes * static_cast<size_t>(blocks(c)));
-    const size_t written = m + static_cast<size_t>(rows) * static_cast<size_t>(bw(c)) * 2;
-    for (int64_t b = 0; b < blocks(c); ++b) {
-      const size_t at = static_cast<size_t>(b) * bytes;
-      std::memset(static_cast<uint8_t*>(o->ptr) + at, 0, m);
-      std::memset(static_cast<uint8_t*>(o->ptr) + at + written, 0, bytes - written);
-      TORCH_CHECK(shim_bo_sync_to_device(o->sub(at, m)) == 0 &&
-                      shim_bo_sync_to_device(o->sub(at + written, bytes - written)) == 0,
+  window_inputs::OutputBuffer output_plan(int64_t rows, int64_t c) const {
+    const size_t bytes = dbytes(c), lead = margin(c), stride = size_t(bw(c)) * 2;
+    TORCH_CHECK(rows > 0 && lead <= bytes && uint64_t(rows) <= (bytes - lead) / stride,
+                "conv chain output exceeds its declared block");
+    const size_t written = lead + size_t(rows) * stride, count = size_t(blocks(c));
+    auto plan = window_inputs::output_buffer(row_storage(c, bytes * count), count, bytes, lead, written);
+    TORCH_CHECK(plan, "conv chain output has an invalid storage declaration");
+    return *plan;
+  }
+  std::shared_ptr<Conv3x3wPacked> out(const window_inputs::OutputBuffer& plan) const {
+    auto o = acquire_npu_out(plan.rows.bytes);
+    for (size_t b = 0; b < plan.blocks; ++b) {
+      const auto [head, tail] = plan.clear_ranges(b);
+      std::memset(static_cast<uint8_t*>(o->ptr) + head.offset, 0, head.bytes);
+      std::memset(static_cast<uint8_t*>(o->ptr) + tail.offset, 0, tail.bytes);
+      TORCH_CHECK(shim_bo_sync_to_device(o->sub(head.offset, head.bytes)) == 0 &&
+                      shim_bo_sync_to_device(o->sub(tail.offset, tail.bytes)) == 0,
                   "failed to sync conv chain margins: ", shim_last_error());
     }
     return o;
+  }
+  std::shared_ptr<Conv3x3wPacked> out(int64_t rows, int64_t c) const {
+    return out(output_plan(rows, c));
   }
   // Block b of a stage's output buffer.
   Target block(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c, int64_t b, bool with_margin = false) const {
@@ -1012,6 +1022,7 @@ struct Exec : ExecBase {
   std::vector<bool> stats = per_stage<bool>(false);
   std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
+  std::vector<std::optional<window_inputs::OutputBuffer>> output_plans = per_stage<std::optional<window_inputs::OutputBuffer>>();
   std::vector<std::vector<std::shared_ptr<Conv3x3wPacked>>> stat = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(),
     bbuf = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(), param = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(),
     saved = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>();
@@ -1038,7 +1049,9 @@ struct Exec : ExecBase {
     : ExecBase(o, runtime, chain.stages.size(), "chain"), c(chain) {}
 
   bool run() {
-  if (!geometry() || !buffers() || !sources()) return false;
+  if (!geometry()) return false;
+  plan_buffers();
+  if (!buffers() || !sources()) return false;
   lower();
   if (!load_programs() || !run_prerequisites()) return false;
   host_objects();
@@ -1795,6 +1808,22 @@ struct Exec : ExecBase {
     return true;
   }
 
+  void plan_buffers() {
+    for (size_t k = 0; k < n_st; ++k) {
+      if (S[k].kind == ChainStage::Conv)
+        output_plans[k] = g.output_plan(g.conv_groups(cout[k]) * R::kGroupOutRows, cout[k]);
+      if (S[k].kind == ChainStage::Add) output_plans[k] = g.output_plan(g.gs * kSumGroupRows, cout[k]);
+      if (!pool[k]) continue;
+      const int64_t rs = 2 * cout[k];
+      const size_t lead = mx[k] ? size_t((g.wp + 1) * rs * 2) : 0;
+      const size_t written = mx[k] ? lead + size_t(g.groups * R::kGroupOutRows * rs * 2)
+                                  : size_t(pool_plan(g.B, 2 * g.H, 2 * g.W + 2).units * 64 * rs * 2);
+      const size_t bytes = std::max(written, size_t(g.read_rows * rs * 2));
+      output_plans[k] = window_inputs::output_buffer(g.row_storage(cout[k], bytes, rs), 1, bytes, lead, written);
+      TORCH_CHECK(output_plans[k], "pool output has an invalid storage declaration");
+    }
+  }
+
   bool buffers() {
     // C > 128: a stage runs per 128-channel block (Grid::blocks): a conv one
     // stream per output block (all input chunks each), a sum one per block, a
@@ -1806,27 +1835,20 @@ struct Exec : ExecBase {
     // NPU-resident profile shows them.
     phase.emplace("npu_chain.fwd_buffers");
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind == ChainStage::Conv) out[k] = g.out(g.conv_groups(cout[k]) * R::kGroupOutRows, cout[k]);
-      if (S[k].kind == ChainStage::Add) out[k] = g.out(g.gs * kSumGroupRows, cout[k]);
+      if (output_plans[k] && !pool[k]) out[k] = g.out(*output_plans[k]);
       if (pool[k]) {
-        // Rows of 2 c channels (max, index) from padded grid row 0, what every
-        // reader reads; past what the pool writes zero (the max mode writes
-        // conv output rows: from padded pixel wp + 1, its groups' rows; the
-        // rows before them zero too).
-        const int64_t rs = 2 * cout[k];
-        const size_t lead = mx[k] ? static_cast<size_t>((g.wp + 1) * rs * 2) : 0;
-        const size_t written = mx[k] ? lead + static_cast<size_t>(g.groups * R::kGroupOutRows * rs * 2)
-                                     : static_cast<size_t>(pool_plan(g.B, 2 * g.H, 2 * g.W + 2).units * 64 * rs * 2);
-        const size_t bytes = std::max(written, static_cast<size_t>(g.read_rows * rs * 2));
-        out[k] = acquire_npu_out(bytes);
-        if (lead) {
-          std::memset(out[k]->ptr, 0, lead);
-          TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(0, lead)) == 0, "failed to sync pool rows: ", shim_last_error());
+        const auto& plan = *output_plans[k];
+        out[k] = acquire_npu_out(plan.rows.bytes);
+        const auto [head, tail] = plan.clear_ranges(0);
+        if (head.bytes) {
+          std::memset(out[k]->ptr, 0, head.bytes);
+          TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(head.offset, head.bytes)) == 0,
+                      "failed to sync pool rows: ", shim_last_error());
         }
-        if (bytes > written) {
-          std::memset(static_cast<uint8_t*>(out[k]->ptr) + written, 0, bytes - written);
-          TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(written, bytes - written)) == 0, "failed to sync pool rows: ",
-                      shim_last_error());
+        if (tail.bytes) {
+          std::memset(static_cast<uint8_t*>(out[k]->ptr) + tail.offset, 0, tail.bytes);
+          TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(tail.offset, tail.bytes)) == 0,
+                      "failed to sync pool rows: ", shim_last_error());
         }
       }
       if (stats[k])
