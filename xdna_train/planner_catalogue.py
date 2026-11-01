@@ -130,6 +130,11 @@ EXECUTORS = {
     "weight_update": {"profile": "shared", "consumes_batches": ("dw",)},
 }
 
+# Forward stage phases now use registered handlers. Backward variants remain
+# on their explicit migration adapter until they share this stage protocol.
+STAGE_HANDLERS = {"fwd": {"conv": "window.conv", "bn": "window.coef", "act": "window.affine",
+                          "add": "window.sum", "pool": "window.max"}}
+
 # In-place ops whose written self a later reader takes as the stage's output.
 IN_PLACE_OUTPUTS = ("aten::relu_.", "aten::leaky_relu_.", "aten::add_.Tensor")
 
@@ -170,9 +175,16 @@ def catalogue() -> dict:
                 len(set(batches)) != len(batches) or not set(batches) <= engines):
             raise ValueError(f"executor {name}: unknown or duplicate consumed batch")
 
+    forward_kinds = set(STAGE_KINDS[:STAGE_KINDS.index("epi")])
+    if set(STAGE_HANDLERS) != {"fwd"} or set(STAGE_HANDLERS["fwd"]) != forward_kinds:
+        raise ValueError("forward stage handlers must cover every forward stage kind")
+    if any(not isinstance(handler, str) or not handler for handler in STAGE_HANDLERS["fwd"].values()):
+        raise ValueError("stage handler must be a nonempty name")
+
     return {"schema": 2, "programs": program_data, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
             "in_place_outputs": list(IN_PLACE_OUTPUTS), "profiles": {k: dict(v) for k, v in PROFILES.items()},
-            "executors": {k: dict(v) for k, v in EXECUTORS.items()}}
+            "executors": {k: dict(v) for k, v in EXECUTORS.items()},
+            "stage_handlers": {k: dict(v) for k, v in STAGE_HANDLERS.items()}}
 
 
 def catalogue_json() -> str:

@@ -902,6 +902,15 @@ struct ExecBase {
 }  // namespace chain_exec
 
 namespace forward_exec {
+struct Exec;
+struct Handler {
+  const char* kind;
+  void (Exec::*lower)(size_t);
+  void (Exec::*host)(size_t);
+  void (Exec::*result)(size_t);
+};
+const std::map<std::string, Handler>& handlers();
+
 using namespace chain_match;
 using namespace chain_exec;
 
@@ -1879,16 +1888,20 @@ struct Exec : ExecBase {
     return true;
   }
 
+  void lower_conv(size_t k) {
+    if (tc[k]) streams_tconv(k);
+    else if (s2[k]) streams_s2(k);
+    else if (!parts[k].empty()) streams_cat_conv(k);
+    else streams_conv(k);
+  }
+  void lower_coef(size_t k) { if (coef[k].stage >= 0) streams_coef(k); }
+  void lower_max(size_t k) { if (mx[k]) streams_max(k); }
+  void host_window(size_t k) { if (tc[k]) host_tconv(k); else host_conv(k); }
+  void host_coefficients(size_t k) { if (coef[k].stage >= 0) host_coef(k); }
+  void no_stage_work(size_t) {}
+
   void streams() {
-    for (size_t k = 0; k < n_st; ++k) {
-      if (tc[k]) streams_tconv(k);
-      else if (s2[k]) streams_s2(k);
-      else if (pool[k] && mx[k]) streams_max(k);
-      else if (S[k].kind == ChainStage::Conv && !parts[k].empty()) streams_cat_conv(k);
-      else if (S[k].kind == ChainStage::Conv) streams_conv(k);
-      else if (S[k].kind == ChainStage::Bn && coef[k].stage >= 0) streams_coef(k);
-      else if (S[k].kind == ChainStage::Add) streams_sum(k);
-    }
+    for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->lower)(k);
   }
 
   void lower() {
@@ -2038,12 +2051,7 @@ struct Exec : ExecBase {
 
   void host_objects() {
     phase.emplace("npu_chain.fwd_weights");
-    for (size_t k = 0; k < n_st; ++k) {
-      if (tc[k]) host_tconv(k);
-      else if (S[k].kind == ChainStage::Conv) host_conv(k);
-      else if (S[k].kind == ChainStage::Add) host_sum(k);
-      else if (S[k].kind == ChainStage::Bn && coef[k].stage >= 0) host_coef(k);
-    }
+    for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->host)(k);
   }
 
   void bind() {
@@ -2192,14 +2200,27 @@ struct Exec : ExecBase {
     phase.emplace("npu_chain.fwd_results");
     for (size_t k = 0; k < n_st; ++k) {
       if (!out[k]) continue;
-      if (pool[k]) results_pool(k);
-      else results_rows(k);
+      (this->*S[k].handler->result)(k);
     }
     g_chain_runs.fetch_add(1, std::memory_order_relaxed);
     g_chain_stages.fetch_add(n_st, std::memory_order_relaxed);
   }
 
 };
+// The registry owns stable handler objects. A catalogue picks a handler by
+// stage kind, while its numerical variants remain the existing runtime data.
+// TODO(B3): move backward variants and binding/prepare phases to this same
+// protocol, then retire the separate chain controllers and Kind/Grad adapter.
+const std::map<std::string, Handler>& handlers() {
+  static const std::map<std::string, Handler> registered{
+    {"window.conv", {"conv", &Exec::lower_conv, &Exec::host_window, &Exec::results_rows}},
+    {"window.coef", {"bn", &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows}},
+    {"window.affine", {"act", &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_rows}},
+    {"window.sum", {"add", &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows}},
+    {"window.max", {"pool", &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool}},
+  };
+  return registered;
+}
 }  // namespace forward_exec
 
 bool run_forward_chain(const ForwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order) {
@@ -3678,6 +3699,8 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     ChainStage cs;
     cs.kind = st.kind == Kind::Conv ? ChainStage::Conv : st.kind == Kind::Bn ? ChainStage::Bn
             : st.kind == Kind::Act ? ChainStage::Act : st.kind == Kind::Pool ? ChainStage::Pool : ChainStage::Add;
+    const auto& id = catalogue().stage_handlers.at("fwd").at(kKindNames[int(st.kind)]);
+    cs.handler = &forward_exec::handlers().at(id);
     cs.node = size_t(st.node);
     cs.src = local_index(sub, st.src);
     cs.src2 = local_index(sub, st.src2);

@@ -130,6 +130,7 @@ struct Catalogue {
   // (program_for).  Another profile is a data-path boundary.
   std::map<std::string, std::string> profile_of, image_of;
   std::map<std::string, std::set<std::string>> consumed_batches;
+  std::map<std::string, std::map<std::string, std::string>> stage_handlers;
   const std::string& profile(const std::string& executor) const { return profile_of.at(executor); }
   bool by_fragments(const std::string& executor) const { return image_of.at(profile(executor)).empty(); }
   std::unordered_map<std::string, size_t> by_op;

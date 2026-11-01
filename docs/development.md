@@ -547,6 +547,26 @@ bindings, with unchanged typed streams and native cold coordination. Offline
 checks retain only the two known missing-pytest imports. The existing U-Net
 fallback and the previously reproduced intermittent StyleNet issue remain open.
 
+### Catalogue stage handlers
+
+Forward stream lowering, host-object setup and result publication dispatch
+through registered stage handlers selected by `stage_handlers.fwd`. Each
+handler owns those phases for its engine or fragment role. Shape and tap
+variants reuse the existing numerical methods in unchanged order. The native
+loader rejects unknown, missing or wrong-kind handlers before replacing the
+live catalogue. Chain stages retain stable registry pointers, not per-step
+callback allocations or Python objects.
+
+This is the first handler migration, not a unified executor. Forward binding
+and preparation, backward variants, the Kind/Grad adapter and optimizer
+scheduling still need to move to the common stage protocol. Whole-step program
+selection remains inactive. No numerical kernel or stream-cache source changes.
+
+This increment is not cleared for main: pure plans, all five lowered streams
+and numerical bindings, registry contract tests and full regression pass, but
+the strict StyleNet comparison fails at steps three and four. Keep it isolated
+until that gate is resolved. Do not infer a cause from binding equivalence.
+
 ### Retained gradient decomposition
 
 The planner decomposes an activation gradient once into ordered term reads

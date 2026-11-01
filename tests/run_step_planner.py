@@ -126,6 +126,25 @@ try:
 finally:
     _C.set_planner_catalogue(original_catalogue)
 
+# Registry contracts reject missing, unknown and wrong-kind handlers before
+# replacing the live catalogue. No dispatch reaches a null or foreign handler.
+try:
+    for replacement in ({"conv": "missing"}, {"conv": "window.sum"}, {"pool": None}):
+        changed = copy.deepcopy(original_catalogue)
+        for kind, handler in replacement.items():
+            if handler is None:
+                changed["stage_handlers"]["fwd"].pop(kind)
+            else:
+                changed["stage_handlers"]["fwd"][kind] = handler
+        rejected = False
+        try:
+            _C.set_planner_catalogue(changed)
+        except (RuntimeError, ValueError):
+            rejected = True
+        check("invalid forward handler rejected", rejected, str(replacement))
+finally:
+    _C.set_planner_catalogue(original_catalogue)
+
 # 64-channel handoffs (narrow rows) in the same submissions as 128-channel
 # ones: stem 128 -> 64, a 64-channel block, a 64 -> 128 transition.
 mixed = nn.Sequential(nn.Conv2d(128, 64, 3, padding=1, bias=False), Block(64),
