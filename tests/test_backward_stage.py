@@ -66,6 +66,14 @@ int main() {
   assert(planned.tensors.empty() && !planned.gradient);
   assert(std::holds_alternative<Merged>(std::get<Identity>(std::get<Window>(planned.recipe)[0]).source));
   assert(std::get<Identity>(std::get<Window>(planned.recipe)[0]).prologue);
+  stage.gradient_inputs = gradient_source::identity(
+      {gradient_source::Merged{gradient_source::PoolDx{{31, 0}, {31, 1}, {31, 7}, 3}}}, true);
+  planned = plan_backward_inputs(stages, 2);
+  const auto* pool = planned.pool();
+  assert(pool && pool->gradient.reader == 31 && pool->gradient.operand == 0);
+  assert(pool->input.operand == 1 && pool->indices.operand == 7 && pool->kernel == 3);
+  assert(!planned.dense() && planned.tensors.empty());
+  assert(std::get<Identity>(std::get<Window>(planned.recipe)[0]).prologue);
   stage.gradient_inputs = gradient_source::identity({gradient_source::UpsampleSplit{}}, true);
   planned = plan_backward_inputs(stages, 2);
   assert(std::holds_alternative<UpsampleSplit>(std::get<Identity>(std::get<Window>(planned.recipe)[0]).source));
@@ -94,7 +102,9 @@ int main() {
                               gradient_source::Selected{gradient_source::identity({gradient_source::StageRead{{3, 0}, true}})},
                               gradient_source::Selected{gradient_source::identity({gradient_source::Read{-1, 0}})},
                               gradient_source::Selected{gradient_source::dense(0, false, gradient_source::dx_operands(-1))},
-                              gradient_source::Selected{gradient_source::dense(0, false, gradient_source::dx_operands(7, 1))}}) {
+                              gradient_source::Selected{gradient_source::dense(0, false, gradient_source::dx_operands(7, 1))},
+                              gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PoolDx{{-1, 0}, {31, 1}, {31, 7}, 3}}})},
+                              gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PoolDx{{31, 0}, {31, 1}, {31, 7}, 5}}})}}) {
     stage.gradient_inputs = invalid;
     bool rejected = false;
     try { plan_backward_inputs(stages, 2); }

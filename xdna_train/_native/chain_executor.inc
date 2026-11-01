@@ -2530,6 +2530,7 @@ struct Exec : ExecBase {
       const auto rows = S[k].kind == BackwardStage::Bn ? g.gs * kSumGroupRows
                                                       : g.conv_groups(cw[k]) * R::kGroupOutRows;
       output_plans[k] = g.output_plan(rows, cw[k]);
+      if (const auto* pool = S[k].input_plan.pool()) pool3[k] = pool->kernel == 3;
     }
     return true;
   }
@@ -3147,12 +3148,13 @@ struct Exec : ExecBase {
   }
 
   bool prepare_pool(size_t k) {
-    auto& pn = *order[S[k].conv];
-    const auto& t = *tensor_arg(pn, 0);
+    const auto* pool = S[k].input_plan.pool();
+    TORCH_CHECK(pool, "backward pool has no selected prerequisite");
+    const auto& t = planned_tensor(pool->gradient);
     auto o = outside_source(t, gh, t.size(1), host, host.keep);
     if (!o || o->at.size() != 1) return skip("a pool dY the select convs cannot read");
     pdx[k].dy = std::move(*o);
-    auto ix = pool_index_of(*tensor_arg(pn, 7));
+    auto ix = pool_index_of(planned_tensor(pool->indices));
     auto buf = ix ? ix->rows.lock() : nullptr;
     if (!buf) return skip("pool indices not from a chain pool");
     host.keep.push_back(buf);
@@ -3385,14 +3387,17 @@ struct Exec : ExecBase {
       if (const auto* dense = S[k].input_plan.dense()) {
         cdy_r[k] = planned_tensor(dense->operands.gradient).size(1);
         cdx_r[k] = planned_tensor(dense->operands.input).size(1);
+      } else if (const auto* pool = S[k].input_plan.pool()) {
+        cdy_r[k] = planned_tensor(pool->gradient).size(1);
+        cdx_r[k] = planned_tensor(pool->input).size(1);
       } else {
         // Prerequisite controllers still use legacy conv fields. A dx_rows
         // producer can have run already and released that node's inputs.
         const bool prerequisite_dx = !S[k].dx_rows &&
             (S[k].kind == BackwardStage::Up ||
              (S[k].kind == BackwardStage::Epi &&
-              (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool ||
-               S[k].grad == BackwardStage::FromUp || S[k].grad == BackwardStage::FromDxT)));
+              (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromUp ||
+               S[k].grad == BackwardStage::FromDxT)));
         if (prerequisite_dx) cdy_r[k] = tensor_arg(*order[S[k].conv], 0)->size(1);
         if (prerequisite_dx) cdx_r[k] = tensor_arg(*order[S[k].conv], 1)->size(1);
       }
@@ -3475,13 +3480,10 @@ struct Exec : ExecBase {
       if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromDxT) continue;
       if (!prepare_dxt(k)) return false;
     }
-    for (size_t k = 0; k < n_st; ++k)
-      pool3[k] = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromPool &&
-                 ints_are(order[S[k].conv]->inputs[2], 3);
     // FromPool: the forward pool's index rows (rows of rs channels, the
     // index at channel c0), the outside gradient added to the pool's.
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromPool) continue;
+      if (!S[k].input_plan.pool()) continue;
       if (!prepare_pool(k)) return false;
     }
     // The extra identity source of an Epi stage whose gradient is an add with
@@ -3527,7 +3529,7 @@ struct Exec : ExecBase {
         if (!S[k].dx_rows) emit_up_dx(k);
         split(gf, cb / 64, up_xrs[k]);
       }
-      if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromPool) {
+      if (S[k].input_plan.pool()) {
         // Per phase the select (identity conv of dY, identity prologue on its
         // class-1 chunks, eq epilogue on the index rows), then the merge.
         pre_stream[k] = stream.size();
@@ -3650,7 +3652,7 @@ struct Exec : ExecBase {
     // identity tap, then the eq epilogue object: index - ph == 0) and output
     // rows, the merge's output; the selects' sums (unused) in one buffer.
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromPool) continue;
+      if (!S[k].input_plan.pool()) continue;
       if (!host_pool(k)) return false;
     }
     // FromDx2: per phase the weights and output rows, the merge's output (the

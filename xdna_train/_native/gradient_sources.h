@@ -72,7 +72,14 @@ inline DxOperands dx_operands(int convolution, int64_t channel = 0) {
 }
 struct Dense { int stage; bool prologue; DxOperands operands; };
 struct StageRead { StageRows rows; bool producer_width; };
-struct Merged {};
+struct PoolDx {
+  Read gradient, input, indices;
+  int64_t kernel;
+};
+// TODO(B2): retain phase-dX operands before moving its legacy preparation
+// into metadata-only lowering. This marker names its existing result only.
+struct PhaseMerge {};
+struct Merged { std::variant<PhaseMerge, PoolDx> prerequisite; };
 struct UpsampleSplit {};
 struct Identity {
   std::variant<Read, StageRead, Merged, UpsampleSplit> source;

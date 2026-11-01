@@ -1028,6 +1028,23 @@ operand/prerequisite recipes before the enum or separate controllers can
 retire. This increment removes source reconstruction from input projection,
 not all backward composition cases or the whole-step scheduling gap.
 
+### Selected pool-backward prerequisite
+
+The selected merged-input declaration distinguishes a pool-backward producer
+from a phase-dX result. Pool metadata retains its gradient, original input and
+saved-index reads plus kernel size. The current pool predicate admits 2x2 and
+3x3 kernels. Projection validates that declaration without a runtime.
+
+Pool channel geometry, source preparation and select/merge stream construction
+consume this recipe instead of dispatching on `FromPool`. The 3x3 phase-sum
+choice is declared with primary output metadata. Existing preparation,
+allocation, synchronization and select/merge ordering remain unchanged.
+
+Pool result publication and the planner's legacy dependency rules still use
+compatibility fields. Phase-dX and upsample operands remain to migrate. These
+source recipes do not yet describe every auxiliary buffer or provide complete
+metadata-only whole-step lowering.
+
 ### Handler-owned forward declarations and allocation
 
 The catalogue-selected forward handlers now own output declaration, allocation

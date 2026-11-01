@@ -53,6 +53,11 @@ int main() {
   assert(missing);
   auto untouched = localize(Selected{identity({Read{31, 1}})}, [](int) -> int { assert(false); return -1; });
   assert(std::get<Read>(std::get<Identity>(std::get<Window>(untouched).inputs[0]).source).reader == 31);
+  auto pool_selected = Selected{identity({Merged{PoolDx{{51, 0}, {51, 1}, {51, 7}, 2}}}, true)};
+  auto pool_local = localize(pool_selected, [](int) -> int { assert(false); return -1; });
+  const auto& pool_input = std::get<Identity>(std::get<Window>(pool_local).inputs[0]);
+  const auto& pool = std::get<PoolDx>(std::get<Merged>(pool_input.source).prerequisite);
+  assert(pool.gradient.reader == 51 && pool.indices.operand == 7 && pool.kernel == 2);
   assert(std::holds_alternative<TransposedSplit>(localize(Selected{TransposedSplit{}}, [](int) -> int { assert(false); return -1; })));
   for (auto values : {std::array<int, 4>{-1, 0, -1, 0}, {1, -1, -1, 0}, {1, 0, -2, 0},
                       {1, 0, 2, -1}, {1, 0, -1, 128}}) {

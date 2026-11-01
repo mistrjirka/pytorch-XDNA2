@@ -1193,7 +1193,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
             if (source == "pool") {
               if (!(pg >= 0 && from_pool())) return false;
               st.grad = Grad::FromPool;
-              st.gradient_inputs = gradient_source::identity({gradient_source::Merged{}}, true);
+              const int64_t kernel = ints_are(g[size_t(st.conv)].args[2], 3) ? 3 : 2;
+              st.gradient_inputs = gradient_source::identity(
+                  {gradient_source::Merged{gradient_source::PoolDx{{st.conv, 0}, {st.conv, 1}, {st.conv, 7}, kernel}}}, true);
               return true;
             }
             if (source == "add") return pg >= 0 && from_add();  // sets FromDx2 or FromOutside

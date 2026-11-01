@@ -10,7 +10,7 @@
 namespace backward_inputs {
 struct Tensor { size_t value; };
 struct StageRows { size_t stage; int64_t channel; };
-struct Merged {};
+struct Merged { gradient_source::Merged declaration; };
 struct UpsampleSplit {};
 using Source = std::variant<Tensor, StageRows, Merged, UpsampleSplit>;
 struct Dense { size_t stage; bool prologue; gradient_source::DxOperands operands; };
@@ -22,6 +22,16 @@ struct Plan {
   std::variant<Window, TransposedSplit> recipe;
   std::vector<gradient_source::Read> tensors;
   std::optional<size_t> gradient;
+
+  const gradient_source::PoolDx* pool() const {
+    const auto* window = std::get_if<Window>(&recipe);
+    if (window)
+      for (const auto& input : *window)
+        if (const auto* identity = std::get_if<Identity>(&input))
+          if (const auto* merged = std::get_if<Merged>(&identity->source))
+            if (const auto* pool = std::get_if<gradient_source::PoolDx>(&merged->declaration.prerequisite)) return pool;
+    return nullptr;
+  }
 
   const Dense* dense() const {
     const auto* window = std::get_if<Window>(&recipe);
@@ -113,8 +123,14 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
       if (plan.gradient) throw std::invalid_argument("multiple primary backward tensor reads");
       source = tensor(*read);
       plan.gradient = std::get<Tensor>(source).value;
-    } else if (std::holds_alternative<gradient_source::Merged>(selected_source)) source = Merged{};
-    else source = UpsampleSplit{};
+    } else if (const auto* merged = std::get_if<gradient_source::Merged>(&selected_source)) {
+      if (const auto* pool = std::get_if<gradient_source::PoolDx>(&merged->prerequisite)) {
+        for (const auto& read : {pool->gradient, pool->input, pool->indices})
+          if (read.reader < 0 || read.operand < 0) throw std::invalid_argument("invalid backward pool operand");
+        if (pool->kernel != 2 && pool->kernel != 3) throw std::invalid_argument("unsupported backward pool kernel");
+      }
+      source = Merged{*merged};
+    } else source = UpsampleSplit{};
     inputs.push_back(Identity{source, prologue, width});
   }
   for (const auto& term : stage.extras) {
