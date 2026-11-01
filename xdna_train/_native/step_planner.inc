@@ -1167,7 +1167,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
             if (source == "up") {
               if (!from_up()) return false;
               st.grad = Grad::FromUp;
-              st.gradient_inputs = gradient_source::identity({gradient_source::UpsampleSplit{}}, true);
+              const auto input = st.dx_rows ? gradient_source::UpsampleSplit{gradient_source::Read{pg, 0}}
+                                            : gradient_source::UpsampleSplit{gradient_source::dx_operands(st.conv, st.c0)};
+              st.gradient_inputs = gradient_source::identity({input}, true);
               return true;
             }
             if (sliced) return false;
@@ -1430,6 +1432,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                  st.conv = cv;
                  st.c0 = uc0;
                  st.dx_rows = kind_of(stage_of[size_t(cv)]) == int(Kind::Dx);
+                 const auto input = st.dx_rows ? gradient_source::UpsampleSplit{gradient_source::Read{i, 0}}
+                                               : gradient_source::UpsampleSplit{gradient_source::dx_operands(cv, uc0)};
+                 st.gradient_inputs = gradient_source::Upsample{input};
                  return place(st, "bwd", grid_of(*n.out[0]), {}, low->needs) >= 0;
                }())) {
         why = no_engine(n);

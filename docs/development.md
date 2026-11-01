@@ -1022,8 +1022,9 @@ Submission localization changes producer-stage indices, not graph reads or
 channel offsets. Projection rejects invalid reads, unaligned slices and more
 than one dense matrix, which the current window weight controller cannot pack.
 
-`Grad` still controls remaining upsample preparation, masks, legacy stream
-controllers, placement and result publication. Those phases must migrate to complete
+`Grad` still controls mask/outside-read dispatch, placement and result
+publication. Dense and prerequisite source/weight phases now use selected
+operand recipes. Those phases must migrate to complete
 operand/prerequisite recipes before the enum or separate controllers can
 retire. This increment removes source reconstruction from input projection,
 not all backward composition cases or the whole-step scheduling gap.
@@ -1042,8 +1043,7 @@ allocation, synchronization and select/merge ordering remain unchanged.
 
 Pool result publication and the planner's legacy dependency rules still use
 compatibility fields. Phase-dX operands now use the recipe described below.
-Upsample operands remain to migrate. Transposed operands now use the recipe
-below. These
+Upsample and transposed operands now use the recipes below. These
 source recipes do not yet describe every auxiliary buffer or provide complete
 metadata-only whole-step lowering.
 
@@ -1062,9 +1062,8 @@ still precede the merge, with unchanged block order, allocation and sync order.
 Neither graph reads nor channel offsets are submission-local stage indices.
 
 The source and weight phases no longer dispatch on `FromDx2`. Result
-publication and planner dependency rules still use legacy fields. Upsample,
-mask/result handlers, auxiliary extents and whole-step selection remain
-unfinished. This is not a new numerical implementation or a claim that
+publication and planner dependency rules still use legacy fields. Mask/result
+handlers, auxiliary extents and whole-step selection remain unfinished. This is not a new numerical implementation or a claim that
 the complete prerequisite schedule is metadata-only.
 
 ### Selected transposed-dX split
@@ -1077,9 +1076,29 @@ the current transposed controller cannot execute.
 
 The split and class-1..4 convolution keep their existing stream, allocation and
 synchronization order. This is the same 4x4 transposed-dX computation, not a
-new kernel. Its result policy still uses legacy graph fields. Upsample operands,
-mask/result handlers, complete auxiliary declarations, unified scheduling and
-active whole-step program selection remain unfinished.
+new kernel. Its result policy still uses legacy graph fields. Mask/result
+handlers, complete auxiliary declarations, unified scheduling and active
+whole-step program selection remain unfinished.
+
+### Selected upsample-backward source
+
+Upsample backward records distinguish a computed dX from a finished tensor
+read. A computed dX retains its gradient/input/weight reads and channel slice.
+A finished read already contains that slice, so it has no second channel offset
+to apply. Both the standalone upsample-reduction stage and a split prerequisite
+feeding an epilogue use the same source declaration.
+
+Geometry, source preparation, stream construction, weights and bindings consume
+this distinction instead of `dx_rows`, `conv`, `c0` or `FromUp`. Standalone
+reductions keep their per-output-block split/sum controller. Finished rows are
+still resolved only at execution, after their producer has run. The existing
+allocation, pack, sync and stream order is unchanged.
+
+The backward geometry phase no longer reconstructs dX operand reads from Grad.
+Masks, outside-gradient preparation dispatch, lazy results and planner hazard
+rules still need migration. All auxiliary extents and external row strides are
+not yet available before effects. These recipes therefore do not complete the
+generic executor, unified optimizer schedule or active whole-step selection.
 
 ### Handler-owned forward declarations and allocation
 

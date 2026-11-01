@@ -88,7 +88,15 @@ struct PhaseDx {
   int64_t kernel = 0;
 };
 struct Merged { std::variant<PhaseDx, PoolDx> prerequisite; };
-struct UpsampleSplit {};
+struct UpsampleSplit { std::variant<DxOperands, Read> source; };
+struct Upsample { UpsampleSplit input; };
+inline void validate_upsample_input(const UpsampleSplit& input) {
+  if (const auto* dx = std::get_if<DxOperands>(&input.source)) validate_dx_operands(*dx);
+  else {
+    const auto read = std::get<Read>(input.source);
+    if (read.reader < 0 || read.operand < 0) throw std::invalid_argument("invalid finished upsample input");
+  }
+}
 struct Identity {
   std::variant<Read, StageRead, Merged, UpsampleSplit> source;
 };
@@ -97,7 +105,7 @@ struct Window {
   bool prologue = false;
 };
 struct TransposedSplit { DxOperands operands; };
-using Selected = std::variant<Window, TransposedSplit>;
+using Selected = std::variant<Window, TransposedSplit, Upsample>;
 
 inline Window identity(Identity source, bool prologue = false) {
   return {{source}, prologue};

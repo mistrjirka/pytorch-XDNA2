@@ -84,9 +84,25 @@ int main() {
   assert(pool->input.operand == 1 && pool->indices.operand == 7 && pool->kernel == 3);
   assert(!planned.dense() && planned.tensors.empty());
   assert(std::get<Identity>(std::get<Window>(planned.recipe)[0]).prologue);
-  stage.gradient_inputs = gradient_source::identity({gradient_source::UpsampleSplit{}}, true);
+  stage.gradient_inputs = gradient_source::identity(
+      {gradient_source::UpsampleSplit{gradient_source::dx_operands(41, 256)}}, true);
+  stage.dx_rows = true;
   planned = plan_backward_inputs(stages, 2);
   assert(std::holds_alternative<UpsampleSplit>(std::get<Identity>(std::get<Window>(planned.recipe)[0]).source));
+  assert(planned.upsample_dx()->weight.reader == 41 && planned.upsample_dx()->channel == 256);
+  assert(!planned.upsample_stage());
+  stage.dx_rows = false;
+  stage.gradient_inputs = gradient_source::identity({gradient_source::UpsampleSplit{gradient_source::Read{47, 1}}}, true);
+  planned = plan_backward_inputs(stages, 2);
+  assert(planned.upsample() && !planned.upsample_dx());
+  assert(std::get<gradient_source::Read>(planned.upsample()->source).reader == 47);
+  assert(std::get<gradient_source::Read>(planned.upsample()->source).operand == 1);
+  stage.gradient_inputs = gradient_source::Upsample{gradient_source::UpsampleSplit{gradient_source::dx_operands(41, 256)}};
+  planned = plan_backward_inputs(stages, 2);
+  assert(planned.upsample_stage() && planned.upsample_dx()->channel == 256 && !planned.dense());
+  stage.gradient_inputs = gradient_source::Upsample{gradient_source::UpsampleSplit{gradient_source::Read{47, 1}}};
+  planned = plan_backward_inputs(stages, 2);
+  assert(planned.upsample_stage() && !planned.upsample_dx() && planned.tensors.empty());
   stage.gradient_inputs = gradient_source::identity({gradient_source::StageRead{{0, 128}, true}}, true);
   planned = plan_backward_inputs(stages, 2);
   const auto& slice = std::get<Identity>(std::get<Window>(planned.recipe)[0]);
@@ -122,7 +138,10 @@ int main() {
                               gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), {}, 1}}})},
                               gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), gradient_source::dx_operands(37), 4}}})},
                               gradient_source::Selected{gradient_source::TransposedSplit{}},
-                              gradient_source::Selected{gradient_source::TransposedSplit{gradient_source::dx_operands(43, 128)}}}) {
+                              gradient_source::Selected{gradient_source::TransposedSplit{gradient_source::dx_operands(43, 128)}},
+                              gradient_source::Selected{gradient_source::Upsample{}},
+                              gradient_source::Selected{gradient_source::identity({gradient_source::UpsampleSplit{gradient_source::Read{-1, 0}}})},
+                              gradient_source::Selected{gradient_source::identity({gradient_source::UpsampleSplit{gradient_source::dx_operands(41, 1)}})}}) {
     stage.gradient_inputs = invalid;
     bool rejected = false;
     try { plan_backward_inputs(stages, 2); }
@@ -141,6 +160,13 @@ int main() {
   duplicate_merge.inputs.push_back(gradient_source::Identity{
       gradient_source::Merged{gradient_source::PoolDx{{37, 0}, {37, 1}, {37, 7}, 2}}});
   stage.gradient_inputs = duplicate_merge;
+  rejected = false;
+  try { plan_backward_inputs(stages, 2); }
+  catch (const std::invalid_argument&) { rejected = true; }
+  assert(rejected);
+  auto duplicate_up = gradient_source::identity({gradient_source::UpsampleSplit{gradient_source::Read{47, 0}}}, true);
+  duplicate_up.inputs.push_back(gradient_source::Identity{gradient_source::UpsampleSplit{gradient_source::dx_operands(41)}});
+  stage.gradient_inputs = duplicate_up;
   rejected = false;
   try { plan_backward_inputs(stages, 2); }
   catch (const std::invalid_argument&) { rejected = true; }

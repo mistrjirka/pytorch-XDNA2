@@ -2552,7 +2552,7 @@ struct Exec : ExecBase {
   // A stage's tensor on this grid: its node's input 1 (an act backward's /
   // BatchNorm backward's x, a conv backward's input), an Up stage's result.
   std::vector<int64_t> dims(size_t k) {
-    if (S[k].kind == BackwardStage::Up) return node(k).out_meta[0].sizes;
+    if (S[k].input_plan.upsample_stage()) return node(k).out_meta[0].sizes;
     const auto* t = tensor_arg(node(k), 1);
     return t ? t->sizes().vec() : std::vector<int64_t>{};
   }
@@ -2610,6 +2610,7 @@ struct Exec : ExecBase {
     using namespace window_inputs;
     for (size_t k = 0; k < n_st; ++k) {
       const auto& recipe = S[k].input_plan.recipe;
+      if (S[k].input_plan.upsample_stage()) continue;  // Its per-block controller binds split rows directly.
       if (S[k].input_plan.transposed()) {
         prerequisite_input[k] = buffer_source(dxt_rows[k]);
         continue;
@@ -2963,7 +2964,7 @@ struct Exec : ExecBase {
   bool bind_up(size_t k) {
     for (size_t ob = 0; ob < up_pre[k].size(); ++ob) {
       size_t s0 = up_pre[k][ob];
-      if (!S[k].dx_rows) {
+      if (S[k].input_plan.upsample_dx()) {
         targets[s0][0] = up_dy[k].at;
         targets[s0][1] = {{upb_dxb[k][ob]->bo, 0}};
         targets[s0][2] = {up_xb[k][ob]};
@@ -2985,8 +2986,9 @@ struct Exec : ExecBase {
     // prologue and identity tap); [the dX conv's B (output block c0 / 128
     // + ob) and rows,] the split's rows.
     at::Tensor w;
-    if (!S[k].dx_rows) {
-      const auto& weight = *tensor_arg(*order[S[k].conv], 2);
+    const auto* dx = S[k].input_plan.upsample_dx();
+    if (dx) {
+      const auto& weight = planned_tensor(dx->weight);
       ensure_host_current(weight);
       w = cpu_alias(weight).contiguous();
     }
@@ -3002,10 +3004,10 @@ struct Exec : ExecBase {
       sync(bb);
       bbuf[k].push_back(std::move(bb));
       upb_rows[k].push_back(acquire_npu_out(static_cast<size_t>(g.read_rows * 4 * cb * 2)));
-      if (S[k].dx_rows) continue;
+      if (!dx) continue;
       std::vector<uint8_t> wpk(static_cast<size_t>(9 * ay) * kObj);
       xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
-                                          int(cdx_r[k]), int(ay), int(S[k].c0 / 128 + ob));
+                                          int(cdx_r[k]), int(ay), int(dx->channel / 128 + ob));
       auto db = acquire_packed(static_cast<size_t>(10 * ay) * kObj);
       auto* pb = static_cast<uint8_t*>(db->ptr);
       const auto* sg = up_dy[k].seg ? &*up_dy[k].seg : nullptr;
@@ -3037,14 +3039,15 @@ struct Exec : ExecBase {
 
   bool host_from_up(size_t k) {
     up_rows[k] = acquire_npu_out(static_cast<size_t>(g.read_rows * 4 * Grid::bw(cw[k]) * 2));
-    if (S[k].dx_rows) return true;
+    const auto* dx = S[k].input_plan.upsample_dx();
+    if (!dx) return true;
     const int64_t ay = cdy[k] / 64, xb = xbw[k];
-    const auto& weight = *tensor_arg(*order[S[k].conv], 2);
+    const auto& weight = planned_tensor(dx->weight);
     ensure_host_current(weight);
     const auto w = cpu_alias(weight).contiguous();
     std::vector<uint8_t> wpk(static_cast<size_t>(9 * ay) * kObj);
     xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
-                                        int(cdx_r[k]), int(ay), int(S[k].c0 / 128));
+                                        int(cdx_r[k]), int(ay), int(dx->channel / 128));
     auto bo = acquire_packed(static_cast<size_t>(10 * ay) * kObj);
     auto* pb = static_cast<uint8_t*>(bo->ptr);
     const auto* sg = up_dy[k].seg ? &*up_dy[k].seg : nullptr;
@@ -3404,15 +3407,9 @@ struct Exec : ExecBase {
       } else if (const auto* split = S[k].input_plan.transposed()) {
         cdy_r[k] = planned_tensor(split->operands.gradient).size(1);
         cdx_r[k] = planned_tensor(split->operands.input).size(1);
-      } else {
-        // Prerequisite controllers still use legacy conv fields. A dx_rows
-        // producer can have run already and released that node's inputs.
-        const bool prerequisite_dx = !S[k].dx_rows &&
-            (S[k].kind == BackwardStage::Up ||
-             (S[k].kind == BackwardStage::Epi &&
-              S[k].grad == BackwardStage::FromUp));
-        if (prerequisite_dx) cdy_r[k] = tensor_arg(*order[S[k].conv], 0)->size(1);
-        if (prerequisite_dx) cdx_r[k] = tensor_arg(*order[S[k].conv], 1)->size(1);
+      } else if (const auto* dx = S[k].input_plan.upsample_dx()) {
+        cdy_r[k] = planned_tensor(dx->gradient).size(1);
+        cdx_r[k] = planned_tensor(dx->input).size(1);
       }
       cdy[k] = cdy_r[k] ? Grid::pad(cdy_r[k]) : 0;
     }
@@ -3457,13 +3454,13 @@ struct Exec : ExecBase {
     // Up stages: per block b the split's input (up_xb[k][b]); without a Dx
     // stage the dX conv's B and rows of that block.
     for (size_t k = 0; k < n_st; ++k) {
-      const bool from_up = S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromUp;
-      if (!from_up && S[k].kind != BackwardStage::Up) continue;
+      const auto* up = S[k].input_plan.upsample();
+      if (!up) continue;
       if (g.B * g.H * g.W * Grid::bw(cw[k]) % 256) return skip("an upsample's phase size");  // conv3x3w MERGE_OBJ
       if (gf.groups > R::kMaxGroups) return skip("grid too large");
-      if (S[k].dx_rows) {
-        // The upsample backward's input: the Dx stage's rows (from channel c0).
-        const auto& u = *tensor_arg(*order[from_up ? size_t(S[k].up) : S[k].node], 0);
+      if (const auto* read = std::get_if<gradient_source::Read>(&up->source)) {
+        // The original tensor read already includes its channel slice.
+        const auto& u = planned_tensor(*read);
         auto op = rows_operand(u);
         if (!op || op->seg || !op->rows->npu || op->rows->strips != 1 || op->rows->wp != gf.wp || op->rows->rows != gf.m_total ||
             (op->rows->row_stride < cw[k] && op->rows->row_stride != 128) || op->rows->row_stride > 128) {
@@ -3479,7 +3476,8 @@ struct Exec : ExecBase {
           up_xb[k].push_back({r.npu->bo, base + static_cast<uint64_t>(b * (r.row_stride >= cw[k] ? 128 : r.block_stride)) * 2});
         continue;
       }
-      const auto& t = *tensor_arg(*order[S[k].conv], 0);
+      const auto& dx = std::get<gradient_source::DxOperands>(up->source);
+      const auto& t = planned_tensor(dx.gradient);
       auto o = outside_source(t, gf, cdy[k], host, host.keep);
       if (!o) return skip("an upsample's dY the dX conv cannot read");
       up_dy[k] = std::move(*o);
@@ -3518,7 +3516,7 @@ struct Exec : ExecBase {
     // up_pre[k][b] its block's first stream.
     for (size_t k = 0; k < n_st; ++k) {
       const int64_t c = cw[k], cb = Grid::bw(c);
-      if (S[k].kind == BackwardStage::Up) {
+      if (S[k].input_plan.upsample_stage()) {
         const int64_t n4 = 4 * cb / 64;
         auto s = g.conv(c);
         s.chunks = n4;
@@ -3528,18 +3526,18 @@ struct Exec : ExecBase {
         s.narrow = Grid::narrow(c);
         for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
           up_pre[k].push_back(stream.size());
-          if (!S[k].dx_rows) emit_up_dx(k);
+          if (S[k].input_plan.upsample_dx()) emit_up_dx(k);
           split(gf, cb / 64, up_xrs[k]);
           sk[k].push_back(stream.size());
           add_stream(stream, s);
         }
         continue;
       }
-      if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromUp) {
+      if (S[k].input_plan.upsample()) {
         // The dX block on the full grid (identity or dY's prologue on its
         // chunks), then the split of its first c channels.
         pre_stream[k] = stream.size();
-        if (!S[k].dx_rows) emit_up_dx(k);
+        if (S[k].input_plan.upsample_dx()) emit_up_dx(k);
         split(gf, cb / 64, up_xrs[k]);
       }
       if (S[k].input_plan.pool()) {
@@ -3654,7 +3652,7 @@ struct Exec : ExecBase {
     phase.emplace("npu_chain.bwd_buffers_weights");
     scratch = acquire_npu_out(kScratchBytes);
     for (size_t k = 0; k < n_st; ++k) {
-      const bool ok = S[k].kind == BackwardStage::Up ? host_up(k)
+      const bool ok = S[k].input_plan.upsample_stage() ? host_up(k)
                       : S[k].input_plan.transposed() ? host_dxt(k)
                       : S[k].kind != BackwardStage::Bn ? host_stage(k)
                            : host_bn(k);
@@ -3678,7 +3676,7 @@ struct Exec : ExecBase {
     // taps), its rows, the split's rows (read from padded row 0: the identity
     // conv's whole read).
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromUp) continue;
+      if (!S[k].input_plan.upsample() || S[k].input_plan.upsample_stage()) continue;
       if (!host_from_up(k)) return false;
     }
     return true;
@@ -3687,7 +3685,7 @@ struct Exec : ExecBase {
   bool bind() {
     targets = std::vector<Targets>(stream.size());
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Up) continue;
+      if (!S[k].input_plan.upsample_stage()) continue;
       if (!bind_up(k)) return false;
     }
     for (size_t k = 0; k < n_st; ++k) {
@@ -3707,7 +3705,7 @@ struct Exec : ExecBase {
       if (!bind_dxt(k)) return false;
     }
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind == BackwardStage::Up) continue;  // above
+      if (S[k].input_plan.upsample_stage()) continue;  // above
       if (!bind_stage(k)) return false;
     }
     return true;

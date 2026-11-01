@@ -66,6 +66,14 @@ int main() {
   auto split = localize(Selected{TransposedSplit{dx_operands(71)}}, [](int) -> int { assert(false); return -1; });
   const auto& split_operands = std::get<TransposedSplit>(split).operands;
   assert(split_operands.gradient.reader == 71 && split_operands.input.operand == 1 && split_operands.weight.operand == 2);
+  auto computed_up = localize(Selected{Upsample{UpsampleSplit{dx_operands(73, 128)}}},
+                              [](int) -> int { assert(false); return -1; });
+  const auto& up_operands = std::get<DxOperands>(std::get<Upsample>(computed_up).input.source);
+  assert(up_operands.weight.reader == 73 && up_operands.channel == 128);
+  auto finished_up = localize(Selected{identity({UpsampleSplit{Read{79, 0}}}, true)},
+                              [](int) -> int { assert(false); return -1; });
+  const auto& up_read = std::get<Read>(std::get<UpsampleSplit>(std::get<Identity>(std::get<Window>(finished_up).inputs[0]).source).source);
+  assert(up_read.reader == 79 && up_read.operand == 0);
   for (auto values : {std::array<int, 4>{-1, 0, -1, 0}, {1, -1, -1, 0}, {1, 0, -2, 0},
                       {1, 0, 2, -1}, {1, 0, -1, 128}}) {
     bool invalid = false;

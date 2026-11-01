@@ -11,7 +11,8 @@ namespace backward_inputs {
 struct Tensor { size_t value; };
 struct StageRows { size_t stage; int64_t channel; };
 struct Merged { gradient_source::Merged declaration; };
-struct UpsampleSplit {};
+struct UpsampleSplit { gradient_source::UpsampleSplit declaration; };
+struct Upsample { gradient_source::UpsampleSplit input; };
 using Source = std::variant<Tensor, StageRows, Merged, UpsampleSplit>;
 struct Dense { size_t stage; bool prologue; gradient_source::DxOperands operands; };
 struct Identity { Source source; bool prologue; size_t width_stage; };
@@ -19,9 +20,28 @@ using Input = std::variant<Dense, Identity>;
 using Window = std::vector<Input>;
 struct TransposedSplit { gradient_source::DxOperands operands; };
 struct Plan {
-  std::variant<Window, TransposedSplit> recipe;
+  std::variant<Window, TransposedSplit, Upsample> recipe;
   std::vector<gradient_source::Read> tensors;
   std::optional<size_t> gradient;
+
+  const Upsample* upsample_stage() const { return std::get_if<Upsample>(&recipe); }
+  const gradient_source::UpsampleSplit* upsample() const {
+    if (const auto* stage = upsample_stage()) return &stage->input;
+    const auto* window = std::get_if<Window>(&recipe);
+    const gradient_source::UpsampleSplit* found = nullptr;
+    if (window)
+      for (const auto& input : *window)
+        if (const auto* identity = std::get_if<Identity>(&input))
+          if (const auto* split = std::get_if<UpsampleSplit>(&identity->source)) {
+            if (found) throw std::invalid_argument("backward window has multiple upsample prerequisites");
+            found = &split->declaration;
+          }
+    return found;
+  }
+  const gradient_source::DxOperands* upsample_dx() const {
+    const auto* input = upsample();
+    return input ? std::get_if<gradient_source::DxOperands>(&input->source) : nullptr;
+  }
 
   const TransposedSplit* transposed() const { return std::get_if<TransposedSplit>(&recipe); }
 
@@ -101,6 +121,11 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
     plan.recipe = TransposedSplit{split->operands};
     return plan;
   }
+  if (const auto* up = std::get_if<gradient_source::Upsample>(&stage.gradient_inputs)) {
+    gradient_source::validate_upsample_input(up->input);
+    plan.recipe = Upsample{up->input};
+    return plan;
+  }
   const auto& selected = std::get<gradient_source::Window>(stage.gradient_inputs);
   bool prologue = selected.prologue;
   if (stage.kind == BackwardStage::Epi)
@@ -149,7 +174,11 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
           throw std::invalid_argument("unsupported backward phase composition");
       }
       source = Merged{*merged};
-    } else source = UpsampleSplit{};
+    } else {
+      const auto& split = std::get<gradient_source::UpsampleSplit>(selected_source);
+      gradient_source::validate_upsample_input(split);
+      source = UpsampleSplit{split};
+    }
     inputs.push_back(Identity{source, prologue, width});
   }
   for (const auto& term : stage.extras) {
@@ -162,5 +191,6 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
   }
   plan.dense();  // This window controller packs one dense matrix per output block.
   plan.merged();
+  plan.upsample();
   return plan;
 }
