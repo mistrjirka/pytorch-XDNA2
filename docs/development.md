@@ -995,6 +995,24 @@ run. Transformed 1x1/KxK/4x4/transposed dW still needs its effective-operand
 recipes. This separation preserves all existing shapes, pass order and keys,
 not a new coverage or program-selection claim.
 
+### Handler-owned forward declarations and allocation
+
+The catalogue-selected forward handlers now own output declaration, allocation
+and normal input arity as well as lowering, host setup and result publication.
+Their metadata callbacks declare primary rows or coefficient/activation views
+in stage order with no runtime. The common controller then declares source
+references from those values. It no longer switches on stage kinds to build
+output storage, affine views, allocation policy or input counts.
+
+Allocation remains in the execution phase. Each callback consumes its declared
+recipe, then the common loop allocates that stage's statistics buffers. Pool
+prefix/tail flush ordering remains distinct and unchanged. Metadata handlers
+must not load images, resolve pending values or allocate device buffers.
+
+Geometry predicates, boundary/prerequisite source preparation, binding and
+backward variants still need migration into the common protocol. These handlers
+are a migrated family, not completion of B2/B3 or active whole-step selection.
+
 ### Prepared row-value slots
 
 Tensor and prerequisite inputs both refer to stable producer-owned slots through

@@ -929,6 +929,9 @@ struct Handler {
   void (Exec::*lower)(size_t);
   void (Exec::*host)(size_t);
   void (Exec::*result)(size_t);
+  void (Exec::*declare_output)(size_t);
+  void (Exec::*allocate_output)(size_t);
+  size_t inputs;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -1052,8 +1055,8 @@ struct Exec : ExecBase {
 
   bool prepare_metadata() {
     if (!geometry()) return false;
-    plan_buffers();
-    return plan_row_values();
+    declare_outputs();
+    return plan_inputs();
   }
 
   bool run() {
@@ -1092,21 +1095,10 @@ struct Exec : ExecBase {
   const at::Tensor* conv_x(size_t k) { return ic[k] ? &ic[k]->first : tensor_arg(node(k), 0); }
   const at::Tensor* conv_w(size_t k) { return ic[k] ? &ic[k]->second : tensor_arg(node(k), 1); }
   size_t source_count(size_t k) const {
-    return s2[k] || tc[k] ? 0 : S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
+    return s2[k] || tc[k] ? 0 : S[k].handler->inputs;
   }
-  bool plan_row_values() {
+  bool plan_inputs() {
     using namespace forward_row_values;
-    for (size_t k = 0; k < n_st; ++k) {
-      if (output_plans[k]) {
-        const auto& output = *output_plans[k];
-        row_values[k] = Value{k, output.rows, output.blocks, Identity{}};
-        continue;
-      }
-      const int parent = S[k].src;
-      if (parent < 0 || size_t(parent) >= k || !row_values[size_t(parent)]) continue;
-      if (S[k].kind == ChainStage::Bn) row_values[k] = coefficients(*row_values[size_t(parent)], k);
-      if (S[k].kind == ChainStage::Act) row_values[k] = activation(*row_values[size_t(parent)], act_slope(k));
-    }
     for (size_t k = 0; k < n_st; ++k) {
       for (size_t i = 0; i < source_count(k); ++i) {
         const int parent = i ? S[k].src2 : S[k].src;
@@ -1869,19 +1861,54 @@ struct Exec : ExecBase {
     }
   }
 
-  void plan_buffers() {
-    for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind == ChainStage::Conv)
-        output_plans[k] = g.output_plan(g.conv_groups(cout[k]) * R::kGroupOutRows, cout[k]);
-      if (S[k].kind == ChainStage::Add) output_plans[k] = g.output_plan(g.gs * kSumGroupRows, cout[k]);
-      if (!pool[k]) continue;
-      const int64_t rs = 2 * cout[k];
-      const size_t lead = mx[k] ? size_t((g.wp + 1) * rs * 2) : 0;
-      const size_t written = mx[k] ? lead + size_t(g.groups * R::kGroupOutRows * rs * 2)
-                                  : size_t(pool_plan(g.B, 2 * g.H, 2 * g.W + 2).units * 64 * rs * 2);
-      const size_t bytes = std::max(written, size_t(g.read_rows * rs * 2));
-      output_plans[k] = window_inputs::output_buffer(g.row_storage(cout[k], bytes, rs), 1, bytes, lead, written);
-      TORCH_CHECK(output_plans[k], "pool output has an invalid storage declaration");
+  void declare_rows(size_t k, const window_inputs::OutputBuffer& plan) {
+    output_plans[k] = plan;
+    row_values[k] = forward_row_values::Value{k, plan.rows, plan.blocks, forward_row_values::Identity{}};
+  }
+  void declare_conv_output(size_t k) {
+    declare_rows(k, g.output_plan(g.conv_groups(cout[k]) * R::kGroupOutRows, cout[k]));
+  }
+  void declare_sum_output(size_t k) {
+    declare_rows(k, g.output_plan(g.gs * kSumGroupRows, cout[k]));
+  }
+  void declare_pool_output(size_t k) {
+    const int64_t rs = 2 * cout[k];
+    const size_t lead = mx[k] ? size_t((g.wp + 1) * rs * 2) : 0;
+    const size_t written = mx[k] ? lead + size_t(g.groups * R::kGroupOutRows * rs * 2)
+                                : size_t(pool_plan(g.B, 2 * g.H, 2 * g.W + 2).units * 64 * rs * 2);
+    const size_t bytes = std::max(written, size_t(g.read_rows * rs * 2));
+    auto plan = window_inputs::output_buffer(g.row_storage(cout[k], bytes, rs), 1, bytes, lead, written);
+    TORCH_CHECK(plan, "pool output has an invalid storage declaration");
+    declare_rows(k, *plan);
+  }
+  const forward_row_values::Value* parent_value(size_t k) const {
+    const int parent = S[k].src;
+    if (parent < 0 || size_t(parent) >= k || !row_values[size_t(parent)]) return nullptr;
+    return &*row_values[size_t(parent)];
+  }
+  void declare_coef_output(size_t k) {
+    if (const auto* parent = parent_value(k)) row_values[k] = forward_row_values::coefficients(*parent, k);
+  }
+  void declare_activation_output(size_t k) {
+    if (const auto* parent = parent_value(k)) row_values[k] = forward_row_values::activation(*parent, act_slope(k));
+  }
+  void declare_outputs() {
+    for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->declare_output)(k);
+  }
+  void allocate_rows(size_t k) { out[k] = g.out(*output_plans[k]); }
+  void allocate_pool(size_t k) {
+    const auto& plan = *output_plans[k];
+    out[k] = acquire_npu_out(plan.rows.bytes);
+    const auto [head, tail] = plan.clear_ranges(0);
+    if (head.bytes) {
+      std::memset(out[k]->ptr, 0, head.bytes);
+      TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(head.offset, head.bytes)) == 0,
+                  "failed to sync pool rows: ", shim_last_error());
+    }
+    if (tail.bytes) {
+      std::memset(static_cast<uint8_t*>(out[k]->ptr) + tail.offset, 0, tail.bytes);
+      TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(tail.offset, tail.bytes)) == 0,
+                  "failed to sync pool rows: ", shim_last_error());
     }
   }
 
@@ -1896,22 +1923,7 @@ struct Exec : ExecBase {
     // NPU-resident profile shows them.
     phase.emplace("npu_chain.fwd_buffers");
     for (size_t k = 0; k < n_st; ++k) {
-      if (output_plans[k] && !pool[k]) out[k] = g.out(*output_plans[k]);
-      if (pool[k]) {
-        const auto& plan = *output_plans[k];
-        out[k] = acquire_npu_out(plan.rows.bytes);
-        const auto [head, tail] = plan.clear_ranges(0);
-        if (head.bytes) {
-          std::memset(out[k]->ptr, 0, head.bytes);
-          TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(head.offset, head.bytes)) == 0,
-                      "failed to sync pool rows: ", shim_last_error());
-        }
-        if (tail.bytes) {
-          std::memset(static_cast<uint8_t*>(out[k]->ptr) + tail.offset, 0, tail.bytes);
-          TORCH_CHECK(shim_bo_sync_to_device(out[k]->sub(tail.offset, tail.bytes)) == 0,
-                      "failed to sync pool rows: ", shim_last_error());
-        }
-      }
+      (this->*S[k].handler->allocate_output)(k);
       if (stats[k])
         for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) stat[k].push_back(acquire_npu_out(kSumBytes));
     }
@@ -2307,11 +2319,16 @@ struct Exec : ExecBase {
 // protocol, then retire the separate chain controllers and Kind/Grad adapter.
 const std::map<std::string, Handler>& handlers() {
   static const std::map<std::string, Handler> registered{
-    {"window.conv", {"conv", &Exec::lower_conv, &Exec::host_window, &Exec::results_rows}},
-    {"window.coef", {"bn", &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows}},
-    {"window.affine", {"act", &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_rows}},
-    {"window.sum", {"add", &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows}},
-    {"window.max", {"pool", &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool}},
+    {"window.conv", {"conv", &Exec::lower_conv, &Exec::host_window, &Exec::results_rows,
+                     &Exec::declare_conv_output, &Exec::allocate_rows, 1}},
+    {"window.coef", {"bn", &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
+                     &Exec::declare_coef_output, &Exec::no_stage_work, 0}},
+    {"window.affine", {"act", &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_rows,
+                       &Exec::declare_activation_output, &Exec::no_stage_work, 0}},
+    {"window.sum", {"add", &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
+                    &Exec::declare_sum_output, &Exec::allocate_rows, 2}},
+    {"window.max", {"pool", &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
+                     &Exec::declare_pool_output, &Exec::allocate_pool, 0}},
   };
   return registered;
 }
