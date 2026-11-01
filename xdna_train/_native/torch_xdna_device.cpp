@@ -10559,13 +10559,16 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // A flush inside a chain's preparation (a read of a pending input the
   // planner missed) runs its nodes per op, never a chain again.
   thread_local bool in_chain = false;
+  std::unordered_map<size_t, LazyResult> lazy;
+  std::unordered_map<size_t, std::unique_ptr<backward_exec::Exec>> prepared_backward;
   if (has_plan && !in_chain) {
     // No graph node, pending writer, input pack or hardware context load may
-    // run while constructing the forward geometry/output declarations.
+    // run while constructing forward/backward geometry/output declarations.
     for (const auto& [start, chain] : chains)
       prepared_forward.emplace(start, prepare_forward_chain(chain, order));
+    for (const auto& [start, chain] : bchains)
+      prepared_backward.emplace(start, prepare_backward_chain(chain, order, lazy));
   }
-  std::unordered_map<size_t, LazyResult> lazy;
   // Batch starts belong to the pure plan. Deferred jobs only execute them.
   struct PlanStart {
     bool was = g_dw_start_by_plan;
@@ -10586,7 +10589,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
         if (it->second) run_forward_chain(it->second);
         prepared_forward.erase(it);
       }
-      if (auto it = bchains.find(i); it != bchains.end()) run_backward_chain(it->second, order, lazy);
+      if (auto it = prepared_backward.find(i); it != prepared_backward.end()) {
+        if (it->second) run_backward_chain(it->second);
+        prepared_backward.erase(it);
+      }
     }
     if (auto it = lazy.find(i); it != lazy.end() && !order[i]->done) {
       run_lazy_result(*order[i], it->second);

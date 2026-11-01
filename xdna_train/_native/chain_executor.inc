@@ -2457,6 +2457,7 @@ struct Exec : ExecBase {
   std::vector<std::vector<size_t>> sk = per_stage<std::vector<size_t>>();
   std::vector<bool> pro = per_stage<bool>(false);
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
+  std::vector<window_inputs::OutputBuffer> output_plans = per_stage<window_inputs::OutputBuffer>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> merged = per_stage<std::shared_ptr<Conv3x3wPacked>>(), up_rows = per_stage<std::shared_ptr<Conv3x3wPacked>>();  // up_rows: FromUp's split output
   std::vector<std::shared_ptr<Conv3x3wPacked>> dxt_rows = per_stage<std::shared_ptr<Conv3x3wPacked>>();  // FromDxT: the split's rows
   std::vector<std::vector<Rows>> mrows = per_stage<std::vector<Rows>>(), drows = per_stage<std::vector<Rows>>();
@@ -2486,7 +2487,21 @@ struct Exec : ExecBase {
       for (size_t k = 0; k < n_st; ++k) tensor_rows[k].resize(S[k].input_plan.tensors.size());
     }
 
+  bool prepare_metadata() {
+    if (!geometry()) return false;
+    for (size_t k = 0; k < n_st; ++k) {
+      const auto rows = S[k].kind == BackwardStage::Bn ? g.gs * kSumGroupRows
+                                                      : g.conv_groups(cw[k]) * R::kGroupOutRows;
+      output_plans[k] = g.output_plan(rows, cw[k]);
+      if (const auto* recipe = std::get_if<backward_inputs::Window>(&S[k].input_plan.recipe))
+        for (const auto& input : *recipe)
+          if (const auto* dense = std::get_if<backward_inputs::Dense>(&input)) pro[k] = dense->prologue;
+    }
+    return true;
+  }
+
   bool run() {
+  TORCH_CHECK(rt, "backward execution needs a runtime after metadata preparation");
   if (!prepare()) return false;
   lower_inputs();
   streams();
@@ -3309,7 +3324,7 @@ struct Exec : ExecBase {
     return true;
   }
 
-  bool prepare() {
+  bool geometry() {
     x0 = dims(0);
     // Per stage the channels it writes (its tensors') and a dX stage's dY
     // channels (the conv backward's grad_output).
@@ -3335,6 +3350,10 @@ struct Exec : ExecBase {
     g = Grid(x0[0], x0[2], x0[3]);
     if (g.groups > R::kMaxGroups) return skip("grid too large");
 
+    return true;
+  }
+
+  bool prepare() {
     // Each Epi stage's mask (the activation input's rows and BatchNorm affine)
     // and the rows its dot phase reads (its consumer's input, if another).
     for (size_t k = 0; k < n_st; ++k) {
@@ -3349,15 +3368,7 @@ struct Exec : ExecBase {
       if (!S[k].extras_only && !prepare_outside(k)) return false;
     }
 
-    // Per (stage, block) its streams' first index; a Bn block has two (coef
-    // bwd, sum).
-    for (size_t k = 0; k < n_st; ++k)
-      if (const auto* recipe = std::get_if<backward_inputs::Window>(&S[k].input_plan.recipe))
-        for (const auto& input : *recipe)
-          if (const auto* dense = std::get_if<backward_inputs::Dense>(&input)) pro[k] = dense->prologue;
-    for (size_t k = 0; k < n_st; ++k)
-      out[k] = S[k].kind == BackwardStage::Bn ? g.out(g.gs * kSumGroupRows, cw[k])
-                                              : g.out(g.conv_groups(cw[k]) * R::kGroupOutRows, cw[k]);
+    for (size_t k = 0; k < n_st; ++k) out[k] = g.out(output_plans[k]);
     // Block ob of stage k's identity chunks' source (FromSkip, Sum: the skip
     // stage's output; FromOutside: the outside gradient; FromDx2: the merge's).
     // Epi stage k block ob's mask / dot rows.
@@ -3733,16 +3744,27 @@ struct Exec : ExecBase {
 };
 }  // namespace backward_exec
 
-bool run_backward_chain(const BackwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order,
-                        std::unordered_map<size_t, LazyResult>& lazy) {
+std::unique_ptr<backward_exec::Exec> prepare_backward_chain(
+    const BackwardChain& c, const std::vector<std::shared_ptr<DeferredNode>>& order,
+    std::unordered_map<size_t, LazyResult>& lazy) {
+  if (g_npu_mode.load(std::memory_order_relaxed) == 0 || !conv_epilogue_enabled() || !lazy_pointwise_enabled())
+    return nullptr;
+  ScopedMappedCpu phase("npu_chain.bwd_metadata");
+  auto execution = std::make_unique<backward_exec::Exec>(c, order, lazy, nullptr);
+  if (!execution->prepare_metadata()) return nullptr;
+  return execution;
+}
+
+bool run_backward_chain(std::unique_ptr<backward_exec::Exec>& prepared) {
   auto* rt = conv3x3w_runtime_slot().get();
   if (!rt || g_npu_mode.load(std::memory_order_relaxed) == 0 || !conv_epilogue_enabled() ||
       !lazy_pointwise_enabled()) {
     return false;
   }
   ScopedMappedCpu prep_phase("npu_chain.bwd_prepare");  // includes the submission
-  backward_exec::Exec e(c, order, lazy, rt);
-  return e.run();
+  auto execution = std::move(prepared);
+  execution->rt = rt;
+  return execution->run();
 }
 
 namespace step_plan {

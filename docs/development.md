@@ -916,6 +916,25 @@ controllers. The retained dense/prerequisite terms must replace that adapter,
 and backward geometry/source preparation is still effectful. B4 parameter
 state/hazards and active B5 execution remain unfinished.
 
+### Backward metadata preparation at a flush
+
+The same early preparation boundary now covers backward geometry and primary
+output storage. It reads recorded tensor dimensions and selected input recipes,
+without a runtime, published rows, mask reads or gradient materialization. The
+execution phase allocates outputs from these declarations at the original point
+after mask/outside-gradient preparation. It resolves sources, runs prerequisite
+controllers and publishes results in the existing order.
+
+The backward executor refers to the flush's lazy-result map. That map outlives
+all prepared backward executors. Execution consumes each executor inside its
+prepare profiling scope and releases it before moving to the next graph node,
+so metadata preparation does not retain completed device buffers.
+
+Both directions now declare primary row geometry before node execution.
+Auxiliary/prerequisite buffers, masks, external source layouts and dW/optimizer
+state still need complete recipes before the whole-step compiler can choose and
+execute selected programs. Backward `Grad` controllers remain temporary.
+
 ### Prepared row-value slots
 
 Tensor and prerequisite inputs both refer to stable producer-owned slots through
