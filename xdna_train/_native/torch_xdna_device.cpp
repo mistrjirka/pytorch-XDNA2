@@ -63,6 +63,7 @@
 #include "forward_row_values.h"
 #include "gradient_sources.h"
 #include "backward_stage.h"
+#include "adam_layout.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
 #include "program_compiler.h"
@@ -4976,42 +4977,14 @@ std::atomic<uint64_t> g_npu_adam_g_state{0};  // of them with the dW's G as it l
 std::atomic<uint64_t> g_npu_adam_host_fills{0};  // parameter / moment tensors filled from S (host reads)
 
 namespace adam_engine {
-// adam.py's constants.
-constexpr int64_t kChunk = 1024, kInObj = 5 * kChunk, kOutObj = 3 * kChunk, kCores = 32, kRows = 4, kCols = 8;
-constexpr int64_t kSlot = 10, kObj = 9216;
+using namespace adam_layout;
 
-int64_t state_chunks(int64_t cin, int64_t cout) {  // adam.state_chunks
-  const int64_t real = cout / 128 * cin / 64 * 72;
-  return (real + 1 + kCores - 1) / kCores * kCores;
+std::array<int64_t, 4> stride2_tap_counts() {
+  return {int64_t(kStride2Taps[0].size()), int64_t(kStride2Taps[1].size()),
+          int64_t(kStride2Taps[2].size()), int64_t(kStride2Taps[3].size())};
 }
-// adam.py P: the scalars' copies + staging.  A stride-2 layout of a kind
-// (f_s2, d_s2) packs per tap.
-int64_t p_elems(int64_t cin, int64_t cout, bool f_s2, bool d_s2) {
-  auto cd = [](int64_t a, int64_t b) { return (a + b - 1) / b; };
-  // adam.pack_steps: per kind the cheaper of the pair and tap schemes.
-  auto steps = [&](int64_t pairs, bool s2) {
-    const int64_t taps = 2 * cd(3 * pairs, kCols);
-    return s2 ? taps : std::min(18 * cd(cd(pairs, kRows), kCols), taps);
-  };
-  const int64_t per_col = std::max(steps(cout / 128 * (cin / 64), f_s2), steps(cin / 128 * (cout / 64), d_s2));
-  return kRows * kInObj + kCols * per_col * kRows * kOutObj;
-}
-// adam.py s2_fwd_slots: the objects a stride-2 forward B uses per output
-// block (per phase its chunks, each [prologue,] its class taps; mode bit 1:
-// prologue objects, bit 2: a bias chunk after phase (0, 0)'s).
-int64_t s2_fwd_objects(int64_t nch, int64_t mode) {
-  const int64_t pro = (mode >> 1) & 1, nb = (mode >> 2) & 1;
-  int64_t n = 0;
-  for (int ph = 0; ph < 4; ++ph) n += (nch + (ph == 0 ? nb : 0)) * (pro + int64_t(kStride2Taps[ph].size()));
-  return n;
-}
-// adam.py s2_dx_slots: phase ph's first object in a dX block (FromDx2's
-// phase convs: per dY chunk [prologue, its class taps], d_s2 - 1 extra
-// objects after phase (0, 0)'s); ph 4: the objects used.
 int64_t s2_dx_base(int64_t ncho, int64_t d_s2, int ph) {
-  int64_t n = 0;
-  for (int p = 0; p < ph; ++p) n += ncho * (1 + int64_t(kStride2Taps[p].size())) + (p == 0 ? d_s2 - 1 : 0);
-  return n;
+  return adam_layout::s2_dx_base(ncho, d_s2, ph, stride2_tap_counts());
 }
 
 struct Param {
@@ -5113,37 +5086,35 @@ bool eligible(const at::Tensor& p, const at::Tensor& g, const at::Tensor& m, con
 // prologue + tap pair) and the epilogue object.  A stage needing more packs
 // its weights on the host (backward_exec host_stage).  Buffers are re-made only when their size changes (a view a
 // replayed stage still holds keeps its sub-buffer).
-constexpr int64_t kDxSpare = 2 * 2 * 3 + 1;
-void set_layout(Param& q) {
-  const int64_t f_obs = (q.f_s2 ? s2_fwd_objects(q.cin / 64, q.f_s2) : kSlot * q.cin / 64) + 2;
-  const int64_t d_obs = (q.d_s2 ? s2_dx_base(q.cout / 64, q.d_s2, 4) : q.d_slot * q.cout / 64) + kDxSpare;
-  if (!q.f || f_obs != q.f_obs) q.f = own_buffer(static_cast<size_t>(q.cout / 128 * f_obs * kObj));
-  if (!q.d || d_obs != q.d_obs) q.d = own_buffer(static_cast<size_t>(q.cin / 128 * d_obs * kObj));
-  q.f_obs = f_obs;
-  q.d_obs = d_obs;
+void apply_layout(Param& q, const StateLayout& layout) {
+  TORCH_CHECK(q.cin == layout.cin && q.cout == layout.cout && q.chunks == layout.chunks,
+              "adam storage recipe does not match its parameter");
+  if (!q.f || layout.f_obs != q.f_obs) q.f = own_buffer(layout.forward_bytes);
+  if (!q.d || layout.d_obs != q.d_obs) q.d = own_buffer(layout.dx_bytes);
+  q.f_obs = layout.f_obs;
+  q.d_obs = layout.d_obs;
   q.f_views.clear();
   q.d_views.clear();
-  const size_t pb = static_cast<size_t>(p_elems(q.cin, q.cout, q.f_s2, q.d_s2) * 2);
-  if (!q.p || q.p->bytes < pb) q.p = own_buffer(pb);
-  const auto n = [](int64_t v) { return std::to_string(v); };
-  q.key = "n" + n(q.chunks) + "_i" + n(q.cin) + "_o" + n(q.cout) + "_f" + n(q.f_obs) + "_d" + n(q.d_obs) +
-          (q.d_slot == kSlot ? "" : "_s" + n(q.d_slot)) + (q.f_s2 ? "_fs" + n(q.f_s2) : "") +
-          (q.d_s2 ? "_ds" + n(q.d_s2) : "");
-  q.args = "--chunks " + n(q.chunks) + " --cin " + n(q.cin) + " --cout " + n(q.cout) + " --f-obs " + n(q.f_obs) +
-           " --d-obs " + n(q.d_obs) + " --d-slot " + n(q.d_slot) + " --f-s2 " + n(q.f_s2) + " --d-s2 " + n(q.d_s2);
+  if (!q.p || q.p->bytes < layout.parameter_bytes) q.p = own_buffer(layout.parameter_bytes);
+  q.key = layout.key;
+  q.args = layout.args;
+}
+void set_layout(Param& q) {
+  apply_layout(q, state_layout(q.cin, q.cout, q.f_s2, q.d_slot, q.d_s2, stride2_tap_counts()));
 }
 
 Param& state_of(const at::Tensor& p) {
   if (auto* q = find_param(p)) return *q;
   auto& m = params();
   for (auto it = m.begin(); it != m.end();) it = it->second.owner.expired() ? m.erase(it) : std::next(it);
+  const auto layout = state_layout(p.size(1), p.size(0), 0, kSlot, 0, stride2_tap_counts());
   auto& q = m[p.storage().unsafeGetStorageImpl()];
   q.owner = p.storage().getWeakStorageImpl();
-  q.cout = p.size(0);
-  q.cin = p.size(1);
-  q.chunks = state_chunks(q.cin, q.cout);
-  q.s = own_buffer(static_cast<size_t>(q.chunks * kInObj * 2));
-  set_layout(q);  // plain until a chain stage reads another (note_fwd_layout, note_dx_layout)
+  q.cout = layout.cout;
+  q.cin = layout.cin;
+  q.chunks = layout.chunks;
+  q.s = own_buffer(layout.state_bytes);
+  apply_layout(q, layout);  // plain until a chain stage declares another packing layout
   return q;
 }
 

@@ -935,6 +935,28 @@ Auxiliary/prerequisite buffers, masks, external source layouts and dW/optimizer
 state still need complete recipes before the whole-step compiler can choose and
 execute selected programs. Backward `Grad` controllers remain temporary.
 
+### Optimizer state storage recipes
+
+`adam_layout.h` describes the existing state chunks, F/D packing footprints,
+scalar/staging storage and exact stream key/arguments without a `Param`, tensor,
+BO or runtime. Phase sizes come from the existing native tap table, not a second
+copied phase-order table. Dimensions, modes and arithmetic extents are checked.
+The pure test compares the native recipes against the compiler's actual
+`pack_rows` plans, including asymmetric channels and stride-two modes.
+
+First-use state creation now computes one recipe before allocating S, then
+consumes the same recipe for F, D and scalar/staging storage. Layout changes use
+the same descriptor. Existing clear/flush order, retained views and epoch
+invalidation remain unchanged. A missing state can therefore be described as
+initialization work instead of being mistaken for no optimizer work.
+
+This does not move state initialization or `note_*_layout` calls earlier in the
+schedule. Doing that without parameter dependencies could invalidate packed
+values still needed by earlier readers. B4 must add initialization, mutation,
+accumulation/clipping and read-deadline recipes before retiring the optimizer
+hook and deferred-job scheduling authority. The current storage recipe alone
+does not complete that work or activate whole-step program selection.
+
 ### Prepared row-value slots
 
 Tensor and prerequisite inputs both refer to stable producer-owned slots through
