@@ -82,6 +82,14 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
     # runs: a read inside the step splits the graph and changes what the
     # chains cover).  The snapshot then holds the next step's inputs.
     snap = None
+    first_state_requests = xdna_train.allocator_stats()["lazy_graph_optimizer_state_requests"]
+    if clip:
+        # Prior cases warm the schema, not this new parameter's state. Seed a
+        # reference so the declared first allocation/update is checked too.
+        check(f"{opt_name}: fresh optimizer starts without state", not opt.state)
+        initial = {n: p.detach().cpu().clone() for n, p in params.items()}
+        snap = {"opt": {n: [p, torch.zeros_like(p), torch.zeros_like(p), torch.zeros((), dtype=torch.float32)]
+                        for n, p in initial.items()}}
     for step in range(STEPS):
         opt.zero_grad(set_to_none=True)
         loss = net(x).float().square().mean()
@@ -90,6 +98,9 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1e-4)
         opt.step()
         loss.item()
+        if clip and step == 0:
+            requests = xdna_train.allocator_stats()["lazy_graph_optimizer_state_requests"] - first_state_requests
+            check(f"{opt_name}: fresh state consumes planned initialization", requests == 4, f"{requests} requests")
         if snap is not None:
             if not clip:
                 # The gradient (the engine's input, read from G): conv weights
@@ -162,6 +173,6 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
     check(f"{opt_name}: forward weights read from F", f_reads > 0 if clip else f_reads == want_f, f"{f_reads} B buffers")
     check(f"{opt_name}: dX weights read from D", d_reads > 0 if clip else d_reads == want_d, f"{d_reads} B buffers")
     for (n, tag), (u, bad) in sorted(worst.items()):
-        check(f"{opt_name}: {n} {tag} vs torch fused", bad == 0, f"max {u:.0f} ulp, {bad} values off, steps 2-{STEPS}")
+        check(f"{opt_name}: {n} {tag} vs torch fused", bad == 0, f"max {u:.0f} ulp, {bad} values off, steps {1 if clip else 2}-{STEPS}")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

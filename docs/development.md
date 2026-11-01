@@ -1555,6 +1555,9 @@ existing state returns without resetting its current F/D layouts. Per-op calls
 without a declaration use the same pure initial-layout function. No initialization
 or parameter mutation moves earlier. `lazy_graph_optimizer_state_requests`
 counts consumed/validated requests, including existing state, not new allocations.
+The existing Adam test also starts a new optimizer after schema warm-up. Its
+first clipped step requires planned initialization for all four eligible weights
+and compares parameters/moments from zero state against CPU fused Adam.
 
 TODO(B4): complete initialization/mutation/read/accumulation/clipping scheduling
 and state lifetimes, then retire the separate optimizer/deferred policy. This
