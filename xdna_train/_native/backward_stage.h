@@ -13,7 +13,7 @@ struct StageRows { size_t stage; int64_t channel; };
 struct Merged {};
 struct UpsampleSplit {};
 using Source = std::variant<Tensor, StageRows, Merged, UpsampleSplit>;
-struct Dense { size_t stage; bool prologue; };
+struct Dense { size_t stage; bool prologue; gradient_source::DxOperands operands; };
 struct Identity { Source source; bool prologue; size_t width_stage; };
 using Input = std::variant<Dense, Identity>;
 using Window = std::vector<Input>;
@@ -22,6 +22,18 @@ struct Plan {
   std::variant<Window, TransposedSplit> recipe;
   std::vector<gradient_source::Read> tensors;
   std::optional<size_t> gradient;
+
+  const Dense* dense() const {
+    const auto* window = std::get_if<Window>(&recipe);
+    const Dense* found = nullptr;
+    if (window)
+      for (const auto& input : *window)
+        if (const auto* value = std::get_if<Dense>(&input)) {
+          if (found) throw std::invalid_argument("backward window has multiple dense weight operands");
+          found = value;
+        }
+    return found;
+  }
 };
 }  // namespace backward_inputs
 
@@ -81,7 +93,12 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
     if (const auto* dense = std::get_if<gradient_source::Dense>(&input)) {
       if (dense->stage < 0 || size_t(dense->stage) >= stages.size())
         throw std::invalid_argument("invalid backward dense producer");
-      inputs.push_back(Dense{size_t(dense->stage), dense->prologue});
+      const auto& operands = dense->operands;
+      for (const auto& read : {operands.gradient, operands.input, operands.weight})
+        if (read.reader < 0 || read.operand < 0) throw std::invalid_argument("invalid backward dense operand");
+      if (operands.channel < 0 || operands.channel % 128)
+        throw std::invalid_argument("backward dense channel is not block aligned");
+      inputs.push_back(Dense{size_t(dense->stage), dense->prologue, operands});
       continue;
     }
     const auto& selected_source = std::get<gradient_source::Identity>(input).source;
@@ -108,5 +125,6 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
     const auto* rows = std::get_if<gradient_source::StageRows>(&term.source);
     inputs.push_back(Identity{source, prologue, rows ? size_t(rows->stage) : k});
   }
+  plan.dense();  // This window controller packs one dense matrix per output block.
   return plan;
 }

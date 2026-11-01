@@ -27,17 +27,22 @@ int main() {
   // plan even while prerequisite controllers still consume those fields.
   stage.grad = B::FromDxT;
   stage.dz = -1;
-  stage.gradient_inputs = gradient_source::dense(0, true);
+  stage.conv = 99;
+  stage.c0 = 9999;
+  stage.gradient_inputs = gradient_source::dense(0, true, gradient_source::dx_operands(7, 128));
   stage.extras = {gradient_source::finished(8, 1, 1, 128)};
   auto planned = plan_backward_inputs(stages, 2);
   auto& inputs = std::get<Window>(planned.recipe);
   assert(inputs.size() == 2 && planned.tensors.empty());
   assert(std::get<Dense>(inputs[0]).stage == 0 && std::get<Dense>(inputs[0]).prologue);
+  const auto* dense = planned.dense();
+  assert(dense && dense->operands.gradient.reader == 7 && dense->operands.gradient.operand == 0);
+  assert(dense->operands.input.operand == 1 && dense->operands.weight.operand == 2 && dense->operands.channel == 128);
   const auto& extra = std::get<Identity>(inputs[1]);
   assert(std::get<StageRows>(extra.source).stage == 1 && std::get<StageRows>(extra.source).channel == 128);
   assert(extra.width_stage == 1 && !extra.prologue);
 
-  auto selected = gradient_source::dense(0, false);
+  auto selected = gradient_source::dense(0, false, gradient_source::dx_operands(7));
   selected.inputs.push_back(gradient_source::Identity{gradient_source::StageRead{{1, 0}, false}});
   stage.gradient_inputs = selected;
   stage.extras.clear();
@@ -85,15 +90,24 @@ int main() {
   stage.extras = {gradient_source::finished(25, 1, 0)};
   planned = plan_backward_inputs(stages, 2);
   for (const auto& input : std::get<Window>(planned.recipe)) assert(std::get<Identity>(input).prologue);
-  for (const auto& invalid : {gradient_source::Selected{gradient_source::dense(-1, false)},
+  for (const auto& invalid : {gradient_source::Selected{gradient_source::dense(-1, false, gradient_source::dx_operands(7))},
                               gradient_source::Selected{gradient_source::identity({gradient_source::StageRead{{3, 0}, true}})},
-                              gradient_source::Selected{gradient_source::identity({gradient_source::Read{-1, 0}})}}) {
+                              gradient_source::Selected{gradient_source::identity({gradient_source::Read{-1, 0}})},
+                              gradient_source::Selected{gradient_source::dense(0, false, gradient_source::dx_operands(-1))},
+                              gradient_source::Selected{gradient_source::dense(0, false, gradient_source::dx_operands(7, 1))}}) {
     stage.gradient_inputs = invalid;
     bool rejected = false;
     try { plan_backward_inputs(stages, 2); }
     catch (const std::invalid_argument&) { rejected = true; }
     assert(rejected);
   }
+  auto multiple = gradient_source::dense(0, false, gradient_source::dx_operands(7));
+  multiple.inputs.push_back(gradient_source::Dense{1, false, gradient_source::dx_operands(8)});
+  stage.gradient_inputs = multiple;
+  bool rejected = false;
+  try { plan_backward_inputs(stages, 2); }
+  catch (const std::invalid_argument&) { rejected = true; }
+  assert(rejected);
 }
 
 '''

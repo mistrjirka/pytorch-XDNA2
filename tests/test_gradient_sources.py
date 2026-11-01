@@ -35,11 +35,15 @@ int main() {
   assert(other_submission.reader == 19 && other_submission.operand == 0);
   assert(std::holds_alternative<Outside>(other_submission.source));
   assert(std::holds_alternative<Outside>(localize(external, -1).source));
-  Selected selected = dense(19, true);
+  Selected selected = dense(19, true, dx_operands(41, 256));
   std::get<Window>(selected).inputs.push_back(Identity{StageRead{{27, 128}, true}});
   auto mapped = localize(selected, [](int stage) { return stage == 19 ? 1 : stage == 27 ? 2 : -1; });
   const auto& inputs = std::get<Window>(mapped).inputs;
   assert(std::get<Dense>(inputs[0]).stage == 1 && std::get<Dense>(inputs[0]).prologue);
+  const auto& operands = std::get<Dense>(inputs[0]).operands;
+  assert(operands.gradient.reader == 41 && operands.gradient.operand == 0);
+  assert(operands.input.reader == 41 && operands.input.operand == 1);
+  assert(operands.weight.reader == 41 && operands.weight.operand == 2 && operands.channel == 256);
   const auto& read = std::get<StageRead>(std::get<Identity>(inputs[1]).source);
   assert(read.rows.stage == 2 && read.rows.channel == 128 && read.producer_width);
   assert(std::get<Dense>(std::get<Window>(selected).inputs[0]).stage == 19);

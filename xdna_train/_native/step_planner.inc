@@ -815,7 +815,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         st.dz = b;
         st.skip = e;
         st.add = a;
-        auto inputs = gradient_source::dense(b, false);
+        auto inputs = gradient_source::dense(b, false, gradient_source::dx_operands(fu->second.first));
         inputs.inputs.push_back(gradient_source::Identity{gradient_source::StageRead{{e, 0}, false}});
         st.gradient_inputs = std::move(inputs);
         return true;
@@ -1152,7 +1152,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               st.conv = pg;
               st.c0 = gc0;
               st.dz = b;
-              st.gradient_inputs = gradient_source::dense(b, p.stages[size_t(b)].kind == Kind::Sum);
+              st.gradient_inputs = gradient_source::dense(
+                  b, p.stages[size_t(b)].kind == Kind::Sum, gradient_source::dx_operands(pg, gc0));
               local = {b};
               return true;
             }
@@ -1233,7 +1234,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               st.grad = Grad::FromDx;
               st.conv = cv;
               st.dz = dz_of(cv);
-              st.gradient_inputs = gradient_source::dense(st.dz, p.stages[size_t(st.dz)].kind == Kind::Sum);
+              st.gradient_inputs = gradient_source::dense(
+                  st.dz, p.stages[size_t(st.dz)].kind == Kind::Sum, gradient_source::dx_operands(cv));
               local.push_back(st.dz);
             } else {
               st.grad = Grad::FromOutside;
@@ -1435,7 +1437,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         st.kind = Kind::Dx;
         st.conv = i;
         st.dz = b;
-        st.gradient_inputs = gradient_source::dense(b, p.stages[size_t(b)].kind == Kind::Sum);
+        st.gradient_inputs = gradient_source::dense(b, p.stages[size_t(b)].kind == Kind::Sum, gradient_source::dx_operands(i));
         if (place(st, "bwd", grid_of(*T(n, 1)), {b}, low->needs) >= 0) why = "";
       }
     } else if (check == "optimizer") {

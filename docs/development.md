@@ -1013,6 +1013,15 @@ selected with its producer. Identity padding and consumer-versus-producer row
 widths preserve the current ABI. Synthetic coefficient readers and bare skip
 sums/dX stages declare inputs too, without assuming an activation-gradient root.
 
+Dense input records also retain their gradient/input/weight tensor reads and
+output channel slice. Normal dX metadata reads its dimensions from these
+operands. Weight preparation uses the declared weight and slice for both NPU
+packed views and host packing. It no longer reads the legacy stage's `conv`
+or `c0` fields. Mutation and synchronization remain at their original points.
+Submission localization changes producer-stage indices, not graph reads or
+channel offsets. Projection rejects invalid reads, unaligned slices and more
+than one dense matrix, which the current window weight controller cannot pack.
+
 `Grad` still controls prerequisite preparation, masks, stream controllers,
 placement and result publication. Those phases must migrate to complete
 operand/prerequisite recipes before the enum or separate controllers can

@@ -63,7 +63,14 @@ inline Finished localize(Finished term, int stage) {
 
 // Selected inputs are execution data. Original Sum leaves remain provenance:
 // matching can instead select a finished root or a prerequisite's result.
-struct Dense { int stage; bool prologue; };
+struct DxOperands {
+  Read gradient, input, weight;
+  int64_t channel;
+};
+inline DxOperands dx_operands(int convolution, int64_t channel = 0) {
+  return {{convolution, 0}, {convolution, 1}, {convolution, 2}, channel};
+}
+struct Dense { int stage; bool prologue; DxOperands operands; };
 struct StageRead { StageRows rows; bool producer_width; };
 struct Merged {};
 struct UpsampleSplit {};
@@ -80,7 +87,9 @@ using Selected = std::variant<Window, TransposedSplit>;
 inline Window identity(Identity source, bool prologue = false) {
   return {{source}, prologue};
 }
-inline Window dense(int stage, bool prologue) { return {{Dense{stage, prologue}}, false}; }
+inline Window dense(int stage, bool prologue, DxOperands operands) {
+  return {{Dense{stage, prologue, operands}}, false};
+}
 
 template <class Index>
 Selected localize(Selected selected, Index index) {

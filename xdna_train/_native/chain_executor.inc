@@ -2493,7 +2493,6 @@ struct Exec : ExecBase {
   std::vector<XdnaLazySegment> epi = per_stage<XdnaLazySegment>();
   std::vector<std::vector<std::shared_ptr<XdnaConvRows>>> tensor_rows = per_stage<std::vector<std::shared_ptr<XdnaConvRows>>>();
   std::vector<std::vector<size_t>> sk = per_stage<std::vector<size_t>>();
-  std::vector<bool> pro = per_stage<bool>(false);
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   std::vector<window_inputs::OutputBuffer> output_plans = per_stage<window_inputs::OutputBuffer>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> merged = per_stage<std::shared_ptr<Conv3x3wPacked>>(), up_rows = per_stage<std::shared_ptr<Conv3x3wPacked>>();  // up_rows: FromUp's split output
@@ -2531,9 +2530,6 @@ struct Exec : ExecBase {
       const auto rows = S[k].kind == BackwardStage::Bn ? g.gs * kSumGroupRows
                                                       : g.conv_groups(cw[k]) * R::kGroupOutRows;
       output_plans[k] = g.output_plan(rows, cw[k]);
-      if (const auto* recipe = std::get_if<backward_inputs::Window>(&S[k].input_plan.recipe))
-        for (const auto& input : *recipe)
-          if (const auto* dense = std::get_if<backward_inputs::Dense>(&input)) pro[k] = dense->prologue;
     }
     return true;
   }
@@ -2565,6 +2561,13 @@ struct Exec : ExecBase {
     if (!t) return std::nullopt;
     if (wide) t->off += static_cast<uint64_t>(b) * 128 * 2;
     return Rows{*t, wide ? r.row_stride : 128};
+  }
+  const at::Tensor& planned_tensor(gradient_source::Read read) const {
+    TORCH_CHECK(read.reader >= 0 && size_t(read.reader) < order.size() && read.operand >= 0,
+                "backward operand has an invalid graph read");
+    const auto* tensor = tensor_arg(*order[size_t(read.reader)], size_t(read.operand));
+    TORCH_CHECK(tensor, "backward operand has no tensor");
+    return *tensor;
   }
   // A stage's output block b.
   Rows out_block(const std::vector<std::shared_ptr<Conv3x3wPacked>>& out, size_t l, int64_t b) {
@@ -2836,7 +2839,10 @@ struct Exec : ExecBase {
     const size_t idn = idn_pro ? 0 : idn_all;
     std::vector<uint8_t> wpk;
     at::Tensor w;
-    const at::Tensor* dx_weight = dense ? &*tensor_arg(*order[S[k].conv], 2) : nullptr;
+    const auto* selected = S[k].input_plan.dense();
+    TORCH_CHECK(bool(dense) == bool(selected), "backward dense weights do not match the input layout");
+    const at::Tensor* dx_weight = selected ? &planned_tensor(selected->operands.weight) : nullptr;
+    const int64_t first_block = selected ? selected->operands.channel / 128 : 0;
     if (dense) adam_engine::note_dx_layout(*dx_weight, dense_prologue ? 10 : 9);
     // B: the dX weights of output block ob (dense chunks), the identity
     // centre taps (skip / outside gradient chunks), the epilogue object.
@@ -2857,17 +2863,17 @@ struct Exec : ExecBase {
       // Plan step 5: the optimizer engine's packed dX weights (D) when it
       // stepped this weight last and packed them in this stage's layout.
       auto bb = dense && ay == dx_weight->size(0) / 64
-                    ? npu_adam_b(*dx_weight, true, S[k].c0 / 128 + ob, b_bytes, dense_prologue ? 10 : 9)
+                    ? npu_adam_b(*dx_weight, true, first_block + ob, b_bytes, dense_prologue ? 10 : 9)
                     : nullptr;
       const bool taps_ready = bb != nullptr;
       TORCH_CHECK(taps_ready || !w_on_npu, "conv chain: the optimizer engine's D does not fit the stage");
       if (!bb) bb = acquire_packed(b_bytes);
       auto* b = static_cast<uint8_t*>(bb->ptr);
       if (dense) {
-        // A slice's gradient (c0): dX block c0 / 128 + ob of the conv's input channels.
+        // The selected channel slice chooses the dX block of the conv's input channels.
         if (!taps_ready)
           xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
-                                              int(cdx_r[k]), int(ay), int(S[k].c0 / 128 + ob));
+                                              int(cdx_r[k]), int(ay), int(first_block + ob));
         if (!dense_prologue) {
           if (!taps_ready) std::memcpy(b, wpk.data(), dense * kObj);
         } else {
@@ -3376,13 +3382,20 @@ struct Exec : ExecBase {
       if (t.size() != 4 || t[0] != x0[0] || t[2] != x0[2] || t[3] != x0[3]) return skip("not one grid");
       cw_r[k] = t[1];
       cw[k] = Grid::pad(cw_r[k]);
-      // dx_rows: the conv node may have run already (its dW; inputs cleared).
-      const bool dx = !S[k].dx_rows &&
-                      (S[k].kind == BackwardStage::Sum || S[k].kind == BackwardStage::Dx || S[k].kind == BackwardStage::Up ||
-                       (S[k].kind == BackwardStage::Epi && S[k].grad != BackwardStage::FromOutside &&
-                        S[k].grad != BackwardStage::FromEpi && S[k].grad != BackwardStage::FromSlice));
-      if (dx) cdy_r[k] = tensor_arg(*order[S[k].conv], 0)->size(1);
-      if (dx) cdx_r[k] = tensor_arg(*order[S[k].conv], 1)->size(1);
+      if (const auto* dense = S[k].input_plan.dense()) {
+        cdy_r[k] = planned_tensor(dense->operands.gradient).size(1);
+        cdx_r[k] = planned_tensor(dense->operands.input).size(1);
+      } else {
+        // Prerequisite controllers still use legacy conv fields. A dx_rows
+        // producer can have run already and released that node's inputs.
+        const bool prerequisite_dx = !S[k].dx_rows &&
+            (S[k].kind == BackwardStage::Up ||
+             (S[k].kind == BackwardStage::Epi &&
+              (S[k].grad == BackwardStage::FromDx2 || S[k].grad == BackwardStage::FromPool ||
+               S[k].grad == BackwardStage::FromUp || S[k].grad == BackwardStage::FromDxT)));
+        if (prerequisite_dx) cdy_r[k] = tensor_arg(*order[S[k].conv], 0)->size(1);
+        if (prerequisite_dx) cdx_r[k] = tensor_arg(*order[S[k].conv], 1)->size(1);
+      }
       cdy[k] = cdy_r[k] ? Grid::pad(cdy_r[k]) : 0;
     }
     g = Grid(x0[0], x0[2], x0[3]);
