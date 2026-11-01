@@ -833,9 +833,25 @@ Forward output buffers are declared by `OutputBuffer` recipes before allocation.
 A recipe records row geometry, the block footprint and its head/tail clear
 ranges. Convolution, add and max/index output allocation consumes those exact
 recipes, preserving existing allocation and flush order. Block-count, byte-size
-and write-span checks run without creating a buffer. The forward geometry path
-still transforms KxK boundary inputs, so this is not yet an effect-free whole-
-graph lowering pass. Auxiliary buffers and external input recipes remain work.
+and write-span checks run without creating a buffer. KxK boundary input geometry is now described separately from its host
+transform. Auxiliary buffers, external source lookup and complete whole-graph
+lowering remain work.
+
+### Convolution input-transform geometry
+
+`conv_input_geometry.h` selects the existing stem shift or square-kernel
+im2col boundary transform and describes its effective input/weight shapes using
+only metadata. Tap remapping and input preparation share its checked shift
+geometry. The forward geometry phase no longer packs rows, builds transformed
+weights or runs pending tensor writers. It plans output storage first, then
+`prepare_transforms` performs the existing data work in the same transform order.
+Prepared shapes must match their declared plan before source binding.
+
+This preserves the existing 64-channel stem transform limit and im2col fallback.
+The host boundary transforms remain coverage work, not a permanent CPU-placement
+choice. Source lookup, including lazy composite materialization, is still an
+effectful preparation phase. Do not mistake this geometry separation for active
+whole-step selection or a complete metadata-only source plan.
 
 ### Prepared row-value slots
 

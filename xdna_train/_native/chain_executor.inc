@@ -825,9 +825,8 @@ const std::vector<uint8_t>& identity_objects(int64_t c) {
 std::optional<std::pair<at::Tensor, at::Tensor>> stem_shift_operands(const at::Tensor& input, const at::Tensor& weight,
                                                                     int64_t s, int64_t p, const Grid& g) {
   const int64_t B = input.size(0), C = input.size(1), H = input.size(2), W = input.size(3), K = weight.size(2);
-  auto fdiv = [](int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
-  const int64_t dmin = fdiv(-p, s), dmax = fdiv(K - 1 - p, s), G = (dmax - dmin + 3) / 3;
-  const int64_t n = G * G * s * s * C;
+  const auto geometry = conv_input_geometry::stem_shift(K, s, p, C);
+  const int64_t dmin = geometry.first, G = geometry.groups, n = geometry.channels;
   if (n > 64 || weight.size(3) != K || g.B != B || !is_xdna(input)) return std::nullopt;
   ScopedMappedCpu phase("npu_chain.stem_pack");
   // The last step's rows (a pending dW holds its own reference): released
@@ -1003,8 +1002,8 @@ struct Exec : ExecBase {
 
   // An im2col conv (a KxK stem): a 1x1 conv of these host operands.
   std::vector<std::optional<std::pair<at::Tensor, at::Tensor>>> ic = per_stage<std::optional<std::pair<at::Tensor, at::Tensor>>>();
-  std::vector<bool> stem_shift = per_stage<bool>(false);  // ic: stem_shift_operands' rows (their pad ring is data)
-  const at::Tensor* x0 = nullptr;
+  std::vector<std::optional<conv_input_geometry::Plan>> transforms = per_stage<std::optional<conv_input_geometry::Plan>>();
+  std::optional<conv_input_geometry::Shape> x0;
   // cin / cout: the padded widths the streams and buffers use (Grid::pad);
   // cin_r / cout_r: the tensors' channels (weights, parameters, results).
   std::vector<int64_t> cin = per_stage<int64_t>(), cout = per_stage<int64_t>(), cin_r = per_stage<int64_t>(), cout_r = per_stage<int64_t>();
@@ -1051,6 +1050,7 @@ struct Exec : ExecBase {
   bool run() {
   if (!geometry()) return false;
   plan_buffers();
+  prepare_transforms();
   if (!buffers() || !sources()) return false;
   lower();
   if (!load_programs() || !run_prerequisites()) return false;
@@ -1067,6 +1067,19 @@ struct Exec : ExecBase {
     const auto& n = node(k);
     const auto& name = n.op.schema().name();
     return name == "aten::relu" || name == "aten::relu_" ? 0.f : float(n.inputs[1].toScalar().toDouble());
+  }
+  static conv_input_geometry::Shape shape(const at::Tensor& tensor) {
+    TORCH_CHECK(tensor.dim() == 4, "forward input geometry needs four dimensions");
+    return {tensor.size(0), tensor.size(1), tensor.size(2), tensor.size(3)};
+  }
+  conv_input_geometry::Shape input_shape(size_t k) {
+    return transforms[k] ? transforms[k]->input : shape(*tensor_arg(node(k), 0));
+  }
+  conv_input_geometry::Shape weight_shape(size_t k) {
+    return transforms[k] ? transforms[k]->weight : shape(*tensor_arg(node(k), 1));
+  }
+  bool shifted_input(size_t k) const {
+    return transforms[k] && std::holds_alternative<conv_input_geometry::StemShift>(transforms[k]->transform);
   }
   const at::Tensor* conv_x(size_t k) { return ic[k] ? &ic[k]->first : tensor_arg(node(k), 0); }
   const at::Tensor* conv_w(size_t k) { return ic[k] ? &ic[k]->second : tensor_arg(node(k), 1); }
@@ -1716,21 +1729,17 @@ struct Exec : ExecBase {
   }
 
   bool geometry() {
-    // An im2col conv (a KxK stem): a 1x1 conv of these host operands.
     for (size_t k = 0; k < n_st; ++k) {
       if (!S[k].im2col) continue;
       const auto& n = node(k);
       const auto st = n.inputs[3].toIntVector(), pd = n.inputs[4].toIntVector();
-      const std::vector<c10::SymInt> sv(st.begin(), st.end()), pv(pd.begin(), pd.end());
       const auto& x = *tensor_arg(n, 0);
-      const auto& w = *tensor_arg(n, 1);
-      const int64_t Ho = (x.size(2) + 2 * pd[0] - w.size(2)) / st[0] + 1, Wo = (x.size(3) + 2 * pd[1] - w.size(3)) / st[1] + 1;
-      if (st[0] == st[1] && pd[0] == pd[1]) ic[k] = stem_shift_operands(x, w, st[0], pd[0], Grid(x.size(0), Ho, Wo));
-      stem_shift[k] = ic[k].has_value();
-      if (!ic[k]) ic[k] = im2col_operands(x, w, sv, pv);
+      transforms[k] = conv_input_geometry::plan(shape(x), shape(*tensor_arg(n, 1)),
+                                               {st[0], st[1]}, {pd[0], pd[1]}, is_xdna(x));
     }
     for (size_t k = 0; k < n_st && !x0; ++k)
-      if (S[k].kind == ChainStage::Conv) x0 = conv_x(k);
+      if (S[k].kind == ChainStage::Conv) x0 = input_shape(k);
+    if (!x0) return skip("a forward chain without convolution geometry");
     // One grid for every stage (stride-1 convs, element-wise rest); per stage
     // its input and output channels (a conv's from its weight).
     // A stride-2 conv's grid is its output's (its input is read through a
@@ -1746,9 +1755,9 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       pool[k] = S[k].kind == ChainStage::Pool;
       tc[k] = S[k].kind == ChainStage::Conv && S[k].tconv;
-      k4[k] = S[k].kind == ChainStage::Conv && !ic[k] && !tc[k] && conv_w(k)->size(2) == 4;
-      s2[k] = S[k].kind == ChainStage::Conv && !ic[k] && !tc[k] && ints_are(node(k).inputs[3], 2);
-      k1[k] = S[k].kind == ChainStage::Conv && conv_w(k)->size(2) == 1;
+      k4[k] = S[k].kind == ChainStage::Conv && !transforms[k] && !tc[k] && weight_shape(k)[2] == 4;
+      s2[k] = S[k].kind == ChainStage::Conv && !transforms[k] && !tc[k] && ints_are(node(k).inputs[3], 2);
+      k1[k] = S[k].kind == ChainStage::Conv && weight_shape(k)[2] == 1;
     }
     // A pool's window; mx: it runs as the max mode (conv3x3w --max, as the
     // planner's pool_reason chose), else as the 2x2 pool run.
@@ -1763,15 +1772,18 @@ struct Exec : ExecBase {
     while (k0 < n_st && S[k0].kind != ChainStage::Conv) ++k0;
     f0 = k0 < n_st && s2[k0] ? 2 : 1;
     up0 = k0 < n_st && tc[k0];
-    gh = x0 ? (up0 ? 2 * x0->size(2) : x0->size(2) / f0) : 0, gw = x0 ? (up0 ? 2 * x0->size(3) : x0->size(3) / f0) : 0;
+    gh = up0 ? 2 * (*x0)[2] : (*x0)[2] / f0;
+    gw = up0 ? 2 * (*x0)[3] : (*x0)[3] / f0;
     for (size_t k = 0; k < n_st; ++k) {
-      const auto* t = S[k].kind == ChainStage::Conv ? conv_x(k) : tensor_arg(node(k), 0);
+      const auto* t = tensor_arg(node(k), 0);
+      if (!t || t->dim() != 4) return skip("not one grid");
+      const auto dims = S[k].kind == ChainStage::Conv ? input_shape(k) : shape(*t);
       const int64_t f = s2[k] || (pool[k] && psh[k].s == 2) ? 2 : 1;
-      if (!t || t->dim() != 4 || t->size(0) != x0->size(0) ||
-          (tc[k] ? 2 * t->size(2) != gh || 2 * t->size(3) != gw : t->size(2) != gh * f || t->size(3) != gw * f)) {
+      if (dims[0] != (*x0)[0] ||
+          (tc[k] ? 2 * dims[2] != gh || 2 * dims[3] != gw : dims[2] != gh * f || dims[3] != gw * f)) {
         return skip("not one grid");
       }
-      cin_r[k] = t->size(1);
+      cin_r[k] = dims[1];
       // A transposed conv's weight is (cin, cout, 4, 4).
       cout_r[k] = S[k].kind == ChainStage::Conv ? tensor_arg(node(k), 1)->size(tc[k] ? 1 : 0) : cin_r[k];
       cin[k] = Grid::pad(cin_r[k]);
@@ -1780,7 +1792,7 @@ struct Exec : ExecBase {
         bias[k] = &node(k).inputs[2].toTensor();
       }
     }
-    g = Grid(x0->size(0), gh, gw);
+    g = Grid((*x0)[0], gh, gw);
     if (g.groups > R::kMaxGroups) return skip("grid too large");
 
     // Readers inside the chain, and for each BatchNorm the one conv / add
@@ -1806,6 +1818,26 @@ struct Exec : ExecBase {
       if (n > 1) return skip("a BatchNorm with several consumers");
     }
     return true;
+  }
+
+  void prepare_transforms() {
+    for (size_t k = 0; k < n_st; ++k) {
+      if (!transforms[k]) continue;
+      const auto& plan = *transforms[k];
+      const auto& x = *tensor_arg(node(k), 0);
+      const auto& w = *tensor_arg(node(k), 1);
+      if (shifted_input(k)) {
+        ic[k] = stem_shift_operands(x, w, plan.stride[0], plan.padding[0],
+                                    Grid(plan.input[0], plan.input[2], plan.input[3]));
+        TORCH_CHECK(ic[k], "stem input preparation disagrees with its geometry plan");
+      } else {
+        const std::vector<c10::SymInt> stride(plan.stride.begin(), plan.stride.end());
+        const std::vector<c10::SymInt> padding(plan.padding.begin(), plan.padding.end());
+        ic[k] = im2col_operands(x, w, stride, padding);
+      }
+      TORCH_CHECK(shape(ic[k]->first) == plan.input && shape(ic[k]->second) == plan.weight,
+                  "prepared convolution operands disagree with their geometry plan");
+    }
   }
 
   void plan_buffers() {
@@ -1871,7 +1903,7 @@ struct Exec : ExecBase {
         if (!s) return skip("an outside input the stages cannot read");
         src[k][size_t(i)] = std::move(*s);
       }
-      if (stem_shift[k]) src[k][0].raw = true;
+      if (shifted_input(k)) src[k][0].raw = true;
       // A sum stream reads block b of each source with the block's row stride.
       if (S[k].kind == ChainStage::Add && Grid::blocks(cin[k]) > 1)
         for (const auto& sr : src[k])

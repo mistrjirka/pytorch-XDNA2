@@ -59,6 +59,7 @@
 #include "program_partition.h"
 #include "program_stream.h"
 #include "window_inputs.h"
+#include "conv_input_geometry.h"
 #include "gradient_sources.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
@@ -1301,8 +1302,8 @@ std::shared_ptr<XdnaStemRows> stem_rows_of(const at::Tensor& t, int64_t k, int64
 // gx, a, b) at c = 0, ty, tx, ky, kx) for every pair inside the kernel.
 template <typename F>
 void stem_shift_taps(int64_t K, int64_t s, int64_t p, int64_t C, F&& f) {
-  auto fdiv = [](int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
-  const int64_t dmin = fdiv(-p, s), G = (fdiv(K - 1 - p, s) - dmin + 3) / 3;
+  const auto geometry = conv_input_geometry::stem_shift(K, s, p, C);
+  const int64_t dmin = geometry.first, G = geometry.groups;
   for (int64_t gy = 0; gy < G; ++gy)
     for (int64_t gx = 0; gx < G; ++gx)
       for (int64_t a = 0; a < s; ++a)
