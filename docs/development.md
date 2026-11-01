@@ -1230,6 +1230,23 @@ allocation points. Parameter objects, masks, statistics and external row
 strides still need complete recipes. This is auxiliary row storage planning,
 not a complete effect-free stream schedule or active program selection.
 
+### Declared forward prerequisite rows
+
+Forward metadata now describes transposed phase-output extents, stride-2 split
+storage and fallback phase storage/read geometry. The original shape rule
+selects split versus phase in this declaration. Effectful source preparation
+validates that selected input, rather than reselecting the storage layout.
+Half/full prerequisite grids are available with primary metadata.
+
+Runtime allocation consumes those extents at the old points. Shared-input
+phase reuse, per-phase/per-block order and tail-clear/flush ordering stay
+unchanged. No producer is materialized to obtain these declarations.
+
+Cat/upsample composite parts still need logical-value propagation before their
+merge outputs can be declared. Source strides, masks/statistics and parameter
+objects are not all metadata-only yet. Complete transformed dW operands and B4
+state/hazard ownership also remain prerequisites for active whole-step selection.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

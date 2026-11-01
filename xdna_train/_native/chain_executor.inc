@@ -1005,6 +1005,16 @@ struct Exec : ExecBase {
     size_t b, stream;
   };
 
+  struct TransposedRows { size_t block_bytes, total_bytes; };
+  struct SplitRows { size_t bytes; };
+  struct PhaseRows {
+    Grid source;
+    int64_t read_rows;
+    size_t bytes, written;
+  };
+  using AuxiliaryRows = std::variant<std::monostate, TransposedRows, SplitRows, PhaseRows>;
+  std::vector<AuxiliaryRows> auxiliary = per_stage<AuxiliaryRows>();
+
   // An im2col conv (a KxK stem): a 1x1 conv of these host operands.
   std::vector<std::optional<std::pair<at::Tensor, at::Tensor>>> ic = per_stage<std::optional<std::pair<at::Tensor, at::Tensor>>>();
   std::vector<std::optional<conv_input_geometry::Plan>> transforms = per_stage<std::optional<conv_input_geometry::Plan>>();
@@ -1055,9 +1065,36 @@ struct Exec : ExecBase {
   Exec(const ForwardChain& chain, const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime)
     : ExecBase(o, runtime, chain.stages.size(), "chain"), c(chain) {}
 
+  static size_t row_bytes(int64_t rows, int64_t channels) {
+    const auto bytes = window_inputs::rows_bytes(rows, channels);
+    TORCH_CHECK(bytes, "forward auxiliary rows have an invalid extent");
+    return *bytes;
+  }
+  void declare_auxiliary() {
+    for (size_t k = 0; k < n_st; ++k) {
+      if (tc[k]) {
+        const int64_t rows = gup.conv_groups(cout[k]) * R::kGroupOutRows, cb = Grid::bw(cout[k]);
+        auxiliary[k] = TransposedRows{row_bytes(rows, cb), row_bytes(rows * Grid::blocks(cout[k]), cb)};
+      } else if ((s2[k] || (pool[k] && mx[k] && psh[k].s == 2)) &&
+                 (g.B * g.H * g.W * Grid::bw(cin[k])) % 256 == 0) {
+        auxiliary[k] = SplitRows{row_bytes(g.read_rows, 4 * cin[k])};
+      } else if (s2[k]) {
+        const auto& x = *tensor_arg(node(k), 0);
+        const Grid gin(x.size(0), x.size(2), x.size(3));
+        const auto pp = phase_plan(x.size(0), x.size(2), gin.wp);
+        const size_t written = row_bytes(pp.units * 64, 4 * cin[k]);
+        auxiliary[k] = PhaseRows{gin, pp.read_rows, std::max(written, row_bytes(g.read_rows, 4 * cin[k])), written};
+      }
+    }
+  }
+
   bool prepare_metadata() {
     if (!geometry()) return false;
+    ghalf = Grid(g.B, g.H / 2, g.W / 2);
+    gup = Grid(g.B, g.H / 2, g.W / 2);
+    gfull = Grid(g.B, 2 * g.H, 2 * g.W);
     declare_outputs();
+    declare_auxiliary();
     return plan_inputs();
   }
 
@@ -1370,7 +1407,8 @@ struct Exec : ExecBase {
     const auto w = cpu_alias(weight).contiguous();
     const int64_t n = cin[k] / 64, nob = Grid::blocks(cout[k]), nb = bias[k] ? 1 : 0;
     const auto& taps = kStride2Taps[3];
-    tcr[k].out_block = static_cast<size_t>(gup.conv_groups(cout[k]) * R::kGroupOutRows * Grid::bw(cout[k]) * 2);
+    const auto& plan = std::get<TransposedRows>(auxiliary[k]);
+    tcr[k].out_block = plan.block_bytes;
     tcr[k].b.resize(size_t(nob));
     std::vector<uint8_t> bpk;
     if (bias[k]) {  // bias[o] at input channel 0, centre tap (object 4 of its 9)
@@ -1411,7 +1449,7 @@ struct Exec : ExecBase {
         tcr[k].b[size_t(ob)][size_t(ph)] = std::move(bb);
       }
       // Rows from offset 0 (row r = input grid pixel r + wp + 1): only the merge reads them.
-      tcr[k].out[size_t(ph)] = acquire_npu_out(tcr[k].out_block * size_t(nob));
+      tcr[k].out[size_t(ph)] = acquire_npu_out(plan.total_bytes);
     }
   }
 
@@ -1959,11 +1997,9 @@ struct Exec : ExecBase {
 
   bool sources() {
     phase.emplace("npu_chain.fwd_inputs");
-    ghalf = Grid(g.B, g.H / 2, g.W / 2);
     for (size_t k = 0; k < n_st; ++k)
       if (!(this->*S[k].handler->prepare_inputs)(k)) return false;
 
-    gup = Grid(g.B, g.H / 2, g.W / 2);
     for (size_t k = 0; k < n_st; ++k) {
       if (!tc[k]) continue;
       tcr[k].x = outside_source(*tensor_arg(node(k), 0), gup, cin[k], host, keep);
@@ -1977,7 +2013,6 @@ struct Exec : ExecBase {
     // sizes do not fit (its DMA moves MERGE_OBJ = 256-element pieces).
     // split_of[k]: the stage whose split rows k reads (two stride-2 convs of
     // one input share them: resnet's downsample), split_src its input.
-    gfull = Grid(g.B, 2 * g.H, 2 * g.W);
     // A stride-2 max pool reads the split's rows too (one split per input);
     // a stride-1 one its input's rows (mx_src).
     for (size_t k = 0; k < n_st; ++k) {
@@ -1987,7 +2022,7 @@ struct Exec : ExecBase {
       mx_src[k] = std::move(o);
     }
     for (size_t k = 0; k < n_st; ++k) {
-      if (!(s2[k] || (pool[k] && mx[k] && psh[k].s == 2)) || (g.B * g.H * g.W * Grid::bw(cin[k])) % 256) continue;
+      if (!std::holds_alternative<SplitRows>(auxiliary[k])) continue;
       const auto& x = *tensor_arg(node(k), 0);
       for (size_t j = 0; j < k && split_of[k] < 0; ++j)
         if (split_of[j] == int(j) && tensor_arg(node(j), 0)->is_same(x)) split_of[k] = int(j);
@@ -2095,7 +2130,7 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       if (split_of[k] >= 0) {  // the split's rows (from padded half-grid row 0)
         const size_t j = size_t(split_of[k]);
-        phased[k] = j == k ? acquire_npu_out(static_cast<size_t>(g.read_rows * 4 * cin[k] * 2)) : phased[j];
+        phased[k] = j == k ? acquire_npu_out(std::get<SplitRows>(auxiliary[k]).bytes) : phased[j];
         continue;
       }
       if (!s2[k]) continue;
@@ -2108,13 +2143,11 @@ struct Exec : ExecBase {
         }
       }
       if (shared) continue;
-      const Grid gin(x.size(0), x.size(2), x.size(3));
-      const auto pp = phase_plan(x.size(0), x.size(2), gin.wp);
-      auto o = outside_source(x, gin, cin[k], host, keep, pp.read_rows);
+      const auto& plan = std::get<PhaseRows>(auxiliary[k]);
+      const auto& gin = plan.source;
+      auto o = outside_source(x, gin, cin[k], host, keep, plan.read_rows);
       if (!o || o->at.size() != size_t(Grid::blocks(cin[k]))) return skip("a stride-2 input the phase run cannot read");
-      const int64_t c4 = 4 * cin[k];
-      const size_t written = static_cast<size_t>(pp.units * 64 * c4 * 2);
-      const size_t bytes = std::max(written, static_cast<size_t>(g.read_rows * c4 * 2));
+      const size_t written = plan.written, bytes = plan.bytes;
       auto po = acquire_npu_out(bytes);
       if (bytes > written) {
         std::memset(static_cast<uint8_t*>(po->ptr) + written, 0, bytes - written);
