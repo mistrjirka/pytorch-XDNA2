@@ -1621,6 +1621,26 @@ claim/run/wait, then retire global claim-all and separate optimizer authority.
 Host-output jobs and state-output jobs have different registries today. This
 increment does not change claims or infer missing work from an absent job.
 
+### Planned current-graph batch claims
+
+Each optimizer step declares per-engine batches of preceding producer nodes,
+including an explicit empty list. Replay binds these to the current invocation's
+sequence IDs. The request distinguishes available producers, later producers
+in this graph and external/unplanned work. Source sequence zero is valid.
+
+The pending host-output dW registry snapshots origin metadata at registration,
+so later operand cleanup cannot race classification. Planned optimizer consumers
+leave later current-graph jobs queued. Their own gradient readers still include
+their job and preserve existing claim/run/wait behavior, including running jobs.
+A planned node without a declared batch does not claim unrelated host dWs.
+`lazy_graph_planned_dw_claims` counts real successful declared claims.
+
+TODO(B4/C1): replace external/unplanned admission with explicit input-job
+prerequisites, including transformed/copy gradients. That compatibility work
+still admits foreign jobs, while direct per-op readers keep the old batch path.
+State-output jobs still follow selected gradient allocation/epoch dependencies.
+This is not complete job/optimizer authority or active program selection.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

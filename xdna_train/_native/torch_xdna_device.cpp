@@ -70,6 +70,7 @@
 #include "value_views.h"
 #include "row_declarations.h"
 #include "scheduled_values.h"
+#include "deferred_batches.h"
 #include "adam_layout.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
@@ -746,6 +747,8 @@ std::atomic<uint64_t> g_planned_dw_operand_uses{0};
 std::atomic<uint64_t> g_planned_optimizer_state_requests{0};
 std::optional<uint64_t> planned_deferred_producer(const char* engine);
 std::atomic<uint64_t> g_planned_dw_job_origins{0};
+const deferred_batches::Demand* planned_optimizer_batch(const char* engine);
+std::atomic<uint64_t> g_planned_dw_claims{0};
 
 // Recorded nodes that touch one storage, guarded by lazy_graph_mutex().
 // Readers run before the next write to it; writers (pending, in record order)
@@ -4877,6 +4880,7 @@ struct PendingDw {
   Conv3x3wDwPlan plan;
   std::shared_ptr<Conv3x3wDwJob> dw;
   uint16_t* gw = nullptr;  // the gradient's host bytes [cout][cin][3][3]
+  std::optional<uint64_t> producer;  // immutable even when completed operands clear
 };
 struct PendingDws {
   std::mutex m;
@@ -4887,6 +4891,7 @@ PendingDws& pending_dws() {
   return *p;
 }
 void register_pending_dw(PendingDw e) {
+  e.producer = e.dw->producer;
   auto& p = pending_dws();
   std::lock_guard<std::mutex> lock(p.m);
   std::erase_if(p.v, [](const PendingDw& x) { return x.job.expired(); });
@@ -4904,9 +4909,10 @@ struct DwBatch {
   std::shared_ptr<Conv3x3wPacked> c;
 };
 
-// Claims every registered dW of runtime rt still pending; `own` (the
-// caller's running job's dW) joins unclaimed.
-DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
+// Planned consumers claim their declared current-invocation work. Direct
+// readers keep the old all-pending behavior and always include their own job.
+DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own,
+                          const deferred_batches::Demand* demand = nullptr) {
   DwBatch b;
   auto& p = pending_dws();
   std::lock_guard<std::mutex> lock(p.m);
@@ -4918,11 +4924,20 @@ DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
       return true;
     }
     if (e.rt != rt) return false;
+    const auto disposition = demand ? demand->classify(e.producer) : deferred_batches::Disposition::External;
+    if (disposition == deferred_batches::Disposition::Later) {
+      std::lock_guard<std::mutex> job_lock(job->m);
+      return job->state == DeferredHostJob::State::Done || job->state == DeferredHostJob::State::Dropped;
+    }
+    // TODO(B4/C1): replace foreign/unplanned compatibility admission with
+    // explicit external gradient prerequisites, including transformed copies.
     if (!job->claim()) {
       // Running: its own run_dw_batch (its claimer) still needs the entry.
       std::lock_guard<std::mutex> job_lock(job->m);
       return job->state != DeferredHostJob::State::Running;
     }
+    if (disposition == deferred_batches::Disposition::Planned)
+      g_planned_dw_claims.fetch_add(1, std::memory_order_relaxed);
     b.items.push_back({std::move(job), e});
     return true;
   });
@@ -5456,7 +5471,9 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       std::lock_guard<std::mutex> lock(dwrt->mutex);
       dwrt->load_kernel();
     }
-    if (dwrt->program == slot->program) host_dws = claim_pending_dws(dwrt.get(), nullptr);
+    const auto* demand = planned_optimizer_batch("dw");
+    if (dwrt->program == slot->program && (!selected || demand))
+      host_dws = claim_pending_dws(dwrt.get(), nullptr, demand);
   }
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> runs;
   std::exception_ptr failure;
@@ -9932,6 +9949,7 @@ struct DeferredNode {
   std::optional<std::vector<adam_layout::ParameterRequest>> optimizer_parameters;
   std::optional<dw_operand_geometry::Choices> transformed_dw;
   std::optional<std::string> deferred_engine;
+  std::map<std::string, deferred_batches::Demand> batch_demands;
   // Output (out=) arguments, held weakly: their storage owns this node
   // (pending writer), so a strong reference would be a cycle, and a write
   // into a storage nobody holds need not run.  The view is rebuilt when it
@@ -9967,6 +9985,12 @@ std::optional<uint64_t> planned_deferred_producer(const char* engine) {
   if (!g_lazy_running || !g_lazy_running->deferred_engine || *g_lazy_running->deferred_engine != engine)
     return std::nullopt;
   return g_lazy_running->seq;
+}
+
+const deferred_batches::Demand* planned_optimizer_batch(const char* engine) {
+  if (!g_lazy_running) return nullptr;
+  const auto demand = g_lazy_running->batch_demands.find(engine);
+  return demand == g_lazy_running->batch_demands.end() ? nullptr : &demand->second;
 }
 
 const std::vector<adam_layout::ParameterRequest>* planned_optimizer_parameters() {
@@ -10485,6 +10509,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     node->optimizer_parameters.reset();
     node->transformed_dw.reset();
     node->deferred_engine.reset();
+    node->batch_demands.clear();
   }
   g_lg_flushes.fetch_add(1, std::memory_order_relaxed);
   // The step plan's submissions, each run at its start node (its first
@@ -10568,7 +10593,17 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     if (has_plan) {
       timeline = plan.timeline;
       for (const auto& producer : plan.deferred_producers) order[size_t(producer.node)]->deferred_engine = producer.engine;
-      for (const auto& step : plan.optimizer_steps) order[size_t(step.node)]->optimizer_parameters = step.parameters;
+      for (const auto& step : plan.optimizer_steps) {
+        auto& node = *order[size_t(step.node)];
+        node.optimizer_parameters = step.parameters;
+        for (const auto& [engine, producers] : step.batches) {
+          std::vector<uint64_t> scope, available;
+          for (const auto& producer : plan.deferred_producers)
+            if (producer.engine == engine) scope.push_back(order[size_t(producer.node)]->seq);
+          for (int producer : producers) available.push_back(order[size_t(producer)]->seq);
+          node.batch_demands.emplace(engine, deferred_batches::Demand(std::move(scope), std::move(available)));
+        }
+      }
       for (const auto& dw : plan.transformed_dws) order[size_t(dw.node)]->transformed_dw = dw.operands;
     }
     for (const auto& sub : plan.subs) {
@@ -12342,6 +12377,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
     out["lazy_graph_optimizer_state_requests"] = pybind11::int_(g_planned_optimizer_state_requests.load());
     out["lazy_graph_dw_job_origins"] = pybind11::int_(g_planned_dw_job_origins.load());
+    out["lazy_graph_planned_dw_claims"] = pybind11::int_(g_planned_dw_claims.load());
     out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());
     out["lazy_graph_saved_source_bindings"] = pybind11::int_(g_saved_source_bindings.load());
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());

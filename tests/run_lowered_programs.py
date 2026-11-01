@@ -33,6 +33,7 @@ for name in names:
     saved_before = before["lazy_graph_saved_source_bindings"]
     state_before = before["lazy_graph_optimizer_state_requests"]
     origins_before = before["lazy_graph_dw_job_origins"]
+    claims_before = before["lazy_graph_planned_dw_claims"]
     for step in range(4):
         C.record_submissions(step >= 2)
         C.record_program_streams(step >= 2)
@@ -72,9 +73,11 @@ for name in names:
     saved_bindings = after["lazy_graph_saved_source_bindings"] - saved_before
     state_requests = after["lazy_graph_optimizer_state_requests"] - state_before
     origins = after["lazy_graph_dw_job_origins"] - origins_before
+    claims = after["lazy_graph_planned_dw_claims"] - claims_before
     if name == "resnet18":
         assert state_requests > 0, "planned optimizer state requests were not consumed"
         assert origins > 0, "actual dW jobs did not retain planned producer identities"
+        assert claims > 0, "optimizer did not claim declared dW producers"
     if name == "unet":
         assert merge_plans > 0, "graph-global merge output plans were not consumed"
         assert saved_bindings > 0, "bounded saved-source bindings were not validated"
@@ -86,5 +89,5 @@ for name in names:
     output.write_text(json.dumps(results, indent=0))
     print(name, "losses", losses, "lowered streams", [sum(len(s["streams"]) for s in step) for step in lowered],
           "ready boundary snapshots", boundary_snapshots, "planned dW operands", dw_uses, "global merge plans", merge_plans,
-          "saved source bindings", saved_bindings, "optimizer state requests", state_requests, "planned dW origins", origins, flush=True)
+          "saved source bindings", saved_bindings, "optimizer state requests", state_requests, "planned dW origins", origins, "planned dW claims", claims, flush=True)
 print("LOWERED WHOLE-STEP PROGRAM PROPOSALS OK", flush=True)

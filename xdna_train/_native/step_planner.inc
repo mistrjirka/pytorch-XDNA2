@@ -259,6 +259,7 @@ struct BatchStart {
 struct OptimizerStep {
   int node;
   std::vector<adam_layout::ParameterRequest> parameters;
+  std::map<std::string, std::vector<int>> batches;
 };
 struct TransformedDw {
   int node;
@@ -1559,6 +1560,20 @@ Plan plan_step(const Graph& g) {
     Plan p = plan_pass(g, banned, dataflow);
     if (p.dropped.empty()) {
       p.deferred_producers = plan_deferred_producers(g);
+      for (auto& step : p.optimizer_steps) {
+        const auto* lowering = catalogue().find(g[size_t(step.node)].op);
+        const bool active = std::any_of(p.subs.begin(), p.subs.end(), [&](const auto& sub) {
+          return !sub.stages.empty() && sub.start == step.node && sub.executor == lowering->executor;
+        });
+        if (!active) continue;
+        const auto consumed = catalogue().consumed_batches.find(lowering->executor);
+        if (consumed == catalogue().consumed_batches.end()) continue;
+        for (const auto& engine : consumed->second) {
+          auto& producers = step.batches[engine];
+          for (const auto& producer : p.deferred_producers)
+            if (producer.engine == engine && producer.node < step.node) producers.push_back(producer.node);
+        }
+      }
       p.batch_starts = plan_batch_starts(p.deferred_producers, p.subs);
       std::vector<size_t> before;
       for (const auto& sub : p.subs)
@@ -1852,6 +1867,13 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     }
     action["parameters"] = parameters;
     action["initial_states"] = initial_states;
+    py::dict batches;
+    for (const auto& [engine, producers] : step.batches) {
+      py::list nodes;
+      for (int node : producers) nodes.append(g[size_t(node)].seq);
+      batches[engine.c_str()] = nodes;
+    }
+    action["batches"] = batches;
     optimizers.append(action);
   }
   for (const auto& start : p.batch_starts) {

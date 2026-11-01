@@ -14,6 +14,7 @@ class ScheduledValuesTest(unittest.TestCase):
             self.skipTest("C++ compiler unavailable")
         source = r'''
 #include "scheduled_values.h"
+#include "deferred_batches.h"
 #include <cassert>
 #include <memory>
 #include <utility>
@@ -24,6 +25,17 @@ struct Resource {
 };
 struct Value { std::shared_ptr<Resource> owner; };
 int main() {
+  {
+    using namespace deferred_batches;
+    const Demand demand({4,0,2,0}, {2,0});
+    assert(demand.classify(0) == Disposition::Planned && demand.classify(2) == Disposition::Planned);
+    assert(demand.classify(4) == Disposition::Later);
+    assert(demand.classify(99) == Disposition::External && demand.classify(std::nullopt) == Disposition::External);
+    assert(Demand({},{}).classify(0) == Disposition::External);
+    bool rejected = false;
+    try { Demand({0},{1}); } catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+  }
   using Key = std::pair<size_t,size_t>;
   scheduled_values::Store<Key, Value> values;
   int destroyed = 0;

@@ -110,6 +110,8 @@ backward_nodes = [n for n in without_optimizer if n["op"] == "aten::convolution_
 expected_batch = [{"after": backward_nodes[-1]["seq"], "engine": "dw"}]
 check("deferred producer declarations need no runtime jobs", plan["deferred_producers"] ==
       [{"node": n["seq"], "engine": "dw"} for n in backward_nodes])
+check("optimizer demand names preceding dW producers", plan["optimizer_steps"][0]["batches"] ==
+      {"dw": [n["seq"] for n in backward_nodes]})
 check("backward-only flush: one final producer barrier",
       _C.plan_step_graph(without_optimizer)["batch_starts"] == expected_batch, str(expected_batch))
 backward_timeline = _C.plan_step_graph(without_optimizer)["timeline"]
@@ -130,6 +132,8 @@ check("earlier optimizer does not consume a later backward batch", trailing_plan
       [{"after": trailing_producer["seq"], "engine": "dw"}], str(trailing_plan["batch_starts"]))
 check("later backward batch follows its node in the timeline", trailing_plan["timeline"][-1] ==
       {"kind": "batch", "node": trailing_producer["seq"], "engine": "dw"})
+check("optimizer demand excludes a future producer", trailing_producer["seq"] not in
+      trailing_plan["optimizer_steps"][0]["batches"]["dw"])
 from xdna_train import planner_catalogue
 original_catalogue = planner_catalogue.catalogue()
 try:
@@ -420,7 +424,7 @@ check("optimizer plan: initial storage exists before runtime state", len(initial
 changed = copy.deepcopy(optimizer)
 changed["args"][1][0]["o"] = 1
 selection = _C.plan_step_graph([changed])["optimizer_steps"]
-check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "parameters": [], "initial_states": []}], str(selection))
+check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "parameters": [], "initial_states": [], "batches": {}}], str(selection))
 changed = copy.deepcopy(optimizer)
 changed["args"][11] = True
 check("optimizer plan: unsupported semantics stay on compatibility path",
