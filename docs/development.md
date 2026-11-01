@@ -1666,6 +1666,23 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Saved optimizer gradient ownership
+
+A deferred G read retains its actual state buffer and immutable channel counts.
+It does not retain a raw parameter-map entry. A saved gradient can outlive its
+parameter, and creating another optimizer state collects dead map entries.
+The read still waits for its original dW job before synchronizing and unpacking
+that buffer. It does not keep the parameter or its F/D/packing buffers alive.
+P/M/V reads use the same scalar geometry traversal, without a dummy Param copy.
+
+The CPU lifetime test compiles the actual callback, unpacker and coordinate
+traversal with address/undefined sanitizers. It checks entry deletion, buffer
+replacement, asymmetric shapes, unused-buffer release, dropped reads and sync
+failure. The registered deferred-batch-scope hardware test keeps an unread G,
+collects its parameter, creates another planned optimizer state, then requires
+one deferred dW and an exact gradient against an identical earlier backward.
+This ownership repair does not replace B4 mutation/version or optimizer policy.
+
 ### Scoped after-node launch
 
 Known prerequisites now retain each base job's ID and optional producer together.

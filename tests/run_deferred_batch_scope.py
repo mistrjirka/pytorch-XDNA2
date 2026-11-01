@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """An optimizer consumes its cross-flush gradients, not another model's jobs."""
+import gc
 import os
+import weakref
 
 # Keep both deferred jobs pending so the claim contract is observable.
 os.environ["XDNA_ASYNC_DW"] = "0"
 os.environ.setdefault("XDNA_LAZY_GRAPH", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
+os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
 
 import torch
 import xdna_train
@@ -15,6 +18,10 @@ from xdna_train.device import _C
 
 def dw_count(records):
     return sum(stream["key"].startswith("dw:") for sub in records for stream in sub["streams"])
+
+
+def dw_runs():
+    return xdna_train.mapped_cpu_stats().get("npu_conv3x3w.dw.run", {}).get("calls", 0)
 
 
 def model():
@@ -75,4 +82,34 @@ for name, net, optimizer, initial in (("A", a, opt_a, initial_a), ("B", b, opt_b
     check_update(net, optimizer, initial)
     print(name, "one required dW, first P/M/V match CPU fused Adam", flush=True)
 assert counts == [1, 1]
+# A saved gradient must survive collection of the parameter's map entry.
+# Two identical backwards provide an exact reference without a CPU conv oracle.
+opt_a.zero_grad(set_to_none=True)
+reference_loss = backward(a, x)
+xdna_train.synchronize()
+reference_gradient = a.weight.grad.detach().cpu().clone()
+opt_a.zero_grad(set_to_none=True)
+runs_before = dw_runs()
+saved_loss = backward(a, x)
+xdna_train.synchronize()
+assert dw_runs() == runs_before, "saved gradient ran early"
+saved_gradient = a.weight.grad.detach()
+parameter = weakref.ref(a.weight)
+del a, opt_a, loss_a, reference_loss, saved_loss
+gc.collect()
+assert parameter() is None, "fixture retained the parameter"
+
+# A new optimizer state collects dead map entries before the saved read.
+c = model()
+opt_c = torch.optim.Adam(c.parameters(), lr=1e-3)
+loss_c = backward(c, x)
+before = _C.allocator_stats()["lazy_graph_optimizer_state_requests"]
+opt_c.step()
+xdna_train.synchronize()
+assert _C.allocator_stats()["lazy_graph_optimizer_state_requests"] - before == 1, "new state was not planned"
+runs_before = dw_runs()
+got = saved_gradient.cpu()
+assert torch.equal(got, reference_gradient), "saved gradient changed after parameter collection"
+assert dw_runs() - runs_before == 1, "saved state dW was not deferred"
+print("Saved gradient exact after parameter/state-entry collection", flush=True)
 print("DEFERRED BATCH SCOPE OK", flush=True)

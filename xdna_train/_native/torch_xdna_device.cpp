@@ -5175,8 +5175,8 @@ std::shared_ptr<Conv3x3wPacked> own_buffer(size_t bytes) {
 // State element offsets (uint16 units) of value (co, ci, t): chunk ((ob nch
 // + ch) 9 + t) 8 + 2 rowc + half, inside [cib][cob][a][e].
 template <class F>
-void for_each_value(const Param& q, F f) {
-  const int64_t nch = q.cin / 64, real = q.cout / 128 * nch * 72;
+void for_each_value(int64_t cin, int64_t cout, F f) {
+  const int64_t nch = cin / 64, real = cout / 128 * nch * 72;
 #pragma omp parallel for schedule(static)
   for (int64_t c = 0; c < real; ++c) {
     const int64_t half = c % 2, rowc = c / 2 % 4, t = c / 8 % 9, pair = c / 72;
@@ -5184,7 +5184,7 @@ void for_each_value(const Param& q, F f) {
     for (int64_t j = 0; j < kChunk; ++j) {
       const int64_t cib = j / 256, cob = j / 64 % 4, a = j / 8 % 8, e = j % 8;
       const int64_t co = 128 * ob + 32 * rowc + 8 * cob + e, ci = 64 * ch + 32 * half + 8 * cib + a;
-      f(c * kInObj, j, (co * q.cin + ci) * 9 + t);
+      f(c * kInObj, j, (co * cin + ci) * 9 + t);
     }
   }
 }
@@ -5285,11 +5285,11 @@ const std::vector<uint32_t>* stream(XdnaAdamRuntime& rt, const Param& q) {
 
 // The gradient tensor [cout][cin][3][3] bf16 from G (round to nearest even,
 // as the dW program's host unpack).
-void unpack_g(Param& q, uint16_t* gw) {
+void unpack_g(const Conv3x3wPacked& state, int64_t cin, int64_t cout, uint16_t* gw) {
   ScopedMappedCpu phase("npu_adam.grad_read");
-  TORCH_CHECK(shim_bo_sync_from_device(q.s->bo) == 0, "failed to sync the adam state: ", shim_last_error());
-  const auto* st = static_cast<const uint16_t*>(q.s->ptr);
-  for_each_value(q, [&](int64_t base, int64_t j, int64_t w) {
+  TORCH_CHECK(shim_bo_sync_from_device(state.bo) == 0, "failed to sync the adam state: ", shim_last_error());
+  const auto* st = static_cast<const uint16_t*>(state.ptr);
+  for_each_value(cin, cout, [&](int64_t base, int64_t j, int64_t w) {
     float f;
     const uint32_t u = uint32_t(st[base + 2 * j]) | uint32_t(st[base + 2 * j + 1]) << 16;
     std::memcpy(&f, &u, sizeof f);
@@ -5400,7 +5400,7 @@ void step_prepare(Param& q, const at::Tensor& param, const at::Tensor& grad, con
   auto* st = static_cast<uint16_t*>(q.s->ptr);
   if (gp || hp[0] || hp[1] || hp[2]) {
     ScopedMappedCpu pack("npu_adam.host_pack");
-    for_each_value(q, [&](int64_t base, int64_t j, int64_t w) {
+    for_each_value(q.cin, q.cout, [&](int64_t base, int64_t j, int64_t w) {
       if (gp) {
         st[base + 2 * j] = 0;  // G fp32 = the bf16 gradient, exact
         st[base + 2 * j + 1] = gp[w];
@@ -5436,15 +5436,12 @@ void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const a
   }
   const std::array<const at::Tensor*, 3> pmv{&param, &m, &v};
   for (size_t i = 0; i < 3; ++i) {
-    Param geo;
-    geo.cin = q.cin;
-    geo.cout = q.cout;
     auto* dst = static_cast<uint16_t*>(cpu_alias(*pmv[i]).data_ptr());
     release_pending_host_write(allocation_from_tensor(*pmv[i]));  // a finished job keeps the slot
-    set_pending_host_write(*pmv[i], std::make_shared<DeferredHostJob>([geo, s = q.s, dst, i]() {
+    set_pending_host_write(*pmv[i], std::make_shared<DeferredHostJob>([cin = q.cin, cout = q.cout, s = q.s, dst, i]() {
       ScopedMappedCpu fill("npu_adam.host_fill");
       const auto* st = static_cast<const uint16_t*>(s->ptr);
-      for_each_value(geo, [&](int64_t base, int64_t j, int64_t w) { dst[w] = st[base + (2 + int64_t(i)) * kChunk + j]; });
+      for_each_value(cin, cout, [&](int64_t base, int64_t j, int64_t w) { dst[w] = st[base + (2 + int64_t(i)) * kChunk + j]; });
       g_npu_adam_host_fills.fetch_add(1, std::memory_order_relaxed);
     }, deferred_jobs::Known{}));
     q.pmv_alloc[i] = allocation_from_tensor(*pmv[i]);
@@ -9714,9 +9711,11 @@ convolution_backward_overrideable_xdna(
       });
       into_state->inputs = deferred_jobs::Known{{{into_state->id, w3_dw_job->producer}}};
       into_state->ends_dw_epoch = false;  // its reader (g_read or the engine) ends it
-      auto read = std::make_shared<DeferredHostJob>([into_state, q, gw_ptr]() {
+      // A saved gradient can outlive the parameter and its state-map entry.
+      // Keep its actual G buffer, not Param or the unrelated F/D/packing state.
+      auto read = std::make_shared<DeferredHostJob>([into_state, s = q->s, cin = q->cin, cout = q->cout, gw_ptr]() {
         into_state->run_or_wait();
-        adam_engine::unpack_g(*q, gw_ptr);
+        adam_engine::unpack_g(*s, cin, cout, gw_ptr);
       }, into_state->inputs);
       set_pending_host_write(gw, read);
       q->g_job = into_state;
