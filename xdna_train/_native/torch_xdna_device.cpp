@@ -53,6 +53,7 @@
 #include "xrt_shim.h"
 #include "conv_pack.h"
 #include "instruction_cache.h"
+#include "instruction_binding.h"
 #include "program_partition.h"
 #include "program_stream.h"
 #include "window_inputs.h"

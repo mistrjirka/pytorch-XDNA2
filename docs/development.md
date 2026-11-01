@@ -547,6 +547,36 @@ bindings, with unchanged typed streams and native cold coordination. Offline
 checks retain only the two known missing-pytest imports. The existing U-Net
 fallback and the previously reproduced intermittent StyleNet issue remain open.
 
+### Program-context ownership foundation
+
+`program_kernel.h` caches an owned context by image, source, request and final
+static ABI. A dispatch retains a shared lease through completion. Idle
+retirement closes only entries held by the cache alone. Concurrent callers
+share a load, failed loads are not cached, and a lease remains valid after its
+cache is destroyed. CPU-only tests check those lifetime contracts.
+
+`instruction_binding.h` supplies the existing DDR relocation logic to the
+native submission service and the context-lifetime probe. It preserves missing
+argument behavior and checked 256-MiB virtual buffer regions.
+
+The hardware probe uses a DMA-only fold stream from a measured generic image.
+It retains data BOs and one uploaded instruction BO across context retirement,
+reloads the image and repeats without repatching or rewriting instructions.
+This must pass before runtime migration can retire compatibility contexts.
+
+TODO(B5): this is not production context integration. The compatibility raw
+kernel cache still has process lifetime. Migrate dispatch holders to leases,
+verify actual capacity failure reporting and reclaim idle contexts under
+pressure before activating new generic images alongside compatibility images.
+No arbitrary context limit or new environment switch is introduced here.
+
+Verified with installed XRT 2.21.75: the fold result and untouched padding are
+exact before and after three context retire/reload cycles, retaining the same
+device addresses and once-uploaded instruction BO. Native full regression,
+six-step ResNet18, quick_check and fresh four-step five-model loss/binding/
+stream equivalence pass. Offline checks have 155 passes and the same two
+missing-pytest imports. Existing StyleNet failure evidence remains open.
+
 ### Planned deferred batch starts
 
 The pure step plan owns after-node batch-start actions. Lowerings declare

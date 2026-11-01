@@ -119,24 +119,12 @@ void add_stream(StreamList& list, const WindowStream& s) {
 // offset at +10.  Patches of the arguments in t move to argument 0 (base):
 // old offset o in region j -> t[arg][j] + o - j * kRegion.
 void patch_targets(std::vector<uint32_t>& w, const Targets& t, ShimBo* base) {
-  const uint64_t b = shim_bo_address(base);
-  for (size_t i = 4; i + 11 < w.size();) {
-    if ((w[i] & 0xFF) != 0x81 || w[i + 1] != 48) {
-      ++i;
-      continue;
-    }
-    auto it = t.find(w[i + 8]);
-    if (it != t.end()) {
-      const uint64_t old = uint64_t(w[i + 10]) | (uint64_t(w[i + 11]) << 32);
-      const size_t j = static_cast<size_t>(old / kRegion);
-      TORCH_CHECK(j < it->second.size(), "XDNA chain: address patch outside the stage's buffers");
-      const uint64_t v = shim_bo_address(it->second[j].bo) + it->second[j].off + (old - j * kRegion) - b;
-      w[i + 8] = 0;
-      w[i + 10] = static_cast<uint32_t>(v);
-      w[i + 11] = static_cast<uint32_t>(v >> 32);
-    }
-    i += 12;
-  }
+  instruction_binding::relocate(w, shim_bo_address(base), [&](uint32_t argument, size_t region) -> std::optional<uint64_t> {
+    const auto it = t.find(argument);
+    if (it == t.end()) return std::nullopt;
+    TORCH_CHECK(region < it->second.size(), "XDNA chain: address patch outside the stage's buffers");
+    return shim_bo_address(it->second[region].bo) + it->second[region].off;
+  });
 }
 
 // Appends stream s: its ops after out's (header words 2, 3: op count, bytes
