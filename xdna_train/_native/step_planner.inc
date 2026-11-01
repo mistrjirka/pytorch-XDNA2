@@ -256,7 +256,7 @@ struct BatchStart {
 };
 struct OptimizerStep {
   int node;
-  std::vector<size_t> parameters;
+  std::vector<adam_layout::ParameterRequest> parameters;
 };
 struct TransformedDw {
   int node;
@@ -1414,14 +1414,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       const bool plain = n.args.size() >= 15 && !num(n.args[11]) && !num(n.args[12]) &&
                          n.args[13].kind == Value::None && n.args[14].kind == Value::None;
       std::vector<int> dws;
-      std::vector<size_t> parameters;
+      std::vector<adam_layout::ParameterRequest> parameters;
       for (size_t k = 0; plain && k < n.args[0].list.size(); ++k) {
         auto at = [&](size_t a) -> const Value& { return n.args[a].list[k]; };
         if (n.args[1].list.size() <= k || n.args[2].list.size() <= k || n.args[3].list.size() <= k) break;
         if (at(1).kind != Value::Tensor_) continue;
         if (at(0).kind == Value::Tensor_ && at(2).kind == Value::Tensor_ && at(3).kind == Value::Tensor_ &&
             optimizer_param_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
-          parameters.push_back(k);
+          parameters.push_back({k, adam_layout::initial_state_layout(
+              at(0).t.sizes[1], at(0).t.sizes[0], adam_engine::stride2_tap_counts())});
         }
         auto f = fresh.find(at(1).t.sid);
         const int c = producer_of(i, &at(1).t);
@@ -1835,7 +1836,25 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
   for (const auto& step : p.optimizer_steps) {
     py::dict action;
     action["node"] = g[size_t(step.node)].seq;
-    action["parameters"] = step.parameters;
+    py::list parameters, initial_states;
+    for (const auto& parameter : step.parameters) {
+      parameters.append(parameter.index);
+      const auto& layout = parameter.initial;
+      py::dict initial;
+      initial["parameter"] = parameter.index;
+      initial["cin"] = layout.cin;
+      initial["cout"] = layout.cout;
+      initial["chunks"] = layout.chunks;
+      initial["state_bytes"] = layout.state_bytes;
+      initial["parameter_bytes"] = layout.parameter_bytes;
+      initial["forward_bytes"] = layout.forward_bytes;
+      initial["dx_bytes"] = layout.dx_bytes;
+      initial["key"] = layout.key;
+      initial["arguments"] = layout.args;
+      initial_states.append(initial);
+    }
+    action["parameters"] = parameters;
+    action["initial_states"] = initial_states;
     optimizers.append(action);
   }
   for (const auto& start : p.batch_starts) {

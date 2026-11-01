@@ -739,9 +739,10 @@ struct XdnaChannelStats {
 // Lazy graph (XDNA_LAZY_GRAPH, defined further down): a recorded op whose
 // outputs are not computed yet.
 struct DeferredNode;
-const std::vector<size_t>* planned_optimizer_parameters();
+const std::vector<adam_layout::ParameterRequest>* planned_optimizer_parameters();
 const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request);
 std::atomic<uint64_t> g_planned_dw_operand_uses{0};
+std::atomic<uint64_t> g_planned_optimizer_state_requests{0};
 
 // Recorded nodes that touch one storage, guarded by lazy_graph_mutex().
 // Readers run before the next write to it; writers (pending, in record order)
@@ -4996,10 +4997,9 @@ void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
 // the engine's pack stage).  The engine runs at the optimizer's
 // _fused_adam_ / _fused_adamw_ for these parameters; the others take the
 // CPU fallback.
-// TODO(d2-d4): the gradient is still converted into G and P, M, V back into
-// the tensors on the host each step (correct, not yet cheaper): next the dW
-// writes G (conv3x3w_dw --g-state), the chains read F / D, the tensors'
-// host views become lazy.
+// Eligible parameters already keep G/P/M/V and F/D on the device. TODO(B4):
+// move initialization/layout mutations and read/accumulation/clipping hazards
+// under the whole-step schedule; other parameter shapes remain coverage work.
 struct XdnaAdamRuntime {
   IronStreamBuilder builder;
   std::mutex mutex;
@@ -5141,11 +5141,17 @@ void set_layout(Param& q) {
   apply_layout(q, state_layout(q.cin, q.cout, q.f_s2, q.d_slot, q.d_s2, stride2_tap_counts()));
 }
 
-Param& state_of(const at::Tensor& p) {
+Param& state_of(const at::Tensor& p, const StateLayout* initial = nullptr) {
+  if (initial) {
+    TORCH_CHECK(initial->cin == p.size(1) && initial->cout == p.size(0),
+                "optimizer initial state request does not match its parameter");
+    g_planned_optimizer_state_requests.fetch_add(1, std::memory_order_relaxed);
+  }
+  // An initial request never resets an existing parameter's packed layouts.
   if (auto* q = find_param(p)) return *q;
   auto& m = params();
   for (auto it = m.begin(); it != m.end();) it = it->second.owner.expired() ? m.erase(it) : std::next(it);
-  const auto layout = state_layout(p.size(1), p.size(0), 0, kSlot, 0, stride2_tap_counts());
+  const auto layout = initial ? *initial : initial_state_layout(p.size(1), p.size(0), stride2_tap_counts());
   auto& q = m[p.storage().unsafeGetStorageImpl()];
   q.owner = p.storage().getWeakStorageImpl();
   q.cout = layout.cout;
@@ -5389,12 +5395,13 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> npu(ps.size(), {nullptr, nullptr});
   size_t left = 0;
   const auto* selected = planned_optimizer_parameters();
-  TORCH_CHECK(!selected || selected->empty() || selected->back() < ps.size(),
+  TORCH_CHECK(!selected || selected->empty() || selected->back().index < ps.size(),
               "optimizer parameter plan does not match its argument list");
   for (size_t i = 0; i < ps.size(); ++i) {
-    const bool planned = !selected || std::binary_search(selected->begin(), selected->end(), i);
+    const auto* request = selected ? parameter_request(*selected, i) : nullptr;
+    const bool planned = !selected || request;
     if (planned && eligible(ps[i], gs[i], ms[i], vs[i])) {
-      auto& q = state_of(ps[i]);
+      auto& q = state_of(ps[i], request ? &request->initial : nullptr);
       if (const auto* words = stream(*slot, q)) {
         npu[i] = {&q, words};
         done[i] = true;
@@ -9914,7 +9921,7 @@ struct DeferredNode {
   std::vector<c10::IValue> inputs;                    // dropped once the node ran
   // An empty selection is still authoritative. No selection is the per-op
   // compatibility path, including execution with the chain planner disabled.
-  std::optional<std::vector<size_t>> optimizer_parameters;
+  std::optional<std::vector<adam_layout::ParameterRequest>> optimizer_parameters;
   std::optional<dw_operand_geometry::Choices> transformed_dw;
   // Output (out=) arguments, held weakly: their storage owns this node
   // (pending writer), so a strong reference would be a cycle, and a write
@@ -9947,7 +9954,7 @@ struct DeferredNode {
   std::exception_ptr error;
 };
 
-const std::vector<size_t>* planned_optimizer_parameters() {
+const std::vector<adam_layout::ParameterRequest>* planned_optimizer_parameters() {
   return g_lazy_running && g_lazy_running->optimizer_parameters ? &*g_lazy_running->optimizer_parameters : nullptr;
 }
 
@@ -12304,6 +12311,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_backward_chains"] = pybind11::int_(g_chain_bwd_runs.load());
     out["lazy_graph_boundary_source_snapshots"] = pybind11::int_(g_boundary_source_snapshots.load());
     out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
+    out["lazy_graph_optimizer_state_requests"] = pybind11::int_(g_planned_optimizer_state_requests.load());
     out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());
     out["lazy_graph_saved_source_bindings"] = pybind11::int_(g_saved_source_bindings.load());
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());

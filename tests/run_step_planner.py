@@ -367,11 +367,17 @@ optimizer = {
     "w": [0, 2, 3], "out": [],
 }
 selection = _C.plan_step_graph([optimizer])["optimizer_steps"]
-check("optimizer plan: select by metadata without runtime state", selection == [{"node": 71, "parameters": [0]}], str(selection))
+check("optimizer plan: select by metadata without runtime state",
+      len(selection) == 1 and selection[0]["node"] == 71 and selection[0]["parameters"] == [0], str(selection))
+initial_states = selection[0]["initial_states"]
+check("optimizer plan: initial storage exists before runtime state", len(initial_states) == 1 and
+      initial_states[0]["parameter"] == 0 and initial_states[0]["cin"] == 128 and initial_states[0]["cout"] == 128 and
+      initial_states[0]["state_bytes"] > 0 and initial_states[0]["forward_bytes"] > 0 and initial_states[0]["dx_bytes"] > 0,
+      str(initial_states))
 changed = copy.deepcopy(optimizer)
 changed["args"][1][0]["o"] = 1
 selection = _C.plan_step_graph([changed])["optimizer_steps"]
-check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "parameters": []}], str(selection))
+check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "parameters": [], "initial_states": []}], str(selection))
 changed = copy.deepcopy(optimizer)
 changed["args"][11] = True
 check("optimizer plan: unsupported semantics stay on compatibility path",

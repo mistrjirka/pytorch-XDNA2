@@ -7,6 +7,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace adam_layout {
 // The existing adam.py state/packing ABI, independent of allocation or tensors.
@@ -90,5 +91,17 @@ inline StateLayout state_layout(int64_t cin, int64_t cout, int64_t f_s2, int64_t
   out.args = "--chunks " + n(out.chunks) + " --cin " + n(cin) + " --cout " + n(cout) + " --f-obs " + n(out.f_obs) +
              " --d-obs " + n(out.d_obs) + " --d-slot " + n(d_slot) + " --f-s2 " + n(f_s2) + " --d-s2 " + n(d_s2);
   return out;
+}
+inline StateLayout initial_state_layout(int64_t cin, int64_t cout, const std::array<int64_t, 4>& taps) {
+  return state_layout(cin, cout, 0, kSlot, 0, taps);
+}
+struct ParameterRequest {
+  size_t index;
+  StateLayout initial;
+};
+inline const ParameterRequest* parameter_request(const std::vector<ParameterRequest>& parameters, size_t index) {
+  const auto found = std::lower_bound(parameters.begin(), parameters.end(), index,
+      [](const ParameterRequest& request, size_t at) { return request.index < at; });
+  return found != parameters.end() && found->index == index ? &*found : nullptr;
 }
 }  // namespace adam_layout

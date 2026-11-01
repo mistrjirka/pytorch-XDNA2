@@ -1542,6 +1542,24 @@ Kind-based roles, named source predicates, family state/model adapters, WU
 ownership and complete mutation/state/optimizer authority still need migration.
 Active whole-step selection, C1 and general dense/head/loss coverage remain open.
 
+### Planned initial optimizer storage
+
+Each selected optimizer parameter retains one typed index/initial-layout record.
+The plan describes its default state, F/D and parameter-object footprints before
+any runtime state or dW job exists. `optimizer_steps.parameters` stays unchanged;
+`initial_states` adds the owner-free declarations. Selection is still plan-owned.
+
+The current optimizer node supplies the matching request to `state_of` at its
+original use point. Live dimensions must match. New state consumes that layout;
+existing state returns without resetting its current F/D layouts. Per-op calls
+without a declaration use the same pure initial-layout function. No initialization
+or parameter mutation moves earlier. `lazy_graph_optimizer_state_requests`
+counts consumed/validated requests, including existing state, not new allocations.
+
+TODO(B4): complete initialization/mutation/read/accumulation/clipping scheduling
+and state lifetimes, then retire the separate optimizer/deferred policy. This
+handoff does not complete that authority or active whole-step selection.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

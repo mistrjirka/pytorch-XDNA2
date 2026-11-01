@@ -36,6 +36,14 @@ class AdamLayoutTest(unittest.TestCase):
 using namespace adam_layout;
 int main() {
   const std::array<int64_t, 4> taps{TAP_COUNTS};
+  const auto initial = initial_state_layout(128, 256, taps);
+  const auto direct = state_layout(128, 256, 0, kSlot, 0, taps);
+  assert(initial.key == direct.key && initial.args == direct.args && initial.state_bytes == direct.state_bytes);
+  const std::vector<ParameterRequest> selected{{0, initial}, {3, initial_state_layout(256,128,taps)}};
+  assert(parameter_request(selected,0) == &selected[0]);
+  assert(parameter_request(selected,3)->initial.cin == 256);
+  assert(!parameter_request(selected,1) && !parameter_request(selected,4));
+  assert(!parameter_request({},0));
   int64_t cin, cout, f_s2, slot, d_s2;
   while (std::cin >> cin >> cout >> f_s2 >> slot >> d_s2) {
     const auto p = state_layout(cin, cout, f_s2, slot, d_s2, taps);
