@@ -1667,10 +1667,33 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Planned optimizer write barriers
+
+Each optimizer step retains exact written argument/list paths from the graph's
+write ledger. Ordinary writes and aliased outputs name the original argument.
+Fresh outputs need no old-value preservation. Duplicate aliases deduplicate the
+same path, but different views of one storage keep their distinct arguments.
+The declarations contain no tensor or buffer owner and need no runtime state.
+`optimizer_steps.writes` exposes them in the report.
+
+Replay copies those paths into the explicit optimizer invocation. After external
+gradient demands bind and before any dW claim, the engine resolves the original
+stack paths and preserves their live XDNA readers. It validates bounds and leaf
+types, skips CPU/undefined tensors and runs before parameter lists are filtered
+for host fallback. Planned execution does not reconstruct P/M/V roles from live
+parameter state. Per-op calls still use the selected-state helper until C1.
+
+This transfers the optimizer barrier policy, not every graph hazard. Prepared
+stages can execute before their node event, so their write/read effects still
+need correct stage deadlines. Device-only saved-state versions, packed-layout
+mutation/version planning, opaque/direct dependencies and active program
+selection remain open.
+
 ### Optimizer saved-value read barrier
 
-Before claiming any dW or changing state, the optimizer preserves live lazy
-readers of every selected parameter and moment. Dropping an unread P/M/V fill
+Before claiming any dW or changing state, planned optimizer execution preserves
+live lazy readers of its declared written arguments. Per-op compatibility uses
+the selected parameters and moments. Dropping an unread P/M/V fill
 first loses the old source bytes, even if its logical write epoch still matches.
 Preserve readers before claims too: a saved expression can need the current
 gradient and must not wait on a job already claimed by the same thread.

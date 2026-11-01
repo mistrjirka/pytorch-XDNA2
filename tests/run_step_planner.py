@@ -443,10 +443,20 @@ check("optimizer plan: initial storage exists before runtime state", len(initial
       initial_states[0]["parameter"] == 0 and initial_states[0]["cin"] == 128 and initial_states[0]["cout"] == 128 and
       initial_states[0]["state_bytes"] > 0 and initial_states[0]["forward_bytes"] > 0 and initial_states[0]["dx_bytes"] > 0,
       str(initial_states))
+expected_writes = [{"argument": argument, "elements": [index]}
+                   for argument in (0, 2, 3) for index in range(2)]
+check("optimizer plan: all write barriers exist without runtime state", selection[0]["writes"] == expected_writes,
+      str(selection[0]["writes"]))
+changed = copy.deepcopy(optimizer)
+changed["w"] = [2]
+check("optimizer write barriers follow graph declarations", _C.plan_step_graph([changed])["optimizer_steps"][0]["writes"] ==
+      [write for write in expected_writes if write["argument"] == 2])
+changed["w"] = []
+check("optimizer without declared writes has no write barrier", _C.plan_step_graph([changed])["optimizer_steps"][0]["writes"] == [])
 changed = copy.deepcopy(optimizer)
 changed["args"][1][0]["o"] = 1
 selection = _C.plan_step_graph([changed])["optimizer_steps"]
-check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "handler": "optimizer.adam", "parameters": [], "initial_states": [], "batches": {}}], str(selection))
+check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "handler": "optimizer.adam", "parameters": [], "initial_states": [], "batches": {}, "writes": expected_writes}], str(selection))
 changed = copy.deepcopy(optimizer)
 changed["args"][11] = True
 check("optimizer plan: unsupported semantics stay on compatibility path",

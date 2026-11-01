@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -75,6 +76,19 @@ struct Dataflow {
   // Compatibility form matching still asks for the last fresh output by sid.
   // Read identities themselves retain their actual writer version and view.
   std::unordered_map<int64_t, std::pair<int, int>> fresh;
+
+  std::vector<Argument> written_arguments(size_t node) const {
+    if (node >= writes.size()) throw std::out_of_range("write barrier node is outside the graph");
+    std::vector<Argument> result;
+    for (const auto& write : writes[node]) {
+      const auto* argument = std::get_if<Argument>(&write.origin);
+      if (const auto* alias = std::get_if<AliasedOutput>(&write.origin)) argument = &alias->argument;
+      if (argument && std::none_of(result.begin(), result.end(), [&](const auto& previous) {
+            return previous.index == argument->index && previous.elements == argument->elements;
+          })) result.push_back(*argument);
+    }
+    return result;
+  }
 
   const Read* read(size_t node, size_t argument, const std::vector<size_t>& elements = {}) const {
     if (node >= reads.size()) return nullptr;

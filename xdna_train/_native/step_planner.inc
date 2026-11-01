@@ -262,6 +262,7 @@ struct OptimizerStep {
   std::vector<adam_layout::ParameterRequest> parameters;
   std::map<std::string, std::vector<int>> batches;
   std::string handler;
+  std::vector<step_graph::Argument> writes;
 };
 struct TransformedDw {
   int node;
@@ -1423,7 +1424,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           dws.push_back(c);
         }
       }
-      if (plain) p.optimizer_steps.push_back({i, parameters, {}, cat.node_handlers.at(low->executor)});
+      if (plain) p.optimizer_steps.push_back({i, parameters, {}, cat.node_handlers.at(low->executor), dataflow.written_arguments(size_t(i))});
       const auto stepped = parameters.size();
       if (!plain) why = "optimizer: amsgrad / maximize / grad scaling";
       else if (!stepped) why = "optimizer: no parameter the engine steps";
@@ -1851,6 +1852,14 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     py::dict action;
     action["node"] = g[size_t(step.node)].seq;
     action["handler"] = step.handler;
+    py::list writes;
+    for (const auto& write : step.writes) {
+      py::dict target;
+      target["argument"] = write.index;
+      target["elements"] = write.elements;
+      writes.append(target);
+    }
+    action["writes"] = writes;
     py::list parameters, initial_states;
     for (const auto& parameter : step.parameters) {
       parameters.append(parameter.index);

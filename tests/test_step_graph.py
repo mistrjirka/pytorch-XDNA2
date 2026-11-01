@@ -74,6 +74,20 @@ int main() {
   assert(ordinary.index == 1 && ordinary.elements == std::vector<size_t>({2, 0}));
   const auto& alias = std::get<AliasedOutput>(flow.writes[1][3].origin);
   assert(alias.index == 1 && alias.argument.index == 1 && alias.argument.elements == std::vector<size_t>({0}));
+  const auto written = flow.written_arguments(1);
+  assert(written.size() == 3);  // alias returns do not duplicate the same argument paths
+  assert(written[0].index == 1 && written[0].elements == std::vector<size_t>{0});
+  assert(written[1].index == 1 && written[1].elements == std::vector<size_t>{1});
+  assert(written[2].index == 1 && written[2].elements == std::vector<size_t>({2,0}));
+  assert(flow.written_arguments(0).empty() && flow.written_arguments(3).empty());
+  bool rejected = false;
+  try { flow.written_arguments(4); } catch (const std::out_of_range&) { rejected = true; }
+  assert(rejected);
+  Graph aliases(1);
+  aliases[0].args = {large, prefix};
+  aliases[0].out_alias = {0,1};
+  const auto alias_writes = trace(aliases).written_arguments(0);
+  assert(alias_writes.size() == 2 && alias_writes[0].index == 0 && alias_writes[1].index == 1);
   // A retained read owns metadata, not a pointer into the temporary graph.
   graph[0].args[0].t.sizes[1] = 7;
   graph[1].args[1].list[0].t.strides[0] = 7;

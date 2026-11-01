@@ -17,6 +17,7 @@ class OptimizerReadsTest(unittest.TestCase):
         begin = native.index("void preserve_optimizer_readers(")
         preserve = native[begin:native.index("\n// A step of parameter q", begin)]
         source = r'''
+#include "optimizer_execution.h"
 #include <array>
 #include <cassert>
 #include <functional>
@@ -29,7 +30,29 @@ struct Allocation {
   std::function<void()> pending;
   std::vector<std::weak_ptr<Saved>> dependents;
 };
-namespace at {struct Tensor {Allocation* allocation;};}
+namespace at {
+struct Device {int code;int type() const{return code;}};
+struct Tensor {
+  Allocation* allocation=nullptr;bool cpu=false;
+  bool defined() const{return allocation!=nullptr;}
+  Device device() const{return {cpu?0:1};}
+};
+}
+constexpr int kXdnaType=1;
+namespace c10 {
+struct IValue {
+  std::variant<std::monostate,at::Tensor,std::vector<IValue>> data;
+  IValue()=default;
+  IValue(at::Tensor t):data(t){}
+  IValue(std::vector<IValue> v):data(std::move(v)){}
+  bool isList() const{return std::holds_alternative<std::vector<IValue>>(data);}
+  const auto& toListRef() const{return std::get<std::vector<IValue>>(data);}
+  bool isTensor() const{return std::holds_alternative<at::Tensor>(data);}
+  const auto& toTensor() const{return std::get<at::Tensor>(data);}
+};
+}
+namespace torch::jit {using Stack=std::vector<c10::IValue>;}
+#define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("invalid planned path");}while(false)
 bool gradient_claimed=false,fail_read=false;
 Allocation* allocation_from_tensor(const at::Tensor& tensor){return tensor.allocation;}
 void materialize_dependents(Allocation* allocation){
@@ -63,12 +86,38 @@ int main(){
     }
     gradient_claimed=false;
   }
+  // Planned writes use their original argument/list paths, including aliases
+  // and undefined/CPU tensors, before any filtering for host fallback.
+  fail_read=false;
+  std::array<Allocation,3> allocations;
+  std::array<std::shared_ptr<Saved>,3> saved;
+  for(size_t i=0;i<3;++i){
+    auto* a=&allocations[i];a->state=30+i;
+    a->pending=[a]{a->host=a->state;++a->reads;};
+    saved[i]=std::make_shared<Saved>();a->dependents.push_back(saved[i]);
+  }
+  using V=c10::IValue;
+  at::Tensor p{&allocations[0]},m{&allocations[1]},cpu{&allocations[2],true};
+  torch::jit::Stack stack{V{},V{std::vector<V>{V{p},V{},V{std::vector<V>{V{m}}}}},V{cpu},V{at::Tensor{}}};
+  const std::vector<step_graph::Argument> writes{{0,{0}},{0,{2,0}},{1,{}},{2,{}}};
+  preserve_optimizer_writes(writes,stack,1);
+  assert(saved[0]->value==30 && saved[1]->value==31 && saved[2]->value==-1);
+  assert(allocations[0].reads==1 && allocations[1].reads==1 && allocations[2].reads==0);
+  for(const auto bad:{step_graph::Argument{9,{}},{0,{9}},{0,{}},{2,{0}}}){
+    bool failed=false;
+    try{preserve_optimizer_writes({bad},stack,1);}catch(const std::runtime_error&){failed=true;}
+    assert(failed);
+  }
+  bool failed=false;
+  try{preserve_optimizer_writes({},stack,stack.size()+1);}catch(const std::runtime_error&){failed=true;}
+  assert(failed);
+  preserve_optimizer_writes({},stack,0);
 }
 '''
         with tempfile.TemporaryDirectory() as folder:
             cpp, binary = Path(folder) / "optimizer_reads.cpp", Path(folder) / "optimizer_reads"
             cpp.write_text(source)
-            built = subprocess.run([compiler, "-std=c++17", "-O2", str(cpp), "-o", str(binary)],
+            built = subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(root / "xdna_train/_native"), str(cpp), "-o", str(binary)],
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
             run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20)

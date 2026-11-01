@@ -5383,11 +5383,30 @@ Param* dw_target(const at::Tensor& weight, const Conv3x3wDwPlan& plan, XdnaConv3
 
 // One step of parameter i on the NPU (torch's fused Adam semantics, adam.py).
 
+// C1 compatibility for per-op calls without declared writes.
 // Preserve old P/M/V readers before their pending fills are dropped or S
 // changes. Do this before dW claims: a saved expression may read that gradient.
 // TODO(B4/D3): device-version snapshots instead of host materialization here.
 void preserve_optimizer_readers(const at::Tensor& param, const at::Tensor& m, const at::Tensor& v) {
   for (const auto* tensor : {&param, &m, &v}) materialize_dependents(allocation_from_tensor(*tensor));
+}
+
+void preserve_optimizer_writes(const std::vector<step_graph::Argument>& writes,
+                               const torch::jit::Stack& stack, size_t base) {
+  TORCH_CHECK(base <= stack.size(), "optimizer write barrier has an invalid stack base");
+  for (const auto& write : writes) {
+    TORCH_CHECK(write.index < stack.size() - base, "optimizer write barrier argument is outside its stack");
+    const c10::IValue* value = &stack[base + write.index];
+    for (size_t element : write.elements) {
+      TORCH_CHECK(value->isList() && element < value->toListRef().size(),
+                  "optimizer write barrier has an invalid list path");
+      value = &value->toListRef()[element];
+    }
+    TORCH_CHECK(value->isTensor(), "optimizer write barrier does not name a tensor");
+    const auto& tensor = value->toTensor();
+    if (tensor.defined() && tensor.device().type() == kXdnaType)
+      materialize_dependents(allocation_from_tensor(tensor));
+  }
 }
 
 // A step of parameter q before the joined run (torch's fused Adam semantics,
@@ -5529,8 +5548,13 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     bound_batch = std::make_shared<const deferred_batches::Bound>(*demand, std::move(jobs));
     bind_pending_dw_inputs(bound_batch);
   }
-  for (size_t i = 0; i < ps.size(); ++i)
-    if (npu[i].first) preserve_optimizer_readers(ps[i], ms[i], vs[i]);
+  // Bind gradient demands first, then preserve the plan's original argument
+  // writes before any claim or parameter-list filtering can hide a reader.
+  if (invocation) preserve_optimizer_writes(invocation->writes, *stack, base);
+  else {  // C1: per-op calls have no declared write effects yet
+    for (size_t i = 0; i < ps.size(); ++i)
+      if (npu[i].first) preserve_optimizer_readers(ps[i], ms[i], vs[i]);
+  }
   std::vector<bool> g_in_state(ps.size(), false);
   // Separate ordered groups preserve host-first/state-second stream order.
   // Both own the same output/emission/completion protocol, not Param pointers.
@@ -10685,7 +10709,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
       for (const auto& step : plan.optimizer_steps) {
         auto& node = *order[size_t(step.node)];
-        node.optimizer = optimizer_execution::Invocation{step.handler, step.parameters, {}};
+        node.optimizer = optimizer_execution::Invocation{step.handler, step.parameters, {}, step.writes};
         for (const auto& [engine, producers] : step.batches) {
           std::vector<uint64_t> scope, available;
           for (const auto& producer : plan.deferred_producers)
