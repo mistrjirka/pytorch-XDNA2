@@ -930,6 +930,8 @@ bool lazy_pointwise_enabled() {
 // they go with XDNA_LAZY_POINTWISE (its =0 is the eager reference of tests).
 bool conv_rows_enabled() { return lazy_pointwise_enabled(); }
 
+// This legacy tensor lookup uses allocation_from_tensor's graph safety net.
+// Metadata-only callers must use a raw allocation, not this tensor wrapper.
 std::shared_ptr<XdnaVirtualValue> virtual_value_peek(const at::Tensor& tensor) {
   if (!tensor.defined() || tensor.device().type() != kXdnaType) return nullptr;
   auto* allocation = allocation_from_tensor(tensor);
@@ -12278,6 +12280,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_chains"] = pybind11::int_(g_chain_runs.load());
     out["lazy_graph_chain_stages"] = pybind11::int_(g_chain_stages.load());
     out["lazy_graph_backward_chains"] = pybind11::int_(g_chain_bwd_runs.load());
+    out["lazy_graph_boundary_source_snapshots"] = pybind11::int_(g_boundary_source_snapshots.load());
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());
     out["npu_adam_params"] = pybind11::int_(g_npu_adam_params.load());
     out["npu_adam_g_state"] = pybind11::int_(g_npu_adam_g_state.load());

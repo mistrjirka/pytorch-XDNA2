@@ -18,7 +18,7 @@
 // the per-op ops around a chain keep working.
 // TODO(d): weights are packed and streams joined at every run; cache them per
 // structure key when the replay lands.
-std::atomic<uint64_t> g_chain_runs{0}, g_chain_stages{0}, g_chain_bwd_runs{0};
+std::atomic<uint64_t> g_chain_runs{0}, g_chain_stages{0}, g_chain_bwd_runs{0}, g_boundary_source_snapshots{0};
 std::atomic<uint64_t> g_chain_replays{0};  // submissions run from their cached stream (ReplayArena)
 bool& chain_exec_enabled() {
   static bool on = true;  // lazy_chain_exec (tests compare the graph bit for bit with it off)
@@ -1014,6 +1014,8 @@ struct Exec : ExecBase {
   };
   using AuxiliaryRows = std::variant<std::monostate, TransposedRows, SplitRows, PhaseRows>;
   std::vector<AuxiliaryRows> auxiliary = per_stage<AuxiliaryRows>();
+  std::vector<std::optional<value_views::GeometryParts>> declared_parts =
+      per_stage<std::optional<value_views::GeometryParts>>();
 
   // An im2col conv (a KxK stem): a 1x1 conv of these host operands.
   std::vector<std::optional<std::pair<at::Tensor, at::Tensor>>> ic = per_stage<std::optional<std::pair<at::Tensor, at::Tensor>>>();
@@ -1088,6 +1090,73 @@ struct Exec : ExecBase {
     }
   }
 
+  std::optional<value_views::GeometryParts> boundary_geometry(const value_views::Read& read, int64_t channels) const {
+    if (read.node >= order.size() || read.argument.index >= order[read.node]->inputs.size()) return std::nullopt;
+    c10::IValue input = order[read.node]->inputs[read.argument.index];
+    for (size_t element : read.argument.elements) {
+      if (input.isTensorList()) {
+        const auto values = input.toTensorList();
+        if (element >= values.size()) return std::nullopt;
+        input = c10::IValue(at::Tensor(values.get(element)));
+      } else if (input.isList()) {
+        const auto values = input.toList();
+        if (element >= values.size()) return std::nullopt;
+        input = values.get(element);
+      } else return std::nullopt;
+    }
+    if (!input.isTensor()) return std::nullopt;
+    const auto tensor = input.toTensor();
+    if (!tensor.defined() || tensor.device().type() != kXdnaType || !lazy_layout_ok(tensor) || tensor.size(1) != channels)
+      return std::nullopt;
+    // Tensor lookup helpers can resolve the graph. Read only the raw allocation
+    // and immutable sidecar metadata, without a fence, sync or pending callback.
+    auto* allocation = xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
+    if (!allocation || allocation->pending_value.load(std::memory_order_acquire)) return std::nullopt;
+    {
+      std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+      if (allocation->pending_host_write) return std::nullopt;
+    }
+    const uint64_t epoch = allocation->write_epoch.load(std::memory_order_acquire);
+    std::shared_ptr<XdnaVirtualValue> value;
+    {
+      std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+      value = allocation->virtual_value;
+    }
+    if (value && (value->pending_dx || tensor.sizes() != c10::IntArrayRef(value->sizes) ||
+                  tensor.strides() != c10::IntArrayRef(value->strides) || tensor.storage_offset() != value->storage_offset))
+      return std::nullopt;
+    value_views::GeometryParts result;
+    if (!value || value->rows) result.push_back({channels, 1});
+    else {
+      if (value->composite != XdnaVirtualValue::Composite::None || value->segments.empty() ||
+          value->segments.size() > uint64_t(channels)) return std::nullopt;
+      int64_t total = 0;
+      for (const auto& segment : value->segments) {
+        const auto& source = segment.source;
+        if (segment.dy || segment.dx || segment.up <= 0 || !source.defined() || source.device().type() != kXdnaType ||
+            !lazy_layout_ok(source) || source.size(0) != tensor.size(0) || source.size(1) > channels - total ||
+            tensor.size(2) % source.size(2) || tensor.size(2) / source.size(2) != segment.up ||
+            tensor.size(3) % source.size(3) || tensor.size(3) / source.size(3) != segment.up) return std::nullopt;
+        const auto* owner = xdna_allocation_of(source.storage().unsafeGetStorageImpl());
+        if (!owner || owner->write_epoch.load(std::memory_order_acquire) != segment.source_epoch) return std::nullopt;
+        total += source.size(1);
+        result.push_back({source.size(1), segment.up});
+      }
+      if (total != channels) return std::nullopt;
+    }
+    if (allocation->write_epoch.load(std::memory_order_acquire) != epoch) return std::nullopt;
+    g_boundary_source_snapshots.fetch_add(1, std::memory_order_relaxed);
+    return result;
+  }
+
+  void declare_composite_parts() {
+    for (size_t k = 0; k < n_st; ++k)
+      if (S[k].parts)
+        declared_parts[k] = value_views::resolve_parts(*S[k].parts, [&](const value_views::Read& read, int64_t channels) {
+          return boundary_geometry(read, channels);
+        });
+  }
+
   bool prepare_metadata() {
     if (!geometry()) return false;
     ghalf = Grid(g.B, g.H / 2, g.W / 2);
@@ -1095,6 +1164,7 @@ struct Exec : ExecBase {
     gfull = Grid(g.B, 2 * g.H, 2 * g.W);
     declare_outputs();
     declare_auxiliary();
+    declare_composite_parts();
     return plan_inputs();
   }
 
@@ -1198,16 +1268,16 @@ struct Exec : ExecBase {
     // benchmark set's census).
     if (k1[k] || s2[k] || tc[k]) return false;
     keep.push_back(v);
-    // TODO(B3/B5): boundary/opaque segment encodings still need declarations.
-    // Keep their existing binder until metadata can describe their expansion.
-    const auto* declared = S[k].parts && S[k].parts->fixed() ? &*S[k].parts : nullptr;
-    TORCH_CHECK(!declared || declared->inputs.size() == v->segments.size(), "forward composite part count changed");
+    // TODO(B3/B5): future opaque producers and pending boundary encodings still
+    // need recipes. Keep their binder until metadata can describe expansion.
+    const auto* declared = declared_parts[k] ? &*declared_parts[k] : nullptr;
+    TORCH_CHECK(!declared || declared->size() == v->segments.size(), "forward composite part count changed");
     size_t part = 0;
     for (const auto& sg : v->segments) {
       if (sg.dy || sg.dx || (sg.up != 1 && sg.up != 2) || (sg.up == 2 && (g.H % 2 || g.W % 2))) return false;
       Part pt;
-      pt.c = declared ? declared->inputs[part].channels : sg.source.size(1);
-      TORCH_CHECK(!declared || (pt.c == sg.source.size(1) && declared->inputs[part].up == sg.up),
+      pt.c = declared ? (*declared)[part].channels : sg.source.size(1);
+      TORCH_CHECK(!declared || (pt.c == sg.source.size(1) && (*declared)[part].up == sg.up),
                   "forward composite geometry changed after declaration");
       ++part;
       pt.ch0 = part_chunks[k];

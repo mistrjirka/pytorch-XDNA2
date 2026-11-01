@@ -26,6 +26,7 @@ for name in names:
     x = x.to("xdna", torch.bfloat16) if x.is_floating_point() else x.to("xdna")
     y = y.to("xdna", torch.bfloat16) if y.is_floating_point() else y.to("xdna")
     losses, fingerprints, lowered, proposals = [], [], [], []
+    boundary_before = C.allocator_stats()["lazy_graph_boundary_source_snapshots"]
     for step in range(4):
         C.record_submissions(step >= 2)
         C.record_program_streams(step >= 2)
@@ -58,7 +59,11 @@ for name in names:
         assert proposal["requests"][0]["request"] == planner_catalogue.merge_program_requests([s["request"] for s in stages])
         assert proposal["streams"] == locations
         proposals.append(proposal)
+    boundary_snapshots = C.allocator_stats()["lazy_graph_boundary_source_snapshots"] - boundary_before
+    if name == "style_net":
+        assert boundary_snapshots > 0, "ready boundary source metadata was not exercised"
     results[name] = {"losses": losses, "subs": fingerprints, "lowered": lowered, "proposals": proposals}
     output.write_text(json.dumps(results, indent=0))
-    print(name, "losses", losses, "lowered streams", [sum(len(s["streams"]) for s in step) for step in lowered], flush=True)
+    print(name, "losses", losses, "lowered streams", [sum(len(s["streams"]) for s in step) for step in lowered],
+          "ready boundary snapshots", boundary_snapshots, flush=True)
 print("LOWERED WHOLE-STEP PROGRAM PROPOSALS OK", flush=True)

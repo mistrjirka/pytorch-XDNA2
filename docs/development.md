@@ -1290,16 +1290,39 @@ geometry and checks the actual resolved segment count/factors. Affine payloads,
 row buffers and ownership still resolve at their existing effectful points.
 No physical source or coefficient value is invented by the projector.
 
-Boundary/opaque leaves remain explicit. TODO(B3/B5): snapshot ready boundary
-encodings with the existing side-effect-free `virtual_value_peek`, declare
-remaining lazy view operations and replace the compatibility segment-expansion
-binder. Never use `virtual_value_of` or `consumable_value_of` to inspect a future
-producer. Those calls can execute or synchronize pending work.
+Boundary/opaque leaves remain explicit. Ready external part geometry now uses
+the raw snapshot described below. TODO(B3/B5): declare remaining lazy view
+operations and future opaque producers, then replace the compatibility
+segment-expansion binder. Never use tensor-level `virtual_value_peek`,
+`virtual_value_of` or `consumable_value_of` to inspect a future producer. Even
+the peek wrapper reaches `allocation_from_tensor`'s deferred-storage resolver.
 
 Current row strides and cat/upsample merge-output layouts are not yet fully
 propagated globally. Host materialization/lifetimes, transformed dW operands,
 B4 mutation/read hazards and active whole-step selection remain open. The
 existing compatibility binder is migration scaffolding, not the final design.
+
+### Ready boundary part geometry
+
+Metadata can expand a boundary part only when its read has no producer in the
+current graph. The resolver never asks for a future opaque producer's value.
+It snapshots ready tensor/list leaves with the raw `xdna_allocation_of` accessor
+and the sidecar mutex, not tensor lookup helpers. Pending graph markers, host
+jobs, dX jobs, opaque composites, changed epochs and mismatched views remain
+unresolved. The snapshot stores only channel counts and resize factors.
+
+Raw tensors and row-backed tensors declare one part. Existing segment values
+declare their checked source geometry. Parent resize factors compose without
+clamping. Runtime still resolves physical rows and affine payloads at the old
+points, and checks the declared geometry there. No allocation owner or tensor
+is retained by the metadata plan.
+
+`lazy_graph_boundary_source_snapshots` in allocator diagnostics counts successful
+ready-source snapshots. The model-zoo lowered-stream test requires this path on
+StyleNet's boundary image input. Pure tests prove that stage and future-opaque
+sources do not invoke the boundary callback, and reject missing, mismatched or
+overflowing expansions. Row strides, future opaque formats, full source-layout
+propagation, transformed dW and B4 hazards remain unfinished.
 
 ### Native compiler service
 

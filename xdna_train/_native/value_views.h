@@ -14,7 +14,7 @@ using Rule = std::variant<Concat, Nearest2x>;
 using Catalogue = std::map<std::string, Rule>;
 struct Read { size_t node; step_graph::Argument argument; };
 struct StageValue { Read read; };
-struct BoundaryValue { Read read; };
+struct BoundaryValue { Read read; std::optional<size_t> producer; };
 using Source = std::variant<StageValue, BoundaryValue>;
 struct Part { Source source; int64_t channels, up; };
 struct Parts {
@@ -25,6 +25,35 @@ struct Parts {
     return true;
   }
 };
+struct Geometry { int64_t channels, up; };
+using GeometryParts = std::vector<Geometry>;
+
+template <class Boundary>
+std::optional<GeometryParts> resolve_parts(const Parts& parts, Boundary&& boundary) {
+  GeometryParts result;
+  if (parts.inputs.empty()) return std::nullopt;
+  for (const auto& part : parts.inputs) {
+    if (part.channels <= 0 || part.up <= 0) return std::nullopt;
+    if (std::holds_alternative<StageValue>(part.source)) {
+      result.push_back({part.channels, part.up});
+      continue;
+    }
+    const auto& source = std::get<BoundaryValue>(part.source);
+    if (source.producer) return std::nullopt;  // Never inspect a future opaque producer.
+    auto segments = boundary(source.read, part.channels);
+    if (!segments || segments->empty() || segments->size() > uint64_t(part.channels)) return std::nullopt;
+    int64_t channels = 0;
+    for (const auto& segment : *segments) {
+      if (segment.channels <= 0 || segment.channels > part.channels - channels || segment.up <= 0 ||
+          part.up > std::numeric_limits<int64_t>::max() / segment.up) return std::nullopt;
+      channels += segment.channels;
+      result.push_back({segment.channels, part.up * segment.up});
+    }
+    if (channels != part.channels) return std::nullopt;
+  }
+  return result;
+}
+
 struct Direct {};
 struct Unsupported { std::string why; };
 struct Projection { Read read; std::variant<Direct, Parts, Unsupported> value; };
@@ -56,7 +85,7 @@ inline Projection project(const step_graph::Graph& graph, const step_graph::Data
     if (!read || !layout_ok(read->view)) return Unsupported{"value is not contiguous 4-D bf16"};
     const bool single = read->producer && single_values.count(*read->producer);
     auto leaf = [&]() -> Result {
-      Source source = single ? Source{StageValue{ref}} : Source{BoundaryValue{ref}};
+      Source source = single ? Source{StageValue{ref}} : Source{BoundaryValue{ref, read->producer}};
       return Expansion{{Part{source, read->view.sizes[1], 1}}, false};
     };
     if (single || !read->producer) return leaf();

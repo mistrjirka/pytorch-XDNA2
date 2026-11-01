@@ -58,6 +58,31 @@ int main() {
   auto boundary = value_views::project(nodes, flow, {4, {0, {}}}, catalogue, {});
   assert(!std::get<value_views::Parts>(boundary.value).fixed());
   assert(std::holds_alternative<value_views::BoundaryValue>(std::get<value_views::Parts>(boundary.value).inputs[0].source));
+  int snapshots = 0;
+  auto no_snapshot = [&](const value_views::Read&, int64_t) -> std::optional<value_views::GeometryParts> {
+    ++snapshots;
+    return std::nullopt;
+  };
+  auto stage_geometry = value_views::resolve_parts(parts, no_snapshot);
+  assert(stage_geometry && stage_geometry->size() == 2 && snapshots == 0);
+  assert(!value_views::resolve_parts(std::get<value_views::Parts>(boundary.value), no_snapshot));
+  assert(snapshots == 0);  // Opaque producers in this graph are not ready boundary inputs.
+  value_views::Parts ready;
+  ready.inputs.push_back({value_views::BoundaryValue{{4, {0, {}}}, std::nullopt}, 192, 2});
+  auto resolved = value_views::resolve_parts(ready, [&](const value_views::Read& read, int64_t channels)
+      -> std::optional<value_views::GeometryParts> {
+    assert(read.node == 4 && read.argument.index == 0 && channels == 192);
+    ++snapshots;
+    return value_views::GeometryParts{{64, 1}, {128, 2}};
+  });
+  assert(resolved && resolved->size() == 2 && snapshots == 1);
+  assert((*resolved)[0].channels == 64 && (*resolved)[0].up == 2 && (*resolved)[1].up == 4);
+  assert(!value_views::resolve_parts(ready, no_snapshot));
+  assert(!value_views::resolve_parts(ready, [](const value_views::Read&, int64_t)
+      -> std::optional<value_views::GeometryParts> { return value_views::GeometryParts{{64, 1}}; }));
+  ready.inputs[0].up = std::numeric_limits<int64_t>::max();
+  assert(!value_views::resolve_parts(ready, [](const value_views::Read&, int64_t)
+      -> std::optional<value_views::GeometryParts> { return value_views::GeometryParts{{192, 2}}; }));
   auto direct = value_views::project(nodes, flow, {4, {0, {}}}, catalogue, {3});
   assert(std::holds_alternative<value_views::Direct>(direct.value));
 
