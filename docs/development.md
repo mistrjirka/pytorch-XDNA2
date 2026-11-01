@@ -1022,9 +1022,8 @@ Submission localization changes producer-stage indices, not graph reads or
 channel offsets. Projection rejects invalid reads, unaligned slices and more
 than one dense matrix, which the current window weight controller cannot pack.
 
-`Grad` still controls mask/outside-read dispatch, placement and result
-publication. Dense and prerequisite source/weight phases now use selected
-operand recipes. Those phases must migrate to complete
+`Grad` still controls placement and result publication. Source/weight phases,
+masks and outside-gradient preparation now use selected operand recipes. Those phases must migrate to complete
 operand/prerequisite recipes before the enum or separate controllers can
 retire. This increment removes source reconstruction from input projection,
 not all backward composition cases or the whole-step scheduling gap.
@@ -1095,10 +1094,30 @@ still resolved only at execution, after their producer has run. The existing
 allocation, pack, sync and stream order is unchanged.
 
 The backward geometry phase no longer reconstructs dX operand reads from Grad.
-Masks, outside-gradient preparation dispatch, lazy results and planner hazard
-rules still need migration. All auxiliary extents and external row strides are
+Lazy results and planner hazard rules still need migration. Masks and
+outside-gradient preparation now use the declarations below. All auxiliary extents and external row strides are
 not yet available before effects. These recipes therefore do not complete the
 generic executor, unified optimizer schedule or active whole-step selection.
+
+### Planned backward masks and primary reads
+
+Epilogue mask declarations name a tensor read and one operation: ReLU,
+LeakyReLU with its slope, or a linear coefficient-only pass. Matching retains
+that declaration through speculative resets and finished-gradient fallbacks.
+Submission conversion rejects a missing epilogue mask. Mask preparation reads
+this data rather than rediscovering the operator schema or checking `FromEpi`.
+
+Primary-gradient preparation follows the input plan's declared tensor slot.
+An extras-only stage has no primary slot. The executor no longer carries a
+separate `extras_only` flag or dispatches these reads through `FromOutside`.
+Materialization and mask/gradient ordering stay at their existing execution
+points. No mask tensor is resolved during pure planning.
+
+Backward `Grad` now remains in lazy-result policy and the planner's legacy
+matching/dependency rules, not in operand geometry, source preparation, weights
+or split/phase binding. Common backward handlers, result/hazard recipes, full
+auxiliary/source-layout metadata, B4 scheduling authority and active B5
+selection remain unfinished.
 
 ### Handler-owned forward declarations and allocation
 

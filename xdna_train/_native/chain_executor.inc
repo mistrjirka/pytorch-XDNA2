@@ -2743,8 +2743,10 @@ struct Exec : ExecBase {
     // LeakyReLU's backward reads the activation's input, ReLU's its result
     // (threshold_backward): its record ends with the ReLU, and result > 0
     // exactly where input > 0, so the mask is the same.
-    const bool relu = node(k).op.schema().name() == "aten::threshold_backward";
-    const auto& xt = *tensor_arg(node(k), 1);
+    TORCH_CHECK(S[k].mask, "backward epilogue has no selected mask");
+    const auto& declaration = *S[k].mask;
+    const bool relu = declaration.relu();
+    const auto& xt = planned_tensor(declaration.read());
     const auto m = rows_operand(xt, false);
     const XdnaAct want = relu ? XdnaAct::Relu : XdnaAct::None;
     // Rows of another layout without a pending pointwise (the per-op path's
@@ -2768,8 +2770,8 @@ struct Exec : ExecBase {
     }
     epi[k] = m && m->seg && !other ? *m->seg : XdnaLazySegment();
     epi[k].act = relu ? XdnaAct::Relu : XdnaAct::Leaky;
-    // FromEpi: no activation (slope 1), the mask input is the BatchNorm's z.
-    epi[k].slope = S[k].grad == BackwardStage::FromEpi ? 1.f : relu ? 0.f : float(node(k).inputs[2].toScalar().toDouble());
+    // A coefficient-only pass uses a linear mask over the BatchNorm's z.
+    epi[k].slope = declaration.slope();
     if (S[k].consumer >= 0) {
       auto z = rows_of(*tensor_arg(node(size_t(S[k].consumer)), 1));
       if (!z || !g.npu_rows(*z, cw[k])) return skip("a BatchNorm input not in NPU rows");
@@ -3430,8 +3432,8 @@ struct Exec : ExecBase {
     // Outside gradients (FromOutside of an add: its first operand, the second
     // one is the extra source below).
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromOutside) continue;
-      if (!S[k].extras_only && !prepare_outside(k)) return false;
+      if (!S[k].input_plan.gradient) continue;
+      if (!prepare_outside(k)) return false;
     }
 
     for (size_t k = 0; k < n_st; ++k) out[k] = g.out(output_plans[k]);
@@ -3871,6 +3873,9 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
             : st.grad == Grad::FromEpi ? BackwardStage::FromEpi : st.grad == Grad::FromDxT ? BackwardStage::FromDxT
                                        : BackwardStage::FromOutside;
     bs.gradient_inputs = gradient_source::localize(st.gradient_inputs, [&](int stage) { return local_index(sub, stage); });
+    bs.mask = st.mask;
+    TORCH_CHECK(bs.kind != BackwardStage::Epi || bs.mask, "backward epilogue has no planned mask");
+    if (bs.mask) bs.mask->read();
     bs.conv2 = st.conv2;
     if (st.add >= 0 && (st.grad == Grad::FromPool || st.grad == Grad::FromOutside || (st.grad == Grad::FromDx2 && st.conv2 < 0))) {
       bs.padd = st.add;
@@ -3880,7 +3885,6 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
       bs.extras.push_back(gradient_source::localize(term, rows ? local_index(sub, rows->stage) : -1));
     }
     for (int a : st.sum_adds) bs.sum_adds.push_back(size_t(a));
-    bs.extras_only = st.extras_only;
     bs.up = st.up;
     bs.c0 = st.c0;
     bs.dx_rows = st.dx_rows;

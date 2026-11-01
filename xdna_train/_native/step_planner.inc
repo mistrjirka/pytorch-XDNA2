@@ -247,6 +247,7 @@ struct Stage {
   std::string terms;                 // Epi of an act backward: its gradient's terms (gradient_terms)
   gradient_source::Sum gradient;     // original dense/prerequisite/finished reads
   gradient_source::Selected gradient_inputs;
+  std::optional<backward_mask::Plan> mask;
   // Finished terms retain their tensor read and optional producing-stage
   // slice together, through placement and executor lowering.
   std::vector<gradient_source::Finished> extras;
@@ -1036,6 +1037,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       st.kind = Kind::Epi;
       st.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
       const bool relu = n.op == "aten::threshold_backward.";
+      const auto mask_plan = relu ? backward_mask::Plan{{i, 1}, backward_mask::Relu{}}
+                                  : backward_mask::Plan{{i, 1}, backward_mask::Leaky{float(num(n.args[2]))}};
+      st.mask = mask_plan;
       if (relu ? num(n.args[2]) != 0 : num(n.args[3]) != 0 || num(n.args[2]) > 1.0) {
         why = "act backward: result form / slope / threshold";
       }
@@ -1274,6 +1278,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               st.kind = Kind::Epi;
               st.node = i;
               st.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
+              st.mask = mask_plan;
               local.clear();
             }
           }
@@ -1361,6 +1366,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           o.node = i;
           o.gradient = st.gradient;
           o.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
+          o.mask = mask_plan;
           if (place(o, "bwd", grid_of(*gt), {}, low->needs) < 0) why = "act backward: gradient not ready";
         } else if (s < 0) {
           why = "act backward: gradient not ready";
@@ -1385,6 +1391,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                    d.kind = Kind::Epi;
                    d.node = i;
                    d.grad = Grad::FromEpi;
+                   d.mask = backward_mask::Plan{{i, 1}, backward_mask::Linear{}};
                    d.skip = st.src;
                    d.gradient_inputs = gradient_source::identity({gradient_source::StageRead{{st.src, 0}, false}});
                    const int ds = place(d, "bwd", grid_of(*z), {st.src}, cat.stage_needs("epi"));

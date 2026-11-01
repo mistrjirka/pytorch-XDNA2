@@ -7,6 +7,26 @@
 #include <variant>
 #include <vector>
 
+namespace backward_mask {
+struct Relu {};
+struct Leaky { float slope; };
+struct Linear {};
+struct Plan {
+  gradient_source::Read input;
+  std::variant<Relu, Leaky, Linear> operation;
+
+  gradient_source::Read read() const {
+    if (input.reader < 0 || input.operand < 0) throw std::invalid_argument("invalid backward mask read");
+    return input;
+  }
+  bool relu() const { return std::holds_alternative<Relu>(operation); }
+  float slope() const {
+    if (const auto* leaky = std::get_if<Leaky>(&operation)) return leaky->slope;
+    return relu() ? 0.f : 1.f;
+  }
+};
+}  // namespace backward_mask
+
 namespace backward_inputs {
 struct Tensor { size_t value; };
 struct StageRows { size_t stage; int64_t channel; };
@@ -91,10 +111,10 @@ struct BackwardStage {
   size_t conv = 0;           // FromDx, FromSkip, FromDx2: the conv backward node; FromPool: the pool backward
   int padd = -1;             // FromPool, FromDx2, FromOutside: the add of its gradient and an outside one
   gradient_source::Selected gradient_inputs;
+  std::optional<backward_mask::Plan> mask;
   backward_inputs::Plan input_plan;
   std::vector<gradient_source::Finished> extras;  // retained finished gradient terms
   std::vector<size_t> sum_adds;                // every add of its gradient's sum (lazy results)
-  bool extras_only = false;                    // FromOutside: no gradient of its own, only the extras
   int conv2 = -1;            // FromDx2: the 1x1 stride-2 conv backward added to it (add: that add)
   int up = -1;               // FromUp: the upsample backward
   int64_t c0 = 0;            // FromDx, FromUp, FromSlice: the first dX channel its gradient reads (step_plan::Stage::c0)
@@ -110,7 +130,7 @@ struct BackwardChain {
 };
 
 // The planner retains selected primitive inputs when a catalogue form matches.
-// Grad remains only for prerequisite controllers not yet migrated to recipes.
+// Grad remains for legacy lazy-result policy, not input or mask preparation.
 inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStage>& stages, size_t k) {
   using namespace backward_inputs;
   const auto& stage = stages.at(k);

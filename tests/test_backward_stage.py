@@ -18,6 +18,19 @@ class BackwardStageTest(unittest.TestCase):
 using namespace backward_inputs;
 using B = BackwardStage;
 int main() {
+  backward_mask::Plan relu{{17, 1}, backward_mask::Relu{}};
+  backward_mask::Plan leaky{{19, 1}, backward_mask::Leaky{0.2f}};
+  backward_mask::Plan linear{{23, 1}, backward_mask::Linear{}};
+  assert(relu.relu() && relu.slope() == 0.f && relu.read().reader == 17);
+  assert(!leaky.relu() && leaky.slope() == 0.2f && leaky.read().operand == 1);
+  assert(!linear.relu() && linear.slope() == 1.f && linear.read().reader == 23);
+  backward_mask::Plan negative{{19, 1}, backward_mask::Leaky{-0.2f}};
+  assert(negative.slope() == -0.2f);
+  bool invalid_mask = false;
+  try { backward_mask::Plan{}.read(); }
+  catch (const std::invalid_argument&) { invalid_mask = true; }
+  assert(invalid_mask);
+
   std::vector<B> stages(3);
   stages[0].kind = B::Sum;
   stages[1].kind = B::Epi;
