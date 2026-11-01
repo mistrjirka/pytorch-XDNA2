@@ -5383,6 +5383,13 @@ Param* dw_target(const at::Tensor& weight, const Conv3x3wDwPlan& plan, XdnaConv3
 
 // One step of parameter i on the NPU (torch's fused Adam semantics, adam.py).
 
+// Preserve old P/M/V readers before their pending fills are dropped or S
+// changes. Do this before dW claims: a saved expression may read that gradient.
+// TODO(B4/D3): device-version snapshots instead of host materialization here.
+void preserve_optimizer_readers(const at::Tensor& param, const at::Tensor& m, const at::Tensor& v) {
+  for (const auto* tensor : {&param, &m, &v}) materialize_dependents(allocation_from_tensor(*tensor));
+}
+
 // A step of parameter q before the joined run (torch's fused Adam semantics,
 // adam.py): its state in S current, its scalars in P, both flushed.
 void step_prepare(Param& q, const at::Tensor& param, const at::Tensor& grad, const at::Tensor& m, const at::Tensor& v,
@@ -5522,6 +5529,8 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     bound_batch = std::make_shared<const deferred_batches::Bound>(*demand, std::move(jobs));
     bind_pending_dw_inputs(bound_batch);
   }
+  for (size_t i = 0; i < ps.size(); ++i)
+    if (npu[i].first) preserve_optimizer_readers(ps[i], ms[i], vs[i]);
   std::vector<bool> g_in_state(ps.size(), false);
   // Separate ordered groups preserve host-first/state-second stream order.
   // Both own the same output/emission/completion protocol, not Param pointers.

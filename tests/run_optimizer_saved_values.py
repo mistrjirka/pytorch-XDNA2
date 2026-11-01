@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Saved optimizer values see the old state in planned and per-op execution."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def child(graph):
+    os.environ["XDNA_LAZY_GRAPH"] = str(graph)
+    os.environ.setdefault("XDNA_NPU_MODE", "2")
+    os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
+    import torch
+    import torch.nn.functional as F
+    import xdna_train
+
+    shape = (128, 128, 3, 3)
+    p = torch.full(shape, 0.5, dtype=torch.bfloat16, device="xdna")
+    g = torch.full(shape, 0.25, dtype=torch.bfloat16, device="xdna")
+    m, v = torch.zeros_like(p), torch.zeros_like(p)
+    reference = [torch.full(shape, 0.5, dtype=torch.bfloat16),
+                 torch.zeros(shape, dtype=torch.bfloat16), torch.zeros(shape, dtype=torch.bfloat16)]
+    reference_g = torch.full(shape, 0.25, dtype=torch.bfloat16)
+    before = xdna_train.allocator_stats()
+    for step in (1, 2):
+        torch._fused_adam_([p], [g], [m], [v], [], [torch.tensor(float(step))],
+                           lr=0.1, beta1=0.9, beta2=0.999, weight_decay=0., eps=1e-8,
+                           amsgrad=False, maximize=False)
+        xdna_train.synchronize()
+        torch._fused_adam_([reference[0]], [reference_g], [reference[1]], [reference[2]], [],
+                           [torch.tensor(float(step))], lr=0.1, beta1=0.9, beta2=0.999,
+                           weight_decay=0., eps=1e-8, amsgrad=False, maximize=False)
+        if step == 1:
+            # No host read of the source state. These results are not aliases.
+            ready = xdna_train.allocator_stats()
+            saved = [F.relu(value) for value in (p, m, v)]
+            expected = [value.clone() for value in reference]
+            xdna_train.synchronize()
+            created = xdna_train.allocator_stats()
+            assert created["lazy_created"] - ready["lazy_created"] >= 3, "saved values were not lazy"
+            assert created["lazy_materialized"] == ready["lazy_materialized"], "saved values materialized early"
+            fills = created["npu_adam_host_fills"]
+    updated = xdna_train.allocator_stats()
+    assert updated["npu_adam_params"] - before["npu_adam_params"] == 2, "optimizer was not on the NPU"
+    assert updated["lazy_graph_optimizer_executions"] - before["lazy_graph_optimizer_executions"] == graph, "wrong optimizer entry"
+    assert updated["npu_adam_host_fills"] - fills == 3, "old state was not preserved before overwrite"
+    for name, old, wanted, current, now in zip(("P", "M", "V"), saved, expected, (p, m, v), reference):
+        got = old.cpu()
+        assert torch.equal(got, wanted), (name, "saved", got.flatten()[0], wanted.flatten()[0])
+        got = current.cpu()
+        assert torch.equal(got, now), (name, "current", got.flatten()[0], now.flatten()[0])
+    print(f"graph{graph}: saved and current P/M/V exact, two NPU steps", flush=True)
+
+
+if len(sys.argv) == 3 and sys.argv[1] == "--child":
+    child(int(sys.argv[2]))
+else:
+    # The controller owns no NPU context while its serial children run.
+    for graph in (0, 1):
+        run = subprocess.run([sys.executable, __file__, "--child", str(graph)],
+                             cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=90)
+        print(run.stdout, end="", flush=True)
+        if run.returncode:
+            print(run.stderr, file=sys.stderr, end="", flush=True)
+            raise SystemExit(run.returncode)
+    print("SAVED OPTIMIZER VALUES OK", flush=True)

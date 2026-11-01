@@ -1667,6 +1667,26 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Optimizer saved-value read barrier
+
+Before claiming any dW or changing state, the optimizer preserves live lazy
+readers of every selected parameter and moment. Dropping an unread P/M/V fill
+first loses the old source bytes, even if its logical write epoch still matches.
+Preserve readers before claims too: a saved expression can need the current
+gradient and must not wait on a job already claimed by the same thread.
+
+The barrier reuses the existing dependent materializer. No/dead readers cause
+no fill. A failing read propagates before claims, callback drops or state writes.
+This is correctness compatibility, not finished NPU residency. TODO(B4/D3):
+replace host preservation with device-version snapshots for NPU consumers,
+while retaining this dependency/deadline in the schedule.
+
+The registered two-step test checks saved ReLU(P/M/V) against CPU fused Adam in
+serial graph-off and planned graph-on children. It requires genuinely lazy
+unread values, two real NPU updates, the planned node entry in graph-on mode,
+three necessary old-state fills and exact saved/current P/M/V. Existing steady
+training checks still require no additional host fills without saved readers.
+
 ### Scheduled optimizer node execution
 
 Optimizer executor metadata names a registered node handler. The pure plan
