@@ -524,19 +524,19 @@ struct Grid {
   // block rows (row stride 128 < c).
   // Rows wider than c (a channel slice of wider rows, or padded ones): one
   // buffer of r.row_stride-channel rows.
+  std::optional<size_t> row_offset(const XdnaConvRows& r, int64_t c, int64_t rows = 0, int64_t blk = 0) const {
+    if (!r.npu || !r.base || !r.npu->ptr) return std::nullopt;
+    const auto base = reinterpret_cast<uintptr_t>(r.base), storage = reinterpret_cast<uintptr_t>(r.npu->ptr);
+    if (base < storage || (base - storage) % sizeof(uint16_t)) return std::nullopt;
+    const window_inputs::RowStorage layout{r.strips, r.wp, r.rows, r.row_stride, r.block_stride, r.margin,
+        int64_t((base - storage) / sizeof(uint16_t)), r.npu->bytes};
+    return window_inputs::read_offset(layout, {wp, m_total, c, rows ? rows : read_rows, blk});
+  }
   std::optional<Target> npu_rows(const XdnaConvRows& r, int64_t c, int64_t rows = 0, int64_t blk = 0) const {
-    const bool blocked = r.row_stride < c;
-    if (!r.npu || r.strips != 1 || (blocked && (r.row_stride != 128 || c % 128 || r.block_stride <= 0)) ||
-        r.wp != wp || r.rows != m_total) {
-      return std::nullopt;
-    }
-    const size_t row0 = static_cast<size_t>(r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr) +
-                                            blk * r.block_stride) * 2;
-    if (r.npu->bytes < row0 + static_cast<size_t>(rows ? rows : read_rows) * static_cast<size_t>(r.row_stride) * 2) {
-      return std::nullopt;
-    }
+    const auto offset = row_offset(r, c, rows, blk);
+    if (!offset) return std::nullopt;
     flush_for_npu_read(*r.npu, "conv chain input");
-    return Target{r.npu->bo, row0};
+    return Target{r.npu->bo, uint64_t(*offset)};
   }
   // A stage's output buffer (c-channel rows) as the rows of a new tensor.
   // rs: rows of rs channels from padded grid row 0 at offset 0 instead (a

@@ -16,6 +16,7 @@ class WindowInputsTest(unittest.TestCase):
 #include "window_inputs.h"
 #include <cassert>
 #include <type_traits>
+#include <limits>
 using namespace window_inputs;
 int main() {
   std::shared_ptr<int> slot;
@@ -37,6 +38,42 @@ int main() {
   unbound();
   static_assert(std::is_invocable_v<decltype(&value_slot<int>), std::shared_ptr<int>&>);
   static_assert(!std::is_invocable_v<decltype(&value_slot<int>), std::shared_ptr<int>&&>);
+  RowStorage storage{1, 18, 324, 128, 51200, 19, 19 * 128, 2 * 51200 * 2};
+  RowRead read{18, 324, 128, 384, 0};
+  assert(read_offset(storage, read) == 0);
+  auto slice = storage;
+  slice.base += 64;
+  read.channels = 64;
+  assert(read_offset(slice, read) == 128);
+  read.channels = 256;
+  read.block = 1;
+  assert(read_offset(storage, read) == 51200 * 2);
+  read.block = 0;
+  auto short_buffer = storage;
+  short_buffer.bytes = (384 * 128 - 1) * 2;
+  assert(!read_offset(short_buffer, read));
+  auto invalid_rows = storage;
+  invalid_rows.base = -1;
+  assert(!read_offset(invalid_rows, read));
+  invalid_rows = storage;
+  invalid_rows.margin = 20;
+  assert(!read_offset(invalid_rows, read));
+  invalid_rows = storage;
+  invalid_rows.row_stride = 64;
+  assert(!read_offset(invalid_rows, read));
+  invalid_rows = storage;
+  invalid_rows.strips = 2;
+  assert(!read_offset(invalid_rows, read));
+  read.wp = 20;
+  assert(!read_offset(storage, read));
+  read.wp = 18;
+  read.read_rows = std::numeric_limits<int64_t>::max();
+  assert(!read_offset(storage, read));
+  read.read_rows = 384;
+  read.block = std::numeric_limits<int64_t>::max();
+  assert(!read_offset(storage, read));
+  read.block = -1;
+  assert(!read_offset(storage, read));
   Inputs inputs{{StageRows{3, 0, false}, 2, 128, Weights::Dense, false}};
   auto normal = layout(inputs);
   assert(normal.chunks == 2 && normal.dense_objects == 18 && normal.direct_dense);

@@ -806,6 +806,23 @@ remain migration handlers. This is not the complete generic executor. Forward pr
 lowering and B4's single schedule, general engine coverage and compatibility
 retirement remain open.
 
+### Metadata-only row extents
+
+`window_inputs::RowStorage` and `RowRead` describe BF16 row geometry and bounds
+without a device handle or host pointer. `read_offset` chooses a byte offset
+without allocating, reading data or flushing caches. It checks grid agreement,
+channel blocking, margins and the complete requested span. Element-count
+comparisons reject negative offsets and multiplication overflow before a byte
+address is formed.
+
+`Grid::row_offset` adapts existing published rows to that pure contract.
+`Grid::npu_rows` still performs the device-read flush at the same successful
+call sites. Separating a valid view from synchronizing it is required for
+metadata-only lowering; it does not yet make `rows_operand` effect-free.
+That helper may materialize composite values or synchronize segment sources.
+Whole-step recipes must use planned producer layouts, not call those effectful
+readers while selecting programs.
+
 ### Prepared row-value slots
 
 Tensor and prerequisite inputs both refer to stable producer-owned slots through

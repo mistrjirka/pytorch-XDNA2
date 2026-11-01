@@ -44,6 +44,38 @@ template <typename T>
 inline ValueSlot<T> value_slot(std::shared_ptr<T>& slot) {
   return std::cref(slot);
 }
+// BF16 element offsets describe a read without a BO, host pointer or sync.
+struct RowStorage {
+  int64_t strips, wp, rows, row_stride, block_stride, margin, base;
+  size_t bytes;
+};
+struct RowRead {
+  int64_t wp, rows, channels, read_rows, block;
+};
+
+inline std::optional<size_t> read_offset(const RowStorage& storage, const RowRead& read) {
+  if (storage.strips != 1 || storage.wp != read.wp || storage.rows != read.rows ||
+      read.wp <= 0 || read.rows <= 0 || read.channels <= 0 || read.read_rows <= 0 || read.block < 0 ||
+      storage.row_stride <= 0 || storage.block_stride < 0 || storage.margin < 0 || storage.base < 0)
+    return std::nullopt;
+  const bool blocked = storage.row_stride < read.channels;
+  if (blocked && (storage.row_stride != 128 || read.channels % 128 || storage.block_stride <= 0))
+    return std::nullopt;
+  const uint64_t capacity = storage.bytes / sizeof(uint16_t);
+  const uint64_t base = uint64_t(storage.base), stride = uint64_t(storage.row_stride);
+  const uint64_t margin = uint64_t(storage.margin), block = uint64_t(read.block);
+  const uint64_t block_stride = uint64_t(storage.block_stride);
+  if (base > capacity || margin > base / stride) return std::nullopt;
+  uint64_t offset = base - margin * stride;
+  if (block) {
+    if (!block_stride || block > (capacity - offset) / block_stride) return std::nullopt;
+    offset += block * block_stride;
+  }
+  // Compare element extents before multiplying, including malformed metadata.
+  if (uint64_t(read.read_rows) > (capacity - offset) / stride) return std::nullopt;
+  return size_t(offset * sizeof(uint16_t));
+}
+
 struct Layout {
   int64_t chunks = 0, dense_chunks = 0, identity_chunks = 0;
   size_t dense_objects = 0, identity_objects = 0;
