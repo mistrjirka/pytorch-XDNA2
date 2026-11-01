@@ -547,6 +547,34 @@ bindings, with unchanged typed streams and native cold coordination. Offline
 checks retain only the two known missing-pytest imports. The existing U-Net
 fallback and the previously reproduced intermittent StyleNet issue remain open.
 
+### Planned deferred batch starts
+
+The pure step plan owns after-node batch-start actions. Lowerings declare
+`deferred_batch`, and executors declare `consumes_batches`. A non-consuming
+flush starts each batch after its last producer. A submission that consumes
+the batch owns its execution instead. Runtime handlers supply the effect,
+without another operator-schema scan or `plan_wu` scheduling policy.
+
+The plan report includes `batch_starts` as engine ids and graph sequence
+numbers. `run_step_planner.py` checks backward-only flushes, host tails,
+consuming submissions and changed catalogue metadata. Unknown runtime handlers
+are rejected at catalogue loading.
+
+This preserves current dW-after-last-dX ordering. Deferred jobs remain execution
+details. TODO(B4): move per-parameter optimizer dependencies, mutation,
+accumulation, clipping and host-read deadlines into the same schedule and
+retire the separate optimizer hook as a scheduling authority. The learned
+per-op K policy remains until C1 retires that compatibility path. Batch actions do not choose programs. Whole-step program selection remains
+unfinished.
+Both parked WIPs and the StyleNet exact-loss issue remain open.
+
+Verification: the catalogue-driven scheduling checks, full native regression,
+six-step ResNet18 and quick_check pass. A fresh four-step five-model run has
+exact baseline losses, numerical bindings and stream counts. Native cold
+coordination also passes. Offline checks have 153 passes and the same two
+missing-pytest imports. This successful run does not close the earlier
+intermittent StyleNet failures or clear either parked WIP.
+
 ### Host row-cache identity
 
 The chain's host row cache keys packed data by the existing tensor content/view

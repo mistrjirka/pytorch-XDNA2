@@ -610,6 +610,13 @@ void async_dw_maybe_kick() {
   if (k > 0 && policy.epoch_dx.load() >= k) DeferredJobLauncher::instance().kick();
 }
 
+// Engine runtimes supply the effects. The planner chooses their timing.
+const std::map<std::string, std::function<void()>>& deferred_batch_starters() {
+  static const auto* handlers = new std::map<std::string, std::function<void()>>{
+      {"dw", [] { if (async_dw_enabled()) DeferredJobLauncher::instance().kick(); }}};
+  return *handlers;
+}
+
 // Codes shared with the kernels in conv_pack.cpp (kAct*).
 enum class XdnaAct : int { None = 0, Leaky = 1, Relu = 2 };
 
@@ -10491,7 +10498,8 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   }();
   (void)evictor;
   ReplayArena* arena = nullptr;
-  bool has_plan = false, plan_wu = false;
+  bool has_plan = false;
+  std::map<size_t, std::vector<std::string>> batches_after;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");
     std::lock_guard<std::mutex> replays_lock(replays_mutex);
@@ -10532,6 +10540,8 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       arena = entry.arena.get();
     }
     const auto& plan = entry.plan;
+    if (has_plan)
+      for (const auto& start : plan.batch_starts) batches_after[size_t(start.after)].push_back(start.engine);
     for (const auto& sub : plan.subs) {
       if (sub.stages.empty()) continue;
       if (chain_dry_run().on) chain_dry_run().found.push_back(step_plan::describe_submission(g, plan, sub));
@@ -10540,10 +10550,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
       // The weight-update submission runs inside its optimizer node
       // (adam_engine::run_fused: every planned dW, then the step).
-      if (sub.executor == "weight_update") {
-        plan_wu = true;
-        continue;
-      }
+      if (sub.executor == "weight_update") continue;
       if (sub.executor == "fwd") {
         auto c = step_plan::forward_chain(plan, sub);
         chains.emplace(size_t(sub.start), std::move(c));
@@ -10574,14 +10581,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // planner missed) runs its nodes per op, never a chain again.
   thread_local bool in_chain = false;
   std::unordered_map<size_t, LazyResult> lazy;
-  // The step's pending dWs start after its last conv backward (the last dX:
-  // plan rule "dW batched after the last dX"), unless the flush holds the
-  // weight-update submission, which runs them with the optimizer step.
-  int64_t last_dw = -1;
-  if (has_plan && !plan_wu) {
-    for (size_t i = 0; i < order.size(); ++i)
-      if (order[i]->op.schema().name() == "aten::convolution_backward_overrideable") last_dw = int64_t(i);
-  }
+  // Batch starts belong to the pure plan. Deferred jobs only execute them.
   struct PlanStart {
     bool was = g_dw_start_by_plan;
     explicit PlanStart(bool on) { g_dw_start_by_plan = on; }
@@ -10605,7 +10605,8 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     } else {
       execute_node(*order[i]);
     }
-    if (int64_t(i) == last_dw && async_dw_enabled()) DeferredJobLauncher::instance().kick();
+    if (const auto starts = batches_after.find(i); starts != batches_after.end())
+      for (const auto& engine : starts->second) deferred_batch_starters().at(engine)();
   }
 }
 
@@ -12311,12 +12312,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       TORCH_CHECK(c.image_of.count(profile), "XDNA planner catalogue: executor ", name.cast<std::string>(),
                   ": unknown profile ", profile);
       c.profile_of[name.cast<std::string>()] = profile;
+      const auto executor = e.cast<py::dict>();
+      if (executor.contains("consumes_batches"))
+        for (const auto& value : executor["consumes_batches"]) {
+          const auto engine = value.cast<std::string>();
+          TORCH_CHECK(deferred_batch_starters().count(engine), "XDNA planner catalogue: no batch handler for ", engine);
+          TORCH_CHECK(c.consumed_batches[name.cast<std::string>()].insert(engine).second,
+                      "XDNA planner catalogue: duplicate consumed batch ", engine);
+        }
     }
     for (const auto& e : d["lowerings"]) {
       step_plan::Lowering l;
       l.name = e["name"].cast<std::string>();
       l.check = e["check"].cast<std::string>();
       l.executor = e["executor"].cast<std::string>();
+      if (e.contains("deferred_batch")) {
+        l.deferred_batch = e["deferred_batch"].cast<std::string>();
+        TORCH_CHECK(deferred_batch_starters().count(l.deferred_batch),
+                    "XDNA planner catalogue: no batch handler for ", l.deferred_batch);
+      }
       TORCH_CHECK(step_plan::kChecks.count(l.check), "XDNA planner catalogue: ", l.name, ": unknown check ", l.check);
       // The executors are native code: a catalogue names only these.
       TORCH_CHECK((l.executor == "fwd" || l.executor == "bwd" || l.executor == "weight_update") &&
@@ -12378,6 +12392,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           entry.contains("submission_prefix") ? entry["submission_prefix"].cast<std::string>() : std::string{}});
       streams.image_order.push_back(name.cast<std::string>());
     }
+    auto require_engine = [&](const std::string& engine) {
+      TORCH_CHECK(std::find(streams.image_order.begin(), streams.image_order.end(), engine) != streams.image_order.end(),
+                  "XDNA planner catalogue: unknown batch engine ", engine);
+    };
+    for (const auto& lowering : c.lowerings)
+      if (!lowering.deferred_batch.empty()) require_engine(lowering.deferred_batch);
+    for (const auto& [executor, engines] : c.consumed_batches)
+      for (const auto& engine : engines) require_engine(engine);
     const auto window = programs["window_stream"].cast<py::dict>();
     auto names = [](const py::handle& value) {
       TORCH_CHECK(py::isinstance<py::list>(value), "XDNA program stream catalogue: names must be a list");

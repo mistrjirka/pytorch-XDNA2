@@ -51,6 +51,18 @@ class PlannerCatalogueTest(unittest.TestCase):
         with unittest.mock.patch.object(pc, "EXECUTORS", bad), self.assertRaisesRegex(ValueError, "unknown profile"):
             pc.catalogue()
 
+    def test_batch_metadata_rejects_unknown_or_malformed_engines(self):
+        for batch in ("unknown", "", ["dw"]):
+            bad = (dict(pc.LOWERINGS[0], deferred_batch=batch), *pc.LOWERINGS[1:])
+            with self.subTest(batch=batch), unittest.mock.patch.object(pc, "LOWERINGS", bad), \
+                    self.assertRaisesRegex(ValueError, "deferred batch"):
+                pc.catalogue()
+        for batches in (("unknown",), ("dw", "dw"), "dw", (["dw"],)):
+            bad = {**pc.EXECUTORS, "fwd": {"profile": "window", "consumes_batches": batches}}
+            with self.subTest(batches=batches), unittest.mock.patch.object(pc, "EXECUTORS", bad), \
+                    self.assertRaisesRegex(ValueError, "consumed batch"):
+                pc.catalogue()
+
     def test_compiler_feedback_is_pending_until_verified_and_atomically_published(self):
         from xdna_train._designs.program_catalogue import ProgramRequest
 

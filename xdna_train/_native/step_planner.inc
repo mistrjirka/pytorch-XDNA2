@@ -106,6 +106,7 @@ std::string program_for(unsigned needs, std::string* why = nullptr) {
 // an entry runs on the host ("no engine").
 struct Lowering {
   std::string name, check, executor;
+  std::string deferred_batch;
   std::vector<std::string> stages;
   // Act backward: per sorted gradient-term sum its source, and the terms that
   // may be read as finished tensors ("outside") when their form is not listed.
@@ -128,6 +129,7 @@ struct Catalogue {
   // are built into, or "" when its program is chosen by fragments
   // (program_for).  Another profile is a data-path boundary.
   std::map<std::string, std::string> profile_of, image_of;
+  std::map<std::string, std::set<std::string>> consumed_batches;
   const std::string& profile(const std::string& executor) const { return profile_of.at(executor); }
   bool by_fragments(const std::string& executor) const { return image_of.at(profile(executor)).empty(); }
   std::unordered_map<std::string, size_t> by_op;
@@ -262,12 +264,40 @@ struct Submission {
   int start = 0;  // node: the submission runs before it
   std::vector<int> stages;
 };
+struct BatchStart {
+  int after;
+  std::string engine;
+};
 struct Plan {
   std::vector<Stage> stages;
   std::vector<Submission> subs;
+  std::vector<BatchStart> batch_starts;
   std::vector<std::string> placement;  // per node
   std::vector<int> dropped;            // nodes of submissions without an engine (plan_step reruns)
 };
+
+// Batch timing is plan data, not a second schema scan in the executor.
+// A consuming submission owns its batch. Otherwise start after the final
+// producer has registered its work, preserving the last-dX barrier.
+std::vector<BatchStart> plan_batch_starts(const Graph& graph, const std::vector<Submission>& submissions) {
+  const auto& cat = catalogue();
+  std::map<std::string, int> last;
+  for (size_t i = 0; i < graph.size(); ++i)
+    if (const auto* lowering = cat.find(graph[i].op); lowering && !lowering->deferred_batch.empty())
+      last[lowering->deferred_batch] = int(i);
+  for (const auto& submission : submissions) {
+    if (submission.stages.empty()) continue;
+    const auto consumed = cat.consumed_batches.find(submission.executor);
+    if (consumed != cat.consumed_batches.end())
+      for (const auto& engine : consumed->second) last.erase(engine);
+  }
+  std::vector<BatchStart> result;
+  for (const auto& [engine, node] : last) result.push_back({node, engine});
+  std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
+    return std::make_pair(left.after, left.engine) < std::make_pair(right.after, right.engine);
+  });
+  return result;
+}
 
 const Tensor* T(const Node& n, size_t i) {
   return i < n.args.size() && n.args[i].kind == Value::Tensor_ ? &n.args[i].t : nullptr;
@@ -1554,7 +1584,10 @@ Plan plan_step(const Graph& g) {
   std::unordered_set<int> banned;
   for (;;) {
     Plan p = plan_pass(g, banned);
-    if (p.dropped.empty()) return p;
+    if (p.dropped.empty()) {
+      p.batch_starts = plan_batch_starts(g, p.subs);
+      return p;
+    }
     banned.insert(p.dropped.begin(), p.dropped.end());
   }
 }
@@ -1803,7 +1836,13 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
   namespace py = pybind11;
   const auto& kinds = kKindNames;
   static const char* grads[] = {"dx", "skip", "out", "dx2", "epi", "pool", "up", "slice", "dxt"};
-  py::list placement, subs;
+  py::list placement, subs, batches;
+  for (const auto& start : p.batch_starts) {
+    py::dict action;
+    action["after"] = g[size_t(start.after)].seq;
+    action["engine"] = start.engine;
+    batches.append(action);
+  }
   for (size_t i = 0; i < g.size(); ++i) placement.append(py::make_tuple(g[i].seq, g[i].op, p.placement[i]));
   for (const auto& s : p.subs) {
     if (s.stages.empty()) continue;
@@ -1847,6 +1886,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
   py::dict out;
   out["placement"] = placement;
   out["submissions"] = subs;
+  out["batch_starts"] = batches;
   out["stages"] = stages;
   return out;
 }

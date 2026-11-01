@@ -11,6 +11,7 @@ the graph.
 Run: PYTHONPATH=<repo> python tests/run_step_planner.py
 """
 import os
+import copy
 import sys
 
 os.environ["XDNA_LAZY_GRAPH"] = "1"
@@ -87,6 +88,44 @@ allowed = {"aten::add_.Tensor", "aten::_fused_adam_.", "aten::mean.", "aten::pow
 check("only loss, optimizer and counters on the host", host <= allowed, str(sorted(host - allowed)))
 dx = [where for _, op, where in plan["placement"] if op == "aten::convolution_backward_overrideable."]
 check("block conv dX inside the backward submission", sum(w.startswith("dX in") for w in dx) == 4, str(dx))
+# The pure plan owns deferred batch timing. A consuming submission suppresses
+# a separate start, while a backward-only flush starts after its last producer.
+check("optimizer submission owns its dW batch", plan["batch_starts"] == [], str(plan["batch_starts"]))
+without_optimizer = [n for n in nodes if not n["op"].startswith("aten::_fused_adam")]
+backward_nodes = [n for n in without_optimizer if n["op"] == "aten::convolution_backward_overrideable."]
+expected_batch = [{"after": backward_nodes[-1]["seq"], "engine": "dw"}]
+check("backward-only flush: one final producer barrier",
+      _C.plan_step_graph(without_optimizer)["batch_starts"] == expected_batch, str(expected_batch))
+tail = copy.deepcopy(without_optimizer[-1])
+tail.update(op="test::host_tail.", seq=max(n["seq"] for n in without_optimizer) + 1)
+check("host tail does not move the batch barrier",
+      _C.plan_step_graph([*without_optimizer, tail])["batch_starts"] == expected_batch)
+from xdna_train import planner_catalogue
+original_catalogue = planner_catalogue.catalogue()
+try:
+    changed = copy.deepcopy(original_catalogue)
+    for lowering in changed["lowerings"]:
+        if lowering["check"] == "convolution_backward":
+            lowering.pop("deferred_batch", None)
+        if lowering["check"] == "convolution":
+            lowering["deferred_batch"] = "dw"
+    _C.set_planner_catalogue(changed)
+    forward_nodes = [n for n in without_optimizer if n["op"] == "aten::convolution_overrideable."]
+    check("batch producer selection is catalogue data",
+          _C.plan_step_graph(without_optimizer)["batch_starts"] == [{"after": forward_nodes[-1]["seq"], "engine": "dw"}])
+    changed["executors"]["fwd"]["consumes_batches"] = ["dw"]
+    _C.set_planner_catalogue(changed)
+    check("batch ownership is executor catalogue data", _C.plan_step_graph(without_optimizer)["batch_starts"] == [])
+    changed["executors"]["fwd"]["consumes_batches"] = ["missing"]
+    rejected = False
+    try:
+        _C.set_planner_catalogue(changed)
+    except (RuntimeError, ValueError):
+        rejected = True
+    check("unknown batch runtime rejected", rejected)
+finally:
+    _C.set_planner_catalogue(original_catalogue)
+
 # 64-channel handoffs (narrow rows) in the same submissions as 128-channel
 # ones: stem 128 -> 64, a 64-channel block, a 64 -> 128 transition.
 mixed = nn.Sequential(nn.Conv2d(128, 64, 3, padding=1, bias=False), Block(64),

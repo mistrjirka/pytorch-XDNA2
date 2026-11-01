@@ -99,7 +99,7 @@ LOWERINGS = (
     {"name": "upsample_backward", "ops": ("aten::upsample_nearest2d_backward.",), "stages": ("up",), "executor": "bwd",
      "needs": (), "check": "upsample_backward"},
     {"name": "convolution_backward", "ops": ("aten::convolution_backward_overrideable.",), "stages": ("dx",),
-     "executor": "bwd", "needs": (), "check": "convolution_backward"},
+     "executor": "bwd", "needs": (), "check": "convolution_backward", "deferred_batch": "dw"},
     # The optimizer step of the parameters the engine steps, with the dW of
     # each one a conv backward of the step made: one weight-update
     # submission after every dX (the weight_update program: dW, Adam, packs).
@@ -127,7 +127,7 @@ PROFILES = {
 EXECUTORS = {
     "fwd": {"profile": "window"},
     "bwd": {"profile": "window"},
-    "weight_update": {"profile": "shared"},
+    "weight_update": {"profile": "shared", "consumes_batches": ("dw",)},
 }
 
 # In-place ops whose written self a later reader takes as the stage's output.
@@ -144,10 +144,16 @@ def shared_image(family: str) -> tuple[str, str]:
 
 
 def catalogue() -> dict:
+    from ._designs.program_catalogue import catalogue as programs
+
+    program_data = programs()
+    engines = set(program_data["engines"])
     ops = [op for entry in LOWERINGS for op in entry["ops"]]
     if len(ops) != len(set(ops)):
         raise ValueError("an op has two lowerings")
     for entry in LOWERINGS:
+        if "deferred_batch" in entry and (not isinstance(entry["deferred_batch"], str) or entry["deferred_batch"] not in engines):
+            raise ValueError(f"{entry['name']}: unknown deferred batch")
         if entry["executor"] not in EXECUTORS:
             raise ValueError(f"{entry['name']}: unknown executor {entry['executor']}")
         if unknown_kinds := set(entry["stages"]) - set(STAGE_KINDS):
@@ -159,9 +165,12 @@ def catalogue() -> dict:
     for name, executor in EXECUTORS.items():
         if executor["profile"] not in PROFILES:
             raise ValueError(f"executor {name}: unknown profile {executor['profile']}")
-    from ._designs.program_catalogue import catalogue as programs
+        batches = executor.get("consumes_batches", ())
+        if (not isinstance(batches, (tuple, list)) or any(not isinstance(batch, str) for batch in batches) or
+                len(set(batches)) != len(batches) or not set(batches) <= engines):
+            raise ValueError(f"executor {name}: unknown or duplicate consumed batch")
 
-    return {"schema": 2, "programs": programs(), "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
+    return {"schema": 2, "programs": program_data, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
             "in_place_outputs": list(IN_PLACE_OUTPUTS), "profiles": {k: dict(v) for k, v in PROFILES.items()},
             "executors": {k: dict(v) for k, v in EXECUTORS.items()}}
 
