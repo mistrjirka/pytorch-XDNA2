@@ -402,18 +402,14 @@ persistent optimizer state: gradient relative RMS 0.00547-0.00565, P/M/V within
 one bf16 ulp and both packs byte-exact. Full regression and quick_check pass.
 All existing cached streams and linked core resources remain exact.
 
-TODO: diagnose intermittent `style_net` loss drift when it runs after the other
-four zoo models in one process. It reproduces with both previous and current
-byte-identical image payloads, but not in four isolated old/new runs. Two full
-current-cache repeats match all baseline losses and numerical bindings exactly.
-Keep the exact comparator. A post-flush state diagnostic also reproduced drift
-in an isolated run. In that comparison all parameter/gradient/moment hashes
-match after step 1, but gradients first differ after step 2, starting at
-`upconv1.conv.weight` in reverse network order. Its BatchNorm parameter gradients
-and the later decoder's gradients match. The extra reads perturb buffer use,
-so this localizes the observed region without establishing a cause. Revisit
-replay, lifetime and coherency before changing native program selection.
-This is not a performance result.
+Earlier verification found intermittent `style_net` drift on byte-identical
+programs, including an isolated run. State reads first localized it before
+`upconv1.conv.weight` dW, but also changed whether it occurred. The later
+standalone reproduction identified a prologue write into a prefetched
+coefficient slot. See [prologue store ownership](#prologue-store-ownership).
+The corrected kernel passes the unchanged exact five-model comparator. Preserve
+the earlier failures as diagnostic evidence, not as current unresolved gates.
+No training-step performance result follows from this correction.
 
 ### Native program candidate selection
 
@@ -471,8 +467,8 @@ No Python callback under the lazy-graph lock is permitted as a shortcut.
 Verification covers actual ready and rejected compiler manifests, cyclic native
 selection, cold whole-step build proposals and cached rejection without another
 compile. All 19 managed build checks pass. Existing cached instructions and core
-resources remain exact. Full regression and quick_check pass. The separate
-five-model exact-loss check still reports the recorded `style_net` drift. All
+resources remain exact. Full regression and quick_check pass. The original
+five-model exact-loss check recorded the pre-fix `style_net` drift. All
 five models retain exact numerical submission bindings.
 
 ### Native cold-result transport
@@ -502,8 +498,8 @@ Verification covers real ready images, code overflows and measured final-link
 data overflows through the native loader. The cross-language tests reject
 foreign requests, malformed lengths, duplicate cores, invented capacities and
 inconsistent publication. All 20 managed build checks, mixed-engine numerics,
-full regression, six-step ResNet18 and quick_check pass. The intermittent
-StyleNet drift remains a separate open issue.
+full regression, six-step ResNet18 and quick_check pass. That verification predates the
+prologue ownership correction and its exact five-model check.
 
 ### Native cold coordination
 
@@ -545,7 +541,7 @@ Verification: full native regression, six-step ResNet18 and quick_check pass.
 A fresh four-step five-model run keeps exact baseline losses and numerical
 bindings, with unchanged typed streams and native cold coordination. Offline
 checks retain only the two known missing-pytest imports. The existing U-Net
-fallback and the previously reproduced intermittent StyleNet issue remain open.
+fallback remains. This check predates the prologue ownership correction.
 
 ### Prologue store ownership
 
@@ -570,6 +566,25 @@ Build its host probe with `tests/build_sum_buffer_hw.py OUTPUT`, then run
 caches. It never compiles an NPU key during a test. The fixture needs the
 `g15_w38_c2_s2x128-2x128_p_a2` stream and its `coef+epilogue` image.
 
+### Catalogue stage handlers
+
+Forward stream lowering, host-object setup and result publication dispatch
+through registered stage handlers selected by `stage_handlers.fwd`. Each
+handler owns those phases for its engine or fragment role. Shape and tap
+variants reuse the existing numerical methods in unchanged order. The native
+loader rejects unknown, missing or wrong-kind handlers before replacing the
+live catalogue. Chain stages retain stable registry pointers, not per-step
+callback allocations or Python objects.
+
+This is the first handler migration, not a unified executor. Forward binding
+and preparation, backward variants, the Kind/Grad adapter and optimizer
+scheduling still need to move to the common stage protocol. Whole-step program
+selection remains inactive. No numerical kernel or stream-cache source changes.
+
+The handler gate checks captured-plan equivalence, registry validation, full
+regression and exact five-model losses, streams and numerical bindings. Binding
+equivalence alone does not establish numerical correctness.
+
 ### Retained gradient decomposition
 
 The planner decomposes an activation gradient once into ordered term reads
@@ -588,7 +603,7 @@ Verification preserves every old plan-report field on the five captured zoo
 graphs. Nested and in-place-add origin tests, full native regression, six-step
 ResNet18, quick_check and retained-trace native coordination pass. Offline
 discovery passes 156 of 158 tests, with the two known missing-pytest imports.
-This metadata increment does not repeat or clear the strict StyleNet failures.
+This metadata increment did not itself clear the pre-fix StyleNet failures.
 
 ### Pooled device-view ownership
 
@@ -608,7 +623,7 @@ before final verification. The diagnostic-free native build passed the compiled
 ownership tests, host-view regression, full hardware/lazy regression, six-step
 ResNet18, quick_check and native coordination over retained five-model traces.
 Offline discovery ran 158 tests: 156 passed, with only the two known missing
-pytest imports failing. The strict StyleNet failures remain open.
+pytest imports failing. The later prologue ownership correction addresses the reproduced StyleNet cause.
 
 ### Program-context ownership foundation
 
@@ -627,20 +642,21 @@ It retains data BOs and one uploaded instruction BO across context retirement,
 reloads the image and repeats without repatching or rewriting instructions.
 This must pass before runtime migration can retire compatibility contexts.
 
-TODO(B5): this is not production context integration. The compatibility raw
-kernel cache still has process lifetime. Migrate dispatch holders to leases,
-verify actual capacity failure reporting and reclaim idle contexts under
-pressure before activating new generic images alongside compatibility images.
-No arbitrary context limit or new environment switch is introduced here.
+The foundation alone did not migrate production holders. The production leases
+below now cover window/dW/Adam/submission execution. TODO(B5): verify actual
+capacity failure reporting and add safe idle reclamation under pressure before
+activating arbitrary generic images alongside compatibility images. Older
+GEMM/full-frame/region holders still follow their own lifetime rules. Do not
+invent a context limit or add a new environment switch.
 
 Verified with installed XRT 2.21.75: the fold result and untouched padding are
 exact before and after three context retire/reload cycles, retaining the same
 device addresses and once-uploaded instruction BO. Native full regression,
 six-step ResNet18, quick_check and fresh four-step five-model loss/binding/
 stream equivalence pass. Offline checks have 155 passes and the same two
-missing-pytest imports. Existing StyleNet failure evidence remains open.
+missing-pytest imports. The later prologue ownership section records the pre-fix StyleNet cause.
 
-### Production context leases in migration
+### Production context leases
 
 Window, dW, Adam and shared submissions now retain image identities instead
 of raw context pointers. They acquire physical leases through instruction
@@ -655,15 +671,15 @@ releases only unleased entries. A timed-out poisoned device cannot use it.
 `run_program_contexts.py` compares untouched and forcibly retired execution in
 serial per-op and graph-mode processes, including optimizer state and replay.
 
-Verification is incomplete: forced retirement has exact six-step losses and
+Verification on the corrected prologue keeps exact six-step losses and
 model/optimizer state in per-op and graph modes (12 and 22 retired contexts,
-9 graph replays). Standalone reload, units and full native regression pass.
-The unchanged strict five-model gate fails on StyleNet steps 3/4, while all
-five numerical bindings and streams match. This migration remains isolated,
-not merged or cleared by its passing lifetime tests.
+9 graph replays), including retirement before backward and after the optimizer.
+The standalone three-reload proof, full native regression and unchanged strict
+five-model loss/binding/stream gate pass. The retirement check is registered in
+quick_check, and that updated list passes too.
 
-TODO(B5): clear the strict numerical gate before integrating this migration. Older GEMM/full-frame/
-region holders still have their own lifetime rules and do not join this cache.
+TODO(B5): older GEMM/full-frame/region holders still have their own lifetime
+rules and do not join this cache.
 Automatic capacity-pressure recovery and active whole-step image selection
 remain unfinished. No guessed firmware limit or new runtime switch is added.
 The B4 parameter hazards and B2/B3 term/handler work remain open.
@@ -687,7 +703,7 @@ accumulation, clipping and host-read deadlines into the same schedule and
 retire the separate optimizer hook as a scheduling authority. The learned
 per-op K policy remains until C1 retires that compatibility path. Batch actions do not choose programs. Whole-step program selection remains
 unfinished.
-Both parked WIPs and the StyleNet exact-loss issue remain open.
+This batch-action increment alone did not clear the then-parked runtime gates.
 
 Verification: the catalogue-driven scheduling checks, full native regression,
 six-step ResNet18 and quick_check pass. A fresh four-step five-model run has
@@ -737,7 +753,7 @@ Verification: full native regression, six-step ResNet18 and quick_check pass.
 Fresh four-step runs of all five zoo models keep exact baseline losses and
 numerical bindings, unchanged streams and valid native coordination. Offline
 checks have 152 passes and the same two missing-pytest import errors. The known
-U-Net fallback and intermittent StyleNet issue remain open.
+U-Net fallback remains. This check predates the prologue ownership correction.
 
 This migrates finished terms only. Dense dX and prerequisite-producing terms
 still use the documented Grad adapter. Their retained term representation,
@@ -745,11 +761,11 @@ generic handlers and the single B4 schedule remain open.
 
 ### Explicit row-value bindings
 
-Experimental WIP only: full regression passes, but the uninstrumented strict
-StyleNet loss comparison fails. A frozen old binary passes while the new one
-drifts. All lowered streams, bindings and actual row views match the previous
-resolver. Instrumentation masks or fails to reproduce the loss issue, so it is
-not a fix. This increment is not merged into the verified work branch.
+The corrected-prologue verification passes full native regression and the
+unchanged strict five-model loss/binding/stream gate. Earlier uninstrumented
+runs failed despite exact row-view resolution. Instrumentation masked the
+later-proven coefficient-slot overwrite, so those passing diagnostics alone
+were not sufficient to accept the migration.
 
 Backward inputs name producer-stage rows, retained tensor rows or a
 prerequisite-buffer value. There is no implicit `OwnRows` reference or
@@ -817,9 +833,8 @@ boundary. `xdna_tools.design_sources.program_source_identity` supplies the same
 source/toolchain identity at runtime configuration and compiler publication.
 No new environment switch selects this service.
 
-Pending integration: the queue/wait tests and full regression pass, but its
-fresh StyleNet exact-loss gate failed. Keep this progress change isolated until
-that gate is resolved. It does not contain the explicit-value WIP.
+Shared progress integration passes queue/wait contracts, full regression and
+the unchanged strict five-model gate on the corrected prologue.
 
 Native queue events also feed the shared build progress and public wait barrier.
 Pending counts cover all queued families and native program jobs, not a sum of
@@ -846,10 +861,11 @@ or a fix for the intermittent StyleNet issue.
 
 The active graph caller still needs lowering separated from loading, including
 phase/pool pre-runs. B2/B3 term-based generic stages and B4 unified scheduling
-remain open. The current process-lifetime compatibility contexts must become
-safely retained and retired before active image loading changes. C1 per-op
+remain open. Production window/dW/Adam/submission contexts now use the leases
+above. Older holders and capacity-pressure policy still need integration. C1 per-op
 plans, D general head/loss/optimizer/layout coverage and E cleanup/evaluation
-also remain open. The recorded StyleNet correctness issue is not fixed here.
+also remain open. The compiler service itself did not fix the pre-fix
+StyleNet issue; the prologue ownership correction did.
 
 ### Verified composition failures
 

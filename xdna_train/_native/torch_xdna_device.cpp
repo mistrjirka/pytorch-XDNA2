@@ -10300,8 +10300,10 @@ void execute_node(DeferredNode& n) {
 // prologues); an add of two tensors, at least one a stage's (sum stream, a
 // prologue per source).  src links point at the stage that produced an
 // input; an input with no link comes from outside the chain.
+namespace forward_exec { struct Handler; }
 struct ChainStage {
   enum Kind { Conv, Bn, Act, Add, Pool } kind;
+  const forward_exec::Handler* handler = nullptr;
   size_t node = 0;          // index into the flush's order
   int src = -1, src2 = -1;  // stages feeding it (-1: a tensor from outside)
   bool im2col = false;      // Conv: a 1x1 conv of its input's im2col (im2col_operands)
@@ -12296,6 +12298,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                       "XDNA planner catalogue: duplicate consumed batch ", engine);
         }
     }
+    const auto handlers = d["stage_handlers"].cast<py::dict>();
+    TORCH_CHECK(handlers.size() == 1 && handlers.contains("fwd"),
+                "XDNA planner catalogue: expected forward stage handlers");
+    for (const auto& [kind, name] : handlers["fwd"].cast<py::dict>()) {
+      const auto stage_kind = kind.cast<std::string>(), id = name.cast<std::string>();
+      const auto& registered = forward_exec::handlers();
+      const auto it = registered.find(id);
+      TORCH_CHECK(it != registered.end() && it->second.kind == stage_kind,
+                  "XDNA planner catalogue: incompatible or unknown forward stage handler ", id, " for ", stage_kind);
+      c.stage_handlers["fwd"].emplace(stage_kind, id);
+    }
+    for (int kind = 0; kind < int(step_plan::Kind::Epi); ++kind)
+      TORCH_CHECK(c.stage_handlers["fwd"].count(step_plan::kKindNames[kind]),
+                  "XDNA planner catalogue: missing forward stage handler ", step_plan::kKindNames[kind]);
     for (const auto& e : d["lowerings"]) {
       step_plan::Lowering l;
       l.name = e["name"].cast<std::string>();
