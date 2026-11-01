@@ -273,5 +273,28 @@ for reverse, inplace in [(False, False), (True, False), (False, True)]:
               {"kind": "outside", "reader": 47, "operand": 1}], str(epi))
     check("gradient add origins stay outermost first", epi["gradient_adds"] == [47, 41], str(epi))
 
+# Eligibility is plan data even before runtime state exists. An empty plan
+# must not turn back into the runtime hook's independent parameter selection.
+def optimizer_tensor(sid, channels=128):
+    return {"s": sid, "sh": [128, channels, 3, 3], "st": [channels * 9, 9, 3, 1], "dt": "BFloat16"}
+
+
+optimizer = {
+    "seq": 71, "op": "aten::_fused_adam_.",
+    "args": [[optimizer_tensor(100 + 10 * role), optimizer_tensor(101 + 10 * role, 64)]
+             for role in range(4)] + [[], [None, None], 0.001, 0.9, 0.999, 0., 1e-8, False, False, None, None],
+    "w": [0, 2, 3], "out": [],
+}
+selection = _C.plan_step_graph([optimizer])["optimizer_steps"]
+check("optimizer plan: select by metadata without runtime state", selection == [{"node": 71, "parameters": [0]}], str(selection))
+changed = copy.deepcopy(optimizer)
+changed["args"][1][0]["o"] = 1
+selection = _C.plan_step_graph([changed])["optimizer_steps"]
+check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "parameters": []}], str(selection))
+changed = copy.deepcopy(optimizer)
+changed["args"][11] = True
+check("optimizer plan: unsupported semantics stay on compatibility path",
+      _C.plan_step_graph([changed])["optimizer_steps"] == [])
+
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

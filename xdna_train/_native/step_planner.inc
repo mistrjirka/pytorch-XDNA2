@@ -270,10 +270,15 @@ struct BatchStart {
   int after;
   std::string engine;
 };
+struct OptimizerStep {
+  int node;
+  std::vector<size_t> parameters;
+};
 struct Plan {
   std::vector<Stage> stages;
   std::vector<Submission> subs;
   std::vector<BatchStart> batch_starts;
+  std::vector<OptimizerStep> optimizer_steps;
   std::vector<std::string> placement;  // per node
   std::vector<int> dropped;            // nodes of submissions without an engine (plan_step reruns)
 };
@@ -1424,14 +1429,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       const bool plain = n.args.size() >= 15 && !num(n.args[11]) && !num(n.args[12]) &&
                          n.args[13].kind == Value::None && n.args[14].kind == Value::None;
       std::vector<int> dws;
-      int stepped = 0;
+      std::vector<size_t> parameters;
       for (size_t k = 0; plain && k < n.args[0].list.size(); ++k) {
         auto at = [&](size_t a) -> const Value& { return n.args[a].list[k]; };
         if (n.args[1].list.size() <= k || n.args[2].list.size() <= k || n.args[3].list.size() <= k) break;
         if (at(1).kind != Value::Tensor_) continue;
         if (at(0).kind == Value::Tensor_ && at(2).kind == Value::Tensor_ && at(3).kind == Value::Tensor_ &&
             optimizer_param_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
-          ++stepped;
+          parameters.push_back(k);
         }
         auto f = fresh.find(at(1).t.sid);
         const int c = producer_of(i, &at(1).t);
@@ -1440,6 +1445,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           dws.push_back(c);
         }
       }
+      if (plain) p.optimizer_steps.push_back({i, parameters});
+      const auto stepped = parameters.size();
       if (!plain) why = "optimizer: amsgrad / maximize / grad scaling";
       else if (!stepped) why = "optimizer: no parameter the engine steps";
       if (plain && (stepped || !dws.empty())) {
@@ -1829,7 +1836,13 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
   namespace py = pybind11;
   const auto& kinds = kKindNames;
   static const char* grads[] = {"dx", "skip", "out", "dx2", "epi", "pool", "up", "slice", "dxt"};
-  py::list placement, subs, batches;
+  py::list placement, subs, batches, optimizers;
+  for (const auto& step : p.optimizer_steps) {
+    py::dict action;
+    action["node"] = g[size_t(step.node)].seq;
+    action["parameters"] = step.parameters;
+    optimizers.append(action);
+  }
   for (const auto& start : p.batch_starts) {
     py::dict action;
     action["after"] = g[size_t(start.after)].seq;
@@ -1893,6 +1906,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
   out["placement"] = placement;
   out["submissions"] = subs;
   out["batch_starts"] = batches;
+  out["optimizer_steps"] = optimizers;
   out["stages"] = stages;
   return out;
 }

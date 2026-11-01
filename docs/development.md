@@ -957,6 +957,28 @@ accumulation/clipping and read-deadline recipes before retiring the optimizer
 hook and deferred-job scheduling authority. The current storage recipe alone
 does not complete that work or activate whole-step program selection.
 
+### Planned optimizer parameter selection
+
+The pure step plan now records each supported optimizer node's selected
+parameter indices, including an explicit empty list. The report exposes them
+as `optimizer_steps`. This selection comes from graph metadata, not from
+whether runtime optimizer state or a deferred dW job already exists.
+
+A planned flush copies that selection onto its optimizer node. The existing
+runtime hook reads it only through the currently executing deferred node and
+cannot add unselected parameters. Runtime tensor eligibility and stream
+readiness remain validation/execution checks. An absent selection is the
+explicit per-op compatibility path, such as execution with the chain planner
+disabled. Flush preparation clears stale node selections before applying the
+current plan.
+
+The hook still executes the joined dW/step and the remaining host fallback.
+Initialization, per-parameter mutation/accumulation/clipping/read deadlines and
+retirement of that hook's scheduling authority remain B4 work. Fixed program
+selection and metadata-only full-source lowering remain B5 work. This handoff
+makes parameter selection plan-owned without moving existing mutation points
+or claiming the optimizer schedule is complete.
+
 ### Prepared row-value slots
 
 Tensor and prerequisite inputs both refer to stable producer-owned slots through

@@ -733,6 +733,7 @@ struct XdnaChannelStats {
 // Lazy graph (XDNA_LAZY_GRAPH, defined further down): a recorded op whose
 // outputs are not computed yet.
 struct DeferredNode;
+const std::vector<size_t>* planned_optimizer_parameters();
 
 // Recorded nodes that touch one storage, guarded by lazy_graph_mutex().
 // Readers run before the next write to it; writers (pending, in record order)
@@ -5350,8 +5351,12 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   std::vector<bool> done(ps.size(), false);
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> npu(ps.size(), {nullptr, nullptr});
   size_t left = 0;
+  const auto* selected = planned_optimizer_parameters();
+  TORCH_CHECK(!selected || selected->empty() || selected->back() < ps.size(),
+              "optimizer parameter plan does not match its argument list");
   for (size_t i = 0; i < ps.size(); ++i) {
-    if (eligible(ps[i], gs[i], ms[i], vs[i])) {
+    const bool planned = !selected || std::binary_search(selected->begin(), selected->end(), i);
+    if (planned && eligible(ps[i], gs[i], ms[i], vs[i])) {
       auto& q = state_of(ps[i]);
       if (const auto* words = stream(*slot, q)) {
         npu[i] = {&q, words};
@@ -9878,6 +9883,9 @@ struct DeferredNode {
   }
   c10::OperatorHandle op;
   std::vector<c10::IValue> inputs;                    // dropped once the node ran
+  // An empty selection is still authoritative. No selection is the per-op
+  // compatibility path, including execution with the chain planner disabled.
+  std::optional<std::vector<size_t>> optimizer_parameters;
   // Output (out=) arguments, held weakly: their storage owns this node
   // (pending writer), so a strong reference would be a cycle, and a write
   // into a storage nobody holds need not run.  The view is rebuilt when it
@@ -9908,6 +9916,10 @@ struct DeferredNode {
   bool done = false;  // ran, or failed (error set)
   std::exception_ptr error;
 };
+
+const std::vector<size_t>* planned_optimizer_parameters() {
+  return g_lazy_running && g_lazy_running->optimizer_parameters ? &*g_lazy_running->optimizer_parameters : nullptr;
+}
 
 void deferred_marker_deleter(void* ctx) {
   delete static_cast<DeferredMarker*>(ctx);
@@ -10408,6 +10420,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   std::sort(order.begin(), order.end(),
             [](const auto& a, const auto& b) { return a->seq < b->seq; });
   if (order.empty()) return;
+  for (const auto& node : order) node->optimizer_parameters.reset();
   g_lg_flushes.fetch_add(1, std::memory_order_relaxed);
   // The step plan's submissions, each run at its start node (its first
   // stage's, or a FromDx2 stage's conv backward before it; the planner put
@@ -10490,8 +10503,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       arena = entry.arena.get();
     }
     const auto& plan = entry.plan;
-    if (has_plan)
+    if (has_plan) {
       for (const auto& start : plan.batch_starts) batches_after[size_t(start.after)].push_back(start.engine);
+      for (const auto& step : plan.optimizer_steps) order[size_t(step.node)]->optimizer_parameters = step.parameters;
+    }
     for (const auto& sub : plan.subs) {
       if (sub.stages.empty()) continue;
       if (chain_dry_run().on) chain_dry_run().found.push_back(step_plan::describe_submission(g, plan, sub));
