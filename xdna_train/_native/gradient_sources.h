@@ -114,6 +114,17 @@ inline Window dense(int stage, bool prologue, DxOperands operands) {
   return {{Dense{stage, prologue, operands}}, false};
 }
 
+inline bool identity_only(const Selected& selected) {
+  const auto* window = std::get_if<Window>(&selected);
+  if (!window) return false;
+  for (const auto& input : window->inputs) {
+    const auto* identity = std::get_if<Identity>(&input);
+    if (!identity || (!std::holds_alternative<Read>(identity->source) &&
+                      !std::holds_alternative<StageRead>(identity->source))) return false;
+  }
+  return true;
+}
+
 namespace detail {
 struct ExternalReads {
   std::vector<Read> reads;

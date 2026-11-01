@@ -35,6 +35,14 @@ int main() {
     check_reads(Upsample{UpsampleSplit{dx_operands(53,128)}}, {}, {{53,0},{53,2}});
     check_reads(TransposedSplit{dx_operands(59)}, {}, {{59,0},{59,2}});
     check_reads(Window{}, {}, {});
+    assert(identity_only(Window{}) && identity_only(identity({Read{23,1}})));
+    assert(identity_only(identity({StageRead{{0,128},true}})));
+    assert(!identity_only(dense(0,false,dx_operands(7))));
+    assert(!identity_only(identity({Merged{PoolDx{{29,0},{29,1},{29,7},3}}})));
+    assert(!identity_only(identity({Merged{PhaseDx{dx_operands(37),dx_operands(41),3}}})));
+    assert(!identity_only(identity({UpsampleSplit{Read{43,0}}})));
+    assert(!identity_only(Upsample{UpsampleSplit{dx_operands(53)}}));
+    assert(!identity_only(TransposedSplit{dx_operands(59)}));
     bool invalid_read = false;
     try { external_reads(identity({Read{}}), {}); }
     catch (const std::invalid_argument&) { invalid_read = true; }

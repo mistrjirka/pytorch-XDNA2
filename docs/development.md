@@ -591,11 +591,11 @@ equivalence alone does not establish numerical correctness.
 The planner decomposes an activation gradient once into ordered term reads
 and add origins. Dense dX and prerequisite terms retain their original
 reader/operand, as finished terms already do. Catalogue form keys sort a copy
-of the term kinds, never the execution reads. The temporary Grad matcher
+of the term kinds, never the execution reads. The source-form matcher
 consumes this same decomposition. `gradient_reads` and `gradient_adds` in the
 pure plan report expose those origins for equivalence and dependency checks.
 
-This does not replace Grad or Kind. A failed speculative match still resets
+The Grad enum is retired, but Kind and source-form matching remain. A failed speculative match still resets
 its legacy form label. Retained origins survive independently, without changing
 that fallback or placement policy. Selected primitive inputs are now retained
 separately at matching, as described below. They drive input projection, while
@@ -935,9 +935,9 @@ so metadata preparation does not retain completed device buffers.
 Both directions now declare primary row geometry before node execution.
 Auxiliary parameter/statistics buffers, masks, external source layouts and dW/optimizer
 state still need complete recipes before the whole-step compiler can choose and
-execute selected programs. The planner's legacy `Grad` matching and
-placement/dependency adapters remain temporary. Result effects are retained
-during matching rather than reconstructed from that enum.
+execute selected programs. The planner's Kind model, source-form matching and
+remaining mutation/optimizer adapters are temporary. Selected inputs and retained
+effects replace the former Grad policy.
 
 ### Optimizer state storage recipes
 
@@ -1024,8 +1024,8 @@ Submission localization changes producer-stage indices, not graph reads or
 channel offsets. Projection rejects invalid reads, unaligned slices and more
 than one dense matrix, which the current window weight controller cannot pack.
 
-The planner still uses `Grad` for matching and placement/dependency adapters.
-Result effects use a retained recipe. The backward executor no longer has that enum.
+The planner retains source-form predicates and its Kind model, but no Grad enum.
+The old `grad` report text is compatibility data only. Result effects use a retained recipe.
 Source/weight phases, masks and outside-gradient preparation use selected
 operand recipes, and result publication consumes the plan described below. Those phases must migrate to complete
 operand/prerequisite recipes before the enum or separate controllers can
@@ -1119,8 +1119,8 @@ separate `extras_only` flag or dispatches these reads through `FromOutside`.
 Materialization and mask/gradient ordering stay at their existing execution
 points. No mask tensor is resolved during pure planning.
 
-`Grad` remains in the planner's legacy matching/dependency/report adapters.
-The backward executor consumes result declarations, not that enum.
+`Grad` no longer exists in the planner or runtime. Its old report label does
+not control reads, admission or execution. Kind and source-form predicates remain.
 Common handler/model unification, complete hazard recipes, full
 auxiliary/source-layout metadata, B4 scheduling authority and active B5
 selection remain unfinished.
@@ -1484,8 +1484,8 @@ stage resets and outside-placement fallback restore their publication recipe.
 Original gradient sums remain provenance, not a substitute for the selected
 source's effects. Existing execution consumes the same final result plan.
 
-`Grad` still remains in matching, placement/hazard and legacy report adapters.
-This retires result-policy reconstruction, not complete B2/B4 or active B5.
+The Grad enum and its policy adapters are retired. Kind and source-form matching,
+full hazard/state/optimizer authority and active B5 remain unfinished.
 
 ### Effect-owned submission deadlines
 
@@ -1525,6 +1525,22 @@ the existing skip behavior.
 Mutation checks still conservatively compare storage IDs. Compatibility form
 matching also keeps its old storage query until matching migrates. Exact read
 identity is not complete view-overlap or optimizer hazard analysis.
+
+### Retired Grad policy
+
+Selected inputs decide whether a stage is identity-only. Dense and prerequisite
+inputs retain the existing standalone admission behavior without source-form
+cases. Successfully placed result effects own fused adds. Per-node placement
+labels also come from those effects, with original-op names from the catalogue.
+
+The Grad enum is removed. `legacy_gradient` preserves only the existing `grad`
+report text and stage descriptions. No decision reads it. TODO(B1/B2): remove
+that compatibility label with the old report schema after the Kind model and
+source-form matcher migrate. This is not a replacement composition enum.
+
+Kind-based roles, named source predicates, family state/model adapters, WU
+ownership and complete mutation/state/optimizer authority still need migration.
+Active whole-step selection, C1 and general dense/head/loss coverage remain open.
 
 ### Native compiler service
 
