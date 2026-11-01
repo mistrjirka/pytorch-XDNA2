@@ -1270,7 +1270,7 @@ struct Exec : ExecBase {
       for (size_t b = 0; b < value->blocks; ++b)
         s.at.push_back({out[value->producer]->bo, uint64_t(b) * uint64_t(value->rows.block_stride) * 2});
       s.rs = value->rows.row_stride;
-      s.coef = std::holds_alternative<forward_row_values::Coefficients>(value->transform);
+      s.coef = forward_row_values::coefficient_stage(*value).has_value();
       if (const auto* act = std::get_if<forward_row_values::Activation>(&value->transform)) s.seg = act_segment(act->slope);
       return s;
     }

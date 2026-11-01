@@ -25,10 +25,17 @@ int main() {
   assert(std::get<Coefficients>(normalized->transform).stage == 1);
   const auto fused_activation = activation(*normalized, 0.2f);
   assert(fused_activation && fused_activation->producer == 0);
-  assert(std::get<Coefficients>(fused_activation->transform).stage == 1);
+  const auto& fused = std::get<ActivatedCoefficients>(fused_activation->transform);
+  assert(fused.stage == 1 && fused.slope == 0.2f);
+  assert(std::holds_alternative<Coefficients>(normalized->transform));
+  assert(coefficient_stage(*normalized) == 1 && coefficient_stage(*fused_activation) == 1);
+  assert(!activation(*fused_activation, 0.f) && !coefficients(*fused_activation, 2));
+  const auto zero_stage = coefficients(producer, 0);
+  assert(zero_stage && coefficient_stage(*zero_stage).has_value() && *coefficient_stage(*zero_stage) == 0);
   assert(fused_activation->rows.row_stride == rows->row_stride && fused_activation->rows.bytes == rows->bytes);
   const auto activated = activation(producer, 0.f);
   assert(activated && std::get<Activation>(activated->transform).slope == 0.f);
+  assert(!coefficient_stage(producer) && !coefficient_stage(*activated));
   assert(!activation(*activated, 0.2f) && !coefficients(*normalized, 2));
   Source outside = Argument{7, 1};
   assert(std::get<Argument>(outside).node == 7 && std::get<Argument>(outside).operand == 1);

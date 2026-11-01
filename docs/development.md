@@ -1396,6 +1396,19 @@ family state/model adapters and weight-update ownership remain migration work.
 This does not complete common stage lowering, bounded saved-value lifetimes,
 B4 scheduling/hazards, active B5 or C1.
 
+### Logical activation versus folded coefficient objects
+
+Forward row values distinguish plain coefficients from activated coefficients.
+Both use the same existing NPU coefficient object, but the activated value keeps
+its slope and coefficient-stage reference. Creating it does not change the
+unactivated BatchNorm value. Repeated activation is not silently overwritten.
+
+`coefficient_stage` selects the existing physical binding for either value,
+including stage zero. It does not apply activation again. This separates logical
+meaning from one consumer's folded control payload before graph-global row
+expressions are propagated. Global publication/ownership and physical source
+strides still need integration.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

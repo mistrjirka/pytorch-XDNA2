@@ -9,11 +9,12 @@ namespace forward_row_values {
 struct Identity {};
 struct Coefficients { size_t stage; };
 struct Activation { float slope; };
+struct ActivatedCoefficients { size_t stage; float slope; };
 struct Value {
   size_t producer;
   window_inputs::RowStorage rows;
   size_t blocks;
-  std::variant<Identity, Coefficients, Activation> transform;
+  std::variant<Identity, Coefficients, Activation, ActivatedCoefficients> transform;
 };
 struct Argument { size_t node, operand; };
 struct PreparedInput { size_t stage; };
@@ -26,8 +27,16 @@ inline std::optional<Value> coefficients(Value source, size_t stage) {
 }
 inline std::optional<Value> activation(Value source, float slope) {
   if (std::holds_alternative<Identity>(source.transform)) source.transform = Activation{slope};
-  // The coefficient stage already folds its sole consumer's activation.
-  else if (!std::holds_alternative<Coefficients>(source.transform)) return std::nullopt;
+  else if (const auto* coefficients = std::get_if<Coefficients>(&source.transform))
+    source.transform = ActivatedCoefficients{coefficients->stage, slope};
+  else return std::nullopt;
   return source;
+}
+inline std::optional<size_t> coefficient_stage(const Value& source) {
+  if (const auto* coefficients = std::get_if<Coefficients>(&source.transform)) return coefficients->stage;
+  // The physical object already folds activation, but the logical value must
+  // retain it when its expression is used beyond that one consumer.
+  if (const auto* activated = std::get_if<ActivatedCoefficients>(&source.transform)) return activated->stage;
+  return std::nullopt;
 }
 }  // namespace forward_row_values
