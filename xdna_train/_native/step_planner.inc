@@ -244,6 +244,7 @@ struct Stage {
   int64_t c0 = 0;                    // FromDx, FromUp, FromSlice: the first dX channel of the gradient
   bool dx_rows = false;              // FromUp, Up: its dX a Dx stage's rows
   std::string terms;                 // Epi of an act backward: its gradient's terms (gradient_terms)
+  gradient_source::Sum gradient;     // original dense/prerequisite/finished reads, before the Grad adapter
   // Finished terms retain their tensor read and optional producing-stage
   // slice together, through placement and executor lowering.
   std::vector<gradient_source::Finished> extras;
@@ -822,10 +823,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
   // 3x3 / 1x1), dxt (a transposed conv's dX), pool (a pool backward), stage
   // (an act-backward stage's gradient), outside (anything else).  Adds of
   // alpha 1 split into their operands.
-  std::function<void(int, const Tensor*, std::vector<std::string>&)> terms_of =
-      [&](int r, const Tensor* t, std::vector<std::string>& out) {
+  std::function<void(int, int, const Tensor*, gradient_source::Sum&)> decompose =
+      [&](int r, int operand, const Tensor* t, gradient_source::Sum& out) {
         const int c = t ? producer_of(r, t) : -1;
-        if (c < 0) return out.push_back("outside");
+        if (c < 0) return out.terms.push_back({"outside", r, operand});
         const auto& cn = g[size_t(c)];
         auto ft = fresh.find(t->sid);
         const bool out0 = ft != fresh.end() && ft->second == std::make_pair(c, 0);
@@ -834,46 +835,31 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
                          num(cn.args[2]) == 1.0 && T(cn, 0) && T(cn, 1) && T(cn, 0)->sizes == T(cn, 1)->sizes &&
                          whole(t) && kind_of(stage_of[size_t(c)]) != int(Kind::Sum);
         if (add) {
-          terms_of(c, T(cn, 0), out);
-          terms_of(c, T(cn, 1), out);
+          out.adds.push_back(c);
+          decompose(c, 0, T(cn, 0), out);
+          decompose(c, 1, T(cn, 1), out);
           return;
         }
         const int k = kind_of(stage_of[size_t(c)]);
-        if (out0 && (k == int(Kind::Dx) || k == int(Kind::Up) || k == int(Kind::Sum))) return out.push_back("rows");
+        if (out0 && (k == int(Kind::Dx) || k == int(Kind::Up) || k == int(Kind::Sum))) return out.terms.push_back({"rows", r, operand});
         if (out0 && cn.op == "aten::convolution_backward_overrideable.") {
-          if (dz_of(c) >= 0) return out.push_back("dx");
-          if (conv_bwd_s2_alone_ok(cn)) return out.push_back("dx2");
-          if (conv_bwd_s2_ok(cn)) return out.push_back("dx2_1x1");
-          if (tconv_bwd_ok(cn)) return out.push_back("dxt");
+          if (dz_of(c) >= 0) return out.terms.push_back({"dx", r, operand});
+          if (conv_bwd_s2_alone_ok(cn)) return out.terms.push_back({"dx2", r, operand});
+          if (conv_bwd_s2_ok(cn)) return out.terms.push_back({"dx2_1x1", r, operand});
+          if (tconv_bwd_ok(cn)) return out.terms.push_back({"dxt", r, operand});
         }
-        if (out0 && up_bwd_ok(cn)) return out.push_back("up");
-        if (pool_bwd_ok(cn) && !cn.out.empty() && cn.out[0] && cn.out[0]->sid == t->sid) return out.push_back("pool");
-        if (k == int(Kind::Epi)) return out.push_back("stage");
-        out.push_back("outside");
+        if (out0 && up_bwd_ok(cn)) return out.terms.push_back({"up", r, operand});
+        if (pool_bwd_ok(cn) && !cn.out.empty() && cn.out[0] && cn.out[0]->sid == t->sid) return out.terms.push_back({"pool", r, operand});
+        if (k == int(Kind::Epi)) return out.terms.push_back({"stage", r, operand});
+        out.terms.push_back({"outside", r, operand});
       };
-  // The same sum as records: each term's kind, the node and operand reading
-  // it, and the adds of the sum (outermost first).
-  struct TermRec {
-    std::string kind;
-    int reader = -1, operand = 0;
+  auto gradient_sum = [&](int r, int operand, const Tensor* t) {
+    gradient_source::Sum sum;
+    decompose(r, operand, t, sum);
+    return sum;
   };
-  std::function<void(int, int, const Tensor*, std::vector<TermRec>&, std::vector<int>&)> term_recs =
-      [&](int r, int operand, const Tensor* t, std::vector<TermRec>& out, std::vector<int>& adds) {
-        std::vector<std::string> one;
-        terms_of(r, t, one);
-        if (one.size() == 1) return out.push_back({one[0], r, operand});
-        const int c = producer_of(r, t);  // an add terms_of split
-        adds.push_back(c);
-        term_recs(c, 0, T(g[size_t(c)], 0), out, adds);
-        term_recs(c, 1, T(g[size_t(c)], 1), out, adds);
-      };
-  auto gradient_terms = [&](int r, const Tensor* t) {
-    std::vector<std::string> v;
-    terms_of(r, t, v);
-    std::sort(v.begin(), v.end());
-    std::string s;
-    for (const auto& x : v) s += (s.empty() ? "" : "+") + x;
-    return s;
+  auto gradient_terms = [&](int r, int operand, const Tensor* t) {
+    return gradient_source::form_key(gradient_sum(r, operand, t).terms);
   };
   auto s2_dx_pair = [&](int a, Stage& st) {
     if (a < 0) return false;
@@ -1198,7 +1184,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         // then peeled: outer adds whose other operand is one finished term
         // become extra identity sources (extras) of the form inside them;
         // last as the top-level add of two finished operands.
-        st.terms = gradient_terms(i, gt);
+        auto gradient = gradient_sum(i, 0, gt);
+        st.terms = gradient_source::form_key(gradient.terms);
         auto form = low->forms.find(st.terms);
         // Plan B2: a sum the catalogue does not list, of one conv's dX (dY
         // from a BatchNorm-backward or sum stage) and finished terms, is that
@@ -1207,16 +1194,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         // them a stage's rows, an identity sum of them.
         bool matched = false;
         if (form == low->forms.end() && !sliced) {
-          std::vector<TermRec> recs;
-          std::vector<int> adds;
-          term_recs(i, 0, gt, recs, adds);
+          const auto& recs = gradient.terms;
+          const auto& adds = gradient.adds;
           int dx = -1, finished = 0, local_rows = 0;
           for (size_t e = 0; e < recs.size(); ++e) {
             if (recs[e].kind == "dx") dx = dx == -1 ? int(e) : -2;
             else finished += recs[e].kind == "outside" || low->outside_terms.count(recs[e].kind);
             local_rows += recs[e].kind == "rows" || recs[e].kind == "stage";
           }
-          auto at_of = [&](const TermRec& rec) { return T(g[size_t(rec.reader)], size_t(rec.operand)); };
+          auto at_of = [&](const gradient_source::Term& rec) { return T(g[size_t(rec.reader)], size_t(rec.operand)); };
           const bool by_dx = dx >= 0 && finished == int(recs.size()) - 1;
           const bool by_sum = dx == -1 && finished == int(recs.size()) && finished >= 2 && local_rows > 0;
           if (by_dx || by_sum) {
@@ -1283,7 +1269,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               break;
             }
             for (size_t u : {0, 1}) {
-              const auto fin = gradient_terms(a, T(an, u));
+              const auto fin = gradient_terms(a, int(u), T(an, u));
               if (fin != "outside" && !low->outside_terms.count(fin)) continue;
               // Whole, or a block-aligned channel slice of a stage's rows
               // (a cat's backward), and the form inside whole.
@@ -1294,7 +1280,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
               // TODO: dxt and dx2_pair with extras; revisit with a net whose
               // step leaves such a sum to the host.
               static const std::set<std::string> kTakesExtras = {"slice", "up", "dx2", "pool", "dx", "skip"};
-              if (auto inner = low->forms.find(gradient_terms(a, T(an, 1 - u)));
+              if (auto inner = low->forms.find(gradient_terms(a, int(1 - u), T(an, 1 - u)));
                   inner != low->forms.end() && kTakesExtras.count(inner->second) &&
                   match_at(a, T(an, 1 - u), inner->second)) {
                 matched = true;
@@ -1322,6 +1308,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           // The top-level add's operands as finished tensors.
           if (auto top = low->forms.find("outside+outside"); top != low->forms.end()) matched = match_at(i, gt, top->second);
         }
+        // The compatibility matcher can reset Stage after a speculative
+        // match. Retain origins independently without changing that policy.
+        // TODO(B2): retire Grad and its reset-dependent fallback together.
+        st.gradient = std::move(gradient);
         if (!matched && sliced) why = "act backward: a channel slice of another gradient";
         const int s = why.empty() ? place(st, "bwd", grid_of(*gt), local, low->needs) : -1;
         if (!why.empty() || (s < 0 && sliced)) {
@@ -1332,6 +1322,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
           Stage o;
           o.kind = Kind::Epi;
           o.node = i;
+          o.gradient = st.gradient;
           if (place(o, "bwd", grid_of(*gt), {}, low->needs) < 0) why = "act backward: gradient not ready";
         } else if (s < 0) {
           why = "act backward: gradient not ready";
@@ -1880,6 +1871,19 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     d["im2col"] = x.im2col;
     d["tconv"] = x.tconv;
     if (!x.terms.empty()) d["terms"] = x.terms;
+    if (!x.gradient.terms.empty()) {
+      py::list terms, adds;
+      for (const auto& term : x.gradient.terms) {
+        py::dict origin;
+        origin["kind"] = term.kind;
+        origin["reader"] = seq(term.reader);
+        origin["operand"] = term.operand;
+        terms.append(origin);
+      }
+      for (int add : x.gradient.adds) adds.append(seq(add));
+      d["gradient_reads"] = terms;
+      d["gradient_adds"] = adds;
+    }
     if (!x.extras.empty()) d["extras"] = int64_t(x.extras.size());
     stages.append(d);
   }

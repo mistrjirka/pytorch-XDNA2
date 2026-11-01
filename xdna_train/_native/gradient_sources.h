@@ -1,10 +1,33 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <string>
+#include <vector>
 #include <stdexcept>
 #include <variant>
 
 namespace gradient_source {
+
+// Reader/operand identifies the original tensor, including slices and the
+// inputs of prerequisite computations. Keep graph order for execution, while
+// catalogue form matching uses a separately sorted key.
+struct Term {
+  std::string kind;
+  int reader, operand;
+};
+struct Sum {
+  std::vector<Term> terms;
+  std::vector<int> adds;
+};
+inline std::string form_key(const std::vector<Term>& terms) {
+  std::vector<std::string> kinds;
+  for (const auto& term : terms) kinds.push_back(term.kind);
+  std::sort(kinds.begin(), kinds.end());
+  std::string key;
+  for (const auto& kind : kinds) key += (key.empty() ? "" : "+") + kind;
+  return key;
+}
 
 struct Outside {};
 struct StageRows {

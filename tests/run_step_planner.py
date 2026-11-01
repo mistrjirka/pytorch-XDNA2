@@ -212,5 +212,47 @@ with torch.no_grad():
         plain(x).cpu()
 subs = _C.plan_step_graph(nodes)["submissions"]
 check("no BatchNorm: base program", [(s["program"], len(s["stages"])) for s in subs] == [("base", 3)], str(subs))
+# Read origins must survive catalogue form matching without sorting the
+# execution inputs. Nested adds expose operand loss and order reversals.
+def tensor(sid):
+    return {"s": sid, "sh": [2, 128, 8, 8], "st": [8192, 64, 8, 1],
+            "o": 0, "dt": "BFloat16", "x": 1}
+
+
+def gradient_graph(reverse=False, inplace=False):
+    first = [tensor(0), tensor(1)]
+    if reverse:
+        first.reverse()
+    first_sum = tensor(0 if inplace else 2)
+    return [
+        {"op": "aten::add_.Tensor" if inplace else "aten::add.Tensor", "seq": 41,
+         "args": [*first, 1], "w": [0] if inplace else [], "out": [first_sum]},
+        {"op": "aten::add.Tensor", "seq": 47,
+         "args": [first_sum, tensor(3), 1], "w": [], "out": [tensor(4)]},
+        {"op": "aten::leaky_relu_backward.", "seq": 53,
+         "args": [tensor(4), tensor(5), 0.2, False], "w": [], "out": [tensor(6)]},
+        # A coefficient engine keeps this submission eligible. Identity-only
+        # epilogues, even several together, deliberately stay per-op.
+        {"op": "aten::native_batch_norm_backward.", "seq": 59,
+         "args": [tensor(6), tensor(5), *[
+             {"s": sid, "sh": [128], "st": [1], "o": 0, "dt": "BFloat16", "x": 1}
+             for sid in range(10, 15)], True, 1e-5, [True, True, True]],
+         "w": [], "out": [tensor(7),
+             {"s": 15, "sh": [128], "st": [1], "dt": "BFloat16"},
+             {"s": 16, "sh": [128], "st": [1], "dt": "BFloat16"}]},
+    ]
+
+
+for reverse, inplace in [(False, False), (True, False), (False, True)]:
+    graph = gradient_graph(reverse, inplace)
+    stages = _C.plan_step_graph(graph)["stages"]
+    epi = next(s for s in stages if s["kind"] == "epi")
+    check(f"nested gradient reads: reverse={reverse}, inplace={inplace}",
+          epi["gradient_reads"] == [
+              {"kind": "outside", "reader": 41, "operand": 0},
+              {"kind": "outside", "reader": 41, "operand": 1},
+              {"kind": "outside", "reader": 47, "operand": 1}], str(epi))
+    check("gradient add origins stay outermost first", epi["gradient_adds"] == [47, 41], str(epi))
+
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

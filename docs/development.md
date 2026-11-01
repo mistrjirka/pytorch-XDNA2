@@ -547,6 +547,26 @@ bindings, with unchanged typed streams and native cold coordination. Offline
 checks retain only the two known missing-pytest imports. The existing U-Net
 fallback and the previously reproduced intermittent StyleNet issue remain open.
 
+### Retained gradient decomposition
+
+The planner decomposes an activation gradient once into ordered term reads
+and add origins. Dense dX and prerequisite terms retain their original
+reader/operand, as finished terms already do. Catalogue form keys sort a copy
+of the term kinds, never the execution reads. The temporary Grad matcher
+consumes this same decomposition. `gradient_reads` and `gradient_adds` in the
+pure plan report expose those origins for equivalence and dependency checks.
+
+This does not replace Grad, Kind or the parked explicit-row resolver. A failed
+speculative Grad match still resets its legacy form label. Retained origins
+survive independently, without changing that fallback or placement policy.
+The generic stage handlers must eventually consume these records directly.
+
+Verification preserves every old plan-report field on the five captured zoo
+graphs. Nested and in-place-add origin tests, full native regression, six-step
+ResNet18, quick_check and retained-trace native coordination pass. Offline
+discovery passes 156 of 158 tests, with the two known missing-pytest imports.
+This metadata increment does not repeat or clear the strict StyleNet failures.
+
 ### Pooled device-view ownership
 
 `packed_buffer.h` owns common packed-buffer metadata and cached sub-BOs.

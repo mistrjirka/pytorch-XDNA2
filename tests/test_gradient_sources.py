@@ -18,6 +18,11 @@ class GradientSourcesTest(unittest.TestCase):
 #include <array>
 using namespace gradient_source;
 int main() {
+  std::vector<Term> terms{{"stage", 19, 1}, {"dx", 7, 0}, {"dx", 11, 0}, {"outside", 4, 1}};
+  assert(form_key(terms) == "dx+dx+outside+stage");
+  assert(terms[0].kind == "stage" && terms[0].reader == 19 && terms[0].operand == 1);
+  assert(terms[1].kind == "dx" && terms[1].reader == 7);
+  assert(form_key({}).empty());
   auto external = finished(17, 1);
   assert(external.reader == 17 && external.operand == 1 && std::holds_alternative<Outside>(external.source));
   auto global = finished(19, 0, 0, 128);
