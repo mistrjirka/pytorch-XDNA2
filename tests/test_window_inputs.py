@@ -19,6 +19,13 @@ class WindowInputsTest(unittest.TestCase):
 #include <limits>
 using namespace window_inputs;
 int main() {
+  assert(rows_bytes(4, 128) == 1024);
+  assert(!rows_bytes(0, 128) && !rows_bytes(4, 0) && !rows_bytes(-1, 128));
+  assert(!rows_bytes(std::numeric_limits<int64_t>::max(), 2));
+  assert(!rows_bytes(std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::max()));
+  if (sizeof(size_t) == 8)
+    assert(rows_bytes(std::numeric_limits<int64_t>::max(), 1) == std::numeric_limits<size_t>::max() - 1);
+
   std::shared_ptr<int> slot;
   const auto declared = value_slot(slot);
   auto unbound = [&] {

@@ -87,6 +87,13 @@ inline std::optional<RowStorage> output_rows(int64_t wp, int64_t rows, int64_t r
   return storage;
 }
 
+inline std::optional<size_t> rows_bytes(int64_t rows, int64_t channels) {
+  if (rows <= 0 || channels <= 0) return std::nullopt;
+  const uint64_t limit = std::numeric_limits<size_t>::max() / sizeof(uint16_t);
+  if (uint64_t(rows) > limit / uint64_t(channels)) return std::nullopt;
+  return size_t(uint64_t(rows) * uint64_t(channels) * sizeof(uint16_t));
+}
+
 struct ByteRange { size_t offset, bytes; };
 struct OutputBuffer {
   RowStorage rows;

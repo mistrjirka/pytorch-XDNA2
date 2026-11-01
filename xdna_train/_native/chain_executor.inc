@@ -2477,6 +2477,22 @@ struct Exec : ExecBase {
     size_t out_block = 0;
   };
 
+  struct PoolRows {
+    size_t phase_bytes, selected_bytes;
+    window_inputs::OutputBuffer merged;
+  };
+  struct PhaseRows {
+    size_t block_bytes, total_bytes;
+    window_inputs::OutputBuffer merged;
+  };
+  struct TransposedRows { size_t split_bytes; };
+  struct UpsampleRows {
+    size_t split_bytes;
+    std::optional<window_inputs::OutputBuffer> dx;
+  };
+  using AuxiliaryRows = std::variant<std::monostate, PoolRows, PhaseRows, TransposedRows, UpsampleRows>;
+  std::vector<AuxiliaryRows> auxiliary = per_stage<AuxiliaryRows>();
+
   // FromPool of a 3x3 stride-2 pad-1 pool (pool3): output (i, j) covers rows
   // 2 i - 1 + ky, so dX phase (a, b) at (y, x) sums M_t (dY where the index
   // is t = 3 ky + kx) at (y + dy, x + dx) over its terms: rows a = 0 {ky 1,
@@ -2545,11 +2561,43 @@ struct Exec : ExecBase {
   bool no_stage_data(size_t) { return true; }
   bool host_window(size_t k) { return S[k].input_plan.transposed() ? host_dxt(k) : host_stage(k); }
 
+  static size_t row_bytes(int64_t rows, int64_t channels) {
+    const auto bytes = window_inputs::rows_bytes(rows, channels);
+    TORCH_CHECK(bytes, "backward auxiliary rows have an invalid extent");
+    return *bytes;
+  }
+  bool declare_auxiliary(size_t k) {
+    const int64_t c = cw[k], cb = Grid::bw(c);
+    if (S[k].input_plan.pool()) {
+      auxiliary[k] = PoolRows{row_bytes(gh.conv_groups(c) * R::kGroupOutRows + gh.wp + 1, cb),
+                               row_bytes(gh.read_rows + 2 * gh.wp + 2, cb),
+                               g.output_plan(g.conv_groups(c) * R::kGroupOutRows, c)};
+    } else if (S[k].input_plan.phase()) {
+      const int64_t rows = gh.conv_groups(c) * R::kGroupOutRows;
+      auxiliary[k] = PhaseRows{row_bytes(rows, cb), row_bytes(rows * Grid::blocks(c), cb),
+                                g.output_plan(g.conv_groups(c) * R::kGroupOutRows, c)};
+    } else if (S[k].input_plan.transposed()) {
+      if (gf.groups > R::kMaxGroups) return skip("grid too large");
+      auxiliary[k] = TransposedRows{row_bytes(g.read_rows, 4 * Grid::bw(cdy[k]))};
+    } else if (S[k].input_plan.upsample()) {
+      if (g.B * g.H * g.W * cb % 256) return skip("an upsample's phase size");
+      if (gf.groups > R::kMaxGroups) return skip("grid too large");
+      UpsampleRows rows{row_bytes(g.read_rows, 4 * cb), {}};
+      if (S[k].input_plan.upsample_dx()) {
+        xbw[k] = Grid::bw(Grid::pad(cdx_r[k]));
+        rows.dx = gf.output_plan(gf.conv_groups(xbw[k]) * R::kGroupOutRows, xbw[k]);
+      }
+      auxiliary[k] = std::move(rows);
+    }
+    return true;
+  }
+
   bool prepare_metadata() {
     if (!geometry()) return false;
     for (size_t k = 0; k < n_st; ++k) {
       (this->*stage_handlers[k]->declare_output)(k);
       if (const auto* pool = S[k].input_plan.pool()) pool3[k] = pool->kernel == 3;
+      if (!declare_auxiliary(k)) return false;
     }
     return true;
   }
@@ -3007,6 +3055,7 @@ struct Exec : ExecBase {
 
   bool host_up(size_t k) {
     const int64_t c = cw[k], cb = Grid::bw(c), nc = cb / 64;
+    const auto& plan = std::get<UpsampleRows>(auxiliary[k]);
     // Per block: the identity sum's B (per phase chunk its identity
     // prologue and identity tap); [the dX conv's B (output block c0 / 128
     // + ob) and rows,] the split's rows.
@@ -3028,7 +3077,7 @@ struct Exec : ExecBase {
       }
       sync(bb);
       bbuf[k].push_back(std::move(bb));
-      upb_rows[k].push_back(acquire_npu_out(static_cast<size_t>(g.read_rows * 4 * cb * 2)));
+      upb_rows[k].push_back(acquire_npu_out(plan.split_bytes));
       if (!dx) continue;
       std::vector<uint8_t> wpk(static_cast<size_t>(9 * ay) * kObj);
       xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
@@ -3042,7 +3091,8 @@ struct Exec : ExecBase {
       }
       sync(db);
       upb_dxb[k].push_back(std::move(db));
-      upb_dx[k].push_back(gf.out(gf.conv_groups(xbw[k]) * R::kGroupOutRows, xbw[k]));
+      TORCH_CHECK(plan.dx, "upsample dX has no output declaration");
+      upb_dx[k].push_back(gf.out(*plan.dx));
       up_xb[k].push_back(gf.block(upb_dx[k].back(), xbw[k], 0, true));
     }
     return true;
@@ -3063,7 +3113,8 @@ struct Exec : ExecBase {
   }
 
   bool host_from_up(size_t k) {
-    up_rows[k] = acquire_npu_out(static_cast<size_t>(g.read_rows * 4 * Grid::bw(cw[k]) * 2));
+    const auto& plan = std::get<UpsampleRows>(auxiliary[k]);
+    up_rows[k] = acquire_npu_out(plan.split_bytes);
     const auto* dx = S[k].input_plan.upsample_dx();
     if (!dx) return true;
     const int64_t ay = cdy[k] / 64, xb = xbw[k];
@@ -3082,7 +3133,8 @@ struct Exec : ExecBase {
     }
     sync(bo);
     up_dxb[k] = std::move(bo);
-    up_dx[k] = gf.out(gf.conv_groups(xb) * R::kGroupOutRows, xb);
+    TORCH_CHECK(plan.dx, "upsample dX has no output declaration");
+    up_dx[k] = gf.out(*plan.dx);
     up_x[k] = gf.block(up_dx[k], xb, 0, true);  // conv output rows: row r = padded pixel r + wp + 1
     return true;
   }
@@ -3116,6 +3168,7 @@ struct Exec : ExecBase {
 
   bool host_pool(size_t k) {
     const int64_t c = cw[k], nc = Grid::bw(c) / 64;
+    const auto& plan = std::get<PoolRows>(auxiliary[k]);
     const auto* dy = &pdx[k].dy;
     // pool3: selects of every window index t, into M_t (t = 4: phase 0's
     // rows directly); then per phase 1-3 its sum's B (per term chunk the
@@ -3144,7 +3197,7 @@ struct Exec : ExecBase {
       // The merge reads phase (a, b) from row a (W/2 + 2) + b (where a phase
       // dX conv writes it): the select writes there (pool_shift), so the
       // block holds those rows more.
-      pdx[k].out_block = static_cast<size_t>((gh.conv_groups(c) * R::kGroupOutRows + gh.wp + 1) * Grid::bw(c) * 2);
+      pdx[k].out_block = plan.phase_bytes;
       if (!pool3[k]) {
         pdx[k].b[ph].push_back(std::move(bo));
         pdx[k].out[ph] = acquire_npu_out(pdx[k].out_block);
@@ -3154,7 +3207,7 @@ struct Exec : ExecBase {
       if (ph == 4) {
         pdx[k].out[0] = acquire_npu_out(pdx[k].out_block);
       } else {  // M_t from padded pixel 0, room for the sums' shifted reads
-        p3m[k][size_t(ph)] = acquire_npu_out(static_cast<size_t>((gh.read_rows + 2 * gh.wp + 2) * Grid::bw(c) * 2));
+        p3m[k][size_t(ph)] = acquire_npu_out(plan.selected_bytes);
       }
     }
     for (int ph = 1; ph < 4 && pool3[k]; ++ph) {
@@ -3172,7 +3225,7 @@ struct Exec : ExecBase {
       pdx[k].out[ph] = acquire_npu_out(pdx[k].out_block);
     }
     pool_sums[k] = acquire_npu_out(kSumBytes);
-    merged[k] = g.out(g.conv_groups(c) * R::kGroupOutRows, c);
+    merged[k] = g.out(plan.merged);
     return true;
   }
 
@@ -3199,7 +3252,6 @@ struct Exec : ExecBase {
   }
 
   bool prepare_dxt(size_t k) {
-    if (gf.groups > R::kMaxGroups) return skip("grid too large");
     const auto* split = S[k].input_plan.transposed();
     TORCH_CHECK(split, "transposed backward has no selected split");
     const auto& t = planned_tensor(split->operands.gradient);
@@ -3222,7 +3274,7 @@ struct Exec : ExecBase {
     dxt_rs[k] = r->row_stride;
     if (dxt_rs[k] != cyb) return skip("a transposed conv's dY of other rows");
     dxt_x[k] = {r->npu->bo, static_cast<uint64_t>((r->base - static_cast<const uint16_t*>(r->npu->ptr)) * 2)};
-    dxt_rows[k] = acquire_npu_out(static_cast<size_t>(g.read_rows * 4 * cyb * 2));
+    dxt_rows[k] = acquire_npu_out(std::get<TransposedRows>(auxiliary[k]).split_bytes);
     return true;
   }
 
@@ -3293,6 +3345,7 @@ struct Exec : ExecBase {
 
   bool host_dx2(size_t k) {
     const int64_t c = cw[k], O = cdy[k], ay = O / 64;
+    const auto& plan = std::get<PhaseRows>(auxiliary[k]);
     const auto* dy = &pdx[k].dy;
     const auto* phase = S[k].input_plan.phase();
     TORCH_CHECK(phase, "backward phase has no selected prerequisite");
@@ -3332,7 +3385,7 @@ struct Exec : ExecBase {
                                               int(cw_r[k]), int(O2), int(ay2), c0.data(), tap.data(), int(ob));
       }
     }
-    pdx[k].out_block = static_cast<size_t>(gh.conv_groups(c) * R::kGroupOutRows * Grid::bw(c) * 2);
+    pdx[k].out_block = plan.block_bytes;
     for (int ph = 0; ph < 4; ++ph) {
       // Phase (a, b) reads dY at p + (a + cy, b + cx) for its taps (cy, cx):
       // the forward tap (kStride2Kernel[a][2 - a - cy], kStride2Kernel[b][2 - b - cx])
@@ -3387,9 +3440,9 @@ struct Exec : ExecBase {
       }
       // Output rows from offset 0 (row r = dY grid pixel r + wp + 1): only the
       // merge reads them.
-      pdx[k].out[ph] = acquire_npu_out(pdx[k].out_block * size_t(nob));
+      pdx[k].out[ph] = acquire_npu_out(plan.total_bytes);
     }
-    merged[k] = g.out(g.conv_groups(c) * R::kGroupOutRows, c);
+    merged[k] = g.out(plan.merged);
     return true;
   }
 
@@ -3440,7 +3493,8 @@ struct Exec : ExecBase {
     }
     g = Grid(x0[0], x0[2], x0[3]);
     if (g.groups > R::kMaxGroups) return skip("grid too large");
-
+    gh = Grid(g.B, g.H / 2, g.W / 2);
+    gf = Grid(g.B, 2 * g.H, 2 * g.W);
     return true;
   }
 
@@ -3468,10 +3522,8 @@ struct Exec : ExecBase {
     // FromDx2: dY's grid and the first of its 5 streams (4 phases, the merge);
     // dY (and the 1x1 shortcut's dY2) as sources (one buffer or blocks), with
     // their lazy BatchNorm / activation, if any, in the phase convs' prologue.
-    gh = Grid(g.B, g.H / 2, g.W / 2);
     // FromUp: dY on the full grid, the dX block's B and rows (full grid,
     // width xbw), the split's rows (this grid, 4 cw channels).
-    gf = Grid(g.B, 2 * g.H, 2 * g.W);
     // dx_rows: the split's input (conv output rows of the Dx stage's dX, from
     // channel c0) and their row stride.
     // Up stages: per block b the split's input (up_xb[k][b]); without a Dx
@@ -3479,8 +3531,6 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       const auto* up = S[k].input_plan.upsample();
       if (!up) continue;
-      if (g.B * g.H * g.W * Grid::bw(cw[k]) % 256) return skip("an upsample's phase size");  // conv3x3w MERGE_OBJ
-      if (gf.groups > R::kMaxGroups) return skip("grid too large");
       if (const auto* read = std::get_if<gradient_source::Read>(&up->source)) {
         // The original tensor read already includes its channel slice.
         const auto& u = planned_tensor(*read);
@@ -3504,7 +3554,6 @@ struct Exec : ExecBase {
       auto o = outside_source(t, gf, cdy[k], host, host.keep);
       if (!o) return skip("an upsample's dY the dX conv cannot read");
       up_dy[k] = std::move(*o);
-      xbw[k] = Grid::bw(Grid::pad(cdx_r[k]));
       up_xrs[k] = xbw[k];
     }
     // FromDxT: dY's rows on its (2x) grid, read by the split from conv output

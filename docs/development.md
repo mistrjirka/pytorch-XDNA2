@@ -933,7 +933,7 @@ prepare profiling scope and releases it before moving to the next graph node,
 so metadata preparation does not retain completed device buffers.
 
 Both directions now declare primary row geometry before node execution.
-Auxiliary/prerequisite buffers, masks, external source layouts and dW/optimizer
+Auxiliary parameter/statistics buffers, masks, external source layouts and dW/optimizer
 state still need complete recipes before the whole-step compiler can choose and
 execute selected programs. The planner's legacy `Grad` matching and
 result-policy adapters remain temporary.
@@ -1211,6 +1211,24 @@ geometry and selected input composition are now declared before preparation.
 Source-specific geometry and the planner's remaining compatibility policies
 still need the metadata-only whole-step lowering described above. Pure tests cover delayed allocation,
 replacement without retaining an old owner, reset and temporary rejection.
+
+### Declared backward auxiliary rows
+
+Backward metadata now declares row-buffer extents for pool selects/phase
+outputs, phase-dX outputs, transposed splits and upsample splits/dX outputs.
+The declarations distinguish these layouts as separate variants. Merged and
+dX outputs reuse the checked primary-output recipes, including their clear
+ranges. Raw BF16 extents use checked row/channel multiplication.
+
+Half/full prerequisite grids and computed upsample widths are described before
+any node runs. Existing full-grid and split-size admission checks run there
+too, before materialization. They reject the same unsupported geometry earlier,
+not new shapes or a new CPU-placement policy.
+
+Preparation and host-object methods consume those declarations at their old
+allocation points. Parameter objects, masks, statistics and external row
+strides still need complete recipes. This is auxiliary row storage planning,
+not a complete effect-free stream schedule or active program selection.
 
 ### Native compiler service
 
