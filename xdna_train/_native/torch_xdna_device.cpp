@@ -60,6 +60,7 @@
 #include "program_stream.h"
 #include "window_inputs.h"
 #include "conv_input_geometry.h"
+#include "forward_row_values.h"
 #include "gradient_sources.h"
 #include "program_outcome.h"
 #include "program_coordination.h"

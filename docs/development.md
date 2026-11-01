@@ -872,6 +872,29 @@ selector. External source recipes, backward prerequisites and optimizer/state
 work must join the same lowered schedule before choosing compiled programs.
 The current execution-side source preparation still has effects.
 
+### Logical forward row values
+
+Forward metadata now declares each internal row producer and its layout before
+allocating buffers. BatchNorm/activation views retain that producer, row stride
+and block count. Their transform is explicit: identity, coefficient-stage input
+or activation. The coefficient stage already folds its sole consumer's
+activation, so that view keeps the coefficient reference rather than applying
+the activation twice.
+
+Input declarations distinguish graph arguments, prepared boundary transforms
+and internal row values. Execution resolves an internal value to its producer's
+allocated slot and the declared block offsets, without rediscovering its stage
+kind or inspecting attached runtime rows. Pool values retain their wider
+max/index stride and one contiguous block. Unsupported view compositions stay
+unresolved and cannot be bound as a different producer.
+
+Graph arguments are still explicit unresolved boundary reads. Their lazy
+segments, composite materialization and host packs remain effectful source
+preparation. Phase/pool/cat prerequisites and backward inputs still need their
+full recipes. The legacy forward adapter builds these value declarations until
+all prepare/bind phases join the catalogue handler protocol. This is not yet
+complete whole-step source lowering or active program selection.
+
 ### Prepared row-value slots
 
 Tensor and prerequisite inputs both refer to stable producer-owned slots through

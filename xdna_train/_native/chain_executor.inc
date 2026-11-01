@@ -1022,6 +1022,9 @@ struct Exec : ExecBase {
   std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   std::vector<std::optional<window_inputs::OutputBuffer>> output_plans = per_stage<std::optional<window_inputs::OutputBuffer>>();
+  std::vector<std::optional<forward_row_values::Value>> row_values = per_stage<std::optional<forward_row_values::Value>>();
+  std::vector<std::array<std::optional<forward_row_values::Source>, 2>> source_plans =
+      per_stage<std::array<std::optional<forward_row_values::Source>, 2>>();
   std::vector<std::vector<std::shared_ptr<Conv3x3wPacked>>> stat = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(),
     bbuf = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(), param = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(),
     saved = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>();
@@ -1050,7 +1053,7 @@ struct Exec : ExecBase {
   bool prepare_metadata() {
     if (!geometry()) return false;
     plan_buffers();
-    return true;
+    return plan_row_values();
   }
 
   bool run() {
@@ -1088,48 +1091,69 @@ struct Exec : ExecBase {
   }
   const at::Tensor* conv_x(size_t k) { return ic[k] ? &ic[k]->first : tensor_arg(node(k), 0); }
   const at::Tensor* conv_w(size_t k) { return ic[k] ? &ic[k]->second : tensor_arg(node(k), 1); }
-  void chain_rows(Src& s, size_t l) {
-    if (pool[l]) {  // the max at channels 0..c of rows of 2 c
-      s.at = {{out[l]->bo, 0}};
-      s.rs = 2 * cout[l];
-      return;
+  size_t source_count(size_t k) const {
+    return s2[k] || tc[k] ? 0 : S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
+  }
+  bool plan_row_values() {
+    using namespace forward_row_values;
+    for (size_t k = 0; k < n_st; ++k) {
+      if (output_plans[k]) {
+        const auto& output = *output_plans[k];
+        row_values[k] = Value{k, output.rows, output.blocks, Identity{}};
+        continue;
+      }
+      const int parent = S[k].src;
+      if (parent < 0 || size_t(parent) >= k || !row_values[size_t(parent)]) continue;
+      if (S[k].kind == ChainStage::Bn) row_values[k] = coefficients(*row_values[size_t(parent)], k);
+      if (S[k].kind == ChainStage::Act) row_values[k] = activation(*row_values[size_t(parent)], act_slope(k));
     }
-    for (int64_t b = 0; b < Grid::blocks(cout[l]); ++b) s.at.push_back(g.block(out[l], cout[l], b));
-    s.rs = Grid::bw(cout[l]);
+    for (size_t k = 0; k < n_st; ++k) {
+      for (size_t i = 0; i < source_count(k); ++i) {
+        const int parent = i ? S[k].src2 : S[k].src;
+        if (parent >= 0) {
+          if (size_t(parent) >= k || !row_values[size_t(parent)]) return skip("an undeclared forward row value");
+          source_plans[k][i] = *row_values[size_t(parent)];
+        } else if (i == 0 && transforms[k]) {
+          source_plans[k][i] = PreparedInput{k};
+        } else {
+          source_plans[k][i] = Argument{S[k].node, i};
+        }
+      }
+    }
+    return true;
   }
   std::optional<Src> source(size_t k, int i) {
-    const int l = i == 0 ? S[k].src : S[k].src2;
+    const auto& declaration = source_plans[k][size_t(i)];
+    TORCH_CHECK(declaration, "forward input has no logical source declaration");
     Src s;
-    if (l < 0) {
-      const auto& t = i == 0 && ic[k] ? ic[k]->first : *tensor_arg(node(k), size_t(i));
-      auto o = outside_source(t, g, cin[k], host, keep);
-      if (!o) return std::nullopt;
-      s.at = o->at;
-      s.rs = o->rs;
-      s.seg = o->seg;
-      // A sum stream reads 128-channel blocks: wider rows of a plain tensor
-      // become those (resnet's first block of a stage after a host op).
-      if (S[k].kind == ChainStage::Add && Grid::blocks(cin[k]) > 1 && s.rs != 128 && !s.seg && !virtual_value_of(t)) {
-        s.at = host.blocks(t, g);
-        s.rs = 128;
-      }
+    if (const auto* value = std::get_if<forward_row_values::Value>(&*declaration)) {
+      TORCH_CHECK(out[value->producer], "forward producer rows are not allocated");
+      for (size_t b = 0; b < value->blocks; ++b)
+        s.at.push_back({out[value->producer]->bo, uint64_t(b) * uint64_t(value->rows.block_stride) * 2});
+      s.rs = value->rows.row_stride;
+      s.coef = std::holds_alternative<forward_row_values::Coefficients>(value->transform);
+      if (const auto* act = std::get_if<forward_row_values::Activation>(&value->transform)) s.seg = act_segment(act->slope);
       return s;
     }
-    const auto& ls = S[size_t(l)];
-    if (ls.kind == ChainStage::Conv || ls.kind == ChainStage::Add || ls.kind == ChainStage::Pool) {
-      chain_rows(s, size_t(l));
-    } else if (ls.kind == ChainStage::Bn) {
-      chain_rows(s, size_t(ls.src));
-      s.coef = true;
-    } else {  // Act
-      const auto& in = S[size_t(ls.src)];
-      if (in.kind == ChainStage::Bn) {
-        chain_rows(s, size_t(in.src));
-        s.coef = true;
-      } else {
-        chain_rows(s, size_t(ls.src));
-        s.seg = act_segment(act_slope(size_t(l)));
-      }
+    const at::Tensor* input = nullptr;
+    if (const auto* argument = std::get_if<forward_row_values::Argument>(&*declaration)) {
+      input = tensor_arg(*order[argument->node], argument->operand);
+    } else {
+      const size_t stage = std::get<forward_row_values::PreparedInput>(*declaration).stage;
+      TORCH_CHECK(ic[stage], "forward transformed input is not prepared");
+      input = &ic[stage]->first;
+    }
+    TORCH_CHECK(input, "forward boundary source has no tensor");
+    const auto& t = *input;
+    auto o = outside_source(t, g, cin[k], host, keep);
+    if (!o) return std::nullopt;
+    s.at = o->at;
+    s.rs = o->rs;
+    s.seg = o->seg;
+    // Preserve the boundary pack of a wide plain add source.
+    if (S[k].kind == ChainStage::Add && Grid::blocks(cin[k]) > 1 && s.rs != 128 && !s.seg && !virtual_value_of(t)) {
+      s.at = host.blocks(t, g);
+      s.rs = 128;
     }
     return s;
   }
@@ -1902,8 +1926,7 @@ struct Exec : ExecBase {
         if (!cat_parts(k)) return skip("a cat / upsample input the parts cannot read");
         if (!parts[k].empty()) continue;
       }
-      const int n_src = s2[k] || tc[k] ? 0 : S[k].kind == ChainStage::Conv ? 1 : S[k].kind == ChainStage::Add ? 2 : 0;
-      for (int i = 0; i < n_src; ++i) {
+      for (size_t i = 0; i < source_count(k); ++i) {
         auto s = source(k, i);
         if (!s) return skip("an outside input the stages cannot read");
         src[k][size_t(i)] = std::move(*s);
