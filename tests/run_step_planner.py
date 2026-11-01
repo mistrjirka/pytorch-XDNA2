@@ -207,6 +207,26 @@ try:
 finally:
     _C.set_planner_catalogue(original_catalogue)
 
+# Scheduled optimizer dispatch rejects invalid handler bindings before publication.
+try:
+    for executor, handler in (("weight_update", None), ("weight_update", "missing"),
+                              ("weight_update", "window.conv"), ("weight_update", ""),
+                              ("weight_update", True), ("fwd", "optimizer.adam")):
+        changed = copy.deepcopy(original_catalogue)
+        if handler is None:
+            changed["executors"][executor].pop("node_handler")
+        else:
+            changed["executors"][executor]["node_handler"] = handler
+        rejected = False
+        try:
+            _C.set_planner_catalogue(changed)
+        except (RuntimeError, ValueError, TypeError):
+            rejected = True
+        check("invalid optimizer node handler rejected", rejected, str((executor, handler)))
+    check("rejected optimizer bindings preserve live catalogue", _C.plan_step_graph(nodes) == plan)
+finally:
+    _C.set_planner_catalogue(original_catalogue)
+
 # 64-channel handoffs (narrow rows) in the same submissions as 128-channel
 # ones: stem 128 -> 64, a 64-channel block, a 64 -> 128 transition.
 mixed = nn.Sequential(nn.Conv2d(128, 64, 3, padding=1, bias=False), Block(64),
@@ -417,6 +437,8 @@ selection = _C.plan_step_graph([optimizer])["optimizer_steps"]
 check("optimizer plan: select by metadata without runtime state",
       len(selection) == 1 and selection[0]["node"] == 71 and selection[0]["parameters"] == [0], str(selection))
 initial_states = selection[0]["initial_states"]
+check("optimizer plan: executor comes from catalogue", selection[0]["handler"] ==
+      original_catalogue["executors"]["weight_update"]["node_handler"], str(selection))
 check("optimizer plan: initial storage exists before runtime state", len(initial_states) == 1 and
       initial_states[0]["parameter"] == 0 and initial_states[0]["cin"] == 128 and initial_states[0]["cout"] == 128 and
       initial_states[0]["state_bytes"] > 0 and initial_states[0]["forward_bytes"] > 0 and initial_states[0]["dx_bytes"] > 0,
@@ -424,7 +446,7 @@ check("optimizer plan: initial storage exists before runtime state", len(initial
 changed = copy.deepcopy(optimizer)
 changed["args"][1][0]["o"] = 1
 selection = _C.plan_step_graph([changed])["optimizer_steps"]
-check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "parameters": [], "initial_states": [], "batches": {}}], str(selection))
+check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "handler": "optimizer.adam", "parameters": [], "initial_states": [], "batches": {}}], str(selection))
 changed = copy.deepcopy(optimizer)
 changed["args"][11] = True
 check("optimizer plan: unsupported semantics stay on compatibility path",

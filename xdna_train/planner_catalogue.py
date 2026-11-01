@@ -127,7 +127,7 @@ PROFILES = {
 EXECUTORS = {
     "fwd": {"profile": "window"},
     "bwd": {"profile": "window"},
-    "weight_update": {"profile": "shared", "consumes_batches": ("dw",)},
+    "weight_update": {"profile": "shared", "consumes_batches": ("dw",), "node_handler": "optimizer.adam"},
 }
 
 # Both normal stage families use registered handlers. Prerequisite recipes
@@ -187,7 +187,14 @@ def catalogue() -> dict:
             raise ValueError(f"{entry['name']}: unknown fragments {sorted(unknown)}")
         if unknown := set(entry.get("link", {}).get("producers", ())) - set(STAGE_KINDS):
             raise ValueError(f"{entry['name']}: unknown producer kinds {sorted(unknown)}")
+    node_executors = {entry["executor"] for entry in LOWERINGS if entry["check"] == "optimizer"}
     for name, executor in EXECUTORS.items():
+        handler = executor.get("node_handler")
+        if name in node_executors:
+            if not isinstance(handler, str) or not handler:
+                raise ValueError(f"executor {name}: optimizer node handler required")
+        elif "node_handler" in executor:
+            raise ValueError(f"executor {name}: unexpected optimizer node handler")
         if executor["profile"] not in PROFILES:
             raise ValueError(f"executor {name}: unknown profile {executor['profile']}")
         batches = executor.get("consumes_batches", ())

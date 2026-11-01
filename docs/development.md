@@ -957,8 +957,8 @@ initialization work instead of being mistaken for no optimizer work.
 This does not move state initialization or `note_*_layout` calls earlier in the
 schedule. Doing that without parameter dependencies could invalidate packed
 values still needed by earlier readers. B4 must add initialization, mutation,
-accumulation/clipping and read-deadline recipes before retiring the optimizer
-hook and deferred-job scheduling authority. The current storage recipe alone
+accumulation/clipping and read-deadline recipes before retiring the remaining
+per-op and deferred-job scheduling authority. The current storage recipe alone
 does not complete that work or activate whole-step program selection.
 
 ### Planned optimizer parameter selection
@@ -969,17 +969,18 @@ as `optimizer_steps`. This selection comes from graph metadata, not from
 whether runtime optimizer state or a deferred dW job already exists.
 
 A planned flush copies that selection onto its optimizer node. The existing
-runtime hook reads it only through the currently executing deferred node and
+runtime consumes it through the node's explicit optimizer invocation and
 cannot add unselected parameters. Runtime tensor eligibility and stream
 readiness remain validation/execution checks. An absent selection is the
 explicit per-op compatibility path, such as execution with the chain planner
 disabled. Flush preparation clears stale node selections before applying the
 current plan.
 
-The hook still executes the joined dW/step and the remaining host fallback.
-Initialization, per-parameter mutation/accumulation/clipping/read deadlines and
-retirement of that hook's scheduling authority remain B4 work. Fixed program
-selection and metadata-only full-source lowering remain B5 work. This handoff
+The declared node handler executes the joined dW/step and remaining host
+fallback. The hook remains only for unplanned per-op calls. Initialization,
+per-parameter mutation/accumulation/clipping/read deadlines and remaining
+per-op/deferred authority remain B4 work. Fixed program selection and
+metadata-only full-source lowering remain B5 work. This handoff
 makes parameter selection plan-owned without moving existing mutation points
 or claiming the optimizer schedule is complete.
 
@@ -1665,6 +1666,33 @@ existing async switch is disabled only in this test to expose pending work.
 Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
+
+### Scheduled optimizer node execution
+
+Optimizer executor metadata names a registered node handler. The pure plan
+retains that handler with its parameter requests. At replay the node receives
+one explicit invocation containing those requests and bound batch demands.
+An empty selection stays authoritative. The engine no longer reads selection
+or demands through the currently running node's thread-local pointer.
+
+The existing optimizer Node event calls its declared handler directly inside
+normal deferred-node dispatch, grad-mode, device and error scopes. It does not
+enter through the per-op CPU fallback hook. Partial NPU execution passes the
+already-filtered parameter lists directly to the same profiled CPU fallback.
+Redispatching that filtered optimizer would re-enter engine selection with the
+original indices, so the node executor must not do that.
+
+Unplanned per-op calls still use the same engine runtime without an invocation,
+explicit C1 compatibility. Supported semantics, initialization timing, clipping,
+accumulation and stream order are unchanged. Runtime gradient allocation/epoch
+validation and complete mutation/version/read hazard authority remain B4 work.
+This entry handoff is not active whole-step program selection.
+
+`optimizer_steps.handler` reports the catalogue selection. Native publication
+rejects missing, unknown and non-optimizer bindings before replacing the live
+catalogue. The pure exact-executor test guards empty/partial/full selections,
+catalogue handler choice, filtered fallback and exception propagation. Existing
+first-state, external-scope and five-model tests require real planned executions.
 
 ### Common dW execution ownership
 

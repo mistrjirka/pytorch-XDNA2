@@ -73,6 +73,7 @@
 #include "deferred_batches.h"
 #include "deferred_jobs.h"
 #include "adam_layout.h"
+#include "optimizer_execution.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
 #include "program_compiler.h"
@@ -761,13 +762,12 @@ struct XdnaChannelStats {
 // Lazy graph (XDNA_LAZY_GRAPH, defined further down): a recorded op whose
 // outputs are not computed yet.
 struct DeferredNode;
-const std::vector<adam_layout::ParameterRequest>* planned_optimizer_parameters();
 const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request);
 std::atomic<uint64_t> g_planned_dw_operand_uses{0};
 std::atomic<uint64_t> g_planned_optimizer_state_requests{0};
+std::atomic<uint64_t> g_planned_optimizer_executions{0};
 std::optional<uint64_t> planned_deferred_producer(const char* engine);
 std::atomic<uint64_t> g_planned_dw_job_origins{0};
-const deferred_batches::Demand* planned_optimizer_batch(const char* engine);
 std::atomic<uint64_t> g_planned_dw_claims{0};
 
 // Recorded nodes that touch one storage, guarded by lazy_graph_mutex().
@@ -5144,7 +5144,7 @@ struct Param {
 // execution snapshot before claiming, since step_prepare clears q.g_job.
 bool claim_state_dw(DwBatch& batch, Param& q) {
   if (!q.g_rt || !q.g_dw || !q.g_job) return false;
-  DwBatch::Item item{q.g_job, {q.g_job, q.g_rt, q.g_plan, q.g_dw, StateDwOutput{q.s}}};
+  DwBatch::Item item{q.g_job, {q.g_job, q.g_rt, q.g_plan, q.g_dw, StateDwOutput{q.s}, q.g_dw->producer}};
   batch.items.reserve(batch.items.size() + 1);
   if (!item.job->claim()) return false;
   batch.items.push_back(std::move(item));
@@ -5462,7 +5462,8 @@ void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const a
 // _fused_adam_ / _fused_adamw_ (float lr): the eligible parameters on the NPU,
 // removed from the stack's lists; true when none is left for the fallback
 // (the stack then holds no arguments).
-bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
+bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
+               const optimizer_execution::Invocation* invocation) {
   const auto& name = op.schema().name();
   const bool adamw = name == "aten::_fused_adamw_";
   if ((name != "aten::_fused_adam_" && !adamw) || !op.schema().overload_name().empty()) return false;
@@ -5480,7 +5481,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   std::vector<bool> done(ps.size(), false);
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> npu(ps.size(), {nullptr, nullptr});
   size_t left = 0;
-  const auto* selected = planned_optimizer_parameters();
+  const auto* selected = invocation ? &invocation->parameters : nullptr;
   TORCH_CHECK(!selected || selected->empty() || selected->back().index < ps.size(),
               "optimizer parameter plan does not match its argument list");
   for (size_t i = 0; i < ps.size(); ++i) {
@@ -5503,7 +5504,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   // a gradient the step packs from the tensor is read here (the host
   // fallback's too: it would read them after the NPU step, a switch back).
   std::shared_ptr<const deferred_batches::Bound> bound_batch;
-  if (const auto* demand = planned_optimizer_batch("dw")) {
+  if (const auto* demand = invocation ? invocation->batch("dw") : nullptr) {
     std::vector<deferred_jobs::Inputs> inputs;
     for (const auto& gradient : gs) {
       auto input = pending_dw_inputs(gradient);
@@ -5610,6 +5611,26 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
 }
 }  // namespace adam_engine
 
+using OptimizerNodeHandler = bool (*)(const c10::OperatorHandle&, torch::jit::Stack*,
+                                     const optimizer_execution::Invocation&);
+const std::map<std::string, OptimizerNodeHandler>& optimizer_node_handlers() {
+  static const std::map<std::string, OptimizerNodeHandler> handlers{
+      {"optimizer.adam", [](const c10::OperatorHandle& op, torch::jit::Stack* stack,
+                             const optimizer_execution::Invocation& invocation) {
+         return adam_engine::run_fused(op, stack, &invocation);
+       }}};
+  return handlers;
+}
+
+void run_profiled_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack);
+
+void execute_planned_optimizer(const c10::OperatorHandle& op, torch::jit::Stack* stack,
+                               const optimizer_execution::Invocation& invocation) {
+  sync_host_threads();
+  if (!optimizer_node_handlers().at(invocation.handler)(op, stack, invocation))
+    run_profiled_cpu_fallback(op, stack);  // the engine already filtered NPU-stepped parameters
+  g_planned_optimizer_executions.fetch_add(1, std::memory_order_relaxed);
+}
 
 bool conv3x3w_dw_wants(int64_t batch, int64_t cin, int64_t cout, int64_t h, int64_t w) {
   auto& rt = conv3x3w_dw_runtime_slot();
@@ -10012,12 +10033,10 @@ struct DeferredNode {
   }
   c10::OperatorHandle op;
   std::vector<c10::IValue> inputs;                    // dropped once the node ran
-  // An empty selection is still authoritative. No selection is the per-op
-  // compatibility path, including execution with the chain planner disabled.
-  std::optional<std::vector<adam_layout::ParameterRequest>> optimizer_parameters;
+  // Empty selections remain authoritative. No invocation is per-op compatibility.
+  std::optional<optimizer_execution::Invocation> optimizer;
   std::optional<dw_operand_geometry::Choices> transformed_dw;
   std::optional<std::string> deferred_engine;
-  std::map<std::string, deferred_batches::Demand> batch_demands;
   // Output (out=) arguments, held weakly: their storage owns this node
   // (pending writer), so a strong reference would be a cycle, and a write
   // into a storage nobody holds need not run.  The view is rebuilt when it
@@ -10053,16 +10072,6 @@ std::optional<uint64_t> planned_deferred_producer(const char* engine) {
   if (!g_lazy_running || !g_lazy_running->deferred_engine || *g_lazy_running->deferred_engine != engine)
     return std::nullopt;
   return g_lazy_running->seq;
-}
-
-const deferred_batches::Demand* planned_optimizer_batch(const char* engine) {
-  if (!g_lazy_running) return nullptr;
-  const auto demand = g_lazy_running->batch_demands.find(engine);
-  return demand == g_lazy_running->batch_demands.end() ? nullptr : &demand->second;
-}
-
-const std::vector<adam_layout::ParameterRequest>* planned_optimizer_parameters() {
-  return g_lazy_running && g_lazy_running->optimizer_parameters ? &*g_lazy_running->optimizer_parameters : nullptr;
 }
 
 const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request) {
@@ -10400,7 +10409,8 @@ void execute_node(DeferredNode& n) {
       ~RestoreSettings() { g_current_device = device; }
     } restore;
     g_current_device = n.device;
-    n.op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), &stack);
+    if (n.optimizer) execute_planned_optimizer(n.op, &stack, *n.optimizer);
+    else n.op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), &stack);
     TORCH_INTERNAL_ASSERT(stack.size() == n.out_meta.size(), "XDNA lazy graph: return count");
     for (size_t j = 0; j < stack.size(); ++j) {
       if (n.out_meta[j].alias_arg >= 0) continue;
@@ -10574,10 +10584,9 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
             [](const auto& a, const auto& b) { return a->seq < b->seq; });
   if (order.empty()) return;
   for (const auto& node : order) {
-    node->optimizer_parameters.reset();
+    node->optimizer.reset();
     node->transformed_dw.reset();
     node->deferred_engine.reset();
-    node->batch_demands.clear();
   }
   g_lg_flushes.fetch_add(1, std::memory_order_relaxed);
   // The step plan's submissions, each run at its start node (its first
@@ -10667,13 +10676,13 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
       for (const auto& step : plan.optimizer_steps) {
         auto& node = *order[size_t(step.node)];
-        node.optimizer_parameters = step.parameters;
+        node.optimizer = optimizer_execution::Invocation{step.handler, step.parameters, {}};
         for (const auto& [engine, producers] : step.batches) {
           std::vector<uint64_t> scope, available;
           for (const auto& producer : plan.deferred_producers)
             if (producer.engine == engine) scope.push_back(order[size_t(producer.node)]->seq);
           for (int producer : producers) available.push_back(order[size_t(producer)]->seq);
-          node.batch_demands.emplace(engine, deferred_batches::Demand(std::move(scope), std::move(available)));
+          node.optimizer->batches.emplace(engine, deferred_batches::Demand(std::move(scope), std::move(available)));
         }
       }
       for (const auto& dw : plan.transformed_dws) order[size_t(dw.node)]->transformed_dw = dw.operands;
@@ -10684,9 +10693,9 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       if (lazy_debug()) {
         std::fprintf(stderr, "lazy plan: %s %s\n", sub.program.c_str(), step_plan::describe_submission(g, plan, sub).c_str());
       }
-      // The weight-update submission runs inside its optimizer node
-      // (adam_engine::run_fused: every planned dW, then the step).
-      if (sub.executor == "weight_update") continue;
+      // In-place node handlers execute at the same graph event, under the
+      // node's dispatch/error context, not through the per-op fallback hook.
+      if (step_plan::catalogue().node_handlers.count(sub.executor)) continue;
       if (sub.executor == "fwd") {
         auto c = step_plan::forward_chain(plan, sub);
         chains.emplace(size_t(sub.start), std::move(c));
@@ -11876,7 +11885,14 @@ void xdna_cpu_fallback_run(
     const c10::OperatorHandle& op,
     torch::jit::Stack* stack) {
   sync_host_threads();
-  if (adam_engine::run_fused(op, stack)) return;
+  // C1 compatibility: unplanned per-op calls share the same engine runtime.
+  if (adam_engine::run_fused(op, stack, nullptr)) return;
+  run_profiled_cpu_fallback(op, stack);
+}
+
+namespace {
+
+void run_profiled_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   // Name the op for record_lazy_write while it runs.
   std::string phase_name;
   const char* prev_phase = g_mapped_phase;
@@ -11907,6 +11923,8 @@ void xdna_cpu_fallback_run(
   ++stat.calls;
   stat.total_ns += ns;
 }
+
+}  // namespace
 
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {
   m.fallback(
@@ -12445,6 +12463,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_boundary_source_snapshots"] = pybind11::int_(g_boundary_source_snapshots.load());
     out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
     out["lazy_graph_optimizer_state_requests"] = pybind11::int_(g_planned_optimizer_state_requests.load());
+    out["lazy_graph_optimizer_executions"] = pybind11::int_(g_planned_optimizer_executions.load());
     out["lazy_graph_dw_job_origins"] = pybind11::int_(g_planned_dw_job_origins.load());
     out["lazy_graph_planned_dw_claims"] = pybind11::int_(g_planned_dw_claims.load());
     out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());
@@ -12498,6 +12517,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                   ": unknown profile ", profile);
       c.profile_of[name.cast<std::string>()] = profile;
       const auto executor = e.cast<py::dict>();
+      if (executor.contains("node_handler")) {
+        const auto handler = executor["node_handler"].cast<std::string>();
+        TORCH_CHECK(optimizer_node_handlers().count(handler), "XDNA planner catalogue: unknown optimizer node handler ", handler);
+        c.node_handlers.emplace(name.cast<std::string>(), handler);
+      }
       if (executor.contains("consumes_batches"))
         for (const auto& value : executor["consumes_batches"]) {
           const auto engine = value.cast<std::string>();
@@ -12639,6 +12663,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       }
       c.lowerings.push_back(std::move(l));
     }
+    std::set<std::string> node_executors;
+    for (const auto& lowering : c.lowerings)
+      if (lowering.check == "optimizer") node_executors.insert(lowering.executor);
+    TORCH_CHECK(c.node_handlers.size() == node_executors.size(), "XDNA planner catalogue: optimizer node handler coverage");
+    for (const auto& executor : node_executors)
+      TORCH_CHECK(c.node_handlers.count(executor), "XDNA planner catalogue: missing optimizer node handler for ", executor);
     for (const auto& op : d["in_place_outputs"]) c.in_place.insert(op.cast<std::string>());
     // Parse compiler-owned stream selectors once. Execution and recording use
     // native data only, never a Python callback while holding graph locks.

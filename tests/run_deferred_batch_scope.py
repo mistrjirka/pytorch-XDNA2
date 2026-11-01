@@ -72,11 +72,13 @@ assert dw_count(_C.record_program_streams(False)) == 0, "setup ran deferred grad
 counts = []
 for name, net, optimizer, initial in (("A", a, opt_a, initial_a), ("B", b, opt_b, initial_b)):
     before = _C.allocator_stats()["lazy_graph_optimizer_state_requests"]
+    executions = _C.allocator_stats()["lazy_graph_optimizer_executions"]
     _C.record_program_streams(True)
     optimizer.step()
     xdna_train.synchronize()
     count = dw_count(_C.record_program_streams(False))
     assert _C.allocator_stats()["lazy_graph_optimizer_state_requests"] - before == 1, "optimizer was not planned"
+    assert _C.allocator_stats()["lazy_graph_optimizer_executions"] - executions == 1, "optimizer bypassed planned node handler"
     assert count == 1, (name, "unrelated or missing dW", count)
     counts.append(count)
     check_update(net, optimizer, initial)

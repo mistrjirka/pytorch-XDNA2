@@ -83,6 +83,7 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
     # chains cover).  The snapshot then holds the next step's inputs.
     snap = None
     first_state_requests = xdna_train.allocator_stats()["lazy_graph_optimizer_state_requests"]
+    first_executions = xdna_train.allocator_stats()["lazy_graph_optimizer_executions"]
     if clip:
         # Prior cases warm the schema, not this new parameter's state. Seed a
         # reference so the declared first allocation/update is checked too.
@@ -101,6 +102,8 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
         if clip and step == 0:
             requests = xdna_train.allocator_stats()["lazy_graph_optimizer_state_requests"] - first_state_requests
             check(f"{opt_name}: fresh state consumes planned initialization", requests == 4, f"{requests} requests")
+            executions = xdna_train.allocator_stats()["lazy_graph_optimizer_executions"] - first_executions
+            check(f"{opt_name}: first step uses the planned node executor", executions == 1, f"{executions} executions")
         if snap is not None:
             if not clip:
                 # The gradient (the engine's input, read from G): conv weights

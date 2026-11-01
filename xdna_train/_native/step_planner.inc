@@ -130,6 +130,7 @@ struct Catalogue {
   // (program_for).  Another profile is a data-path boundary.
   std::map<std::string, std::string> profile_of, image_of;
   std::map<std::string, std::set<std::string>> consumed_batches;
+  std::map<std::string, std::string> node_handlers;
   std::map<std::string, std::map<std::string, std::string>> stage_handlers;
   value_views::Catalogue value_views;
   std::map<std::string, std::vector<stage_reads::Rule>> read_rules;
@@ -260,6 +261,7 @@ struct OptimizerStep {
   int node;
   std::vector<adam_layout::ParameterRequest> parameters;
   std::map<std::string, std::vector<int>> batches;
+  std::string handler;
 };
 struct TransformedDw {
   int node;
@@ -1421,7 +1423,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           dws.push_back(c);
         }
       }
-      if (plain) p.optimizer_steps.push_back({i, parameters});
+      if (plain) p.optimizer_steps.push_back({i, parameters, {}, cat.node_handlers.at(low->executor)});
       const auto stepped = parameters.size();
       if (!plain) why = "optimizer: amsgrad / maximize / grad scaling";
       else if (!stepped) why = "optimizer: no parameter the engine steps";
@@ -1848,6 +1850,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
   for (const auto& step : p.optimizer_steps) {
     py::dict action;
     action["node"] = g[size_t(step.node)].seq;
+    action["handler"] = step.handler;
     py::list parameters, initial_states;
     for (const auto& parameter : step.parameters) {
       parameters.append(parameter.index);

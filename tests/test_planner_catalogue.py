@@ -51,6 +51,22 @@ class PlannerCatalogueTest(unittest.TestCase):
         with unittest.mock.patch.object(pc, "EXECUTORS", bad), self.assertRaisesRegex(ValueError, "unknown profile"):
             pc.catalogue()
 
+    def test_optimizer_node_handler_is_required_only_for_optimizer_executors(self):
+        for replacement in (None, "", True, []):
+            executors = copy.deepcopy(pc.EXECUTORS)
+            if replacement is None:
+                executors["weight_update"].pop("node_handler")
+            else:
+                executors["weight_update"]["node_handler"] = replacement
+            with self.subTest(replacement=replacement), unittest.mock.patch.object(pc, "EXECUTORS", executors), \
+                    self.assertRaisesRegex(ValueError, "optimizer node handler"):
+                pc.catalogue()
+        executors = copy.deepcopy(pc.EXECUTORS)
+        executors["fwd"]["node_handler"] = "optimizer.adam"
+        with unittest.mock.patch.object(pc, "EXECUTORS", executors), \
+                self.assertRaisesRegex(ValueError, "unexpected optimizer node handler"):
+            pc.catalogue()
+
     def test_stage_handlers_require_complete_kinds_and_names(self):
         for executor, kind in (("fwd", "pool"), ("bwd", "epi")):
             for replacement in (None, "", 1):
