@@ -2292,7 +2292,7 @@ class ScopedMappedCpu {
 struct IronBuildReport {
   std::mutex m;
   std::condition_variable cv;
-  int pending = 0, done = 0, failed = 0, total = 0;  // current batch
+  int pending = 0, done = 0, conflicts = 0, failed = 0, total = 0;  // current batch
   int running = 0;                                    // builds in flight
   int jobs = 0;
   bool announced = false;
@@ -2347,7 +2347,7 @@ struct IronBuildReport {
           if (now - t0 >= seconds(2)) announce_locked();
         } else if (now - last_print >= seconds(20)) {
           last_print = now;
-          std::fprintf(stderr, "torch-xdna2: NPU kernel programs: %d/%d compiled, %s elapsed\n",
+          std::fprintf(stderr, "torch-xdna2: NPU kernel programs: %d/%d checked, %s elapsed\n",
                        done, total, duration(elapsed()).c_str());
           std::fflush(stderr);
         }
@@ -2359,36 +2359,35 @@ struct IronBuildReport {
   void add() {
     std::lock_guard<std::mutex> lock(m);
     if (pending == 0) {
-      done = failed = total = 0;
+      done = conflicts = failed = total = 0;
       announced = false;
       t0 = std::chrono::steady_clock::now();
     }
+    if (!thread_started) {
+      std::thread([this] { progress_loop(); }).detach();
+      thread_started = true;
+    }
     ++pending;
     ++total;
-    if (!thread_started) {
-      thread_started = true;
-      std::thread([this] { progress_loop(); }).detach();
-    }
     cv.notify_all();
   }
 
-  void finish(bool ok) {
+  void finish(program_build::Completion outcome) {
     std::lock_guard<std::mutex> lock(m);
+    TORCH_CHECK(pending > 0, "NPU build completed without queued work");
     ++done;
-    if (!ok) ++failed;
+    conflicts += outcome == program_build::Completion::Conflict;
+    failed += outcome == program_build::Completion::Failed;
     if (--pending == 0 && announced) {
-      if (failed > 0) {
-        std::fprintf(stderr,
-            "torch-xdna2: NPU kernel programs ready: %d compiled in %s, %d failed "
-            "(those convolutions use the CPU)\n",
-            done - failed, duration(elapsed()).c_str(), failed);
-      } else {
-        std::fprintf(stderr, "torch-xdna2: NPU kernel programs ready: %d compiled in %s\n",
-                     done, duration(elapsed()).c_str());
-      }
+      std::fprintf(stderr,
+          "torch-xdna2: NPU kernel programs: %d ready, %d verified resource conflicts, %d failed in %s\n",
+          done - conflicts - failed, conflicts, failed, duration(elapsed()).c_str());
       std::fflush(stderr);
     }
     cv.notify_all();
+  }
+  void finish(bool ok) {
+    finish(ok ? program_build::Completion::Ready : program_build::Completion::Failed);
   }
 
   // At most max_jobs() builds run at once across all families.
@@ -12081,10 +12080,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   });
   m.def("conv3x3w_npu_runs", []() { return g_conv3x3w_npu_runs.load(); });
   m.def("iron_builds_pending", []() {
-    int n = 0;
-    if (auto& rt = conv3x3w_runtime_slot()) n += rt->builder.outstanding.load();
-    if (auto& rt = conv3x3w_dw_runtime_slot()) n += rt->builder.outstanding.load();
-    return n;
+    auto& report = iron_build_report();
+    std::lock_guard<std::mutex> lock(report.m);
+    return report.pending;
   });
   // Print the "compiling N programs" line now if builds are pending (Python
   // calls it right before it waits).

@@ -789,6 +789,19 @@ boundary. `xdna_tools.design_sources.program_source_identity` supplies the same
 source/toolchain identity at runtime configuration and compiler publication.
 No new environment switch selects this service.
 
+Pending integration: the queue/wait tests and full regression pass, but its
+fresh StyleNet exact-loss gate failed. Keep this progress change isolated until
+that gate is resolved. It does not contain the explicit-value WIP.
+
+Native queue events also feed the shared build progress and public wait barrier.
+Pending counts cover all queued families and native program jobs, not a sum of
+two compatibility runtimes. Each unique job reports ready, verified conflict or
+failure once. Conflicts are compiler feedback, not a claim that an operation
+must use the CPU. `wait_for_builds()` means currently queued work is finished,
+not that a whole graph is supported or no later composition will be requested.
+`tests/run_program_build_wait.py` holds a fake compiler on a pipe and checks the
+public timeout/wait API, deduplication and conflict replanning without NPU execution.
+
 `tests/test_program_compiler.py` checks concurrent deduplication, typed-conflict
 replanning, all selected stream builds, warm reuse, removed files and ordinary
 child failures with non-executed fixtures. `tests/run_program_compiler.py` uses

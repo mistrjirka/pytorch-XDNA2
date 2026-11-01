@@ -545,13 +545,12 @@ def _bump_fused_param_versions(optimizer, args, kwargs) -> None:
 # --------------------------------------------------------------------------
 
 def wait_for_builds(timeout: float | None = None) -> bool:
-    """Block until the NPU kernel programs requested so far are compiled.
+    """Wait until requested compiler jobs have checked outcomes.
 
-    Programs are compiled in the background the first time a shape is seen
-    (first run after an install or update; cached on disk afterwards).  Until
-    one exists that convolution runs on the CPU.  Prints progress to stderr
-    (prefix "torch-xdna2:") and returns True when nothing is pending, or False
-    if `timeout` seconds passed first (builds keep running).
+    True means no queued work remains, not that every operation is supported.
+    A verified conflict can make the planner request another composition.
+    False means the timeout expired while jobs keep running. Progress goes
+    to stderr. Warm caches do not print or start compiler work.
     """
     import time
 
@@ -559,8 +558,7 @@ def wait_for_builds(timeout: float | None = None) -> bool:
     if _C.iron_builds_pending() == 0:
         return True
     _C.iron_builds_announce()
-    print("torch-xdna2: pausing training until the NPU kernel programs are ready "
-          "(XDNA_WAIT_FOR_BUILDS=0 keeps training on the CPU meanwhile).",
+    print("torch-xdna2: pausing training until queued NPU compiler work finishes.",
           file=sys.stderr, flush=True)
     deadline = None if timeout is None else time.monotonic() + timeout
     # Short slices keep Ctrl-C responsive (the native wait does not see signals).
