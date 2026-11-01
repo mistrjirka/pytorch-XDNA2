@@ -1,0 +1,124 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace step_graph {
+struct Tensor {
+  int64_t sid = -1;
+  std::vector<int64_t> sizes, strides;
+  int64_t offset = 0;
+  std::string dtype;
+  bool xdna = true;
+  bool pending = false;  // a deferred output not made yet (backend graphs only)
+};
+struct Value {
+  enum Kind { None, Tensor_, Scalar, Bool, Ints, Bools, List } kind = None;
+  Tensor t;
+  double num = 0;
+  bool b = false;
+  std::vector<int64_t> ints;
+  std::vector<bool> bools;
+  std::vector<Value> list;
+};
+struct Node {
+  std::string op;  // "aten::add.Tensor": schema name "." overload
+  int64_t seq = 0;
+  std::vector<Value> args;
+  std::vector<int> writes;          // written arguments (schema, out=)
+  std::vector<std::optional<Tensor>> out;  // fresh outputs (sid, meta)
+  std::vector<int> out_alias;       // per output: the argument it aliases, or -1
+};
+using Graph = std::vector<Node>;
+
+struct Argument {
+  size_t index;
+  std::vector<size_t> elements;
+};
+struct Output { size_t index; };
+struct AliasedOutput { size_t index; Argument argument; };
+using WriteOrigin = std::variant<Argument, Output, AliasedOutput>;
+struct Read {
+  Tensor view;
+  Argument argument;
+  std::optional<size_t> producer;
+
+  int writer() const { return producer ? int(*producer) : -1; }
+};
+struct Write {
+  Tensor view;
+  WriteOrigin origin;
+};
+struct Dataflow {
+  std::vector<std::vector<Read>> reads;
+  std::vector<std::vector<Write>> writes;
+  // Compatibility form matching still asks for the last fresh output by sid.
+  // Read identities themselves retain their actual writer version and view.
+  std::unordered_map<int64_t, std::pair<int, int>> fresh;
+
+  const Read* read(size_t node, size_t argument, const std::vector<size_t>& elements = {}) const {
+    if (node >= reads.size()) return nullptr;
+    for (const auto& value : reads[node])
+      if (value.argument.index == argument && value.argument.elements == elements) return &value;
+    return nullptr;
+  }
+};
+
+template <class Visit>
+void tensor_leaves(const Value& value, std::vector<size_t>& elements, Visit&& visit) {
+  if (value.kind == Value::Tensor_) visit(value.t, elements);
+  else if (value.kind == Value::List)
+    for (size_t i = 0; i < value.list.size(); ++i) {
+      elements.push_back(i);
+      tensor_leaves(value.list[i], elements, visit);
+      elements.pop_back();
+    }
+}
+
+inline Dataflow trace(const Graph& graph) {
+  if (graph.size() > size_t(std::numeric_limits<int>::max())) throw std::length_error("too many step graph nodes");
+  Dataflow flow;
+  flow.reads.resize(graph.size());
+  flow.writes.resize(graph.size());
+  std::unordered_map<int64_t, size_t> last;
+  std::vector<size_t> elements;
+  for (size_t i = 0; i < graph.size(); ++i) {
+    const auto& node = graph[i];
+    for (size_t a = 0; a < node.args.size(); ++a)
+      tensor_leaves(node.args[a], elements, [&](const Tensor& tensor, const std::vector<size_t>& path) {
+        const auto writer = last.find(tensor.sid);
+        std::optional<size_t> producer;
+        if (writer != last.end()) producer = writer->second;
+        flow.reads[i].push_back({tensor, {a, path}, producer});
+      });
+    auto write_argument = [&](int argument, std::optional<size_t> output) {
+      if (argument < 0 || size_t(argument) >= node.args.size()) return;
+      tensor_leaves(node.args[size_t(argument)], elements, [&](const Tensor& tensor, const std::vector<size_t>& path) {
+        Argument source{size_t(argument), path};
+        WriteOrigin origin = output ? WriteOrigin{AliasedOutput{*output, source}} : WriteOrigin{source};
+        flow.writes[i].push_back({tensor, std::move(origin)});
+      });
+    };
+    for (int argument : node.writes) write_argument(argument, std::nullopt);
+    for (size_t j = 0; j < node.out_alias.size(); ++j)
+      if (node.out_alias[j] >= 0) write_argument(node.out_alias[j], j);
+    for (size_t j = 0; j < node.out.size(); ++j)
+      if (node.out[j]) {
+        if (j > size_t(std::numeric_limits<int>::max())) throw std::length_error("too many step graph outputs");
+        flow.writes[i].push_back({*node.out[j], Output{j}});
+        flow.fresh[node.out[j]->sid] = {int(i), int(j)};
+      }
+    // Reads precede this node's writes, including in-place/aliased results.
+    for (const auto& write : flow.writes[i]) last[write.view.sid] = i;
+  }
+  return flow;
+}
+}  // namespace step_graph

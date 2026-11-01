@@ -292,6 +292,24 @@ for reverse, inplace in [(False, False), (True, False), (False, True)]:
           bool(epi["result"]["deferred"]) and
           all(effect == {"node": 47, "kind": "add"} for effect in epi["result"]["deferred"]), str(epi["result"]))
 
+# Global reads keep argument/list paths and views, even for host-only nodes.
+wide_view = tensor(900)
+wide_view.update(sh=[2, 256, 8, 8], st=[16384, 64, 8, 1])
+prefix_view = tensor(900)
+slice_view = tensor(900)
+slice_view.update(sh=[2, 64, 8, 8], o=128)
+view_graph = [
+    {"seq": 81, "op": "test::views.", "args": [wide_view, prefix_view, [slice_view]], "w": [], "out": []},
+    {"seq": 82, "op": "test::write.", "args": [prefix_view], "w": [0], "out": []},
+    {"seq": 83, "op": "test::read.", "args": [slice_view], "w": [], "out": []},
+]
+reads = _C.plan_step_graph(view_graph)["value_reads"]
+check("read ledger keeps different zero-offset views", reads[0]["storage"] == reads[1]["storage"] and
+      reads[0]["offset"] == reads[1]["offset"] == 0 and reads[0]["shape"][1] == 256 and reads[1]["shape"][1] == 128)
+check("read ledger keeps nested-list identity", reads[2]["argument"] == 2 and reads[2]["elements"] == [0] and
+      reads[2]["offset"] == 128)
+check("read ledger keeps mutation versions", reads[3]["producer"] == -1 and reads[4]["producer"] == 82)
+
 # Eligibility is plan data even before runtime state exists. An empty plan
 # must not turn back into the runtime hook's independent parameter selection.
 def optimizer_tensor(sid, channels=128):

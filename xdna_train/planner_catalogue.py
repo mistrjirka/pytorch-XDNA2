@@ -130,8 +130,8 @@ EXECUTORS = {
     "weight_update": {"profile": "shared", "consumes_batches": ("dw",)},
 }
 
-# Forward stage phases now use registered handlers. Backward variants remain
-# on their explicit migration adapter until they share this stage protocol.
+# Both normal stage families use registered handlers. Prerequisite recipes
+# and separate runtime owners still need the unified stage protocol.
 STAGE_HANDLERS = {"fwd": {"conv": "window.conv", "bn": "window.coef", "act": "window.affine",
                           "add": "window.sum", "pool": "window.max"},
                   "bwd": {"epi": "window.epilogue", "bnb": "window.backward_coef", "sum": "window.gradient_sum",

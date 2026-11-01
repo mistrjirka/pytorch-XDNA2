@@ -1247,6 +1247,30 @@ merge outputs can be declared. Source strides, masks/statistics and parameter
 objects are not all metadata-only yet. Complete transformed dW operands and B4
 state/hazard ownership also remain prerequisites for active whole-step selection.
 
+### Retained graph read and write provenance
+
+`step_graph.h` owns the pure graph model and its dataflow trace. Every read
+retains an argument/list path, complete tensor view and optional writer node.
+Writes distinguish arguments, fresh outputs and aliased outputs. An aliased
+output records the written argument view, not an invented returned-output
+layout. Multiple views or outputs can share a storage ID without losing their
+individual metadata or write origins.
+
+The planner computes this trace once, reuses it while rejecting dropped-stage
+placements and retains it in the final plan. Existing producer/hazard queries
+consume that same trace. Their conservative storage-based placement policy is
+unchanged. The plan report adds `value_reads` for inspecting provenance.
+
+Storage IDs belong to the captured graph. They are not physical BO addresses.
+New value lowering must resolve the retained argument/list identity and writer
+version, not build another storage-only cache. The trace owns metadata only and
+retains no tensor, virtual value or device allocation.
+
+This is the input to global producer/consumer layout propagation, not that
+propagation's completion. Cat/composite lowering, exact future source strides,
+transformed dW operands and complete B4 mutation/read hazards remain open. No
+runtime producer is inspected or materialized while building this trace.
+
 ### Native compiler service
 
 `program_compiler.h` consumes the coordinator's selected jobs, then asks the

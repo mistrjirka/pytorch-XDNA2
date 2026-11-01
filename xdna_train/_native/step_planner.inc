@@ -162,32 +162,10 @@ const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "bat
 const std::unordered_set<std::string> kGradientSources = {"slice", "dx", "up", "skip", "dx2", "dxt", "dx2_pair",
                                                           "pool", "add"};
 
-struct Tensor {
-  int64_t sid = -1;
-  std::vector<int64_t> sizes, strides;
-  int64_t offset = 0;
-  std::string dtype;
-  bool xdna = true;
-  bool pending = false;  // a deferred output not made yet (backend graphs only)
-};
-struct Value {
-  enum Kind { None, Tensor_, Scalar, Bool, Ints, Bools, List } kind = None;
-  Tensor t;
-  double num = 0;
-  bool b = false;
-  std::vector<int64_t> ints;
-  std::vector<bool> bools;
-  std::vector<Value> list;
-};
-struct Node {
-  std::string op;  // "aten::add.Tensor": schema name "." overload
-  int64_t seq = 0;
-  std::vector<Value> args;
-  std::vector<int> writes;          // written arguments (schema, out=)
-  std::vector<std::optional<Tensor>> out;  // fresh outputs (sid, meta)
-  std::vector<int> out_alias;       // per output: the argument it aliases, or -1
-};
-using Graph = std::vector<Node>;
+using step_graph::Tensor;
+using step_graph::Value;
+using step_graph::Node;
+using step_graph::Graph;
 
 // Pool: a 2x2 max pool, its output grid's stage (a pool run before the
 // submission reads its input, as a stride-2 conv's phase run does).  Forward
@@ -321,6 +299,7 @@ struct OptimizerStep {
   std::vector<size_t> parameters;
 };
 struct Plan {
+  step_graph::Dataflow dataflow;
   std::vector<Stage> stages;
   std::vector<Submission> subs;
   std::vector<BatchStart> batch_starts;
@@ -595,58 +574,27 @@ bool optimizer_param_ok(const Tensor& p, const Tensor& g, const Tensor& m, const
          p.sizes[0] % 128 == 0 && p.sizes[1] % 128 == 0;
 }
 
-Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
+Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step_graph::Dataflow& dataflow) {
   Plan p;
   const int nn = int(g.size());
   p.placement.assign(size_t(nn), "");
-  // Dataflow: per node its reads (sid, producer = last writer, -1: from
-  // before the graph); fresh[sid] = (node, output).
-  struct Read {
-    int64_t sid;
-    int producer;
-    bool pending;
+  const auto& reads = dataflow.reads;
+  const auto& writes = dataflow.writes;
+  const auto& fresh = dataflow.fresh;
+  auto tensors = [](const Value& value, auto&& visit) {
+    std::vector<size_t> elements;
+    step_graph::tensor_leaves(value, elements, [&](const Tensor& tensor, const std::vector<size_t>&) { visit(tensor); });
   };
-  std::vector<std::vector<Read>> reads(static_cast<size_t>(nn));
-  std::vector<std::vector<int64_t>> writes(static_cast<size_t>(nn));
-  std::unordered_map<int64_t, std::pair<int, int>> fresh;
-  std::unordered_map<int64_t, int> last;
-  auto tensors = [](const Value& v, auto&& f) {
-    std::function<void(const Value&)> walk = [&](const Value& x) {
-      if (x.kind == Value::Tensor_) f(x.t);
-      else if (x.kind == Value::List)
-        for (const auto& e : x.list) walk(e);
-    };
-    walk(v);
+  // Compatibility placement still matches by storage. New value lowering
+  // uses Dataflow::read with its argument/list path and complete tensor view.
+  auto read_of = [&](int i, const Tensor* t) -> const step_graph::Read* {
+    for (const auto& read : reads[size_t(i)])
+      if (t && read.view.sid == t->sid) return &read;
+    return nullptr;
   };
-  for (int i = 0; i < nn; ++i) {
-    const auto& n = g[size_t(i)];
-    for (const auto& a : n.args)
-      tensors(a, [&](const Tensor& t) {
-        auto it = last.find(t.sid);
-        reads[size_t(i)].push_back({t.sid, it == last.end() ? -1 : it->second, t.pending});
-      });
-    std::vector<int> wargs = n.writes;
-    for (int a : n.out_alias)
-      if (a >= 0) wargs.push_back(a);
-    for (int a : wargs)
-      if (size_t(a) < n.args.size()) tensors(n.args[size_t(a)], [&](const Tensor& t) { writes[size_t(i)].push_back(t.sid); });
-    for (size_t j = 0; j < n.out.size(); ++j)
-      if (n.out[j]) {
-        writes[size_t(i)].push_back(n.out[j]->sid);
-        fresh[n.out[j]->sid] = {i, int(j)};
-      }
-    for (auto s : writes[size_t(i)]) last[s] = i;
-  }
-  // The read of tensor t by node i: its producer.
   auto producer_of = [&](int i, const Tensor* t) {
-    for (const auto& r : reads[size_t(i)])
-      if (t && r.sid == t->sid) return r.producer;
-    return -1;
-  };
-  auto read_of = [&](int i, const Tensor* t) -> std::optional<Read> {
-    for (const auto& r : reads[size_t(i)])
-      if (t && r.sid == t->sid) return r;
-    return std::nullopt;
+    const auto* read = read_of(i, t);
+    return read ? read->writer() : -1;
   };
   std::vector<int> stage_of(static_cast<size_t>(nn), -1);
   // The stage whose node made t whole as its output j (default 0).
@@ -787,13 +735,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         if (!t) continue;
         auto r = read_of(reader, t);
         if (!r) continue;
-        if (r->producer < 0) {
-          if (r->pending) return false;
+        if (r->writer() < 0) {
+          if (r->view.pending) return false;
           continue;
         }
-        const int ps = stage_of[size_t(r->producer)];
+        const int ps = stage_of[size_t(r->writer())];
         if (ps >= 0 && p.stages[size_t(ps)].sub == k) return false;  // an unlinked read of its own submission
-        if (ps >= 0 ? p.subs[size_t(p.stages[size_t(ps)].sub)].start >= sub.start : r->producer >= sub.start) {
+        if (ps >= 0 ? p.subs[size_t(p.stages[size_t(ps)].sub)].start >= sub.start : r->writer() >= sub.start) {
           return false;
         }
       }
@@ -803,8 +751,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
         if (t) rd.insert(t->sid);
       for (int i = sub.start; i < st.node; ++i) {
         if (stage_of[size_t(i)] >= 0) continue;
-        for (auto s : writes[size_t(i)])
-          if (rd.count(s)) return false;
+        for (const auto& write : writes[size_t(i)])
+          if (rd.count(write.view.sid)) return false;
       }
       return true;
     };
@@ -817,7 +765,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
       for (auto [reader, t] : outside_reads(local_to(-1))) {
         if (!t) continue;
         auto r = read_of(reader, t);
-        if (r && r->producer < 0 && r->pending) return -1;
+        if (r && r->writer() < 0 && r->view.pending) return -1;
       }
       k = int(p.subs.size());
       p.subs.push_back({family, grid, family, "", 0, start, {}});
@@ -1668,13 +1616,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
 // submission (its node then runs per op, later than the submission start
 // they assumed): plan again without those nodes until nothing is dropped.
 Plan plan_step(const Graph& g) {
+  auto dataflow = step_graph::trace(g);
   std::unordered_set<int> banned;
   for (;;) {
-    Plan p = plan_pass(g, banned);
+    Plan p = plan_pass(g, banned, dataflow);
     if (p.dropped.empty()) {
       p.batch_starts = plan_batch_starts(g, p.subs);
       for (auto& stage : p.stages)
         if (!stage.dropped) stage.results = plan_backward_results(stage);
+      p.dataflow = std::move(dataflow);
       return p;
     }
     banned.insert(p.dropped.begin(), p.dropped.end());
@@ -2004,7 +1954,23 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     if (!x.extras.empty()) d["extras"] = int64_t(x.extras.size());
     stages.append(d);
   }
+  py::list value_reads;
+  for (size_t i = 0; i < p.dataflow.reads.size(); ++i)
+    for (const auto& read : p.dataflow.reads[i]) {
+      py::dict value;
+      value["reader"] = g[i].seq;
+      value["argument"] = read.argument.index;
+      value["elements"] = read.argument.elements;
+      value["producer"] = seq(read.writer());
+      value["storage"] = read.view.sid;
+      value["shape"] = read.view.sizes;
+      value["stride"] = read.view.strides;
+      value["offset"] = read.view.offset;
+      value["dtype"] = read.view.dtype;
+      value_reads.append(value);
+    }
   py::dict out;
+  out["value_reads"] = value_reads;
   out["placement"] = placement;
   out["submissions"] = subs;
   out["batch_starts"] = batches;

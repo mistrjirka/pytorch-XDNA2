@@ -63,6 +63,7 @@
 #include "forward_row_values.h"
 #include "gradient_sources.h"
 #include "backward_stage.h"
+#include "step_graph.h"
 #include "adam_layout.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
