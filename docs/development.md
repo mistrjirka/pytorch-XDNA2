@@ -547,6 +547,29 @@ bindings, with unchanged typed streams and native cold coordination. Offline
 checks retain only the two known missing-pytest imports. The existing U-Net
 fallback and the previously reproduced intermittent StyleNet issue remain open.
 
+### Prologue store ownership
+
+The window prologue writes only its acquired A frame. B slot zero follows that
+frame and DMA may refill B while the core still transforms A using B slot one.
+Every A base and channel-block stride is 32-byte aligned, as are the even row
+offsets used by the prologue. Keep that alignment explicit in vector stores.
+
+In the pinned mlir-aie 1.3.4 API, a 256-bit unaligned store preserves and writes
+the next 32 bytes even at an aligned address. A 16-byte alignment hint therefore
+allowed the final A store to restore an old coefficient prefix over a prefetched
+B frame. The captured bad gradient matches the previous channel chunk's first
+32 scale bytes exactly. A cached standalone sum also reproduced the error
+without PyTorch, graph replay, dW or Adam. A true 32-byte hint avoids the
+preserving stores without a guard buffer, host pass or changed arithmetic.
+The compile-time even-window assertion protects the channel-block stride.
+
+`tests/sum_buffer_hw.cpp` checks this ownership contract with distinct integer
+coefficient tags, immutable inputs and two joined stages over three replays.
+Build its host probe with `tests/build_sum_buffer_hw.py OUTPUT`, then run
+`tests/run_sum_buffer_hw.py OUTPUT CACHE...` against prebuilt legacy/shared
+caches. It never compiles an NPU key during a test. The fixture needs the
+`g15_w38_c2_s2x128-2x128_p_a2` stream and its `coef+epilogue` image.
+
 ### Retained gradient decomposition
 
 The planner decomposes an activation gradient once into ordered term reads

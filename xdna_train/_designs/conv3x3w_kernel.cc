@@ -283,6 +283,10 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
 #else
   const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
 #endif
+  // Windows start on 32-byte boundaries, WIN_R is even and every stored
+  // row starts at an even row index. Understating that alignment makes the
+  // SDK preserve/write the next 32 bytes, racing DMA into the adjacent B slot.
+  static_assert(WIN_R % 2 == 0, "window channel blocks must stay 32-byte aligned");
   for (int i = 0; i < 8; ++i) {
     const aie::vector<bfloat16, 64> vsc = aie::load_v<64>(scb + i * 64);
     const aie::vector<float, 64> vsh = aie::load_v<64>(shb + i * 64);
@@ -297,7 +301,7 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
       const auto a = aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
       const uint32_t bits = (pad[r >> 5] >> (r & 31)) & 0xFFu;
       const auto m = aie::mask<64>::from_uint32(kSpread4[bits & 15], kSpread4[bits >> 4]);
-      aie::store_unaligned_v(p + r * 8, aie::select(a, zeros, m), 8);
+      aie::store_unaligned_v(p + r * 8, aie::select(a, zeros, m), 16);
     }
     for (int r = full; r < WIN_R; r += 2) {
       const auto x = aie::load_unaligned_v<16>(p + r * 8, 8);
@@ -308,7 +312,7 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
       const auto a = aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
       const uint32_t bits = (pad[r >> 5] >> (r & 31)) & 0x3u;
       const auto m = aie::mask<16>::from_uint32(kSpread4[bits] & 0xFFFFu);
-      aie::store_unaligned_v(p + r * 8, aie::select(a, zeros.template extract<16>(0), m), 8);
+      aie::store_unaligned_v(p + r * 8, aie::select(a, zeros.template extract<16>(0), m), 16);
     }
   }
   aie::set_rounding(saved_rounding);
