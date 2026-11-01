@@ -63,7 +63,9 @@ int main() {
   const auto& phase_input = std::get<Identity>(std::get<Window>(phase_local).inputs[0]);
   const auto& phase = std::get<PhaseDx>(std::get<Merged>(phase_input.source).prerequisite);
   assert(phase.primary.weight.reader == 61 && phase.shortcut->gradient.reader == 67 && phase.kernel == 3);
-  assert(std::holds_alternative<TransposedSplit>(localize(Selected{TransposedSplit{}}, [](int) -> int { assert(false); return -1; })));
+  auto split = localize(Selected{TransposedSplit{dx_operands(71)}}, [](int) -> int { assert(false); return -1; });
+  const auto& split_operands = std::get<TransposedSplit>(split).operands;
+  assert(split_operands.gradient.reader == 71 && split_operands.input.operand == 1 && split_operands.weight.operand == 2);
   for (auto values : {std::array<int, 4>{-1, 0, -1, 0}, {1, -1, -1, 0}, {1, 0, -2, 0},
                       {1, 0, 2, -1}, {1, 0, -1, 128}}) {
     bool invalid = false;

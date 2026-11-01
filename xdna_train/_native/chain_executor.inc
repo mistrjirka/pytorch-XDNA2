@@ -2610,7 +2610,7 @@ struct Exec : ExecBase {
     using namespace window_inputs;
     for (size_t k = 0; k < n_st; ++k) {
       const auto& recipe = S[k].input_plan.recipe;
-      if (std::holds_alternative<backward_inputs::TransposedSplit>(recipe)) {
+      if (S[k].input_plan.transposed()) {
         prerequisite_input[k] = buffer_source(dxt_rows[k]);
         continue;
       }
@@ -2806,7 +2806,7 @@ struct Exec : ExecBase {
         continue;
       }
       auto& t = targets[s];
-      if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT) {
+      if (S[k].input_plan.transposed()) {
         // Its four-class controller remains a migration handler, not part
         // of the normal dense/identity input-list conversion yet.
         TORCH_CHECK(prerequisite_input[k], "transposed dX stage has no split input");
@@ -3172,7 +3172,9 @@ struct Exec : ExecBase {
 
   bool prepare_dxt(size_t k) {
     if (gf.groups > R::kMaxGroups) return skip("grid too large");
-    const auto& t = *tensor_arg(*order[S[k].conv], 0);
+    const auto* split = S[k].input_plan.transposed();
+    TORCH_CHECK(split, "transposed backward has no selected split");
+    const auto& t = planned_tensor(split->operands.gradient);
     const int64_t cyb = Grid::bw(cdy[k]);
     auto op = rows_operand(t);
     std::shared_ptr<XdnaConvRows> r;
@@ -3202,7 +3204,9 @@ struct Exec : ExecBase {
     // (2 ty - 1 + a, 2 tx - 1 + b) (kStride2Taps4), from its phase weight
     // (4 phase blocks of cy channels).  B: per phase chunk the identity
     // prologue and its 4 taps, then the epilogue object.
-    const auto& weight = *tensor_arg(*order[S[k].conv], 2);
+    const auto* split = S[k].input_plan.transposed();
+    TORCH_CHECK(split, "transposed backward has no selected split");
+    const auto& weight = planned_tensor(split->operands.weight);
     ensure_host_current(weight);
     const auto w = cpu_alias(weight).contiguous();
     const int64_t cyb = Grid::bw(cdy[k]), ay = cyb / 64;
@@ -3397,13 +3401,16 @@ struct Exec : ExecBase {
       } else if (const auto* phase = S[k].input_plan.phase()) {
         cdy_r[k] = planned_tensor(phase->primary.gradient).size(1);
         cdx_r[k] = planned_tensor(phase->primary.input).size(1);
+      } else if (const auto* split = S[k].input_plan.transposed()) {
+        cdy_r[k] = planned_tensor(split->operands.gradient).size(1);
+        cdx_r[k] = planned_tensor(split->operands.input).size(1);
       } else {
         // Prerequisite controllers still use legacy conv fields. A dx_rows
         // producer can have run already and released that node's inputs.
         const bool prerequisite_dx = !S[k].dx_rows &&
             (S[k].kind == BackwardStage::Up ||
              (S[k].kind == BackwardStage::Epi &&
-              (S[k].grad == BackwardStage::FromUp || S[k].grad == BackwardStage::FromDxT)));
+              S[k].grad == BackwardStage::FromUp));
         if (prerequisite_dx) cdy_r[k] = tensor_arg(*order[S[k].conv], 0)->size(1);
         if (prerequisite_dx) cdx_r[k] = tensor_arg(*order[S[k].conv], 1)->size(1);
       }
@@ -3483,7 +3490,7 @@ struct Exec : ExecBase {
     // row 0 (row r = padded pixel r + wp + 1); the split's output, rows of 4
     // cy channels from padded half-grid row 0 (the _f4 conv's direct input).
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromDxT) continue;
+      if (!S[k].input_plan.transposed()) continue;
       if (!prepare_dxt(k)) return false;
     }
     // FromPool: the forward pool's index rows (rows of rs channels, the
@@ -3562,7 +3569,7 @@ struct Exec : ExecBase {
         }
         add_stream(stream, g.merge(ay));
       }
-      if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT) {
+      if (S[k].input_plan.transposed()) {
         pre_stream[k] = stream.size();
         split(gf, Grid::bw(cdy[k]) / 64, dxt_rs[k]);
       }
@@ -3609,7 +3616,7 @@ struct Exec : ExecBase {
           s.epilogue = mrows[k][size_t(ob)].rs;
           s.epi_dot = dot[k] ? drows[k][size_t(ob)].rs : 0;
         }
-        if (S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT) {
+        if (S[k].input_plan.transposed()) {
           // The split's 4 phases of dY in classes 1-4 (conv3x3w TAPS4), each
           // chunk with an identity prologue (zeroes the split's unwritten
           // pads), then the epilogue.
@@ -3648,7 +3655,7 @@ struct Exec : ExecBase {
     scratch = acquire_npu_out(kScratchBytes);
     for (size_t k = 0; k < n_st; ++k) {
       const bool ok = S[k].kind == BackwardStage::Up ? host_up(k)
-                      : S[k].kind == BackwardStage::Epi && S[k].grad == BackwardStage::FromDxT ? host_dxt(k)
+                      : S[k].input_plan.transposed() ? host_dxt(k)
                       : S[k].kind != BackwardStage::Bn ? host_stage(k)
                            : host_bn(k);
       if (!ok) return false;
@@ -3696,7 +3703,7 @@ struct Exec : ExecBase {
       if (!bind_merge(k)) return false;
     }
     for (size_t k = 0; k < n_st; ++k) {
-      if (S[k].kind != BackwardStage::Epi || S[k].grad != BackwardStage::FromDxT) continue;
+      if (!S[k].input_plan.transposed()) continue;
       if (!bind_dxt(k)) return false;
     }
     for (size_t k = 0; k < n_st; ++k) {

@@ -1187,7 +1187,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned) {
             if (source == "dxt") {
               if (!(dx_of_pg && tconv_bwd_ok(g[size_t(pg)]))) return false;
               st.grad = Grad::FromDxT;
-              st.gradient_inputs = gradient_source::TransposedSplit{};
+              st.gradient_inputs = gradient_source::TransposedSplit{gradient_source::dx_operands(pg)};
               st.conv = pg;
               return true;
             }

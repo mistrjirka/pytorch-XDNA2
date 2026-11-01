@@ -1022,8 +1022,8 @@ Submission localization changes producer-stage indices, not graph reads or
 channel offsets. Projection rejects invalid reads, unaligned slices and more
 than one dense matrix, which the current window weight controller cannot pack.
 
-`Grad` still controls prerequisite preparation, masks, stream controllers,
-placement and result publication. Those phases must migrate to complete
+`Grad` still controls remaining upsample preparation, masks, legacy stream
+controllers, placement and result publication. Those phases must migrate to complete
 operand/prerequisite recipes before the enum or separate controllers can
 retire. This increment removes source reconstruction from input projection,
 not all backward composition cases or the whole-step scheduling gap.
@@ -1042,7 +1042,8 @@ allocation, synchronization and select/merge ordering remain unchanged.
 
 Pool result publication and the planner's legacy dependency rules still use
 compatibility fields. Phase-dX operands now use the recipe described below.
-Upsample and transposed operands remain to migrate. These
+Upsample operands remain to migrate. Transposed operands now use the recipe
+below. These
 source recipes do not yet describe every auxiliary buffer or provide complete
 metadata-only whole-step lowering.
 
@@ -1062,9 +1063,23 @@ Neither graph reads nor channel offsets are submission-local stage indices.
 
 The source and weight phases no longer dispatch on `FromDx2`. Result
 publication and planner dependency rules still use legacy fields. Upsample,
-transposed, mask/result handlers, auxiliary extents and whole-step selection
-remain unfinished. This is not a new numerical implementation or a claim that
+mask/result handlers, auxiliary extents and whole-step selection remain
+unfinished. This is not a new numerical implementation or a claim that
 the complete prerequisite schedule is metadata-only.
+
+### Selected transposed-dX split
+
+The transposed split declaration now carries gradient/input/weight reads.
+Geometry, source preparation, split bindings and four-class weight preparation
+consume those operands. The selected split replaces `FromDxT` dispatch in these
+execution phases. Projection rejects missing reads and channel slices, which
+the current transposed controller cannot execute.
+
+The split and class-1..4 convolution keep their existing stream, allocation and
+synchronization order. This is the same 4x4 transposed-dX computation, not a
+new kernel. Its result policy still uses legacy graph fields. Upsample operands,
+mask/result handlers, complete auxiliary declarations, unified scheduling and
+active whole-step program selection remain unfinished.
 
 ### Handler-owned forward declarations and allocation
 

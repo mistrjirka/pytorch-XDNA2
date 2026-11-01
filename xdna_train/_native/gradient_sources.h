@@ -96,7 +96,7 @@ struct Window {
   std::vector<std::variant<Dense, Identity>> inputs;
   bool prologue = false;
 };
-struct TransposedSplit {};
+struct TransposedSplit { DxOperands operands; };
 using Selected = std::variant<Window, TransposedSplit>;
 
 inline Window identity(Identity source, bool prologue = false) {

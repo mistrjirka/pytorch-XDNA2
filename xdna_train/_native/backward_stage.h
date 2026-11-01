@@ -17,11 +17,13 @@ struct Dense { size_t stage; bool prologue; gradient_source::DxOperands operands
 struct Identity { Source source; bool prologue; size_t width_stage; };
 using Input = std::variant<Dense, Identity>;
 using Window = std::vector<Input>;
-struct TransposedSplit {};
+struct TransposedSplit { gradient_source::DxOperands operands; };
 struct Plan {
   std::variant<Window, TransposedSplit> recipe;
   std::vector<gradient_source::Read> tensors;
   std::optional<size_t> gradient;
+
+  const TransposedSplit* transposed() const { return std::get_if<TransposedSplit>(&recipe); }
 
   const gradient_source::Merged* merged() const {
     const auto* window = std::get_if<Window>(&recipe);
@@ -93,8 +95,10 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
   using namespace backward_inputs;
   const auto& stage = stages.at(k);
   Plan plan;
-  if (std::holds_alternative<gradient_source::TransposedSplit>(stage.gradient_inputs)) {
-    plan.recipe = TransposedSplit{};
+  if (const auto* split = std::get_if<gradient_source::TransposedSplit>(&stage.gradient_inputs)) {
+    gradient_source::validate_dx_operands(split->operands);
+    if (split->operands.channel) throw std::invalid_argument("unsupported transposed backward channel slice");
+    plan.recipe = TransposedSplit{split->operands};
     return plan;
   }
   const auto& selected = std::get<gradient_source::Window>(stage.gradient_inputs);

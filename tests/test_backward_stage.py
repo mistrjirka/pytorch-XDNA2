@@ -92,8 +92,11 @@ int main() {
   const auto& slice = std::get<Identity>(std::get<Window>(planned.recipe)[0]);
   assert(slice.width_stage == 0 && std::get<StageRows>(slice.source).channel == 128);
   stage.grad = B::FromOutside;
-  stage.gradient_inputs = gradient_source::TransposedSplit{};
-  assert(std::holds_alternative<TransposedSplit>(plan_backward_inputs(stages, 2).recipe));
+  stage.gradient_inputs = gradient_source::TransposedSplit{gradient_source::dx_operands(43)};
+  planned = plan_backward_inputs(stages, 2);
+  assert(std::holds_alternative<TransposedSplit>(planned.recipe));
+  assert(planned.transposed()->operands.gradient.reader == 43 && planned.transposed()->operands.weight.operand == 2);
+  assert(!planned.dense() && !planned.pool() && !planned.phase());
   stage.kind = B::Bn;
   stage.gradient_inputs = gradient_source::Window{};
   assert(std::get<Window>(plan_backward_inputs(stages, 2).recipe).empty());
@@ -117,7 +120,9 @@ int main() {
                               gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PoolDx{{31, 0}, {31, 1}, {31, 7}, 5}}})},
                               gradient_source::Selected{gradient_source::identity({gradient_source::Merged{}})},
                               gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), {}, 1}}})},
-                              gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), gradient_source::dx_operands(37), 4}}})}}) {
+                              gradient_source::Selected{gradient_source::identity({gradient_source::Merged{gradient_source::PhaseDx{gradient_source::dx_operands(31), gradient_source::dx_operands(37), 4}}})},
+                              gradient_source::Selected{gradient_source::TransposedSplit{}},
+                              gradient_source::Selected{gradient_source::TransposedSplit{gradient_source::dx_operands(43, 128)}}}) {
     stage.gradient_inputs = invalid;
     bool rejected = false;
     try { plan_backward_inputs(stages, 2); }
