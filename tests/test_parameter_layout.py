@@ -46,6 +46,7 @@ void request_layout(const at::Tensor&,const parameter_layout::Packing&){++applie
 }
 struct Base {
   std::shared_ptr<const step_graph::Dataflow> provenance;
+  std::shared_ptr<parameter_layout::Demands> packing=std::make_shared<parameter_layout::Demands>();
   std::vector<std::vector<parameter_layout::Request>> parameter_layouts{1};
   std::vector<std::shared_ptr<Node>> order;
 ''' + bind + r'''
@@ -81,6 +82,26 @@ int main(){
   const auto after=parameter_layout::forward(*provenance,{2,1},false,false,false);
   assert(before.value.view.sid==after.value.view.sid && !before.value.producer && after.value.producer==1);
   assert(before.value.view.offset==0 && after.value.view.offset==4);
+  Demands demands;demands.record(before);
+  demands.record(parameter_layout::dense_dx(*provenance,{0,1},false));
+  auto optimizer_read=before.value;optimizer_read.argument={0,{3}};optimizer_read.view.pending=true;
+  const auto* combined=demands.find(optimizer_read);
+  assert(combined && combined->forward && combined->forward->stride2==0 && combined->dx && combined->dx->slot==9);
+  assert(!demands.find(after.value));
+  for(int field=0;field<6;++field){
+    auto different=before.value;
+    if(field==0)different.producer=99;
+    if(field==1)different.view.offset++;
+    if(field==2)different.view.sizes[0]++;
+    if(field==3)different.view.strides[0]++;
+    if(field==4)different.view.dtype="Float";
+    if(field==5)different.view.xdna=false;
+    assert(!demands.find(different));
+  }
+  demands.record(parameter_layout::forward(*provenance,{0,1},true,true,true));
+  assert(demands.find(before.value)->forward->stride2==7 && demands.find(before.value)->dx->slot==9);
+  demands.record(after);assert(demands.find(after.value) && demands.find(before.value)->forward->stride2==7);
+
   ForwardExec forward;forward.provenance=provenance;
   auto n=std::make_shared<Node>();n->inputs.resize(3);n->inputs[1].identity=11;n->inputs[2].identity=12;
   forward.order={n};
@@ -100,8 +121,8 @@ int main(){
   forward.declare_conv_packing(0);auto r=forward.parameter_layouts[0].front();
   bool failed=false;at::Tensor wrong;wrong.identity=99;
   try{forward.request_parameter_layout(r,wrong);}catch(const std::runtime_error&){failed=true;}
-  assert(failed && applied==0);
-  forward.request_parameter_layout(r,n->inputs[1]);assert(applied==1);
+  assert(failed && applied==0 && !forward.packing->find(r.value));
+  forward.request_parameter_layout(r,n->inputs[1]);assert(applied==1 && forward.packing->find(r.value));
   forward.parameter_layouts[0].push_back(r);failed=false;
   try{packing_request(forward.parameter_layouts[0],weight);}catch(const std::invalid_argument&){failed=true;}
   assert(failed);

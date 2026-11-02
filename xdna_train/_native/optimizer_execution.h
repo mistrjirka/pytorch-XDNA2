@@ -4,10 +4,13 @@
 #include "deferred_batches.h"
 #include "deferred_jobs.h"
 #include "step_graph.h"
+#include <memory>
 #include <map>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace parameter_layout { class Demands; }
 
 namespace optimizer_execution {
 struct StateInputs {
@@ -96,6 +99,7 @@ struct Invocation {
   std::map<std::string, deferred_batches::Demand> batches;
   std::vector<step_graph::Argument> writes;
   std::vector<Gradient> gradients;
+  std::shared_ptr<parameter_layout::Demands> packing;
 
   const deferred_batches::Demand* batch(const std::string& engine) const {
     const auto found = batches.find(engine);

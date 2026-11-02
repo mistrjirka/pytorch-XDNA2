@@ -1667,6 +1667,35 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Consumer demands at optimizer initialization
+
+Each planned flush owns one metadata-only packing demand map. Exact tensor
+view and writer version identify its entries, not argument position, storage
+alone or readiness. A consumer records its declared request only after exact
+weight binding and at its original layout-use point. No first-state lookup is
+needed, so a valid demand does not disappear when the optimizer has not yet
+allocated state. Each direction preserves the other direction's request.
+
+The planned optimizer matches its parameter read to those demands and applies
+both packing directions to the selected context before selecting its stream.
+A first planned update can therefore write the layouts already requested by
+its consumers. Allocation still consumes the declared initial recipe first.
+New output buffer setup does not mutate the active context of another optimizer,
+and existing consumer layout mutations remain at their old event points.
+`lazy_graph_optimizer_packing_requests` counts validated demand consumptions,
+not successful allocations or dispatches. The hardware test separately requires
+actual first-update slot-9 streams, CPU parameter/moment agreement and three
+resident D reads on the second backward of a fresh, schema-warmed network.
+
+The scope owns no tensor/buffer and introduces no thread-local scheduling rule.
+It is event-thread metadata, not an independently running scheduler. Requests
+in other host-separated flushes still need an explicit boundary handoff. The
+old context-layout fallback remains for those calls and per-op compatibility.
+TODO(B4/B5): producer variants or layout movers for incompatible simultaneous
+consumer formats, replacing the preserved last-use-per-direction rule. Future
+consumer admission, device P/G and saved-state handoffs, and active whole-step
+program selection remain unfinished. No residency or performance verdict.
+
 ### Declared consumer packing requests
 
 Each request also owns its full weight-read view and writer version. The pure
@@ -1695,9 +1724,10 @@ consumer lookup. Mode fields publish only after successful allocation/layout
 setup. A failure invalidates packed readiness so a later call can retry safely.
 
 These are requirements, not proof of a ready physical layout. Forward
-whole-source/composite admission remains live compatibility work. First-state
-packing still starts from its declared default, and full graph-version/layout
-propagation and device-only state handoffs remain B4/B5/D3 work. No new resident
+whole-source/composite admission remains live compatibility work. Initial buffer
+allocation still consumes its declared default before the consumer demands.
+Context-specific initial allocation, full graph-version/layout propagation and
+device-only state handoffs remain B4/B5/D3 work. No new resident
 source format, program selection or pack-removal claim follows from this move.
 
 Compiled actual-method tests cover split/bias combinations, dense/phase source

@@ -18,7 +18,7 @@ class OptimizerStatesTest(unittest.TestCase):
         cache = native[start:native.index("// A buffer the parameter owns", start)]
         start = native.index("void follow_parameter_layout(")
         state = native[start:native.index("// Consumers declare packing", start)]
-        start = native.index("void request_layout(")
+        start = native.index("void apply_layout_demand(")
         packing = native[start:native.index("// The parameter's stream words", start)]
         source = r'''
 #include "parameter_layout.h"
@@ -119,6 +119,11 @@ int main(){
   assert(failed && current->f_s2==1 && current->d_slot==old_slot && current->d_s2==old_phase && current->f_epoch==0);
   fail_layout=false;request_layout(p,parameter_layout::Dx{10,3});
   assert(current->f_s2==1 && current->d_slot==10 && current->d_s2==3 && find_param(p)==&d);
+  // A fresh inactive context can consume both directions without mutating the active one.
+  at::Tensor mf,vf;auto& fresh=state_of(p,mf,vf);const auto active_mode=d.f_s2;
+  parameter_layout::Demand combined;combined.require(parameter_layout::Forward{7});combined.require(parameter_layout::Dx{9,0});
+  apply_layout_demand(fresh,combined);
+  assert(fresh.f_s2==7 && fresh.d_slot==9 && fresh.d_s2==0 && find_param(p)==&d && d.f_s2==active_mode && d.d_slot==10 && d.d_s2==3);
   // A dead parameter at the same address cannot inherit contexts or packs.
   auto pslot=std::make_unique<c10::StorageImpl>();
   at::Tensor old_p(std::shared_ptr<c10::StorageImpl>(pslot.get(),[](auto*){})),mx,vx;

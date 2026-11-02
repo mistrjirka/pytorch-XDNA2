@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import xdna_train
+from xdna_train import device
 
 xdna_train.register_xdna_device()
 STEPS = 4
@@ -67,7 +68,9 @@ class Net(nn.Module):
 # clip: the gradients scaled in place on the host before the step (G in the
 # state is then stale: the engine must repack it from the tensors).
 for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW", torch.optim.AdamW, 0.01, False),
-                                ("Adam + clip", torch.optim.Adam, 0.0, True)):
+                                ("Adam + clip", torch.optim.Adam, 0.0, True),
+                                ("Adam fresh layout", torch.optim.Adam, 0.0, False)):
+    fresh_layout = opt_name == "Adam fresh layout"
     torch.manual_seed(0)
     net = Net().bfloat16().to("xdna")
     x = torch.randn(8, 128, 8, 8).bfloat16().to("xdna")
@@ -84,22 +87,40 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
     snap = None
     first_state_requests = xdna_train.allocator_stats()["lazy_graph_optimizer_state_requests"]
     first_executions = xdna_train.allocator_stats()["lazy_graph_optimizer_executions"]
-    if clip:
+    first_packing_requests = xdna_train.allocator_stats()["lazy_graph_optimizer_packing_requests"]
+    first_two_d_reads = 0
+    if clip or fresh_layout:
         # Prior cases warm the schema, not this new parameter's state. Seed a
         # reference so the declared first allocation/update is checked too.
         check(f"{opt_name}: fresh optimizer starts without state", not opt.state)
         initial = {n: p.detach().cpu().clone() for n, p in params.items()}
         snap = {"opt": {n: [p, torch.zeros_like(p), torch.zeros_like(p), torch.zeros((), dtype=torch.float32)]
                         for n, p in initial.items()}}
+        if fresh_layout:
+            snap["state"] = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
     for step in range(STEPS):
         opt.zero_grad(set_to_none=True)
         loss = net(x).float().square().mean()
         loss.backward()
         if clip:
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1e-4)
+        if fresh_layout and step == 0:
+            device._C.record_program_streams(True)
         opt.step()
         loss.item()
-        if clip and step == 0:
+        if step == 1:
+            first_two_d_reads = xdna_train.allocator_stats()["npu_adam_d_reads"] - d0
+            if fresh_layout:
+                check(f"{opt_name}: second backward reads the initial D packs", first_two_d_reads == 3,
+                      f"{first_two_d_reads} B buffers")
+        if fresh_layout and step == 0:
+            streams = device._C.record_program_streams(False)
+            packings = xdna_train.allocator_stats()["lazy_graph_optimizer_packing_requests"] - first_packing_requests
+            check(f"{opt_name}: first update consumes all consumer packing demands", packings == 4, f"{packings} requests")
+            check(f"{opt_name}: first update writes requested D slot 9", any(
+                stream["family"] == "adam" and "_s9" in stream["key"]
+                for submission in streams for stream in submission["streams"]))
+        if (clip or fresh_layout) and step == 0:
             requests = xdna_train.allocator_stats()["lazy_graph_optimizer_state_requests"] - first_state_requests
             check(f"{opt_name}: fresh state consumes planned initialization", requests == 4, f"{requests} requests")
             executions = xdna_train.allocator_stats()["lazy_graph_optimizer_executions"] - first_executions
@@ -169,13 +190,14 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
     check(f"{opt_name}: the dW's G used as it lay" + (" (none: clipped)" if clip else ""), g_state == want,
           f"{g_state} of {stepped}")
     # The chains' B buffers are the engine's packed weights: forward (F, 5
-    # output blocks) from step 2, dX (D, 3 input blocks) from step 3 (step 2's
-    # backward told the state its layout).  The gradient checks ran on them.
-    # Clipped: the clip's host read splits the step's graph (fewer chains).
-    want_f, want_d = 5 * (n_steps - 1), 3 * (n_steps - 2)
+    # output blocks) from step 2, dX (D, 3 input blocks) once the requested
+    # layout is packed. Fresh planned state must already supply step 2 above.
+    # Cold schema learning can split earlier graphs, so check all later steps
+    # separately. Clipping also splits the graph (fewer chains).
+    want_f, want_d = 5 * (n_steps - 1), first_two_d_reads + 3 * (n_steps - 2)
     check(f"{opt_name}: forward weights read from F", f_reads > 0 if clip else f_reads == want_f, f"{f_reads} B buffers")
     check(f"{opt_name}: dX weights read from D", d_reads > 0 if clip else d_reads == want_d, f"{d_reads} B buffers")
     for (n, tag), (u, bad) in sorted(worst.items()):
-        check(f"{opt_name}: {n} {tag} vs torch fused", bad == 0, f"max {u:.0f} ulp, {bad} values off, steps {1 if clip else 2}-{STEPS}")
+        check(f"{opt_name}: {n} {tag} vs torch fused", bad == 0, f"max {u:.0f} ulp, {bad} values off, steps {1 if clip or fresh_layout else 2}-{STEPS}")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

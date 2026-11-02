@@ -3,6 +3,8 @@
 #include "adam_layout.h"
 #include "gradient_sources.h"
 #include "step_graph.h"
+#include <map>
+#include <tuple>
 #include <utility>
 #include <variant>
 
@@ -14,6 +16,34 @@ struct Request {
   gradient_source::Read weight;
   Packing packing;
   step_graph::Read value;
+};
+
+struct Demand {
+  std::optional<Forward> forward;
+  std::optional<Dx> dx;
+
+  void require(const Packing& packing) {
+    if (const auto* f = std::get_if<Forward>(&packing)) forward = *f;
+    else dx = std::get<Dx>(packing);
+  }
+};
+struct ValueLess {
+  bool operator()(const step_graph::Read& a, const step_graph::Read& b) const {
+    return std::tie(a.view.sid, a.producer, a.view.offset, a.view.sizes, a.view.strides, a.view.dtype, a.view.xdna) <
+           std::tie(b.view.sid, b.producer, b.view.offset, b.view.sizes, b.view.strides, b.view.dtype, b.view.xdna);
+  }
+};
+// Only the event thread writes this per-flush metadata. Argument paths and
+// readiness are not value identity. Incompatible multi-layout consumers still
+// need planner-selected output variants, rather than this legacy last-use rule.
+class Demands {
+  std::map<step_graph::Read, Demand, ValueLess> values;
+public:
+  void record(const Request& request) { values[request.value].require(request.packing); }
+  const Demand* find(const step_graph::Read& value) const {
+    const auto found = values.find(value);
+    return found == values.end() ? nullptr : &found->second;
+  }
 };
 
 inline const Request* packing_request(const std::vector<Request>& requests, gradient_source::Read weight) {

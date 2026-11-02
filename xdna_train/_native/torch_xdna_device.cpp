@@ -765,7 +765,7 @@ struct XdnaChannelStats {
 struct DeferredNode;
 const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request);
 std::atomic<uint64_t> g_planned_dw_operand_uses{0};
-std::atomic<uint64_t> g_planned_optimizer_state_requests{0};
+std::atomic<uint64_t> g_planned_optimizer_state_requests{0}, g_planned_optimizer_packing_requests{0};
 std::atomic<uint64_t> g_planned_optimizer_executions{0};
 std::optional<uint64_t> planned_deferred_producer(const char* engine);
 std::atomic<uint64_t> g_planned_dw_job_origins{0};
@@ -5313,23 +5313,24 @@ Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, c
 
 // Consumers declare packing in metadata, but apply it only at their old use
 // point. Earlier readers can still own views of the previous packed layout.
+void apply_layout_demand(Param& q, const parameter_layout::Demand& demand) {
+  const auto f_s2 = demand.forward ? demand.forward->stride2 : q.f_s2;
+  const auto d_slot = demand.dx ? demand.dx->slot : q.d_slot;
+  const auto d_s2 = demand.dx ? demand.dx->stride2 : q.d_s2;
+  if (q.f_s2 == f_s2 && q.d_slot == d_slot && q.d_s2 == d_s2) return;
+  const auto layout = state_layout(q.cin, q.cout, f_s2, d_slot, d_s2, stride2_tap_counts());
+  q.f_epoch = 0;
+  apply_layout(q, layout);
+  q.f_s2 = f_s2;
+  q.d_slot = d_slot;
+  q.d_s2 = d_s2;
+}
 void request_layout(const at::Tensor& weight, const parameter_layout::Packing& packing) {
-  auto* q = find_param(weight);
-  if (!q) return;
-  auto f_s2 = q->f_s2, d_slot = q->d_slot, d_s2 = q->d_s2;
-  if (const auto* forward = std::get_if<parameter_layout::Forward>(&packing)) f_s2 = forward->stride2;
-  else {
-    const auto& dx = std::get<parameter_layout::Dx>(packing);
-    d_slot = dx.slot;
-    d_s2 = dx.stride2;
+  if (auto* q = find_param(weight)) {
+    parameter_layout::Demand demand;
+    demand.require(packing);
+    apply_layout_demand(*q, demand);
   }
-  if (q->f_s2 == f_s2 && q->d_slot == d_slot && q->d_s2 == d_s2) return;
-  const auto layout = state_layout(q->cin, q->cout, f_s2, d_slot, d_s2, stride2_tap_counts());
-  q->f_epoch = 0;
-  apply_layout(*q, layout);
-  q->f_s2 = f_s2;
-  q->d_slot = d_slot;
-  q->d_s2 = d_s2;
 }
 
 // The parameter's stream words once it and the program exist, else null
@@ -5591,6 +5592,12 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
                     "optimizer state context does not match its parameter/moment arguments");
       }
       auto& q = state_of(*parameter, *first, *second, request ? &request->initial : nullptr);
+      if (request && invocation->packing) {
+        if (const auto* demand = invocation->packing->find(request->inputs.parameter)) {
+          apply_layout_demand(q, *demand);
+          g_planned_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
       if (const auto* words = stream(*slot, q)) {
         npu[i] = {&q, words};
         done[i] = true;
@@ -10747,6 +10754,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   bool has_plan = false;
   std::shared_ptr<const execution_pipeline::Timeline> timeline;
   std::shared_ptr<const step_graph::Dataflow> provenance;
+  auto packing = std::make_shared<parameter_layout::Demands>();
   std::map<std::string, std::vector<std::pair<size_t,uint64_t>>> batch_scope;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");
@@ -10797,7 +10805,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
       for (const auto& step : plan.optimizer_steps) {
         auto& node = *order[size_t(step.node)];
-        node.optimizer = optimizer_execution::Invocation{step.handler, step.parameters, {}, step.writes, step.gradients};
+        node.optimizer = optimizer_execution::Invocation{step.handler, step.parameters, {}, step.writes, step.gradients, packing};
         for (auto& parameter : node.optimizer->parameters) {
           for (auto* read : {&parameter.inputs.parameter, &parameter.inputs.first_moment, &parameter.inputs.second_moment})
             if (read->producer) read->producer = order.at(*read->producer)->seq;
@@ -10873,7 +10881,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     ScopedMappedCpu values_phase("npu_chain.value_metadata");
     row_declarations::Table values;
     for (const auto& [start, execution] : prepared)
-      if (execution) execution->declare_values(values);
+      if (execution) {
+        execution->packing = packing;
+        execution->declare_values(values);
+      }
     for (const auto& [start, execution] : prepared)
       if (execution) execution->plan_composite_outputs(values);
     size_t consumer = 0;
@@ -12594,6 +12605,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_boundary_source_snapshots"] = pybind11::int_(g_boundary_source_snapshots.load());
     out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
     out["lazy_graph_optimizer_state_requests"] = pybind11::int_(g_planned_optimizer_state_requests.load());
+    out["lazy_graph_optimizer_packing_requests"] = pybind11::int_(g_planned_optimizer_packing_requests.load());
     out["lazy_graph_optimizer_executions"] = pybind11::int_(g_planned_optimizer_executions.load());
     out["lazy_graph_dw_job_origins"] = pybind11::int_(g_planned_dw_job_origins.load());
     out["lazy_graph_planned_dw_claims"] = pybind11::int_(g_planned_dw_claims.load());

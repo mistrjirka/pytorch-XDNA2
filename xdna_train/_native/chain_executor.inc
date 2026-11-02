@@ -974,6 +974,7 @@ struct ExecBase {
   const size_t n_st;
   const ExecutorContract& contract;
   const std::shared_ptr<const step_graph::Dataflow> provenance;
+  std::shared_ptr<parameter_layout::Demands> packing;
   // Requirements, not ready packed values. Whole-source admission remains at use.
   std::vector<std::vector<parameter_layout::Request>> parameter_layouts;
   SavedSources* saved_sources = nullptr;
@@ -997,6 +998,8 @@ struct ExecBase {
   void request_parameter_layout(const parameter_layout::Request& request, const at::Tensor& weight) {
     const auto* declared = chain_match::tensor_arg(*order.at(size_t(request.weight.reader)), size_t(request.weight.operand));
     TORCH_CHECK(declared && declared->is_same(weight), "parameter packing does not match its declared weight read");
+    TORCH_CHECK(packing, "parameter packing has no invocation demand scope");
+    packing->record(request);
     adam_engine::request_layout(weight, request.packing);
   }
   void bind_parameter_versions() {
