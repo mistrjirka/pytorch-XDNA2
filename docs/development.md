@@ -1951,6 +1951,16 @@ another backward. Existing steady-training direct-G counts remain strict.
 
 ### Early geometry-complete stream declarations
 
+The common execution owner retains typed geometry-only stream templates for
+both handler families. Forward stride-two/max handlers and backward coefficient
+and upsample-sum handlers fill them in metadata preparation. Execution appends
+those same descriptors at its existing positions. Backward coefficients require
+both their coefficient and sum entries, never infer no work from an empty list.
+Stride-one max uses its existing required input width. Actual source admission
+still validates that contract before dispatch. Split choice uses the declared
+auxiliary recipe, not allocated split buffers.
+
+
 Coefficient output plans retain the exact coefficient stream descriptor beside
 ordered consumer placements before effects. Execution emits that descriptor for
 each placement, preserving stream order and saved-stat replicas.

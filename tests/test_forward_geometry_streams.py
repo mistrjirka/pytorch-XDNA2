@@ -21,6 +21,11 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
         widths = section("  static bool narrow(", "  // Groups of a conv stream")
         coefficient = section("  void declare_coefficient_layouts()", "  bool prepare_metadata()")
         prerequisites = section("  void prerequisite_streams()", "  bool load_programs()")
+        geometry = section("  WindowStream conv(", "  // The merge (DMA only)")
+        forward = section("  void declare_conv_geometry_streams(", "  void streams_s2(")
+        forward += section("  void declare_max_geometry_streams(", "  void streams_max(")
+        backward = section("  void declare_upsample_geometry_streams(", "  void lower_upsample(")
+        backward += section("  void declare_bn_geometry_streams(", "  void lower_bn(")
         source = r'''
 #include "coefficient_layout.h"
 #include <algorithm>
@@ -35,6 +40,9 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
 ''' + descriptor + r'''
 struct Grid {
 ''' + widths + r'''
+  int64_t groups=2,wp=18,gs=3;
+  int64_t conv_groups(int64_t c)const{return narrow(c)?4:groups;}
+''' + geometry + r'''
 };
 struct Entry {std::string key;WindowStream descriptor;};
 void add_stream(std::vector<Entry>& list,const WindowStream& s){list.push_back({s.key(),s});}
@@ -52,6 +60,12 @@ struct Exec {
   std::vector<Stage> S{5};
   std::vector<Node> nodes=std::vector<Node>(5,Node{{{2,128,16,16}}});
   std::vector<int64_t> cin{128,128,128,256,128};
+  std::vector<int64_t> cout{128,128,128,128,128},cw{128,128,128,128,128};
+  std::vector<bool> bias=std::vector<bool>(5,false),k1=bias,k4=bias,stats=bias;
+  struct PoolShape {int k=2,s=2;};
+  std::vector<PoolShape> psh{5};
+  Grid g;
+  std::vector<std::vector<Entry>> geometry_streams{5};
   std::vector<bool> s2{true,true,true,false,false},pool{false,false,false,true,true},mx{false,false,false,false,true};
   std::vector<std::variant<std::monostate,SplitRows>> auxiliary=std::vector<std::variant<std::monostate,SplitRows>>(5);
   std::vector<int> pidx=std::vector<int>(5,-1);
@@ -61,7 +75,7 @@ struct Exec {
   const Node& node(size_t k)const{return nodes.at(k);}
   coefficient_layout::Plan matrix(size_t,int64_t blocks,int64_t chunks,int64_t){return coefficient_layout::matrix(blocks,chunks,2,10);}
   coefficient_layout::Plan identity(size_t,int64_t blocks,int64_t,int64_t slot){return coefficient_layout::identity(blocks,slot);}
-''' + coefficient + prerequisites + r'''
+''' + coefficient + prerequisites + forward + backward + r'''
 };
 int main(){
   Exec e;e.auxiliary[2]=Exec::SplitRows{};e.nodes[3].input.shape={1,256,32,32};
@@ -84,6 +98,39 @@ int main(){
   assert(a.descriptor.coef_slot==10 && a.layout.object_stride==10 && a.layout.writes.size()==2);
   assert(b.descriptor.coef_slot==b.layout.object_stride && b.layout.writes.size()==2);
   assert(b.layout.writes[0].object_offset==1 && b.layout.writes[1].object_offset==1);
+  // The shared typed store has no source/buffer fields. Both families can
+  // declare exact descriptors before preparation allocates those resources.
+  for(int64_t c:{64,128,256})for(bool bias:{false,true})for(bool k1:{false,true})for(bool split:{false,true}){
+    Exec q;q.cin[0]=q.cout[0]=c;q.bias[0]=bias;q.k1[0]=k1;q.k4[0]=!k1;
+    if(split)q.auxiliary[0]=Exec::SplitRows{};
+    q.declare_conv_geometry_streams(0);assert(q.geometry_streams[0].size()==1);
+    const auto& s=q.geometry_streams[0][0].descriptor;const auto chunks=c/64;
+    assert(s.chunks==(k1?chunks:4*chunks)+int(bias) && s.prologue==(split?(k1?2:30):0));
+    assert(s.kernel==(k1?0:4) && s.narrow==(c==64));
+    assert(s.classes==std::vector<int64_t>({0,chunks+int(bias),k1?0:chunks,k1?0:chunks,k1?0:chunks}));
+    if(!bias)assert(s.in_cin==4*c && s.srcs.empty());
+    else assert(s.srcs.size()==size_t(k1?2:3) && s.srcs[0]==std::make_pair(chunks,4*c));
+    Exec no_phase;no_phase.s2[0]=false;no_phase.declare_conv_geometry_streams(0);assert(no_phase.geometry_streams[0].empty());
+  }
+  for(int64_t c:{64,128,256})for(const auto mode:{std::pair<int,int>{2,2},{3,2},{3,1}}){
+    Exec q;q.cin[0]=c;q.mx[0]=true;q.psh[0]={mode.first,mode.second};q.declare_max_geometry_streams(0);
+    const auto& s=q.geometry_streams[0].at(0).descriptor;
+    assert(s.max && s.groups==2 && s.wp==18 && s.out_rs==(c>64?2*c:0));
+    assert(s.kernel==(mode.first==2 && mode.second==2?2:0));
+    if(mode.second==2)assert(s.chunks==4 && s.prologue==30 && s.srcs.size()==4 && s.srcs[0].second==4*c);
+    else assert(s.chunks==1 && s.prologue==1 && s.in_cin==Grid::bw(c));
+  }
+  for(int64_t c:{64,128,256}){
+    Exec q;q.cw[0]=c;q.declare_bn_geometry_streams(0);assert(q.geometry_streams[0].size()==2);
+    const auto& coefficient=q.geometry_streams[0][0].descriptor;const auto& sum=q.geometry_streams[0][1].descriptor;
+    assert(coefficient.coef_bwd && coefficient.coef==Grid::bw(c)/64 && coefficient.groups==1 && coefficient.wp==18);
+    assert(sum.add==2 && sum.chunks==Grid::bw(c)/64 && sum.prologue==1);
+    q.geometry_streams[0].clear();q.declare_upsample_geometry_streams(0);
+    const auto& up=q.geometry_streams[0].at(0).descriptor;const auto n=4*Grid::bw(c)/64;
+    assert(up.chunks==n && up.prologue==2 && up.narrow==(c==64));
+    assert(up.srcs.size()==1 && up.srcs[0]==std::make_pair(n,4*Grid::bw(c)));
+    assert(up.classes==std::vector<int64_t>({0,n,0,0,0}));
+  }
   e.S[1].handler=&missing;bool rejected=false;
   try{e.declare_coefficient_layouts();}catch(const std::runtime_error&){rejected=true;}assert(rejected);
 }

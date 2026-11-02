@@ -981,6 +981,7 @@ struct ExecBase {
   size_t saved_consumer = 0;
   HostInputs host;
   StreamList stream;
+  std::vector<StreamList> geometry_streams;  // typed descriptors, no buffer targets
   std::vector<Targets> targets;
   ChainProgram* prog = nullptr;
   std::optional<ScopedMappedCpu> phase;
@@ -988,7 +989,7 @@ struct ExecBase {
 
   ExecBase(const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime, size_t stages, const ExecutorContract& spec,
            std::shared_ptr<const step_graph::Dataflow> provenance)
-      : order(o), rt(runtime), n_st(stages), contract(spec), provenance(std::move(provenance)), parameter_layouts(stages) {
+      : order(o), rt(runtime), n_st(stages), contract(spec), provenance(std::move(provenance)), parameter_layouts(stages), geometry_streams(stages) {
     TORCH_CHECK(this->provenance, "prepared execution needs graph provenance");
   }
   // Stage-slot references point into this object. Move only its unique owner.
@@ -1124,6 +1125,7 @@ struct Handler {
   void (Exec::*publish_statistics)(size_t, size_t, XdnaChannelStats&) = nullptr;
   void (Exec::*prepare_boundary)(size_t, const at::Tensor&, Source&) = nullptr;
   chain_exec::WindowStream (Exec::*describe_window)(size_t, const InputLayouts&) = nullptr;
+  void (Exec::*declare_geometry_streams)(size_t) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -1409,6 +1411,8 @@ struct Exec : ExecBase {
     if (!plan_inputs()) return false;
     declare_normal_windows();
     prerequisite_streams();
+    for (size_t k = 0; k < n_st; ++k)
+      if (const auto declare = S[k].handler->declare_geometry_streams) (this->*declare)(k);
     return true;
   }
 
@@ -1634,7 +1638,8 @@ struct Exec : ExecBase {
     }
   }
 
-  void streams_s2(size_t k) {
+  void declare_conv_geometry_streams(size_t k) {
+    if (!s2[k]) return;
     const bool nr = Grid::narrow(cout[k]);
     // The 4 phases of the input as one direct-rows input of 4 cin channels,
     // phase p's chunks in tap class p + 1 (conv3x3w.TAPS; a 4x4 TAPS4).
@@ -1646,30 +1651,32 @@ struct Exec : ExecBase {
     // Its split runs (one per input block, rows of 4 cin channels: block b
     // at channel b * 128 of each phase), then every phase chunk with the
     // input's prologue (a 1x1: phase (0, 0), class 1).
-    emit_split(k);
     auto s = g.conv(cout[k]);
     s.chunks = (k1[k] ? n : 4 * n) + nb;
     if (!bias[k]) s.in_cin = i4;
     else if (k1[k]) s.srcs = {{n, i4}, {1, 64}};
     else s.srcs = {{n, i4}, {1, 64}, {3 * n, i4}};
     s.classes = {0, n + nb, r, r, r};
-    s.prologue = split_of[k] < 0 ? 0 : k1[k] ? 2 : 30;
+    s.prologue = !std::holds_alternative<SplitRows>(auxiliary[k]) ? 0 : k1[k] ? 2 : 30;
     s.narrow = nr;
     s.stats = stats[k];
     s.kernel = k4[k] ? 4 : 0;
+    add_stream(geometry_streams[k], s);
+  }
+  void streams_s2(size_t k) {
+    emit_split(k);
     for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
       sk[k].push_back(stream.size());
-      add_stream(stream, s);
+      stream.push_back(geometry_streams[k].at(0));
     }
   }
 
-  void streams_max(size_t k) {
-    const auto ch = std::to_string(cin[k] / 64), ci = std::to_string(cin[k]);
+  void declare_max_geometry_streams(size_t k) {
+    if (!mx[k]) return;
     // Max mode: [its split,] per 64-channel chunk a window reduce over the
     // taps (stride 2: the phase classes of the split's rows, sources at
     // phase p's chunk; stride 1: class 0 of the input's rows), into rows
     // of 2 cin (max, index).
-    emit_split(k);
     WindowStream s;
     s.groups = g.groups;
     s.wp = g.wp;
@@ -1684,11 +1691,16 @@ struct Exec : ExecBase {
       s.prologue = 30;
     } else {
       s.chunks = 1;
-      s.in_cin = mx_src[k]->rs;
+      // Source preparation already requires one bw(cin) row block.
+      s.in_cin = Grid::bw(cin[k]);
       s.prologue = 1;
     }
+    add_stream(geometry_streams[k], s);
+  }
+  void streams_max(size_t k) {
+    emit_split(k);
     mx_st[k] = stream.size();
-    for (int64_t ch = 0; ch < cin[k] / 64; ++ch) add_stream(stream, s);
+    for (int64_t ch = 0; ch < cin[k] / 64; ++ch) stream.push_back(geometry_streams[k].at(0));
   }
 
   void streams_cat_conv(size_t k) {
@@ -2771,7 +2783,7 @@ const std::map<std::string, Handler>& handlers() {
                      &Exec::declare_conv_output, &Exec::allocate_rows,
                      &Exec::prepare_conv_inputs, &Exec::bind_conv_inputs, 1, std::nullopt,
                      &Exec::declare_conv_packing, &Exec::matrix_coefficients,
-                     nullptr, nullptr, nullptr, nullptr, &Exec::describe_conv_window}},
+                     nullptr, nullptr, nullptr, nullptr, &Exec::describe_conv_window, &Exec::declare_conv_geometry_streams}},
     {"window.coef", {"bn", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
                      &Exec::declare_coef_output, &Exec::no_stage_work,
@@ -2790,7 +2802,8 @@ const std::map<std::string, Handler>& handlers() {
     {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,
-                     &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
+                     &Exec::prepare_inputs, &Exec::no_stage_work, 0, std::nullopt,
+                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &Exec::declare_max_geometry_streams}},
   };
   return registered;
 }
@@ -2870,6 +2883,7 @@ struct Handler {
   void (Exec::*lower)(size_t);
   bool (Exec::*host)(size_t);
   bool (Exec::*bind)(size_t);
+  void (Exec::*declare_geometry_streams)(size_t) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -3037,6 +3051,7 @@ struct Exec : ExecBase {
       if (const auto* pool = S[k].input_plan.pool()) pool3[k] = pool->kernel == 3;
       if (!declare_auxiliary(k)) return false;
       declare_parameter_packing(k);
+      if (const auto declare = stage_handlers[k]->declare_geometry_streams) (this->*declare)(k);
     }
     return true;
   }
@@ -4033,7 +4048,7 @@ struct Exec : ExecBase {
     return true;
   }
 
-  void lower_upsample(size_t k) {
+  void declare_upsample_geometry_streams(size_t k) {
     const int64_t c = cw[k], cb = Grid::bw(c);
     const int64_t n4 = 4 * cb / 64;
     auto s = g.conv(c);
@@ -4042,25 +4057,33 @@ struct Exec : ExecBase {
     s.classes = {0, n4, 0, 0, 0};
     s.prologue = 2;
     s.narrow = Grid::narrow(c);
+    add_stream(geometry_streams[k], s);
+  }
+  void lower_upsample(size_t k) {
+    const int64_t c = cw[k], cb = Grid::bw(c);
     for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
       up_pre[k].push_back(stream.size());
       if (S[k].input_plan.upsample_dx()) emit_up_dx(k);
       split(gf, cb / 64, up_xrs[k]);
       sk[k].push_back(stream.size());
-      add_stream(stream, s);
+      stream.push_back(geometry_streams[k].at(0));
     }
   }
+  void declare_bn_geometry_streams(size_t k) {
+    const int64_t cb = Grid::bw(cw[k]);
+    WindowStream s;
+    s.groups = 1;
+    s.wp = 18;
+    s.chunks = s.coef = cb / 64;
+    s.coef_bwd = true;
+    add_stream(geometry_streams[k], s);
+    add_stream(geometry_streams[k], g.sum(cb));
+  }
   void lower_bn(size_t k) {
-    const int64_t c = cw[k], cb = Grid::bw(c);
-    for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
+    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
       sk[k].push_back(stream.size());
-      WindowStream s;
-      s.groups = 1;
-      s.wp = 18;
-      s.chunks = s.coef = cb / 64;
-      s.coef_bwd = true;
-      add_stream(stream, s);
-      add_stream(stream, g.sum(cb));
+      stream.push_back(geometry_streams[k].at(0));
+      stream.push_back(geometry_streams[k].at(1));
     }
   }
   void lower_window(size_t k) {
@@ -4317,13 +4340,13 @@ const std::map<std::string, Handler>& handlers() {
     {"window.epilogue", {"epi", true, &Exec::declare_window_output, &Exec::prepare_epi_mask, &Exec::prepare_epi_rows,
                          &Exec::lower_window, &Exec::host_window, &Exec::bind_stage}},
     {"window.backward_coef", {"bnb", false, &Exec::declare_sum_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                              &Exec::lower_bn, &Exec::host_bn, &Exec::bind_bn}},
+                              &Exec::lower_bn, &Exec::host_bn, &Exec::bind_bn, &Exec::declare_bn_geometry_streams}},
     {"window.gradient_sum", {"sum", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
                              &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage}},
     {"window.dx", {"dx", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
                    &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage}},
     {"window.upsample", {"up", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                         &Exec::lower_upsample, &Exec::host_up, &Exec::no_stage_data}},
+                         &Exec::lower_upsample, &Exec::host_up, &Exec::no_stage_data, &Exec::declare_upsample_geometry_streams}},
   };
   return registered;
 }
