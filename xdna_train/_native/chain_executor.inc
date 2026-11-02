@@ -973,6 +973,8 @@ struct ExecBase {
   R* rt;
   const size_t n_st;
   const ExecutorContract& contract;
+  // Requirements, not ready packed values. Whole-source admission remains at use.
+  std::vector<std::vector<parameter_layout::Request>> parameter_layouts;
   SavedSources* saved_sources = nullptr;
   size_t saved_consumer = 0;
   HostInputs host;
@@ -983,11 +985,16 @@ struct ExecBase {
   std::shared_ptr<Conv3x3wPacked> scratch;
 
   ExecBase(const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime, size_t stages, const ExecutorContract& spec)
-      : order(o), rt(runtime), n_st(stages), contract(spec) {}
+      : order(o), rt(runtime), n_st(stages), contract(spec), parameter_layouts(stages) {}
   // Stage-slot references point into this object. Move only its unique owner.
   ExecBase(const ExecBase&) = delete;
   ExecBase& operator=(const ExecBase&) = delete;
   virtual ~ExecBase() { finish_saved_sources(); }
+  void request_parameter_layout(const parameter_layout::Request& request, const at::Tensor& weight) {
+    const auto* declared = chain_match::tensor_arg(*order.at(size_t(request.weight.reader)), size_t(request.weight.operand));
+    TORCH_CHECK(declared && declared->is_same(weight), "parameter packing does not match its declared weight read");
+    adam_engine::request_layout(weight, request.packing);
+  }
   virtual bool prepare_metadata() = 0;
   virtual bool run() = 0;
   virtual void declare_values(row_declarations::Table& values) const = 0;
@@ -1092,6 +1099,7 @@ struct Handler {
   void (Exec::*bind_inputs)(size_t);
   size_t inputs;
   std::optional<size_t> same_view_argument = std::nullopt;
+  void (Exec::*declare_packing)(size_t) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -1323,6 +1331,12 @@ struct Exec : ExecBase {
         });
   }
 
+  void declare_conv_packing(size_t k) {
+    if (transforms[k] || tc[k] || k1[k] || k4[k]) return;
+    parameter_layouts[k].push_back(parameter_layout::forward({int(S[k].node), 1}, s2[k],
+        std::holds_alternative<SplitRows>(auxiliary[k]), bool(bias[k])));
+  }
+
   bool prepare_metadata() override {
     if (!geometry()) return false;
     ghalf = Grid(g.B, g.H / 2, g.W / 2);
@@ -1330,6 +1344,8 @@ struct Exec : ExecBase {
     gfull = Grid(g.B, 2 * g.H, 2 * g.W);
     declare_outputs();
     declare_auxiliary();
+    for (size_t k = 0; k < n_st; ++k)
+      if (const auto declare = S[k].handler->declare_packing) (this->*declare)(k);
     declare_composite_parts();
     return plan_inputs();
   }
@@ -1757,11 +1773,12 @@ struct Exec : ExecBase {
     // Every block's taps from F (plain and stride-2 branches below): no
     // host weight.  A stride-2 3x3 reads F in tap class order, with a
     // prologue object per chunk after the split, a bias chunk (adam.py
-    // --f-s2); the next optimizer step writes the layout noted here.
+    // --f-s2); the next optimizer step writes the declared layout.
     const bool whole = parts[k].empty() && !k1[k] && !k4[k] && chunks == weight.size(1) / 64;
-    const int64_t f_s2 = s2[k] ? 1 | (split_of[k] >= 0 ? 2 : 0) | (bias[k] ? 4 : 0) : 0;
-    if (whole) adam_engine::note_fwd_layout(weight, f_s2);
-    const bool w_on_npu = whole && npu_adam_current(weight, false, 10, f_s2);
+    const auto* request = parameter_layout::packing_request(parameter_layouts[k], {int(S[k].node), 1});
+    const int64_t f_s2 = request ? std::get<parameter_layout::Forward>(request->packing).stride2 : 0;
+    if (whole && request) request_parameter_layout(*request, weight);
+    const bool w_on_npu = whole && request && npu_adam_current(weight, false, 10, f_s2);
     at::Tensor w;
     if (!w_on_npu) {
       ensure_host_current(weight);
@@ -2663,7 +2680,7 @@ const std::map<std::string, Handler>& handlers() {
   static const std::map<std::string, Handler> registered{
     {"window.conv", {"conv", &Exec::lower_conv, &Exec::host_window, &Exec::results_rows,
                      &Exec::declare_conv_output, &Exec::allocate_rows,
-                     &Exec::prepare_conv_inputs, &Exec::bind_conv_inputs, 1}},
+                     &Exec::prepare_conv_inputs, &Exec::bind_conv_inputs, 1, std::nullopt, &Exec::declare_conv_packing}},
     {"window.coef", {"bn", &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
                      &Exec::declare_coef_output, &Exec::no_stage_work,
                      &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
@@ -2903,12 +2920,25 @@ struct Exec : ExecBase {
     return true;
   }
 
+  void declare_parameter_packing(size_t k) {
+    if (const auto* dense = S[k].input_plan.dense()) {
+      parameter_layouts[k].push_back(parameter_layout::dense_dx(dense->operands.weight, dense->prologue));
+    }
+    if (const auto* phase = S[k].input_plan.phase()) {
+      const auto& weight = planned_tensor(phase->primary.weight);
+      if (phase->kernel == 4 || cdy[k] != weight.size(0) || cw[k] != weight.size(1)) return;
+      const int64_t shortcut = phase->shortcut ? Grid::pad(planned_tensor(phase->shortcut->gradient).size(1)) / 64 : 0;
+      parameter_layouts[k].push_back(parameter_layout::phase_dx(phase->primary.weight, shortcut));
+    }
+  }
+
   bool prepare_metadata() override {
     if (!geometry()) return false;
     for (size_t k = 0; k < n_st; ++k) {
       (this->*stage_handlers[k]->declare_output)(k);
       if (const auto* pool = S[k].input_plan.pool()) pool3[k] = pool->kernel == 3;
       if (!declare_auxiliary(k)) return false;
+      declare_parameter_packing(k);
     }
     return true;
   }
@@ -3237,7 +3267,11 @@ struct Exec : ExecBase {
     TORCH_CHECK(bool(dense) == bool(selected), "backward dense weights do not match the input layout");
     const at::Tensor* dx_weight = selected ? &planned_tensor(selected->operands.weight) : nullptr;
     const int64_t first_block = selected ? selected->operands.channel / 128 : 0;
-    if (dense) adam_engine::note_dx_layout(*dx_weight, dense_prologue ? 10 : 9);
+    const auto* request = selected ? parameter_layout::packing_request(parameter_layouts[k], selected->operands.weight) : nullptr;
+    const auto* packing = request ? std::get_if<parameter_layout::Dx>(&request->packing) : nullptr;
+    TORCH_CHECK(!dense || (packing && packing->slot == (dense_prologue ? 10 : 9) && packing->stride2 == 0),
+                "backward dense input does not match its declared packing");
+    if (dense) request_parameter_layout(*request, *dx_weight);
     // B: the dX weights of output block ob (dense chunks), the identity
     // centre taps (skip / outside gradient chunks), the epilogue object.
     // Identity objects: idn taps, or with prologues idn_pro (prologue, tap) pairs.
@@ -3246,7 +3280,7 @@ struct Exec : ExecBase {
     // Every block's taps from D: no host weight (unless its identity objects
     // do not fit D's spare room: the weights packed here).
     const bool w_on_npu = dense && ay == dx_weight->size(0) / 64 &&
-                          npu_adam_current(*dx_weight, true, dense_prologue ? 10 : 9, 0, b_bytes);
+                          npu_adam_current(*dx_weight, true, packing->slot, packing->stride2, b_bytes);
     if (dense && !w_on_npu) {
       ensure_host_current(*dx_weight);
       w = cpu_alias(*dx_weight).contiguous();
@@ -3257,7 +3291,7 @@ struct Exec : ExecBase {
       // Plan step 5: the optimizer engine's packed dX weights (D) when it
       // stepped this weight last and packed them in this stage's layout.
       auto bb = dense && ay == dx_weight->size(0) / 64
-                    ? npu_adam_b(*dx_weight, true, first_block + ob, b_bytes, dense_prologue ? 10 : 9)
+                    ? npu_adam_b(*dx_weight, true, first_block + ob, b_bytes, packing->slot)
                     : nullptr;
       const bool taps_ready = bb != nullptr;
       TORCH_CHECK(taps_ready || !w_on_npu, "conv chain: the optimizer engine's D does not fit the stage");
@@ -3670,12 +3704,11 @@ struct Exec : ExecBase {
     const auto& weight = planned_tensor(phase->primary.weight);
     // The optimizer engine's D in FromDx2's phase layout (adam.py --d-s2:
     // phase (0, 0)'s B has the 1x1 shortcut's 2 objects per chunk after it),
-    // written by the next step once noted here.
-    const int64_t d_s2 =
-        1 + (phase->shortcut ? 2 * (Grid::pad(planned_tensor(phase->shortcut->gradient).size(1)) / 64) : 0);
-    const bool whole = !dx_k4(k) && ay * 64 == weight.size(0) && c == weight.size(1);
-    if (whole) adam_engine::note_dx_layout(weight, adam_engine::kSlot, d_s2);
-    const bool w_on_npu = whole && npu_adam_current(weight, true, adam_engine::kSlot, d_s2);
+    // written by the next step after this consumer applies its declared request.
+    const auto* request = parameter_layout::packing_request(parameter_layouts[k], phase->primary.weight);
+    const int64_t d_s2 = request ? std::get<parameter_layout::Dx>(request->packing).stride2 : 0;
+    if (request) request_parameter_layout(*request, weight);
+    const bool w_on_npu = request && npu_adam_current(weight, true, adam_engine::kSlot, d_s2);
     at::Tensor w;
     if (!w_on_npu) {
       ensure_host_current(weight);

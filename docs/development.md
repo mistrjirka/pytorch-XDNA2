@@ -1667,6 +1667,32 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Declared consumer packing requests
+
+Prepared executors declare owner-free weight reads plus Forward or Dx packing
+requirements before graph effects. The forward catalogue handler uses declared
+split/phase geometry and bias presence. Backward dense and phase primitives
+supply prologue slot and shortcut counts. A stage owns a list, not one mode:
+dense and phase sources must not replace each other's weight requests.
+
+One common binder resolves each exact reader/operand and checks tensor identity
+before applying the request at its original consumer use point. The optimizer
+still writes the new packed values at its existing event. No earlier reader
+sees premature mutation, and missing active state never creates one from a
+consumer lookup. Mode fields publish only after successful allocation/layout
+setup. A failure invalidates packed readiness so a later call can retry safely.
+
+These are requirements, not proof of a ready physical layout. Forward
+whole-source/composite admission remains live compatibility work. First-state
+packing still starts from its declared default, and full graph-version/layout
+propagation and device-only state handoffs remain B4/B5/D3 work. No new resident
+source format, program selection or pack-removal claim follows from this move.
+
+Compiled actual-method tests cover split/bias combinations, dense/phase source
+coexistence, wrong-weight rejection, missing/ambiguous reads and shortcut bounds.
+The actual state-cache test also checks no-state/no-op behavior, direction
+preservation and allocation-failure retry without false mode publication.
+
 ### Declared optimizer state inputs
 
 A selected state request owns one product: parameter index, initial storage

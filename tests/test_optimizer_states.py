@@ -17,9 +17,11 @@ class OptimizerStatesTest(unittest.TestCase):
         start = native.index("struct ParameterStates {")
         cache = native[start:native.index("// A buffer the parameter owns", start)]
         start = native.index("void follow_parameter_layout(")
-        state = native[start:native.index("// The backward chain reads this weight", start)]
+        state = native[start:native.index("// Consumers declare packing", start)]
+        start = native.index("void request_layout(")
+        packing = native[start:native.index("// The parameter's stream words", start)]
         source = r'''
-#include "adam_layout.h"
+#include "parameter_layout.h"
 #include <atomic>
 #include <cassert>
 #include <memory>
@@ -62,7 +64,7 @@ std::array<int64_t,4> stride2_tap_counts(){return {1,2,2,4};}
 void apply_layout(Param& q,const StateLayout& layout){
   if(fail_layout)throw std::runtime_error("layout failed");q.key=layout.key;
 }
-''' + cache + state + r'''
+''' + cache + state + packing + r'''
 int main(){
   at::Tensor p,ma,va,mb,vb;
   const auto initial=initial_state_layout(128,128,stride2_tap_counts());
@@ -104,6 +106,19 @@ int main(){
   count=group.states.size();activate_param(p,d);
   assert(group.states.size()==count-1 && find_param(p)==&d && saved->tag==33);
   saved.reset();assert(old_state.expired());
+  // The common consumer request preserves the other direction and publishes only on success.
+  at::Tensor absent;count=params().size();
+  request_layout(absent,parameter_layout::Forward{0});assert(params().size()==count);
+  auto* current=find_param(p);assert(current==&d);
+  const auto old_slot=current->d_slot,old_phase=current->d_s2;
+  request_layout(p,parameter_layout::Forward{1});
+  assert(current->f_s2==1 && current->d_slot==old_slot && current->d_s2==old_phase);
+  current->f_epoch=19;request_layout(p,parameter_layout::Forward{1});assert(current->f_epoch==19);
+  fail_layout=true;failed=false;
+  try{request_layout(p,parameter_layout::Dx{10,3});}catch(const std::runtime_error&){failed=true;}
+  assert(failed && current->f_s2==1 && current->d_slot==old_slot && current->d_s2==old_phase && current->f_epoch==0);
+  fail_layout=false;request_layout(p,parameter_layout::Dx{10,3});
+  assert(current->f_s2==1 && current->d_slot==10 && current->d_s2==3 && find_param(p)==&d);
   // A dead parameter at the same address cannot inherit contexts or packs.
   auto pslot=std::make_unique<c10::StorageImpl>();
   at::Tensor old_p(std::shared_ptr<c10::StorageImpl>(pslot.get(),[](auto*){})),mx,vx;

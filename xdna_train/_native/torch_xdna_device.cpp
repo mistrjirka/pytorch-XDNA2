@@ -74,6 +74,7 @@
 #include "deferred_jobs.h"
 #include "adam_layout.h"
 #include "optimizer_execution.h"
+#include "parameter_layout.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
 #include "program_compiler.h"
@@ -5251,10 +5252,6 @@ void apply_layout(Param& q, const StateLayout& layout) {
   q.key = layout.key;
   q.args = layout.args;
 }
-void set_layout(Param& q) {
-  apply_layout(q, state_layout(q.cin, q.cout, q.f_s2, q.d_slot, q.d_s2, stride2_tap_counts()));
-}
-
 // Layout requests belong to the shared parameter's consumers, even when
 // the next update uses another optimizer's moments. Apply only at this use point.
 void follow_parameter_layout(Param& q, const Param* active) {
@@ -5314,26 +5311,25 @@ Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, c
   return q;
 }
 
-// The backward chain reads this weight's dX B with d_slot objects per dY
-// chunk (d_s2 > 0: FromDx2's phase layout): D follows from the next optimizer
-// step (the engine rewrites all of F and D each step; they are stale until
-// then: f_epoch reset).
-void note_dx_layout(const at::Tensor& weight, int64_t d_slot, int64_t d_s2 = 0) {
+// Consumers declare packing in metadata, but apply it only at their old use
+// point. Earlier readers can still own views of the previous packed layout.
+void request_layout(const at::Tensor& weight, const parameter_layout::Packing& packing) {
   auto* q = find_param(weight);
-  if (!q || (q->d_slot == d_slot && q->d_s2 == d_s2)) return;
+  if (!q) return;
+  auto f_s2 = q->f_s2, d_slot = q->d_slot, d_s2 = q->d_s2;
+  if (const auto* forward = std::get_if<parameter_layout::Forward>(&packing)) f_s2 = forward->stride2;
+  else {
+    const auto& dx = std::get<parameter_layout::Dx>(packing);
+    d_slot = dx.slot;
+    d_s2 = dx.stride2;
+  }
+  if (q->f_s2 == f_s2 && q->d_slot == d_slot && q->d_s2 == d_s2) return;
+  const auto layout = state_layout(q->cin, q->cout, f_s2, d_slot, d_s2, stride2_tap_counts());
+  q->f_epoch = 0;
+  apply_layout(*q, layout);
+  q->f_s2 = f_s2;
   q->d_slot = d_slot;
   q->d_s2 = d_s2;
-  set_layout(*q);
-  q->f_epoch = 0;
-}
-// The forward chain reads this weight's B in the stride-2 layout f_s2 (0:
-// plain).
-void note_fwd_layout(const at::Tensor& weight, int64_t f_s2) {
-  auto* q = find_param(weight);
-  if (!q || q->f_s2 == f_s2) return;
-  q->f_s2 = f_s2;
-  set_layout(*q);
-  q->f_epoch = 0;
 }
 
 // The parameter's stream words once it and the program exist, else null
