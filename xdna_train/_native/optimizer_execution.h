@@ -106,4 +106,16 @@ struct Invocation {
     return found == batches.end() ? nullptr : &found->second;
   }
 };
+
+// The original recipe outlives this node execution. Preparation binds actual
+// input jobs before engine admission, including an empty current-graph scope.
+struct BoundInvocation {
+  const Invocation& recipe;
+  std::shared_ptr<const deferred_batches::Bound> dw;
+
+  BoundInvocation(const Invocation& recipe, std::shared_ptr<const deferred_batches::Bound> dw)
+      : recipe(recipe), dw(std::move(dw)) {
+    if (!this->dw) throw std::invalid_argument("optimizer invocation needs bound inputs");
+  }
+};
 }  // namespace optimizer_execution

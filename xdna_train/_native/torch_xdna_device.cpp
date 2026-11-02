@@ -5618,11 +5618,66 @@ void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const a
   g_npu_adam_params.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Planned effects must also run when the engine is disabled or unavailable.
+// Validate every original path before resolving opaque inputs or saved readers.
+optimizer_execution::BoundInvocation prepare_optimizer(const c10::OperatorHandle& op, torch::jit::Stack* stack,
+                                                        const optimizer_execution::Invocation& invocation) {
+  const auto& schema = op.schema();
+  TORCH_CHECK((schema.name() == "aten::_fused_adam_" || schema.name() == "aten::_fused_adamw_") &&
+              schema.overload_name().empty(), "optimizer handler does not match its operator");
+  const size_t n_args = schema.arguments().size();
+  TORCH_CHECK(n_args >= 15 && stack->size() >= n_args, "optimizer has an invalid argument stack");
+  const size_t base = stack->size() - n_args;
+  auto tensors = [&](size_t argument) { return (*stack)[base + argument].toTensorVector(); };
+  const auto ps = tensors(0), gs = tensors(1), ms = tensors(2), vs = tensors(3), ss = tensors(5);
+  TORCH_CHECK(gs.size() == ps.size() && ms.size() == ps.size() && vs.size() == ps.size() && ss.size() == ps.size(),
+              "optimizer tensor lists have different sizes");
+  TORCH_CHECK(invocation.gradients.size() == gs.size(), "optimizer gradient plan does not cover its arguments");
+  for (size_t i = 0; i < gs.size(); ++i) {
+    const auto& read = invocation.gradients[i];
+    TORCH_CHECK(read.parameter == i, "optimizer gradient plan has duplicate or unordered parameters");
+    TORCH_CHECK(optimizer_tensor_at(read.argument, *stack, base).is_same(gs[i]),
+                "optimizer gradient plan does not match its argument");
+  }
+  for (size_t i = 0; i < invocation.parameters.size(); ++i) {
+    const auto& request = invocation.parameters[i];
+    const size_t index = request.index;
+    TORCH_CHECK(index < ps.size() && (!i || invocation.parameters[i - 1].index < index),
+                "optimizer parameter plan does not match its argument list");
+    TORCH_CHECK(optimizer_tensor_at(request.inputs.parameter.argument, *stack, base).is_same(ps[index]) &&
+                optimizer_tensor_at(request.inputs.first_moment.argument, *stack, base).is_same(ms[index]) &&
+                optimizer_tensor_at(request.inputs.second_moment.argument, *stack, base).is_same(vs[index]),
+                "optimizer state context does not match its parameter/moment arguments");
+  }
+  for (const auto& write : invocation.writes) (void)optimizer_tensor_at(write, *stack, base);
+  std::vector<deferred_jobs::Inputs> inputs;
+  for (const auto& gradient : gs) {
+    auto input = pending_dw_inputs(gradient);
+    if (std::holds_alternative<deferred_jobs::Opaque>(input)) {
+      // Resolving an opaque value does not authorize unrelated foreign jobs.
+      // TODO(B4/C1): replace its inner callback policy with declared dependencies.
+      ensure_host_current(gradient);
+      input = deferred_jobs::Known{};
+    }
+    inputs.push_back(std::move(input));
+  }
+  const auto merged = deferred_jobs::merge(inputs);
+  std::vector<uint64_t> jobs;
+  for (const auto& job : std::get<deferred_jobs::Known>(merged).jobs) jobs.push_back(job.id);
+  const auto* demand = invocation.batch("dw");
+  auto bound = std::make_shared<const deferred_batches::Bound>(
+      demand ? *demand : deferred_batches::Demand({}, {}), std::move(jobs));
+  bind_pending_dw_inputs(bound);
+  preserve_optimizer_writes(invocation.writes, *stack, base);
+  return {invocation, std::move(bound)};
+}
+
 // _fused_adam_ / _fused_adamw_ (float lr): the eligible parameters on the NPU,
 // removed from the stack's lists; true when none is left for the fallback
 // (the stack then holds no arguments).
 bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
-               const optimizer_execution::Invocation* invocation) {
+               const optimizer_execution::BoundInvocation* bound) {
+  const auto* invocation = bound ? &bound->recipe : nullptr;
   const auto& name = op.schema().name();
   const bool adamw = name == "aten::_fused_adamw_";
   if ((name != "aten::_fused_adam_" && !adamw) || !op.schema().overload_name().empty()) return false;
@@ -5682,36 +5737,8 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   // something else already started (a reader of its gradient) is awaited;
   // a gradient the step packs from the tensor is read here (the host
   // fallback's too: it would read them after the NPU step, a switch back).
-  std::shared_ptr<const deferred_batches::Bound> bound_batch;
-  if (const auto* demand = invocation ? invocation->batch("dw") : nullptr) {
-    std::vector<deferred_jobs::Inputs> inputs;
-    auto bind_gradient = [&](const at::Tensor& gradient) {
-      auto input = pending_dw_inputs(gradient);
-      if (std::holds_alternative<deferred_jobs::Opaque>(input)) {
-        // Opaque callbacks are real input work, not permission to claim all
-        // foreign jobs. Resolve this value before changing any parameter.
-        ensure_host_current(gradient);
-        input = deferred_jobs::Known{};
-      }
-      inputs.push_back(std::move(input));
-    };
-    TORCH_CHECK(invocation->gradients.size() == gs.size(), "optimizer gradient plan does not cover its arguments");
-    for (const auto& read : invocation->gradients) {
-      TORCH_CHECK(read.parameter < gs.size(), "optimizer gradient parameter is outside its argument list");
-      const auto& gradient = optimizer_tensor_at(read.argument, *stack, base);
-      TORCH_CHECK(gradient.is_same(gs[read.parameter]), "optimizer gradient plan does not match its argument");
-      bind_gradient(gradient);
-    }
-    auto merged = deferred_jobs::merge(inputs);
-    std::vector<uint64_t> jobs;
-    for (const auto& job : std::get<deferred_jobs::Known>(merged).jobs) jobs.push_back(job.id);
-    bound_batch = std::make_shared<const deferred_batches::Bound>(*demand, std::move(jobs));
-    bind_pending_dw_inputs(bound_batch);
-  }
-  // Bind gradient demands first, then preserve the plan's original argument
-  // writes before any claim or parameter-list filtering can hide a reader.
-  if (invocation) preserve_optimizer_writes(invocation->writes, *stack, base);
-  else {  // C1: per-op calls have no declared write effects yet
+  const auto bound_batch = bound ? bound->dw : nullptr;
+  if (!invocation) {  // C1: per-op calls have no declared write effects yet
     for (size_t i = 0; i < ps.size(); ++i)
       if (npu[i].first) preserve_optimizer_readers(ps[i], ms[i], vs[i]);
   }
@@ -5807,14 +5834,14 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
 }
 }  // namespace adam_engine
 
-using OptimizerNodeHandler = bool (*)(const c10::OperatorHandle&, torch::jit::Stack*,
-                                     const optimizer_execution::Invocation&);
+struct OptimizerNodeHandler {
+  optimizer_execution::BoundInvocation (*prepare)(const c10::OperatorHandle&, torch::jit::Stack*,
+                                                 const optimizer_execution::Invocation&);
+  bool (*run)(const c10::OperatorHandle&, torch::jit::Stack*, const optimizer_execution::BoundInvocation*);
+};
 const std::map<std::string, OptimizerNodeHandler>& optimizer_node_handlers() {
   static const std::map<std::string, OptimizerNodeHandler> handlers{
-      {"optimizer.adam", [](const c10::OperatorHandle& op, torch::jit::Stack* stack,
-                             const optimizer_execution::Invocation& invocation) {
-         return adam_engine::run_fused(op, stack, &invocation);
-       }}};
+      {"optimizer.adam", {adam_engine::prepare_optimizer, adam_engine::run_fused}}};
   return handlers;
 }
 
@@ -5823,7 +5850,9 @@ void run_profiled_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack*
 void execute_planned_optimizer(const c10::OperatorHandle& op, torch::jit::Stack* stack,
                                const optimizer_execution::Invocation& invocation) {
   sync_host_threads();
-  if (!optimizer_node_handlers().at(invocation.handler)(op, stack, invocation))
+  const auto& handler = optimizer_node_handlers().at(invocation.handler);
+  const auto bound = handler.prepare(op, stack, invocation);
+  if (!handler.run(op, stack, &bound))
     run_profiled_cpu_fallback(op, stack);  // the engine already filtered NPU-stepped parameters
   g_planned_optimizer_executions.fetch_add(1, std::memory_order_relaxed);
 }

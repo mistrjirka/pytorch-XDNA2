@@ -28,8 +28,16 @@ std::atomic<uint64_t> g_planned_optimizer_executions{0};
 std::vector<int> events,stepped,fallback;
 int failure=0;
 void sync_host_threads(){events.push_back(1);}
-using Handler=bool(*)(const c10::OperatorHandle&,torch::jit::Stack*,const optimizer_execution::Invocation&);
-bool engine(const c10::OperatorHandle&,torch::jit::Stack* stack,const optimizer_execution::Invocation& invocation){
+struct Handler {
+  optimizer_execution::BoundInvocation (*prepare)(const c10::OperatorHandle&,torch::jit::Stack*,const optimizer_execution::Invocation&);
+  bool (*run)(const c10::OperatorHandle&,torch::jit::Stack*,const optimizer_execution::BoundInvocation*);
+};
+optimizer_execution::BoundInvocation prepare(const c10::OperatorHandle&,torch::jit::Stack*,const optimizer_execution::Invocation& invocation){
+  events.push_back(8);if(failure==3)throw std::runtime_error("preparation failed");
+  return {invocation,std::make_shared<const deferred_batches::Bound>(*invocation.batch("dw"),std::vector<uint64_t>{9})};
+}
+bool engine(const c10::OperatorHandle&,torch::jit::Stack* stack,const optimizer_execution::BoundInvocation* bound){
+  const auto& invocation=bound->recipe;
   events.push_back(2);if(failure==1)throw std::runtime_error("engine failed");
   assert(invocation.batch("dw") && !invocation.batch("missing"));
   using D=deferred_batches::Disposition;
@@ -41,11 +49,11 @@ bool engine(const c10::OperatorHandle&,torch::jit::Stack* stack,const optimizer_
   }
   *stack=std::move(rest);return stack->empty();
 }
-bool alternate(const c10::OperatorHandle& op,torch::jit::Stack* stack,const optimizer_execution::Invocation& invocation){
-  events.push_back(7);return engine(op,stack,invocation);
+bool alternate(const c10::OperatorHandle& op,torch::jit::Stack* stack,const optimizer_execution::BoundInvocation* bound){
+  events.push_back(7);return engine(op,stack,bound);
 }
 const std::map<std::string,Handler>& optimizer_node_handlers(){
-  static const std::map<std::string,Handler> handlers{{"first",engine},{"alternate",alternate}};
+  static const std::map<std::string,Handler> handlers{{"first",{prepare,engine}},{"alternate",{prepare,alternate}}};
   return handlers;
 }
 void run_profiled_cpu_fallback(const c10::OperatorHandle&,torch::jit::Stack* stack){
@@ -75,18 +83,18 @@ int main(){
     if(mode==0)assert(stepped.empty() && (fallback==std::vector<int>{10,11,12}));
     if(mode==1)assert((stepped==std::vector<int>{10,12}) && (fallback==std::vector<int>{11}));
     if(mode==2)assert((stepped==std::vector<int>{10,11,12}) && fallback.empty());
-    assert(events==(mode==2?std::vector<int>{1,2}:std::vector<int>{1,2,3}));
+    assert(events==(mode==2?std::vector<int>{1,8,2}:std::vector<int>{1,8,2,3}));
   }
   assert(g_planned_optimizer_executions==3);
   invocation.parameters.clear();invocation.handler="alternate";events.clear();
   torch::jit::Stack stack{4};execute_planned_optimizer(op,&stack,invocation);
-  assert((events==std::vector<int>{1,7,2,3}) && stack.empty());
+  assert((events==std::vector<int>{1,8,7,2,3}) && stack.empty());
   invocation.handler="first";
-  for(failure=1;failure<=2;++failure){
+  for(failure=1;failure<=3;++failure){
     events.clear();stack={4};bool threw=false;
     try{execute_planned_optimizer(op,&stack,invocation);}catch(const std::runtime_error&){threw=true;}
     assert(threw && g_planned_optimizer_executions==4);
-    assert(events==(failure==1?std::vector<int>{1,2}:std::vector<int>{1,2,3}));
+    assert(events==(failure==3?std::vector<int>{1,8}:failure==1?std::vector<int>{1,8,2}:std::vector<int>{1,8,2,3}));
   }
 }
 '''

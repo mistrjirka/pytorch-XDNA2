@@ -119,4 +119,29 @@ assert dw_count(records) == 1, "state reader bypassed the common submission serv
 stream = records[0]["streams"][0]
 assert stream["key"].endswith("_g") and "--g-state 1" in stream["arguments"], stream
 print("Saved gradient exact after parameter/state-entry collection", flush=True)
+# Engine admission must not bypass planned effects. Both gradients are outside
+# this optimizer flush, and reading A must leave B pending even on CPU fallback.
+a, b = model(), model()
+opt_a, opt_b = torch.optim.Adam(a.parameters(), lr=1e-3), torch.optim.Adam(b.parameters(), lr=1e-3)
+initial_a, initial_b = a.weight.detach().cpu().clone(), b.weight.detach().cpu().clone()
+_C.record_program_streams(True)
+loss_a, loss_b = backward(a, x), backward(b, x)
+xdna_train.synchronize()
+assert dw_count(_C.record_program_streams(False)) == 0, "fallback setup ran deferred gradients"
+_C.set_npu_mode(1)
+try:
+    for name, net, optimizer, initial in (("A", a, opt_a, initial_a), ("B", b, opt_b, initial_b)):
+        before = xdna_train.allocator_stats()
+        _C.record_program_streams(True)
+        optimizer.step()
+        xdna_train.synchronize()
+        count = dw_count(_C.record_program_streams(False))
+        after = xdna_train.allocator_stats()
+        assert after["lazy_graph_optimizer_executions"] - before["lazy_graph_optimizer_executions"] == 1, "fallback was not planned"
+        assert after["npu_adam_params"] == before["npu_adam_params"], "fallback ran an NPU optimizer"
+        assert count == 1, (name, "fallback consumed unrelated or missing dW", count)
+        check_update(net, optimizer, initial)
+        print(name, "planned CPU optimizer consumes one required dW, P/M/V match CPU", flush=True)
+finally:
+    _C.set_npu_mode(2)
 print("DEFERRED BATCH SCOPE OK", flush=True)

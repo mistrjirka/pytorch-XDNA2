@@ -1874,7 +1874,7 @@ The declarations contain no tensor or buffer owner and need no runtime state.
 `optimizer_steps.writes` exposes them in the report.
 
 Replay copies those paths into the explicit optimizer invocation. After external
-gradient demands bind and before any dW claim, the engine resolves the original
+gradient demands bind and before engine admission or any dW claim, preparation resolves the original
 stack paths and preserves their live XDNA readers. It validates bounds and leaf
 types, skips CPU/undefined tensors and runs before parameter lists are filtered
 for host fallback. Planned execution does not reconstruct P/M/V roles from live
@@ -1906,6 +1906,32 @@ serial graph-off and planned graph-on children. It requires genuinely lazy
 unread values, two real NPU updates, the planned node entry in graph-on mode,
 three necessary old-state fills and exact saved/current P/M/V. Existing steady
 training checks still require no additional host fills without saved readers.
+
+### Optimizer effects before engine admission
+
+Registered optimizer handlers have preparation and execution phases. Preparation
+validates the original gradient paths, complete list coverage, selected state
+input identities and declared write paths before resolving input work. It binds
+actual external gradient jobs, then preserves the declared old-value readers.
+Only then may execution check engine mode, runtime availability and supported
+semantics, create state or claim dW work. CPU fallback runs after the same
+preparation, even with an empty engine selection.
+
+One `BoundInvocation` pairs the immutable invocation recipe with its bound dW
+inputs. A missing current-graph batch means an explicit empty scope, not claim
+all. Required external job IDs still bind, so a fallback gradient reader cannot
+consume a different optimizer's pending work. The context adds no tensor/BO
+owner or thread-local scheduling policy. Partial NPU execution still filters
+lists only after preparation has read the original paths.
+
+The exact production-method test guards preparation before both engine and
+fallback, empty/current scopes, opaque inputs, saved readers, complete validation
+before effects and failure propagation without claims/writes. The registered
+cross-flush scope runner also disables the optimizer engine for fresh A/B
+updates. Each planned CPU optimizer must consume only its own dW and match CPU
+P/M/V. Direct per-op calls remain C1 compatibility. Opaque callback internals,
+device saved-value snapshots and full alias/layout/version authority remain
+B4 work, not NPU residency.
 
 ### Scheduled optimizer node execution
 
