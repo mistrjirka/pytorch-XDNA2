@@ -971,13 +971,13 @@ whether runtime optimizer state or a deferred dW job already exists.
 A planned flush copies that selection onto its optimizer node. The existing
 runtime consumes it through the node's explicit optimizer invocation and
 cannot add unselected parameters. Runtime tensor eligibility and stream
-readiness remain validation/execution checks. An absent selection is the
-explicit per-op compatibility path, such as execution with the chain planner
-disabled. Flush preparation clears stale node selections before applying the
-current plan.
+readiness remain validation/execution checks. Supported per-op optimizers build
+their own one-node plan through the same selector. Flush preparation clears
+stale node selections before applying the current captured plan.
 
 The declared node handler executes the joined dW/step and remaining host
-fallback. The hook remains only for unplanned per-op calls. Initialization,
+fallback. The hook constructs one-node plans for supported per-op optimizers.
+Initialization,
 per-parameter mutation/accumulation/clipping/read deadlines and remaining
 per-op/deferred authority remain B4 work. Fixed program selection and
 metadata-only full-source lowering remain B5 work. This handoff
@@ -1552,10 +1552,11 @@ any runtime state or dW job exists. `optimizer_steps.parameters` stays unchanged
 
 The current optimizer node supplies the matching request to `state_of` at its
 original use point. Live dimensions must match. New state consumes that layout;
-existing state returns without resetting its current F/D layouts. Per-op calls
-without a declaration use the same pure initial-layout function. No initialization
-or parameter mutation moves earlier. `lazy_graph_optimizer_state_requests`
-counts consumed/validated requests, including existing state, not new allocations.
+existing state returns without resetting its current F/D layouts. Supported
+per-op calls declare the same requests in one-node plans. No initialization or
+parameter mutation moves earlier. `lazy_graph_optimizer_state_requests` counts
+consumed/validated recipes from both plan origins, including existing state,
+not new allocations. The name remains for compatibility.
 The existing Adam test also starts a new optimizer after schema warm-up. Its
 first clipped step requires planned initialization for all four eligible weights
 and compares parameters/moments from zero state against CPU fused Adam.
@@ -1812,7 +1813,8 @@ and checks exact tensor identity against the operator's parameter and moments.
 The request remains metadata-only, including for future moment producers.
 `optimizer_steps.initial_states[].reads` reports these declarations. This does
 not allocate state early, reset existing layout requests or replace live
-allocation/epoch safety checks. Per-op no-plan construction remains C1 work.
+allocation/epoch safety checks. Supported single-op optimizers use the same
+context declarations. Other single-op engine families remain C1 work.
 
 ### Independent optimizer-state contexts
 
@@ -1860,7 +1862,7 @@ must be read as a value, not bypassed through stale G. An external read binds
 its actual required job rather than claiming unrelated work.
 
 These are source and dependency declarations, not a residency claim. Live epoch
-validation remains a safety check. Opaque inputs, per-op no-plan execution,
+validation remains a safety check. Opaque inputs, remaining single-op engines,
 source formats, state/layout versions and active whole-step selection remain
 unfinished. First-state absence does not remove planned gradient work.
 
@@ -1878,7 +1880,8 @@ gradient demands bind and before engine admission or any dW claim, preparation r
 stack paths and preserves their live XDNA readers. It validates bounds and leaf
 types, skips CPU/undefined tensors and runs before parameter lists are filtered
 for host fallback. Planned execution does not reconstruct P/M/V roles from live
-parameter state. Per-op calls still use the selected-state helper until C1.
+parameter state. Supported single-op optimizers use the same declared paths,
+not a selected-state write helper.
 
 This transfers the optimizer barrier policy, not every graph hazard. Prepared
 stages can execute before their node event, so their write/read effects still
@@ -1889,8 +1892,8 @@ selection remain open.
 ### Optimizer saved-value read barrier
 
 Before claiming any dW or changing state, planned optimizer execution preserves
-live lazy readers of its declared written arguments. Per-op compatibility uses
-the selected parameters and moments. Dropping an unread P/M/V fill
+live lazy readers of its declared written arguments. Single-op plans use the
+same schema-derived paths. Dropping an unread P/M/V fill
 first loses the old source bytes, even if its logical write epoch still matches.
 Preserve readers before claims too: a saved expression can need the current
 gradient and must not wait on a job already claimed by the same thread.
@@ -1929,6 +1932,35 @@ exact saved gradient across two optimizer updates in graph-off and graph-on
 execution. Its second update supplies a different explicit gradient without
 another backward. Existing steady-training direct-G counts remain strict.
 
+### Single-op optimizer plans
+
+A supported optimizer called outside captured execution builds a one-node graph
+from `GraphEncoder`, then uses `plan_step` and the same registered node executor.
+The node retains exact schema writes, parameter/moment reads and gradient paths.
+`bind_optimizer` shares version and batch-scope binding with captured replay.
+A single-op input has no preceding graph writer. Its external dW jobs bind from
+the actual gradient, even with an empty parameter selection or engine-off CPU
+fallback. No null invocation, independent eligibility policy or claim-all path
+remains in the optimizer engine.
+
+`Origin::Captured` and `Origin::SingleOp` distinguish execution counters.
+`lazy_graph_optimizer_executions` remains captured-only.
+`single_op_optimizer_executions` proves the one-node route. Existing validated
+state/packing-request and planned-claim counters include both plan origins.
+Their legacy names do not mean new state allocations or captured flushes.
+
+Unsupported optimizer semantics and other engine families remain coverage/C1
+work. Single-op plans currently rebuild their small metadata recipe each call.
+TODO(C1/B5): share the captured structural plan cache as other single-stage
+engines migrate. This does not activate whole-step program selection or finish
+C1, general operation coverage, device snapshots or NPU residency.
+
+The registered saved-value tests require separate graph0/graph1 execution
+counts. The cross-flush scope runner also runs with graph capture disabled,
+requiring A1/B1 for both NPU and engine-off CPU updates. Pure binding tests guard
+owned metadata, producer0, exact writer conversion, future/foreign jobs, missing
+writers, empty selections and origin retention.
+
 ### Shared native graph metadata encoding
 
 `step_plan::GraphEncoder` owns graph-local storage IDs, recursive argument
@@ -1939,11 +1971,10 @@ storage address appeared earlier. Nested tensor lists retain exact read/write
 paths. The captured graph adapter still reconstructs weak written views and
 publishes output/alias metadata as before.
 
-This is the shared boundary for the C1 single-op planner. It does not yet
-activate single-op plans or remove the null-invocation optimizer adapter. Those
-calls must reuse this encoder and the registered handler, with explicit external
-gradient demands and separate captured-vs-single-op telemetry. A fabricated
-`DeferredNode` or a second guessed optimizer write list is not that migration.
+Supported single-op optimizers now use this encoder and the registered handler,
+with explicit external gradient demands and separate captured-vs-single-op
+execution counters. No fabricated `DeferredNode` or guessed optimizer write
+list is needed. Other single-op engines remain C1 work.
 
 ### Optimizer effects before engine admission
 
@@ -1967,7 +1998,8 @@ fallback, empty/current scopes, opaque inputs, saved readers, complete validatio
 before effects and failure propagation without claims/writes. The registered
 cross-flush scope runner also disables the optimizer engine for fresh A/B
 updates. Each planned CPU optimizer must consume only its own dW and match CPU
-P/M/V. Direct per-op calls remain C1 compatibility. Opaque callback internals,
+P/M/V in both captured and single-op execution. Other per-op engines remain C1
+work. Opaque callback internals,
 device saved-value snapshots and full alias/layout/version authority remain
 B4 work, not NPU residency.
 
@@ -1986,9 +2018,10 @@ already-filtered parameter lists directly to the same profiled CPU fallback.
 Redispatching that filtered optimizer would re-enter engine selection with the
 original indices, so the node executor must not do that.
 
-Unplanned per-op calls still use the same engine runtime without an invocation,
-explicit C1 compatibility. Supported semantics, initialization timing, clipping,
-accumulation and stream order are unchanged. Runtime gradient allocation/epoch
+Supported per-op optimizer calls now enter through an actual one-node plan.
+There is no null-invocation engine policy. Supported semantics, initialization
+timing, clipping, accumulation and stream order remain unchanged. Runtime
+gradient allocation/epoch
 validation and complete mutation/version/read hazard authority remain B4 work.
 This entry handoff is not active whole-step program selection.
 

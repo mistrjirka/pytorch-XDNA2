@@ -91,8 +91,10 @@ inline bool permits_state_gradient(const GradientSource& source, const deferred_
   return false;
 }
 
+enum class Origin { Captured, SingleOp };
+
 // Invocation metadata has no tensor/buffer owners. An empty parameter list
-// is authoritative; absence of an invocation is the per-op compatibility path.
+// is authoritative for both captured and single-op plans.
 struct Invocation {
   std::string handler;
   std::vector<ParameterRequest> parameters;
@@ -100,6 +102,7 @@ struct Invocation {
   std::vector<step_graph::Argument> writes;
   std::vector<Gradient> gradients;
   std::shared_ptr<parameter_layout::Demands> packing;
+  Origin origin = Origin::Captured;
 
   const deferred_batches::Demand* batch(const std::string& engine) const {
     const auto found = batches.find(engine);

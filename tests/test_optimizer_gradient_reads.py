@@ -61,21 +61,20 @@ int main(){
     },base->inputs);
     at::Tensor gradient{&old};
     auto request=external;
-    const optimizer_execution::Gradient* declared=&request;
     if(mode==0){q.g_job.reset();base->run_or_wait();} // Last update consumed G, saved tensor remains unread.
     if(mode==1)gradient.allocation=&replaced;       // Equal epoch, different allocation.
     if(mode==2)request.source=optimizer_execution::ValueGradient{0};
     if(mode==3)request.source=optimizer_execution::DwGradient{1};
     if(mode==4){q.g_job.reset();q.g_read->run_or_wait();}
     if(mode==5){q.g_job.reset();q.g_read->release();}
-    if(mode==6)declared=nullptr; // Per-op compatibility shares the same preservation rule.
+    if(mode==6)q.gradient.reset(); // Unknown versions never authorize direct G.
     if(mode==7)request.source=optimizer_execution::DwGradient{0};
     if(mode==8){q.g_job.reset();read_failure=true;}
     bool direct=false,failed=false;
-    try{direct=prepare_state_gradient(q,gradient,declared);}catch(const std::runtime_error&){failed=true;}
+    try{direct=prepare_state_gradient(q,gradient,request);}catch(const std::runtime_error&){failed=true;}
     assert(failed==(mode==8));
     if(failed){assert(actual_reads==0 && G==17 && saved==-1);continue;}
-    assert(direct==(mode==6 || mode==7));
+    assert(direct==(mode==7));
     if(direct){assert(saved==-1 && base_runs==0 && actual_reads==0 && fills==0);continue;}
     assert(actual_reads==1);
     claimed=true;G=99; // Simulate the later pack only after input preparation.
@@ -84,7 +83,7 @@ int main(){
     q.g_read->run_or_wait();assert(fills==(mode==5?0:1)); // Done/dropped jobs never refill from new G.
   }
   Param fresh;at::Tensor gradient{&old};claimed=false;actual_reads=0;
-  assert(!prepare_state_gradient(fresh,gradient,&external) && actual_reads==1);
+  assert(!prepare_state_gradient(fresh,gradient,external) && actual_reads==1);
 }
 '''
         with tempfile.TemporaryDirectory() as folder:

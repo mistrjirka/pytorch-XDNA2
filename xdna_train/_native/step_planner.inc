@@ -266,6 +266,32 @@ struct OptimizerStep {
   std::vector<step_graph::Argument> writes;
   std::vector<optimizer_execution::Gradient> gradients;
 };
+// Bind graph-local versions once for either captured replay or a one-node
+// plan. Sequence lookup is explicit and never runs tensor/graph input work.
+template <class Sequence>
+optimizer_execution::Invocation bind_optimizer(const OptimizerStep& step, const std::vector<DeferredProducer>& producers,
+                                               Sequence&& sequence, std::shared_ptr<parameter_layout::Demands> packing,
+                                               optimizer_execution::Origin origin) {
+  optimizer_execution::Invocation invocation{step.handler, step.parameters, {}, step.writes, step.gradients,
+                                             std::move(packing), origin};
+  for (auto& parameter : invocation.parameters)
+    for (auto* read : {&parameter.inputs.parameter, &parameter.inputs.first_moment, &parameter.inputs.second_moment})
+      if (read->producer) read->producer = sequence(*read->producer);
+  for (auto& gradient : invocation.gradients) {
+    if (auto* dw = std::get_if<optimizer_execution::DwGradient>(&gradient.source)) dw->producer = sequence(size_t(dw->producer));
+    else if (auto* value = std::get_if<optimizer_execution::ValueGradient>(&gradient.source))
+      value->producer = sequence(size_t(value->producer));
+  }
+  for (const auto& [engine, available_nodes] : step.batches) {
+    std::vector<uint64_t> scope, available;
+    for (const auto& producer : producers)
+      if (producer.engine == engine) scope.push_back(sequence(size_t(producer.node)));
+    for (int producer : available_nodes) available.push_back(sequence(size_t(producer)));
+    invocation.batches.emplace(engine, deferred_batches::Demand(std::move(scope), std::move(available)));
+  }
+  return invocation;
+}
+
 struct TransformedDw {
   int node;
   gradient_source::DxOperands inputs;

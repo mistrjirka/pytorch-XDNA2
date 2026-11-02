@@ -11,6 +11,8 @@ os.environ.setdefault("XDNA_NPU_MODE", "2")
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
 os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
 
+graph = int(os.environ["XDNA_LAZY_GRAPH"])
+
 import torch
 import xdna_train
 from xdna_train.device import _C
@@ -73,12 +75,14 @@ counts = []
 for name, net, optimizer, initial in (("A", a, opt_a, initial_a), ("B", b, opt_b, initial_b)):
     before = _C.allocator_stats()["lazy_graph_optimizer_state_requests"]
     executions = _C.allocator_stats()["lazy_graph_optimizer_executions"]
+    single = _C.allocator_stats()["single_op_optimizer_executions"]
     _C.record_program_streams(True)
     optimizer.step()
     xdna_train.synchronize()
     count = dw_count(_C.record_program_streams(False))
     assert _C.allocator_stats()["lazy_graph_optimizer_state_requests"] - before == 1, "optimizer was not planned"
-    assert _C.allocator_stats()["lazy_graph_optimizer_executions"] - executions == 1, "optimizer bypassed planned node handler"
+    assert _C.allocator_stats()["lazy_graph_optimizer_executions"] - executions == graph, "wrong captured optimizer entry"
+    assert _C.allocator_stats()["single_op_optimizer_executions"] - single == 1 - graph, "wrong single-op optimizer entry"
     assert count == 1, (name, "unrelated or missing dW", count)
     counts.append(count)
     check_update(net, optimizer, initial)
@@ -137,7 +141,8 @@ try:
         xdna_train.synchronize()
         count = dw_count(_C.record_program_streams(False))
         after = xdna_train.allocator_stats()
-        assert after["lazy_graph_optimizer_executions"] - before["lazy_graph_optimizer_executions"] == 1, "fallback was not planned"
+        assert after["lazy_graph_optimizer_executions"] - before["lazy_graph_optimizer_executions"] == graph, "wrong captured fallback entry"
+        assert after["single_op_optimizer_executions"] - before["single_op_optimizer_executions"] == 1 - graph, "wrong single-op fallback entry"
         assert after["npu_adam_params"] == before["npu_adam_params"], "fallback ran an NPU optimizer"
         assert count == 1, (name, "fallback consumed unrelated or missing dW", count)
         check_update(net, optimizer, initial)

@@ -24,20 +24,20 @@ class OptimizerExecutionTest(unittest.TestCase):
 #include <stdexcept>
 namespace c10 {struct OperatorHandle {};}
 namespace torch::jit {using Stack=std::vector<int>;}
-std::atomic<uint64_t> g_planned_optimizer_executions{0};
+std::atomic<uint64_t> g_planned_optimizer_executions{0},g_single_optimizer_executions{0};
 std::vector<int> events,stepped,fallback;
 int failure=0;
 void sync_host_threads(){events.push_back(1);}
 struct Handler {
   optimizer_execution::BoundInvocation (*prepare)(const c10::OperatorHandle&,torch::jit::Stack*,const optimizer_execution::Invocation&);
-  bool (*run)(const c10::OperatorHandle&,torch::jit::Stack*,const optimizer_execution::BoundInvocation*);
+  bool (*run)(const c10::OperatorHandle&,torch::jit::Stack*,const optimizer_execution::BoundInvocation&);
 };
 optimizer_execution::BoundInvocation prepare(const c10::OperatorHandle&,torch::jit::Stack*,const optimizer_execution::Invocation& invocation){
   events.push_back(8);if(failure==3)throw std::runtime_error("preparation failed");
   return {invocation,std::make_shared<const deferred_batches::Bound>(*invocation.batch("dw"),std::vector<uint64_t>{9})};
 }
-bool engine(const c10::OperatorHandle&,torch::jit::Stack* stack,const optimizer_execution::BoundInvocation* bound){
-  const auto& invocation=bound->recipe;
+bool engine(const c10::OperatorHandle&,torch::jit::Stack* stack,const optimizer_execution::BoundInvocation& bound){
+  const auto& invocation=bound.recipe;
   events.push_back(2);if(failure==1)throw std::runtime_error("engine failed");
   assert(invocation.batch("dw") && !invocation.batch("missing"));
   using D=deferred_batches::Disposition;
@@ -49,7 +49,7 @@ bool engine(const c10::OperatorHandle&,torch::jit::Stack* stack,const optimizer_
   }
   *stack=std::move(rest);return stack->empty();
 }
-bool alternate(const c10::OperatorHandle& op,torch::jit::Stack* stack,const optimizer_execution::BoundInvocation* bound){
+bool alternate(const c10::OperatorHandle& op,torch::jit::Stack* stack,const optimizer_execution::BoundInvocation& bound){
   events.push_back(7);return engine(op,stack,bound);
 }
 const std::map<std::string,Handler>& optimizer_node_handlers(){
@@ -90,6 +90,10 @@ int main(){
   torch::jit::Stack stack{4};execute_planned_optimizer(op,&stack,invocation);
   assert((events==std::vector<int>{1,8,7,2,3}) && stack.empty());
   invocation.handler="first";
+  invocation.origin=optimizer_execution::Origin::SingleOp;events.clear();stack={4};
+  execute_planned_optimizer(op,&stack,invocation);
+  assert(g_planned_optimizer_executions==4 && g_single_optimizer_executions==1);
+  invocation.origin=optimizer_execution::Origin::Captured;
   for(failure=1;failure<=3;++failure){
     events.clear();stack={4};bool threw=false;
     try{execute_planned_optimizer(op,&stack,invocation);}catch(const std::runtime_error&){threw=true;}

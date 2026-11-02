@@ -43,6 +43,7 @@ def child(graph):
     updated = xdna_train.allocator_stats()
     assert updated["npu_adam_params"] - before["npu_adam_params"] == 2, "optimizer was not on the NPU"
     assert updated["lazy_graph_optimizer_executions"] - before["lazy_graph_optimizer_executions"] == graph, "wrong optimizer entry"
+    assert updated["single_op_optimizer_executions"] - before["single_op_optimizer_executions"] == 2 - graph, "single-op optimizer bypassed its plan"
     assert updated["npu_adam_host_fills"] - fills == 3, "old state was not preserved before overwrite"
     for name, old, wanted, current, now in zip(("P", "M", "V"), saved, expected, (p, m, v), reference):
         got = old.cpu()
@@ -80,6 +81,7 @@ def child(graph):
     after = xdna_train.allocator_stats()
     assert after["npu_adam_params"] - before["npu_adam_params"] == 3, "shared-parameter updates were not on NPU"
     assert after["lazy_graph_optimizer_executions"] - before["lazy_graph_optimizer_executions"] == 3 * graph
+    assert after["single_op_optimizer_executions"] - before["single_op_optimizer_executions"] == 3 * (1 - graph)
     for index in range(2):
         for name, tensor, expected in zip(("M", "V"), moments[index], moment_refs[index]):
             got = tensor.cpu()

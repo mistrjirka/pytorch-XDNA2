@@ -767,7 +767,7 @@ struct DeferredNode;
 const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request);
 std::atomic<uint64_t> g_planned_dw_operand_uses{0};
 std::atomic<uint64_t> g_planned_optimizer_state_requests{0}, g_planned_optimizer_packing_requests{0}, g_boundary_optimizer_packing_requests{0};
-std::atomic<uint64_t> g_planned_optimizer_executions{0};
+std::atomic<uint64_t> g_planned_optimizer_executions{0}, g_single_optimizer_executions{0};
 std::optional<uint64_t> planned_deferred_producer(const char* engine);
 std::atomic<uint64_t> g_planned_dw_job_origins{0};
 std::atomic<uint64_t> g_planned_dw_claims{0};
@@ -5511,14 +5511,6 @@ Param* dw_target(const at::Tensor& weight, const Conv3x3wDwPlan& plan, XdnaConv3
 
 // One step of parameter i on the NPU (torch's fused Adam semantics, adam.py).
 
-// C1 compatibility for per-op calls without declared writes.
-// Preserve old P/M/V readers before their pending fills are dropped or S
-// changes. Do this before dW claims: a saved expression may read that gradient.
-// TODO(B4/D3): device-version snapshots instead of host materialization here.
-void preserve_optimizer_readers(const at::Tensor& param, const at::Tensor& m, const at::Tensor& v) {
-  for (const auto* tensor : {&param, &m, &v}) materialize_dependents(allocation_from_tensor(*tensor));
-}
-
 const at::Tensor& optimizer_tensor_at(const step_graph::Argument& argument,
                                      const torch::jit::Stack& stack, size_t base) {
   TORCH_CHECK(base <= stack.size() && argument.index < stack.size() - base,
@@ -5546,9 +5538,9 @@ void preserve_optimizer_writes(const std::vector<step_graph::Argument>& writes,
 // without another backward (whose dw_target already preserves the old read).
 // Finish that read before any dW claim, since it can need another state job.
 // TODO(B4/D3): device-version snapshots instead of this host preservation.
-bool prepare_state_gradient(Param& q, const at::Tensor& gradient, const optimizer_execution::Gradient* request) {
+bool prepare_state_gradient(Param& q, const at::Tensor& gradient, const optimizer_execution::Gradient& request) {
   if (q.g_job && allocation_matches(q.gradient, *allocation_from_tensor(gradient)) &&
-      (!request || optimizer_execution::permits_state_gradient(request->source, q.g_job->inputs, q.g_job->id)))
+      optimizer_execution::permits_state_gradient(request.source, q.g_job->inputs, q.g_job->id))
     return true;
   if (q.g_read) q.g_read->run_or_wait();
   ensure_host_current(gradient);
@@ -5689,8 +5681,8 @@ optimizer_execution::BoundInvocation prepare_optimizer(const c10::OperatorHandle
 // removed from the stack's lists; true when none is left for the fallback
 // (the stack then holds no arguments).
 bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
-               const optimizer_execution::BoundInvocation* bound) {
-  const auto* invocation = bound ? &bound->recipe : nullptr;
+               const optimizer_execution::BoundInvocation& bound) {
+  const auto& invocation = bound.recipe;
   const auto& name = op.schema().name();
   const bool adamw = name == "aten::_fused_adamw_";
   if ((name != "aten::_fused_adam_" && !adamw) || !op.schema().overload_name().empty()) return false;
@@ -5708,33 +5700,23 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   std::vector<bool> done(ps.size(), false);
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> npu(ps.size(), {nullptr, nullptr});
   size_t left = 0;
-  const auto* selected = invocation ? &invocation->parameters : nullptr;
-  TORCH_CHECK(!selected || selected->empty() || selected->back().index < ps.size(),
+  const auto& selected = invocation.parameters;
+  TORCH_CHECK(selected.empty() || selected.back().index < ps.size(),
               "optimizer parameter plan does not match its argument list");
   for (size_t i = 0; i < ps.size(); ++i) {
-    const auto* request = selected ? optimizer_execution::parameter_request(*selected, i) : nullptr;
-    const bool planned = !selected || request;
-    if (planned && eligible(ps[i], gs[i], ms[i], vs[i])) {
-      const at::Tensor* parameter = &ps[i];
-      const at::Tensor* first = &ms[i];
-      const at::Tensor* second = &vs[i];
-      if (request) {
-        parameter = &optimizer_tensor_at(request->inputs.parameter.argument, *stack, base);
-        first = &optimizer_tensor_at(request->inputs.first_moment.argument, *stack, base);
-        second = &optimizer_tensor_at(request->inputs.second_moment.argument, *stack, base);
-        TORCH_CHECK(parameter->is_same(ps[i]) && first->is_same(ms[i]) && second->is_same(vs[i]),
-                    "optimizer state context does not match its parameter/moment arguments");
-      }
-      auto& q = state_of(*parameter, *first, *second, request ? &request->initial : nullptr);
-      if (request) {
-        const auto* local = invocation->packing ? invocation->packing->find(request->inputs.parameter) : nullptr;
-        const auto boundary = boundary_layout(*parameter, request->inputs.parameter.view);
-        const auto* demand = boundary ? &*boundary : local;
-        if (demand) {
-          apply_layout_demand(q, *demand);
-          g_planned_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
-          if (boundary && !local) g_boundary_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
-        }
+    const auto* request = optimizer_execution::parameter_request(selected, i);
+    if (request && eligible(ps[i], gs[i], ms[i], vs[i])) {
+      const auto& parameter = optimizer_tensor_at(request->inputs.parameter.argument, *stack, base);
+      const auto& first = optimizer_tensor_at(request->inputs.first_moment.argument, *stack, base);
+      const auto& second = optimizer_tensor_at(request->inputs.second_moment.argument, *stack, base);
+      auto& q = state_of(parameter, first, second, &request->initial);
+      const auto* local = invocation.packing ? invocation.packing->find(request->inputs.parameter) : nullptr;
+      const auto boundary = boundary_layout(parameter, request->inputs.parameter.view);
+      const auto* demand = boundary ? &*boundary : local;
+      if (demand) {
+        apply_layout_demand(q, *demand);
+        g_planned_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
+        if (boundary && !local) g_boundary_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
       }
       if (const auto* words = stream(*slot, q)) {
         npu[i] = {&q, words};
@@ -5750,18 +5732,14 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   // something else already started (a reader of its gradient) is awaited;
   // a gradient the step packs from the tensor is read here (the host
   // fallback's too: it would read them after the NPU step, a switch back).
-  const auto bound_batch = bound ? bound->dw : nullptr;
-  if (!invocation) {  // C1: per-op calls have no declared write effects yet
-    for (size_t i = 0; i < ps.size(); ++i)
-      if (npu[i].first) preserve_optimizer_readers(ps[i], ms[i], vs[i]);
-  }
+  const auto& bound_batch = bound.dw;
   std::vector<bool> g_in_state(ps.size(), false);
   {
     ScopedMappedCpu grads("npu_adam.gradients");
     for (size_t i = 0; i < ps.size(); ++i) {
-      const auto* read = invocation ? optimizer_execution::gradient_request(invocation->gradients, i) : nullptr;
-      TORCH_CHECK(!invocation || read, "optimizer parameter is missing its gradient read");
-      if (auto* q = npu[i].first) g_in_state[i] = prepare_state_gradient(*q, gs[i], read);
+      const auto* read = optimizer_execution::gradient_request(invocation.gradients, i);
+      TORCH_CHECK(read, "optimizer parameter is missing its gradient read");
+      if (auto* q = npu[i].first) g_in_state[i] = prepare_state_gradient(*q, gs[i], *read);
     }
   }
   // Separate ordered groups preserve host-first/state-second stream order.
@@ -5786,7 +5764,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
         std::lock_guard<std::mutex> lock(dwrt->mutex);
         dwrt->load_kernel();
       }
-      if (dwrt->program == slot->program && (!selected || bound_batch))
+      if (dwrt->program == slot->program)
         host_dws = claim_pending_dws(dwrt.get(), nullptr, bound_batch.get());
     }
     for (size_t i = 0; i < ps.size(); ++i) {
@@ -5847,7 +5825,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
 struct OptimizerNodeHandler {
   optimizer_execution::BoundInvocation (*prepare)(const c10::OperatorHandle&, torch::jit::Stack*,
                                                  const optimizer_execution::Invocation&);
-  bool (*run)(const c10::OperatorHandle&, torch::jit::Stack*, const optimizer_execution::BoundInvocation*);
+  bool (*run)(const c10::OperatorHandle&, torch::jit::Stack*, const optimizer_execution::BoundInvocation&);
 };
 const std::map<std::string, OptimizerNodeHandler>& optimizer_node_handlers() {
   static const std::map<std::string, OptimizerNodeHandler> handlers{
@@ -5862,9 +5840,11 @@ void execute_planned_optimizer(const c10::OperatorHandle& op, torch::jit::Stack*
   sync_host_threads();
   const auto& handler = optimizer_node_handlers().at(invocation.handler);
   const auto bound = handler.prepare(op, stack, invocation);
-  if (!handler.run(op, stack, &bound))
+  if (!handler.run(op, stack, bound))
     run_profiled_cpu_fallback(op, stack);  // the engine already filtered NPU-stepped parameters
-  g_planned_optimizer_executions.fetch_add(1, std::memory_order_relaxed);
+  auto& executions = invocation.origin == optimizer_execution::Origin::Captured
+      ? g_planned_optimizer_executions : g_single_optimizer_executions;
+  executions.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool conv3x3w_dw_wants(int64_t batch, int64_t cin, int64_t cout, int64_t h, int64_t w) {
@@ -10267,7 +10247,7 @@ struct DeferredNode {
   }
   c10::OperatorHandle op;
   std::vector<c10::IValue> inputs;                    // dropped once the node ran
-  // Empty selections remain authoritative. No invocation is per-op compatibility.
+  // Empty selections are authoritative. No recipe means no registered optimizer entry.
   std::optional<optimizer_execution::Invocation> optimizer;
   std::optional<dw_operand_geometry::Choices> transformed_dw;
   std::optional<std::string> deferred_engine;
@@ -10913,24 +10893,8 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
       for (const auto& step : plan.optimizer_steps) {
         auto& node = *order[size_t(step.node)];
-        node.optimizer = optimizer_execution::Invocation{step.handler, step.parameters, {}, step.writes, step.gradients, packing};
-        for (auto& parameter : node.optimizer->parameters) {
-          for (auto* read : {&parameter.inputs.parameter, &parameter.inputs.first_moment, &parameter.inputs.second_moment})
-            if (read->producer) read->producer = order.at(*read->producer)->seq;
-        }
-        for (auto& gradient : node.optimizer->gradients) {
-          if (auto* dw = std::get_if<optimizer_execution::DwGradient>(&gradient.source))
-            dw->producer = order.at(size_t(dw->producer))->seq;
-          else if (auto* value = std::get_if<optimizer_execution::ValueGradient>(&gradient.source))
-            value->producer = order.at(size_t(value->producer))->seq;
-        }
-        for (const auto& [engine, producers] : step.batches) {
-          std::vector<uint64_t> scope, available;
-          for (const auto& producer : plan.deferred_producers)
-            if (producer.engine == engine) scope.push_back(order[size_t(producer.node)]->seq);
-          for (int producer : producers) available.push_back(order[size_t(producer)]->seq);
-          node.optimizer->batches.emplace(engine, deferred_batches::Demand(std::move(scope), std::move(available)));
-        }
+        node.optimizer = step_plan::bind_optimizer(step, plan.deferred_producers,
+            [&](size_t producer) { return order.at(producer)->seq; }, packing, optimizer_execution::Origin::Captured);
       }
       for (const auto& dw : plan.transformed_dws) order[size_t(dw.node)]->transformed_dw = dw.operands;
     }
@@ -12131,12 +12095,38 @@ void xdna_cpu_fallback(
   learn.report();
 }
 
+// One-node plans reuse captured argument/write encoding and the same node
+// executor. Unsupported semantics remain coverage, not an unscoped engine path.
+bool execute_single_optimizer(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
+  const auto* lowering = step_plan::catalogue().find(op.schema().name() + "." + op.schema().overload_name());
+  if (!lowering || !step_plan::catalogue().node_handlers.count(lowering->executor) || !op.schema().returns().empty())
+    return false;
+  const size_t n_args = op.schema().arguments().size();
+  TORCH_CHECK(stack->size() >= n_args, "single-op plan has an invalid argument stack");
+  const size_t base = stack->size() - n_args;
+  step_plan::GraphEncoder encoder;
+  auto node = encoder.node(op);
+  for (size_t i = 0; i < n_args; ++i) node.args.push_back(encoder.value((*stack)[base + i]));
+  // TODO(C1/B5): share the structural plan cache with captured execution as
+  // other single-stage engines migrate. This small metadata plan is rebuilt.
+  const auto plan = step_plan::plan_step({std::move(node)});
+  if (plan.optimizer_steps.empty()) return false;
+  TORCH_CHECK(plan.optimizer_steps.size() == 1 && plan.optimizer_steps[0].node == 0 && plan.timeline &&
+              plan.timeline->size() == 1, "single-op optimizer has an invalid node schedule");
+  const auto* event = std::get_if<execution_pipeline::Node>(&plan.timeline->front());
+  TORCH_CHECK(event && event->node == 0, "single-op optimizer has an invalid execution event");
+  const auto invocation = step_plan::bind_optimizer(plan.optimizer_steps[0], plan.deferred_producers,
+      [](size_t) -> uint64_t { throw std::logic_error("single-op input has a graph-local writer"); },
+      nullptr, optimizer_execution::Origin::SingleOp);
+  execute_planned_optimizer(op, stack, invocation);
+  return true;
+}
+
 void xdna_cpu_fallback_run(
     const c10::OperatorHandle& op,
     torch::jit::Stack* stack) {
+  if (execute_single_optimizer(op, stack)) return;
   sync_host_threads();
-  // C1 compatibility: unplanned per-op calls share the same engine runtime.
-  if (adam_engine::run_fused(op, stack, nullptr)) return;
   run_profiled_cpu_fallback(op, stack);
 }
 
@@ -12716,6 +12706,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_optimizer_packing_requests"] = pybind11::int_(g_planned_optimizer_packing_requests.load());
     out["lazy_graph_optimizer_boundary_packing_requests"] = pybind11::int_(g_boundary_optimizer_packing_requests.load());
     out["lazy_graph_optimizer_executions"] = pybind11::int_(g_planned_optimizer_executions.load());
+    out["single_op_optimizer_executions"] = pybind11::int_(g_single_optimizer_executions.load());
     out["lazy_graph_dw_job_origins"] = pybind11::int_(g_planned_dw_job_origins.load());
     out["lazy_graph_planned_dw_claims"] = pybind11::int_(g_planned_dw_claims.load());
     out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());

@@ -76,17 +76,17 @@ void materialize_dependents(int allocation){
 }
 namespace adam_engine {
 ''' + paths + prepare + r'''
-bool run_fused(const c10::OperatorHandle&,torch::jit::Stack* stack,const optimizer_execution::BoundInvocation* bound){
-  events.push_back(50);assert(bound && bound_inputs==bound->dw && saved_value==7);
+bool run_fused(const c10::OperatorHandle&,torch::jit::Stack* stack,const optimizer_execution::BoundInvocation& bound){
+  events.push_back(50);assert(bound_inputs==bound.dw && saved_value==7);
   using D=deferred_batches::Disposition;
-  assert(bound->dw->classify(9,0)==D::External);
-  assert(bound->dw->classify(9,99)==D::Unrequested);
+  assert(bound.dw->classify(9,0)==D::External);
+  assert(bound.dw->classify(9,99)==D::Unrequested);
   source_value=8;
   if(engine_available)stack->clear();
   return engine_available;
 }
 }
-std::atomic<uint64_t> g_planned_optimizer_executions{0};
+std::atomic<uint64_t> g_planned_optimizer_executions{0},g_single_optimizer_executions{0};
 void sync_host_threads(){events.push_back(1);}
 void run_profiled_cpu_fallback(const c10::OperatorHandle&,torch::jit::Stack* stack){
   events.push_back(60);assert(saved_value==7);stack->clear();

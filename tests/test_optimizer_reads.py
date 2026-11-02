@@ -14,7 +14,7 @@ class OptimizerReadsTest(unittest.TestCase):
             self.skipTest("C++ compiler unavailable")
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
-        begin = native.index("void preserve_optimizer_readers(")
+        begin = native.index("const at::Tensor& optimizer_tensor_at(")
         preserve = native[begin:native.index("\n// G is also a saved tensor value", begin)]
         source = r'''
 #include "optimizer_execution.h"
@@ -75,7 +75,7 @@ int main(){
     }
     at::Tensor p{&allocations[0]},m{&allocations[1]},v{&allocations[2]};
     fail_read=mode==3;bool failed=false;
-    try{preserve_optimizer_readers(p,m,v);}catch(const std::runtime_error&){failed=true;}
+    try{preserve_optimizer_writes({{0,{}},{1,{}},{2,{}}}, {c10::IValue(p),c10::IValue(m),c10::IValue(v)},0);}catch(const std::runtime_error&){failed=true;}
     assert(failed==(mode==3));
     if(failed){for(auto& a:allocations)assert(a.pending && a.state<20 && a.reads==0);continue;}
     gradient_claimed=true;
