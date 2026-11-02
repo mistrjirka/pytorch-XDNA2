@@ -140,7 +140,7 @@ STAGE_HANDLERS = {"fwd": {"conv": "window.conv", "bn": "window.coef", "act": "wi
 # Static data reads; link slots are the current primary/secondary stage links.
 # Selected backward operands and masks declare their reads separately.
 STAGE_READS = {
-    "conv": ({"argument": 0, "link": 0}, {"argument": 1}),
+    "conv": ({"argument": 0, "link": 0}, {"argument": 1}, {"argument": 2}),
     "bn": ({"argument": 1}, {"argument": 2}),
     "act": (),
     "add": ({"argument": 0, "link": 0}, {"argument": 1, "link": 1}),

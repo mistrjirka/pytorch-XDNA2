@@ -534,5 +534,29 @@ check("transposed dW declaration uses reversed operands", len(declarations) == 1
 changed["args"][7] = [1, 0]
 check("unsupported output padding has no transformed declaration", _C.plan_step_graph([changed])["dw_operands"] == [])
 
+# Optional bias is a real data read. Its host producer separates submissions,
+# not programs. Removing the bias or using an already available bias does not.
+bias_tensor = {"s": 940, "sh": [128], "st": [1], "o": 0, "dt": "BFloat16", "x": 1}
+bias_graph = [view_conv(10, 900, 910, 901), view_conv(20, 901, 911, 902),
+              {"seq": 30, "op": "aten::mean.dim", "args": [view_image(902, 128, 8), [0, 2, 3], False, None],
+               "w": [], "out": [bias_tensor]}, view_conv(40, 902, 912, 903), view_conv(50, 903, 913, 904)]
+bias_graph[3]["args"][2] = bias_tensor
+bias_plan = _C.plan_step_graph(bias_graph)
+check("host bias producer separates forward submissions", len(bias_plan["submissions"]) == 2, str(bias_plan["submissions"]))
+check("host bias needs no program switch", len({sub["program"] for sub in bias_plan["submissions"]}) == 1)
+check("bias consumer runs after the host producer", len(bias_plan["submissions"]) == 2 and
+      bias_plan["submissions"][1]["start"] == 40)
+for bias in (None, {**bias_tensor, "s": 941}):
+    available = copy.deepcopy(bias_graph); available[3]["args"][2] = bias
+    check("absent/available bias adds no artificial barrier", len(_C.plan_step_graph(available)["submissions"]) == 1)
+try:
+    missing_bias_read = copy.deepcopy(original_catalogue)
+    missing_bias_read["stage_reads"]["conv"] = [rule for rule in missing_bias_read["stage_reads"]["conv"]
+                                                   if rule["argument"] != 2]
+    _C.set_planner_catalogue(missing_bias_read)
+    check("catalogue bias read controls the dependency", len(_C.plan_step_graph(bias_graph)["submissions"]) == 1)
+finally:
+    _C.set_planner_catalogue(original_catalogue)
+
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

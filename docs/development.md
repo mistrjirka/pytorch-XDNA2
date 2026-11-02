@@ -1624,6 +1624,20 @@ Host-output jobs remain registered separately from state-output jobs. Complete
 state-job/dependency/mutation authority remains B4 work. An absent job never
 means that planned gradient work can be omitted.
 
+### Convolution bias dependencies
+
+The convolution catalogue declares argument 2, its optional bias, as a data
+read alongside input and weight. A host-produced bias must complete before the
+consumer submission. `None` creates no tensor read, and an available external
+bias needs no extra barrier. The same generic availability/mutation checks
+apply, with no convolution-specific planner branch.
+
+A bias computed from an earlier convolution's channel mean creates two forward
+submissions on one program. The pure planner test guards this ordering and the
+absent/available cases. `run_forward_bias_dependency.py` checks the actual host
+boundary and FP32 agreement. It is registered in quick_check. A host dependency
+requires a submission boundary, not by itself a program switch.
+
 ### Planned current-graph batch claims
 
 Each optimizer step declares per-engine batches of preceding producer nodes,
