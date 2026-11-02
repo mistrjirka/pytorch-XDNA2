@@ -46,7 +46,8 @@ std::atomic<uint64_t> g_declared_forward_windows{0},g_declared_forward_boundary_
 struct Exec {
   struct Stage {const Handler* handler=nullptr;};
   struct Source {std::vector<int> at;int64_t rs=0;};
-  struct NormalWindow {InputLayouts inputs;WindowStream descriptor;LayoutContract contract=LayoutContract::Internal;};
+  struct NormalWindow {InputLayouts inputs;WindowStream descriptor;LayoutContract contract=LayoutContract::Internal;
+    std::array<std::optional<row_declarations::Output>,2> publications;};
   size_t n_st=1,count=1;
   Grid g;
   std::vector<Stage> S{1};

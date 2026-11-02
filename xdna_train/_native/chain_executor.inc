@@ -916,7 +916,66 @@ struct CompositeSource {
   std::weak_ptr<XdnaVirtualValue> value;
   std::vector<SavedPart> parts;
 };
-using SavedSources = scheduled_values::Store<row_declarations::Output, CompositeSource>;
+// Host materialization drops the sidecar, not the logical value. Retain only
+// requested immutable rows through the last reader, never their tensor/Exec.
+struct PublishedRowSource {
+  step_graph::Tensor view;
+  allocation_version::Stamp version;
+  XdnaConvRows rows;
+};
+using SavedSource = std::variant<CompositeSource, PublishedRowSource>;
+using SavedSources = scheduled_values::Store<row_declarations::Output, SavedSource>;
+
+std::optional<PublishedRowSource> capture_published_rows(const DeferredNode& node) {
+  if (!node.done || node.outputs.empty()) return std::nullopt;
+  const auto storage = node.outputs[0].lock();
+  auto* allocation = storage ? xdna_allocation_of(storage.get()) : nullptr;
+  if (!allocation || allocation->pending_value.load(std::memory_order_acquire)) return std::nullopt;
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    if (allocation->pending_host_write) return std::nullopt;
+  }
+  const auto epoch = allocation->write_epoch.load(std::memory_order_acquire);
+  std::shared_ptr<XdnaVirtualValue> value;
+  {
+    std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+    value = allocation->virtual_value;
+  }
+  // TODO(B3/B4): affine values need a device materialization recipe preserving
+  // bf16 semantics before they can bypass live admission after a host read.
+  if (!value || value->pending_dx || !value->rows || !value->rows->npu || !value->rows->buffer ||
+      value->rows->strips != 1 || !value->dtype.Match<c10::BFloat16>() || value->sizes.size() != 4)
+    return std::nullopt;
+  auto version = allocation_stamp(*allocation);
+  if (version.epoch != epoch || allocation->write_epoch.load(std::memory_order_acquire) != epoch) return std::nullopt;
+  step_graph::Tensor view;
+  view.sizes = value->sizes;
+  view.strides = value->strides;
+  view.offset = value->storage_offset;
+  view.dtype = c10::toString(at::ScalarType::BFloat16);
+  return PublishedRowSource{std::move(view), std::move(version), *value->rows};
+}
+std::optional<OutsideSource> published_row_input(const at::Tensor& tensor, const Grid& grid, int64_t channels,
+                                               const PublishedRowSource& saved, std::vector<std::shared_ptr<void>>& keep) {
+  if (channels <= 0 || saved.rows.row_stride <= 0 || !tensor_view_matches(tensor, saved.view)) return std::nullopt;
+  auto* allocation = xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
+  if (!allocation || allocation->pending_value.load(std::memory_order_acquire) ||
+      !allocation_matches(std::optional<allocation_version::Stamp>{saved.version}, *allocation)) return std::nullopt;
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    if (allocation->pending_host_write) return std::nullopt;
+  }
+  OutsideSource source;
+  source.rs = saved.rows.row_stride;
+  for (int64_t block = 0; block < (channels <= source.rs ? 1 : channels / 128); ++block) {
+    const auto target = grid.npu_rows(saved.rows, channels, 0, block);
+    if (!target) return std::nullopt;
+    source.at.push_back(*target);
+  }
+  keep.push_back(saved.rows.buffer);
+  g_published_row_bindings.fetch_add(1, std::memory_order_relaxed);
+  return source;
+}
 
 std::optional<CompositeSource> capture_composite_source(const DeferredNode& node) {
   if (!node.done || node.outputs.empty()) return std::nullopt;
@@ -955,6 +1014,12 @@ std::optional<CompositeSource> capture_composite_source(const DeferredNode& node
     saved.parts.push_back({*raw->rows, source.size(1), segment.up});
   }
   return saved;
+}
+
+std::optional<SavedSource> capture_saved_source(const DeferredNode& node) {
+  if (auto rows = capture_published_rows(node)) return SavedSource{std::move(*rows)};
+  if (auto composite = capture_composite_source(node)) return SavedSource{std::move(*composite)};
+  return std::nullopt;
 }
 
 struct ExecutorContract {
@@ -1162,6 +1227,7 @@ struct Exec : ExecBase {
     InputLayouts inputs;
     WindowStream descriptor;
     LayoutContract contract = LayoutContract::Internal;
+    std::array<std::optional<row_declarations::Output>, 2> publications{};
   };
   struct CoefficientWindow {
     coefficient_layout::Plan layout;
@@ -1422,6 +1488,10 @@ struct Exec : ExecBase {
     for (const auto& stage : S)
       if (stage.parts && stage.parts->fixed() && stage.parts->producer && *stage.parts->producer < event)
         values.require({*stage.parts->producer, 0}, consumer);
+    for (const auto& plan : normal_windows)
+      if (plan)
+        for (const auto& output : plan->publications)
+          if (output && output->node < event) values.require(*output, consumer);
   }
 
   void declare_values(row_declarations::Table& values) const override {
@@ -1531,6 +1601,16 @@ struct Exec : ExecBase {
     }
     TORCH_CHECK(input, "forward boundary source has no tensor");
     const auto& t = *input;
+    if (saved_sources && normal_windows[k]) {
+      const auto& output = normal_windows[k]->publications[size_t(i)];
+      const auto* publication = output ? saved_sources->find(*output) : nullptr;
+      if (const auto* rows = publication ? std::get_if<PublishedRowSource>(publication) : nullptr)
+        if (auto published = published_row_input(t, g, cin[k], *rows, keep)) {
+          s.at = std::move(published->at);
+          s.rs = published->rs;
+          return s;
+        }
+    }
     auto o = outside_source(t, g, cin[k], host, keep);
     if (!o) return std::nullopt;
     s.at = o->at;
@@ -1560,8 +1640,9 @@ struct Exec : ExecBase {
     // need recipes. Keep their binder until metadata can describe expansion.
     const auto* declared = declared_parts[k] ? &*declared_parts[k] : nullptr;
     TORCH_CHECK(!declared || declared->size() == v->segments.size(), "forward composite part count changed");
-    const auto* saved = saved_sources && S[k].parts && S[k].parts->producer
+    const auto* publication = saved_sources && S[k].parts && S[k].parts->producer
         ? saved_sources->find({*S[k].parts->producer, 0}) : nullptr;
+    const auto* saved = publication ? std::get_if<CompositeSource>(publication) : nullptr;
     if (saved && (saved->value.lock() != v || saved->parts.size() != v->segments.size())) saved = nullptr;
     size_t part = 0;
     for (const auto& sg : v->segments) {
@@ -1785,6 +1866,7 @@ struct Exec : ExecBase {
       const size_t count = source_count(k);
       if (!describe || !count || normal_windows[k]) continue;
       InputLayouts inputs{};
+      std::array<std::optional<row_declarations::Output>, 2> publications{};
       bool complete = true;
       for (size_t i = 0; i < count; ++i) {
         const auto& source = source_plans[k][i];
@@ -1799,8 +1881,10 @@ struct Exec : ExecBase {
                                 : std::nullopt;
         if (!rows) { complete = false; break; }
         inputs[i] = {rows->row_stride, rows->blocks};
+        if (std::holds_alternative<forward_row_values::Identity>(value->value.transform))
+          publications[i] = row_declarations::Output{*read->producer, 0};
       }
-      if (complete) normal_windows[k] = NormalWindow{inputs, (this->*describe)(k, inputs), LayoutContract::Conditional};
+      if (complete) normal_windows[k] = NormalWindow{inputs, (this->*describe)(k, inputs), LayoutContract::Conditional, publications};
     }
   }
   WindowStream normal_window(size_t k) {

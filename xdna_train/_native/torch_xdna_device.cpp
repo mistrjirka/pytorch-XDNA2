@@ -774,6 +774,7 @@ std::atomic<uint64_t> g_planned_dw_job_origins{0};
 std::atomic<uint64_t> g_planned_dw_claims{0};
 std::atomic<uint64_t> g_declared_forward_windows{0};
 std::atomic<uint64_t> g_declared_forward_boundary_windows{0};
+std::atomic<uint64_t> g_published_row_bindings{0};
 std::atomic<uint64_t> g_declared_backward_inputs{0};
 std::atomic<uint64_t> g_declared_backward_windows{0};
 std::atomic<uint64_t> g_declared_epilogue_windows{0};
@@ -1484,6 +1485,12 @@ bool allocation_matches(const std::optional<allocation_version::Stamp>& stamp, X
   const auto epoch = allocation.write_epoch.load(std::memory_order_acquire);
   return allocation_version::matches(stamp, allocation_identity(allocation, false), epoch) &&
          allocation.write_epoch.load(std::memory_order_acquire) == epoch;
+}
+
+bool tensor_view_matches(const at::Tensor& tensor, const step_graph::Tensor& view) {
+  return tensor.defined() && tensor.device().type() == kXdnaType && view.xdna &&
+         tensor.sizes() == c10::IntArrayRef(view.sizes) && tensor.strides() == c10::IntArrayRef(view.strides) &&
+         tensor.storage_offset() == view.offset && c10::toString(tensor.scalar_type()) == view.dtype;
 }
 
 // Prerequisite inspection must not execute pending graph or tensor work.
@@ -5373,14 +5380,9 @@ void request_layout(const at::Tensor& weight, const parameter_layout::Packing& p
 }
 
 // Consumer boundary metadata never resolves a graph, pending value or BO.
-bool parameter_view_matches(const at::Tensor& tensor, const step_graph::Tensor& view) {
-  return tensor.defined() && tensor.device().type() == kXdnaType && view.xdna &&
-         tensor.sizes() == c10::IntArrayRef(view.sizes) && tensor.strides() == c10::IntArrayRef(view.strides) &&
-         tensor.storage_offset() == view.offset && c10::toString(tensor.scalar_type()) == view.dtype;
-}
 void request_layout(const at::Tensor& weight, const parameter_layout::Request& request) {
   auto* allocation = xdna_allocation_of(weight.storage().unsafeGetStorageImpl());
-  if (allocation && parameter_view_matches(weight, request.value.view)) {
+  if (allocation && tensor_view_matches(weight, request.value.view)) {
     const auto epoch = allocation->write_epoch.load(std::memory_order_acquire);
     const auto identity = allocation_identity(*allocation, true);
     auto& parameter = parameter_states(weight);
@@ -5393,7 +5395,7 @@ void request_layout(const at::Tensor& weight, const parameter_layout::Request& r
   request_layout(weight, request.packing);
 }
 std::optional<parameter_layout::Demand> boundary_layout(const at::Tensor& parameter, const step_graph::Tensor& view) {
-  if (!parameter_view_matches(parameter, view)) return std::nullopt;
+  if (!tensor_view_matches(parameter, view)) return std::nullopt;
   auto* storage = parameter.storage().unsafeGetStorageImpl();
   auto* allocation = xdna_allocation_of(storage);
   const auto found = params().find(storage);
@@ -11015,7 +11017,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       execute_node(*order[i]);
     }
     if (saved_sources.wanted({i, 0})) {
-      if (auto value = chain_exec::capture_composite_source(*order[i])) saved_sources.publish({i, 0}, std::move(*value));
+      if (auto value = chain_exec::capture_saved_source(*order[i])) saved_sources.publish({i, 0}, std::move(*value));
     }
   };
   if (!timeline) {
@@ -12751,6 +12753,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["step_plan_cache_misses"] = pybind11::int_(g_step_plan_cache_misses.load());
     out["lazy_graph_declared_forward_windows"] = pybind11::int_(g_declared_forward_windows.load());
     out["lazy_graph_declared_forward_boundary_windows"] = pybind11::int_(g_declared_forward_boundary_windows.load());
+    out["lazy_graph_published_row_bindings"] = pybind11::int_(g_published_row_bindings.load());
     out["lazy_graph_declared_backward_inputs"] = pybind11::int_(g_declared_backward_inputs.load());
     out["lazy_graph_declared_backward_windows"] = pybind11::int_(g_declared_backward_windows.load());
     out["lazy_graph_declared_epilogue_windows"] = pybind11::int_(g_declared_epilogue_windows.load());

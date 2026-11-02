@@ -1990,6 +1990,29 @@ These descriptors do not require a tensor value or buffer. External main-stream
 layouts, composite/prerequisite input layouts, backward/state/optimizer lowering
 and complete whole-step selection remain unfinished.
 
+### Raw row publications across host reads
+
+A normal consumer may request a declared identity row value from an earlier
+submission. The existing scheduled-value store publishes only its ready raw
+BF16 rows after producer completion. It owns the physical row buffer until the
+last requesting consumer, not a tensor, virtual expression or producer executor.
+Materializing a host view does not by itself change this logical value.
+
+Binding checks the full tensor view, weak allocation generation and write epoch.
+Pending writes or mismatches keep the original source-admission path. A matched
+publication supplies the actual NPU targets without repacking NCHW. The existing
+row-extent checks and device-read flush still run. The source buffer cannot
+return to its pool while a requested reader holds it.
+
+`run_forward_bias_dependency.py` checks both raw and affine producer graphs.
+For two steady raw steps, only the two external-image packs remain, rather than
+the four recorded before this change. Both saved raw bindings must occur.
+Affine values keep their original four-pack path. They need a device
+materialization recipe that preserves BF16 semantics before this host crossing
+can disappear. This is not complete source coverage or active program selection.
+The sanitizer test checks generation/view/write/pending rejection, host-read
+survival, no retained tensor owner and release at the last planned reader.
+
 ### Global forward row-layout candidates
 
 Normal forward inputs from earlier submissions can use the global row table.
