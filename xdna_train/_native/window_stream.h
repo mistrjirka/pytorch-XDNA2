@@ -2,11 +2,14 @@
 
 #include "program_stream.h"
 #include "forward_row_values.h"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -187,16 +190,70 @@ inline Descriptor describe(const MatrixRows& recipe, MatrixOperands inputs,
   return stream;
 }
 
-// These are numerical engine recipes, not graph roles or source compositions.
-// Binding source layouts later must not revisit mutable executor geometry.
-struct Convolution {
-  int64_t groups, wp, channels;
-  bool narrow, bias, pointwise, statistics;
-  Convolution(int64_t groups, int64_t wp, int64_t channels, bool narrow, bool bias, bool pointwise, bool statistics)
-      : groups(groups), wp(wp), channels(channels), narrow(narrow), bias(bias), pointwise(pointwise), statistics(statistics) {
-    if (groups <= 0 || wp <= 0 || channels <= 0 || channels % 64)
-      throw std::runtime_error("normal convolution needs a positive grid and whole channel chunks");
+// Each tap source names a logical input layout or a constant row format.
+// The same ordered records supply source chunks and class counts.
+struct InputRows { size_t input; int64_t chunks, tap_class; };
+struct FixedRows { int64_t chunks, stride, tap_class; };
+using TapSource = std::variant<InputRows, FixedRows>;
+struct TapRows {
+  MatrixRows matrix;
+  std::vector<TapSource> sources;
+  int64_t prologue, kernel;
+  TapRows(MatrixRows matrix, std::vector<TapSource> sources, int64_t prologue, int64_t kernel)
+      : matrix(std::move(matrix)), sources(std::move(sources)), prologue(prologue), kernel(kernel) {
+    if (this->matrix.fixed_inputs || this->sources.empty()) throw std::runtime_error("tap rows need one source recipe");
+    int64_t previous = 0, remaining = std::numeric_limits<int64_t>::max();
+    for (const auto& source : this->sources) {
+      std::visit([&](const auto& value) {
+        if (value.chunks <= 0 || value.chunks > remaining || value.tap_class < previous || value.tap_class > 4)
+          throw std::runtime_error("tap sources need positive chunks in class order");
+        remaining -= value.chunks;
+        previous = value.tap_class;
+      }, source);
+      if (const auto* fixed = std::get_if<FixedRows>(&source); fixed && fixed->stride <= 0)
+        throw std::runtime_error("fixed tap rows need a positive stride");
+    }
   }
+};
+template <class Layouts>
+inline Descriptor describe(const TapRows& recipe, const Layouts& layouts) {
+  int64_t chunks = 0;
+  std::array<int64_t, 5> classes{};
+  std::vector<std::pair<int64_t, int64_t>> sources;
+  for (const auto& source : recipe.sources) {
+    std::visit([&](const auto& value) {
+      chunks += value.chunks;
+      classes[size_t(value.tap_class)] += value.chunks;
+      if constexpr (std::is_same_v<std::decay_t<decltype(value)>, InputRows>) {
+        const auto& layout = layouts.at(value.input);
+        if (!layout.blocks || layout.blocks > uint64_t(value.chunks) || layout.row_stride <= 0 ||
+            value.chunks % int64_t(layout.blocks)) throw std::runtime_error("tap input rows are undeclared or incomplete");
+        const int64_t per = value.chunks / int64_t(layout.blocks);
+        if (per > layout.row_stride / 64) throw std::runtime_error("tap input rows overlap channels");
+        for (size_t block = 0; block < layout.blocks; ++block) sources.emplace_back(per, layout.row_stride);
+      } else sources.emplace_back(value.chunks, value.stride);
+    }, source);
+  }
+  MatrixOperands operands{chunks, DirectRows{sources.at(0).second}, std::nullopt, recipe.prologue, recipe.kernel};
+  if (sources.size() > 1) operands.rows = SourceRows{std::move(sources)};
+  if (std::any_of(classes.begin() + 1, classes.end(), [](int64_t count) { return count != 0; })) operands.classes = classes;
+  return describe(recipe.matrix, std::move(operands));
+}
+inline TapRows convolution_taps(int64_t groups, int64_t wp, int64_t channels, bool narrow, bool bias,
+                                bool pointwise, bool statistics) {
+  if (channels <= 0 || channels % 64) throw std::runtime_error("normal convolution needs whole channel chunks");
+  program_stream::WindowSelectors fields{};
+  const int64_t prologue = pointwise ? 2 : 1;
+  fields[program_stream::selector_index("prologue")] = prologue;
+  fields[program_stream::selector_index("stats")] = statistics;
+  std::vector<TapSource> sources{InputRows{0, channels / 64, pointwise ? 1 : 0}};
+  if (bias) sources.push_back(FixedRows{1, 64, 1});
+  return {MatrixRows{groups, wp, narrow, program_stream::window_features(fields)}, std::move(sources), prologue, 0};
+}
+struct Convolution {
+  TapRows taps;
+  Convolution(int64_t groups, int64_t wp, int64_t channels, bool narrow, bool bias, bool pointwise, bool statistics)
+      : taps(convolution_taps(groups, wp, channels, narrow, bias, pointwise, statistics)) {}
 };
 struct Sum {
   int64_t groups, wp, channels;
@@ -209,8 +266,8 @@ using Normal = std::variant<Convolution, Sum>;
 
 inline program_stream::WindowSelectors selectors(const Convolution& recipe) {
   program_stream::WindowSelectors fields{};
-  fields[program_stream::selector_index("prologue")] = recipe.pointwise ? 2 : 1;
-  fields[program_stream::selector_index("stats")] = recipe.statistics;
+  fields[program_stream::selector_index("prologue")] = recipe.taps.prologue;
+  fields[program_stream::selector_index("stats")] = recipe.taps.matrix.features.test(program_stream::selector_index("stats"));
   return fields;
 }
 inline program_stream::WindowSelectors sum_selectors() {
@@ -225,27 +282,8 @@ inline program_stream::WindowSelectors selectors(const Normal& recipe) {
 }
 
 inline Descriptor describe(const Convolution& recipe, const InputLayouts& inputs) {
-  const auto& input = inputs[0];
-  if (!input.blocks || input.blocks > uint64_t(recipe.channels) || input.row_stride <= 0 ||
-      recipe.channels % int64_t(input.blocks) || (recipe.channels / int64_t(input.blocks)) % 64)
-    throw std::runtime_error("forward window has an invalid source layout");
-  const int64_t per = recipe.channels / int64_t(input.blocks);
-  if (input.row_stride < per) throw std::runtime_error("forward window source rows overlap channels");
-  const int64_t chunks = recipe.channels / 64, total = chunks + int64_t(recipe.bias);
-  MatrixOperands operands{total, DirectRows{input.row_stride}, std::nullopt,
-                          recipe.pointwise ? 2 : 1, 0};
-  if (input.blocks != 1 || recipe.bias) {
-    std::vector<std::pair<int64_t, int64_t>> sources;
-    for (size_t block = 0; block < input.blocks; ++block) sources.emplace_back(per / 64, input.row_stride);
-    if (recipe.bias) sources.emplace_back(1, 64);
-    operands.rows = SourceRows{std::move(sources)};
-  }
-  if (recipe.pointwise) operands.classes = std::array<int64_t, 5>{0, total, 0, 0, 0};
-  else if (recipe.bias) operands.classes = std::array<int64_t, 5>{chunks, 1, 0, 0, 0};
-  return describe(MatrixRows{recipe.groups, recipe.wp, recipe.narrow,
-                             program_stream::window_features(selectors(recipe))}, std::move(operands));
+  return describe(recipe.taps, inputs);
 }
-
 inline Descriptor describe(const Sum& recipe, const InputLayouts& inputs) {
   if (!inputs[0].blocks || !inputs[1].blocks || inputs[0].row_stride <= 0 || inputs[1].row_stride <= 0)
     throw std::runtime_error("normal sum needs declared source row strides");

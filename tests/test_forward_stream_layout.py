@@ -167,6 +167,14 @@ SETUP
   global.declare_global_windows(table);assert(!global.normal_windows[0]);
   Exec missing;missing.S[0].handler=&opaque;
   bool missing_recipe=false;try{missing.describe_normal_window(0,InputLayouts{});}catch(const std::bad_optional_access&){missing_recipe=true;}assert(missing_recipe);
+  program_stream::WindowSelectors prologue{};prologue[program_stream::selector_index("prologue")]=16;
+  window_stream::MatrixRows matrix{1,18,false,program_stream::window_features(prologue)};
+  bool reordered=false;try{window_stream::TapRows invalid(matrix,{window_stream::InputRows{0,2,4},window_stream::FixedRows{1,64,0}},16,4);}
+  catch(const std::runtime_error&){reordered=true;}assert(reordered);
+  bool missing_input=false;try{
+    window_stream::TapRows tap(matrix,{window_stream::InputRows{3,2,4}},16,0);
+    window_stream::describe(tap,InputLayouts{});
+  }catch(const std::out_of_range&){missing_input=true;}assert(missing_input);
   const window_stream::Convolution primitive{2,18,256,false,false,false,false};
   for(InputLayouts invalid : {InputLayouts{},InputLayouts{{{128,3},{}}},InputLayouts{{{0,2},{}}},InputLayouts{{{64,1},{}}}}) {
     bool rejected=false;try{window_stream::describe(primitive,invalid);}catch(const std::runtime_error&){rejected=true;}assert(rejected);

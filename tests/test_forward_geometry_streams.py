@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 import unittest
 
+from cpp_program_catalogue import catalogue_setup
+from xdna_train._designs.program_catalogue import catalogue
+
 
 class ForwardGeometryStreamsTest(unittest.TestCase):
     def test_actual_coefficient_and_prerequisite_declarations(self):
@@ -20,8 +23,8 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
         widths = section("  static bool narrow(", "  // Groups of a conv stream")
         coefficient = section("  void declare_coefficient_layouts()", "  bool prepare_metadata()")
         prerequisites = section("  void prerequisite_streams()", "  bool load_programs()")
-        geometry = section("  WindowStream conv(", "  // The merge (DMA only)")
-        forward = section("  void declare_conv_geometry_streams(", "  void streams_s2(")
+        geometry = section("  WindowStream conv(", "  // An output buffer")
+        forward = section("  void streams_tconv(", "  void streams_s2(")
         forward += section("  void declare_max_geometry_streams(", "  void streams_max(")
         backward = section("  void declare_upsample_geometry_streams(", "  void lower_upsample(")
         backward += section("  void declare_bn_geometry_streams(", "  void lower_bn(")
@@ -42,7 +45,7 @@ using WindowStream=window_stream::Descriptor;
 
 struct Grid {
 ''' + widths + r'''
-  int64_t groups=2,wp=18,gs=3;
+  int64_t groups=2,wp=18,gs=3,B=2,H=16;
   int64_t conv_groups(int64_t c)const{return narrow(c)?4:groups;}
 ''' + geometry + r'''
 };
@@ -56,6 +59,12 @@ struct Handler {coefficient_layout::Plan(Exec::*coefficient_destination)(size_t,
 struct Exec {
   struct SplitRows {};
   struct CoefficientWindow {coefficient_layout::Plan layout;WindowStream descriptor;};
+  struct TapRecipe {window_stream::TapRows recipe;program_partition::Requirement needs;int64_t blocks;};
+  struct Source {std::vector<int> at;int64_t rs;};
+  struct TConvRuns {std::optional<Source> x;size_t s0=0;};
+  std::vector<std::optional<TapRecipe>> tap_recipes{5};
+  std::vector<TConvRuns> tcr{5};
+  std::vector<Entry> stream;
   struct CoefTarget {int stage=-1;int slot=0;};
   struct Stage {const Handler* handler=nullptr;};
   size_t n_st=5;
@@ -66,8 +75,9 @@ struct Exec {
   std::vector<bool> bias=std::vector<bool>(5,false),k1=bias,k4=bias,stats=bias;
   struct PoolShape {int k=2,s=2;};
   std::vector<PoolShape> psh{5};
-  Grid g;
+  Grid g,gup;
   std::vector<std::vector<Entry>> geometry_streams{5};
+  std::vector<bool> tc=std::vector<bool>(5,false);
   std::vector<bool> s2{true,true,true,false,false},pool{false,false,false,true,true},mx{false,false,false,false,true};
   std::vector<std::variant<std::monostate,SplitRows>> auxiliary=std::vector<std::variant<std::monostate,SplitRows>>(5);
   std::vector<int> pidx=std::vector<int>(5,-1);
@@ -80,6 +90,9 @@ struct Exec {
 ''' + coefficient + prerequisites + forward + backward + r'''
 };
 int main(){
+  auto& compiler_catalogue=program_stream::catalogue();
+SETUP
+  compiler_catalogue.validate();
   Exec e;e.auxiliary[2]=Exec::SplitRows{};e.nodes[3].input.shape={1,256,32,32};
   e.prerequisite_streams();
   assert(e.pstream.size()==2 && e.pidx==std::vector<int>({0,0,-1,1,-1}));
@@ -114,6 +127,29 @@ int main(){
     else assert(s.srcs.size()==size_t(k1?2:3) && s.srcs[0]==std::make_pair(chunks,4*c));
     Exec no_phase;no_phase.s2[0]=false;no_phase.declare_conv_geometry_streams(0);assert(no_phase.geometry_streams[0].empty());
   }
+  for(int64_t input:{64,128})for(int64_t output:{64,128,256})for(bool bias:{false,true}) {
+    Exec q;q.tc[0]=true;q.s2[0]=false;q.cin[0]=input;q.cout[0]=output;q.bias[0]=bias;
+    q.declare_conv_geometry_streams(0);
+    assert(q.tap_recipes[0] && q.geometry_streams[0].size()==1 && !q.tcr[0].x && q.stream.empty());
+    assert(q.tap_recipes[0]->needs.capabilities==std::set<std::string>({"window/engine/conv","window/fragment/prologue"}));
+    const auto merge=q.geometry_streams[0][0].descriptor;
+    assert(merge.merge==16 && merge.groups==2 && merge.wp==18 && merge.chunks==Grid::bw(output)/64);
+    q.tcr[0].x=Exec::Source{{7},input};
+    q.cin[0]=512;q.cout[0]=512;q.g.wp=38;q.gup.wp=10;
+    q.streams_tconv(0);
+    assert(q.tcr[0].s0==0 && q.stream.size()==5*size_t(Grid::blocks(output)));
+    for(size_t block=0;block<size_t(Grid::blocks(output));++block) {
+      for(size_t phase=0;phase<4;++phase) {
+        const auto& descriptor=q.stream[5*block+phase].descriptor;
+        assert(descriptor.wp==18 && descriptor.groups==(output==64?4:2) && descriptor.narrow==(output==64));
+        assert(descriptor.chunks==input/64+int(bias) && descriptor.prologue==16 && descriptor.kernel==(bias?4:0));
+        assert(descriptor.classes==std::vector<int64_t>({int(bias),0,0,0,input/64}));
+        if(bias)assert((descriptor.srcs==std::vector<std::pair<int64_t,int64_t>>{{1,64},{input/64,input}}));
+        else assert(descriptor.in_cin==input && descriptor.srcs.empty());
+      }
+      assert(q.stream[5*block+4].key==merge.key());
+    }
+  }
   for(int64_t c:{64,128,256})for(const auto mode:{std::pair<int,int>{2,2},{3,2},{3,1}}){
     Exec q;q.cin[0]=c;q.mx[0]=true;q.psh[0]={mode.first,mode.second};q.declare_max_geometry_streams(0);
     const auto& s=q.geometry_streams[0].at(0).descriptor;
@@ -136,7 +172,7 @@ int main(){
   e.S[1].handler=&missing;bool rejected=false;
   try{e.declare_coefficient_layouts();}catch(const std::runtime_error&){rejected=true;}assert(rejected);
 }
-'''
+'''.replace('SETUP', catalogue_setup(catalogue(), 'compiler_catalogue'))
         with tempfile.TemporaryDirectory() as folder:
             cpp, binary = Path(folder) / "geometry_streams.cpp", Path(folder) / "geometry_streams"
             cpp.write_text(source)

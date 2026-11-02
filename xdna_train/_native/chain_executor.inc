@@ -1170,6 +1170,11 @@ struct Exec : ExecBase {
     LayoutContract contract = LayoutContract::Internal;
     std::array<std::optional<row_declarations::Output>, 2> publications{};
   };
+  struct TapRecipe {
+    window_stream::TapRows recipe;
+    program_partition::Requirement needs;
+    int64_t blocks;
+  };
   struct CoefficientWindow {
     coefficient_layout::Plan layout;
     WindowStream descriptor;
@@ -1270,6 +1275,7 @@ struct Exec : ExecBase {
   std::vector<std::array<Src, 2>> src = per_stage<std::array<Src, 2>>();
   std::vector<std::optional<NormalRecipe>> normal_recipes = per_stage<std::optional<NormalRecipe>>();
   std::vector<std::optional<NormalWindow>> normal_windows = per_stage<std::optional<NormalWindow>>();
+  std::vector<std::optional<TapRecipe>> tap_recipes = per_stage<std::optional<TapRecipe>>();
   std::vector<TConvRuns> tcr = per_stage<TConvRuns>();
   std::vector<int> split_of = per_stage<int>(-1);
   std::vector<std::optional<OutsideSource>> split_src = per_stage<std::optional<OutsideSource>>();
@@ -1647,24 +1653,32 @@ struct Exec : ExecBase {
   // Per stage variant: its streams, host objects and results (the phase
   // methods below dispatch on the variant).
   void streams_tconv(size_t k) {
-    const bool nr = Grid::narrow(cout[k]);
-    const int64_t nb = bias[k] ? 1 : 0, n = cin[k] / 64;
-    auto s = gup.conv(cout[k]);
-    s.chunks = n + nb;
-    if (bias[k]) s.srcs = {{1, 64}, {n, tcr[k].x->rs}};
-    else s.in_cin = tcr[k].x->rs;
-    s.classes = {nb, 0, 0, 0, n};
-    s.prologue = 16;
-    s.narrow = nr;
-    s.kernel = bias[k] ? 4 : 0;
+    const auto& plan = tap_recipes.at(k).value();
+    const auto& input = *tcr[k].x;
+    window_stream::InputLayouts layouts{};
+    layouts[0] = {input.rs, input.at.size()};
+    const auto descriptor = window_stream::describe(plan.recipe, layouts);
     tcr[k].s0 = stream.size();
-    for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
-      for (int ph = 0; ph < 4; ++ph) add_stream(stream, s);
-      add_stream(stream, g.merge(Grid::bw(cout[k]) / 64));
+    for (int64_t output = 0; output < plan.blocks; ++output) {
+      for (int phase = 0; phase < 4; ++phase) add_stream(stream, descriptor);
+      stream.push_back(geometry_streams[k].at(0));
     }
   }
 
   void declare_conv_geometry_streams(size_t k) {
+    if (tc[k]) {
+      program_stream::WindowSelectors fields{};
+      fields[program_stream::selector_index("prologue")] = 16;
+      std::vector<window_stream::TapSource> sources;
+      if (bias[k]) sources.push_back(window_stream::FixedRows{1, 64, 0});
+      sources.push_back(window_stream::InputRows{0, cin[k] / 64, 4});
+      window_stream::TapRows recipe{{gup.conv_groups(cout[k]), gup.wp, Grid::narrow(cout[k]),
+                                    program_stream::window_features(fields)}, std::move(sources), 16, bias[k] ? 4 : 0};
+      auto selected = program_stream::catalogue().select_features("conv3x3w", recipe.matrix.features);
+      tap_recipes[k] = TapRecipe{std::move(recipe), std::move(selected.needs), Grid::blocks(cout[k])};
+      add_stream(geometry_streams[k], g.merge(Grid::bw(cout[k]) / 64));
+      return;
+    }
     if (!s2[k]) return;
     const bool nr = Grid::narrow(cout[k]);
     // The 4 phases of the input as one direct-rows input of 4 cin channels,

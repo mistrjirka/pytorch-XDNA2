@@ -2054,6 +2054,25 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Ordered tap-source recipes
+
+The pure matrix-row core now accepts ordered input-row and fixed-row sources.
+Each source carries its chunk count and tap class. One record list derives both
+the source descriptors and class totals, preserving class order and rejecting
+missing, incomplete or reordered inputs. Ordinary forward convolutions reuse
+this recipe, including blocked inputs, bias and pointwise taps.
+
+Transposed forward stages declare their matrix recipe, output-block count and
+merge descriptor before input buffers exist. Late lowering only binds the real
+source row layout and emits four matrix stages followed by the retained merge
+for each output block. Bias remains the first class-0 source, the input uses
+class 4, and the existing prologue/kernel convention remains unchanged.
+
+The old single-block transposed input admission stays in force. Generic tap
+layout description does not silently extend that physical binder. Multi-block
+transposed support remains coverage work. Whole-step selection must still
+consume the complete ordered primitive schedule.
+
 ### Shared matrix-row primitive
 
 Forward convolution and normal backward windows now lower through one pure
