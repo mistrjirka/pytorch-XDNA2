@@ -775,6 +775,7 @@ std::atomic<uint64_t> g_planned_dw_claims{0};
 std::atomic<uint64_t> g_declared_forward_windows{0};
 std::atomic<uint64_t> g_declared_backward_inputs{0};
 std::atomic<uint64_t> g_declared_backward_windows{0};
+std::atomic<uint64_t> g_declared_epilogue_windows{0};
 
 // Recorded nodes that touch one storage, guarded by lazy_graph_mutex().
 // Readers run before the next write to it; writers (pending, in record order)
@@ -10984,7 +10985,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     for (auto& [start, chain] : bchains)
       prepared.emplace(start, prepare_backward_chain(std::move(chain), order, lazy, provenance));
     // Declarations have no device owners. Build the global table only after
-    // every local producer layout exists, before resolving composite outputs.
+    // every local producer layout exists, before planning row handoffs.
     ScopedMappedCpu values_phase("npu_chain.value_metadata");
     row_declarations::Table values;
     for (const auto& [start, execution] : prepared)
@@ -10993,7 +10994,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
         execution->declare_values(values);
       }
     for (const auto& [start, execution] : prepared)
-      if (execution) execution->plan_composite_outputs(values);
+      if (execution) execution->plan_row_handoffs(values);
     size_t consumer = 0;
     for (const auto& [start, execution] : prepared) {
       if (execution) execution->connect_saved_sources(saved_sources, consumer, start);
@@ -12750,6 +12751,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_declared_forward_windows"] = pybind11::int_(g_declared_forward_windows.load());
     out["lazy_graph_declared_backward_inputs"] = pybind11::int_(g_declared_backward_inputs.load());
     out["lazy_graph_declared_backward_windows"] = pybind11::int_(g_declared_backward_windows.load());
+    out["lazy_graph_declared_epilogue_windows"] = pybind11::int_(g_declared_epilogue_windows.load());
     out["lazy_graph_dw_job_origins"] = pybind11::int_(g_planned_dw_job_origins.load());
     out["lazy_graph_planned_dw_claims"] = pybind11::int_(g_planned_dw_claims.load());
     out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());

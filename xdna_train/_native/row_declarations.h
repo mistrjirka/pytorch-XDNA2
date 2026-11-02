@@ -61,4 +61,27 @@ inline std::optional<MergeSource> merge_source(const Declaration& value, window_
   if (!window_inputs::read_offset(value.value.rows, read)) return std::nullopt;
   return MergeSource{stride, blocks > 1 ? read.channels : stride, blocks};
 }
+inline const Declaration* primary_rows(const Table& table, const step_graph::Dataflow& flow, const step_graph::Read& read) {
+  const auto output = flow.output(read);
+  return read.producer && output == std::optional<size_t>(0) ? table.read({*read.producer, *output}, read.view) : nullptr;
+}
+struct EpilogueLayout {
+  int64_t mask_stride, dot_stride;
+  bool matches(int64_t mask, int64_t dot) const { return mask_stride == mask && dot_stride == dot; }
+};
+// These are conditional format declarations. Materialization can change the
+// actual mask layout, so execution must validate before consuming the stream.
+inline std::optional<EpilogueLayout> epilogue_layout(const Declaration& mask, const Declaration* dot,
+                                                    window_inputs::RowRead read) {
+  const auto mask_rows = merge_source(mask, read);
+  if (!mask_rows) return std::nullopt;
+  if (!dot) return EpilogueLayout{mask_rows->row_stride, 0};
+  const auto dot_rows = merge_source(*dot, read);
+  if (!dot_rows) return std::nullopt;
+  const auto& a = mask.value.rows;
+  const auto& b = dot->value.rows;
+  const bool same = mask.value.producer == dot->value.producer &&
+      std::tie(a.base, a.margin, a.row_stride, a.block_stride) == std::tie(b.base, b.margin, b.row_stride, b.block_stride);
+  return EpilogueLayout{mask_rows->row_stride, same ? 0 : dot_rows->row_stride};
+}
 }  // namespace row_declarations

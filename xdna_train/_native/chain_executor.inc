@@ -1011,8 +1011,8 @@ struct ExecBase {
   virtual bool prepare_metadata() = 0;
   virtual bool run() = 0;
   virtual void declare_values(row_declarations::Table& values) const = 0;
-  // Local backward prerequisites already declare their outputs in metadata.
-  virtual void plan_composite_outputs(const row_declarations::Table&) {}
+  // Project handoffs only after every producer has declared its output layout.
+  virtual void plan_row_handoffs(const row_declarations::Table&) {}
   virtual void require_saved_sources(SavedSources&, size_t, size_t) const {}
   void connect_saved_sources(SavedSources& values, size_t consumer, size_t event) {
     saved_sources = &values;
@@ -1432,7 +1432,7 @@ struct Exec : ExecBase {
       if (view && value) values.declare({S[k].node, 0}, {*view, *value});
     }
   }
-  void plan_composite_outputs(const row_declarations::Table& values) override {
+  void plan_row_handoffs(const row_declarations::Table& values) override {
     for (size_t k = 0; k < n_st; ++k) {
       if (!S[k].parts || !S[k].parts->fixed() || k1[k] || s2[k] || tc[k] || g.H % 2 || g.W % 2) continue;
       const auto& inputs = S[k].parts->inputs;
@@ -2898,6 +2898,11 @@ struct Exec : ExecBase {
   std::unordered_map<size_t, LazyResult>& lazy;
   const std::vector<BackwardStage>& S = c.stages;
   std::vector<const Handler*> stage_handlers = per_stage<const Handler*>(nullptr);
+  struct EpilogueWindow {
+    row_declarations::EpilogueLayout layout;
+    StreamList::value_type descriptor;
+  };
+  std::vector<std::optional<EpilogueWindow>> epilogue_windows = per_stage<std::optional<EpilogueWindow>>();
 
   // C > 128: per 128-channel block (Grid::blocks).  A dX stage runs one
   // stream per output block (all dY chunks, that block's identity chunks,
@@ -3058,6 +3063,29 @@ struct Exec : ExecBase {
     declare_internal_window_inputs();
     declare_internal_window_streams();
     return true;
+  }
+
+  const row_declarations::Declaration* declared_rows(const row_declarations::Table& values, gradient_source::Read input) const {
+    if (input.reader < 0 || input.operand < 0) return nullptr;
+    const auto* read = provenance->read(size_t(input.reader), size_t(input.operand));
+    return read ? row_declarations::primary_rows(values, *provenance, *read) : nullptr;
+  }
+  void plan_row_handoffs(const row_declarations::Table& values) override {
+    for (size_t k = 0; k < n_st; ++k) {
+      if (!stage_handlers[k]->epilogue || !internal_inputs_declared[k] || !S[k].mask) continue;
+      const auto* mask = declared_rows(values, S[k].mask->read());
+      if (!mask) continue;
+      const row_declarations::Declaration* dot = nullptr;
+      if (S[k].consumer >= 0) {
+        dot = declared_rows(values, {int(S.at(size_t(S[k].consumer)).node), 1});
+        if (!dot) continue;
+      }
+      const auto layout = row_declarations::epilogue_layout(*mask, dot, {g.wp, g.m_total, cw[k], g.read_rows, 0});
+      if (!layout) continue;
+      StreamList descriptors;
+      add_stream(descriptors, describe_window(k, layout->mask_stride, layout->dot_stride));
+      epilogue_windows[k] = EpilogueWindow{*layout, std::move(descriptors.at(0))};
+    }
   }
 
   void declare_values(row_declarations::Table& values) const override {
@@ -4155,9 +4183,15 @@ struct Exec : ExecBase {
         g_declared_backward_windows.fetch_add(1, std::memory_order_relaxed);
       } else {
         const bool epilogue = stage_handlers[k]->epilogue;
-        const auto descriptor = describe_window(k, epilogue ? mrows[k][size_t(ob)].rs : 0,
-                                                epilogue && dot[k] ? drows[k][size_t(ob)].rs : 0);
-        add_stream(stream, descriptor);
+        const int64_t mask_stride = epilogue ? mrows[k][size_t(ob)].rs : 0;
+        const int64_t dot_stride = epilogue && dot[k] ? drows[k][size_t(ob)].rs : 0;
+        if (const auto& planned = epilogue_windows[k]; planned && planned->layout.matches(mask_stride, dot_stride)) {
+          stream.push_back(planned->descriptor);
+          g_declared_epilogue_windows.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          // Host materialization/other formats retain the same late constructor.
+          add_stream(stream, describe_window(k, mask_stride, dot_stride));
+        }
       }
     }
   }

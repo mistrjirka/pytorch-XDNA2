@@ -81,6 +81,7 @@ for name in names:
         assert after["lazy_graph_declared_forward_windows"] > before["lazy_graph_declared_forward_windows"], "early internal-row streams were not consumed"
         assert after["lazy_graph_declared_backward_inputs"] > before["lazy_graph_declared_backward_inputs"], "early backward input declarations were not consumed"
         assert after["lazy_graph_declared_backward_windows"] > before["lazy_graph_declared_backward_windows"], "early backward window streams were not consumed"
+        assert after["lazy_graph_declared_epilogue_windows"] > before["lazy_graph_declared_epilogue_windows"], "declared epilogue layouts were not consumed"
         assert optimizer_executions > 0, "optimizer did not use its planned node handler"
         assert origins > 0, "actual dW jobs did not retain planned producer identities"
         assert claims > 0, "optimizer did not claim declared dW producers"

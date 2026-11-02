@@ -90,6 +90,22 @@ struct Dataflow {
     return result;
   }
 
+  std::optional<size_t> output(const Read& read) const {
+    if (!read.producer) return std::nullopt;
+    size_t candidates = 0;
+    std::optional<size_t> result;
+    for (const auto& write : writes.at(*read.producer)) {
+      if (write.view.sid != read.view.sid) continue;
+      std::optional<size_t> output;
+      if (const auto* fresh = std::get_if<Output>(&write.origin)) output = fresh->index;
+      else if (const auto* alias = std::get_if<AliasedOutput>(&write.origin)) output = alias->index;
+      if (!output) continue;
+      ++candidates;
+      result = output;
+    }
+    return candidates == 1 ? result : std::nullopt;
+  }
+
   const Read* read(size_t node, size_t argument, const std::vector<size_t>& elements = {}) const {
     if (node >= reads.size()) return nullptr;
     for (const auto& value : reads[node])

@@ -1998,6 +1998,28 @@ actual-method tests cover bias/1x1/narrow/multi-block/pool-width descriptions,
 allocation-free declaration, unknown-source deferral and late layout mismatch
 rejection. Full fingerprints guard exact stream order, keys and bindings.
 
+### Declared epilogue row layouts
+
+The global row-handoff pass can form conditional epilogue descriptors from exact
+mask and dot-product reads. A shared dataflow query requires one declared output
+role. Secondary, ambiguous, mutable-only, absent and view-mismatched outputs do
+not become guessed primary row sources. Composite provenance uses that same
+query. Canonical row extents must cover the consumer before a candidate exists.
+
+An internal-input epilogue records its mask/dot row strides and typed descriptor
+without reading future tensor data. Logical raw-producer/plane identity determines
+the proposed dot phase. Execution validates the actual mask/dot widths for each
+output block. A match consumes the candidate. Changed materialized formats use
+the same late constructor, with unchanged targets and mask semantics.
+
+This is conditional format handoff, not guaranteed future physical layout or
+active whole-step selection. Device-value publication/lifetime authority must
+replace the late materialization guard before selection can rely on it. Mask
+presence still proves nothing about zero border padding.
+`lazy_graph_declared_epilogue_windows` counts validated actual consumption, which
+the existing ResNet gate requires. Pure tests cover writer/output identity,
+canonical extents, dot phase and unknown/mismatched-format deferral.
+
 ### Early complete backward windows
 
 A registered window constructor takes declared row inputs and explicit mask/dot

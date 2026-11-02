@@ -21,21 +21,25 @@ class BackwardWindowStreamsTest(unittest.TestCase):
         widths = section("  static bool narrow(", "  // Groups of a conv stream")
         geometry = section("  WindowStream conv(", "  // The sum stage of two")
         methods = section("  WindowStream describe_window(", "  void lower_window(")
+        handoffs = section("  const row_declarations::Declaration* declared_rows(", "  void declare_values(")
+        handoffs = handoffs.replace(" override {", " {")
         source = r'''
 #include "backward_stage.h"
 #include "window_inputs.h"
+#include "row_declarations.h"
 #include <algorithm>
 #include <cassert>
 #include <string>
 #define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("undeclared mask");}while(false)
 ''' + descriptor + r'''
 struct Grid {
-  int64_t groups=2,wp=18;
+  int64_t groups=2,wp=18,m_total=324,read_rows=512;
 ''' + widths + r'''
   int64_t conv_groups(int64_t c)const{return narrow(c)?4:groups;}
 ''' + geometry + r'''
 };
 struct Entry {std::string key,arguments;WindowStream descriptor;};
+using StreamList=std::vector<Entry>;
 void add_stream(std::vector<Entry>& entries,const WindowStream& s){entries.push_back({s.key(),s.args(),s});}
 struct Exec;
 struct Handler {bool epilogue=false;WindowStream(Exec::*describe_window)(size_t,int64_t,int64_t)=nullptr;};
@@ -47,7 +51,10 @@ struct Exec {
   std::vector<bool> internal_inputs_declared{true};
   std::vector<window_inputs::Inputs> inputs{1};
   std::vector<std::vector<Entry>> geometry_streams{1};
-''' + methods + r'''
+  struct EpilogueWindow {row_declarations::EpilogueLayout layout;Entry descriptor;};
+  std::vector<std::optional<EpilogueWindow>> epilogue_windows{1};
+  std::shared_ptr<const step_graph::Dataflow> provenance;
+''' + methods + handoffs + r'''
 };
 int main(){
   Handler window{false,&Exec::describe_window},epilogue{true,&Exec::describe_window},other;
@@ -79,6 +86,24 @@ int main(){
   const auto& split=transposed.geometry_streams[0].at(0).descriptor;
   assert(split.chunks==8 && split.in_cin==512 && split.prologue==30 && split.kernel==4);
   assert(split.classes==std::vector<int64_t>({0,2,2,2,2}));
+  // The actual handoff consumes only declared views/writers, with no tensors or BOs.
+  Exec e;e.stage_handlers[0]=&epilogue;
+  e.inputs[0]={{StageRows{0,0,true},2,128,Weights::Identity,false}};
+  e.S[0].mask=backward_mask::Plan{{1,1},backward_mask::Linear{}};
+  step_graph::Tensor view;view.sid=7;view.dtype="BFloat16";view.xdna=true;
+  view.sizes={1,128,16,16};view.strides={32768,256,16,1};
+  step_graph::Dataflow flow;flow.writes.resize(2);flow.reads.resize(2);
+  flow.writes[0].push_back({view,step_graph::Output{0}});flow.reads[1].push_back({view,{1,{}},0});
+  e.provenance=std::make_shared<const step_graph::Dataflow>(flow);
+  const auto rows=window_inputs::output_rows(18,324,128,51200,204800);assert(rows);
+  row_declarations::Table table;table.declare({0,0},{view,{0,*rows,1,forward_row_values::Identity{}}});
+  e.plan_row_handoffs(table);assert(e.epilogue_windows[0] && e.epilogue_windows[0]->layout.matches(128,0));
+  assert(e.epilogue_windows[0]->descriptor.key==e.describe_window(0,128,0).key());
+  assert(!e.epilogue_windows[0]->layout.matches(64,0)); // A changed actual format takes the late constructor.
+  e.S[0].consumer=0;e.S[0].node=1;e.epilogue_windows[0].reset();
+  e.plan_row_handoffs(table);assert(e.epilogue_windows[0] && e.epilogue_windows[0]->layout.matches(128,0));
+  flow.reads[1][0].producer.reset();e.provenance=std::make_shared<const step_graph::Dataflow>(flow);
+  e.epilogue_windows[0].reset();e.plan_row_handoffs(table);assert(!e.epilogue_windows[0]);
 }
 '''
         with tempfile.TemporaryDirectory() as folder:

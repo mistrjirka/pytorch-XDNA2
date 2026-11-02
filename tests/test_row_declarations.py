@@ -68,6 +68,35 @@ int main() {
   assert(wide_plane && wide_plane->output_width == 128 && wide_plane->blocks == 1);
   pool.value.rows.row_stride = 256;
   assert(!merge_source(pool, {18,324,64,324,0}));
+  // Read identity includes the unique writer output role, never same shape alone.
+  Table masks;Declaration mask{view,{17,*rows,2,forward_row_values::Identity{}}};
+  masks.declare({0,0},mask);
+  step_graph::Dataflow flow;flow.writes.resize(2);
+  flow.writes[0].push_back({view,step_graph::Output{0}});
+  step_graph::Read read{view,{1,{}},0};
+  assert(flow.output(read)==0 && primary_rows(masks,flow,read));
+  auto layout=epilogue_layout(mask,nullptr,{18,324,256,324,0});
+  assert(layout && layout->matches(128,0) && !layout->matches(64,0) && !layout->matches(128,128));
+  auto dot=mask;
+  assert(epilogue_layout(mask,&dot,{18,324,256,324,0})->matches(128,0));
+  dot.value.producer=99;
+  assert(epilogue_layout(mask,&dot,{18,324,256,324,0})->matches(128,128));
+  dot=mask;dot.value.rows.base+=128;
+  assert(epilogue_layout(mask,&dot,{18,324,256,324,0})->matches(128,128));
+  dot=mask;dot.value.rows.bytes=1;
+  assert(!epilogue_layout(mask,&dot,{18,324,256,324,0}));
+  dot=mask;dot.value.rows.row_stride=256;
+  assert(!epilogue_layout(dot,nullptr,{18,324,256,324,0}));
+  auto changed=read;changed.view.offset=1;assert(!primary_rows(masks,flow,changed));
+  changed=read;changed.producer.reset();assert(!flow.output(changed) && !primary_rows(masks,flow,changed));
+  flow.writes[0][0].origin=step_graph::Output{1};
+  assert(flow.output(read)==1 && !primary_rows(masks,flow,read));
+  flow.writes[0].push_back({view,step_graph::Output{0}});
+  assert(!flow.output(read) && !primary_rows(masks,flow,read));
+  flow.writes[0]={{view,step_graph::Argument{0,{}}}};
+  assert(!flow.output(read) && !primary_rows(masks,flow,read));
+  flow.writes[0].push_back({view,step_graph::AliasedOutput{0,{0,{}}}});
+  assert(flow.output(read)==0 && primary_rows(masks,flow,read));
 }
 '''
         with tempfile.TemporaryDirectory() as folder:
