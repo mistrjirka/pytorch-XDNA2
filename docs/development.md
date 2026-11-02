@@ -2054,6 +2054,25 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Job-free dW stream recipes
+
+`dw_stream.h` owns the pure dW pass codec. Numeric geometry is separate from
+explicit packed/direct input-row choices. Kernel requirements use geometry
+alone, without a tensor, runtime, deferred job or initialized optimizer state.
+The existing runtime binds rows at its original preparation point and delegates
+pass construction to this core.
+
+Input-major/output-minor pass order, stride-two phase grouping and optional
+row-stride arguments are unchanged. One state-drain encoder supplies both
+readiness checks and actual emission. Its distinct `StatePass` cannot be fed
+back as a base pass by mistake. The drain still targets G inside the existing
+interleaved S buffer, not an independent G input.
+
+A standalone actual-adapter test checks packed/direct and partial/multiple
+passes against the compiler's real key function, including state drains.
+This extraction does not yet connect declared whole-step dW geometry to the
+program chooser, move source transforms or remove host gradient remaps.
+
 ### Shared composite matrix lowering
 
 Composite forward inputs now pass their actual ordered row operands to the

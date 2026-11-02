@@ -63,6 +63,7 @@
 #include "execution_pipeline.h"
 #include "conv_input_geometry.h"
 #include "dw_operand_geometry.h"
+#include "dw_stream.h"
 #include "forward_row_values.h"
 #include "coefficient_layout.h"
 #include "gradient_sources.h"
@@ -4480,7 +4481,7 @@ struct Conv3x3wDwPlan {
   bool stride2 = false;
   int64_t real_cin = 0;
   std::string buf_key;
-  std::vector<std::pair<std::string, std::string>> passes;  // key, build args
+  std::vector<dw_stream::Pass> passes;  // key, build args
 };
 
 // conv3x3w_dw.S2_COLS: dW column -> (phase, kernel row on the half grid).
@@ -4557,7 +4558,7 @@ struct XdnaConv3x3wDwRuntime {
   static constexpr int64_t kGroupRows = 2182;
   // Beyond 15 chunks a packed operand's fill takes one group per task
   // (conv3x3w_dw.py per_task: the shim stride limit).
-  static constexpr int64_t kMaxChunks = 32;
+  static constexpr int64_t kMaxChunks = dw_stream::kMaxChunks;
   static constexpr int64_t kAcc = 3 * 64 * 32;
   static constexpr int64_t kCols = 6, kRows = 4;
 
@@ -4618,12 +4619,11 @@ struct XdnaConv3x3wDwRuntime {
     p.groups = ceil_div(p.batch * p.strips * (p.h + 2) * p.wp, kGroupOutRows);
     p.chunks = ceil_div(p.cin, kKStep);
     p.cochunks = ceil_div(p.cout, kKStep);
-    if (p.chunks > kMaxChunks || p.cochunks > kMaxChunks || p.groups > 1024) {
+    if (p.chunks < 1 || p.cochunks < 1 || p.chunks > kMaxChunks || p.cochunks > kMaxChunks ||
+        p.groups > dw_stream::kMaxGroups) {
       return std::nullopt;
     }
-    const std::string base = "g" + std::to_string(p.groups) + "_w" + std::to_string(p.wp) +
-        "_c" + std::to_string(p.chunks) + "_d" + std::to_string(p.cochunks);
-    p.buf_key = base;
+    p.buf_key = dw_stream::base_key({p.groups, p.wp, p.chunks, p.cochunks, p.stride2});
     return p;
   }
 
@@ -4648,25 +4648,8 @@ struct XdnaConv3x3wDwRuntime {
   }
 
   static void describe_passes(Conv3x3wDwPlan& p) {
-    const auto& base = p.buf_key;
-    p.passes.clear();
-    const std::string direct_key = (p.x_rs ? "_xr" + std::to_string(p.x_rs) : "") +
-        (p.d_rs ? "_dr" + std::to_string(p.d_rs) : "");
-    const std::string direct_args = (p.x_rs ? " --x-rs " + std::to_string(p.x_rs) : "") +
-        (p.d_rs ? " --d-rs " + std::to_string(p.d_rs) : "");
-    // A stride-2 pass covers one real chunk (all phases), else two chunks.
-    const int64_t ci_passes = p.stride2 ? p.chunks / 4 : ceil_div(p.chunks, 2);
-    for (int64_t ci = 0; ci < ci_passes; ++ci) {
-      for (int64_t co = 0; co < ceil_div(p.cochunks, 2); ++co) {
-        p.passes.emplace_back(
-            base + "_p" + std::to_string(ci) + "_q" + std::to_string(co) + direct_key +
-                (p.stride2 ? "_s" : ""),
-            "--groups " + std::to_string(p.groups) + " --wp " + std::to_string(p.wp) +
-                " --chunks " + std::to_string(p.chunks) + " --cochunks " +
-                std::to_string(p.cochunks) + " --ci-pass " + std::to_string(ci) +
-                " --co-pass " + std::to_string(co) + direct_args + (p.stride2 ? " --s2 1" : ""));
-      }
-    }
+    const dw_stream::Recipe recipe{p.groups, p.wp, p.chunks, p.cochunks, p.stride2};
+    p.passes = dw_stream::describe(recipe, {dw_stream::input_rows(p.x_rs), dw_stream::input_rows(p.d_rs)});
   }
 
   std::optional<Conv3x3wDwPlan> plan(
@@ -4806,7 +4789,10 @@ struct XdnaConv3x3wDwRuntime {
   bool state_ready(const Conv3x3wDwPlan& p) {
     // Stride 2 (_s_g): whole 128-channel blocks of real input chunks.
     bool ok = p.chunks % (p.stride2 ? 8 : 2) == 0 && p.cochunks % 2 == 0;
-    for (const auto& [key, args] : p.passes) ok = ok && builder.ready(key + "_g", args + " --g-state 1");
+    for (const auto& pass : p.passes) {
+      const auto state = dw_stream::state_pass(pass);
+      ok = ok && builder.ready(state.key, state.args);
+    }
     return ok;
   }
   // The dW passes into s's G, appended to `joined` with their buffer patches
@@ -4852,10 +4838,11 @@ struct XdnaConv3x3wDwRuntime {
     ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
     for (const auto& pass : p.passes) {
-      const auto key = pass.first + "_g", name = program_stream::catalogue().submission_key("conv3x3w_dw", key);
+      const auto state = dw_stream::state_pass(pass);
+      const auto name = program_stream::catalogue().submission_key("conv3x3w_dw", state.key);
       std::lock_guard<std::mutex> program_lock(prog.mutex);
-      if (!prog.words.count(name)) prog.words.emplace(name, words_of(key));
-      stream.push_back({"conv3x3w_dw", name, pass.second + " --g-state 1", {}});
+      if (!prog.words.count(name)) prog.words.emplace(name, words_of(state.key));
+      stream.push_back({"conv3x3w_dw", name, state.args, {}});
       targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}});
     }
   }
