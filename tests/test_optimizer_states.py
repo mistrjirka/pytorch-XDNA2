@@ -25,10 +25,29 @@ class OptimizerStatesTest(unittest.TestCase):
 #include <atomic>
 #include <cassert>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("state binding failed");}while(false)
-namespace c10 {struct StorageImpl {};}
+namespace c10 {
+struct StorageImpl {};
+template<class T> using intrusive_ptr=std::shared_ptr<T>;
+template<class T> using weak_intrusive_ptr=std::weak_ptr<T>;
+struct IntArrayRef {
+  const int64_t* data;size_t count;
+  template<class T> explicit IntArrayRef(const T& values):data(values.data()),count(values.size()){}
+  bool operator==(const IntArrayRef& b) const{return count==b.count && std::equal(data,data+count,b.data);}
+};
+const char* toString(int){return "BFloat16";}
+}
+constexpr int kXdnaType=1;
+struct XdnaAllocation {
+  std::atomic<uint64_t> write_epoch{0};std::mutex virtual_mutex;
+  std::shared_ptr<const parameter_layout::AllocationIdentity> packing_identity;
+};
+std::unordered_map<c10::StorageImpl*,XdnaAllocation*> allocations;
+XdnaAllocation* xdna_allocation_of(c10::StorageImpl* storage){auto it=allocations.find(storage);return it==allocations.end()?nullptr:it->second;}
+
 namespace at {
 struct Storage {
   c10::StorageImpl* identity;
@@ -39,17 +58,25 @@ struct Storage {
 };
 struct Tensor {
   Storage value;
-  std::array<int64_t,4> sizes{128,128,3,3};
+  std::array<int64_t,4> dimensions{128,128,3,3},steps{1152,9,3,1};
+  int64_t offset=0;
+  bool defined() const{return bool(value.owner);}
+  struct Device {int type() const{return kXdnaType;}};
+  Device device() const{return {};}
+  int scalar_type() const{return 1;}
+  int64_t storage_offset() const{return offset;}
+  c10::IntArrayRef sizes() const{return c10::IntArrayRef(dimensions);}
+  c10::IntArrayRef strides() const{return c10::IntArrayRef(steps);}
   explicit Tensor(std::shared_ptr<c10::StorageImpl> p=std::make_shared<c10::StorageImpl>()):value(std::move(p)){}
   const Storage& storage() const{return value;}
   int dim() const{return 4;}
-  int64_t size(size_t d) const{return sizes[d];}
+  int64_t size(size_t d) const{return dimensions[d];}
 };
 }
 using namespace adam_layout;
 struct Conv3x3wPacked {int tag=0;};
 struct Param {
-  std::weak_ptr<c10::StorageImpl> owner,m_owner,v_owner;
+  std::weak_ptr<c10::StorageImpl> m_owner,v_owner;
   std::array<const c10::StorageImpl*,2> moment_storages{};
   int64_t cin=0,cout=0,chunks=0,f_s2=0,d_slot=kSlot,d_s2=0;
   uint64_t f_epoch=0;
@@ -137,7 +164,43 @@ int main(){
   failed=false;
   try{activate_param(new_p,a);}catch(const std::runtime_error&){failed=true;}
   assert(failed && find_param(new_p)==&y);
-  auto view=p;view.sizes[1]=256;assert(!find_param(view));
+  auto view=p;view.dimensions[1]=256;assert(!find_param(view));
+  // Boundary declarations exist WITHOUT optimizer state, and do not retain the parameter.
+  auto boundary_slot=std::make_unique<c10::StorageImpl>();
+  at::Tensor boundary_p(std::shared_ptr<c10::StorageImpl>(boundary_slot.get(),[](auto*){}));
+  XdnaAllocation memory;allocations[boundary_p.value.identity]=&memory;
+  step_graph::Value value;value.kind=step_graph::Value::Tensor_;
+  value.t.sid=100;value.t.sizes={128,128,3,3};value.t.strides={1152,9,3,1};value.t.dtype="BFloat16";
+  step_graph::Graph graph(1);graph[0].args={{},value};const auto flow=step_graph::trace(graph);
+  const auto forward=parameter_layout::forward(flow,{0,1},true,true,false);
+  count=allocated.size();request_layout(boundary_p,forward);
+  assert(!find_param(boundary_p) && allocated.size()==count && parameter_states(boundary_p).states.empty());
+  auto other_scope=value.t;other_scope.sid=999;other_scope.pending=true;
+  auto demand=boundary_layout(boundary_p,other_scope);assert(demand && demand->forward->stride2==3);
+  request_layout(boundary_p,parameter_layout::dense_dx(flow,{0,1},false));
+  demand=boundary_layout(boundary_p,other_scope);assert(demand && demand->forward && demand->dx->slot==9);
+  ++memory.write_epoch;assert(!boundary_layout(boundary_p,other_scope));
+  request_layout(boundary_p,parameter_layout::dense_dx(flow,{0,1},true));
+  demand=boundary_layout(boundary_p,other_scope);assert(demand && !demand->forward && demand->dx->slot==10);
+  boundary_p.offset=1;assert(!boundary_layout(boundary_p,other_scope));boundary_p.offset=0;
+  auto wrong=value.t;wrong.strides[0]++;assert(!boundary_layout(boundary_p,wrong));
+  // An allocation can change while the storage owner, epoch and view stay equal.
+  request_layout(boundary_p,forward);assert(boundary_layout(boundary_p,other_scope)->forward);
+  XdnaAllocation next_memory;next_memory.write_epoch=memory.write_epoch.load();
+  allocations[boundary_p.value.identity]=&next_memory;assert(!boundary_layout(boundary_p,other_scope));
+  request_layout(boundary_p,parameter_layout::dense_dx(flow,{0,1},false));
+  demand=boundary_layout(boundary_p,other_scope);assert(demand && !demand->forward && demand->dx->slot==9);
+  // Even reuse of the allocation object's address gets a different generation.
+  next_memory.packing_identity.reset();assert(!boundary_layout(boundary_p,other_scope));
+  request_layout(boundary_p,forward);assert(boundary_layout(boundary_p,other_scope)->forward->stride2==3);
+  const auto key=boundary_p.value.identity;std::weak_ptr<c10::StorageImpl> old_owner=boundary_p.value.owner;
+  boundary_p.value.owner.reset();assert(old_owner.expired());
+  // Same address with a new ownership generation cannot inherit the boundary.
+  auto replacement=std::shared_ptr<c10::StorageImpl>(key,[](auto*){});at::Tensor reused(replacement);
+  assert(!boundary_layout(reused,other_scope));
+  assert(!parameter_states(reused).packing && !find_param(reused));
+  request_layout(reused,forward);assert(boundary_layout(reused,other_scope));
+  allocations.erase(key);assert(!boundary_layout(reused,other_scope));
   params().clear();
   for(const auto& buffer:allocated)assert(buffer.expired());
 }

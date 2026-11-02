@@ -88,6 +88,7 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
     first_state_requests = xdna_train.allocator_stats()["lazy_graph_optimizer_state_requests"]
     first_executions = xdna_train.allocator_stats()["lazy_graph_optimizer_executions"]
     first_packing_requests = xdna_train.allocator_stats()["lazy_graph_optimizer_packing_requests"]
+    first_boundary_requests = xdna_train.allocator_stats()["lazy_graph_optimizer_boundary_packing_requests"]
     first_two_d_reads = 0
     if clip or fresh_layout:
         # Prior cases warm the schema, not this new parameter's state. Seed a
@@ -104,7 +105,7 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
         loss.backward()
         if clip:
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1e-4)
-        if fresh_layout and step == 0:
+        if (clip or fresh_layout) and step == 0:
             device._C.record_program_streams(True)
         opt.step()
         loss.item()
@@ -113,13 +114,17 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
             if fresh_layout:
                 check(f"{opt_name}: second backward reads the initial D packs", first_two_d_reads == 3,
                       f"{first_two_d_reads} B buffers")
-        if fresh_layout and step == 0:
+        if (clip or fresh_layout) and step == 0:
             streams = device._C.record_program_streams(False)
             packings = xdna_train.allocator_stats()["lazy_graph_optimizer_packing_requests"] - first_packing_requests
             check(f"{opt_name}: first update consumes all consumer packing demands", packings == 4, f"{packings} requests")
             check(f"{opt_name}: first update writes requested D slot 9", any(
                 stream["family"] == "adam" and "_s9" in stream["key"]
                 for submission in streams for stream in submission["streams"]))
+        if clip and step == 0:
+            boundaries = xdna_train.allocator_stats()["lazy_graph_optimizer_boundary_packing_requests"] - first_boundary_requests
+            check(f"{opt_name}: first update consumes demands across the clipping flush", boundaries == 4,
+                  f"{boundaries} boundary requests")
         if (clip or fresh_layout) and step == 0:
             requests = xdna_train.allocator_stats()["lazy_graph_optimizer_state_requests"] - first_state_requests
             check(f"{opt_name}: fresh state consumes planned initialization", requests == 4, f"{requests} requests")

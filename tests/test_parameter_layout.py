@@ -42,7 +42,7 @@ const at::Tensor* tensor_arg(const Node& n,size_t arg){return arg<n.inputs.size(
 }
 int applied=0;
 namespace adam_engine {
-void request_layout(const at::Tensor&,const parameter_layout::Packing&){++applied;}
+void request_layout(const at::Tensor&,const parameter_layout::Request&){++applied;}
 }
 struct Base {
   std::shared_ptr<const step_graph::Dataflow> provenance;
@@ -101,6 +101,16 @@ int main(){
   demands.record(parameter_layout::forward(*provenance,{0,1},true,true,true));
   assert(demands.find(before.value)->forward->stride2==7 && demands.find(before.value)->dx->slot==9);
   demands.record(after);assert(demands.find(after.value) && demands.find(before.value)->forward->stride2==7);
+  std::optional<Boundary> boundary;record_boundary(boundary,0,before.value.view,before.packing);
+  auto other_flush=before.value.view;other_flush.sid=999;other_flush.pending=true;
+  assert(boundary_demand(boundary,0,other_flush) && boundary->view.sid==-1 && !boundary->view.pending);
+  assert(!boundary_demand(boundary,1,other_flush));other_flush.offset++;
+  assert(!boundary_demand(boundary,0,other_flush));
+  record_boundary(boundary,0,before.value.view,Dx{9,0});
+  assert(boundary->demand.forward && boundary->demand.dx->slot==9);
+  record_boundary(boundary,1,before.value.view,Dx{10,3});
+  assert(!boundary->demand.forward && boundary->demand.dx->stride2==3);
+
 
   ForwardExec forward;forward.provenance=provenance;
   auto n=std::make_shared<Node>();n->inputs.resize(3);n->inputs[1].identity=11;n->inputs[2].identity=12;

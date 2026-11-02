@@ -1000,7 +1000,7 @@ struct ExecBase {
     TORCH_CHECK(declared && declared->is_same(weight), "parameter packing does not match its declared weight read");
     TORCH_CHECK(packing, "parameter packing has no invocation demand scope");
     packing->record(request);
-    adam_engine::request_layout(weight, request.packing);
+    adam_engine::request_layout(weight, request);
   }
   void bind_parameter_versions() {
     for (auto& requests : parameter_layouts)

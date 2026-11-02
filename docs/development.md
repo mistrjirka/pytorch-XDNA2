@@ -1667,6 +1667,39 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Packing demands across host flushes
+
+The existing weak parameter entry can now hold metadata before any optimizer
+state exists. It retains one packing boundary descriptor: full tensor view,
+content epoch and both direction demands. Recording uses raw allocation lookup
+at the old consumer-use point. It never resolves a graph, runs a pending value,
+reads tensor bytes or allocates NPU state. Dead entries are collected when new
+entries/state are created, and a metadata-only entry never makes a weight
+eligible for state dW or packed-weight reads.
+
+Storage identity and epoch alone are insufficient: replacing an allocation can
+restart its epoch while the StorageImpl stays alive. Each actual allocation
+therefore gets a lazy empty identity token under its existing metadata mutex.
+The parameter entry holds only a weak token, not the allocation or its BO.
+Lookup checks storage ownership, token generation, view and epoch, then rechecks
+the epoch after copying the scalar demands. A new allocation cannot inherit an
+old boundary even at the same address. View changes or writes reset the demands.
+Graph-local IDs do not cross flushes.
+
+At an optimizer event, the latest valid boundary supplies both directions;
+the current exact-value scope remains the fallback when no boundary matches.
+Clipping can now flush backward before optimizer initialization without losing
+its demands. The existing fresh clipped case requires four actual boundary
+consumptions, four total demands, first-update slot-9 streams and CPU P/M/V
+agreement. Pure actual-method tests also cover metadata-only state absence,
+changed/missing allocations, ownership generations, epoch zero and view changes.
+
+Only one current boundary view is retained. Simultaneous view/format demands
+still need planned output variants or layout movers, not indefinite metadata
+retention. Pointer/epoch checks elsewhere in the old state/packed-value caches
+still need full allocation-version authority. This boundary descriptor is not
+completion of that migration or active whole-step program selection.
+
 ### Consumer demands at optimizer initialization
 
 Each planned flush owns one metadata-only packing demand map. Exact tensor
@@ -1688,9 +1721,10 @@ actual first-update slot-9 streams, CPU parameter/moment agreement and three
 resident D reads on the second backward of a fresh, schema-warmed network.
 
 The scope owns no tensor/buffer and introduces no thread-local scheduling rule.
-It is event-thread metadata, not an independently running scheduler. Requests
-in other host-separated flushes still need an explicit boundary handoff. The
-old context-layout fallback remains for those calls and per-op compatibility.
+It is event-thread metadata, not an independently running scheduler. A validated
+parameter boundary carries demands across host-separated flushes. The old
+context-layout fallback remains when that descriptor is unavailable and for
+per-op compatibility.
 TODO(B4/B5): producer variants or layout movers for incompatible simultaneous
 consumer formats, replacing the preserved last-use-per-direction rule. Future
 consumer admission, device P/G and saved-state handoffs, and active whole-step

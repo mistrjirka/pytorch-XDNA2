@@ -765,7 +765,7 @@ struct XdnaChannelStats {
 struct DeferredNode;
 const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request);
 std::atomic<uint64_t> g_planned_dw_operand_uses{0};
-std::atomic<uint64_t> g_planned_optimizer_state_requests{0}, g_planned_optimizer_packing_requests{0};
+std::atomic<uint64_t> g_planned_optimizer_state_requests{0}, g_planned_optimizer_packing_requests{0}, g_boundary_optimizer_packing_requests{0};
 std::atomic<uint64_t> g_planned_optimizer_executions{0};
 std::optional<uint64_t> planned_deferred_producer(const char* engine);
 std::atomic<uint64_t> g_planned_dw_job_origins{0};
@@ -812,6 +812,9 @@ struct XdnaAllocation {
   // this one.  Any access to this storage materializes those dependents first:
   // a write would change their input.  Both guarded by virtual_mutex.
   std::mutex virtual_mutex;
+  // Lazy metadata token, not a BO owner. Epochs can restart when storage
+  // replaces its allocation, even while the StorageImpl remains alive.
+  std::shared_ptr<const parameter_layout::AllocationIdentity> packing_identity;
   std::shared_ptr<XdnaVirtualValue> virtual_value;
   std::shared_ptr<XdnaChannelStats> channel_stats;
   // A chain pool's indices: its index rows (struct XdnaPoolIndex).
@@ -5104,9 +5107,6 @@ int64_t s2_dx_base(int64_t ncho, int64_t d_s2, int ph) {
 }
 
 struct Param {
-  // The parameter's storage: the maps are keyed by its address, which a new
-  // tensor can reuse once it dies (its state must not be taken over).
-  c10::weak_intrusive_ptr<c10::StorageImpl> owner{c10::intrusive_ptr<c10::StorageImpl>()};
   // Independent optimizers can share a parameter, but not their moments.
   c10::weak_intrusive_ptr<c10::StorageImpl> m_owner{c10::intrusive_ptr<c10::StorageImpl>()};
   c10::weak_intrusive_ptr<c10::StorageImpl> v_owner{c10::intrusive_ptr<c10::StorageImpl>()};
@@ -5158,6 +5158,10 @@ bool claim_state_dw(DwBatch& batch, Param& q) {
 }
 
 struct ParameterStates {
+  // Identity is needed before physical state exists, and rejects address reuse.
+  c10::weak_intrusive_ptr<c10::StorageImpl> owner{c10::intrusive_ptr<c10::StorageImpl>()};
+  std::optional<parameter_layout::Boundary> packing;
+  std::weak_ptr<const parameter_layout::AllocationIdentity> packing_allocation;
   std::vector<std::unique_ptr<Param>> states;  // stable addresses while calls hold their parameter/moments
   Param* active = nullptr;  // the last successful update owns the current F/D/G
 };
@@ -5173,13 +5177,31 @@ void prune_states(ParameterStates& parameter) {
   });
 }
 
+void prune_parameters() {
+  auto& cache = params();
+  for (auto it = cache.begin(); it != cache.end();) {
+    if (it->second.owner.expired()) it = cache.erase(it);
+    else { prune_states(it->second); ++it; }
+  }
+}
+ParameterStates& parameter_states(const at::Tensor& p) {
+  auto& cache = params();
+  const auto* storage = p.storage().unsafeGetStorageImpl();
+  auto it = cache.find(storage);
+  if (it != cache.end() && !it->second.owner.expired()) return it->second;
+  prune_parameters();
+  auto& parameter = cache[storage];
+  parameter.owner = p.storage().getWeakStorageImpl();
+  return parameter;
+}
+
 // Weight readers use the latest completed state, not the next optimizer's
 // uninitialized state. Weak owners also prevent storage-address takeover.
 Param* find_param(const at::Tensor& p) {
   auto& m = params();
   auto it = m.find(p.storage().unsafeGetStorageImpl());
   if (it == m.end()) return nullptr;
-  if (it->second.states.empty() || it->second.states.front()->owner.expired()) {
+  if (it->second.owner.expired()) {
     m.erase(it);
     return nullptr;
   }
@@ -5271,32 +5293,20 @@ Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, c
                 "optimizer initial state request does not match its parameter");
     g_planned_optimizer_state_requests.fetch_add(1, std::memory_order_relaxed);
   }
-  auto& cache = params();
-  const auto* storage = p.storage().unsafeGetStorageImpl();
+  auto& parameter = parameter_states(p);
   const std::array<const c10::StorageImpl*, 2> moments{m.storage().unsafeGetStorageImpl(), v.storage().unsafeGetStorageImpl()};
-  auto it = cache.find(storage);
-  if (it != cache.end() && (it->second.states.empty() || it->second.states.front()->owner.expired())) {
-    cache.erase(it);
-    it = cache.end();
-  }
-  if (it != cache.end()) {
-    prune_states(it->second);
-    for (const auto& state : it->second.states) {
-      if (state->moment_storages == moments && !state->m_owner.expired() && !state->v_owner.expired() &&
-          state->cin == p.size(1) && state->cout == p.size(0)) {
-        follow_parameter_layout(*state, it->second.active);
-        return *state;
-      }
+  prune_states(parameter);
+  for (const auto& state : parameter.states) {
+    if (state->moment_storages == moments && !state->m_owner.expired() && !state->v_owner.expired() &&
+        state->cin == p.size(1) && state->cout == p.size(0)) {
+      follow_parameter_layout(*state, parameter.active);
+      return *state;
     }
   }
-  for (auto old = cache.begin(); old != cache.end();) {
-    if (old->second.states.empty() || old->second.states.front()->owner.expired()) old = cache.erase(old);
-    else { prune_states(old->second); ++old; }
-  }
+  prune_parameters();
   const auto layout = initial ? *initial : initial_state_layout(p.size(1), p.size(0), stride2_tap_counts());
   auto state = std::make_unique<Param>();
   auto& q = *state;
-  q.owner = p.storage().getWeakStorageImpl();
   q.m_owner = m.storage().getWeakStorageImpl();
   q.v_owner = v.storage().getWeakStorageImpl();
   q.moment_storages = moments;
@@ -5305,7 +5315,6 @@ Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, c
   q.chunks = layout.chunks;
   q.s = own_buffer(layout.state_bytes);
   apply_layout(q, layout);
-  auto& parameter = cache[storage];
   follow_parameter_layout(q, parameter.active);
   parameter.states.push_back(std::move(state));
   return q;
@@ -5331,6 +5340,51 @@ void request_layout(const at::Tensor& weight, const parameter_layout::Packing& p
     demand.require(packing);
     apply_layout_demand(*q, demand);
   }
+}
+
+// Consumer boundary metadata never resolves a graph, pending value or BO.
+bool parameter_view_matches(const at::Tensor& tensor, const step_graph::Tensor& view) {
+  return tensor.defined() && tensor.device().type() == kXdnaType && view.xdna &&
+         tensor.sizes() == c10::IntArrayRef(view.sizes) && tensor.strides() == c10::IntArrayRef(view.strides) &&
+         tensor.storage_offset() == view.offset && c10::toString(tensor.scalar_type()) == view.dtype;
+}
+void request_layout(const at::Tensor& weight, const parameter_layout::Request& request) {
+  auto* allocation = xdna_allocation_of(weight.storage().unsafeGetStorageImpl());
+  if (allocation && parameter_view_matches(weight, request.value.view)) {
+    const auto epoch = allocation->write_epoch.load(std::memory_order_acquire);
+    std::shared_ptr<const parameter_layout::AllocationIdentity> identity;
+    {
+      std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+      if (!allocation->packing_identity) allocation->packing_identity = std::make_shared<const parameter_layout::AllocationIdentity>();
+      identity = allocation->packing_identity;
+    }
+    auto& parameter = parameter_states(weight);
+    if (allocation->write_epoch.load(std::memory_order_acquire) == epoch) {
+      if (parameter.packing_allocation.lock() != identity) parameter.packing.reset();
+      parameter.packing_allocation = identity;
+      parameter_layout::record_boundary(parameter.packing, epoch, request.value.view, request.packing);
+    }
+  }
+  request_layout(weight, request.packing);
+}
+std::optional<parameter_layout::Demand> boundary_layout(const at::Tensor& parameter, const step_graph::Tensor& view) {
+  if (!parameter_view_matches(parameter, view)) return std::nullopt;
+  auto* storage = parameter.storage().unsafeGetStorageImpl();
+  auto* allocation = xdna_allocation_of(storage);
+  const auto found = params().find(storage);
+  if (!allocation || found == params().end() || found->second.owner.expired()) return std::nullopt;
+  const auto epoch = allocation->write_epoch.load(std::memory_order_acquire);
+  std::shared_ptr<const parameter_layout::AllocationIdentity> identity;
+  {
+    std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+    identity = allocation->packing_identity;
+  }
+  if (!identity || found->second.packing_allocation.lock() != identity) return std::nullopt;
+  const auto* demand = parameter_layout::boundary_demand(found->second.packing, epoch, view);
+  if (!demand) return std::nullopt;
+  const auto result = *demand;
+  if (allocation->write_epoch.load(std::memory_order_acquire) != epoch) return std::nullopt;
+  return result;
 }
 
 // The parameter's stream words once it and the program exist, else null
@@ -5592,10 +5646,14 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
                     "optimizer state context does not match its parameter/moment arguments");
       }
       auto& q = state_of(*parameter, *first, *second, request ? &request->initial : nullptr);
-      if (request && invocation->packing) {
-        if (const auto* demand = invocation->packing->find(request->inputs.parameter)) {
+      if (request) {
+        const auto* local = invocation->packing ? invocation->packing->find(request->inputs.parameter) : nullptr;
+        const auto boundary = boundary_layout(*parameter, request->inputs.parameter.view);
+        const auto* demand = boundary ? &*boundary : local;
+        if (demand) {
           apply_layout_demand(q, *demand);
           g_planned_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
+          if (boundary && !local) g_boundary_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
         }
       }
       if (const auto* words = stream(*slot, q)) {
@@ -12606,6 +12664,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
     out["lazy_graph_optimizer_state_requests"] = pybind11::int_(g_planned_optimizer_state_requests.load());
     out["lazy_graph_optimizer_packing_requests"] = pybind11::int_(g_planned_optimizer_packing_requests.load());
+    out["lazy_graph_optimizer_boundary_packing_requests"] = pybind11::int_(g_boundary_optimizer_packing_requests.load());
     out["lazy_graph_optimizer_executions"] = pybind11::int_(g_planned_optimizer_executions.load());
     out["lazy_graph_dw_job_origins"] = pybind11::int_(g_planned_dw_job_origins.load());
     out["lazy_graph_planned_dw_claims"] = pybind11::int_(g_planned_dw_claims.load());

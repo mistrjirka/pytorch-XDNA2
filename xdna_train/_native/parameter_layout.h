@@ -27,6 +27,30 @@ struct Demand {
     else dx = std::get<Dx>(packing);
   }
 };
+inline bool same_boundary_view(const step_graph::Tensor& a, const step_graph::Tensor& b) {
+  return std::tie(a.sizes, a.strides, a.offset, a.dtype, a.xdna) == std::tie(b.sizes, b.strides, b.offset, b.dtype, b.xdna);
+}
+struct AllocationIdentity {};
+struct Boundary {
+  uint64_t epoch;
+  step_graph::Tensor view;
+  Demand demand;
+};
+inline void record_boundary(std::optional<Boundary>& boundary, uint64_t epoch, const step_graph::Tensor& view,
+                            const Packing& packing) {
+  if (!boundary || boundary->epoch != epoch || !same_boundary_view(boundary->view, view)) {
+    boundary = Boundary{epoch, view, {}};
+    // Graph-local identities cannot cross flushes. The caller checks the
+    // actual storage's weak owner and content epoch instead.
+    boundary->view.sid = -1;
+    boundary->view.pending = false;
+  }
+  boundary->demand.require(packing);
+}
+inline const Demand* boundary_demand(const std::optional<Boundary>& boundary, uint64_t epoch, const step_graph::Tensor& view) {
+  return boundary && boundary->epoch == epoch && same_boundary_view(boundary->view, view) ? &boundary->demand : nullptr;
+}
+
 struct ValueLess {
   bool operator()(const step_graph::Read& a, const step_graph::Read& b) const {
     return std::tie(a.view.sid, a.producer, a.view.offset, a.view.sizes, a.view.strides, a.view.dtype, a.view.xdna) <
