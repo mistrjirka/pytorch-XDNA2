@@ -116,6 +116,22 @@ class PlannerCatalogueTest(unittest.TestCase):
         exported["value_views"]["aten::upsample_nearest2d."]["scales"].append(99)
         self.assertEqual(pc.VALUE_VIEWS["aten::upsample_nearest2d."]["scales"], [2, 3])
 
+    def test_deferred_output_needs_a_batch_and_valid_index(self):
+        for output in (None, True, -1, 2**31, "1"):
+            lowerings = copy.deepcopy(pc.LOWERINGS)
+            entry = next(entry for entry in lowerings if entry["check"] == "convolution_backward")
+            if output is None:
+                entry.pop("deferred_output")
+            else:
+                entry["deferred_output"] = output
+            with self.subTest(output=output), unittest.mock.patch.object(pc, "LOWERINGS", lowerings), \
+                    self.assertRaisesRegex(ValueError, "deferred output"):
+                pc.catalogue()
+        lowerings = copy.deepcopy(pc.LOWERINGS)
+        lowerings[0]["deferred_output"] = 0
+        with unittest.mock.patch.object(pc, "LOWERINGS", lowerings), self.assertRaisesRegex(ValueError, "requires a deferred batch"):
+            pc.catalogue()
+
     def test_batch_metadata_rejects_unknown_or_malformed_engines(self):
         for batch in ("unknown", "", ["dw"]):
             bad = (dict(pc.LOWERINGS[0], deferred_batch=batch), *pc.LOWERINGS[1:])

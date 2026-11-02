@@ -5391,19 +5391,24 @@ void preserve_optimizer_readers(const at::Tensor& param, const at::Tensor& m, co
   for (const auto* tensor : {&param, &m, &v}) materialize_dependents(allocation_from_tensor(*tensor));
 }
 
+const at::Tensor& optimizer_tensor_at(const step_graph::Argument& argument,
+                                     const torch::jit::Stack& stack, size_t base) {
+  TORCH_CHECK(base <= stack.size() && argument.index < stack.size() - base,
+              "optimizer argument is outside its stack");
+  const c10::IValue* value = &stack[base + argument.index];
+  for (size_t element : argument.elements) {
+    TORCH_CHECK(value->isList() && element < value->toListRef().size(), "optimizer argument has an invalid list path");
+    value = &value->toListRef()[element];
+  }
+  TORCH_CHECK(value->isTensor(), "optimizer argument does not name a tensor");
+  return value->toTensor();
+}
+
 void preserve_optimizer_writes(const std::vector<step_graph::Argument>& writes,
                                const torch::jit::Stack& stack, size_t base) {
   TORCH_CHECK(base <= stack.size(), "optimizer write barrier has an invalid stack base");
   for (const auto& write : writes) {
-    TORCH_CHECK(write.index < stack.size() - base, "optimizer write barrier argument is outside its stack");
-    const c10::IValue* value = &stack[base + write.index];
-    for (size_t element : write.elements) {
-      TORCH_CHECK(value->isList() && element < value->toListRef().size(),
-                  "optimizer write barrier has an invalid list path");
-      value = &value->toListRef()[element];
-    }
-    TORCH_CHECK(value->isTensor(), "optimizer write barrier does not name a tensor");
-    const auto& tensor = value->toTensor();
+    const auto& tensor = optimizer_tensor_at(write, stack, base);
     if (tensor.defined() && tensor.device().type() == kXdnaType)
       materialize_dependents(allocation_from_tensor(tensor));
   }
@@ -5532,7 +5537,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   std::shared_ptr<const deferred_batches::Bound> bound_batch;
   if (const auto* demand = invocation ? invocation->batch("dw") : nullptr) {
     std::vector<deferred_jobs::Inputs> inputs;
-    for (const auto& gradient : gs) {
+    auto bind_gradient = [&](const at::Tensor& gradient) {
       auto input = pending_dw_inputs(gradient);
       if (std::holds_alternative<deferred_jobs::Opaque>(input)) {
         // Opaque callbacks are real input work, not permission to claim all
@@ -5541,6 +5546,13 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
         input = deferred_jobs::Known{};
       }
       inputs.push_back(std::move(input));
+    };
+    TORCH_CHECK(invocation->gradients.size() == gs.size(), "optimizer gradient plan does not cover its arguments");
+    for (const auto& read : invocation->gradients) {
+      TORCH_CHECK(read.parameter < gs.size(), "optimizer gradient parameter is outside its argument list");
+      const auto& gradient = optimizer_tensor_at(read.argument, *stack, base);
+      TORCH_CHECK(gradient.is_same(gs[read.parameter]), "optimizer gradient plan does not match its argument");
+      bind_gradient(gradient);
     }
     auto merged = deferred_jobs::merge(inputs);
     std::vector<uint64_t> jobs;
@@ -5567,7 +5579,10 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       ScopedMappedCpu grads("npu_adam.gradients");
       for (size_t i = 0; i < ps.size(); ++i) {
         auto* q = npu[i].first;
-        if (q && q->g_job && allocation_from_tensor(gs[i]) == q->g_grad && write_epoch_of(gs[i]) == q->g_epoch) {
+        const auto* read = invocation ? optimizer_execution::gradient_request(invocation->gradients, i) : nullptr;
+        TORCH_CHECK(!invocation || read, "optimizer parameter is missing its gradient read");
+        if (q && q->g_job && allocation_from_tensor(gs[i]) == q->g_grad && write_epoch_of(gs[i]) == q->g_epoch &&
+            (!invocation || optimizer_execution::permits_state_gradient(read->source, q->g_job->inputs, q->g_job->id))) {
           // The engine consumes the dW (as its first reader would: the async
           // dW epoch ends).
           if (!q->g_read->consumed.exchange(true) && q->g_read->ends_dw_epoch) async_dw_epoch_end();
@@ -10709,7 +10724,13 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
       for (const auto& step : plan.optimizer_steps) {
         auto& node = *order[size_t(step.node)];
-        node.optimizer = optimizer_execution::Invocation{step.handler, step.parameters, {}, step.writes};
+        node.optimizer = optimizer_execution::Invocation{step.handler, step.parameters, {}, step.writes, step.gradients};
+        for (auto& gradient : node.optimizer->gradients) {
+          if (auto* dw = std::get_if<optimizer_execution::DwGradient>(&gradient.source))
+            dw->producer = order.at(size_t(dw->producer))->seq;
+          else if (auto* value = std::get_if<optimizer_execution::ValueGradient>(&gradient.source))
+            value->producer = order.at(size_t(value->producer))->seq;
+        }
         for (const auto& [engine, producers] : step.batches) {
           std::vector<uint64_t> scope, available;
           for (const auto& producer : plan.deferred_producers)
@@ -12651,7 +12672,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         l.deferred_batch = e["deferred_batch"].cast<std::string>();
         TORCH_CHECK(deferred_batch_starters().count(l.deferred_batch),
                     "XDNA planner catalogue: no batch handler for ", l.deferred_batch);
-      }
+        TORCH_CHECK(e.contains("deferred_output") && py::isinstance<py::int_>(e["deferred_output"]) &&
+                        !py::isinstance<py::bool_>(e["deferred_output"]),
+                    "XDNA planner catalogue: deferred output needs an integer index");
+        const auto output = e["deferred_output"].cast<int64_t>();
+        TORCH_CHECK(output >= 0 && output <= std::numeric_limits<int>::max(), "XDNA planner catalogue: invalid deferred output index");
+        l.deferred_output = size_t(output);
+      } else TORCH_CHECK(!e.contains("deferred_output"), "XDNA planner catalogue: deferred output requires a batch");
       TORCH_CHECK(step_plan::kChecks.count(l.check), "XDNA planner catalogue: ", l.name, ": unknown check ", l.check);
       // The executors are native code: a catalogue names only these.
       TORCH_CHECK((l.executor == "fwd" || l.executor == "bwd" || l.executor == "weight_update") &&

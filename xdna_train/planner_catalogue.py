@@ -99,7 +99,7 @@ LOWERINGS = (
     {"name": "upsample_backward", "ops": ("aten::upsample_nearest2d_backward.",), "stages": ("up",), "executor": "bwd",
      "needs": (), "check": "upsample_backward"},
     {"name": "convolution_backward", "ops": ("aten::convolution_backward_overrideable.",), "stages": ("dx",),
-     "executor": "bwd", "needs": (), "check": "convolution_backward", "deferred_batch": "dw"},
+     "executor": "bwd", "needs": (), "check": "convolution_backward", "deferred_batch": "dw", "deferred_output": 1},
     # The optimizer step of the parameters the engine steps, with the dW of
     # each one a conv backward of the step made: one weight-update
     # submission after every dX (the weight_update program: dW, Adam, packs).
@@ -179,6 +179,12 @@ def catalogue() -> dict:
     for entry in LOWERINGS:
         if "deferred_batch" in entry and (not isinstance(entry["deferred_batch"], str) or entry["deferred_batch"] not in engines):
             raise ValueError(f"{entry['name']}: unknown deferred batch")
+        if "deferred_batch" in entry:
+            output = entry.get("deferred_output")
+            if type(output) is not int or not 0 <= output <= 2**31 - 1:
+                raise ValueError(f"{entry['name']}: deferred output needs a nonnegative integer index")
+        elif "deferred_output" in entry:
+            raise ValueError(f"{entry['name']}: deferred output requires a deferred batch")
         if entry["executor"] not in EXECUTORS:
             raise ValueError(f"{entry['name']}: unknown executor {entry['executor']}")
         if unknown_kinds := set(entry["stages"]) - set(STAGE_KINDS):

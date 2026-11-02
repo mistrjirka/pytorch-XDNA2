@@ -107,6 +107,7 @@ std::string program_for(unsigned needs, std::string* why = nullptr) {
 struct Lowering {
   std::string name, check, executor;
   std::string deferred_batch;
+  std::optional<size_t> deferred_output;
   std::vector<std::string> stages;
   // Act backward: per sorted gradient-term sum its source, and the terms that
   // may be read as finished tensors ("outside") when their form is not listed.
@@ -263,6 +264,7 @@ struct OptimizerStep {
   std::map<std::string, std::vector<int>> batches;
   std::string handler;
   std::vector<step_graph::Argument> writes;
+  std::vector<optimizer_execution::Gradient> gradients;
 };
 struct TransformedDw {
   int node;
@@ -1408,6 +1410,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
                          n.args[13].kind == Value::None && n.args[14].kind == Value::None;
       std::vector<int> dws;
       std::vector<adam_layout::ParameterRequest> parameters;
+      std::vector<optimizer_execution::Gradient> gradients;
       for (size_t k = 0; plain && k < n.args[0].list.size(); ++k) {
         auto at = [&](size_t a) -> const Value& { return n.args[a].list[k]; };
         if (n.args[1].list.size() <= k || n.args[2].list.size() <= k || n.args[3].list.size() <= k) break;
@@ -1417,14 +1420,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           parameters.push_back({k, adam_layout::initial_state_layout(
               at(0).t.sizes[1], at(0).t.sizes[0], adam_engine::stride2_tap_counts())});
         }
-        auto f = fresh.find(at(1).t.sid);
-        const int c = producer_of(i, &at(1).t);
-        if (c >= 0 && f != fresh.end() && f->second == std::make_pair(c, 1) &&
-            g[size_t(c)].op == "aten::convolution_backward_overrideable.") {
-          dws.push_back(c);
-        }
+        const step_graph::Argument read{1, {k}};
+        auto source = optimizer_execution::gradient_source(dataflow, size_t(i), read, [&](size_t producer) {
+          const auto* lowering = cat.find(g[producer].op);
+          return lowering && lowering->deferred_batch == "dw" ? lowering->deferred_output : std::optional<size_t>{};
+        });
+        if (const auto* dw = std::get_if<optimizer_execution::DwGradient>(&source)) dws.push_back(int(dw->producer));
+        gradients.push_back({k, read, std::move(source)});
       }
-      if (plain) p.optimizer_steps.push_back({i, parameters, {}, cat.node_handlers.at(low->executor), dataflow.written_arguments(size_t(i))});
+      if (plain) p.optimizer_steps.push_back({i, parameters, {}, cat.node_handlers.at(low->executor), dataflow.written_arguments(size_t(i)), std::move(gradients)});
       const auto stepped = parameters.size();
       if (!plain) why = "optimizer: amsgrad / maximize / grad scaling";
       else if (!stepped) why = "optimizer: no parameter the engine steps";
@@ -1860,6 +1864,22 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
       writes.append(target);
     }
     action["writes"] = writes;
+    py::list gradients;
+    for (const auto& gradient : step.gradients) {
+      py::dict read;
+      read["parameter"] = gradient.parameter;
+      read["argument"] = gradient.argument.index;
+      read["elements"] = gradient.argument.elements;
+      if (const auto* dw = std::get_if<optimizer_execution::DwGradient>(&gradient.source)) {
+        read["kind"] = "dw";
+        read["producer"] = g[size_t(dw->producer)].seq;
+      } else if (const auto* value = std::get_if<optimizer_execution::ValueGradient>(&gradient.source)) {
+        read["kind"] = "value";
+        read["producer"] = g[size_t(value->producer)].seq;
+      } else read["kind"] = "external";
+      gradients.append(read);
+    }
+    action["gradients"] = gradients;
     py::list parameters, initial_states;
     for (const auto& parameter : step.parameters) {
       parameters.append(parameter.index);

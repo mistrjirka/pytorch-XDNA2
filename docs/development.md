@@ -1667,6 +1667,28 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Planned optimizer gradient reads
+
+The plan retains each optimizer gradient's exact argument/list path and writer:
+a declared dW output, a finished value written in the graph, or an external
+input. Engine catalogue data names the deferred output slot. Selecting dW work
+uses these same reads, not a separate convolution-name/fresh-storage scan.
+Mutation versions and ambiguous same-storage outputs cannot become direct dW
+reads by matching storage alone. `optimizer_steps.gradients` reports the recipe.
+
+Replay binds graph-local producers to invocation sequence IDs. External-job
+binding consumes the declared original-stack paths and checks their parameter
+identity before any list filtering or update. A direct G read still needs its
+matching live allocation/write epoch and its base job's own prerequisite record.
+A declared dW read also requires that exact producer. A finished graph value
+must be read as a value, not bypassed through stale G. An external read binds
+its actual required job rather than claiming unrelated work.
+
+These are source and dependency declarations, not a residency claim. Live epoch
+validation remains a safety check. Opaque inputs, per-op no-plan execution,
+source formats, state/layout versions and active whole-step selection remain
+unfinished. First-state absence does not remove planned gradient work.
+
 ### Planned optimizer write barriers
 
 Each optimizer step retains exact written argument/list paths from the graph's

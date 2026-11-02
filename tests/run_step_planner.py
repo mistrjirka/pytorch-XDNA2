@@ -141,8 +141,10 @@ try:
     for lowering in changed["lowerings"]:
         if lowering["check"] == "convolution_backward":
             lowering.pop("deferred_batch", None)
+            lowering.pop("deferred_output", None)
         if lowering["check"] == "convolution":
             lowering["deferred_batch"] = "dw"
+            lowering["deferred_output"] = 0
     _C.set_planner_catalogue(changed)
     forward_nodes = [n for n in without_optimizer if n["op"] == "aten::convolution_overrideable."]
     check("batch producer selection is catalogue data",
@@ -224,6 +226,35 @@ try:
             rejected = True
         check("invalid optimizer node handler rejected", rejected, str((executor, handler)))
     check("rejected optimizer bindings preserve live catalogue", _C.plan_step_graph(nodes) == plan)
+    for output in (None, True, -1, 2**31, "1"):
+        changed = copy.deepcopy(original_catalogue)
+        lowering = next(entry for entry in changed["lowerings"] if entry["check"] == "convolution_backward")
+        if output is None:
+            lowering.pop("deferred_output")
+        else:
+            lowering["deferred_output"] = output
+        rejected = False
+        try:
+            _C.set_planner_catalogue(changed)
+        except (RuntimeError, ValueError, TypeError):
+            rejected = True
+        check("invalid deferred output rejected", rejected, str(output))
+    changed = copy.deepcopy(original_catalogue)
+    next(entry for entry in changed["lowerings"] if entry["check"] == "convolution")["deferred_output"] = 0
+    rejected = False
+    try:
+        _C.set_planner_catalogue(changed)
+    except (RuntimeError, ValueError, TypeError):
+        rejected = True
+    check("deferred output without batch rejected", rejected)
+    check("rejected output roles preserve live catalogue", _C.plan_step_graph(nodes) == plan)
+    changed = copy.deepcopy(original_catalogue)
+    next(entry for entry in changed["lowerings"] if entry["check"] == "convolution_backward")["deferred_output"] = 0
+    _C.set_planner_catalogue(changed)
+    original_reads = [read for step in plan["optimizer_steps"] for read in step["gradients"]]
+    changed_reads = [read for step in _C.plan_step_graph(nodes)["optimizer_steps"] for read in step["gradients"]]
+    check("catalogue output slot controls direct optimizer gradients", any(read["kind"] == "dw" for read in original_reads) and
+          not any(read["kind"] == "dw" for read in changed_reads))
 finally:
     _C.set_planner_catalogue(original_catalogue)
 
@@ -443,6 +474,10 @@ check("optimizer plan: initial storage exists before runtime state", len(initial
       initial_states[0]["parameter"] == 0 and initial_states[0]["cin"] == 128 and initial_states[0]["cout"] == 128 and
       initial_states[0]["state_bytes"] > 0 and initial_states[0]["forward_bytes"] > 0 and initial_states[0]["dx_bytes"] > 0,
       str(initial_states))
+expected_gradients = [{"parameter": index, "argument": 1, "elements": [index], "kind": "external"}
+                      for index in range(2)]
+check("optimizer plan: external gradient reads exist without runtime jobs", selection[0]["gradients"] == expected_gradients,
+      str(selection[0]["gradients"]))
 expected_writes = [{"argument": argument, "elements": [index]}
                    for argument in (0, 2, 3) for index in range(2)]
 check("optimizer plan: all write barriers exist without runtime state", selection[0]["writes"] == expected_writes,
@@ -456,7 +491,7 @@ check("optimizer without declared writes has no write barrier", _C.plan_step_gra
 changed = copy.deepcopy(optimizer)
 changed["args"][1][0]["o"] = 1
 selection = _C.plan_step_graph([changed])["optimizer_steps"]
-check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "handler": "optimizer.adam", "parameters": [], "initial_states": [], "batches": {}, "writes": expected_writes}], str(selection))
+check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "handler": "optimizer.adam", "parameters": [], "initial_states": [], "batches": {}, "writes": expected_writes, "gradients": expected_gradients}], str(selection))
 changed = copy.deepcopy(optimizer)
 changed["args"][11] = True
 check("optimizer plan: unsupported semantics stay on compatibility path",
