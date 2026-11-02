@@ -973,6 +973,7 @@ struct ExecBase {
   R* rt;
   const size_t n_st;
   const ExecutorContract& contract;
+  const std::shared_ptr<const step_graph::Dataflow> provenance;
   // Requirements, not ready packed values. Whole-source admission remains at use.
   std::vector<std::vector<parameter_layout::Request>> parameter_layouts;
   SavedSources* saved_sources = nullptr;
@@ -984,8 +985,11 @@ struct ExecBase {
   std::optional<ScopedMappedCpu> phase;
   std::shared_ptr<Conv3x3wPacked> scratch;
 
-  ExecBase(const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime, size_t stages, const ExecutorContract& spec)
-      : order(o), rt(runtime), n_st(stages), contract(spec), parameter_layouts(stages) {}
+  ExecBase(const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime, size_t stages, const ExecutorContract& spec,
+           std::shared_ptr<const step_graph::Dataflow> provenance)
+      : order(o), rt(runtime), n_st(stages), contract(spec), provenance(std::move(provenance)), parameter_layouts(stages) {
+    TORCH_CHECK(this->provenance, "prepared execution needs graph provenance");
+  }
   // Stage-slot references point into this object. Move only its unique owner.
   ExecBase(const ExecBase&) = delete;
   ExecBase& operator=(const ExecBase&) = delete;
@@ -994,6 +998,11 @@ struct ExecBase {
     const auto* declared = chain_match::tensor_arg(*order.at(size_t(request.weight.reader)), size_t(request.weight.operand));
     TORCH_CHECK(declared && declared->is_same(weight), "parameter packing does not match its declared weight read");
     adam_engine::request_layout(weight, request.packing);
+  }
+  void bind_parameter_versions() {
+    for (auto& requests : parameter_layouts)
+      for (auto& request : requests)
+        if (request.value.producer) request.value.producer = order.at(*request.value.producer)->seq;
   }
   virtual bool prepare_metadata() = 0;
   virtual bool run() = 0;
@@ -1064,6 +1073,7 @@ std::unique_ptr<ExecBase> prepare(const ExecutorContract& contract, Args&&... ar
   ScopedMappedCpu phase(contract.metadata_label);
   auto execution = std::make_unique<Execution>(std::forward<Args>(args)...);
   if (!execution->prepare_metadata()) return nullptr;
+  execution->bind_parameter_versions();
   return execution;
 }
 
@@ -1238,8 +1248,9 @@ struct Exec : ExecBase {
   ChainProgram* pprog = nullptr;
   std::vector<std::shared_ptr<Conv3x3wPacked>> phased = per_stage<std::shared_ptr<Conv3x3wPacked>>();
 
-  Exec(ForwardChain chain, const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime)
-    : ExecBase(o, runtime, chain.stages.size(), forward_exec::contract), c(std::move(chain)) {}
+  Exec(ForwardChain chain, const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime,
+       std::shared_ptr<const step_graph::Dataflow> provenance)
+    : ExecBase(o, runtime, chain.stages.size(), forward_exec::contract, std::move(provenance)), c(std::move(chain)) {}
 
   static size_t row_bytes(int64_t rows, int64_t channels) {
     const auto bytes = window_inputs::rows_bytes(rows, channels);
@@ -1333,7 +1344,7 @@ struct Exec : ExecBase {
 
   void declare_conv_packing(size_t k) {
     if (transforms[k] || tc[k] || k1[k] || k4[k]) return;
-    parameter_layouts[k].push_back(parameter_layout::forward({int(S[k].node), 1}, s2[k],
+    parameter_layouts[k].push_back(parameter_layout::forward(*provenance, {int(S[k].node), 1}, s2[k],
         std::holds_alternative<SplitRows>(auxiliary[k]), bool(bias[k])));
   }
 
@@ -2699,8 +2710,8 @@ const std::map<std::string, Handler>& handlers() {
 }  // namespace forward_exec
 
 std::unique_ptr<chain_exec::ExecBase> prepare_forward_chain(
-    ForwardChain c, const std::vector<std::shared_ptr<DeferredNode>>& order) {
-  return chain_exec::prepare<forward_exec::Exec>(forward_exec::contract, std::move(c), order, nullptr);
+    ForwardChain c, const std::vector<std::shared_ptr<DeferredNode>>& order, std::shared_ptr<const step_graph::Dataflow> provenance) {
+  return chain_exec::prepare<forward_exec::Exec>(forward_exec::contract, std::move(c), order, nullptr, std::move(provenance));
 }
 
 // ---------------------------------------------------------------------------
@@ -2876,8 +2887,8 @@ struct Exec : ExecBase {
   std::vector<std::array<std::shared_ptr<Conv3x3wPacked>, 3>> p3sum = per_stage<std::array<std::shared_ptr<Conv3x3wPacked>, 3>>();
 
   Exec(BackwardChain chain, const std::vector<std::shared_ptr<DeferredNode>>& o,
-     std::unordered_map<size_t, LazyResult>& l, R* runtime)
-    : ExecBase(o, runtime, chain.stages.size(), backward_exec::contract), c(std::move(chain)), lazy(l) {
+     std::unordered_map<size_t, LazyResult>& l, R* runtime, std::shared_ptr<const step_graph::Dataflow> provenance)
+    : ExecBase(o, runtime, chain.stages.size(), backward_exec::contract, std::move(provenance)), c(std::move(chain)), lazy(l) {
       for (size_t k = 0; k < n_st; ++k) {
         stage_handlers[k] = &handlers().at(S[k].handler);
         tensor_rows[k].resize(S[k].input_plan.tensors.size());
@@ -2922,13 +2933,13 @@ struct Exec : ExecBase {
 
   void declare_parameter_packing(size_t k) {
     if (const auto* dense = S[k].input_plan.dense()) {
-      parameter_layouts[k].push_back(parameter_layout::dense_dx(dense->operands.weight, dense->prologue));
+      parameter_layouts[k].push_back(parameter_layout::dense_dx(*provenance, dense->operands.weight, dense->prologue));
     }
     if (const auto* phase = S[k].input_plan.phase()) {
       const auto& weight = planned_tensor(phase->primary.weight);
       if (phase->kernel == 4 || cdy[k] != weight.size(0) || cw[k] != weight.size(1)) return;
       const int64_t shortcut = phase->shortcut ? Grid::pad(planned_tensor(phase->shortcut->gradient).size(1)) / 64 : 0;
-      parameter_layouts[k].push_back(parameter_layout::phase_dx(phase->primary.weight, shortcut));
+      parameter_layouts[k].push_back(parameter_layout::phase_dx(*provenance, phase->primary.weight, shortcut));
     }
   }
 
@@ -4233,8 +4244,8 @@ const std::map<std::string, Handler>& handlers() {
 
 std::unique_ptr<chain_exec::ExecBase> prepare_backward_chain(
     BackwardChain c, const std::vector<std::shared_ptr<DeferredNode>>& order,
-    std::unordered_map<size_t, LazyResult>& lazy) {
-  return chain_exec::prepare<backward_exec::Exec>(backward_exec::contract, std::move(c), order, lazy, nullptr);
+    std::unordered_map<size_t, LazyResult>& lazy, std::shared_ptr<const step_graph::Dataflow> provenance) {
+  return chain_exec::prepare<backward_exec::Exec>(backward_exec::contract, std::move(c), order, lazy, nullptr, std::move(provenance));
 }
 
 namespace step_plan {

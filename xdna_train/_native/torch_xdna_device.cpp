@@ -10746,6 +10746,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   ReplayArena* arena = nullptr;
   bool has_plan = false;
   std::shared_ptr<const execution_pipeline::Timeline> timeline;
+  std::shared_ptr<const step_graph::Dataflow> provenance;
   std::map<std::string, std::vector<std::pair<size_t,uint64_t>>> batch_scope;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");
@@ -10789,6 +10790,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     const auto& plan = entry.plan;
     if (has_plan) {
       timeline = plan.timeline;
+      provenance = plan.dataflow;
       for (const auto& producer : plan.deferred_producers) {
         order[size_t(producer.node)]->deferred_engine = producer.engine;
         batch_scope[producer.engine].push_back({size_t(producer.node), order[size_t(producer.node)]->seq});
@@ -10863,9 +10865,9 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     // No graph node, pending writer, input pack or hardware context load may
     // run while constructing forward/backward geometry/output declarations.
     for (auto& [start, chain] : chains)
-      prepared.emplace(start, prepare_forward_chain(std::move(chain), order));
+      prepared.emplace(start, prepare_forward_chain(std::move(chain), order, provenance));
     for (auto& [start, chain] : bchains)
-      prepared.emplace(start, prepare_backward_chain(std::move(chain), order, lazy));
+      prepared.emplace(start, prepare_backward_chain(std::move(chain), order, lazy, provenance));
     // Declarations have no device owners. Build the global table only after
     // every local producer layout exists, before resolving composite outputs.
     ScopedMappedCpu values_phase("npu_chain.value_metadata");

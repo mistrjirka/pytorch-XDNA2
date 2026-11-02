@@ -36,7 +36,7 @@ struct Tensor {
   bool is_same(const Tensor& other) const{return identity==other.identity;}
 };
 }
-struct Node {std::vector<at::Tensor> inputs;};
+struct Node {std::vector<at::Tensor> inputs;uint64_t seq=17;};
 namespace chain_match {
 const at::Tensor* tensor_arg(const Node& n,size_t arg){return arg<n.inputs.size()?&n.inputs[arg]:nullptr;}
 }
@@ -45,6 +45,7 @@ namespace adam_engine {
 void request_layout(const at::Tensor&,const parameter_layout::Packing&){++applied;}
 }
 struct Base {
+  std::shared_ptr<const step_graph::Dataflow> provenance;
   std::vector<std::vector<parameter_layout::Request>> parameter_layouts{1};
   std::vector<std::shared_ptr<Node>> order;
 ''' + bind + r'''
@@ -69,7 +70,18 @@ struct Backward:Base {
 int main(){
   using namespace parameter_layout;
   const gradient_source::Read weight{0,1};
-  ForwardExec forward;
+  auto tensor=[](int64_t sid,int64_t offset=0){step_graph::Value v;v.kind=step_graph::Value::Tensor_;
+    v.t.sid=sid;v.t.offset=offset;v.t.sizes={256,128,3,3};v.t.strides={1152,9,3,1};v.t.dtype="BFloat16";return v;};
+  step_graph::Graph graph(3);
+  graph[0].args={{},tensor(100),tensor(101)};
+  graph[1].args={tensor(100),{},tensor(201)};graph[1].writes={0};
+  graph[2].args={tensor(299),tensor(100,4),tensor(301)};
+  auto provenance=std::make_shared<const step_graph::Dataflow>(step_graph::trace(graph));
+  const auto before=parameter_layout::forward(*provenance,{0,1},false,false,false);
+  const auto after=parameter_layout::forward(*provenance,{2,1},false,false,false);
+  assert(before.value.view.sid==after.value.view.sid && !before.value.producer && after.value.producer==1);
+  assert(before.value.view.offset==0 && after.value.view.offset==4);
+  ForwardExec forward;forward.provenance=provenance;
   auto n=std::make_shared<Node>();n->inputs.resize(3);n->inputs[1].identity=11;n->inputs[2].identity=12;
   forward.order={n};
   for(bool s2:{false,true})for(bool split:{false,true})for(bool bias:{false,true}){
@@ -94,13 +106,13 @@ int main(){
   try{packing_request(forward.parameter_layouts[0],weight);}catch(const std::invalid_argument&){failed=true;}
   assert(failed);
   for(auto invalid:{gradient_source::Read{-1,0},{0,-1}}){
-    failed=false;try{parameter_layout::forward(invalid,true,true,true);}catch(const std::invalid_argument&){failed=true;}
+    failed=false;try{parameter_layout::forward(*provenance,invalid,true,true,true);}catch(const std::invalid_argument&){failed=true;}
     assert(failed);
   }
   for(int64_t chunks:{int64_t(-1),std::numeric_limits<int64_t>::max()}){
-    failed=false;try{phase_dx(weight,chunks);}catch(const std::overflow_error&){failed=true;}assert(failed);
+    failed=false;try{phase_dx(*provenance,weight,chunks);}catch(const std::overflow_error&){failed=true;}assert(failed);
   }
-  Backward backward;backward.order={n,std::make_shared<Node>(),std::make_shared<Node>()};
+  Backward backward;backward.provenance=provenance;backward.order={n,std::make_shared<Node>(),std::make_shared<Node>()};
   backward.order[1]->inputs.resize(3);backward.order[1]->inputs[2].identity=22;
   backward.order[2]->inputs.resize(3);backward.order[2]->inputs[0].shape[1]=129;
   const auto dense=gradient_source::dx_operands(0),phase_source=gradient_source::dx_operands(1);
@@ -124,6 +136,24 @@ int main(){
   backward.parameter_layouts[0].clear();backward.declare_parameter_packing(0);assert(backward.parameter_layouts[0].empty());
   phase.kernel=3;backward.cw[0]=64;backward.S[0].input_plan.recipe=backward_inputs::Window{phase_input()};
   backward.declare_parameter_packing(0);assert(backward.parameter_layouts[0].empty() && applied==1);
+  backward.order[1]->seq=31;
+  auto zero_graph=graph;zero_graph[0].writes={1};const auto zero_flow=step_graph::trace(zero_graph);
+  const auto zero_writer=parameter_layout::dense_dx(zero_flow,{1,0},false);assert(zero_writer.value.producer==0);
+  backward.parameter_layouts[0]={before,after,zero_writer};backward.bind_parameter_versions();
+  assert(!backward.parameter_layouts[0][0].value.producer && backward.parameter_layouts[0][1].value.producer==31);
+  assert(backward.parameter_layouts[0][2].value.producer==17);
+  for(const auto missing:{gradient_source::Read{0,9},{0,0},{9,1}}){
+    failed=false;
+    try{parameter_layout::forward(*provenance,missing,true,true,true);}catch(const std::invalid_argument&){failed=true;}
+    assert(failed);
+  }
+  // Prepared metadata survives eviction of its plan owner. Each request owns its read.
+  auto owner=std::make_shared<const step_graph::Dataflow>(step_graph::trace(graph));
+  std::weak_ptr<const step_graph::Dataflow> weak=owner;
+  ForwardExec pending;pending.provenance=owner;owner.reset();assert(!weak.expired());
+  pending.declare_conv_packing(0);auto retained=pending.parameter_layouts[0][0];
+  pending.provenance.reset();assert(weak.expired() && retained.value.view.sid==100 && retained.value.view.sizes.size()==4);
+
 }
 '''
         with tempfile.TemporaryDirectory() as folder:

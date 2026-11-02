@@ -273,7 +273,8 @@ struct TransformedDw {
 };
 struct Plan {
   std::shared_ptr<const execution_pipeline::Timeline> timeline;
-  step_graph::Dataflow dataflow;
+  // Prepared metadata can outlive its cache entry during a nested flush.
+  std::shared_ptr<const step_graph::Dataflow> dataflow;
   std::vector<value_views::Projection> value_parts;
   std::vector<Stage> stages;
   std::vector<Submission> subs;
@@ -1602,7 +1603,7 @@ Plan plan_step(const Graph& g) {
         if (const auto* parts = std::get_if<value_views::Parts>(&projected.value)) stage.forward_parts = *parts;
         if (!std::holds_alternative<value_views::Direct>(projected.value)) p.value_parts.push_back(std::move(projected));
       }
-      p.dataflow = std::move(dataflow);
+      p.dataflow = std::make_shared<const step_graph::Dataflow>(std::move(dataflow));
       return p;
     }
     banned.insert(p.dropped.begin(), p.dropped.end());
@@ -2000,8 +2001,8 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     stages.append(d);
   }
   py::list value_reads;
-  for (size_t i = 0; i < p.dataflow.reads.size(); ++i)
-    for (const auto& read : p.dataflow.reads[i]) {
+  for (size_t i = 0; i < p.dataflow->reads.size(); ++i)
+    for (const auto& read : p.dataflow->reads[i]) {
       py::dict value;
       value["reader"] = g[i].seq;
       value["argument"] = read.argument.index;

@@ -1669,6 +1669,18 @@ Full saved-value mutation/version authority and active program selection remain 
 
 ### Declared consumer packing requests
 
+Each request also owns its full weight-read view and writer version. The pure
+factory rejects a missing/non-tensor read, even when its path is numerically
+valid. Reads of the same storage across a write remain different values.
+Prepared replay binds local writer indices to current invocation sequences,
+including writer zero, as optimizer state inputs already do.
+
+The plan shares one immutable Dataflow owner with the active flush and prepared
+executors. Cache eviction or a nested flush cannot dangle their provenance.
+Requests copy their selected reads, not pointers into a cache entry, and retain
+no tensor/buffer owner. This provenance handoff does not choose a new packing
+layout, change admission, or move a physical mutation ahead of its dependencies.
+
 Prepared executors declare owner-free weight reads plus Forward or Dx packing
 requirements before graph effects. The forward catalogue handler uses declared
 split/phase geometry and bias presence. Backward dense and phase primitives
