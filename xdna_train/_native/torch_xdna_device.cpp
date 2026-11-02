@@ -5581,10 +5581,20 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   TORCH_CHECK(!selected || selected->empty() || selected->back().index < ps.size(),
               "optimizer parameter plan does not match its argument list");
   for (size_t i = 0; i < ps.size(); ++i) {
-    const auto* request = selected ? parameter_request(*selected, i) : nullptr;
+    const auto* request = selected ? optimizer_execution::parameter_request(*selected, i) : nullptr;
     const bool planned = !selected || request;
     if (planned && eligible(ps[i], gs[i], ms[i], vs[i])) {
-      auto& q = state_of(ps[i], ms[i], vs[i], request ? &request->initial : nullptr);
+      const at::Tensor* parameter = &ps[i];
+      const at::Tensor* first = &ms[i];
+      const at::Tensor* second = &vs[i];
+      if (request) {
+        parameter = &optimizer_tensor_at(request->inputs.parameter.argument, *stack, base);
+        first = &optimizer_tensor_at(request->inputs.first_moment.argument, *stack, base);
+        second = &optimizer_tensor_at(request->inputs.second_moment.argument, *stack, base);
+        TORCH_CHECK(parameter->is_same(ps[i]) && first->is_same(ms[i]) && second->is_same(vs[i]),
+                    "optimizer state context does not match its parameter/moment arguments");
+      }
+      auto& q = state_of(*parameter, *first, *second, request ? &request->initial : nullptr);
       if (const auto* words = stream(*slot, q)) {
         npu[i] = {&q, words};
         done[i] = true;
@@ -10790,6 +10800,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       for (const auto& step : plan.optimizer_steps) {
         auto& node = *order[size_t(step.node)];
         node.optimizer = optimizer_execution::Invocation{step.handler, step.parameters, {}, step.writes, step.gradients};
+        for (auto& parameter : node.optimizer->parameters) {
+          for (auto* read : {&parameter.inputs.parameter, &parameter.inputs.first_moment, &parameter.inputs.second_moment})
+            if (read->producer) read->producer = order.at(*read->producer)->seq;
+        }
         for (auto& gradient : node.optimizer->gradients) {
           if (auto* dw = std::get_if<optimizer_execution::DwGradient>(&gradient.source))
             dw->producer = order.at(size_t(dw->producer))->seq;

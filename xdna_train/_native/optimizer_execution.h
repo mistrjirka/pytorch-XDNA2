@@ -6,9 +6,39 @@
 #include "step_graph.h"
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace optimizer_execution {
+struct StateInputs {
+  step_graph::Read parameter, first_moment, second_moment;
+};
+struct ParameterRequest {
+  size_t index;
+  adam_layout::StateLayout initial;
+  StateInputs inputs;
+
+  ParameterRequest(size_t index, adam_layout::StateLayout initial, StateInputs inputs)
+      : index(index), initial(std::move(initial)), inputs(std::move(inputs)) {}
+};
+
+inline ParameterRequest state_request(size_t index, adam_layout::StateLayout initial,
+                                      const step_graph::Dataflow& flow, size_t node,
+                                      const step_graph::Argument& parameter, const step_graph::Argument& first,
+                                      const step_graph::Argument& second) {
+  const auto* p = flow.read(node, parameter.index, parameter.elements);
+  const auto* m = flow.read(node, first.index, first.elements);
+  const auto* v = flow.read(node, second.index, second.elements);
+  if (!p || !m || !v) throw std::invalid_argument("optimizer state input read is missing");
+  return {index, std::move(initial), {*p, *m, *v}};
+}
+
+inline const ParameterRequest* parameter_request(const std::vector<ParameterRequest>& parameters, size_t index) {
+  const auto found = std::lower_bound(parameters.begin(), parameters.end(), index,
+      [](const ParameterRequest& request, size_t at) { return request.index < at; });
+  return found != parameters.end() && found->index == index ? &*found : nullptr;
+}
+
 struct ExternalGradient {};
 struct DwGradient { uint64_t producer; };
 struct ValueGradient { uint64_t producer; };
@@ -62,7 +92,7 @@ inline bool permits_state_gradient(const GradientSource& source, const deferred_
 // is authoritative; absence of an invocation is the per-op compatibility path.
 struct Invocation {
   std::string handler;
-  std::vector<adam_layout::ParameterRequest> parameters;
+  std::vector<ParameterRequest> parameters;
   std::map<std::string, deferred_batches::Demand> batches;
   std::vector<step_graph::Argument> writes;
   std::vector<Gradient> gradients;

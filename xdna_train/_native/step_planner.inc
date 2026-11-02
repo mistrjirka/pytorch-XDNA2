@@ -260,7 +260,7 @@ struct BatchStart {
 };
 struct OptimizerStep {
   int node;
-  std::vector<adam_layout::ParameterRequest> parameters;
+  std::vector<optimizer_execution::ParameterRequest> parameters;
   std::map<std::string, std::vector<int>> batches;
   std::string handler;
   std::vector<step_graph::Argument> writes;
@@ -1409,7 +1409,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       const bool plain = n.args.size() >= 15 && !num(n.args[11]) && !num(n.args[12]) &&
                          n.args[13].kind == Value::None && n.args[14].kind == Value::None;
       std::vector<int> dws;
-      std::vector<adam_layout::ParameterRequest> parameters;
+      std::vector<optimizer_execution::ParameterRequest> parameters;
       std::vector<optimizer_execution::Gradient> gradients;
       for (size_t k = 0; plain && k < n.args[0].list.size(); ++k) {
         auto at = [&](size_t a) -> const Value& { return n.args[a].list[k]; };
@@ -1417,8 +1417,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         if (at(1).kind != Value::Tensor_) continue;
         if (at(0).kind == Value::Tensor_ && at(2).kind == Value::Tensor_ && at(3).kind == Value::Tensor_ &&
             optimizer_param_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
-          parameters.push_back({k, adam_layout::initial_state_layout(
-              at(0).t.sizes[1], at(0).t.sizes[0], adam_engine::stride2_tap_counts())});
+          parameters.push_back(optimizer_execution::state_request(k, adam_layout::initial_state_layout(
+              at(0).t.sizes[1], at(0).t.sizes[0], adam_engine::stride2_tap_counts()),
+              dataflow, size_t(i), {0, {k}}, {2, {k}}, {3, {k}}));
         }
         const step_graph::Argument read{1, {k}};
         auto source = optimizer_execution::gradient_source(dataflow, size_t(i), read, [&](size_t producer) {
@@ -1886,6 +1887,24 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
       const auto& layout = parameter.initial;
       py::dict initial;
       initial["parameter"] = parameter.index;
+      py::dict reads;
+      auto describe_read = [&](const char* role, const step_graph::Read& read) {
+        py::dict value;
+        value["argument"] = read.argument.index;
+        value["elements"] = read.argument.elements;
+        value["storage"] = read.view.sid;
+        value["shape"] = read.view.sizes;
+        value["strides"] = read.view.strides;
+        value["offset"] = read.view.offset;
+        value["dtype"] = read.view.dtype;
+        value["xdna"] = read.view.xdna;
+        value["producer"] = read.producer ? g[*read.producer].seq : -1;
+        reads[role] = value;
+      };
+      describe_read("parameter", parameter.inputs.parameter);
+      describe_read("first_moment", parameter.inputs.first_moment);
+      describe_read("second_moment", parameter.inputs.second_moment);
+      initial["reads"] = reads;
       initial["cin"] = layout.cin;
       initial["cout"] = layout.cout;
       initial["chunks"] = layout.chunks;

@@ -474,6 +474,16 @@ check("optimizer plan: initial storage exists before runtime state", len(initial
       initial_states[0]["parameter"] == 0 and initial_states[0]["cin"] == 128 and initial_states[0]["cout"] == 128 and
       initial_states[0]["state_bytes"] > 0 and initial_states[0]["forward_bytes"] > 0 and initial_states[0]["dx_bytes"] > 0,
       str(initial_states))
+context_reads = initial_states[0]["reads"]
+check("optimizer plan: parameter and moments have exact input reads", set(context_reads) ==
+      {"parameter", "first_moment", "second_moment"} and all(
+      context_reads[role]["argument"] == argument and context_reads[role]["elements"] == [0] and
+      context_reads[role]["storage"] == optimizer["args"][argument][0]["s"] and context_reads[role]["producer"] == -1
+      for role, argument in (("parameter", 0), ("first_moment", 2), ("second_moment", 3))), str(context_reads))
+changed = copy.deepcopy(optimizer)
+changed["args"][2][0]["s"] = 999
+check("optimizer context follows declared moment identity without live state", _C.plan_step_graph([changed])["optimizer_steps"][0]
+      ["initial_states"][0]["reads"]["first_moment"]["storage"] == 999)
 expected_gradients = [{"parameter": index, "argument": 1, "elements": [index], "kind": "external"}
                       for index in range(2)]
 check("optimizer plan: external gradient reads exist without runtime jobs", selection[0]["gradients"] == expected_gradients,

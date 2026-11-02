@@ -1667,6 +1667,23 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Declared optimizer state inputs
+
+A selected state request owns one product: parameter index, initial storage
+layout and exact parameter/first-moment/second-moment graph reads. The input
+reads retain argument/list path, full view and writer version. Construction
+requires all three reads. Missing reads reject before allocation rather than
+silently binding a default argument. Geometry-only layout code no longer owns
+an incomplete execution request type.
+
+Replay binds producer versions to invocation sequences. Before creating or
+selecting a live context, the engine resolves the declared original-stack paths
+and checks exact tensor identity against the operator's parameter and moments.
+The request remains metadata-only, including for future moment producers.
+`optimizer_steps.initial_states[].reads` reports these declarations. This does
+not allocate state early, reset existing layout requests or replace live
+allocation/epoch safety checks. Per-op no-plan construction remains C1 work.
+
 ### Independent optimizer-state contexts
 
 Parameter storage alone does not identify an optimizer state. Two optimizers

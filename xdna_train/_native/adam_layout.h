@@ -95,13 +95,4 @@ inline StateLayout state_layout(int64_t cin, int64_t cout, int64_t f_s2, int64_t
 inline StateLayout initial_state_layout(int64_t cin, int64_t cout, const std::array<int64_t, 4>& taps) {
   return state_layout(cin, cout, 0, kSlot, 0, taps);
 }
-struct ParameterRequest {
-  size_t index;
-  StateLayout initial;
-};
-inline const ParameterRequest* parameter_request(const std::vector<ParameterRequest>& parameters, size_t index) {
-  const auto found = std::lower_bound(parameters.begin(), parameters.end(), index,
-      [](const ParameterRequest& request, size_t at) { return request.index < at; });
-  return found != parameters.end() && found->index == index ? &*found : nullptr;
-}
 }  // namespace adam_layout

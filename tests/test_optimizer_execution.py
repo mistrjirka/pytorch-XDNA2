@@ -36,7 +36,7 @@ bool engine(const c10::OperatorHandle&,torch::jit::Stack* stack,const optimizer_
   assert(invocation.batch("dw")->classify(0)==D::Planned && invocation.batch("dw")->classify(2)==D::Later);
   torch::jit::Stack rest;
   for(size_t i=0;i<stack->size();++i){
-    if(adam_layout::parameter_request(invocation.parameters,i))stepped.push_back((*stack)[i]);
+    if(optimizer_execution::parameter_request(invocation.parameters,i))stepped.push_back((*stack)[i]);
     else rest.push_back((*stack)[i]);
   }
   *stack=std::move(rest);return stack->empty();
@@ -56,13 +56,20 @@ void run_profiled_cpu_fallback(const c10::OperatorHandle&,torch::jit::Stack* sta
 ''' + execute + r'''
 int main(){
   const auto state=adam_layout::initial_state_layout(128,128,{1,2,2,4});
+  auto read=[](size_t argument,size_t index){
+    step_graph::Tensor view;view.sid=int64_t(argument*10+index);
+    view.sizes={128,128,3,3};view.strides={1152,9,3,1};view.dtype="BFloat16";
+    return step_graph::Read{view,{argument,{index}},std::nullopt};
+  };
+  auto request=[&](size_t index){return optimizer_execution::ParameterRequest{index,state,
+      {read(0,index),read(2,index),read(3,index)}};};
   optimizer_execution::Invocation invocation{"first",{},{{"dw",deferred_batches::Demand({0,2},{0})}}};
   const c10::OperatorHandle op;
   for(int mode=0;mode<3;++mode){
     events.clear();stepped.clear();fallback.clear();
     invocation.parameters.clear();
-    if(mode==1)invocation.parameters={{0,state},{2,state}};
-    if(mode==2)invocation.parameters={{0,state},{1,state},{2,state}};
+    if(mode==1)invocation.parameters={request(0),request(2)};
+    if(mode==2)invocation.parameters={request(0),request(1),request(2)};
     torch::jit::Stack stack{10,11,12};execute_planned_optimizer(op,&stack,invocation);
     assert(stack.empty());
     if(mode==0)assert(stepped.empty() && (fallback==std::vector<int>{10,11,12}));

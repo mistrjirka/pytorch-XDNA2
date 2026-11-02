@@ -15,18 +15,36 @@ class OptimizerGradientsTest(unittest.TestCase):
         source = r'''
 #include "optimizer_execution.h"
 #include <cassert>
+#include <type_traits>
 using namespace step_graph;
-Value tensor(int sid){Value v;v.kind=Value::Tensor_;v.t.sid=sid;return v;}
+Value tensor(int sid){Value v;v.kind=Value::Tensor_;v.t.sid=sid;v.t.sizes={128,128,3,3};
+  v.t.strides={1152,9,3,1};v.t.dtype="BFloat16";return v;}
 Value list(std::vector<Value> values){Value v;v.kind=Value::List;v.list=std::move(values);return v;}
 int main(){
   using namespace optimizer_execution;
   Graph graph(4);
-  graph[0].out={tensor(11).t,tensor(10).t};
-  graph[1].args={list({tensor(20),tensor(21)}),list({tensor(10),tensor(11),tensor(30)})};
+  graph[0].out={tensor(11).t,tensor(10).t,tensor(40).t};
+  graph[1].args={list({tensor(20),tensor(21)}),list({tensor(10),tensor(11),tensor(30)}),
+                 list({tensor(40),tensor(41)}),list({tensor(50),tensor(51)})};
   graph[2].args={tensor(10)};graph[2].writes={0};
   graph[3].args={list({tensor(20)}),list({tensor(10)})};
   auto flow=trace(graph);
   auto declared=[](size_t node)->std::optional<size_t>{return node==0?std::optional<size_t>{1}:std::nullopt;};
+  const auto initial=adam_layout::initial_state_layout(128,128,{1,2,2,4});
+  static_assert(!std::is_constructible_v<ParameterRequest,size_t,adam_layout::StateLayout>);
+  const auto first=state_request(0,initial,flow,1,{0,{0}},{2,{0}},{3,{0}});
+  const auto second=state_request(1,initial,flow,1,{0,{1}},{2,{1}},{3,{1}});
+  const std::vector<ParameterRequest> requests{first,second};
+  assert(parameter_request(requests,0)==&requests[0] && parameter_request(requests,1)==&requests[1]);
+  assert(!parameter_request(requests,2) && !parameter_request(requests,4) && !parameter_request({},0));
+  assert(first.initial.key==initial.key && first.inputs.parameter.view.sid==20);
+  assert(first.inputs.first_moment.view.sid==40 && first.inputs.first_moment.producer==0);
+  assert(first.inputs.second_moment.argument.index==3 && first.inputs.second_moment.argument.elements==std::vector<size_t>{0});
+  bool missing=false;
+  try{state_request(0,initial,flow,1,{0,{0}},{2,{9}},{3,{0}});}catch(const std::invalid_argument&){missing=true;}
+  assert(missing);
+  auto altered=flow;altered.reads[1][5].view.sid=999;
+  assert(first.inputs.first_moment.view.sid==40 && first.inputs.first_moment.view.sizes==std::vector<int64_t>({128,128,3,3}));
   const auto dw=gradient_source(flow,1,{1,{0}},declared);
   const auto wrong_slot=gradient_source(flow,1,{1,{1}},declared);
   const auto external=gradient_source(flow,1,{1,{2}},declared);
