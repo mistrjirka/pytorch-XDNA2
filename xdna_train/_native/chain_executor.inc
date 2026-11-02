@@ -1220,7 +1220,11 @@ struct Exec : ExecBase {
   };
 
   struct TransposedRows { size_t block_bytes, total_bytes; };
-  struct SplitRows { size_t bytes; };
+  struct SplitRows {
+    size_t bytes;
+    program_stream::Required<window_stream::Split> split;
+    int64_t blocks;
+  };
   struct PhaseRows {
     Grid source;
     int64_t read_rows;
@@ -1297,6 +1301,14 @@ struct Exec : ExecBase {
     TORCH_CHECK(bytes, "forward auxiliary rows have an invalid extent");
     return *bytes;
   }
+  SplitRows describe_split_rows(size_t k) {
+    const auto& input = *tensor_arg(node(k), 0);
+    const int64_t blocks = Grid::blocks(cin[k]);
+    window_stream::Split split{input.size(0), gfull.wp, Grid::bw(cin[k]) / 64,
+                               input.size(2), blocks > 1 ? 4 * cin[k] : 0};
+    return {row_bytes(g.read_rows, 4 * cin[k]),
+            window_stream::require_program(std::move(split), program_stream::catalogue()), blocks};
+  }
   void declare_auxiliary() {
     for (size_t k = 0; k < n_st; ++k) {
       if (tc[k]) {
@@ -1304,7 +1316,7 @@ struct Exec : ExecBase {
         auxiliary[k] = TransposedRows{row_bytes(rows, cb), row_bytes(rows * Grid::blocks(cout[k]), cb)};
       } else if ((s2[k] || (pool[k] && mx[k] && psh[k].s == 2)) &&
                  (g.B * g.H * g.W * Grid::bw(cin[k])) % 256 == 0) {
-        auxiliary[k] = SplitRows{row_bytes(g.read_rows, 4 * cin[k])};
+        auxiliary[k] = describe_split_rows(k);
       } else if (s2[k]) {
         const auto& x = *tensor_arg(node(k), 0);
         const Grid gin(x.size(0), x.size(2), x.size(3));
@@ -1630,16 +1642,10 @@ struct Exec : ExecBase {
   // cin channels, block b at channel b * 128 of each phase.
   void emit_split(size_t k) {
     if (split_of[k] != int(k)) return;
-    const auto& sx = *tensor_arg(node(k), 0);
-    WindowStream s;
-    s.groups = sx.size(0);
-    s.wp = gfull.wp;
-    s.chunks = Grid::bw(cin[k]) / 64;
-    s.in_cin = split_src[k]->rs;
-    s.out_rs = Grid::blocks(cin[k]) > 1 ? 4 * cin[k] : 0;
-    s.split = sx.size(2);
+    const auto& plan = std::get<SplitRows>(auxiliary[k]);
+    const auto descriptor = window_stream::describe(plan.split.recipe, split_src[k]->rs);
     split_st[k] = stream.size();
-    for (int64_t b = 0; b < Grid::blocks(cin[k]); ++b) add_stream(stream, s);
+    for (int64_t block = 0; block < plan.blocks; ++block) add_stream(stream, descriptor);
   }
   // The prologue object of chunk `chunk` of a c-channel source.
   void object(uint8_t* o, const Src& s, int64_t chunk, int64_t c) {

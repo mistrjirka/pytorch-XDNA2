@@ -300,10 +300,10 @@ inline Descriptor describe(const Normal& recipe, const InputLayouts& inputs) {
   return std::visit([&](const auto& value) { return describe(value, inputs); }, recipe);
 }
 struct Split {
-  int64_t groups, wp, chunks, height;
-  Split(int64_t groups, int64_t wp, int64_t chunks, int64_t height)
-      : groups(groups), wp(wp), chunks(chunks), height(height) {
-    if (groups <= 0 || wp <= 0 || chunks <= 0 || height <= 0)
+  int64_t groups, wp, chunks, height, output_stride;
+  Split(int64_t groups, int64_t wp, int64_t chunks, int64_t height, int64_t output_stride = 0)
+      : groups(groups), wp(wp), chunks(chunks), height(height), output_stride(output_stride) {
+    if (groups <= 0 || wp <= 0 || chunks <= 0 || height <= 0 || output_stride < 0)
       throw std::runtime_error("split needs declared geometry");
   }
 };
@@ -319,6 +319,7 @@ inline Descriptor describe(const Split& recipe, int64_t stride) {
   stream.wp = recipe.wp;
   stream.chunks = recipe.chunks;
   stream.in_cin = stride;
+  stream.out_rs = recipe.output_stride;
   stream.apply_selectors(selectors(recipe));
   return stream;
 }

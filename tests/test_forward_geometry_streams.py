@@ -25,6 +25,8 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
         prerequisites = section("  void prerequisite_streams()", "  bool load_programs()")
         geometry = section("  WindowStream conv(", "  // An output buffer")
         forward = section("  void streams_tconv(", "  void streams_s2(")
+        forward += section("  SplitRows describe_split_rows(", "  void declare_auxiliary()")
+        forward += section("  void emit_split(size_t", "  // The prologue object of chunk")
         forward += section("  void declare_max_geometry_streams(", "  void streams_max(")
         backward = section("  void declare_upsample_geometry_streams(", "  void lower_upsample(")
         backward += section("  void declare_bn_geometry_streams(", "  void lower_bn(")
@@ -54,7 +56,7 @@ using WindowStream=window_stream::Descriptor;
 
 struct Grid {
 ''' + widths + r'''
-  int64_t groups=2,wp=18,gs=3,B=2,H=16;
+  int64_t groups=2,wp=18,gs=3,B=2,H=16,read_rows=324;
   int64_t conv_groups(int64_t c)const{return narrow(c)?4:groups;}
 ''' + geometry + r'''
 };
@@ -68,13 +70,17 @@ const Tensor* tensor_arg(const Node& n,size_t index){assert(index==0);return &n.
 struct Exec;
 struct Handler {coefficient_layout::Plan(Exec::*coefficient_destination)(size_t,int64_t,int64_t,int64_t)=nullptr;};
 struct Exec {
-  struct SplitRows {};
+  struct SplitRows {size_t bytes;program_stream::Required<window_stream::Split> split;int64_t blocks;};
   struct CoefficientWindow {coefficient_layout::Plan layout;WindowStream descriptor;};
   struct TapRecipe {window_stream::TapRows recipe;program_partition::Requirement needs;int64_t blocks;};
   struct Source {std::vector<int> at;int64_t rs;};
   struct TConvRuns {std::optional<Source> x;size_t s0=0;};
   std::vector<std::optional<TapRecipe>> tap_recipes{5};
   std::vector<TConvRuns> tcr{5};
+  std::vector<std::optional<Source>> split_src{5};
+  std::vector<int> split_of=std::vector<int>(5,-1);
+  std::vector<size_t> split_st=std::vector<size_t>(5,0);
+  static size_t row_bytes(int64_t rows,int64_t channels){auto result=window_inputs::rows_bytes(rows,channels);assert(result);return *result;}
   struct PhaseRecipe {std::array<program_stream::Required<window_stream::TapRows>,4> windows;Entry merge;int64_t blocks;};
   struct PhaseDx {Source dy,dy2;};
   std::vector<std::optional<PhaseRecipe>> phase_recipes{5};
@@ -103,7 +109,7 @@ struct Exec {
   std::vector<bool> bias=std::vector<bool>(5,false),k1=bias,k4=bias,stats=bias;
   struct PoolShape {int k=2,s=2;};
   std::vector<PoolShape> psh{5};
-  Grid g,gup,gh,gf;
+  Grid g,gup,gh,gf,gfull;
   std::vector<std::vector<Entry>> geometry_streams{5};
   std::vector<bool> tc=std::vector<bool>(5,false);
   std::vector<bool> s2{true,true,true,false,false},pool{false,false,false,true,true},mx{false,false,false,false,true};
@@ -122,14 +128,14 @@ int main(){
   auto& compiler_catalogue=program_stream::catalogue();
 SETUP
   compiler_catalogue.validate();
-  Exec e;e.auxiliary[2]=Exec::SplitRows{};e.nodes[3].input.shape={1,256,32,32};
+  Exec e;e.auxiliary[2]=e.describe_split_rows(2);e.nodes[3].input.shape={1,256,32,32};
   e.prerequisite_streams();
   assert(e.pstream.size()==2 && e.pidx==std::vector<int>({0,0,-1,1,-1}));
   const auto& phase=e.pstream[0].descriptor;const auto& pool=e.pstream[1].descriptor;
   assert(phase.phase==16 && phase.groups==2 && phase.wp==18 && phase.chunks==2 && phase.in_cin==128 && phase.out_rs==0);
   assert(pool.pool==32 && pool.groups==1 && pool.wp==34 && pool.chunks==2 && pool.in_cin==128);
   // Multi-block phase output keeps the existing explicit full row stride.
-  Exec wide;wide.auxiliary[2]=Exec::SplitRows{};wide.cin[0]=256;wide.nodes[0].input.shape[1]=256;
+  Exec wide;wide.auxiliary[2]=wide.describe_split_rows(2);wide.cin[0]=256;wide.nodes[0].input.shape[1]=256;
   wide.prerequisite_streams();
   assert(wide.pstream[0].descriptor.out_rs==1024 && wide.pidx[0]!=wide.pidx[1]);
   Handler matrix{&Exec::matrix},identity{&Exec::identity},missing;
@@ -146,7 +152,7 @@ SETUP
   // declare exact descriptors before preparation allocates those resources.
   for(int64_t c:{64,128,256})for(bool bias:{false,true})for(bool k1:{false,true})for(bool split:{false,true}){
     Exec q;q.cin[0]=q.cout[0]=c;q.bias[0]=bias;q.k1[0]=k1;q.k4[0]=!k1;
-    if(split)q.auxiliary[0]=Exec::SplitRows{};
+    if(split)q.auxiliary[0]=q.describe_split_rows(0);
     q.declare_conv_geometry_streams(0);assert(q.geometry_streams[0].size()==1);
     const auto& s=q.geometry_streams[0][0].descriptor;const auto chunks=c/64;
     assert(s.chunks==(k1?chunks:4*chunks)+int(bias) && s.prologue==(split?(k1?2:30):0));
@@ -283,6 +289,23 @@ SETUP
     }
     const auto& merge=q.stream.back().descriptor;assert(merge.merge==16 && merge.wp==18 && merge.chunks==chunks);
   }
+  for(int64_t channels:{64,128,256,512})for(int64_t stride:{128,512}) {
+    Exec q;q.cin[0]=channels;q.nodes[0].input.shape={3,channels,32,32};q.gfull.wp=34;
+    q.auxiliary[0]=q.describe_split_rows(0);
+    const auto& declared=std::get<Exec::SplitRows>(q.auxiliary[0]);
+    assert(declared.bytes==size_t(324*4*channels*2) && !q.split_src[0] && q.stream.empty());
+    assert(declared.split.needs.capabilities==std::set<std::string>{"window/engine/copy"});
+    q.split_of[0]=0;q.split_src[0]=Exec::Source{{7},stride};
+    q.cin[0]=1024;q.nodes[0].input.shape={7,1024,64,64};q.gfull.wp=66;
+    q.emit_split(0);assert(q.split_st[0]==0 && q.stream.size()==size_t(Grid::blocks(channels)));
+    for(const auto& entry:q.stream){const auto& split=entry.descriptor;
+      assert(split.groups==3 && split.wp==34 && split.chunks==Grid::bw(channels)/64 && split.split==32);
+      assert(split.in_cin==stride && split.out_rs==(channels>128?4*channels:0));
+    }
+    const size_t before=q.stream.size();q.split_of[0]=1;q.emit_split(0);assert(q.stream.size()==before);
+  }
+  bool invalid_output=false;try{window_stream::Split split{1,18,1,16,-1};}
+  catch(const std::runtime_error&){invalid_output=true;}assert(invalid_output);
   for(int64_t c:{64,128,256})for(const auto mode:{std::pair<int,int>{2,2},{3,2},{3,1}}){
     Exec q;q.cin[0]=c;q.mx[0]=true;q.psh[0]={mode.first,mode.second};q.declare_max_geometry_streams(0);
     const auto& s=q.geometry_streams[0].at(0).descriptor;

@@ -2054,6 +2054,22 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Shared forward split declarations
+
+Forward split allocation records now own their split primitive, kernel
+requirements and block count. Geometry comes from the original input metadata
+before data preparation. Multi-block phase output stride stays explicit.
+Late emission binds only the prepared source stride and reuses the declared
+primitive for every input block. Shared-split suppression and all target offsets
+remain unchanged.
+
+The same pure split builder serves forward and backward. A zero output stride
+keeps its existing packed-phase ABI. A positive stride retains the forward
+multi-block phase layout. Unknown input strides still reject. Tests cover
+64/128/256/512 channels, real late source widths, shared roots and changed
+private shapes after declaration. This does not complete composite source
+layouts, weight-update metadata or active whole-step selection.
+
 ### Declared pool-backward primitives
 
 Pool backward now declares its index-select matrix recipe, select count,
