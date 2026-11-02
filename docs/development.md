@@ -1976,6 +1976,22 @@ These descriptors do not require a tensor value or buffer. External main-stream
 layouts, composite/prerequisite input layouts, backward/state/optimizer lowering
 and complete whole-step selection remain unfinished.
 
+### Global forward row-layout candidates
+
+Normal forward inputs from earlier submissions can use the global row table.
+Exact reader/argument/writer identity must name a unique primary output with a
+matching full view and canonical row extent. Transformed, unknown and unsupported
+formats stay late. No future tensor lookup, pending callback or data read is used.
+
+Internal layouts remain required contracts. Global inputs form conditional
+candidates instead: execution consumes them only when actual row stride and
+block count match. Materialization or another format uses the same late
+constructor. A changed internal layout still rejects. Mixed local/global sum
+inputs follow the same rule, without changing source targets or affine data.
+`lazy_graph_declared_forward_boundary_windows` counts validated actual use.
+This remains format scaffolding until publication/lifetime authority guarantees
+future physical layouts. It does not remove host packs or activate selection.
+
 ### Early internal-row stream declarations
 
 Normal convolution and sum handlers construct window stream descriptors from

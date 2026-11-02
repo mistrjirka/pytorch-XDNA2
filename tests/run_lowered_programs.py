@@ -79,6 +79,7 @@ for name in names:
     if name == "resnet18":
         assert state_requests > 0, "planned optimizer state requests were not consumed"
         assert after["lazy_graph_declared_forward_windows"] > before["lazy_graph_declared_forward_windows"], "early internal-row streams were not consumed"
+        assert after["lazy_graph_declared_forward_boundary_windows"] > before["lazy_graph_declared_forward_boundary_windows"], "global forward row layouts were not consumed"
         assert after["lazy_graph_declared_backward_inputs"] > before["lazy_graph_declared_backward_inputs"], "early backward input declarations were not consumed"
         assert after["lazy_graph_declared_backward_windows"] > before["lazy_graph_declared_backward_windows"], "early backward window streams were not consumed"
         assert after["lazy_graph_declared_epilogue_windows"] > before["lazy_graph_declared_epilogue_windows"], "declared epilogue layouts were not consumed"
