@@ -20,7 +20,7 @@ class ParameterLayoutTest(unittest.TestCase):
             return native[begin:native.index(stop, begin)]
 
         forward = section("  void declare_conv_packing(", "  coefficient_layout::Plan matrix_coefficients(")
-        backward = section("  void declare_parameter_packing(", "  bool prepare_metadata()")
+        backward = section("  void declare_parameter_packing(", "  void declare_phase_recipe(")
         bind = section("  void request_parameter_layout(", "  virtual bool prepare_metadata()")
         source = r'''
 #include "parameter_layout.h"

@@ -2054,6 +2054,24 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Declared phase-gradient prerequisites
+
+Phase-dX prerequisites now retain four ordered tap recipes, their kernel
+requirements, the merge descriptor and output-block count before source
+preparation. Primary and optional shortcut reads keep their existing
+provenance. Actual row widths and buffer counts bind later through the shared
+tap core, with no repeated tensor-shape or tap-role reconstruction.
+
+Each output block emits phases 0 through 3 followed by its retained merge.
+The shortcut joins phase 0 only. A 4x4 source keeps the existing class-4 phase
+streams with `kernel=0`, not the different forward-transposed bias convention.
+Weight preparation, allocations, physical targets and full barriers are
+unchanged. The standalone contract checks narrow/blocked layouts, source
+order, shortcut placement and immutable declared geometry without NPU buffers.
+
+Other pool/upsample/split prerequisites, weight-update recipes and complete
+whole-step selection remain unfinished.
+
 ### Ordered tap-source recipes
 
 The pure matrix-row core now accepts ordered input-row and fixed-row sources.

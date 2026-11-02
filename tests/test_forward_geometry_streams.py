@@ -28,11 +28,14 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
         forward += section("  void declare_max_geometry_streams(", "  void streams_max(")
         backward = section("  void declare_upsample_geometry_streams(", "  void lower_upsample(")
         backward += section("  void declare_bn_geometry_streams(", "  void lower_bn(")
+        phases = section("  void declare_phase_recipe(", "  bool prepare_metadata()")
+        phases += section("  void emit_phase_windows(", "  // dY's buffers as the stream's input:")
         source = r'''
 #include "program_stream.h"
 #include "window_stream.h"
 using WindowStream=window_stream::Descriptor;
 #include "coefficient_layout.h"
+#include "backward_stage.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -50,6 +53,7 @@ struct Grid {
 ''' + geometry + r'''
 };
 struct Entry {std::string key;WindowStream descriptor;};
+using StreamList=std::vector<Entry>;
 void add_stream(std::vector<Entry>& list,const WindowStream& s){list.push_back({s.key(),s});}
 struct Tensor {std::array<int64_t,4> shape;int64_t size(size_t i)const{return shape.at(i);}};
 struct Node {Tensor input;};
@@ -64,9 +68,15 @@ struct Exec {
   struct TConvRuns {std::optional<Source> x;size_t s0=0;};
   std::vector<std::optional<TapRecipe>> tap_recipes{5};
   std::vector<TConvRuns> tcr{5};
+  struct PhaseRecipe {std::array<window_stream::TapRows,4> windows;std::array<program_partition::Requirement,4> needs;Entry merge;int64_t blocks;};
+  struct PhaseDx {Source dy,dy2;};
+  std::vector<std::optional<PhaseRecipe>> phase_recipes{5};
+  std::vector<PhaseDx> pdx{5};
+  std::vector<size_t> pre_stream=std::vector<size_t>(5,0);
+  std::vector<int64_t> cdy=std::vector<int64_t>(5,128);
   std::vector<Entry> stream;
   struct CoefTarget {int stage=-1;int slot=0;};
-  struct Stage {const Handler* handler=nullptr;};
+  struct Stage {const Handler* handler=nullptr;backward_inputs::Plan input_plan;};
   size_t n_st=5;
   std::vector<Stage> S{5};
   std::vector<Node> nodes=std::vector<Node>(5,Node{{{2,128,16,16}}});
@@ -75,7 +85,7 @@ struct Exec {
   std::vector<bool> bias=std::vector<bool>(5,false),k1=bias,k4=bias,stats=bias;
   struct PoolShape {int k=2,s=2;};
   std::vector<PoolShape> psh{5};
-  Grid g,gup;
+  Grid g,gup,gh;
   std::vector<std::vector<Entry>> geometry_streams{5};
   std::vector<bool> tc=std::vector<bool>(5,false);
   std::vector<bool> s2{true,true,true,false,false},pool{false,false,false,true,true},mx{false,false,false,false,true};
@@ -85,9 +95,10 @@ struct Exec {
   std::vector<CoefTarget> coef{5};
   std::vector<std::optional<CoefficientWindow>> coefficient_plans{5};
   const Node& node(size_t k)const{return nodes.at(k);}
+  const Tensor& planned_tensor(gradient_source::Read read)const{assert(read.operand==0);return nodes.at(size_t(read.reader)).input;}
   coefficient_layout::Plan matrix(size_t,int64_t blocks,int64_t chunks,int64_t){return coefficient_layout::matrix(blocks,chunks,2,10);}
   coefficient_layout::Plan identity(size_t,int64_t blocks,int64_t,int64_t slot){return coefficient_layout::identity(blocks,slot);}
-''' + coefficient + prerequisites + forward + backward + r'''
+''' + coefficient + prerequisites + forward + backward + phases + r'''
 };
 int main(){
   auto& compiler_catalogue=program_stream::catalogue();
@@ -148,6 +159,41 @@ SETUP
         else assert(descriptor.in_cin==input && descriptor.srcs.empty());
       }
       assert(q.stream[5*block+4].key==merge.key());
+    }
+  }
+  for(int64_t input:{64,128,256})for(int64_t output:{64,128,256})for(int kernel:{3,4})for(bool shortcut:{false,true}) {
+    if(kernel==4 && shortcut)continue;
+    Exec q;q.cdy[0]=input;q.cw[0]=output;q.nodes[1].input.shape[1]=64;
+    gradient_source::PhaseDx selected{gradient_source::dx_operands(0),std::nullopt,kernel};
+    if(shortcut)selected.shortcut=gradient_source::dx_operands(1);
+    q.S[0].input_plan.recipe=backward_inputs::Window{backward_inputs::Identity{
+      backward_inputs::Merged{gradient_source::Merged{selected}},true,0}};
+    q.declare_phase_recipe(0);
+    assert(q.phase_recipes[0] && q.stream.empty() && q.pdx[0].dy.at.empty());
+    for(const auto& need:q.phase_recipes[0]->needs)
+      assert(need.capabilities==std::set<std::string>({"window/engine/conv","window/fragment/prologue"}));
+    const size_t blocks=input>128?2:1;
+    q.pdx[0].dy=Exec::Source{std::vector<int>(blocks,7),input>128?128:input};
+    if(shortcut)q.pdx[0].dy2=Exec::Source{{9},64};
+    q.cdy[0]=q.cw[0]=512;q.g.wp=38;q.gh.wp=10;q.nodes[1].input.shape[1]=256;
+    q.emit_phase_windows(0);assert(q.pre_stream[0]==0 && q.stream.size()==5*size_t(Grid::blocks(output)));
+    for(size_t block=0;block<size_t(Grid::blocks(output));++block) {
+      for(size_t phase=0;phase<4;++phase) {
+        const auto& descriptor=q.stream[5*block+phase].descriptor;
+        const int cls=kernel==4?4:int(phase)+1;
+        const int64_t chunks=input/64+int(shortcut && phase==0);
+        std::vector<int64_t> classes(5,0);classes[size_t(cls)]=chunks;
+        assert(descriptor.groups==(output==64?4:2) && descriptor.wp==18 && descriptor.narrow==(output==64));
+        assert(descriptor.chunks==chunks && descriptor.classes==classes && descriptor.prologue==(int64_t(1)<<cls) && descriptor.kernel==0);
+        if(blocks==1 && !(shortcut && phase==0))assert(descriptor.in_cin==input && descriptor.srcs.empty());
+        else{
+          std::vector<std::pair<int64_t,int64_t>> sources(blocks,{input/int64_t(blocks)/64,input>128?128:input});
+          if(shortcut && phase==0)sources.emplace_back(1,64);
+          assert(descriptor.in_cin==0 && descriptor.srcs==sources);
+        }
+      }
+      const auto& merged=q.stream[5*block+4].descriptor;
+      assert(merged.merge==16 && merged.wp==18 && merged.chunks==Grid::bw(output)/64);
     }
   }
   for(int64_t c:{64,128,256})for(const auto mode:{std::pair<int,int>{2,2},{3,2},{3,1}}){

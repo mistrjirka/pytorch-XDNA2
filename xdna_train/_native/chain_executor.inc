@@ -3015,6 +3015,13 @@ struct Exec : ExecBase {
     program_partition::Requirement needs;
   };
   std::vector<std::optional<MatrixRecipe>> matrix_recipes = per_stage<std::optional<MatrixRecipe>>();
+  struct PhaseRecipe {
+    std::array<window_stream::TapRows, 4> windows;
+    std::array<program_partition::Requirement, 4> needs;
+    StreamList::value_type merge;
+    int64_t blocks;
+  };
+  std::vector<std::optional<PhaseRecipe>> phase_recipes = per_stage<std::optional<PhaseRecipe>>();
   std::vector<window_inputs::Inputs> inputs = per_stage<window_inputs::Inputs>();
   std::vector<bool> internal_inputs_declared = per_stage<bool>(false);
   std::vector<std::optional<window_inputs::Source>> prerequisite_input = per_stage<std::optional<window_inputs::Source>>();
@@ -3119,6 +3126,30 @@ struct Exec : ExecBase {
     }
   }
 
+  void declare_phase_recipe(size_t k) {
+    const auto* phase = S[k].input_plan.phase();
+    if (!phase) return;
+    const int64_t secondary = phase->shortcut ? Grid::pad(planned_tensor(phase->shortcut->gradient).size(1)) / 64 : 0;
+    auto describe = [&](int index) {
+      const int64_t cls = phase->kernel == 4 ? 4 : index + 1, prologue = int64_t(1) << cls;
+      program_stream::WindowSelectors fields{};
+      fields[program_stream::selector_index("prologue")] = prologue;
+      std::vector<window_stream::TapSource> sources{window_stream::InputRows{0, cdy[k] / 64, cls}};
+      if (index == 0 && secondary) sources.push_back(window_stream::InputRows{1, secondary, cls});
+      // Class 4 already selects the existing 4x4 phase taps. Keep kernel=0,
+      // unlike the distinct forward-transposed bias stream convention.
+      return window_stream::TapRows{{gh.conv_groups(cw[k]), gh.wp, Grid::narrow(cw[k]),
+                                    program_stream::window_features(fields)}, std::move(sources), prologue, 0};
+    };
+    std::array<window_stream::TapRows, 4> windows{describe(0), describe(1), describe(2), describe(3)};
+    std::array<program_partition::Requirement, 4> needs;
+    for (size_t index = 0; index < windows.size(); ++index)
+      needs[index] = program_stream::catalogue().select_features("conv3x3w", windows[index].matrix.features).needs;
+    StreamList merged;
+    add_stream(merged, g.merge(Grid::bw(cw[k]) / 64));
+    phase_recipes[k] = PhaseRecipe{std::move(windows), std::move(needs), std::move(merged.at(0)), Grid::blocks(cw[k])};
+  }
+
   bool prepare_metadata() override {
     if (!geometry()) return false;
     for (size_t k = 0; k < n_st; ++k) {
@@ -3126,6 +3157,7 @@ struct Exec : ExecBase {
       if (const auto* pool = S[k].input_plan.pool()) pool3[k] = pool->kernel == 3;
       if (!declare_auxiliary(k)) return false;
       declare_parameter_packing(k);
+      declare_phase_recipe(k);
       if (const auto declare = stage_handlers[k]->declare_geometry_streams) (this->*declare)(k);
     }
     declare_internal_window_inputs();
@@ -3315,15 +3347,16 @@ struct Exec : ExecBase {
     return v;
   }
   // A phase conv's input: dY's buffers (+ dY2's for phase 0) as (chunks, rs).
-  std::vector<std::pair<int64_t, int64_t>> dy_srcs(size_t k, bool with2) {
-    std::vector<std::pair<int64_t, int64_t>> v;
-    for (const OutsideSource* o : {&pdx[k].dy, with2 ? &pdx[k].dy2 : nullptr}) {
-      if (!o || o->at.empty()) continue;
-      const int64_t c = o == &pdx[k].dy ? cdy[k]
-          : Grid::pad(planned_tensor(S[k].input_plan.phase()->shortcut->gradient).size(1));
-      for (size_t j = 0; j < o->at.size(); ++j) v.emplace_back(c / int64_t(o->at.size()) / 64, o->rs);
+  void emit_phase_windows(size_t k) {
+    const auto& plan = phase_recipes.at(k).value();
+    window_stream::InputLayouts inputs{};
+    inputs[0] = {pdx[k].dy.rs, pdx[k].dy.at.size()};
+    inputs[1] = {pdx[k].dy2.rs, pdx[k].dy2.at.size()};
+    pre_stream[k] = stream.size();
+    for (int64_t block = 0; block < plan.blocks; ++block) {
+      for (const auto& recipe : plan.windows) add_stream(stream, window_stream::describe(recipe, inputs));
+      stream.push_back(plan.merge);
     }
-    return v;
   }
   // dY's buffers as the stream's input: one direct-rows source, or one per
   // buffer.
@@ -4308,31 +4341,7 @@ struct Exec : ExecBase {
         pre_stream[k] = stream.size();
         split(gf, Grid::bw(cdy[k]) / 64, dxt_rs[k]);
       }
-      if (const auto* phase = S[k].input_plan.phase()) {
-        // With a 1x1 shortcut (conv2): its dX lands on phase (0, 0) only, as
-        // more class-1 chunks of phase 0's conv (dY2, the transposed 1x1).
-        // Per dX block: the 4 phase convs, the merge of that block.
-        const int64_t cy2 = phase->shortcut ? Grid::pad(planned_tensor(phase->shortcut->gradient).size(1)) : 0;
-        pre_stream[k] = stream.size();
-        for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
-        for (int ph = 0; ph < 4; ++ph) {
-          const int64_t n = cdy[k] / 64 + (ph == 0 ? cy2 / 64 : 0);
-          // A 4x4: every phase the 2x2 taps of class 4 (dx_phase_taps).
-          const int cls = dx_k4(k) ? 4 : ph + 1;
-          auto s = gh.conv(c);
-          s.chunks = n;
-          s.classes.assign(5, 0);
-          s.classes[size_t(cls)] = n;
-          s.prologue = int64_t(1) << cls;
-          const auto srcs = dy_srcs(k, ph == 0);
-          if (srcs.size() == 1) s.in_cin = srcs[0].second;
-          else s.srcs = srcs;
-          s.narrow = Grid::narrow(c);
-          add_stream(stream, s);
-        }
-        add_stream(stream, g.merge(cb / 64));
-        }
-      }
+      if (S[k].input_plan.phase()) emit_phase_windows(k);
       (this->*stage_handlers[k]->lower)(k);
     }
   }
