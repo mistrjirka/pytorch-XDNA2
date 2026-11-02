@@ -520,6 +520,17 @@ if declarations:
     check("dW effective phase shapes", declared["primary"] == {
         "transform": "phases", "input": [2, 128, 6, 6], "gradient": [2, 64, 6, 6], "weight": [64, 128, 3, 3]}, str(declared))
     check("dW exact operand reads", declared["reads"] == [{"reader": 81, "operand": i} for i in range(3)])
+transformed_geometry = _C.plan_step_graph([dw_node])["transformed_dw_geometry"]
+check("transformed dW has effective geometry before jobs", len(transformed_geometry) == 1, str(transformed_geometry))
+if transformed_geometry:
+    candidate = transformed_geometry[0]
+    check("transformed dW native input geometry", candidate["primary"]["geometry"]["cin"] == 128 and
+          candidate["primary"]["geometry"]["chunks"] == 2 and not candidate["primary"]["geometry"]["stride2"], str(candidate))
+    check("transformed dW effective request does not alias original", candidate["primary"]["request"] == {
+        "input": [2,128,6,6], "gradient": [2,64,6,6], "weight": [64,128,3,3],
+        "stride": 1, "padding": 1, "transposed": False})
+    check("transformed dW absent stem is not selected", candidate["stem"] is None)
+
 changed = copy.deepcopy(dw_node)
 changed["args"][9][1] = False
 check("no declaration for an unrequested dW", _C.plan_step_graph([changed])["dw_operands"] == [])

@@ -772,6 +772,7 @@ const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometr
 std::atomic<uint64_t> g_planned_dw_operand_uses{0};
 const dw_stream::Plan* planned_dw_geometry(const dw_operand_geometry::Request& request);
 std::atomic<uint64_t> g_planned_dw_geometry_uses{0};
+std::atomic<uint64_t> g_planned_transformed_dw_geometry_uses{0};
 std::atomic<uint64_t> g_planned_optimizer_state_requests{0}, g_planned_optimizer_packing_requests{0}, g_boundary_optimizer_packing_requests{0};
 std::atomic<uint64_t> g_planned_optimizer_executions{0}, g_single_optimizer_executions{0};
 std::optional<uint64_t> planned_deferred_producer(const char* engine);
@@ -10261,8 +10262,12 @@ const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometr
 }
 const dw_stream::Plan* planned_dw_geometry(const dw_operand_geometry::Request& request) {
   if (!g_lazy_running) return nullptr;
-  const auto* retained = dw_execution::native_geometry(g_lazy_running->dw_recipe, request);
-  if (retained) g_planned_dw_geometry_uses.fetch_add(1, std::memory_order_relaxed);
+  if (const auto* retained = dw_execution::native_geometry(g_lazy_running->dw_recipe, request)) {
+    g_planned_dw_geometry_uses.fetch_add(1, std::memory_order_relaxed);
+    return retained;
+  }
+  const auto* retained = dw_execution::transformed_geometry(g_lazy_running->dw_recipe, request);
+  if (retained) g_planned_transformed_dw_geometry_uses.fetch_add(1, std::memory_order_relaxed);
   return retained;
 }
 
@@ -12700,6 +12705,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_boundary_source_snapshots"] = pybind11::int_(g_boundary_source_snapshots.load());
     out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
     out["lazy_graph_dw_geometry_uses"] = pybind11::int_(g_planned_dw_geometry_uses.load());
+    out["lazy_graph_transformed_dw_geometry_uses"] = pybind11::int_(g_planned_transformed_dw_geometry_uses.load());
     out["lazy_graph_optimizer_state_requests"] = pybind11::int_(g_planned_optimizer_state_requests.load());
     out["lazy_graph_optimizer_packing_requests"] = pybind11::int_(g_planned_optimizer_packing_requests.load());
     out["lazy_graph_optimizer_boundary_packing_requests"] = pybind11::int_(g_boundary_optimizer_packing_requests.load());

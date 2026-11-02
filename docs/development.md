@@ -2054,6 +2054,27 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Planned transformed dW candidates
+
+Transformed dW records retain scalar geometry and kernel requirements for
+both their primary effective operands and optional stem-row alternative.
+Metadata does not inspect future stem tags or choose the alternative. Existing
+source preparation still makes that decision. The recursive base dW consumes
+only a candidate whose effective request exactly matches its actual operands.
+Original transform matching stays separate and cannot return the outer recipe
+for an effective base request.
+
+An unsupported candidate stays an explicit `UnsupportedGeometry` alongside
+its logical transform. It is neither absent gradient work nor a verified
+program-resource conflict. Runtime fallback uses the same geometry core.
+The report adds `transformed_dw_geometry`, leaving existing native geometry
+and transformed operand reports unchanged. Tests cover both candidate shapes,
+exact matching and retained unsupported work. Real autoencoder execution must
+consume declared transformed geometry without changing its streams or losses.
+
+Complete physical source formats, optimizer stream requirements, common state
+and active whole-step program selection remain unfinished.
+
 ### Planned native dW geometry
 
 One declared dW list now carries either native scalar geometry or transformed

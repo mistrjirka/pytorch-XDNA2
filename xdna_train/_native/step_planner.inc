@@ -954,7 +954,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       if (auto native = native_dw_geometry(n))
         p.dw_declarations.push_back({i, gradient_source::dx_operands(i), std::move(*native)});
       else if (auto operands = transformed_dw_operands(n))
-        p.dw_declarations.push_back({i, gradient_source::dx_operands(i), std::move(*operands)});
+        p.dw_declarations.push_back({i, gradient_source::dx_operands(i),
+            dw_execution::declare_transformed(std::move(*operands), conv3x3w_strips, program_stream::catalogue())});
     }
     if (banned.count(i)) {
       p.placement[size_t(i)] = "host: alone in its submission";
@@ -2124,9 +2125,34 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     value["weight"] = plan.weight;
     return value;
   };
-  py::list native_dws;
+  auto scalar_geometry = [](const dw_execution::Native& native) {
+    const auto& geometry = native.work.recipe;
+    const auto& source = native.request;
+    py::dict value, request, numeric, needs;
+    request["input"] = source.input; request["gradient"] = source.gradient; request["weight"] = source.weight;
+    request["stride"] = source.stride; request["padding"] = source.padding; request["transposed"] = source.transposed;
+    numeric["batch"] = geometry.batch; numeric["cin"] = geometry.cin; numeric["cout"] = geometry.cout;
+    numeric["h"] = geometry.h; numeric["w"] = geometry.w; numeric["strips"] = geometry.strips;
+    numeric["strip_out"] = geometry.strip_out; numeric["grid_w"] = geometry.grid_w;
+    numeric["groups"] = geometry.groups; numeric["wp"] = geometry.wp;
+    numeric["chunks"] = geometry.chunks; numeric["cochunks"] = geometry.cochunks;
+    numeric["real_cin"] = geometry.real_cin; numeric["stride2"] = geometry.stride2;
+    py::list capabilities;
+    for (const auto& capability : native.work.needs.capabilities) capabilities.append(capability);
+    needs["profile"] = native.work.needs.profile; needs["capabilities"] = capabilities;
+    value["request"] = request; value["geometry"] = numeric; value["needs"] = needs;
+    return value;
+  };
+  auto candidate_geometry = [&](const dw_execution::Geometry& candidate) {
+    if (const auto* native = std::get_if<dw_execution::Native>(&candidate)) return scalar_geometry(*native);
+    py::dict unsupported;
+    unsupported["status"] = "unsupported";
+    return unsupported;
+  };
+  py::list native_dws, transformed_geometries;
   for (const auto& dw : p.dw_declarations) {
-    const auto* transformed = std::get_if<dw_operand_geometry::Choices>(&dw.recipe);
+    const auto* candidates = std::get_if<dw_execution::Transformed>(&dw.recipe);
+    const auto* transformed = candidates ? &candidates->operands : nullptr;
     const auto* native = std::get_if<dw_execution::Native>(&dw.recipe);
     py::dict value, request;
     const auto& source = transformed ? transformed->request : native->request;
@@ -2141,19 +2167,14 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     if (transformed) {
       value["primary"] = operand_plan(transformed->primary);
       value["stem"] = transformed->stem ? py::object(operand_plan(*transformed->stem)) : py::none();
+      py::dict candidates_report;
+      candidates_report["node"] = g[size_t(dw.node)].seq;
+      candidates_report["primary"] = candidate_geometry(candidates->primary);
+      candidates_report["stem"] = candidates->stem ? py::object(candidate_geometry(*candidates->stem)) : py::none();
+      transformed_geometries.append(candidates_report);
     } else {
-      const auto& geometry = native->work.recipe;
-      py::dict numeric, needs;
-      numeric["batch"] = geometry.batch; numeric["cin"] = geometry.cin; numeric["cout"] = geometry.cout;
-      numeric["h"] = geometry.h; numeric["w"] = geometry.w; numeric["strips"] = geometry.strips;
-      numeric["strip_out"] = geometry.strip_out; numeric["grid_w"] = geometry.grid_w;
-      numeric["groups"] = geometry.groups; numeric["wp"] = geometry.wp;
-      numeric["chunks"] = geometry.chunks; numeric["cochunks"] = geometry.cochunks;
-      numeric["real_cin"] = geometry.real_cin; numeric["stride2"] = geometry.stride2;
-      py::list capabilities;
-      for (const auto& capability : native->work.needs.capabilities) capabilities.append(capability);
-      needs["profile"] = native->work.needs.profile; needs["capabilities"] = capabilities;
-      value["geometry"] = numeric; value["needs"] = needs;
+      const auto scalar = scalar_geometry(*native);
+      value["geometry"] = scalar["geometry"]; value["needs"] = scalar["needs"];
     }
     py::list reads;
     for (const auto& read : {dw.inputs.gradient, dw.inputs.input, dw.inputs.weight}) {
@@ -2168,6 +2189,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
   }
   out["dw_operands"] = dw_operands;
   out["native_dw_geometry"] = native_dws;
+  out["transformed_dw_geometry"] = transformed_geometries;
   out["optimizer_steps"] = optimizers;
   py::list timeline;
   if (p.timeline) for (const auto& event : *p.timeline) {
