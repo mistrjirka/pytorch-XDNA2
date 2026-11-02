@@ -54,6 +54,7 @@ inline int64_t s2_dx_base(int64_t channels, int64_t mode, int phase, const std::
 }
 struct StateLayout {
   int64_t cin, cout, chunks, f_obs, d_obs;
+  int64_t f_s2, d_slot, d_s2;
   size_t state_bytes, parameter_bytes, forward_bytes, dx_bytes;
   std::string key, args;
 };
@@ -78,6 +79,9 @@ inline StateLayout state_layout(int64_t cin, int64_t cout, int64_t f_s2, int64_t
   StateLayout out{};
   out.cin = cin;
   out.cout = cout;
+  out.f_s2 = f_s2;
+  out.d_slot = d_slot;
+  out.d_s2 = d_s2;
   out.chunks = state_chunks(cin, cout);
   out.f_obs = layout_sum(f_s2 ? s2_fwd_objects(cin / 64, f_s2, taps) : layout_product(kSlot, cin / 64), 2);
   out.d_obs = layout_sum(d_s2 ? s2_dx_base(cout / 64, d_s2, 4, taps) : layout_product(d_slot, cout / 64), kDxSpare);

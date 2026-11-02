@@ -5306,7 +5306,8 @@ void follow_parameter_layout(Param& q, const Param* active) {
   q.d_s2 = active->d_s2;
 }
 
-Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, const StateLayout* initial = nullptr) {
+Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, const StateLayout* initial = nullptr,
+                const parameter_layout::Demand* demand = nullptr) {
   if (initial) {
     TORCH_CHECK(initial->cin == p.size(1) && initial->cout == p.size(0),
                 "optimizer initial state request does not match its parameter");
@@ -5323,7 +5324,10 @@ Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, c
     }
   }
   prune_parameters();
-  const auto layout = initial ? *initial : initial_state_layout(p.size(1), p.size(0), stride2_tap_counts());
+  auto layout = initial ? *initial : initial_state_layout(p.size(1), p.size(0), stride2_tap_counts());
+  if (const auto* active = parameter.active; active && active->cin == layout.cin && active->cout == layout.cout)
+    layout = state_layout(layout.cin, layout.cout, active->f_s2, active->d_slot, active->d_s2, stride2_tap_counts());
+  if (demand) layout = parameter_layout::requested_state_layout(layout, *demand, stride2_tap_counts());
   auto state = std::make_unique<Param>();
   auto& q = *state;
   q.m_owner = m.storage().getWeakStorageImpl();
@@ -5334,7 +5338,9 @@ Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, c
   q.chunks = layout.chunks;
   q.s = own_buffer(layout.state_bytes);
   apply_layout(q, layout);
-  follow_parameter_layout(q, parameter.active);
+  q.f_s2 = layout.f_s2;
+  q.d_slot = layout.d_slot;
+  q.d_s2 = layout.d_s2;
   parameter.states.push_back(std::move(state));
   return q;
 }
@@ -5711,10 +5717,10 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       const auto& parameter = optimizer_tensor_at(request->inputs.parameter.argument, *stack, base);
       const auto& first = optimizer_tensor_at(request->inputs.first_moment.argument, *stack, base);
       const auto& second = optimizer_tensor_at(request->inputs.second_moment.argument, *stack, base);
-      auto& q = state_of(parameter, first, second, &request->initial);
       const auto* local = invocation.packing ? invocation.packing->find(request->inputs.parameter) : nullptr;
       const auto boundary = boundary_layout(parameter, request->inputs.parameter.view);
       const auto* demand = boundary ? &*boundary : local;
+      auto& q = state_of(parameter, first, second, &request->initial, demand);
       if (demand) {
         apply_layout_demand(q, *demand);
         g_planned_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);

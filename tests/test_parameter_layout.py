@@ -71,6 +71,20 @@ struct Backward:Base {
 int main(){
   using namespace parameter_layout;
   const gradient_source::Read weight{0,1};
+  const std::array<int64_t,4> taps{1,2,2,4};
+  const auto initial=adam_layout::state_layout(128,256,3,10,2,taps);
+  for(bool forward:{false,true})for(bool dx:{false,true}){
+    Demand demand;if(forward)demand.require(parameter_layout::Forward{7});if(dx)demand.require(Dx{9,0});
+    const auto selected=requested_state_layout(initial,demand,taps);
+    const auto expected=adam_layout::state_layout(128,256,forward?7:3,dx?9:10,dx?0:2,taps);
+    assert(selected.key==expected.key && selected.args==expected.args && selected.forward_bytes==expected.forward_bytes);
+    assert(selected.dx_bytes==expected.dx_bytes && selected.parameter_bytes==expected.parameter_bytes);
+    assert(selected.state_bytes==initial.state_bytes && initial.f_s2==3 && initial.d_slot==10 && initial.d_s2==2);
+  }
+  bool invalid_demand=false;
+  try{Demand demand;demand.require(Dx{8,0});requested_state_layout(initial,demand,taps);}
+  catch(const std::invalid_argument&){invalid_demand=true;}
+  assert(invalid_demand);
   auto tensor=[](int64_t sid,int64_t offset=0){step_graph::Value v;v.kind=step_graph::Value::Tensor_;
     v.t.sid=sid;v.t.offset=offset;v.t.sizes={256,128,3,3};v.t.strides={1152,9,3,1};v.t.dtype="BFloat16";return v;};
   step_graph::Graph graph(3);

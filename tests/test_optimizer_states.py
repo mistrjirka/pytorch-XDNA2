@@ -16,6 +16,9 @@ class OptimizerStatesTest(unittest.TestCase):
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
         start = native.index("struct ParameterStates {")
         cache = native[start:native.index("// A buffer the parameter owns", start)]
+        start = native.index("void apply_layout(Param&")
+        allocate = native[start:native.index("// Layout requests belong", start)]
+        allocate = allocate.replace("void apply_layout(", "void allocate_layout(", 1)
         start = native.index("void follow_parameter_layout(")
         state = native[start:native.index("// Consumers declare packing", start)]
         start = native.index("void apply_layout_demand(")
@@ -81,23 +84,25 @@ XdnaAllocation* allocation_from_tensor(const at::Tensor& tensor){
   if(!a)throw std::runtime_error("missing fake allocation");return a;
 }
 using namespace adam_layout;
-struct Conv3x3wPacked {int tag=0;};
+struct Conv3x3wPacked {int tag=0;size_t bytes=0;};
 struct Param {
   std::weak_ptr<c10::StorageImpl> m_owner,v_owner;
   std::array<const c10::StorageImpl*,2> moment_storages{};
-  int64_t cin=0,cout=0,chunks=0,f_s2=0,d_slot=kSlot,d_s2=0;
+  int64_t cin=0,cout=0,chunks=0,f_s2=0,d_slot=kSlot,d_s2=0,f_obs=0,d_obs=0;
   uint64_t f_epoch=0;
-  std::shared_ptr<Conv3x3wPacked> s;
-  std::string key;
+  std::shared_ptr<Conv3x3wPacked> s,p,f,d;
+  std::vector<std::shared_ptr<Conv3x3wPacked>> f_views,d_views;
+  std::string key,args;
   std::array<std::optional<allocation_version::Stamp>,3> pmv;
 };
 std::atomic<uint64_t> g_planned_optimizer_state_requests{0};
 std::vector<std::weak_ptr<Conv3x3wPacked>> allocated;
-bool fail_layout=false;
-std::shared_ptr<Conv3x3wPacked> own_buffer(size_t){auto b=std::make_shared<Conv3x3wPacked>();allocated.push_back(b);return b;}
+bool fail_layout=false;size_t layout_calls=0;
+std::shared_ptr<Conv3x3wPacked> own_buffer(size_t bytes){auto b=std::make_shared<Conv3x3wPacked>();b->bytes=bytes;allocated.push_back(b);return b;}
 std::array<int64_t,4> stride2_tap_counts(){return {1,2,2,4};}
+''' + allocate + r'''
 void apply_layout(Param& q,const StateLayout& layout){
-  if(fail_layout)throw std::runtime_error("layout failed");q.key=layout.key;
+  if(fail_layout)throw std::runtime_error("layout failed");++layout_calls;allocate_layout(q,layout);
 }
 ''' + versions + cache + state + packing + r'''
 int main(){
@@ -110,7 +115,11 @@ int main(){
   size_t count=allocated.size();
   assert(&state_of(p,ma,va,&initial)==&a && allocated.size()==count && a.f_epoch==7 && a.f_s2==3);
   assert(g_planned_optimizer_state_requests==2);
+  count=allocated.size();const auto inherited_calls=layout_calls;
   auto& b=state_of(p,mb,vb,&initial);b.s->tag=22;
+  assert(allocated.size()==count+4 && layout_calls==inherited_calls+1);
+  const auto inherited=state_layout(128,128,3,9,2,stride2_tap_counts());
+  assert(b.f->bytes==inherited.forward_bytes && b.d->bytes==inherited.dx_bytes && b.p->bytes==inherited.parameter_bytes);
   assert(&a!=&b && a.s!=b.s && a.s->tag==11 && find_param(p)==&a);
   assert(b.f_s2==3 && b.d_slot==9 && b.d_s2==2);
   activate_param(p,b);assert(find_param(p)==&b);
@@ -155,10 +164,41 @@ int main(){
   fail_layout=false;request_layout(p,parameter_layout::Dx{10,3});
   assert(current->f_s2==1 && current->d_slot==10 && current->d_s2==3 && find_param(p)==&d);
   // A fresh inactive context can consume both directions without mutating the active one.
-  at::Tensor mf,vf;auto& fresh=state_of(p,mf,vf);const auto active_mode=d.f_s2;
+  at::Tensor mf,vf;const auto active_mode=d.f_s2;
   parameter_layout::Demand combined;combined.require(parameter_layout::Forward{7});combined.require(parameter_layout::Dx{9,0});
-  apply_layout_demand(fresh,combined);
+  count=allocated.size();const auto before_layout=layout_calls;
+  auto& fresh=state_of(p,mf,vf,&initial,&combined);
+  apply_layout_demand(fresh,combined); // The caller's existing use-point application is now a no-op.
+  assert(allocated.size()==count+4 && layout_calls==before_layout+1);
   assert(fresh.f_s2==7 && fresh.d_slot==9 && fresh.d_s2==0 && find_param(p)==&d && d.f_s2==active_mode && d.d_slot==10 && d.d_s2==3);
+  // Fresh contexts allocate only final S/F/D/P, including partial inherited demands.
+  for(int direction=0;direction<3;++direction){
+    at::Tensor mm,vv;parameter_layout::Demand demand;
+    if(direction!=1)demand.require(parameter_layout::Forward{7});
+    if(direction!=0)demand.require(parameter_layout::Dx{9,0});
+    count=allocated.size();const auto calls=layout_calls;
+    auto& q=state_of(p,mm,vv,&initial,&demand);
+    const auto expected=state_layout(128,128,direction==1?d.f_s2:7,direction==0?d.d_slot:9,
+                                     direction==0?d.d_s2:0,stride2_tap_counts());
+    assert(allocated.size()==count+4 && layout_calls==calls+1);
+    assert(q.s->bytes==expected.state_bytes && q.f->bytes==expected.forward_bytes && q.d->bytes==expected.dx_bytes);
+    assert(q.p->bytes==expected.parameter_bytes && q.key==expected.key && q.args==expected.args && find_param(p)==&d);
+  }
+  for(int64_t forward:{0,3,7})for(int64_t slot:{9,10})for(int64_t phase:{0,2}){
+    at::Tensor independent,mm,vv;parameter_layout::Demand demand;
+    demand.require(parameter_layout::Forward{forward});demand.require(parameter_layout::Dx{slot,phase});
+    count=allocated.size();const auto calls=layout_calls;
+    auto& q=state_of(independent,mm,vv,&initial,&demand);
+    const auto expected=state_layout(128,128,forward,slot,phase,stride2_tap_counts());
+    assert(allocated.size()==count+4 && layout_calls==calls+1 && !find_param(independent));
+    assert(q.f_s2==forward && q.d_slot==slot && q.d_s2==phase && q.f_epoch==0);
+    assert(q.s->bytes==expected.state_bytes && q.f->bytes==expected.forward_bytes && q.d->bytes==expected.dx_bytes);
+    assert(q.p->bytes==expected.parameter_bytes && q.key==expected.key && q.args==expected.args);
+    parameter_layout::Demand invalid;invalid.require(parameter_layout::Dx{8,0});
+    at::Tensor bad_m,bad_v;count=allocated.size();const auto states=params().at(independent.value.identity).states.size();
+    bool rejected=false;try{state_of(independent,bad_m,bad_v,&initial,&invalid);}catch(const std::invalid_argument&){rejected=true;}
+    assert(rejected && allocated.size()==count && params().at(independent.value.identity).states.size()==states);
+  }
   // A dead parameter at the same address cannot inherit contexts or packs.
   auto pslot=std::make_unique<c10::StorageImpl>();
   at::Tensor old_p(std::shared_ptr<c10::StorageImpl>(pslot.get(),[](auto*){})),mx,vx;

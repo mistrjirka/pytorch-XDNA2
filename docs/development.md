@@ -1797,11 +1797,18 @@ consumer lookup. Mode fields publish only after successful allocation/layout
 setup. A failure invalidates packed readiness so a later call can retry safely.
 
 These are requirements, not proof of a ready physical layout. Forward
-whole-source/composite admission remains live compatibility work. Initial buffer
-allocation still consumes its declared default before the consumer demands.
-Context-specific initial allocation, full graph-version/layout propagation and
-device-only state handoffs remain B4/B5/D3 work. No new resident
-source format, program selection or pack-removal claim follows from this move.
+whole-source/composite admission remains live compatibility work. Fresh state
+now resolves the initial recipe, compatible active-context modes and exact
+consumer demand before allocating S/F/D/P once. Each layout recipe retains its
+packing modes alongside sizes and stream metadata, so allocation never recovers
+modes from a key string. Missing directions inherit the existing recipe. This
+occurs only at the optimizer event, after declared read/write preparation.
+
+Existing contexts still return through the old use-point mutation path. No
+existing state is reset and the active context changes only after a completed
+update. Full graph-version/layout propagation and device-only state handoffs
+remain B4/B5/D3 work. No new resident source format, program selection or
+host-pack removal is claimed.
 
 Compiled actual-method tests cover split/bias combinations, dense/phase source
 coexistence, wrong-weight rejection, missing/ambiguous reads and shortcut bounds.
@@ -1842,9 +1849,9 @@ construction publishes only after allocation/layout setup succeeds.
 
 At optimizer use, another context follows the active parameter's consumer layout
 without resetting ordinary existing-state layouts or mutating earlier readers.
-The initial declared allocation is still consumed first. TODO(B4/B5): declare
-context-specific initial layouts to avoid temporary default-layout allocations
-when introducing another context. Switching contexts can still read/pack P/G
+Fresh contexts resolve the initial recipe and demanded formats before their
+first allocation. Existing-context layout unification remains B4/B5 work.
+Switching contexts can still read/pack P/G
 from the current value. Direct state/version handoffs remain B4/D3 work, not a
 reason to force moment states through the host or leave convolutions on CPU.
 

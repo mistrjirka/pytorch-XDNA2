@@ -27,6 +27,16 @@ struct Demand {
     else dx = std::get<Dx>(packing);
   }
 };
+// Resolve both requested output formats before first-state allocation. Missing
+// directions inherit the supplied recipe, not an unrelated runtime default.
+inline adam_layout::StateLayout requested_state_layout(const adam_layout::StateLayout& initial, const Demand& demand,
+                                                       const std::array<int64_t, 4>& taps) {
+  return adam_layout::state_layout(initial.cin, initial.cout,
+      demand.forward ? demand.forward->stride2 : initial.f_s2,
+      demand.dx ? demand.dx->slot : initial.d_slot,
+      demand.dx ? demand.dx->stride2 : initial.d_s2, taps);
+}
+
 inline bool same_boundary_view(const step_graph::Tensor& a, const step_graph::Tensor& b) {
   return std::tie(a.sizes, a.strides, a.offset, a.dtype, a.xdna) == std::tie(b.sizes, b.strides, b.offset, b.dtype, b.xdna);
 }

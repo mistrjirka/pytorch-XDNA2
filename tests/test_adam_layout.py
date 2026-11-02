@@ -42,6 +42,7 @@ int main() {
   int64_t cin, cout, f_s2, slot, d_s2;
   while (std::cin >> cin >> cout >> f_s2 >> slot >> d_s2) {
     const auto p = state_layout(cin, cout, f_s2, slot, d_s2, taps);
+    assert(p.f_s2 == f_s2 && p.d_slot == slot && p.d_s2 == d_s2);
     std::cout << p.chunks << ' ' << p.f_obs << ' ' << p.d_obs << ' ' << p.state_bytes << ' '
               << p.parameter_bytes << ' ' << p.forward_bytes << ' ' << p.dx_bytes << '|' << p.key << '|' << p.args << '\n';
   }
