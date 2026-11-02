@@ -101,6 +101,92 @@ struct Descriptor {
 };
 using InputLayouts = std::array<forward_row_values::InputLayout, 2>;
 
+struct DirectRows {
+  int64_t stride;
+  explicit DirectRows(int64_t stride) : stride(stride) {
+    if (stride <= 0) throw std::runtime_error("matrix rows need a positive stride");
+  }
+};
+struct SourceRows {
+  std::vector<std::pair<int64_t, int64_t>> values;
+  explicit SourceRows(std::vector<std::pair<int64_t, int64_t>> values) : values(std::move(values)) {
+    if (this->values.empty() || std::any_of(this->values.begin(), this->values.end(), [](const auto& source) {
+          return source.first <= 0 || source.second <= 0;
+        })) throw std::runtime_error("matrix rows need declared source chunks and strides");
+  }
+};
+struct MatrixOperands {
+  int64_t chunks;
+  std::variant<DirectRows, SourceRows> rows;
+  std::optional<std::array<int64_t, 5>> classes;
+  int64_t prologue, kernel;
+};
+struct MatrixRows {
+  int64_t groups, wp;
+  bool narrow;
+  program_stream::WindowFeatures features;
+  std::optional<MatrixOperands> fixed_inputs;
+  MatrixRows(int64_t groups, int64_t wp, bool narrow, program_stream::WindowFeatures features,
+             std::optional<MatrixOperands> fixed_inputs = std::nullopt)
+      : groups(groups), wp(wp), narrow(narrow), features(features), fixed_inputs(std::move(fixed_inputs)) {
+    if (groups <= 0 || wp <= 0) throw std::runtime_error("matrix rows need a positive grid");
+  }
+};
+inline MatrixOperands matrix_operands(window_inputs::Layout layout) {
+  MatrixOperands inputs{layout.chunks,
+      layout.direct_dense ? std::variant<DirectRows, SourceRows>{DirectRows{layout.sources.at(0).second}}
+                          : std::variant<DirectRows, SourceRows>{SourceRows{std::move(layout.sources)}},
+      std::nullopt, layout.prologue_mask, 0};
+  if (layout.identity_chunks) inputs.classes = std::array<int64_t, 5>{layout.dense_chunks, layout.identity_chunks, 0, 0, 0};
+  return inputs;
+}
+inline std::optional<window_inputs::EpilogueLayout> bind_epilogue(const MatrixRows& recipe, int64_t mask, int64_t dot) {
+  if (!recipe.features.test(program_stream::selector_index("epilogue"))) return std::nullopt;
+  if (mask <= 0 || dot < 0) throw std::runtime_error("backward window mask layout is undeclared");
+  return window_inputs::EpilogueLayout{mask, dot};
+}
+inline Descriptor describe(const MatrixRows& recipe, MatrixOperands inputs,
+                           const std::optional<window_inputs::EpilogueLayout>& epilogue = std::nullopt) {
+  if (inputs.chunks <= 0) throw std::runtime_error("matrix rows need positive input chunks");
+  Descriptor stream;
+  stream.groups = recipe.groups;
+  stream.wp = recipe.wp;
+  stream.narrow = recipe.narrow;
+  stream.chunks = inputs.chunks;
+  if (const auto* direct = std::get_if<DirectRows>(&inputs.rows)) stream.in_cin = direct->stride;
+  else {
+    stream.srcs = std::move(std::get<SourceRows>(inputs.rows).values);
+    int64_t remaining = inputs.chunks;
+    for (const auto& source : stream.srcs) {
+      if (source.first > remaining) throw std::runtime_error("matrix source chunks exceed their declaration");
+      remaining -= source.first;
+    }
+    if (remaining) throw std::runtime_error("matrix source chunks do not cover their declaration");
+  }
+  if (inputs.classes) {
+    int64_t remaining = inputs.chunks;
+    for (int64_t count : *inputs.classes) {
+      if (count < 0 || count > remaining) throw std::runtime_error("matrix tap classes differ from their input chunks");
+      remaining -= count;
+    }
+    if (remaining) throw std::runtime_error("matrix tap classes do not cover their input chunks");
+    stream.classes.assign(inputs.classes->begin(), inputs.classes->end());
+  }
+  stream.prologue = inputs.prologue;
+  stream.kernel = inputs.kernel;
+  stream.stats = recipe.features.test(program_stream::selector_index("stats"));
+  if (recipe.features.test(program_stream::selector_index("epilogue")) != bool(epilogue))
+    throw std::runtime_error("matrix epilogue layout differs from its declaration");
+  if (epilogue) {
+    if (epilogue->mask_stride <= 0 || epilogue->dot_stride < 0) throw std::runtime_error("matrix epilogue layout is invalid");
+    stream.epilogue = epilogue->mask_stride;
+    stream.epi_dot = epilogue->dot_stride;
+  }
+  if (program_stream::window_features(stream.selectors()) != recipe.features)
+    throw std::runtime_error("window features changed after declaration");
+  return stream;
+}
+
 // These are numerical engine recipes, not graph roles or source compositions.
 // Binding source layouts later must not revisit mutable executor geometry.
 struct Convolution {
@@ -146,21 +232,20 @@ inline Descriptor describe(const Convolution& recipe, const InputLayouts& inputs
   const int64_t per = recipe.channels / int64_t(input.blocks);
   if (input.row_stride < per) throw std::runtime_error("forward window source rows overlap channels");
   const int64_t chunks = recipe.channels / 64, total = chunks + int64_t(recipe.bias);
-  Descriptor stream;
-  stream.groups = recipe.groups;
-  stream.wp = recipe.wp;
-  stream.chunks = total;
-  if (input.blocks == 1 && !recipe.bias) stream.in_cin = input.row_stride;
-  else {
-    for (size_t block = 0; block < input.blocks; ++block) stream.srcs.emplace_back(per / 64, input.row_stride);
-    if (recipe.bias) stream.srcs.emplace_back(1, 64);
+  MatrixOperands operands{total, DirectRows{input.row_stride}, std::nullopt,
+                          recipe.pointwise ? 2 : 1, 0};
+  if (input.blocks != 1 || recipe.bias) {
+    std::vector<std::pair<int64_t, int64_t>> sources;
+    for (size_t block = 0; block < input.blocks; ++block) sources.emplace_back(per / 64, input.row_stride);
+    if (recipe.bias) sources.emplace_back(1, 64);
+    operands.rows = SourceRows{std::move(sources)};
   }
-  if (recipe.pointwise) stream.classes = {0, total, 0, 0, 0};
-  else if (recipe.bias) stream.classes = {chunks, 1, 0, 0, 0};
-  stream.apply_selectors(selectors(recipe));
-  stream.narrow = recipe.narrow;
-  return stream;
+  if (recipe.pointwise) operands.classes = std::array<int64_t, 5>{0, total, 0, 0, 0};
+  else if (recipe.bias) operands.classes = std::array<int64_t, 5>{chunks, 1, 0, 0, 0};
+  return describe(MatrixRows{recipe.groups, recipe.wp, recipe.narrow,
+                             program_stream::window_features(selectors(recipe))}, std::move(operands));
 }
+
 inline Descriptor describe(const Sum& recipe, const InputLayouts& inputs) {
   if (!inputs[0].blocks || !inputs[1].blocks || inputs[0].row_stride <= 0 || inputs[1].row_stride <= 0)
     throw std::runtime_error("normal sum needs declared source row strides");

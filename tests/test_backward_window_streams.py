@@ -22,7 +22,7 @@ class BackwardWindowStreamsTest(unittest.TestCase):
             return native[at:native.index(stop, at)]
         widths = section("  static bool narrow(", "  // Groups of a conv stream")
         geometry = section("  WindowStream conv(", "  // The sum stage of two")
-        methods = section("  program_stream::WindowFeatures describe_window_features(", "  void lower_window(")
+        methods = section("  window_stream::MatrixRows describe_matrix_recipe(", "  void lower_window(")
         handoffs = section("  const row_declarations::Declaration* declared_rows(", "  void declare_values(")
         handoffs = handoffs.replace(" override {", " {")
         source = r'''
@@ -47,19 +47,18 @@ struct Entry {std::string key,arguments;WindowStream descriptor;};
 using StreamList=std::vector<Entry>;
 void add_stream(std::vector<Entry>& entries,const WindowStream& s){entries.push_back({s.key(),s.args(),s});}
 struct Exec;
-struct Handler {bool epilogue=false;WindowStream(Exec::*describe_window)(size_t,int64_t,int64_t)=nullptr;
-  program_stream::WindowFeatures(Exec::*describe_window_features)(size_t)=nullptr;};
+struct Handler {bool epilogue=false;window_stream::MatrixRows(Exec::*describe_matrix_recipe)(size_t)=nullptr;};
 struct Exec {
   size_t n_st=1;Grid g;
   std::vector<BackwardStage> S{1};
   std::vector<int64_t> cw{128},cdy{256};
   std::vector<const Handler*> stage_handlers{1};
   std::vector<bool> internal_inputs_declared{true};
-  struct WindowMode {program_stream::WindowFeatures features;program_partition::Requirement needs;};
-  std::vector<std::optional<WindowMode>> window_modes{1};
+  struct MatrixRecipe {window_stream::MatrixRows recipe;program_partition::Requirement needs;};
+  std::vector<std::optional<MatrixRecipe>> matrix_recipes{1};
   std::vector<window_inputs::Inputs> inputs{1};
   std::vector<std::vector<Entry>> geometry_streams{1};
-  struct EpilogueWindow {row_declarations::EpilogueLayout layout;Entry descriptor;};
+  struct EpilogueWindow {window_inputs::EpilogueLayout layout;Entry descriptor;};
   std::vector<std::optional<EpilogueWindow>> epilogue_windows{1};
   std::shared_ptr<const step_graph::Dataflow> provenance;
 ''' + methods + handoffs + r'''
@@ -68,8 +67,7 @@ int main(){
   auto& catalogue=program_stream::catalogue();
 SETUP
   catalogue.validate();
-  Handler window{false,&Exec::describe_window,&Exec::describe_window_features},
-    epilogue{true,&Exec::describe_window,&Exec::describe_window_features},other;
+  Handler window{false,&Exec::describe_matrix_recipe},epilogue{true,&Exec::describe_matrix_recipe},other;
   using namespace window_inputs;
   for(int64_t width:{64,128,256})for(bool dense_prologue:{false,true})for(bool identity:{false,true}){
     Exec e;e.stage_handlers[0]=&window;e.cw[0]=width;
@@ -88,8 +86,8 @@ SETUP
     else assert(s.in_cin==128 && s.srcs.empty() && s.classes.empty());
     // Unknown tensor layout must stay late even though the constructor is shared.
     e.geometry_streams[0].clear();e.internal_inputs_declared[0]=false;
-    e.declare_internal_window_streams();assert(e.geometry_streams[0].empty() && e.window_modes[0]);
-    assert(e.window_modes[0]->needs.capabilities.count("window/engine/conv"));
+    e.declare_internal_window_streams();assert(e.geometry_streams[0].empty() && e.matrix_recipes[0]);
+    assert(e.matrix_recipes[0]->needs.capabilities.count("window/engine/conv"));
     e.internal_inputs_declared[0]=true;e.stage_handlers[0]=&epilogue;
     e.declare_internal_window_streams();assert(e.geometry_streams[0].empty());
     const auto masked=e.describe_window(0,256,128);assert(masked.epilogue==256 && masked.epi_dot==128);
@@ -102,6 +100,9 @@ SETUP
   const auto& split=transposed.geometry_streams[0].at(0).descriptor;
   assert(split.chunks==8 && split.in_cin==512 && split.prologue==30 && split.kernel==4);
   assert(split.classes==std::vector<int64_t>({0,2,2,2,2}));
+  transposed.g.wp=38;transposed.cw[0]=transposed.cdy[0]=64;
+  const auto retained=transposed.describe_window(0,0,0);
+  assert(retained.key()==split.key() && retained.args()==split.args());
   // Features exist with neither input rows nor a mask stride. The actual
   // descriptor must still await a real width and agree with that declaration.
   Exec unknown;unknown.stage_handlers[0]=&epilogue;unknown.internal_inputs_declared[0]=false;
@@ -109,26 +110,33 @@ SETUP
     backward_inputs::Identity{backward_inputs::Tensor{0},true,0}};
   unknown.S[0].input_plan.tensors={{0,0}};
   unknown.declare_internal_window_streams();assert(unknown.geometry_streams[0].empty() && unknown.inputs[0].empty());
-  assert(unknown.window_modes[0] && unknown.window_modes[0]->needs.capabilities==std::set<std::string>({
+  assert(unknown.matrix_recipes[0] && unknown.matrix_recipes[0]->needs.capabilities==std::set<std::string>({
     "window/engine/conv","window/fragment/prologue","window/fragment/epilogue"}));
   bool no_width=false;try{unknown.describe_window(0,0,0);}catch(const std::runtime_error&){no_width=true;}assert(no_width);
   unknown.inputs[0]={{TensorRows{0},2,512,Weights::Identity,true}};
   for(int64_t mask_width:{128,256,512}) {
     auto descriptor=unknown.describe_window(0,mask_width,0);assert(descriptor.epilogue==mask_width);
     const auto actual=program_stream::catalogue().select("conv3x3w",descriptor.selectors());
-    assert(actual.needs.capabilities==unknown.window_modes[0]->needs.capabilities);
+    assert(actual.needs.capabilities==unknown.matrix_recipes[0]->needs.capabilities);
   }
   unknown.inputs[0][0].prologue=false;
   bool mismatch=false;try{unknown.describe_window(0,128,0);}catch(const std::runtime_error&){mismatch=true;}assert(mismatch);
   unknown.S[0].input_plan.recipe=backward_inputs::Window{};
-  bool missing=false;try{unknown.declare_window_modes();}catch(const std::invalid_argument&){missing=true;}assert(missing);
-  Handler incomplete{true,&Exec::describe_window};unknown.stage_handlers[0]=&incomplete;
-  bool missing_handler=false;try{unknown.declare_window_modes();}catch(const std::runtime_error&){missing_handler=true;}assert(missing_handler);
+  bool missing=false;try{unknown.declare_matrix_recipes();}catch(const std::invalid_argument&){missing=true;}assert(missing);
+  unknown.stage_handlers[0]=&other;unknown.declare_matrix_recipes();assert(!unknown.matrix_recipes[0]);
+  bool missing_recipe=false;try{unknown.describe_window(0,128,0);}catch(const std::bad_optional_access&){missing_recipe=true;}assert(missing_recipe);
+  const auto feature=program_stream::window_features(program_stream::WindowSelectors{});
+  const window_stream::MatrixRows matrix{1,18,false,feature};
+  bool bad_chunks=false;try{window_stream::describe(matrix,window_stream::MatrixOperands{
+    2,window_stream::SourceRows{{{1,128}}},std::nullopt,0,0});}catch(const std::runtime_error&){bad_chunks=true;}assert(bad_chunks);
+  bool bad_classes=false;try{window_stream::describe(matrix,window_stream::MatrixOperands{
+    2,window_stream::DirectRows{128},std::array<int64_t,5>{3,0,0,0,0},0,0});}catch(const std::runtime_error&){bad_classes=true;}assert(bad_classes);
+  bool missing_sources=false;try{window_stream::SourceRows empty({});}catch(const std::runtime_error&){missing_sources=true;}assert(missing_sources);
   // The actual handoff consumes only declared views/writers, with no tensors or BOs.
   Exec e;e.stage_handlers[0]=&epilogue;
   e.inputs[0]={{StageRows{0,0,true},2,128,Weights::Identity,false}};
   e.S[0].input_plan.recipe=backward_inputs::Window{backward_inputs::Identity{backward_inputs::StageRows{0,0},false,0}};
-  e.declare_window_modes();
+  e.declare_matrix_recipes();
   e.S[0].mask=backward_mask::Plan{{1,1},backward_mask::Linear{}};
   step_graph::Tensor view;view.sid=7;view.dtype="BFloat16";view.xdna=true;
   view.sizes={1,128,16,16};view.strides={32768,256,16,1};

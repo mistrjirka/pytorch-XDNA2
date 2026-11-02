@@ -50,6 +50,10 @@ struct RowStorage {
   int64_t strips, wp, rows, row_stride, block_stride, margin, base;
   size_t bytes;
 };
+struct EpilogueLayout {
+  int64_t mask_stride, dot_stride;
+  bool matches(int64_t mask, int64_t dot) const { return mask_stride == mask && dot_stride == dot; }
+};
 struct RowRead {
   int64_t wp, rows, channels, read_rows, block;
 };

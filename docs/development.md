@@ -2054,6 +2054,30 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Shared matrix-row primitive
+
+Forward convolution and normal backward windows now lower through one pure
+matrix-row descriptor builder. Its input format is explicitly direct rows or a
+nonempty list of source rows. Optional five-class tap counts are separate from
+graph source provenance. Missing chunks, incomplete sources and inconsistent
+tap counts reject before key construction.
+
+Backward handlers provide one complete recipe, replacing separate optional
+feature and descriptor callbacks. Metadata retains geometry, kernel features
+and any fixed tap/input layout. The transposed split's existing four tap
+classes, kernel and padding prologue are fixed there. Other windows bind their
+actual source layouts later without revisiting executor geometry.
+
+The shared physical epilogue layout lives in `window_inputs.h`. Kernel features
+can require an epilogue while its real strides remain unknown. The builder
+still requires those strides and checks the completed descriptor against its
+feature declaration. Conditional graph provenance does not become a padding
+or physical-availability guarantee.
+
+The same pure primitive builds forward descriptors and preserves their keys.
+Specialized prerequisite/coef/upsample controllers, common execution state,
+whole-step selection and complete state/version authority remain open.
+
 ### Pure normal-window recipes
 
 `window_stream.h` owns the address-free descriptor codec and normal convolution
