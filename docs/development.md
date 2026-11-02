@@ -1932,6 +1932,25 @@ exact saved gradient across two optimizer updates in graph-off and graph-on
 execution. Its second update supplies a different explicit gradient without
 another backward. Existing steady-training direct-G counts remain strict.
 
+### Backward input instructions
+
+The generic backward input projection reads the declared `Window.prologue` bit
+for primary and extra identity inputs. It has no execution-role enum and does
+not infer padding from an epilogue mask or result-publication mode.
+
+The remaining pure planner adapter finalizes that bit before submission-local
+source translation. It preserves the existing rule for selected epilogues with
+local extra rows from other producer roles. An extra outside the submission
+stays a finished tensor read and does not acquire a local-row padding rule.
+The adapter copies the recipe, so one submission cannot mutate a cached source
+recipe used elsewhere.
+
+This removes `BackwardStage::Kind`, not the planner's `Kind` or its padding
+policy. Full producer/consumer padding declarations must replace that adapter.
+A mask alone does not prove that stored border rows are zero. Family-specific
+state and source-form adapters, complete B4 authority and active whole-step
+program selection remain open.
+
 ### Forward handler relations and effects
 
 Coefficient handlers declare their logical producer/consumer links in metadata.
@@ -1949,7 +1968,7 @@ input execution is introduced. The source type is shared with handlers but its
 buffers/keepers remain owned by the existing execution state.
 
 The duplicate forward `ChainStage::Kind` enum is removed. This does not remove
-the planner's `Kind`, retained shape/source-form flags, backward input-padding
+the planner's `Kind`, retained shape/source-form flags, planner input-padding
 adapters or the two family-specific states. Those remain B2/B3 work. Complete
 source layouts, active whole-step selection and general C1/D/E remain open.
 

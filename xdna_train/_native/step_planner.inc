@@ -253,6 +253,21 @@ struct Submission {
   int start = 0;  // node: the submission runs before it
   std::vector<int> stages;
 };
+// TODO(B2/B3): replace this remaining planner-role padding policy with full
+// producer/consumer layout declarations. An epilogue mask does not prove its
+// stored border rows are zero. Preserve the existing local-extra policy once,
+// before localization, so input projection consumes only declared instructions.
+gradient_source::Selected backward_input_recipe(const std::vector<Stage>& stages, const Submission& sub, size_t k) {
+  const auto& stage = stages.at(k);
+  auto selected = stage.gradient_inputs;
+  if (auto* window = std::get_if<gradient_source::Window>(&selected); window && stage.kind == Kind::Epi)
+    for (const auto& term : stage.extras)
+      if (const auto* rows = std::get_if<gradient_source::StageRows>(&term.source))
+        if (std::find(sub.stages.begin(), sub.stages.end(), rows->stage) != sub.stages.end())
+          window->prologue = window->prologue || stages.at(size_t(rows->stage)).kind != Kind::Epi;
+  return selected;
+}
+
 struct DeferredProducer { int node; std::string engine; };
 struct BatchStart {
   int after;

@@ -4318,13 +4318,12 @@ BackwardChain backward_chain(const Plan& p, const Submission& sub) {
   for (int k : sub.stages) {
     const auto& st = p.stages[size_t(k)];
     BackwardStage bs;
-    bs.kind = st.kind == Kind::Epi ? BackwardStage::Epi : st.kind == Kind::BnB ? BackwardStage::Bn
-            : st.kind == Kind::Dx ? BackwardStage::Dx : st.kind == Kind::Up ? BackwardStage::Up : BackwardStage::Sum;
     const auto& id = catalogue().stage_handlers.at("bwd").at(kKindNames[int(st.kind)]);
     bs.handler = id;
-    bs.gradient_inputs = gradient_source::localize(st.gradient_inputs, [&](int stage) { return local_index(sub, stage); });
+    bs.gradient_inputs = gradient_source::localize(backward_input_recipe(p.stages, sub, size_t(k)),
+                                                  [&](int stage) { return local_index(sub, stage); });
     bs.mask = st.mask;
-    TORCH_CHECK(bs.kind != BackwardStage::Epi || bs.mask, "backward epilogue has no planned mask");
+    TORCH_CHECK(st.kind != Kind::Epi || bs.mask, "backward epilogue has no planned mask");
     if (bs.mask) bs.mask->read();
     bs.results = st.results;
     for (const auto& term : st.extras) {

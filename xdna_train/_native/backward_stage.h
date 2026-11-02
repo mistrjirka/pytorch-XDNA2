@@ -157,7 +157,6 @@ inline const char* deferred_name(LazyResult kind) {
 }  // namespace backward_results
 
 struct BackwardStage {
-  enum Kind { Epi, Bn, Sum, Dx, Up } kind = Epi;
   std::string handler;  // Catalogue ID, resolved by the runtime owner.
   size_t node = 0;
   gradient_source::Selected gradient_inputs;
@@ -191,11 +190,7 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
     return plan;
   }
   const auto& selected = std::get<gradient_source::Window>(stage.gradient_inputs);
-  bool prologue = selected.prologue;
-  if (stage.kind == BackwardStage::Epi)
-    for (const auto& term : stage.extras)
-      if (const auto* rows = std::get_if<gradient_source::StageRows>(&term.source))
-        prologue = prologue || stages.at(size_t(rows->stage)).kind != BackwardStage::Epi;
+  const bool prologue = selected.prologue;
   auto tensor = [&](gradient_source::Read read) {
     if (read.reader < 0 || read.operand < 0) throw std::invalid_argument("invalid backward tensor read");
     const size_t value = plan.tensors.size();

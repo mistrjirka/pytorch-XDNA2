@@ -62,10 +62,7 @@ int main() {
   assert(invalid_mask);
 
   std::vector<B> stages(3);
-  stages[0].kind = B::Sum;
-  stages[1].kind = B::Epi;
   auto& stage = stages[2];
-  stage.kind = B::Epi;
   // Inputs retain their own producer, weight read and channel slice.
   stage.gradient_inputs = gradient_source::dense(0, true, gradient_source::dx_operands(7, 128));
   stage.extras = {gradient_source::finished(8, 1, 1, 128)};
@@ -147,20 +144,23 @@ int main() {
   assert(std::holds_alternative<TransposedSplit>(planned.recipe));
   assert(planned.transposed()->operands.gradient.reader == 43 && planned.transposed()->operands.weight.operand == 2);
   assert(!planned.dense() && !planned.pool() && !planned.phase());
-  stage.kind = B::Bn;
   stage.gradient_inputs = gradient_source::Window{};
   assert(std::get<Window>(plan_backward_inputs(stages, 2).recipe).empty());
-  stage.kind = B::Epi;
   stage.extras = {gradient_source::finished(25, 1)};
   planned = plan_backward_inputs(stages, 2);
   assert(!planned.gradient && planned.tensors.size() == 1 && planned.tensors[0].reader == 25);
 
-  // Every identity source of this window shares padding policy. A non-Epi
-  // producer must turn it on for both the primary read and extra rows.
-  stage.gradient_inputs = gradient_source::identity({gradient_source::Read{14, 0}});
+  // Every primary/extra identity consumes the declared prologue instruction.
+  // The generic projection has no producer-role or mask-based padding policy.
+  stage.gradient_inputs = gradient_source::identity({gradient_source::Read{14, 0}}, true);
   stage.extras = {gradient_source::finished(25, 1, 0)};
   planned = plan_backward_inputs(stages, 2);
   for (const auto& input : std::get<Window>(planned.recipe)) assert(std::get<Identity>(input).prologue);
+  stage.gradient_inputs = gradient_source::identity({gradient_source::Read{14, 0}}, false);
+  stage.mask = relu;
+  stage.results.publication = backward_results::EpilogueRows{};
+  planned = plan_backward_inputs(stages, 2);
+  for (const auto& input : std::get<Window>(planned.recipe)) assert(!std::get<Identity>(input).prologue);
   for (const auto& invalid : {gradient_source::Selected{gradient_source::dense(-1, false, gradient_source::dx_operands(7))},
                               gradient_source::Selected{gradient_source::identity({gradient_source::StageRead{{3, 0}, true}})},
                               gradient_source::Selected{gradient_source::identity({gradient_source::Read{-1, 0}})},
