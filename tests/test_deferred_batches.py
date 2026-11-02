@@ -78,18 +78,26 @@ int main(){
   add(123,State::Pending,&rt);
   pending_dws().v.push_back({{},&rt,std::make_shared<Conv3x3wDwJob>(),0});
   const deferred_batches::Bound demand(deferred_batches::Demand({0,2,4},{0,2}), {keep[3]->id,keep[4]->id});
-  auto selected=claim_pending_dws(&rt,nullptr,&demand);
+  auto selected=claim_pending_dws(&rt,nullptr,demand);
   assert(selected.items.size()==3 && g_planned_dw_claims==1);
   assert(pending_dws().v.size()==4);
   assert(keep[1]->state==State::Running && keep[2]->state==State::Pending);
   assert(keep[6]->state==State::Pending);
   // A direct reader already owns its job, even if outside this batch demand.
   assert(keep[2]->claim());
-  auto own=claim_pending_dws(&rt,future.get(),&demand);
+  auto own=claim_pending_dws(&rt,future.get(),demand);
   assert(own.items.size()==1 && !own.items[0].job && pending_dws().v.size()==3);
-  add(4,State::Pending,&rt);
-  auto legacy=claim_pending_dws(&rt,nullptr);
-  assert(legacy.items.size()==2 && pending_dws().v.size()==2);
+  const auto unbound=add(4,State::Pending,&rt);
+  const deferred_batches::Bound reader_only(deferred_batches::Demand({},{}),{});
+  auto unavailable=claim_pending_dws(&rt,nullptr,reader_only);
+  assert(unavailable.items.empty() && pending_dws().v.size()==4);
+  assert(keep.back()->claim());
+  auto direct=claim_pending_dws(&rt,unbound.get(),reader_only);
+  assert(direct.items.size()==1 && !direct.items[0].job && pending_dws().v.size()==3);
+  assert(keep[9]->state==State::Pending); // Foreign unrequested work is still queued.
+  const deferred_batches::Bound external(deferred_batches::Demand({},{}),{keep[9]->id});
+  auto required=claim_pending_dws(&rt,nullptr,external);
+  assert(required.items.size()==1 && required.items[0].job==keep[9] && pending_dws().v.size()==2);
   assert(keep[1]->state==State::Running && keep[6]->state==State::Pending);
 }
 '''

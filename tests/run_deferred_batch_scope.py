@@ -123,6 +123,22 @@ assert dw_count(records) == 1, "state reader bypassed the common submission serv
 stream = records[0]["streams"][0]
 assert stream["key"].endswith("_g") and "--g-state 1" in stream["arguments"], stream
 print("Saved gradient exact after parameter/state-entry collection", flush=True)
+# A direct gradient read has no optimizer-supplied batch. It must not start an
+# independent model's gradient. The existing async-off switch keeps both pending.
+reader_a, reader_b = model(), model()
+_C.record_program_streams(True)
+reader_loss_a, reader_loss_b = backward(reader_a, x), backward(reader_b, x)
+xdna_train.synchronize()
+assert dw_count(_C.record_program_streams(False)) == 0, "reader setup ran deferred gradients"
+for name, net in (("A", reader_a), ("B", reader_b)):
+    _C.record_program_streams(True)
+    gradient = net.weight.grad.detach().cpu()
+    assert dw_count(_C.record_program_streams(False)) == 1, (name, "reader consumed unrelated or missing dW")
+    assert bool(torch.isfinite(gradient).all()), name
+    _C.record_program_streams(True)
+    assert torch.equal(net.weight.grad.detach().cpu(), gradient), "repeated gradient read changed"
+    assert dw_count(_C.record_program_streams(False)) == 0, "repeated reader reran dW"
+    print(name, "direct reader consumes one required dW, repeated read is exact", flush=True)
 # Engine admission must not bypass planned effects. Both gradients are outside
 # this optimizer flush, and reading A must leave B pending even on CPU fallback.
 a, b = model(), model()

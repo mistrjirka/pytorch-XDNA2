@@ -22,7 +22,7 @@ class DwBatchTest(unittest.TestCase):
         outputs = section("struct HostDwOutput {", "struct PendingDws {")
         batch = section("struct DwBatch {", "// Planned consumers")
         claims = section("DwBatch claim_pending_dws(", "// The batch's passes")
-        emission = section("void add_dw_batch(", "// A reader needs one registered dW:")
+        emission = section("void add_dw_batch(", "// A reader needs one registered dW.")
         reader = section("void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {",
                          "// ---- Optimizer engine")
         state_claim = section("bool claim_state_dw(", "struct ParameterStates {")
@@ -215,17 +215,37 @@ int main(){
     a.job->state=b.job->state=DeferredHostJob::State::Pending;
     pending_dws().v={a.e,b.e};registry_mutex=&pending_dws().m;
     check_registry_unlocked=true;copy_failure=62;bool failed=false;
-    try{claim_pending_dws(&runtime,nullptr);}catch(const std::runtime_error&){failed=true;}
+    try{claim_pending_dws(&runtime,nullptr,deferred_batches::Bound(deferred_batches::Demand({0},{0}),{}));}catch(const std::runtime_error&){failed=true;}
     assert(failed && a.job->state==DeferredHostJob::State::Done && a.job->err && a.job->completions==1);
     assert(b.job->state==DeferredHostJob::State::Pending && !b.job->completions);
     copy_failure=-1;check_registry_unlocked=false;pending_dws().v.clear();
+  }
+  // An unbound reader owns only itself, on success and on every failure path.
+  for(int failure=0;failure<5;++failure){
+    uint16_t a=0,b=0;
+    auto own=item(81,HostDwOutput{&a}),other=item(82,HostDwOutput{&b});
+    other.job->state=DeferredHostJob::State::Pending;
+    auto dw=own.e.dw;pending_dws().v={own.e,other.e};
+    runtime.fail_load=failure==1;runtime.fail_emit=failure==2;
+    dispatch_failure=failure==3;unpack_failure=failure==4?81:-1;
+    bool failed=false;
+    try{run_dw_batch(&runtime,dw.get());}catch(const std::runtime_error&){failed=true;}
+    assert(failed==(failure!=0));
+    assert(other.job->state==DeferredHostJob::State::Pending && !other.job->completions && other.e.dw->operand);
+    assert(own.job->state==DeferredHostJob::State::Running && !own.job->completions);
+    assert(pending_dws().v.size()==(failure==1?2:1));
+    assert(bool(dw->operand)==(failure==1));
+    if(!failure)assert(a==81 && b==0);
+    runtime.fail_load=runtime.fail_emit=dispatch_failure=false;unpack_failure=-1;pending_dws().v.clear();
   }
   // A dispatch failure finishes the other jobs, but the direct caller owns its completion.
   {
     uint16_t a=0,b=0;
     auto own=item(71,HostDwOutput{&a}),other=item(72,HostDwOutput{&b});
     other.job->state=DeferredHostJob::State::Pending;
-    auto dw=own.e.dw;pending_dws().v={own.e,other.e};dispatch_failure=true;bool failed=false;
+    auto dw=own.e.dw;
+    dw->batch=std::make_shared<const deferred_batches::Bound>(deferred_batches::Demand({0},{0}),std::vector<uint64_t>{});
+    pending_dws().v={own.e,other.e};dispatch_failure=true;bool failed=false;
     try{run_dw_batch(&runtime,dw.get());}catch(const std::runtime_error&){failed=true;}
     assert(failed && other.job->state==DeferredHostJob::State::Done && other.job->err);
     assert(own.job->state==DeferredHostJob::State::Running && !own.job->completions && !dw->operand);

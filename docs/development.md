@@ -1618,10 +1618,11 @@ work can have no planned origin and still requires execution. Completed job
 operand cleanup clears the origin too. `lazy_graph_dw_job_origins` counts real
 job bindings, not merely declared nodes.
 
-TODO(B4): bind declared producer demands and external gradient prerequisites to
-claim/run/wait, then retire global claim-all and separate optimizer authority.
-Host-output jobs and state-output jobs have different registries today. This
-increment does not change claims or infer missing work from an absent job.
+Declared producer demands and actual external gradient prerequisites now
+constrain registry claims. Direct readers no longer claim every pending job.
+Host-output jobs remain registered separately from state-output jobs. Complete
+state-job/dependency/mutation authority remains B4 work. An absent job never
+means that planned gradient work can be omitted.
 
 ### Planned current-graph batch claims
 
@@ -1637,11 +1638,20 @@ their job and preserve existing claim/run/wait behavior, including running jobs.
 A planned node without a declared batch does not claim unrelated host dWs.
 `lazy_graph_planned_dw_claims` counts real successful declared claims.
 
-TODO(B4/C1): replace external/unplanned admission with explicit input-job
-prerequisites, including transformed/copy gradients. That compatibility work
-still admits foreign jobs, while direct per-op readers keep the old batch path.
-State-output jobs still follow selected gradient allocation/epoch dependencies.
-This is not complete job/optimizer authority or active program selection.
+External input-job prerequisites, including transformed/copy gradients, now
+bind actual required job IDs. Registry claims require that bound demand. A direct
+reader with no bound batch has an empty demand and includes only its own
+already-running job. A bound reader preserves its explicit planned/external
+batch, including later/unrequested exclusions and existing running-job handling.
+Reading one model's gradient cannot authorize another model's queued dW merely
+because both use the same runtime.
+
+The registered scope test checks direct A/B reads in graph-off and graph-on
+execution, one dW per read and no repeated execution on another read. The actual
+registry/reader sanitizer tests cover bound batches, unbound own jobs, terminal
+cleanup and load/emission/dispatch/unpack failure isolation. State-output jobs
+still follow selected gradient allocation/version dependencies. Opaque callbacks,
+full job/state authority and active program selection remain unfinished.
 
 ### External gradient prerequisite binding
 

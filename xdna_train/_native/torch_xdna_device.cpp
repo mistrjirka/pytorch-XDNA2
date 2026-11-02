@@ -4972,10 +4972,10 @@ void complete_dw_batch(DwBatch& b, std::exception_ptr failure) {
   }
 }
 
-// Planned consumers claim their declared current-invocation work. Direct
-// readers keep the old all-pending behavior and always include their own job.
+// Planned consumers claim declared work. A reader always includes its own
+// already-running job, but only an explicit demand authorizes other jobs.
 DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own,
-                          const deferred_batches::Bound* demand = nullptr) {
+                          const deferred_batches::Bound& demand) {
   DwBatch b;
   auto& p = pending_dws();
   std::unique_lock<std::mutex> lock(p.m);
@@ -4989,7 +4989,7 @@ DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own,
         return true;
       }
       if (e.rt != rt) return false;
-      const auto disposition = demand ? demand->classify(e.producer, job->id) : deferred_batches::Disposition::External;
+      const auto disposition = demand.classify(e.producer, job->id);
       if (disposition == deferred_batches::Disposition::Later || disposition == deferred_batches::Disposition::Unrequested) {
         std::lock_guard<std::mutex> job_lock(job->m);
         return job->state == DeferredHostJob::State::Done || job->state == DeferredHostJob::State::Dropped;
@@ -5068,8 +5068,8 @@ std::exception_ptr finish_dw_batch(DwBatch& b, std::exception_ptr failure) {
   return failure;
 }
 
-// A reader needs one registered dW: every pending one of its runtime runs now,
-// as one submission.
+// A reader needs one registered dW. Join other jobs only when its producer
+// received a bound batch before claiming, never from registry membership alone.
 void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
   DwBatch b;
   std::exception_ptr failure;
@@ -5079,7 +5079,8 @@ void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
       rt->load_kernel();
     }
     const auto demand = own ? own->batch : nullptr;
-    b = claim_pending_dws(rt, own, demand.get());
+    const deferred_batches::Bound reader_only(deferred_batches::Demand({}, {}), {});
+    b = claim_pending_dws(rt, own, demand ? *demand : reader_only);
     auto& prog = weight_update_program(*rt->program);
     chain_exec::StreamList stream;
     std::vector<chain_exec::Targets> targets;
@@ -5766,7 +5767,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
         dwrt->load_kernel();
       }
       if (dwrt->program == slot->program)
-        host_dws = claim_pending_dws(dwrt.get(), nullptr, bound_batch.get());
+        host_dws = claim_pending_dws(dwrt.get(), nullptr, *bound_batch);
     }
     for (size_t i = 0; i < ps.size(); ++i) {
       if (!npu[i].first) continue;
