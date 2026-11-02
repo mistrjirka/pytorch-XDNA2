@@ -27,6 +27,7 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
         backward = section("  void declare_upsample_geometry_streams(", "  void lower_upsample(")
         backward += section("  void declare_bn_geometry_streams(", "  void lower_bn(")
         source = r'''
+#include "program_stream.h"
 #include "coefficient_layout.h"
 #include <algorithm>
 #include <array>

@@ -24,6 +24,7 @@ class BackwardWindowStreamsTest(unittest.TestCase):
         handoffs = section("  const row_declarations::Declaration* declared_rows(", "  void declare_values(")
         handoffs = handoffs.replace(" override {", " {")
         source = r'''
+#include "program_stream.h"
 #include "backward_stage.h"
 #include "window_inputs.h"
 #include "row_declarations.h"

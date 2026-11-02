@@ -6,6 +6,7 @@
 #include <locale>
 #include <map>
 #include <optional>
+#include <string_view>
 
 namespace program_stream {
 
@@ -14,6 +15,12 @@ namespace program_stream {
 inline constexpr std::array<const char*, 13> kWindowFields = {
     "merge", "split", "fold", "unfold", "coef", "phase", "pool", "add", "mat", "maxp", "prologue", "stats", "epilogue"};
 using WindowSelectors = std::array<int64_t, kWindowFields.size()>;
+inline constexpr size_t selector_index(std::string_view field) {
+  for (size_t i = 0; i < kWindowFields.size(); ++i)
+    if (field == kWindowFields[i]) return i;
+  throw std::invalid_argument("unknown window stream selector");
+}
+
 struct Stream {
   std::string family, key, arguments;
   // Fixed storage avoids a heap allocation per selector on every replay.
@@ -150,22 +157,20 @@ struct Catalogue {
     return "{\"engines\":[" + engines + "],\"profile\":" + quote_json(profile) + ",\"schema\":1,\"target\":" + quote_json(target) + "}";
   }
 
-  Selection select(const Stream& stream) const {
-    auto found = engine_of.find(stream.family);
-    if (found == engine_of.end()) throw std::invalid_argument("unknown program stream family: " + stream.family);
+  Selection select(const std::string& family, const std::optional<WindowSelectors>& selectors) const {
+    auto found = engine_of.find(family);
+    if (found == engine_of.end()) throw std::invalid_argument("unknown program stream family: " + family);
     Selection result{found->second, {}, {}, {target + "/" + profile, {}}};
     if (result.image_engine != "window") {
-      if (stream.selectors) throw std::invalid_argument("non-window stream has window selectors");
+      if (selectors) throw std::invalid_argument("non-window stream has window selectors");
       result.needs.capabilities.insert(result.image_engine);
       return result;
     }
-    if (!stream.selectors) throw std::invalid_argument("window stream needs every selector");
-    if (std::any_of(stream.selectors->begin(), stream.selectors->end(), [](int64_t v) { return v < 0; }))
+    if (!selectors) throw std::invalid_argument("window stream needs every selector");
+    if (std::any_of(selectors->begin(), selectors->end(), [](int64_t v) { return v < 0; }))
       throw std::invalid_argument("invalid window stream selector");
     auto value = [&](const std::string& field) {
-      auto it = std::find(kWindowFields.begin(), kWindowFields.end(), field);
-      if (it == kWindowFields.end()) throw std::invalid_argument("unknown window stream selector");
-      return (*stream.selectors)[size_t(it - kWindowFields.begin())];
+      return (*selectors)[selector_index(field)];
     };
     for (const auto& mode : modes) {
       if (!mode.any.empty() && !std::any_of(mode.any.begin(), mode.any.end(),
@@ -184,6 +189,8 @@ struct Catalogue {
     }
     return result;
   }
+  Selection select(const Stream& stream) const { return select(stream.family, stream.selectors); }
+
 };
 inline Catalogue& catalogue() {
   static auto* value = new Catalogue();  // set once, before graph execution

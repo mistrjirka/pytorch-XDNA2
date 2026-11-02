@@ -2033,6 +2033,23 @@ without claiming that they exercise this specific path.
 This remains format scaffolding until publication/lifetime authority guarantees
 future physical layouts. It does not remove host packs or activate selection.
 
+### Normal-stage program modes before row layouts
+
+Registered normal forward constructors declare selectors independently of
+source row strides and block counts. The existing compiler catalogue converts
+those selectors into engine/fragment requirements without a stream key,
+command line, runtime or tensor lookup. Convolution and sum then consume the
+same retained selectors when their actual layouts become available.
+
+An unknown external/prepared input therefore delays the executable descriptor,
+not these kernel requirements. Sum selection is shared with the existing grid
+constructor. Full selector projection preserves geometry, source lists and
+stream naming. Existing emitted-stream callers use the same selector core.
+
+This is not a whole-step partition or an active image-loading change.
+Prerequisite, backward, dW and optimizer requirements still need to join that
+complete metadata schedule. Conditional layout candidates remain conditional.
+
 ### Early internal-row stream declarations
 
 Normal convolution and sum handlers construct window stream descriptors from

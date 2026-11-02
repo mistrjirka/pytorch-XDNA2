@@ -41,6 +41,8 @@ SETUP
       *stream.selectors = {};
       set(field, 16);
       const auto selected = c.select(stream);
+      const auto declared = c.select(stream.family, stream.selectors);
+      assert(declared.needs.profile == selected.needs.profile && declared.needs.capabilities == selected.needs.capabilities);
       assert(selected.window_engine == mode.engine && selected.fragments.empty());
       assert(selected.needs.capabilities == std::set<std::string>{"window/engine/" + mode.engine});
     }
@@ -71,6 +73,12 @@ SETUP
     try { c.select(fixed); } catch (const std::invalid_argument&) { invalid = true; }
     assert(invalid);
   }
+  assert(c.select("adam", std::nullopt).needs.capabilities == std::set<std::string>{"state"});
+  for (const auto& bad : std::vector<std::pair<std::string,std::optional<WindowSelectors>>>{
+      {"missing",std::nullopt},{"conv3x3w",std::nullopt},{"adam",WindowSelectors{}}}) {
+    invalid=false;try{c.select(bad.first,bad.second);}catch(const std::invalid_argument&){invalid=true;}assert(invalid);
+  }
+  invalid=false;try{selector_index("missing");}catch(const std::invalid_argument&){invalid=true;}assert(invalid);
   for (Stream bad : {Stream{"missing", "key", "args", {}}, Stream{"conv3x3w", "key", "args", {}}}) {
     invalid = false;
     try { c.select(bad); } catch (const std::invalid_argument&) { invalid = true; }
