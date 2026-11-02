@@ -2054,6 +2054,23 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Tensor-free dW geometry
+
+The dW scalar plan now lives with its pure stream recipe. Geometry accepts
+input/gradient/weight shapes and the existing shared strip-policy function.
+It computes effective stride-two dimensions, channel chunks, strip fields and
+bounded groups without a Tensor, job, optimizer state or NPU runtime.
+
+The ATen boundary keeps its dtype/rank/kernel/stride/padding/dilation/group
+checks and delegates numeric shape validation. Source discovery, packing,
+allocation and dispatch remain at their original execution points. The obsolete
+`buf_key` cache field is removed. Actual pass keys still come from one codec.
+
+Geometry declares work before physical input rows are bound. Its empty pass
+list never means no work. The pure test covers the real strip policy, partial
+channels, stride-two restrictions, inconsistent/empty shapes and oversized
+products. Whole-step dW declarations must still retain and consume this core.
+
 ### Job-free dW stream recipes
 
 `dw_stream.h` owns the pure dW pass codec. Numeric geometry is separate from

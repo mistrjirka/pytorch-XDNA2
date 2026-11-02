@@ -4467,22 +4467,7 @@ struct Conv3x3wDwJob {
   std::shared_ptr<Conv3x3wMatRows> x_mat;  // x_rows came from it: wait before reading
 };
 
-struct Conv3x3wDwPlan {
-  int64_t batch = 0, cin = 0, cout = 0, h = 0, w = 0;
-  int64_t strips = 1, strip_out = 0, grid_w = 0;
-  int64_t groups = 0, wp = 0, chunks = 0, cochunks = 0;
-  int64_t x_rs = 0, d_rs = 0;  // > 0: that operand is read directly from rows
-  // Stride 2: the dW of the stride-1 conv the forward ran (X = the input's four
-  // 2x2 phases, cin = 4 real_cin, h and w the output size).  Only the taps each
-  // phase meets are real weights; compute() picks them out.  A pass covers one
-  // real chunk in all phases, only the (phase, dy) windows they meet
-  // (conv3x3w_dw --s2, kDwStride2Cols); the dx columns a phase does not meet
-  // are computed and dropped.
-  bool stride2 = false;
-  int64_t real_cin = 0;
-  std::string buf_key;
-  std::vector<dw_stream::Pass> passes;  // key, build args
-};
+using Conv3x3wDwPlan = dw_stream::Plan;
 
 // conv3x3w_dw.S2_COLS: dW column -> (phase, kernel row on the half grid).
 constexpr int kDwStride2Cols[6][2] = {{0, 1}, {1, 1}, {2, 0}, {2, 1}, {3, 0}, {3, 1}};
@@ -4553,8 +4538,8 @@ void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& 
 }  // namespace chain_exec
 
 struct XdnaConv3x3wDwRuntime {
-  static constexpr int64_t kKStep = 64;
-  static constexpr int64_t kGroupOutRows = 2048;
+  static constexpr int64_t kKStep = dw_stream::kKStep;
+  static constexpr int64_t kGroupOutRows = dw_stream::kGroupOutRows;
   static constexpr int64_t kGroupRows = 2182;
   // Beyond 15 chunks a packed operand's fill takes one group per task
   // (conv3x3w_dw.py per_task: the shim stride limit).
@@ -4593,38 +4578,10 @@ struct XdnaConv3x3wDwRuntime {
         output_padding[0] != 0 || output_padding[1] != 0 || groups != 1) {
       return std::nullopt;
     }
-    Conv3x3wDwPlan p;
-    p.batch = input.size(0);
-    p.cin = p.real_cin = input.size(1);
-    p.h = input.size(2);
-    p.w = input.size(3);
-    p.cout = grad_output.size(1);
-    p.stride2 = stride[0] == 2;
-    if (p.stride2) {
-      // As the stride-2 forward plan: whole chunks per phase, even sizes.
-      if (p.cin % kKStep != 0 || p.h % 2 != 0 || p.w % 2 != 0) return std::nullopt;
-      p.h /= 2;
-      p.w /= 2;
-      p.cin *= 4;
-    }
-    if (weight.size(0) != p.cout || weight.size(1) != p.real_cin ||
-        grad_output.size(0) != p.batch || grad_output.size(2) != p.h ||
-        grad_output.size(3) != p.w || p.batch < 1 || p.h < 1 ||
-        p.w < 1) {
-      return std::nullopt;
-    }
-    const auto tiles = conv3x3w_strips(p.w);
-    p.strips = tiles.s; p.strip_out = tiles.so; p.grid_w = tiles.wg;
-    p.wp = p.grid_w + 2;
-    p.groups = ceil_div(p.batch * p.strips * (p.h + 2) * p.wp, kGroupOutRows);
-    p.chunks = ceil_div(p.cin, kKStep);
-    p.cochunks = ceil_div(p.cout, kKStep);
-    if (p.chunks < 1 || p.cochunks < 1 || p.chunks > kMaxChunks || p.cochunks > kMaxChunks ||
-        p.groups > dw_stream::kMaxGroups) {
-      return std::nullopt;
-    }
-    p.buf_key = dw_stream::base_key({p.groups, p.wp, p.chunks, p.cochunks, p.stride2});
-    return p;
+    return dw_stream::geometry(
+        {input.size(0), input.size(1), input.size(2), input.size(3)},
+        {grad_output.size(0), grad_output.size(1), grad_output.size(2), grad_output.size(3)},
+        {weight.size(0), weight.size(1), weight.size(2), weight.size(3)}, stride[0] == 2, conv3x3w_strips);
   }
 
   // Actual published rows can run pending materialization. This is execution
@@ -4648,7 +4605,7 @@ struct XdnaConv3x3wDwRuntime {
   }
 
   static void describe_passes(Conv3x3wDwPlan& p) {
-    const dw_stream::Recipe recipe{p.groups, p.wp, p.chunks, p.cochunks, p.stride2};
+    const auto recipe = dw_stream::recipe(p);
     p.passes = dw_stream::describe(recipe, {dw_stream::input_rows(p.x_rs), dw_stream::input_rows(p.d_rs)});
   }
 

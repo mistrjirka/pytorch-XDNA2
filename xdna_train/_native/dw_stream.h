@@ -1,6 +1,7 @@
 #pragma once
 
 #include "program_stream.h"
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -9,7 +10,7 @@
 #include <vector>
 
 namespace dw_stream {
-inline constexpr int64_t kMaxChunks = 32, kMaxGroups = 1024;
+inline constexpr int64_t kMaxChunks = 32, kMaxGroups = 1024, kKStep = 64, kGroupOutRows = 2048;
 struct Recipe {
   int64_t groups, wp, chunks, cochunks;
   bool stride2;
@@ -34,6 +35,62 @@ struct Inputs {
 };
 using Pass = std::pair<std::string, std::string>;
 struct StatePass { std::string key, args; };
+using Shape = std::array<int64_t, 4>;
+struct Plan {
+  int64_t batch = 0, cin = 0, cout = 0, h = 0, w = 0;
+  int64_t strips = 1, strip_out = 0, grid_w = 0;
+  int64_t groups = 0, wp = 0, chunks = 0, cochunks = 0;
+  int64_t x_rs = 0, d_rs = 0;
+  bool stride2 = false;
+  int64_t real_cin = 0;
+  // Geometry precedes physical row binding. Empty passes are not absent work.
+  std::vector<Pass> passes;
+};
+
+template <class Strips>
+inline std::optional<Plan> geometry(const Shape& input, const Shape& gradient, const Shape& weight,
+                                    bool stride2, Strips&& describe_strips) {
+  for (const auto* shape : {&input, &gradient, &weight})
+    for (const auto size : *shape) if (size <= 0) return std::nullopt;
+  if (weight[2] != 3 || weight[3] != 3) return std::nullopt;
+  Plan plan;
+  plan.batch = input[0];
+  plan.cin = plan.real_cin = input[1];
+  plan.h = input[2];
+  plan.w = input[3];
+  plan.cout = gradient[1];
+  plan.stride2 = stride2;
+  if (stride2) {
+    if (plan.cin % kKStep || plan.h % 2 || plan.w % 2 || plan.cin > kMaxChunks * kKStep / 4)
+      return std::nullopt;
+    plan.h /= 2;
+    plan.w /= 2;
+    plan.cin *= 4;
+  }
+  if (weight[0] != plan.cout || weight[1] != plan.real_cin || gradient[0] != plan.batch ||
+      gradient[2] != plan.h || gradient[3] != plan.w || plan.cin > kMaxChunks * kKStep ||
+      plan.cout > kMaxChunks * kKStep) return std::nullopt;
+  constexpr int64_t limit = kMaxGroups * kGroupOutRows;
+  if (plan.batch > limit || plan.h > limit - 2 || plan.w > limit) return std::nullopt;
+  // The existing caller owns strip policy. Do not duplicate it in dW planning.
+  const auto tiles = describe_strips(plan.w);
+  plan.strips = tiles.s;
+  plan.strip_out = tiles.so;
+  plan.grid_w = tiles.wg;
+  if (plan.grid_w <= 0 || plan.grid_w > limit - 2) return std::nullopt;
+  plan.wp = plan.grid_w + 2;
+  int64_t rows = 1;
+  for (const int64_t factor : {plan.batch, plan.strips, plan.h + 2, plan.wp}) {
+    if (factor <= 0 || factor > limit / rows) return std::nullopt;
+    rows *= factor;
+  }
+  plan.groups = rows / kGroupOutRows + (rows % kGroupOutRows != 0);
+  plan.chunks = plan.cin / kKStep + (plan.cin % kKStep != 0);
+  plan.cochunks = plan.cout / kKStep + (plan.cout % kKStep != 0);
+  return plan;
+}
+inline Recipe recipe(const Plan& plan) { return {plan.groups, plan.wp, plan.chunks, plan.cochunks, plan.stride2}; }
+
 
 inline int64_t row_stride(const Input& input) {
   const auto* direct = std::get_if<DirectRows>(&input);

@@ -25,16 +25,20 @@ class DwStreamTest(unittest.TestCase):
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
         start = native.index("  static void describe_passes(Conv3x3wDwPlan& p)")
         adapter = native[start:native.index("  std::optional<Conv3x3wDwPlan> plan(", start)]
+        strip_start = native.index("struct Conv3x3wStrips {")
+        strip_stop = native.index("// What a conv pack reads", strip_start)
+        strips = native[strip_start:strip_stop]
+        limits = "\n".join(line for line in native.splitlines()
+                           if line.startswith("constexpr int64_t kConv3x3wMaxWidth =")
+                           or line.startswith("constexpr int64_t kConv3x3wMaxStrip ="))
         source = r'''
 #include "dw_stream.h"
 #include <cassert>
 #include <iostream>
 #include <type_traits>
-struct Conv3x3wDwPlan {
-  int64_t groups,wp,chunks,cochunks,x_rs,d_rs;
-  bool stride2;
-  std::vector<dw_stream::Pass> passes;
-};
+LIMITS
+STRIPS
+using Conv3x3wDwPlan=dw_stream::Plan;
 struct Runtime {
 ADAPTER
 };
@@ -54,6 +58,32 @@ SETUP
     bool rejected=false;try{dw_stream::Recipe recipe{values[0],values[1],values[2],values[3],bool(values[4])};}
     catch(const std::invalid_argument&){rejected=true;}assert(rejected);
   }
+  int calls=0;
+  auto tiling=[&](int64_t width){++calls;return conv3x3w_strips(width);};
+  for(bool stride2:{false,true})for(int64_t width:{16,64,128})for(int64_t input:{64,128,512}){
+    const int64_t spatial=stride2?32:16;
+    const auto geometry=dw_stream::geometry({2,input,spatial,stride2?2*width:width},{2,256,16,width},
+                                           {256,input,3,3},stride2,tiling);assert(geometry);
+    assert(geometry->batch==2 && geometry->cin==(stride2?4*input:input) && geometry->real_cin==input);
+    assert(geometry->h==16 && geometry->w==width && geometry->cout==256 && geometry->x_rs==0 && geometry->d_rs==0 && geometry->passes.empty());
+    const auto expected=conv3x3w_strips(width);
+    assert(geometry->strips==expected.s && geometry->strip_out==expected.so && geometry->grid_w==expected.wg && geometry->wp==expected.wg+2);
+    const int64_t count=2*expected.s*18*(expected.wg+2);
+    assert(geometry->groups==(count+2047)/2048 && geometry->chunks==(stride2?4*input:input)/64 && geometry->cochunks==4);
+    auto required=dw_stream::require_program(dw_stream::recipe(*geometry),c);
+    assert(!required.needs.capabilities.empty() && geometry->passes.empty());
+  }
+  const int before=calls;
+  for(const auto& input:std::vector<dw_stream::Shape>{{0,64,16,16},{2,64,17,16},{2,63,16,16},{2,1024,16,16}})
+    assert(!dw_stream::geometry(input,{2,128,8,8},{128,input[1],3,3},true,tiling));
+  assert(calls==before);
+  assert(!dw_stream::geometry({INT64_MAX,64,16,16},{INT64_MAX,128,16,16},{128,64,3,3},false,tiling));
+  assert(!dw_stream::geometry({2,64,16,16},{2,128,16,16},{128,64,1,1},false,tiling));
+  const int bounded=calls;
+  assert(!dw_stream::geometry({2,64,16,INT64_MAX},{2,128,16,INT64_MAX},{128,64,3,3},false,tiling));
+  assert(calls==bounded);
+  const auto partial=dw_stream::geometry({2,3,16,16},{2,7,16,16},{7,3,3,3},false,tiling);
+  assert(partial && partial->chunks==1 && partial->cochunks==1);
   Conv3x3wDwPlan p;
   while(std::cin>>p.groups>>p.wp>>p.chunks>>p.cochunks>>p.stride2>>p.x_rs>>p.d_rs){
     // Requirements need neither input layout, tensor, runtime, job nor state.
@@ -68,7 +98,7 @@ SETUP
     }
   }
 }
-'''.replace("ADAPTER", adapter).replace("SETUP", catalogue_setup(catalogue()))
+'''.replace("ADAPTER", adapter).replace("SETUP", catalogue_setup(catalogue())).replace("LIMITS", limits).replace("STRIPS", strips)
         cases = [(groups, wp, chunks, outputs, stride2, x, d)
                  for groups, wp, chunks, outputs, stride2 in
                  [(1, 18, 1, 1, 0), (3, 66, 5, 3, 0), (1024, 18, 32, 32, 0),
