@@ -1998,6 +1998,22 @@ actual-method tests cover bias/1x1/narrow/multi-block/pool-width descriptions,
 allocation-free declaration, unknown-source deferral and late layout mismatch
 rejection. Full fingerprints guard exact stream order, keys and bindings.
 
+### Early backward input declarations
+
+Backward inputs made only from declared stage rows or prerequisite buffers now
+project before data preparation. Dense blocks, sliced identity rows, merged
+rows and four-phase upsample rows retain their exact chunk counts, row strides,
+weight modes and prologue instructions. Prerequisite sources reference stable
+producer-owned slots while those slots are still unallocated. Binding observes
+the later allocation or replacement without retaining a stale buffer pointer.
+
+A stage containing any external tensor-row input stays entirely late. Its actual
+prepared row layout still determines the stride. Masks, auxiliary source
+formats and their stream descriptors remain unfinished early-lowering work.
+No graph writer, allocation, pack or sync runs during the internal projection.
+`lazy_graph_declared_backward_inputs` counts early declarations consumed later.
+The ResNet full-run gate requires actual coverage alongside exact fingerprints.
+
 ### Backward input instructions
 
 The generic backward input projection reads the declared `Window.prologue` bit

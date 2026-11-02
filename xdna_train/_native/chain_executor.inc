@@ -2942,6 +2942,7 @@ struct Exec : ExecBase {
   };
 
   std::vector<window_inputs::Inputs> inputs = per_stage<window_inputs::Inputs>();
+  std::vector<bool> internal_inputs_declared = per_stage<bool>(false);
   std::vector<std::optional<window_inputs::Source>> prerequisite_input = per_stage<std::optional<window_inputs::Source>>();
   std::vector<window_inputs::ValueSlot<XdnaConvRows>> tensor_values;
   struct BufferValue {
@@ -3053,6 +3054,7 @@ struct Exec : ExecBase {
       declare_parameter_packing(k);
       if (const auto declare = stage_handlers[k]->declare_geometry_streams) (this->*declare)(k);
     }
+    declare_internal_window_inputs();
     return true;
   }
 
@@ -3134,42 +3136,60 @@ struct Exec : ExecBase {
     buffer_values.push_back({window_inputs::value_slot(slot), block_channels});
     return window_inputs::BufferRows{value};
   }
-  void lower_inputs() {
+  void declare_window_inputs(size_t k) {
     using namespace window_inputs;
-    for (size_t k = 0; k < n_st; ++k) {
-      const auto& recipe = S[k].input_plan.recipe;
-      if (S[k].input_plan.upsample_stage()) continue;  // Its per-block controller binds split rows directly.
-      if (S[k].input_plan.transposed()) {
-        prerequisite_input[k] = buffer_source(dxt_rows[k]);
+    const auto& recipe = S[k].input_plan.recipe;
+    if (S[k].input_plan.upsample_stage()) return;  // Its per-block controller binds split rows directly.
+    if (S[k].input_plan.transposed()) {
+      prerequisite_input[k] = buffer_source(dxt_rows[k]);
+      return;
+    }
+    const int64_t c = cw[k], cb = Grid::bw(c);
+    for (const auto& input : std::get<backward_inputs::Window>(recipe)) {
+      if (const auto* dense = std::get_if<backward_inputs::Dense>(&input)) {
+        for (int64_t block = 0; block < Grid::blocks(cdy[k]); ++block)
+          inputs[k].push_back({StageRows{dense->stage, block, false}, Grid::bw(cdy[k]) / 64,
+                               Grid::bw(cdy[k]), Weights::Dense, dense->prologue});
         continue;
       }
-      const int64_t c = cw[k], cb = Grid::bw(c);
-      for (const auto& input : std::get<backward_inputs::Window>(recipe)) {
-        if (const auto* dense = std::get_if<backward_inputs::Dense>(&input)) {
-          for (int64_t block = 0; block < Grid::blocks(cdy[k]); ++block)
-            inputs[k].push_back({StageRows{dense->stage, block, false}, Grid::bw(cdy[k]) / 64,
-                                 Grid::bw(cdy[k]), Weights::Dense, dense->prologue});
-          continue;
-        }
-        const auto& identity = std::get<backward_inputs::Identity>(input);
-        std::optional<Source> source;
-        int64_t stride = cb, phases = 1;
-        if (const auto* rows = std::get_if<backward_inputs::StageRows>(&identity.source)) {
-          source = StageRows{rows->stage, rows->channel / 128, true};
-          stride = Grid::bw(cw[identity.width_stage]);
-        } else if (const auto* tensor = std::get_if<backward_inputs::Tensor>(&identity.source)) {
-          auto& slot = tensor_rows[k].at(tensor->value);
-          TORCH_CHECK(slot, "backward tensor input is not prepared");
-          source = tensor_source(slot);
-          stride = rows_rs(*slot, c);
-        } else if (std::holds_alternative<backward_inputs::Merged>(identity.source)) {
-          source = buffer_source(merged[k], c);
-        } else {
-          source = buffer_source(up_rows[k]);
-          phases = 4;
-        }
-        inputs[k].push_back({*source, phases * cb / 64, phases * stride, Weights::Identity, identity.prologue});
+      const auto& identity = std::get<backward_inputs::Identity>(input);
+      std::optional<Source> source;
+      int64_t stride = cb, phases = 1;
+      if (const auto* rows = std::get_if<backward_inputs::StageRows>(&identity.source)) {
+        source = StageRows{rows->stage, rows->channel / 128, true};
+        stride = Grid::bw(cw[identity.width_stage]);
+      } else if (const auto* tensor = std::get_if<backward_inputs::Tensor>(&identity.source)) {
+        auto& slot = tensor_rows[k].at(tensor->value);
+        TORCH_CHECK(slot, "backward tensor input is not prepared");
+        source = tensor_source(slot);
+        stride = rows_rs(*slot, c);
+      } else if (std::holds_alternative<backward_inputs::Merged>(identity.source)) {
+        source = buffer_source(merged[k], c);
+      } else {
+        source = buffer_source(up_rows[k]);
+        phases = 4;
       }
+      inputs[k].push_back({*source, phases * cb / 64, phases * stride, Weights::Identity, identity.prologue});
+    }
+  }
+  void declare_internal_window_inputs() {
+    for (size_t k = 0; k < n_st; ++k) {
+      if (const auto* window = std::get_if<backward_inputs::Window>(&S[k].input_plan.recipe)) {
+        const bool needs_tensor_rows = std::any_of(window->begin(), window->end(), [](const auto& input) {
+          const auto* identity = std::get_if<backward_inputs::Identity>(&input);
+          return identity && std::holds_alternative<backward_inputs::Tensor>(identity->source);
+        });
+        if (needs_tensor_rows) continue;
+      }
+      declare_window_inputs(k);
+      internal_inputs_declared[k] = true;
+    }
+  }
+  void lower_inputs() {
+    for (size_t k = 0; k < n_st; ++k) {
+      if (!internal_inputs_declared[k]) declare_window_inputs(k);
+      else if (!inputs[k].empty() || prerequisite_input[k])
+        g_declared_backward_inputs.fetch_add(1, std::memory_order_relaxed);
     }
   }
   std::optional<Rows> source_rows(size_t k, const window_inputs::Source& source, int64_t block, int64_t row_stride) {
