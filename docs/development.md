@@ -1932,6 +1932,29 @@ exact saved gradient across two optimizer updates in graph-off and graph-on
 execution. Its second update supplies a different explicit gradient without
 another backward. Existing steady-training direct-G counts remain strict.
 
+### Consumer-owned coefficient placement
+
+Before effects, each coefficient consumer declares object stride and an ordered
+placement list. Each placement names the source channel block, destination
+B-buffer block/object offset and saved-stat copy. Matrix inputs repeat each
+source block over output buffers. Identity inputs interleave two prologue
+objects and use their exact input slot, not twice that slot. Only the first
+matrix output replica saves statistics. Each identity block saves its own copy.
+
+Coefficient stream lowering and target binding consume the same declaration.
+They no longer reconstruct consumer layout from `Kind`. Registered matrix and
+identity handlers select the existing geometry factories. Object extents and
+byte offsets are checked, and malformed slots/overflow reject before use. The
+metadata retains no Tensor/BO owner. Physical writes still occur in the existing
+coefficient stage, behind its normal producer barrier.
+
+Pure layout tests apply placements to poisoned object tables, checking every
+coefficient slot, untouched weight/other-input slots, output replicas and exactly
+one saved-stat copy per source block. Logical coefficient-consumer linking still
+uses compatibility roles and the existing single-consumer restriction. This is
+not multi-consumer support, complete generic source lowering or active program
+selection. Those B2/B3/B5 and remaining residency tasks stay open.
+
 ### Handler-owned forward geometry
 
 The catalogue-selected forward handlers declare shape transforms, window modes,

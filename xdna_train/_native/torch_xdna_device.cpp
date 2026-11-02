@@ -63,6 +63,7 @@
 #include "conv_input_geometry.h"
 #include "dw_operand_geometry.h"
 #include "forward_row_values.h"
+#include "coefficient_layout.h"
 #include "gradient_sources.h"
 #include "backward_stage.h"
 #include "step_graph.h"

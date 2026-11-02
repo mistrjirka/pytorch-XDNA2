@@ -1116,6 +1116,7 @@ struct Handler {
   size_t inputs;
   std::optional<size_t> same_view_argument = std::nullopt;
   void (Exec::*declare_packing)(size_t) = nullptr;
+  coefficient_layout::Plan (Exec::*coefficient_destination)(size_t, int64_t, int64_t, int64_t) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -1180,7 +1181,7 @@ struct Exec : ExecBase {
   // Streams: per stage its block streams (sk[k]); a BatchNorm's coef runs.
   struct CoefRun {
     size_t bn;
-    int64_t blk, cblk;  // its block, the consumer's block
+    coefficient_layout::Placement destination;
   };
 
   // An upsampled part's merge run (block b of its rows), its stream index.
@@ -1225,6 +1226,8 @@ struct Exec : ExecBase {
   Grid g = Grid(0, 0, 0);
   std::vector<std::vector<int>> users = per_stage<std::vector<int>>();
   std::vector<CoefTarget> coef = per_stage<CoefTarget>();
+  std::vector<std::optional<coefficient_layout::Plan>> coefficient_plans =
+      per_stage<std::optional<coefficient_layout::Plan>>();
   std::vector<bool> stats = per_stage<bool>(false);
   std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
@@ -1354,8 +1357,25 @@ struct Exec : ExecBase {
         std::holds_alternative<SplitRows>(auxiliary[k]), bool(bias[k])));
   }
 
+  coefficient_layout::Plan matrix_coefficients(size_t k, int64_t blocks, int64_t chunks, int64_t) {
+    return coefficient_layout::matrix(blocks, chunks, Grid::blocks(cout[k]), k1[k] ? 2 : 10);
+  }
+  coefficient_layout::Plan identity_coefficients(size_t, int64_t blocks, int64_t, int64_t slot) {
+    return coefficient_layout::identity(blocks, slot);
+  }
+  void declare_coefficient_layouts() {
+    for (size_t k = 0; k < n_st; ++k) {
+      if (coef[k].stage < 0) continue;
+      const size_t consumer = size_t(coef[k].stage);
+      const auto declare = S.at(consumer).handler->coefficient_destination;
+      TORCH_CHECK(declare, "coefficient consumer has no declared prologue layout");
+      coefficient_plans[k] = (this->*declare)(consumer, Grid::blocks(cin[k]), Grid::bw(cin[k]) / 64, coef[k].slot);
+    }
+  }
+
   bool prepare_metadata() override {
     if (!geometry()) return false;
+    declare_coefficient_layouts();
     ghalf = Grid(g.B, g.H / 2, g.W / 2);
     gup = Grid(g.B, g.H / 2, g.W / 2);
     gfull = Grid(g.B, 2 * g.H, 2 * g.W);
@@ -1699,22 +1719,18 @@ struct Exec : ExecBase {
   }
 
   void streams_coef(size_t k) {
-    const size_t u = size_t(coef[k].stage);
-    const bool sum = S[u].kind == ChainStage::Add;
-    // A sum's or 1x1 conv's chunk slots are 2 objects apart (a conv's 10).
-    const bool slot2 = sum || k1[u];
+    const auto& layout = coefficient_plans[k].value();
     // Geometry-free: the consumer's geometry is in the parameter object.
     WindowStream s;
     s.groups = 1;
     s.wp = 18;
     s.chunks = s.coef = Grid::bw(cin[k]) / 64;
-    s.coef_slot = slot2 ? 2 : 10;
-    for (int64_t i = 0; i < Grid::blocks(cin[k]); ++i)
-      for (int64_t o = 0; o < (sum ? 1 : Grid::blocks(cout[u])); ++o) {
-        coef_runs.push_back({k, i, sum ? i : o});
-        coef_stream.push_back(stream.size());
-        add_stream(stream, s);
-      }
+    s.coef_slot = layout.object_stride;
+    for (const auto& placement : layout.writes) {
+      coef_runs.push_back({k, placement});
+      coef_stream.push_back(stream.size());
+      add_stream(stream, s);
+    }
   }
 
   void streams_sum(size_t k) {
@@ -2654,19 +2670,16 @@ struct Exec : ExecBase {
       const auto& run = coef_runs[q];
       const size_t k = run.bn, u = size_t(coef[k].stage);
       auto& t = targets[coef_stream[q]];
-      // Chunk c of this block at the consumer's chunk ib * (bw / 64) + c.
-      const uint64_t first = static_cast<uint64_t>(run.blk * (Grid::bw(cin[k]) / 64));
-      const Target dest = S[u].kind == ChainStage::Conv ? Target{bbuf[u][size_t(run.cblk)]->bo, first * (k1[u] ? 2 : 10) * kObj}
-                                                         : Target{bbuf[u][size_t(run.cblk)]->bo,
-                                                                  static_cast<uint64_t>(coef[k].slot) * kObj};
-      t[0] = {{stat[size_t(S[k].src)][size_t(run.blk)]->bo, 0}};
-      t[1] = {{param[k][size_t(run.blk)]->bo, 0}};
+      const auto& destination = run.destination;
+      const Target dest{bbuf[u].at(destination.buffer_block)->bo, destination.byte_offset(kObj)};
+      t[0] = {{stat[size_t(S[k].src)].at(destination.source_block)->bo, 0}};
+      t[1] = {{param[k].at(destination.source_block)->bo, 0}};
       // Region 1: the dX epilogue's copy of the object (unused: the backward
       // chain writes its own).
       t[2] = {dest, {scratch->bo, 0}};
       t[3] = {{scratch->bo, 0}};
-      t[4] = {run.cblk == (S[u].kind == ChainStage::Conv ? 0 : run.blk) ? Target{saved[k][size_t(run.blk)]->bo, 0}
-                                                                       : Target{scratch->bo, 0}};
+      t[4] = {destination.save_statistics ? Target{saved[k].at(destination.source_block)->bo, 0}
+                                         : Target{scratch->bo, 0}};
     }
     return true;
   }
@@ -2691,7 +2704,8 @@ const std::map<std::string, Handler>& handlers() {
     {"window.conv", {"conv", &Exec::declare_conv_geometry, &Exec::input_shape, &Exec::declare_conv_channels,
                      &Exec::lower_conv, &Exec::host_window, &Exec::results_rows,
                      &Exec::declare_conv_output, &Exec::allocate_rows,
-                     &Exec::prepare_conv_inputs, &Exec::bind_conv_inputs, 1, std::nullopt, &Exec::declare_conv_packing}},
+                     &Exec::prepare_conv_inputs, &Exec::bind_conv_inputs, 1, std::nullopt,
+                     &Exec::declare_conv_packing, &Exec::matrix_coefficients}},
     {"window.coef", {"bn", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
                      &Exec::declare_coef_output, &Exec::no_stage_work,
@@ -2703,7 +2717,7 @@ const std::map<std::string, Handler>& handlers() {
     {"window.sum", {"add", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                     &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
                     &Exec::declare_sum_output, &Exec::allocate_rows,
-                    &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0)}},
+                    &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients}},
     {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,
