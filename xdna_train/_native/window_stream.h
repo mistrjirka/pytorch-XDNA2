@@ -298,4 +298,36 @@ inline Descriptor describe(const Sum& recipe, const InputLayouts& inputs) {
 inline Descriptor describe(const Normal& recipe, const InputLayouts& inputs) {
   return std::visit([&](const auto& value) { return describe(value, inputs); }, recipe);
 }
+struct Split {
+  int64_t groups, wp, chunks, height;
+  Split(int64_t groups, int64_t wp, int64_t chunks, int64_t height)
+      : groups(groups), wp(wp), chunks(chunks), height(height) {
+    if (groups <= 0 || wp <= 0 || chunks <= 0 || height <= 0)
+      throw std::runtime_error("split needs declared geometry");
+  }
+};
+inline program_stream::WindowSelectors selectors(const Split& recipe) {
+  program_stream::WindowSelectors fields{};
+  fields[program_stream::selector_index("split")] = recipe.height;
+  return fields;
+}
+inline Descriptor describe(const Split& recipe, int64_t stride) {
+  if (stride <= 0) throw std::runtime_error("split input row stride is undeclared");
+  Descriptor stream;
+  stream.groups = recipe.groups;
+  stream.wp = recipe.wp;
+  stream.chunks = recipe.chunks;
+  stream.in_cin = stride;
+  stream.apply_selectors(selectors(recipe));
+  return stream;
+}
+inline program_stream::WindowFeatures features(const MatrixRows& recipe) { return recipe.features; }
+inline program_stream::WindowFeatures features(const TapRows& recipe) { return recipe.matrix.features; }
+inline program_stream::WindowFeatures features(const Normal& recipe) { return program_stream::window_features(selectors(recipe)); }
+inline program_stream::WindowFeatures features(const Split& recipe) { return program_stream::window_features(selectors(recipe)); }
+template <class Recipe>
+inline program_stream::Required<Recipe> require_program(Recipe recipe, const program_stream::Catalogue& catalogue) {
+  auto selection = catalogue.select_features("conv3x3w", features(recipe));
+  return {std::move(recipe), std::move(selection.needs)};
+}
 }  // namespace window_stream

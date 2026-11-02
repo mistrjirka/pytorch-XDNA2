@@ -29,7 +29,10 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
         backward = section("  void declare_upsample_geometry_streams(", "  void lower_upsample(")
         backward += section("  void declare_bn_geometry_streams(", "  void lower_bn(")
         phases = section("  void declare_phase_recipe(", "  bool prepare_metadata()")
-        phases += section("  void emit_phase_windows(", "  // dY's buffers as the stream's input:")
+        phases += section("  void emit_phase_windows(", "  void emit_up_dx(")
+        up = section("  void declare_source_prerequisites(", "  const row_declarations::Declaration* declared_rows(")
+        up += section("  void emit_up_dx(", "  // Per stage variant (Epi mask and rows,")
+        up += section("  void lower_upsample(", "  void declare_bn_geometry_streams(")
         source = r'''
 #include "program_stream.h"
 #include "window_stream.h"
@@ -68,10 +71,16 @@ struct Exec {
   struct TConvRuns {std::optional<Source> x;size_t s0=0;};
   std::vector<std::optional<TapRecipe>> tap_recipes{5};
   std::vector<TConvRuns> tcr{5};
-  struct PhaseRecipe {std::array<window_stream::TapRows,4> windows;std::array<program_partition::Requirement,4> needs;Entry merge;int64_t blocks;};
+  struct PhaseRecipe {std::array<program_stream::Required<window_stream::TapRows>,4> windows;Entry merge;int64_t blocks;};
   struct PhaseDx {Source dy,dy2;};
   std::vector<std::optional<PhaseRecipe>> phase_recipes{5};
   std::vector<PhaseDx> pdx{5};
+  struct UpsampleRecipe {std::optional<program_stream::Required<window_stream::TapRows>> window;program_stream::Required<window_stream::Split> split;int64_t blocks;};
+  std::vector<std::optional<UpsampleRecipe>> upsample_recipes{5};
+  std::vector<std::optional<program_stream::Required<window_stream::Split>>> transposed_splits{5};
+  std::vector<Source> up_dy{5};
+  std::vector<int64_t> xbw=std::vector<int64_t>(5,128),up_xrs=std::vector<int64_t>(5,0);
+  std::vector<std::vector<size_t>> up_pre{5},sk{5};
   std::vector<size_t> pre_stream=std::vector<size_t>(5,0);
   std::vector<int64_t> cdy=std::vector<int64_t>(5,128);
   std::vector<Entry> stream;
@@ -85,7 +94,7 @@ struct Exec {
   std::vector<bool> bias=std::vector<bool>(5,false),k1=bias,k4=bias,stats=bias;
   struct PoolShape {int k=2,s=2;};
   std::vector<PoolShape> psh{5};
-  Grid g,gup,gh;
+  Grid g,gup,gh,gf;
   std::vector<std::vector<Entry>> geometry_streams{5};
   std::vector<bool> tc=std::vector<bool>(5,false);
   std::vector<bool> s2{true,true,true,false,false},pool{false,false,false,true,true},mx{false,false,false,false,true};
@@ -98,7 +107,7 @@ struct Exec {
   const Tensor& planned_tensor(gradient_source::Read read)const{assert(read.operand==0);return nodes.at(size_t(read.reader)).input;}
   coefficient_layout::Plan matrix(size_t,int64_t blocks,int64_t chunks,int64_t){return coefficient_layout::matrix(blocks,chunks,2,10);}
   coefficient_layout::Plan identity(size_t,int64_t blocks,int64_t,int64_t slot){return coefficient_layout::identity(blocks,slot);}
-''' + coefficient + prerequisites + forward + backward + phases + r'''
+''' + coefficient + prerequisites + forward + backward + phases + up + r'''
 };
 int main(){
   auto& compiler_catalogue=program_stream::catalogue();
@@ -170,8 +179,8 @@ SETUP
       backward_inputs::Merged{gradient_source::Merged{selected}},true,0}};
     q.declare_phase_recipe(0);
     assert(q.phase_recipes[0] && q.stream.empty() && q.pdx[0].dy.at.empty());
-    for(const auto& need:q.phase_recipes[0]->needs)
-      assert(need.capabilities==std::set<std::string>({"window/engine/conv","window/fragment/prologue"}));
+    for(const auto& window:q.phase_recipes[0]->windows)
+      assert(window.needs.capabilities==std::set<std::string>({"window/engine/conv","window/fragment/prologue"}));
     const size_t blocks=input>128?2:1;
     q.pdx[0].dy=Exec::Source{std::vector<int>(blocks,7),input>128?128:input};
     if(shortcut)q.pdx[0].dy2=Exec::Source{{9},64};
@@ -195,6 +204,45 @@ SETUP
       const auto& merged=q.stream[5*block+4].descriptor;
       assert(merged.merge==16 && merged.wp==18 && merged.chunks==Grid::bw(output)/64);
     }
+  }
+  for(int64_t output:{64,128,256})for(int64_t input:{64,256})for(bool computed:{false,true}) {
+    Exec q;q.cw[0]=output;q.cdy[0]=input;q.xbw[0]=Grid::bw(output);
+    gradient_source::UpsampleSplit selected{gradient_source::Read{0,0}};
+    if(computed)selected.source=gradient_source::dx_operands(0);
+    q.S[0].input_plan.recipe=backward_inputs::Upsample{selected};
+    q.declare_source_prerequisites(0);q.declare_upsample_geometry_streams(0);
+    assert(q.upsample_recipes[0] && bool(q.upsample_recipes[0]->window)==computed && q.stream.empty());
+    assert(q.upsample_recipes[0]->split.needs.capabilities==std::set<std::string>{"window/engine/copy"});
+    bool missing_stride=false;try{q.emit_split(q.upsample_recipes[0]->split,0);}catch(const std::runtime_error&){missing_stride=true;}assert(missing_stride && q.stream.empty());
+    const int64_t stride=computed?Grid::bw(output):256;
+    q.up_xrs[0]=stride;
+    if(computed){
+      const size_t count=input>128?2:1;q.up_dy[0]=Exec::Source{std::vector<int>(count,7),input>128?128:input};
+      assert(q.upsample_recipes[0]->window->needs.capabilities==std::set<std::string>({"window/engine/conv","window/fragment/prologue"}));
+    }
+    const auto sum=q.geometry_streams[0][0];
+    q.cw[0]=q.cdy[0]=q.xbw[0]=512;q.gf.wp=38;q.gf.H=32;
+    q.lower_upsample(0);
+    const size_t per=computed?3:2,blocks=size_t(Grid::blocks(output));assert(q.stream.size()==per*blocks);
+    for(size_t block=0;block<blocks;++block){
+      const size_t offset=per*block;assert(q.up_pre[0][block]==offset && q.sk[0][block]==offset+per-1);
+      if(computed){
+        const auto& matrix=q.stream[offset].descriptor;
+        assert(matrix.wp==18 && matrix.groups==(output==64?4:2) && matrix.chunks==input/64 && matrix.prologue==1 && matrix.classes.empty());
+        if(input<=128)assert(matrix.in_cin==input && matrix.srcs.empty());
+        else assert((matrix.srcs==std::vector<std::pair<int64_t,int64_t>>{{2,128},{2,128}}));
+      }
+      const auto& split=q.stream[offset+per-2].descriptor;
+      assert(split.wp==18 && split.groups==2 && split.split==16 && split.chunks==Grid::bw(output)/64 && split.in_cin==stride);
+      assert(q.stream[offset+per-1].key==sum.key);
+    }
+  }
+  for(int64_t input:{64,128,256}){
+    Exec q;q.cdy[0]=input;q.S[0].input_plan.recipe=backward_inputs::TransposedSplit{gradient_source::dx_operands(0)};
+    q.declare_source_prerequisites(0);assert(q.transposed_splits[0] && !q.upsample_recipes[0] && q.stream.empty());
+    q.cdy[0]=512;q.gf.wp=38;q.gf.H=32;
+    q.emit_split(*q.transposed_splits[0],Grid::bw(input));const auto& split=q.stream.at(0).descriptor;
+    assert(split.wp==18 && split.split==16 && split.chunks==Grid::bw(input)/64 && split.in_cin==Grid::bw(input));
   }
   for(int64_t c:{64,128,256})for(const auto mode:{std::pair<int,int>{2,2},{3,2},{3,1}}){
     Exec q;q.cin[0]=c;q.mx[0]=true;q.psh[0]={mode.first,mode.second};q.declare_max_geometry_streams(0);

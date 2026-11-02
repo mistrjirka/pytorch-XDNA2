@@ -54,7 +54,7 @@ struct Exec {
   std::vector<int64_t> cw{128},cdy{256};
   std::vector<const Handler*> stage_handlers{1};
   std::vector<bool> internal_inputs_declared{true};
-  struct MatrixRecipe {window_stream::MatrixRows recipe;program_partition::Requirement needs;};
+  using MatrixRecipe=program_stream::Required<window_stream::MatrixRows>;
   std::vector<std::optional<MatrixRecipe>> matrix_recipes{1};
   std::vector<window_inputs::Inputs> inputs{1};
   std::vector<std::vector<Entry>> geometry_streams{1};

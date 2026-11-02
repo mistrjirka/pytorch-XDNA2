@@ -49,6 +49,11 @@ struct Selection {
   std::vector<std::string> fragments;
   program_partition::Requirement needs;
 };
+template <class Recipe>
+struct Required {
+  Recipe recipe;
+  program_partition::Requirement needs;
+};
 // Match the compiler's canonical JSON encoding, including Unicode registry
 // symbols. This encodes requests only. It is not a parser for compiler facts.
 inline std::string quote_json(const std::string& value) {

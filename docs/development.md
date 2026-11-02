@@ -2054,6 +2054,28 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Paired prerequisite and kernel declarations
+
+A shared `program_stream::Required<Recipe>` record pairs each owned primitive
+recipe with its catalogue-derived kernel requirements. Normal forward,
+backward matrix and phase windows use this record. Phase windows no longer
+keep parallel recipe and requirement arrays.
+
+Upsample prerequisites declare an optional computed dX window, a required split
+recipe and output-block count before source preparation. A finished source
+still requires its split. Standalone execution retains matrix -> split -> sum
+order per block. An attached prerequisite retains its original prefix order.
+Transposed backward inputs also declare their split geometry early.
+
+Split requirements do not require a guessed input stride or executable key.
+The actual positive row stride binds after the unchanged source admission.
+Missing strides reject instead of silently selecting a canonical pack. Existing
+prepared source views, target offsets, weights, allocations and barriers remain
+authoritative. The old private split/source-spec constructors are removed.
+
+This is shared metadata ownership and prerequisite lowering, not an active
+whole-step partition or full common executor/state-version coverage.
+
 ### Declared phase-gradient prerequisites
 
 Phase-dX prerequisites now retain four ordered tap recipes, their kernel

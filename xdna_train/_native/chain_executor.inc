@@ -1160,10 +1160,7 @@ struct Exec : ExecBase {
   // later builds the actual stream, without an invented executable key here.
   // TODO(B5): combine all prerequisite/backward/dW/optimizer requirements in
   // the whole-timeline chooser before selecting images.
-  struct NormalRecipe {
-    window_stream::Normal recipe;
-    program_partition::Requirement needs;
-  };
+  using NormalRecipe = program_stream::Required<window_stream::Normal>;
   struct NormalWindow {
     InputLayouts inputs;
     WindowStream descriptor;
@@ -1782,8 +1779,7 @@ struct Exec : ExecBase {
       const auto describe = S[k].handler->describe_normal_recipe;
       if (!source_count(k) || !describe) continue;
       auto recipe = (this->*describe)(k);
-      auto selected = program_stream::catalogue().select("conv3x3w", window_stream::selectors(recipe));
-      normal_recipes[k] = NormalRecipe{std::move(recipe), std::move(selected.needs)};
+      normal_recipes[k] = window_stream::require_program(std::move(recipe), program_stream::catalogue());
     }
   }
   WindowStream describe_normal_window(size_t k, const InputLayouts& inputs) {
@@ -3010,18 +3006,22 @@ struct Exec : ExecBase {
     int t, dy, dx;
   };
 
-  struct MatrixRecipe {
-    window_stream::MatrixRows recipe;
-    program_partition::Requirement needs;
-  };
+  using MatrixRecipe = program_stream::Required<window_stream::MatrixRows>;
   std::vector<std::optional<MatrixRecipe>> matrix_recipes = per_stage<std::optional<MatrixRecipe>>();
   struct PhaseRecipe {
-    std::array<window_stream::TapRows, 4> windows;
-    std::array<program_partition::Requirement, 4> needs;
+    std::array<program_stream::Required<window_stream::TapRows>, 4> windows;
     StreamList::value_type merge;
     int64_t blocks;
   };
   std::vector<std::optional<PhaseRecipe>> phase_recipes = per_stage<std::optional<PhaseRecipe>>();
+  struct UpsampleRecipe {
+    std::optional<program_stream::Required<window_stream::TapRows>> window;
+    program_stream::Required<window_stream::Split> split;
+    int64_t blocks;
+  };
+  std::vector<std::optional<UpsampleRecipe>> upsample_recipes = per_stage<std::optional<UpsampleRecipe>>();
+  std::vector<std::optional<program_stream::Required<window_stream::Split>>> transposed_splits =
+      per_stage<std::optional<program_stream::Required<window_stream::Split>>>();
   std::vector<window_inputs::Inputs> inputs = per_stage<window_inputs::Inputs>();
   std::vector<bool> internal_inputs_declared = per_stage<bool>(false);
   std::vector<std::optional<window_inputs::Source>> prerequisite_input = per_stage<std::optional<window_inputs::Source>>();
@@ -3138,16 +3138,14 @@ struct Exec : ExecBase {
       if (index == 0 && secondary) sources.push_back(window_stream::InputRows{1, secondary, cls});
       // Class 4 already selects the existing 4x4 phase taps. Keep kernel=0,
       // unlike the distinct forward-transposed bias stream convention.
-      return window_stream::TapRows{{gh.conv_groups(cw[k]), gh.wp, Grid::narrow(cw[k]),
-                                    program_stream::window_features(fields)}, std::move(sources), prologue, 0};
+      window_stream::TapRows recipe{{gh.conv_groups(cw[k]), gh.wp, Grid::narrow(cw[k]),
+                                     program_stream::window_features(fields)}, std::move(sources), prologue, 0};
+      return window_stream::require_program(std::move(recipe), program_stream::catalogue());
     };
-    std::array<window_stream::TapRows, 4> windows{describe(0), describe(1), describe(2), describe(3)};
-    std::array<program_partition::Requirement, 4> needs;
-    for (size_t index = 0; index < windows.size(); ++index)
-      needs[index] = program_stream::catalogue().select_features("conv3x3w", windows[index].matrix.features).needs;
+    std::array windows{describe(0), describe(1), describe(2), describe(3)};
     StreamList merged;
     add_stream(merged, g.merge(Grid::bw(cw[k]) / 64));
-    phase_recipes[k] = PhaseRecipe{std::move(windows), std::move(needs), std::move(merged.at(0)), Grid::blocks(cw[k])};
+    phase_recipes[k] = PhaseRecipe{std::move(windows), std::move(merged.at(0)), Grid::blocks(cw[k])};
   }
 
   bool prepare_metadata() override {
@@ -3158,11 +3156,32 @@ struct Exec : ExecBase {
       if (!declare_auxiliary(k)) return false;
       declare_parameter_packing(k);
       declare_phase_recipe(k);
+      declare_source_prerequisites(k);
       if (const auto declare = stage_handlers[k]->declare_geometry_streams) (this->*declare)(k);
     }
     declare_internal_window_inputs();
     declare_internal_window_streams();
     return true;
+  }
+
+  void declare_source_prerequisites(size_t k) {
+    if (S[k].input_plan.upsample()) {
+      std::optional<program_stream::Required<window_stream::TapRows>> window;
+      if (S[k].input_plan.upsample_dx()) {
+        program_stream::WindowSelectors fields{};
+        fields[program_stream::selector_index("prologue")] = 1;
+        window_stream::TapRows recipe{{gf.conv_groups(xbw[k]), gf.wp, Grid::narrow(xbw[k]),
+                                      program_stream::window_features(fields)},
+                                      {window_stream::InputRows{0, cdy[k] / 64, 0}}, 1, 0};
+        window = window_stream::require_program(std::move(recipe), program_stream::catalogue());
+      }
+      auto split = window_stream::require_program(
+          window_stream::Split{gf.B, gf.wp, Grid::bw(cw[k]) / 64, gf.H}, program_stream::catalogue());
+      upsample_recipes[k] = UpsampleRecipe{std::move(window), std::move(split), Grid::blocks(cw[k])};
+    }
+    if (S[k].input_plan.transposed())
+      transposed_splits[k] = window_stream::require_program(
+          window_stream::Split{gf.B, gf.wp, Grid::bw(cdy[k]) / 64, gf.H}, program_stream::catalogue());
   }
 
   const row_declarations::Declaration* declared_rows(const row_declarations::Table& values, gradient_source::Read input) const {
@@ -3354,38 +3373,18 @@ struct Exec : ExecBase {
     inputs[1] = {pdx[k].dy2.rs, pdx[k].dy2.at.size()};
     pre_stream[k] = stream.size();
     for (int64_t block = 0; block < plan.blocks; ++block) {
-      for (const auto& recipe : plan.windows) add_stream(stream, window_stream::describe(recipe, inputs));
+      for (const auto& window : plan.windows) add_stream(stream, window_stream::describe(window.recipe, inputs));
       stream.push_back(plan.merge);
     }
   }
-  // dY's buffers as the stream's input: one direct-rows source, or one per
-  // buffer.
-  static void src_spec(const OutsideSource& o, int64_t c, WindowStream& s) {
-    if (o.at.size() == 1) {
-      s.in_cin = o.rs;
-      return;
-    }
-    for (size_t j = 0; j < o.at.size(); ++j) s.srcs.emplace_back(c / int64_t(o.at.size()) / 64, o.rs);
-  }
-  // The dX of an upsample's or FromUp's dY on the full grid (identity or dY's
-  // prologue on its chunks) and the split of its first channels.
   void emit_up_dx(size_t k) {
-    const int64_t xb = xbw[k];
-    auto s = gf.conv(xb);
-    s.chunks = cdy[k] / 64;
-    src_spec(up_dy[k], cdy[k], s);
-    s.prologue = 1;
-    s.narrow = Grid::narrow(xb);
-    add_stream(stream, s);
+    const auto& window = upsample_recipes.at(k).value().window.value();
+    window_stream::InputLayouts inputs{};
+    inputs[0] = {up_dy[k].rs, up_dy[k].at.size()};
+    add_stream(stream, window_stream::describe(window.recipe, inputs));
   }
-  void split(const Grid& gs, int64_t chunks, int64_t in_rs) {
-    WindowStream s;
-    s.groups = gs.B;
-    s.wp = gs.wp;
-    s.chunks = chunks;
-    s.in_cin = in_rs;
-    s.split = gs.H;
-    add_stream(stream, s);
+  void emit_split(const program_stream::Required<window_stream::Split>& declared, int64_t stride) {
+    add_stream(stream, window_stream::describe(declared.recipe, stride));
   }
 
   // Per stage variant (Epi mask and rows, FromOutside, the block stages,
@@ -4211,11 +4210,11 @@ struct Exec : ExecBase {
     add_stream(geometry_streams[k], s);
   }
   void lower_upsample(size_t k) {
-    const int64_t c = cw[k], cb = Grid::bw(c);
-    for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
+    const auto& plan = upsample_recipes.at(k).value();
+    for (int64_t ob = 0; ob < plan.blocks; ++ob) {
       up_pre[k].push_back(stream.size());
-      if (S[k].input_plan.upsample_dx()) emit_up_dx(k);
-      split(gf, cb / 64, up_xrs[k]);
+      if (plan.window) emit_up_dx(k);
+      emit_split(plan.split, up_xrs[k]);
       sk[k].push_back(stream.size());
       stream.push_back(geometry_streams[k].at(0));
     }
@@ -4255,8 +4254,7 @@ struct Exec : ExecBase {
       const auto describe = stage_handlers[k]->describe_matrix_recipe;
       if (!describe) continue;
       auto recipe = (this->*describe)(k);
-      auto selected = program_stream::catalogue().select_features("conv3x3w", recipe.features);
-      matrix_recipes[k] = MatrixRecipe{std::move(recipe), std::move(selected.needs)};
+      matrix_recipes[k] = window_stream::require_program(std::move(recipe), program_stream::catalogue());
     }
   }
   WindowStream describe_window(size_t k, int64_t mask_stride, int64_t dot_stride) {
@@ -4307,8 +4305,9 @@ struct Exec : ExecBase {
         // The dX block on the full grid (identity or dY's prologue on its
         // chunks), then the split of its first c channels.
         pre_stream[k] = stream.size();
-        if (S[k].input_plan.upsample_dx()) emit_up_dx(k);
-        split(gf, cb / 64, up_xrs[k]);
+        const auto& plan = upsample_recipes.at(k).value();
+        if (plan.window) emit_up_dx(k);
+        emit_split(plan.split, up_xrs[k]);
       }
       if (S[k].input_plan.pool()) {
         // Per phase the select (identity conv of dY, identity prologue on its
@@ -4339,7 +4338,7 @@ struct Exec : ExecBase {
       }
       if (S[k].input_plan.transposed()) {
         pre_stream[k] = stream.size();
-        split(gf, Grid::bw(cdy[k]) / 64, dxt_rs[k]);
+        emit_split(transposed_splits.at(k).value(), dxt_rs[k]);
       }
       if (S[k].input_plan.phase()) emit_phase_windows(k);
       (this->*stage_handlers[k]->lower)(k);
