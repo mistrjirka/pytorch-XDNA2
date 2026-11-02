@@ -1747,27 +1747,25 @@ struct Exec : ExecBase {
   }
 
   void streams_cat_conv(size_t k) {
-    const bool nr = Grid::narrow(cout[k]);
-    // A cat / upsample input: its merges, then the conv over every part's
-    // buffers (and the bias chunk).
-    auto s = g.conv(cout[k]);
+    const auto& recipe = std::get<window_stream::Convolution>(normal_recipes.at(k).value().recipe);
+    // Parts are padded separately. Their real chunk total can differ from
+    // the padded concatenated width retained by the ordinary input recipe.
+    std::vector<std::pair<int64_t, int64_t>> sources;
     for (auto& pt : parts[k]) {
       const int64_t per = Grid::pad(pt.c) / 64 / int64_t(pt.src.at.size());
       for (size_t b = 0; b < pt.src.at.size(); ++b) {
-        s.srcs.emplace_back(per, pt.src.rs);
+        sources.emplace_back(per, pt.src.rs);
         if (!pt.merged) continue;
         merge_runs.push_back({&pt, b, stream.size()});
         add_stream(stream, g.merge(pt.src.rs / 64));
       }
     }
-    s.chunks = part_chunks[k] + (bias[k] ? 1 : 0);
-    if (bias[k]) {
-      s.srcs.emplace_back(1, 64);
-      s.classes = {part_chunks[k], 1, 0, 0, 0};
-    }
-    s.prologue = 1;
-    s.narrow = nr;
-    s.stats = stats[k];
+    if (bias[k]) sources.emplace_back(1, 64);
+    // Keep the composite ABI's explicit list even for one source buffer.
+    window_stream::MatrixOperands operands{part_chunks[k] + int64_t(bool(bias[k])),
+        window_stream::SourceRows{std::move(sources)}, std::nullopt, 1, 0};
+    if (bias[k]) operands.classes = std::array<int64_t, 5>{part_chunks[k], 1, 0, 0, 0};
+    const auto s = window_stream::describe(recipe.taps.matrix, std::move(operands));
     for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
       sk[k].push_back(stream.size());
       add_stream(stream, s);

@@ -20,9 +20,11 @@ class ForwardStreamLayoutTest(unittest.TestCase):
         begin = native.index("  static bool narrow(")
         widths = native[begin:native.index("  // Groups of a conv stream", begin)]
         begin = native.index("  WindowStream conv(")
-        geometry = native[begin:native.index("  // The merge (DMA only)", begin)]
+        geometry = native[begin:native.index("  // An output buffer", begin)]
         begin = native.index("  window_stream::Normal describe_conv_recipe(")
         methods = native[begin:native.index("  void streams_conv(", begin)]
+        begin = native.index("  void streams_cat_conv(")
+        composite = native[begin:native.index("  window_stream::Normal describe_conv_recipe(", begin)]
         source = r'''
 #include "program_stream.h"
 #include "window_stream.h"
@@ -41,15 +43,23 @@ enum class LayoutContract {Internal,Conditional};
 struct Exec;
 struct Handler {window_stream::Normal(Exec::*describe_normal_recipe)(size_t)=nullptr;};
 struct Grid {
-  int64_t groups=2,wp=18,gs=3,m_total=324,read_rows=324;
+  int64_t groups=2,wp=18,gs=3,m_total=324,read_rows=324,B=2,H=16;
 ''' + widths + r'''
   int64_t conv_groups(int64_t c)const{return narrow(c)?4:groups;}
 ''' + geometry + r'''
 };
+void add_stream(std::vector<WindowStream>& list,const WindowStream& stream){list.push_back(stream);}
 std::atomic<uint64_t> g_declared_forward_windows{0},g_declared_forward_boundary_windows{0};
 struct Exec {
   struct Stage {const Handler* handler=nullptr;};
   struct Source {std::vector<int> at;int64_t rs=0;};
+  struct Part {int64_t c;Source src;bool merged;};
+  struct MergeRun {const Part* part;size_t b,stream;};
+  std::vector<std::vector<Part>> parts{1};
+  std::vector<int64_t> part_chunks{0};
+  std::vector<MergeRun> merge_runs;
+  std::vector<WindowStream> stream;
+  std::vector<std::vector<size_t>> sk{1};
   using NormalRecipe=program_stream::Required<window_stream::Normal>;
   struct NormalWindow {InputLayouts inputs;WindowStream descriptor;LayoutContract contract=LayoutContract::Internal;
     std::array<std::optional<row_declarations::Output>,2> publications;};
@@ -64,7 +74,7 @@ struct Exec {
   std::vector<std::optional<NormalWindow>> normal_windows{1};
   std::shared_ptr<const step_graph::Dataflow> provenance;
   size_t source_count(size_t)const{return count;}
-''' + methods + r'''
+''' + methods + composite + r'''
 };
 int main(){
   auto& c=program_stream::catalogue();
@@ -77,6 +87,42 @@ SETUP
   }
   Handler conv{&Exec::describe_conv_recipe},sum{&Exec::describe_sum_recipe},opaque;
   static_assert(!std::is_default_constructible_v<window_stream::Normal>);
+  const std::vector<std::vector<Exec::Part>> layouts{
+    {{128,{{1},128},false}},
+    {{32,{{1},64},false},{32,{{2},64},false},{32,{{3},64},false}},
+    {{256,{{1,2},128},true},{32,{{3},64},false}}};
+  for(const auto& parts:layouts)for(int64_t output:{64,128,256})for(bool bias:{false,true})for(bool stats:{false,true}){
+    Exec e;e.S[0].handler=&conv;e.parts[0]=parts;e.cout[0]=output;e.bias[0]=bias;e.stats[0]=stats;
+    int64_t channels=0;size_t merges=0;
+    std::vector<std::pair<int64_t,int64_t>> sources;
+    for(const auto& part:e.parts[0]){
+      channels+=part.c;e.part_chunks[0]+=Grid::pad(part.c)/64;
+      const int64_t chunks=Grid::pad(part.c)/64/int64_t(part.src.at.size());
+      for(size_t block=0;block<part.src.at.size();++block)sources.emplace_back(chunks,part.src.rs);
+      if(part.merged)merges+=part.src.at.size();
+    }
+    e.cin[0]=Grid::pad(channels);e.declare_normal_recipes();assert(e.stream.empty());
+    e.stats[0]=!stats; // The primitive owns its declared statistics requirement.
+    e.streams_cat_conv(0);
+    assert(e.stream.size()==merges+size_t(Grid::blocks(output)) && e.merge_runs.size()==merges);
+    if(bias)sources.emplace_back(1,64);
+    for(size_t block=0;block<size_t(Grid::blocks(output));++block){
+      const auto& matrix=e.stream[merges+block];assert(e.sk[0][block]==merges+block);
+      assert(matrix.groups==(output==64?4:2) && matrix.wp==18 && matrix.narrow==(output==64) && matrix.stats==stats);
+      assert(matrix.chunks==e.part_chunks[0]+int(bias) && matrix.in_cin==0 && matrix.srcs==sources && matrix.prologue==1 && matrix.kernel==0);
+      if(bias)assert(matrix.classes==std::vector<int64_t>({e.part_chunks[0],1,0,0,0}));
+      else assert(matrix.classes.empty());
+    }
+    size_t index=0;
+    for(const auto& part:e.parts[0])for(size_t block=0;block<part.src.at.size();++block){
+      if(!part.merged)continue;
+      const auto& run=e.merge_runs[index];const auto& merge=e.stream[index];
+      assert(run.part==&part && run.b==block && run.stream==index);
+      assert(merge.merge==16 && merge.wp==18 && merge.groups==2 && merge.chunks==part.src.rs/64);
+      ++index;
+    }
+  }
+
   const auto rows=window_inputs::output_rows(18,324,128,51200,204800);assert(rows);
   for(int64_t channels:{64,128,256})for(bool bias:{false,true})for(bool k1:{false,true})for(bool stats:{false,true}){
     Exec e;e.S[0].handler=&conv;e.cin[0]=channels;e.cout[0]=channels;

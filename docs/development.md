@@ -2054,6 +2054,23 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Shared composite matrix lowering
+
+Composite forward inputs now pass their actual ordered row operands to the
+same pure matrix builder as ordinary forward and backward windows. The retained
+normal primitive supplies geometry and kernel features. The controller no
+longer reconstructs those fields independently.
+
+Chunk counts follow each separately padded part, not the padded concatenated
+width. Source lists stay explicit even for one buffer. Optional bias remains
+the last class-1 source. Existing per-buffer upsample merges precede every
+output-block matrix stream with unchanged target records.
+
+The actual-method fixture covers partial-channel parts, blocked sources,
+optional bias/statistics, narrow outputs and merge order. Physical part formats
+and merge descriptors still resolve at their old runtime points. Complete
+composite metadata and active whole-step selection remain unfinished.
+
 ### Shared forward split declarations
 
 Forward split allocation records now own their split primitive, kernel
