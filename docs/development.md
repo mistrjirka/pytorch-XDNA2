@@ -1932,6 +1932,24 @@ exact saved gradient across two optimizer updates in graph-off and graph-on
 execution. Its second update supplies a different explicit gradient without
 another backward. Existing steady-training direct-G counts remain strict.
 
+### Handler-owned forward geometry
+
+The catalogue-selected forward handlers declare shape transforms, window modes,
+logical input geometry and output channels. The common controller calls those
+methods, validates the shared output grid and pads channel widths before any
+data preparation. Convolution handlers declare the existing stem/im2col shape
+recipe and stride/transposed modes. Max handlers declare their kernel/stride and
+split-versus-pool shape choice. View/sum/coefficient handlers reuse their input
+shape and channel count.
+
+This removes `Kind` dispatch from shape/mode/channel declaration, not the whole
+forward model. The current window-family grid anchor remains unchanged. Logical
+coefficient-consumer linking and destinations still use compatibility roles.
+Other engine families must supply their own geometry contract, not inherit an
+assumed convolution grid. All actual transforms, allocations, packs, flushes and
+stream order remain at their previous execution points. Generic family state,
+complete metadata-only lowering and active whole-step selection remain open.
+
 ### Single-op optimizer plans
 
 A supported optimizer called outside captured execution builds a one-node graph

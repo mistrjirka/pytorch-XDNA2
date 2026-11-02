@@ -1103,6 +1103,9 @@ namespace forward_exec {
 struct Exec;
 struct Handler {
   const char* kind;
+  void (Exec::*declare_geometry)(size_t);
+  conv_input_geometry::Shape (Exec::*geometry_input)(size_t);
+  void (Exec::*declare_channels)(size_t);
   void (Exec::*lower)(size_t);
   void (Exec::*host)(size_t);
   void (Exec::*result)(size_t);
@@ -2111,69 +2114,62 @@ struct Exec : ExecBase {
     finish_node(node(k), std::move(res));
   }
 
-  bool geometry() {
-    for (size_t k = 0; k < n_st; ++k) {
-      if (!S[k].im2col) continue;
+  conv_input_geometry::Shape stage_shape(size_t k) { return shape(*tensor_arg(node(k), 0)); }
+
+  void declare_conv_geometry(size_t k) {
+    if (S[k].im2col) {
       const auto& n = node(k);
       const auto st = n.inputs[3].toIntVector(), pd = n.inputs[4].toIntVector();
       const auto& x = *tensor_arg(n, 0);
       transforms[k] = conv_input_geometry::plan(shape(x), shape(*tensor_arg(n, 1)),
                                                {st[0], st[1]}, {pd[0], pd[1]}, is_xdna(x));
     }
-    for (size_t k = 0; k < n_st && !x0; ++k)
-      if (S[k].kind == ChainStage::Conv) x0 = input_shape(k);
+    tc[k] = S[k].tconv;
+    k4[k] = !transforms[k] && !tc[k] && weight_shape(k)[2] == 4;
+    s2[k] = !transforms[k] && !tc[k] && ints_are(node(k).inputs[3], 2);
+    k1[k] = weight_shape(k)[2] == 1;
+    // Preserve the current window family's grid anchor. Other engine families
+    // need their own grid declaration, not a guessed convolution geometry.
+    if (!x0) { x0 = input_shape(k); k0 = k; }
+  }
+  void declare_pool_geometry(size_t k) {
+    pool[k] = true;
+    const auto& in = node(k).inputs;
+    const auto kk = in[1].toIntVector(), st = in[2].toIntVector(), pd = in[3].toIntVector();
+    psh[k] = {kk[0], st.empty() ? kk[0] : st[0], pd[0]};
+    const auto& x = *tensor_arg(node(k), 0);
+    mx[k] = psh[k].s == 1 || step_plan::split_fits(x.size(0), x.size(2), x.size(3), x.size(1));
+  }
+  void declare_same_channels(size_t k) { cout_r[k] = cin_r[k]; }
+  void declare_conv_channels(size_t k) {
+    // A transposed conv's weight is (cin, cout, 4, 4).
+    cout_r[k] = tensor_arg(node(k), 1)->size(tc[k] ? 1 : 0);
+    if (node(k).inputs[2].isTensor() && node(k).inputs[2].toTensor().defined())
+      bias[k] = &node(k).inputs[2].toTensor();
+  }
+
+  bool geometry() {
+    for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->declare_geometry)(k);
     if (!x0) return skip("a forward chain without convolution geometry");
-    // One grid for every stage (stride-1 convs, element-wise rest); per stage
-    // its input and output channels (a conv's from its weight).
-    // A stride-2 conv's grid is its output's (its input is read through a
-    // phase run).
-    // cin / cout: the padded widths the streams and buffers use (Grid::pad);
-    // cin_r / cout_r: the tensors' channels (weights, parameters, results).
-    // k1: a 1x1 conv (the centre tap: tap class 1, one tap per chunk; with
-    // stride 2 it reads phase (0, 0) of the phase run's rows).
-    // pool: a 2x2 max pool, its input (the full grid) read by a pool run.
-    // k4: a 4x4 stride-2 conv (s2 too; conv3x3w --kernel 4, TAPS4).
-    // tc: a 4x4 stride-2 transposed conv (its input on the half grid; phase
-    // convs and the merge, TConvRuns).
-    for (size_t k = 0; k < n_st; ++k) {
-      pool[k] = S[k].kind == ChainStage::Pool;
-      tc[k] = S[k].kind == ChainStage::Conv && S[k].tconv;
-      k4[k] = S[k].kind == ChainStage::Conv && !transforms[k] && !tc[k] && weight_shape(k)[2] == 4;
-      s2[k] = S[k].kind == ChainStage::Conv && !transforms[k] && !tc[k] && ints_are(node(k).inputs[3], 2);
-      k1[k] = S[k].kind == ChainStage::Conv && weight_shape(k)[2] == 1;
-    }
-    // A pool's window; mx: it runs as the max mode (conv3x3w --max, as the
-    // planner's pool_reason chose), else as the 2x2 pool run.
-    for (size_t k = 0; k < n_st; ++k) {
-      if (!pool[k]) continue;
-      const auto& in = node(k).inputs;
-      const auto kk = in[1].toIntVector(), st = in[2].toIntVector(), pd = in[3].toIntVector();
-      psh[k] = {kk[0], st.empty() ? kk[0] : st[0], pd[0]};
-      const auto& x = *tensor_arg(node(k), 0);
-      mx[k] = psh[k].s == 1 || step_plan::split_fits(x.size(0), x.size(2), x.size(3), x.size(1));
-    }
-    while (k0 < n_st && S[k0].kind != ChainStage::Conv) ++k0;
-    f0 = k0 < n_st && s2[k0] ? 2 : 1;
-    up0 = k0 < n_st && tc[k0];
+    // Each handler declares its logical input and output widths. The common
+    // controller validates one output grid before any data preparation.
+    f0 = s2[k0] ? 2 : 1;
+    up0 = tc[k0];
     gh = up0 ? 2 * (*x0)[2] : (*x0)[2] / f0;
     gw = up0 ? 2 * (*x0)[3] : (*x0)[3] / f0;
     for (size_t k = 0; k < n_st; ++k) {
       const auto* t = tensor_arg(node(k), 0);
       if (!t || t->dim() != 4) return skip("not one grid");
-      const auto dims = S[k].kind == ChainStage::Conv ? input_shape(k) : shape(*t);
+      const auto dims = (this->*S[k].handler->geometry_input)(k);
       const int64_t f = s2[k] || (pool[k] && psh[k].s == 2) ? 2 : 1;
       if (dims[0] != (*x0)[0] ||
           (tc[k] ? 2 * dims[2] != gh || 2 * dims[3] != gw : dims[2] != gh * f || dims[3] != gw * f)) {
         return skip("not one grid");
       }
       cin_r[k] = dims[1];
-      // A transposed conv's weight is (cin, cout, 4, 4).
-      cout_r[k] = S[k].kind == ChainStage::Conv ? tensor_arg(node(k), 1)->size(tc[k] ? 1 : 0) : cin_r[k];
+      (this->*S[k].handler->declare_channels)(k);
       cin[k] = Grid::pad(cin_r[k]);
       cout[k] = Grid::pad(cout_r[k]);
-      if (S[k].kind == ChainStage::Conv && node(k).inputs[2].isTensor() && node(k).inputs[2].toTensor().defined()) {
-        bias[k] = &node(k).inputs[2].toTensor();
-      }
     }
     g = Grid((*x0)[0], gh, gw);
     if (g.groups > R::kMaxGroups) return skip("grid too large");
@@ -2692,19 +2688,24 @@ struct Exec : ExecBase {
 // then retire family-specific state and planner compatibility adapters.
 const std::map<std::string, Handler>& handlers() {
   static const std::map<std::string, Handler> registered{
-    {"window.conv", {"conv", &Exec::lower_conv, &Exec::host_window, &Exec::results_rows,
+    {"window.conv", {"conv", &Exec::declare_conv_geometry, &Exec::input_shape, &Exec::declare_conv_channels,
+                     &Exec::lower_conv, &Exec::host_window, &Exec::results_rows,
                      &Exec::declare_conv_output, &Exec::allocate_rows,
                      &Exec::prepare_conv_inputs, &Exec::bind_conv_inputs, 1, std::nullopt, &Exec::declare_conv_packing}},
-    {"window.coef", {"bn", &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
+    {"window.coef", {"bn", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
+                     &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
                      &Exec::declare_coef_output, &Exec::no_stage_work,
                      &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
-    {"window.affine", {"act", &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_rows,
+    {"window.affine", {"act", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
+                       &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_rows,
                        &Exec::declare_activation_output, &Exec::no_stage_work,
                        &Exec::prepare_inputs, &Exec::no_stage_work, 0, size_t(0)}},
-    {"window.sum", {"add", &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
+    {"window.sum", {"add", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
+                    &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
                     &Exec::declare_sum_output, &Exec::allocate_rows,
                     &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0)}},
-    {"window.max", {"pool", &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
+    {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
+                     &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,
                      &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
   };
