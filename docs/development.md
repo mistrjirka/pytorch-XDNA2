@@ -1998,6 +1998,22 @@ actual-method tests cover bias/1x1/narrow/multi-block/pool-width descriptions,
 allocation-free declaration, unknown-source deferral and late layout mismatch
 rejection. Full fingerprints guard exact stream order, keys and bindings.
 
+### Early complete backward windows
+
+A registered window constructor takes declared row inputs and explicit mask/dot
+row strides. It does not inspect buffers. For an internal window with no
+epilogue, metadata preparation retains the complete typed stream descriptor.
+Execution appends that descriptor for each output block in the existing order.
+A window with external tensor rows or unresolved mask/dot layout stays late and
+uses the same constructor after preparation. A selected epilogue requires a
+real positive mask stride, not an inferred padding guarantee.
+
+`lazy_graph_declared_backward_windows` counts actual early descriptors emitted.
+The ResNet all-five gate requires coverage. Pure actual-method checks guard
+narrow/blocked inputs, dense/identity tap order, prologue masks, transposed
+splits, explicit mask/dot widths and deliberate late admission. Full metadata-only
+lowering still needs external/prerequisite/mask layouts and whole-step recipes.
+
 ### Early backward input declarations
 
 Backward inputs made only from declared stage rows or prerequisite buffers now

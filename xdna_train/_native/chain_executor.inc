@@ -2884,6 +2884,7 @@ struct Handler {
   bool (Exec::*host)(size_t);
   bool (Exec::*bind)(size_t);
   void (Exec::*declare_geometry_streams)(size_t) = nullptr;
+  WindowStream (Exec::*describe_window)(size_t, int64_t, int64_t) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -3055,6 +3056,7 @@ struct Exec : ExecBase {
       if (const auto declare = stage_handlers[k]->declare_geometry_streams) (this->*declare)(k);
     }
     declare_internal_window_inputs();
+    declare_internal_window_streams();
     return true;
   }
 
@@ -4106,39 +4108,57 @@ struct Exec : ExecBase {
       stream.push_back(geometry_streams[k].at(1));
     }
   }
-  void lower_window(size_t k) {
+  WindowStream describe_window(size_t k, int64_t mask_stride, int64_t dot_stride) {
     const int64_t c = cw[k];
-    for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
+    auto s = g.conv(c);
+    s.narrow = Grid::narrow(c);
+    if (stage_handlers[k]->epilogue) {
+      TORCH_CHECK(mask_stride > 0, "backward window mask layout is undeclared");
+      s.epilogue = mask_stride;
+      s.epi_dot = dot_stride;
+    }
+    if (S[k].input_plan.transposed()) {
+      // The split's 4 phases of dY in classes 1-4 (conv3x3w TAPS4), each
+      // chunk with an identity prologue (zeroes the split's unwritten
+      // pads), then the epilogue.
+      const int64_t cyb = Grid::bw(cdy[k]), n = cyb / 64;
+      s.chunks = 4 * n;
+      s.in_cin = 4 * cyb;
+      s.classes = {0, n, n, n, n};
+      s.prologue = 30;
+      s.kernel = 4;
+      return s;
+    }
+    const auto input_layout = window_inputs::layout(inputs[k]);
+    s.chunks = input_layout.chunks;
+    if (input_layout.direct_dense) s.in_cin = input_layout.sources[0].second;
+    else {
+      s.srcs = input_layout.sources;
+      if (input_layout.identity_chunks)
+        s.classes = {input_layout.dense_chunks, input_layout.identity_chunks, 0, 0, 0};
+    }
+    s.prologue = input_layout.prologue_mask;
+    return s;
+  }
+  void declare_internal_window_streams() {
+    for (size_t k = 0; k < n_st; ++k) {
+      const auto describe = stage_handlers[k]->describe_window;
+      if (describe && internal_inputs_declared[k] && !stage_handlers[k]->epilogue)
+        add_stream(geometry_streams[k], (this->*describe)(k, 0, 0));
+    }
+  }
+  void lower_window(size_t k) {
+    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
       sk[k].push_back(stream.size());
-      auto s = g.conv(c);
-      s.narrow = Grid::narrow(c);
-      if (stage_handlers[k]->epilogue) {
-        s.epilogue = mrows[k][size_t(ob)].rs;
-        s.epi_dot = dot[k] ? drows[k][size_t(ob)].rs : 0;
+      if (!geometry_streams[k].empty()) {
+        stream.push_back(geometry_streams[k].at(0));
+        g_declared_backward_windows.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        const bool epilogue = stage_handlers[k]->epilogue;
+        const auto descriptor = describe_window(k, epilogue ? mrows[k][size_t(ob)].rs : 0,
+                                                epilogue && dot[k] ? drows[k][size_t(ob)].rs : 0);
+        add_stream(stream, descriptor);
       }
-      if (S[k].input_plan.transposed()) {
-        // The split's 4 phases of dY in classes 1-4 (conv3x3w TAPS4), each
-        // chunk with an identity prologue (zeroes the split's unwritten
-        // pads), then the epilogue.
-        const int64_t cyb = Grid::bw(cdy[k]), n = cyb / 64;
-        s.chunks = 4 * n;
-        s.in_cin = 4 * cyb;
-        s.classes = {0, n, n, n, n};
-        s.prologue = 30;
-        s.kernel = 4;
-        add_stream(stream, s);
-        continue;
-      }
-      const auto input_layout = window_inputs::layout(inputs[k]);
-      s.chunks = input_layout.chunks;
-      if (input_layout.direct_dense) s.in_cin = input_layout.sources[0].second;
-      else {
-        s.srcs = input_layout.sources;
-        if (input_layout.identity_chunks)
-          s.classes = {input_layout.dense_chunks, input_layout.identity_chunks, 0, 0, 0};
-      }
-      s.prologue = input_layout.prologue_mask;
-      add_stream(stream, s);
     }
   }
 
@@ -4358,13 +4378,13 @@ struct Exec : ExecBase {
 const std::map<std::string, Handler>& handlers() {
   static const std::map<std::string, Handler> registered{
     {"window.epilogue", {"epi", true, &Exec::declare_window_output, &Exec::prepare_epi_mask, &Exec::prepare_epi_rows,
-                         &Exec::lower_window, &Exec::host_window, &Exec::bind_stage}},
+                         &Exec::lower_window, &Exec::host_window, &Exec::bind_stage, nullptr, &Exec::describe_window}},
     {"window.backward_coef", {"bnb", false, &Exec::declare_sum_output, &Exec::no_stage_data, &Exec::no_stage_data,
                               &Exec::lower_bn, &Exec::host_bn, &Exec::bind_bn, &Exec::declare_bn_geometry_streams}},
     {"window.gradient_sum", {"sum", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                             &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage}},
+                             &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_window}},
     {"window.dx", {"dx", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                   &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage}},
+                   &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_window}},
     {"window.upsample", {"up", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
                          &Exec::lower_upsample, &Exec::host_up, &Exec::no_stage_data, &Exec::declare_upsample_geometry_streams}},
   };
