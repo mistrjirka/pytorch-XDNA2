@@ -2054,6 +2054,29 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Pure normal-window recipes
+
+`window_stream.h` owns the address-free descriptor codec and normal convolution
+and two-input sum recipes. A recipe stores numerical geometry and mode data,
+not a graph-role tag, tensor, runtime or buffer. Source row layouts bind later.
+The same recipe supplies kernel selectors and executable descriptor fields.
+
+Forward registered handlers now provide one complete recipe. One common
+constructor lowers it for both internal and late boundary layouts. Separate
+optional mode and descriptor callbacks no longer permit one without the other.
+Captured geometry stays independent of mutable executor fields.
+
+The primitive constructors reject invalid grids/channel chunks. Binding rejects
+unknown or incomplete source layouts before building a key. Wider pool rows,
+blocked inputs, bias, pointwise taps and statistics retain their existing
+stream keys and argument order. Both executor families use the same pure
+codec header, and standalone contracts include it directly.
+
+The header is hashed and packaged by the existing native-header globs.
+Numerical compiler sources and caches do not change. Specialized prerequisites,
+backward primitive recipes, common execution state and whole-step selection
+remain unfinished work.
+
 ### Normal-stage program modes before row layouts
 
 Registered normal forward constructors declare selectors independently of

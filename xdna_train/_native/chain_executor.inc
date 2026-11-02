@@ -41,93 +41,8 @@ using StreamList = program_stream::StreamList;
 // data.  key() is conv3x3w.stream_key's name for them, which prebuild.py
 // parses back; args() the matching command line.  Every chain stage names its
 // streams through this, so a stage's stream follows from its fields alone.
-struct WindowStream {
-  int64_t groups = 0, wp = 0, chunks = 0;
-  int64_t in_cin = 0;                             // _i: one direct-rows source this wide
-  std::vector<std::pair<int64_t, int64_t>> srcs;  // _s: (chunks, row width) per source
-  std::vector<int64_t> classes;                   // _t: chunks per tap class
-  int64_t prologue = 0;                           // _p: bitmask of prologue chunk kinds (1: "_p")
-  bool narrow = false;
-  int64_t epilogue = 0;                           // _e
-  bool mat = false;
-  int64_t out_rs = 0, add = 0;                    // _o, _a
-  bool stats = false;                             // _b
-  int64_t coef = 0, coef_slot = 10;               // _k[b]N[sS]
-  bool coef_bwd = false;
-  int64_t epi_dot = 0, phase = 0, merge = 0, pool = 0, split = 0, kernel = 0;  // _d _x _y _v _u _f
-  bool max = false;                               // _r
-  int64_t fold = 0, unfold = 0;                   // _h _j
+using WindowStream = window_stream::Descriptor;
 
-  program_stream::WindowSelectors selectors() const {
-    return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue};
-  }
-  void apply_selectors(const program_stream::WindowSelectors& selectors) {
-    merge = selectors[program_stream::selector_index("merge")];
-    split = selectors[program_stream::selector_index("split")];
-    fold = selectors[program_stream::selector_index("fold")];
-    unfold = selectors[program_stream::selector_index("unfold")];
-    coef = selectors[program_stream::selector_index("coef")];
-    phase = selectors[program_stream::selector_index("phase")];
-    pool = selectors[program_stream::selector_index("pool")];
-    add = selectors[program_stream::selector_index("add")];
-    mat = selectors[program_stream::selector_index("mat")];
-    max = selectors[program_stream::selector_index("maxp")];
-    prologue = selectors[program_stream::selector_index("prologue")];
-    stats = selectors[program_stream::selector_index("stats")];
-    epilogue = selectors[program_stream::selector_index("epilogue")];
-  }
-
-  std::string key() const {
-    auto n = [](int64_t v) { return std::to_string(v); };
-    std::string k = "g" + n(groups) + "_w" + n(wp) + "_c" + n(chunks);
-    if (in_cin) k += "_i" + n(in_cin);
-    for (size_t j = 0; j < srcs.size(); ++j) k += (j ? "-" : "_s") + n(srcs[j].first) + "x" + n(srcs[j].second);
-    for (size_t j = 0; j < classes.size(); ++j) k += (j ? "-" : "_t") + n(classes[j]);
-    if (prologue) k += prologue == 1 ? "_p" : "_p" + n(prologue);
-    if (narrow) k += "_n";
-    if (epilogue) k += "_e" + n(epilogue);
-    if (mat) k += "_m";
-    if (out_rs) k += "_o" + n(out_rs);
-    if (add) k += "_a" + n(add);
-    if (stats) k += "_b";
-    if (coef) k += "_k" + std::string(coef_bwd ? "b" : "") + n(coef) + (coef_slot != 10 ? "s" + n(coef_slot) : "");
-    if (epi_dot) k += "_d" + n(epi_dot);
-    if (phase) k += "_x" + n(phase);
-    if (merge) k += "_y" + n(merge);
-    if (pool) k += "_v" + n(pool);
-    if (split) k += "_u" + n(split);
-    if (kernel) k += "_f" + n(kernel);
-    if (max) k += "_r";
-    if (fold) k += "_h" + n(fold);
-    if (unfold) k += "_j" + n(unfold);
-    return k;
-  }
-  std::string args() const {
-    auto n = [](int64_t v) { return std::to_string(v); };
-    std::string a = "--groups " + n(groups) + " --wp " + n(wp) + " --chunks " + n(chunks);
-    if (in_cin) a += " --in-cin " + n(in_cin);
-    for (size_t j = 0; j < srcs.size(); ++j) a += (j ? "," : " --srcs ") + n(srcs[j].first) + ":" + n(srcs[j].second);
-    for (size_t j = 0; j < classes.size(); ++j) a += (j ? "," : " --classes ") + n(classes[j]);
-    if (prologue) a += " --prologue " + n(prologue);
-    if (narrow) a += " --narrow 1";
-    if (epilogue) a += " --epilogue " + n(epilogue);
-    if (mat) a += " --mat 1";
-    if (out_rs) a += " --out-rs " + n(out_rs);
-    if (add) a += " --add " + n(add);
-    if (stats) a += " --stats 1";
-    if (coef) a += " --coef " + n(coef) + (coef_bwd ? " --coef-bwd 1" : "") + (coef_slot != 10 ? " --coef-slot " + n(coef_slot) : "");
-    if (epi_dot) a += " --epi-dot " + n(epi_dot);
-    if (phase) a += " --phase " + n(phase);
-    if (merge) a += " --merge " + n(merge);
-    if (pool) a += " --pool " + n(pool);
-    if (split) a += " --split " + n(split);
-    if (kernel) a += " --kernel " + n(kernel);
-    if (max) a += " --max 1";
-    if (fold) a += " --fold " + n(fold);
-    if (unfold) a += " --unfold " + n(unfold);
-    return a;
-  }
-};
 void add_stream(StreamList& list, const WindowStream& s) {
   list.push_back({"conv3x3w", s.key(), s.args(),
                   s.selectors()});
@@ -495,12 +410,7 @@ struct Grid {
   // The sum stage of two c-channel sources, a prologue each.
   // Sources of rows rs0 / rs1 channels wide (0: c; a pool's rows are 2 c:
   // max, index).
-  static program_stream::WindowSelectors sum_selectors() {
-    program_stream::WindowSelectors selectors{};
-    selectors[program_stream::selector_index("prologue")] = 1;
-    selectors[program_stream::selector_index("add")] = 2;
-    return selectors;
-  }
+  static program_stream::WindowSelectors sum_selectors() { return window_stream::sum_selectors(); }
   WindowStream sum(int64_t c, int64_t rs0 = 0, int64_t rs1 = 0) const {
     WindowStream s;
     s.groups = gs;
@@ -1191,7 +1101,7 @@ bool run_prepared(std::unique_ptr<ExecBase>& prepared) {
 namespace forward_exec {
 struct Exec;
 struct Source;
-using InputLayouts = std::array<forward_row_values::InputLayout, 2>;
+using InputLayouts = window_stream::InputLayouts;
 enum class LayoutContract { Internal, Conditional };
 struct Handler {
   const char* kind;
@@ -1213,9 +1123,8 @@ struct Handler {
   float (Exec::*coefficient_activation)(size_t) = nullptr;
   void (Exec::*publish_statistics)(size_t, size_t, XdnaChannelStats&) = nullptr;
   void (Exec::*prepare_boundary)(size_t, const at::Tensor&, Source&) = nullptr;
-  chain_exec::WindowStream (Exec::*describe_window)(size_t, const InputLayouts&) = nullptr;
   void (Exec::*declare_geometry_streams)(size_t) = nullptr;
-  program_stream::WindowSelectors (Exec::*describe_normal_mode)(size_t) = nullptr;
+  window_stream::Normal (Exec::*describe_normal_recipe)(size_t) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -1247,12 +1156,12 @@ struct Exec : ExecBase {
   };
 
   using Src = Source;
-  // Kernel needs do not depend on source strides. The same retained selectors
-  // later build the actual stream, without an invented executable key here.
+  // Kernel needs do not depend on source strides. The same retained recipe
+  // later builds the actual stream, without an invented executable key here.
   // TODO(B5): combine all prerequisite/backward/dW/optimizer requirements in
   // the whole-timeline chooser before selecting images.
-  struct NormalMode {
-    program_stream::WindowSelectors selectors;
+  struct NormalRecipe {
+    window_stream::Normal recipe;
     program_partition::Requirement needs;
   };
   struct NormalWindow {
@@ -1359,7 +1268,7 @@ struct Exec : ExecBase {
   std::vector<int64_t> part_chunks = per_stage<int64_t>(0);
   Grid ghalf = Grid(0, 0, 0), gup = Grid(0, 0, 0), gfull = Grid(0, 0, 0);  // gup: a transposed conv's input grid; gfull: a stride-2 conv's
   std::vector<std::array<Src, 2>> src = per_stage<std::array<Src, 2>>();
-  std::vector<std::optional<NormalMode>> normal_modes = per_stage<std::optional<NormalMode>>();
+  std::vector<std::optional<NormalRecipe>> normal_recipes = per_stage<std::optional<NormalRecipe>>();
   std::vector<std::optional<NormalWindow>> normal_windows = per_stage<std::optional<NormalWindow>>();
   std::vector<TConvRuns> tcr = per_stage<TConvRuns>();
   std::vector<int> split_of = per_stage<int>(-1);
@@ -1848,56 +1757,28 @@ struct Exec : ExecBase {
     }
   }
 
-  program_stream::WindowSelectors describe_conv_mode(size_t k) {
-    program_stream::WindowSelectors selectors{};
-    selectors[program_stream::selector_index("prologue")] = k1[k] ? 2 : 1;
-    selectors[program_stream::selector_index("stats")] = stats[k];
-    return selectors;
+  window_stream::Normal describe_conv_recipe(size_t k) {
+    return window_stream::Convolution{g.conv_groups(cout[k]), g.wp, cin[k], Grid::narrow(cout[k]),
+                                      bool(bias[k]), k1[k], stats[k]};
   }
-  program_stream::WindowSelectors describe_sum_mode(size_t) { return Grid::sum_selectors(); }
-  void declare_normal_modes() {
+  window_stream::Normal describe_sum_recipe(size_t k) { return window_stream::Sum{g.gs, g.wp, Grid::bw(cin[k])}; }
+  void declare_normal_recipes() {
     for (size_t k = 0; k < n_st; ++k) {
-      normal_modes[k].reset();
-      const auto describe = S[k].handler->describe_normal_mode;
-      if (!source_count(k) || !S[k].handler->describe_window) continue;
-      TORCH_CHECK(describe, "normal window has no declared program mode");
-      auto selectors = (this->*describe)(k);
-      auto selected = program_stream::catalogue().select("conv3x3w", selectors);
-      normal_modes[k] = NormalMode{selectors, std::move(selected.needs)};
+      normal_recipes[k].reset();
+      const auto describe = S[k].handler->describe_normal_recipe;
+      if (!source_count(k) || !describe) continue;
+      auto recipe = (this->*describe)(k);
+      auto selected = program_stream::catalogue().select("conv3x3w", window_stream::selectors(recipe));
+      normal_recipes[k] = NormalRecipe{std::move(recipe), std::move(selected.needs)};
     }
   }
-  WindowStream describe_conv_window(size_t k, const InputLayouts& inputs) {
-    const bool nr = Grid::narrow(cout[k]);
-    // Input: one direct-rows source, or a source per buffer (blocks); a
-    // bias is one more input chunk in the 1-tap class: a source of ones
-    // (channel 0) times the bias, added inside the matmul.
-    const auto& sr = inputs[0];
-    TORCH_CHECK(sr.blocks > 0 && sr.blocks <= uint64_t(cin[k]), "forward window has an invalid source layout");
-    const int64_t per = cin[k] / int64_t(sr.blocks), n = cin[k] / 64, nall = n + (bias[k] ? 1 : 0);
-    auto s = g.conv(cout[k]);
-    s.chunks = nall;
-    if (sr.blocks == 1 && !bias[k]) {
-      s.in_cin = sr.row_stride;
-    } else {
-      for (size_t j = 0; j < sr.blocks; ++j) s.srcs.emplace_back(per / 64, sr.row_stride);
-      if (bias[k]) s.srcs.emplace_back(1, 64);
-    }
-    // 1x1: every chunk (the bias one too) in class 1, each with its prologue.
-    if (k1[k]) s.classes = {0, nall, 0, 0, 0};
-    else if (bias[k]) s.classes = {n, 1, 0, 0, 0};
-    s.apply_selectors(normal_modes.at(k).value().selectors);
-    s.narrow = nr;
-    return s;
-  }
-  WindowStream describe_sum_window(size_t k, const InputLayouts& inputs) {
-    auto s = g.sum(Grid::bw(cin[k]), inputs[0].row_stride, inputs[1].row_stride);
-    s.apply_selectors(normal_modes.at(k).value().selectors);
-    return s;
+  WindowStream describe_normal_window(size_t k, const InputLayouts& inputs) {
+    return window_stream::describe(normal_recipes.at(k).value().recipe, inputs);
   }
   void declare_normal_windows() {
-    declare_normal_modes();
+    declare_normal_recipes();
     for (size_t k = 0; k < n_st; ++k) {
-      const auto describe = S[k].handler->describe_window;
+      const auto describe = S[k].handler->describe_normal_recipe;
       const size_t count = source_count(k);
       if (!describe || !count) continue;
       InputLayouts inputs{};
@@ -1910,12 +1791,12 @@ struct Exec : ExecBase {
       }
       // TODO(B3/B5): boundary/composite/prerequisite layouts must be declared
       // before they can use this early path. Never inspect future runtime rows.
-      if (complete) normal_windows[k] = NormalWindow{inputs, (this->*describe)(k, inputs)};
+      if (complete) normal_windows[k] = NormalWindow{inputs, describe_normal_window(k, inputs)};
     }
   }
   void declare_global_windows(const row_declarations::Table& values) {
     for (size_t k = 0; k < n_st; ++k) {
-      const auto describe = S[k].handler->describe_window;
+      const auto describe = S[k].handler->describe_normal_recipe;
       const size_t count = source_count(k);
       if (!describe || !count || normal_windows[k]) continue;
       InputLayouts inputs{};
@@ -1937,7 +1818,7 @@ struct Exec : ExecBase {
         if (std::holds_alternative<forward_row_values::Identity>(value->value.transform))
           publications[i] = row_declarations::Output{*read->producer, 0};
       }
-      if (complete) normal_windows[k] = NormalWindow{inputs, (this->*describe)(k, inputs), LayoutContract::Conditional, publications};
+      if (complete) normal_windows[k] = NormalWindow{inputs, describe_normal_window(k, inputs), LayoutContract::Conditional, publications};
     }
   }
   WindowStream normal_window(size_t k) {
@@ -1952,7 +1833,7 @@ struct Exec : ExecBase {
       }
       TORCH_CHECK(planned->contract == LayoutContract::Conditional, "forward source layout changed after stream declaration");
     }
-    return (this->*S[k].handler->describe_window)(k, inputs);
+    return describe_normal_window(k, inputs);
   }
   void streams_conv(size_t k) {
     const auto s = normal_window(k);
@@ -2951,7 +2832,7 @@ const std::map<std::string, Handler>& handlers() {
                      &Exec::declare_conv_output, &Exec::allocate_rows,
                      &Exec::prepare_conv_inputs, &Exec::bind_conv_inputs, 1, std::nullopt,
                      &Exec::declare_conv_packing, &Exec::matrix_coefficients,
-                     nullptr, nullptr, nullptr, nullptr, &Exec::describe_conv_window, &Exec::declare_conv_geometry_streams, &Exec::describe_conv_mode}},
+                     nullptr, nullptr, nullptr, nullptr, &Exec::declare_conv_geometry_streams, &Exec::describe_conv_recipe}},
     {"window.coef", {"bn", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
                      &Exec::declare_coef_output, &Exec::no_stage_work,
@@ -2966,12 +2847,12 @@ const std::map<std::string, Handler>& handlers() {
                     &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
                     &Exec::declare_sum_output, &Exec::allocate_rows,
                     &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients,
-                    nullptr, nullptr, nullptr, &Exec::prepare_sum_boundary, &Exec::describe_sum_window, nullptr, &Exec::describe_sum_mode}},
+                    nullptr, nullptr, nullptr, &Exec::prepare_sum_boundary, nullptr, &Exec::describe_sum_recipe}},
     {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,
                      &Exec::prepare_inputs, &Exec::no_stage_work, 0, std::nullopt,
-                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &Exec::declare_max_geometry_streams}},
+                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &Exec::declare_max_geometry_streams}},
   };
   return registered;
 }

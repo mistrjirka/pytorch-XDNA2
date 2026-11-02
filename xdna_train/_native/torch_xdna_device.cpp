@@ -58,6 +58,7 @@
 #include "program_kernel.h"
 #include "program_partition.h"
 #include "program_stream.h"
+#include "window_stream.h"
 #include "window_inputs.h"
 #include "execution_pipeline.h"
 #include "conv_input_geometry.h"

@@ -17,16 +17,16 @@ class ForwardStreamLayoutTest(unittest.TestCase):
             self.skipTest("C++ compiler unavailable")
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/chain_executor.inc").read_text()
-        begin = native.index("struct WindowStream {")
-        descriptor = native[begin:native.index("\nvoid add_stream(", begin)]
         begin = native.index("  static bool narrow(")
         widths = native[begin:native.index("  // Groups of a conv stream", begin)]
         begin = native.index("  WindowStream conv(")
         geometry = native[begin:native.index("  // The merge (DMA only)", begin)]
-        begin = native.index("  program_stream::WindowSelectors describe_conv_mode(")
+        begin = native.index("  window_stream::Normal describe_conv_recipe(")
         methods = native[begin:native.index("  void streams_conv(", begin)]
         source = r'''
 #include "program_stream.h"
+#include "window_stream.h"
+using WindowStream=window_stream::Descriptor;
 #include "forward_row_values.h"
 #include "row_declarations.h"
 #include <array>
@@ -35,12 +35,11 @@ class ForwardStreamLayoutTest(unittest.TestCase):
 #include <string>
 #include <vector>
 #define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("layout mismatch");}while(false)
-''' + descriptor + r'''
+
 using InputLayouts=std::array<forward_row_values::InputLayout,2>;
 enum class LayoutContract {Internal,Conditional};
 struct Exec;
-struct Handler {WindowStream(Exec::*describe_window)(size_t,const InputLayouts&)=nullptr;
-  program_stream::WindowSelectors(Exec::*describe_normal_mode)(size_t)=nullptr;};
+struct Handler {window_stream::Normal(Exec::*describe_normal_recipe)(size_t)=nullptr;};
 struct Grid {
   int64_t groups=2,wp=18,gs=3,m_total=324,read_rows=324;
 ''' + widths + r'''
@@ -51,7 +50,7 @@ std::atomic<uint64_t> g_declared_forward_windows{0},g_declared_forward_boundary_
 struct Exec {
   struct Stage {const Handler* handler=nullptr;};
   struct Source {std::vector<int> at;int64_t rs=0;};
-  struct NormalMode {program_stream::WindowSelectors selectors;program_partition::Requirement needs;};
+  struct NormalRecipe {window_stream::Normal recipe;program_partition::Requirement needs;};
   struct NormalWindow {InputLayouts inputs;WindowStream descriptor;LayoutContract contract=LayoutContract::Internal;
     std::array<std::optional<row_declarations::Output>,2> publications;};
   size_t n_st=1,count=1;
@@ -61,7 +60,7 @@ struct Exec {
   std::vector<bool> bias{false},k1{false},stats{false};
   std::vector<std::array<std::optional<forward_row_values::Source>,2>> source_plans{1};
   std::vector<std::array<Source,2>> src{1};
-  std::vector<std::optional<NormalMode>> normal_modes{1};
+  std::vector<std::optional<NormalRecipe>> normal_recipes{1};
   std::vector<std::optional<NormalWindow>> normal_windows{1};
   std::shared_ptr<const step_graph::Dataflow> provenance;
   size_t source_count(size_t)const{return count;}
@@ -76,8 +75,8 @@ SETUP
     WindowStream stream;stream.in_cin=256;stream.chunks=4;stream.apply_selectors(selection);
     assert(stream.selectors()==selection && stream.in_cin==256 && stream.chunks==4);
   }
-  Handler conv{&Exec::describe_conv_window,&Exec::describe_conv_mode},
-    sum{&Exec::describe_sum_window,&Exec::describe_sum_mode},opaque;
+  Handler conv{&Exec::describe_conv_recipe},sum{&Exec::describe_sum_recipe},opaque;
+  static_assert(!std::is_default_constructible_v<window_stream::Normal>);
   const auto rows=window_inputs::output_rows(18,324,128,51200,204800);assert(rows);
   for(int64_t channels:{64,128,256})for(bool bias:{false,true})for(bool k1:{false,true})for(bool stats:{false,true}){
     Exec e;e.S[0].handler=&conv;e.cin[0]=channels;e.cout[0]=channels;
@@ -88,7 +87,7 @@ SETUP
     e.source_plans[0][0]=forward_row_values::Value{0,layout,blocks,forward_row_values::Identity{}};
     const auto before=g_declared_forward_windows.load();
     e.declare_normal_windows();assert(e.normal_windows[0] && e.src[0][0].at.empty());
-    const auto requirements=e.normal_modes[0]->needs;
+    const auto requirements=e.normal_recipes[0]->needs;
     assert(requirements.profile==c.target+"/"+c.profile);
     assert(requirements.capabilities.count("window/engine/conv") && requirements.capabilities.count("window/fragment/prologue"));
     assert(bool(requirements.capabilities.count("window/fragment/stats"))==stats);
@@ -106,6 +105,11 @@ SETUP
     else assert(planned.classes.empty());
     e.src[0][0].rs=stride;e.src[0][0].at.resize(blocks);
     const auto bound=e.normal_window(0);assert(bound.key()==planned.key() && bound.args()==planned.args());
+    e.g.wp=38;e.cin[0]=64;
+    InputLayouts original{{{stride,blocks},{}}};
+    const auto retained=e.describe_normal_window(0,original);
+    assert(retained.key()==planned.key() && retained.args()==planned.args());
+    e.g.wp=18;e.cin[0]=channels;
     assert(g_declared_forward_windows==before+1);
     for(bool block_count:{false,true}){
       if(block_count)e.src[0][0].at.push_back(0);else e.src[0][0].rs+=64;
@@ -119,8 +123,8 @@ SETUP
       e.source_plans[0][0].reset();
       if(external==0)e.source_plans[0][0]=forward_row_values::Argument{7,0};
       if(external==1)e.source_plans[0][0]=forward_row_values::PreparedInput{0};
-      e.declare_normal_windows();assert(!e.normal_windows[0] && e.normal_modes[0]);
-      assert(e.normal_modes[0]->needs.profile==requirements.profile && e.normal_modes[0]->needs.capabilities==requirements.capabilities);
+      e.declare_normal_windows();assert(!e.normal_windows[0] && e.normal_recipes[0]);
+      assert(e.normal_recipes[0]->needs.profile==requirements.profile && e.normal_recipes[0]->needs.capabilities==requirements.capabilities);
       const auto fallback=e.normal_window(0);assert(fallback.key()==planned.key() && fallback.args()==planned.args());
       assert(g_declared_forward_windows==before+1);
     }
@@ -131,7 +135,7 @@ SETUP
   e.source_plans[0][1]=forward_row_values::Value{1,pool,1,forward_row_values::Identity{}};
   e.declare_normal_windows();assert(e.normal_windows[0]);
   const auto planned=e.normal_windows[0]->descriptor;
-  assert(e.normal_modes[0]->needs.capabilities==std::set<std::string>({"window/engine/sum","window/fragment/prologue"}));
+  assert(e.normal_recipes[0]->needs.capabilities==std::set<std::string>({"window/engine/sum","window/fragment/prologue"}));
   assert(planned.add==2 && planned.groups==3 && planned.prologue==1 && planned.chunks==2);
   assert((planned.srcs==std::vector<std::pair<int64_t,int64_t>>{{2,128},{2,256}}));
   e.src[0][0].rs=128;e.src[0][0].at.resize(1);e.src[0][1].rs=256;e.src[0][1].at.resize(1);
@@ -148,7 +152,7 @@ SETUP
   flow.writes[0].push_back({view,step_graph::Output{0}});flow.reads[1].push_back({view,{0,{}},0});
   global.provenance=std::make_shared<const step_graph::Dataflow>(flow);
   row_declarations::Table table;table.declare({0,0},{view,{0,*rows,2,forward_row_values::Identity{}}});
-  global.declare_normal_modes();
+  global.declare_normal_recipes();
   global.declare_global_windows(table);assert(global.normal_windows[0]);
   assert(global.normal_windows[0]->contract==LayoutContract::Conditional && global.src[0][0].at.empty());
   global.src[0][0].rs=128;global.src[0][0].at.resize(2);
@@ -161,10 +165,14 @@ SETUP
   global.normal_windows[0].reset();flow.writes[0][0].origin=step_graph::Output{1};
   global.provenance=std::make_shared<const step_graph::Dataflow>(flow);
   global.declare_global_windows(table);assert(!global.normal_windows[0]);
-  Handler incomplete{&Exec::describe_conv_window};Exec missing;missing.S[0].handler=&incomplete;
-  bool missing_mode=false;try{missing.declare_normal_modes();}catch(const std::runtime_error&){missing_mode=true;}assert(missing_mode);
-  InputLayouts invalid{};bool rejected=false;
-  try{e.describe_conv_window(0,invalid);}catch(const std::runtime_error&){rejected=true;}assert(rejected);
+  Exec missing;missing.S[0].handler=&opaque;
+  bool missing_recipe=false;try{missing.describe_normal_window(0,InputLayouts{});}catch(const std::bad_optional_access&){missing_recipe=true;}assert(missing_recipe);
+  const window_stream::Convolution primitive{2,18,256,false,false,false,false};
+  for(InputLayouts invalid : {InputLayouts{},InputLayouts{{{128,3},{}}},InputLayouts{{{0,2},{}}},InputLayouts{{{64,1},{}}}}) {
+    bool rejected=false;try{window_stream::describe(primitive,invalid);}catch(const std::runtime_error&){rejected=true;}assert(rejected);
+  }
+  bool bad_geometry=false;try{window_stream::Sum invalid(1,18,32);}catch(const std::runtime_error&){bad_geometry=true;}assert(bad_geometry);
+  bool unknown_rows=false;try{window_stream::describe(window_stream::Sum{1,18,128},InputLayouts{});}catch(const std::runtime_error&){unknown_rows=true;}assert(unknown_rows);
 }
 '''.replace('SETUP', catalogue_setup(catalogue()))
         with tempfile.TemporaryDirectory() as folder:

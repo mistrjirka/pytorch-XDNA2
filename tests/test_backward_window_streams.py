@@ -20,7 +20,6 @@ class BackwardWindowStreamsTest(unittest.TestCase):
         def section(start, stop):
             at = native.index(start)
             return native[at:native.index(stop, at)]
-        descriptor = section("struct WindowStream {", "\nvoid add_stream(")
         widths = section("  static bool narrow(", "  // Groups of a conv stream")
         geometry = section("  WindowStream conv(", "  // The sum stage of two")
         methods = section("  program_stream::WindowFeatures describe_window_features(", "  void lower_window(")
@@ -28,6 +27,8 @@ class BackwardWindowStreamsTest(unittest.TestCase):
         handoffs = handoffs.replace(" override {", " {")
         source = r'''
 #include "program_stream.h"
+#include "window_stream.h"
+using WindowStream=window_stream::Descriptor;
 #include "backward_stage.h"
 #include "window_inputs.h"
 #include "row_declarations.h"
@@ -35,7 +36,7 @@ class BackwardWindowStreamsTest(unittest.TestCase):
 #include <cassert>
 #include <string>
 #define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("undeclared mask");}while(false)
-''' + descriptor + r'''
+
 struct Grid {
   int64_t groups=2,wp=18,m_total=324,read_rows=512;
 ''' + widths + r'''

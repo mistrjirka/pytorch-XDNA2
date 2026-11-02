@@ -17,7 +17,6 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
         def section(start, stop):
             at = native.index(start)
             return native[at:native.index(stop, at)]
-        descriptor = section("struct WindowStream {", "\nvoid add_stream(")
         widths = section("  static bool narrow(", "  // Groups of a conv stream")
         coefficient = section("  void declare_coefficient_layouts()", "  bool prepare_metadata()")
         prerequisites = section("  void prerequisite_streams()", "  bool load_programs()")
@@ -28,6 +27,8 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
         backward += section("  void declare_bn_geometry_streams(", "  void lower_bn(")
         source = r'''
 #include "program_stream.h"
+#include "window_stream.h"
+using WindowStream=window_stream::Descriptor;
 #include "coefficient_layout.h"
 #include <algorithm>
 #include <array>
@@ -38,7 +39,7 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
 #include <variant>
 #include <vector>
 #define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("missing coefficient destination");}while(false)
-''' + descriptor + r'''
+
 struct Grid {
 ''' + widths + r'''
   int64_t groups=2,wp=18,gs=3;
