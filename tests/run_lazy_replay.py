@@ -101,6 +101,7 @@ replays = s1["lazy_graph_chain_replays"] - s0["lazy_graph_chain_replays"]
 # flushes; 5-8 replay a forward and a backward submission each, but step 6's
 # forward (step 5's output kept: a fresh output buffer).
 check("submissions replayed", replays >= 7, f"{replays} of {runs} chains")
+check("captured plans reused", s1["step_plan_cache_hits"] > s0["step_plan_cache_hits"])
 for i, k, v in zip(KEEP, got["kept"], got["seen"]):
     check(f"step {i} output kept intact", torch.equal(k, v))
 for k in ref:

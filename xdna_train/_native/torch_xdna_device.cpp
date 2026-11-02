@@ -2703,7 +2703,7 @@ std::multimap<size_t, Conv3x3wPacked*>& packed_pool() {
 // nothing else holds it any more (a result tensor kept from last step gets a
 // fresh one; its submission is then patched again).
 // A graph gets an arena from its second flush on (the first steps learn
-// shapes: each a new graph), and at most kReplayArenas are kept (least
+// shapes: each a new graph), and at most StepPlanCache::kArenas are kept (least
 // recently used freed: buffers and streams).
 // Instruction bytes per dispatch.  One large instruction buffer cannot be
 // placed in the driver's instruction pool even when smaller ones can (resnet18:
@@ -10717,6 +10717,53 @@ ChainDryRun& chain_dry_run() {
 
 #include "chain_executor.inc"
 
+// Shared structural plans contain metadata only. Both captured flushes and
+// one-node calls retain a snapshot outside this lock. Arenas are separate
+// execution resources and are created only by repeated captured flushes.
+std::atomic<uint64_t> g_step_plan_cache_hits{0}, g_step_plan_cache_misses{0};
+struct StepPlanCache {
+  struct Entry {
+    std::shared_ptr<const step_plan::Plan> plan;
+    std::shared_ptr<ReplayArena> arena;
+    uint64_t flushes = 0, last = 0;
+  };
+  static constexpr size_t kPlans = 64, kArenas = 4;
+  std::mutex mutex;
+  std::unordered_map<std::string, Entry> entries;
+  uint64_t clock = 0, revision = 0;
+
+  // Call with mutex held. Build failures leave the previous cache intact.
+  Entry& get(const step_plan::Graph& graph) {
+    auto key = std::to_string(revision) + ":" + step_plan::structure_key(graph);
+    auto found = entries.find(key);
+    if (found != entries.end()) {
+      found->second.last = ++clock;
+      g_step_plan_cache_hits.fetch_add(1, std::memory_order_relaxed);
+      return found->second;
+    }
+    auto plan = std::make_shared<const step_plan::Plan>(step_plan::plan_step(graph));
+    if (entries.size() >= kPlans) {
+      auto lru = entries.end();
+      for (auto entry = entries.begin(); entry != entries.end(); ++entry)
+        if ((!entry->second.arena || entry->second.arena->active.load() == 0) &&
+            (lru == entries.end() || entry->second.last < lru->second.last))
+          lru = entry;
+      if (lru != entries.end()) entries.erase(lru);
+    }
+    auto& entry = entries.emplace(std::move(key), Entry{std::move(plan), nullptr, 0, ++clock}).first->second;
+    g_step_plan_cache_misses.fetch_add(1, std::memory_order_relaxed);
+    return entry;
+  }
+
+  // Publication advances policy identity without deleting an active arena or
+  // invalidating a retained metadata snapshot from an earlier invocation.
+  void invalidate() { ++revision; }
+};
+StepPlanCache& step_plan_cache() {
+  static auto* cache = new StepPlanCache();  // process lifetime, like the old replay cache
+  return *cache;
+}
+
 // A node a backward chain made unnecessary: its result (a conv backward's dX,
 // a skip add's sum) is computed by the node's op only if something reads it
 // (a pending host write, dropped unstarted when the tensor dies unread).  A
@@ -10815,26 +10862,18 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // everything it reads before that); their conv and add nodes are then done.
   std::multimap<size_t, ForwardChain> chains;
   std::multimap<size_t, BackwardChain> bchains;
-  // Replay: per graph structure its plan and buffers (ReplayArena).
-  struct ReplayEntry {
-    step_plan::Plan plan;
-    std::unique_ptr<ReplayArena> arena;  // from its second flush
-    uint64_t flushes = 0, last = 0;
-  };
-  constexpr size_t kReplayPlans = 64, kReplayArenas = 4;
-  static auto* replays = new std::unordered_map<std::string, ReplayEntry>();  // process lifetime
-  // Guards replays: the evictor also runs on the async dW helper thread.
-  static std::mutex replays_mutex;
-  static uint64_t clock = 0;
+  auto& cache = step_plan_cache();
+  auto* replays = &cache.entries;
   // Cache lifetime is not execution lifetime. Even an active flush can
   // release an older completed submission when the instruction heap is full.
   // A record's mutex, not the arena's active count, protects in-flight BOs.
   static const bool evictor = [] {
     instr_evictors().push_back([] {
-      std::unique_lock<std::mutex> lock(replays_mutex, std::try_to_lock);
+      auto& cache = step_plan_cache();
+      std::unique_lock<std::mutex> lock(cache.mutex, std::try_to_lock);
       if (!lock) return false;
       std::vector<instruction_cache::Candidate> candidates;
-      for (auto& [key, e] : *replays) {
+      for (auto& [key, e] : cache.entries) {
         if (!e.arena) continue;
         std::lock_guard<std::mutex> records(e.arena->instr_mutex);
         const bool active = e.arena->active.load() > 0;
@@ -10845,7 +10884,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     return true;
   }();
   (void)evictor;
-  ReplayArena* arena = nullptr;
+  std::shared_ptr<ReplayArena> arena;
   bool has_plan = false;
   std::shared_ptr<const execution_pipeline::Timeline> timeline;
   std::shared_ptr<const step_graph::Dataflow> provenance;
@@ -10853,27 +10892,13 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   std::map<std::string, std::vector<std::pair<size_t,uint64_t>>> batch_scope;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");
-    std::lock_guard<std::mutex> replays_lock(replays_mutex);
+    std::lock_guard<std::mutex> replays_lock(cache.mutex);
     has_plan = chain_exec_enabled();
     const auto g = step_plan::graph_of(order);
-    auto key = step_plan::structure_key(g);
-    auto it = replays->find(key);
-    if (it == replays->end()) {
-      if (replays->size() >= kReplayPlans) {  // the least recently used one out (not one an outer flush runs on)
-        auto lru = replays->end();
-        for (auto j = replays->begin(); j != replays->end(); ++j)
-          if ((!j->second.arena || j->second.arena->active.load() == 0) &&
-              (lru == replays->end() || j->second.last < lru->second.last))
-            lru = j;
-        if (lru != replays->end()) replays->erase(lru);
-      }
-      it = replays->emplace(std::move(key), ReplayEntry{step_plan::plan_step(g), nullptr, 0, 0}).first;
-    }
-    auto& entry = it->second;
-    entry.last = ++clock;
+    auto& entry = cache.get(g);
     // Only a flush with submissions needs an arena (the small flushes of host
     // reads would push the step's out).
-    const bool runs = std::any_of(entry.plan.subs.begin(), entry.plan.subs.end(),
+    const bool runs = std::any_of(entry.plan->subs.begin(), entry.plan->subs.end(),
                                   [](const step_plan::Submission& sub) { return !sub.stages.empty(); });
     if (chain_exec_enabled() && runs && ++entry.flushes >= 2) {
       if (!entry.arena) {
@@ -10885,12 +10910,12 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
           if (j->second.arena->active.load() > 0) continue;  // an outer flush runs on it
           if (lru == replays->end() || j->second.last < lru->second.last) lru = j;
         }
-        if (n >= kReplayArenas && lru != replays->end()) lru->second.arena.reset();
-        entry.arena = std::make_unique<ReplayArena>();
+        if (n >= StepPlanCache::kArenas && lru != replays->end()) lru->second.arena.reset();
+        entry.arena = std::make_shared<ReplayArena>();
       }
-      arena = entry.arena.get();
+      arena = entry.arena;
     }
-    const auto& plan = entry.plan;
+    const auto& plan = *entry.plan;
     if (has_plan) {
       timeline = plan.timeline;
       provenance = plan.dataflow;
@@ -10939,7 +10964,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       if (mine) --mine->active;
       g_replay = was;
     }
-  } arena_scope(arena);
+  } arena_scope(arena.get());
   // A flush inside a chain's preparation (a read of a pending input the
   // planner missed) runs its nodes per op, never a chain again.
   thread_local bool in_chain = false;
@@ -12114,15 +12139,18 @@ bool execute_single_optimizer(const c10::OperatorHandle& op, torch::jit::Stack* 
   step_plan::GraphEncoder encoder;
   auto node = encoder.node(op);
   for (size_t i = 0; i < n_args; ++i) node.args.push_back(encoder.value((*stack)[base + i]));
-  // TODO(C1/B5): share the structural plan cache with captured execution as
-  // other single-stage engines migrate. This small metadata plan is rebuilt.
-  const auto plan = step_plan::plan_step({std::move(node)});
-  if (plan.optimizer_steps.empty()) return false;
-  TORCH_CHECK(plan.optimizer_steps.size() == 1 && plan.optimizer_steps[0].node == 0 && plan.timeline &&
-              plan.timeline->size() == 1, "single-op optimizer has an invalid node schedule");
-  const auto* event = std::get_if<execution_pipeline::Node>(&plan.timeline->front());
+  std::shared_ptr<const step_plan::Plan> plan;
+  {
+    auto& cache = step_plan_cache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    plan = cache.get({std::move(node)}).plan;
+  }
+  if (plan->optimizer_steps.empty()) return false;
+  TORCH_CHECK(plan->optimizer_steps.size() == 1 && plan->optimizer_steps[0].node == 0 && plan->timeline &&
+              plan->timeline->size() == 1, "single-op optimizer has an invalid node schedule");
+  const auto* event = std::get_if<execution_pipeline::Node>(&plan->timeline->front());
   TORCH_CHECK(event && event->node == 0, "single-op optimizer has an invalid execution event");
-  const auto invocation = step_plan::bind_optimizer(plan.optimizer_steps[0], plan.deferred_producers,
+  const auto invocation = step_plan::bind_optimizer(plan->optimizer_steps[0], plan->deferred_producers,
       [](size_t) -> uint64_t { throw std::logic_error("single-op input has a graph-local writer"); },
       nullptr, optimizer_execution::Origin::SingleOp);
   execute_planned_optimizer(op, stack, invocation);
@@ -12714,6 +12742,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_optimizer_boundary_packing_requests"] = pybind11::int_(g_boundary_optimizer_packing_requests.load());
     out["lazy_graph_optimizer_executions"] = pybind11::int_(g_planned_optimizer_executions.load());
     out["single_op_optimizer_executions"] = pybind11::int_(g_single_optimizer_executions.load());
+    out["step_plan_cache_hits"] = pybind11::int_(g_step_plan_cache_hits.load());
+    out["step_plan_cache_misses"] = pybind11::int_(g_step_plan_cache_misses.load());
     out["lazy_graph_dw_job_origins"] = pybind11::int_(g_planned_dw_job_origins.load());
     out["lazy_graph_planned_dw_claims"] = pybind11::int_(g_planned_dw_claims.load());
     out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());
@@ -12972,17 +13002,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       streams.compatible.emplace(engine.cast<std::string>(), names(fragments));
     }
     streams.validate();
+    auto& cache = step_plan_cache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
     step_plan::catalogue() = std::move(c);
     program_stream::catalogue() = std::move(streams);
+    cache.invalidate();
   }, "The step planner's engine catalogue (xdna_train.planner_catalogue)");
 #include "program_partition_bindings.inc"
 #include "program_outcome_bindings.inc"
 #include "program_coordination_bindings.inc"
   m.def("set_program_resources", [](const std::map<std::string, std::map<std::string, int64_t>>& programs) {
-    auto& r = step_plan::program_resources();
-    r.clear();
+    std::map<std::string, step_plan::ProgramResources> resources;
     for (const auto& [name, v] : programs)
-      r[name] = {v.at("code"), v.at("data"), v.at("stack"), v.at("stack_reserved")};
+      resources[name] = {v.at("code"), v.at("data"), v.at("stack"), v.at("stack_reserved")};
+    auto& cache = step_plan_cache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    step_plan::program_resources() = std::move(resources);
+    cache.invalidate();
   }, "Per conv-family program its worst core's code, data, stack and reserved stack bytes (build resource reports), for the step planner");
   m.def("plan_step_graph", [](const pybind11::list& nodes) {
     auto g = step_plan::graph_of(nodes);

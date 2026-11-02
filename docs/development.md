@@ -2039,7 +2039,20 @@ active whole-step selection remain open.
 ### Single-op optimizer plans
 
 A supported optimizer called outside captured execution builds a one-node graph
-from `GraphEncoder`, then uses `plan_step` and the same registered node executor.
+from `GraphEncoder`, then uses the shared structural plan cache and the same
+registered node executor. Captured flushes use that cache too. Entries retain
+immutable metadata by `structure_key`, never a live invocation or tensor owner.
+Single-op calls do not increment captured flush counts or create replay arenas.
+`step_plan_cache_hits` and `step_plan_cache_misses` expose actual lookup outcomes.
+
+Successful catalogue/resource publication advances cache policy identity. Parse
+failures leave both the published policy and existing entries unchanged. An
+invocation retains its metadata snapshot after releasing the cache mutex.
+Captured execution also retains its selected arena before leaving that mutex,
+so another origin's cache pressure cannot destroy a selected execution. The
+existing 64-plan soft limit, active-arena exclusion and four-arena policy remain.
+Compilation, input preparation and execution never run under the cache mutex.
+
 The node retains exact schema writes, parameter/moment reads and gradient paths.
 `bind_optimizer` shares version and batch-scope binding with captured replay.
 A single-op input has no preceding graph writer. Its external dW jobs bind from
@@ -2054,10 +2067,8 @@ state/packing-request and planned-claim counters include both plan origins.
 Their legacy names do not mean new state allocations or captured flushes.
 
 Unsupported optimizer semantics and other engine families remain coverage/C1
-work. Single-op plans currently rebuild their small metadata recipe each call.
-TODO(C1/B5): share the captured structural plan cache as other single-stage
-engines migrate. This does not activate whole-step program selection or finish
-C1, general operation coverage, device snapshots or NPU residency.
+work. Shared structural caching does not activate whole-step program selection
+or finish C1, general operation coverage, device snapshots or NPU residency.
 
 The registered saved-value tests require separate graph0/graph1 execution
 counts. The cross-flush scope runner also runs with graph capture disabled,
