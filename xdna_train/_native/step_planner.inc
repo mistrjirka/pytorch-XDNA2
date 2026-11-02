@@ -1672,19 +1672,19 @@ std::string structure_key(const Graph& g) {
 }  // namespace step_plan
 
 namespace step_plan {
-// The planner's graph of a flush's nodes (as capture_node records them:
-// storage ids, a fresh output always a new id).
-Graph graph_of(const std::vector<std::shared_ptr<DeferredNode>>& order) {
+// Graph-local identities and full argument views are shared by captured and
+// single-op planning. This encoder never resolves storage or retains owners.
+struct GraphEncoder {
   std::unordered_map<const c10::StorageImpl*, int64_t> ids;
   int64_t next = 0;
-  auto id = [&](const c10::StorageImpl* st, bool fresh) {
+  int64_t id(const c10::StorageImpl* st, bool fresh) {
     if (fresh) return ids[st] = next++;
     auto [it, added] = ids.emplace(st, next);
     if (added) ++next;
     return it->second;
-  };
-  auto tensor = [&](const c10::StorageImpl* st, c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t offset,
-                    at::ScalarType dtype, bool xdna) {
+  }
+  Value tensor(const c10::StorageImpl* st, c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t offset,
+               at::ScalarType dtype, bool xdna) {
     Value v;
     v.kind = Value::Tensor_;
     v.t.sid = id(st, false);
@@ -1695,8 +1695,8 @@ Graph graph_of(const std::vector<std::shared_ptr<DeferredNode>>& order) {
     v.t.xdna = xdna;
     v.t.pending = marker_of(const_cast<c10::StorageImpl*>(st)) != nullptr;
     return v;
-  };
-  std::function<Value(const c10::IValue&)> value = [&](const c10::IValue& iv) {
+  }
+  Value value(const c10::IValue& iv) {
     Value v;
     if (iv.isTensor()) {
       const auto& t = iv.toTensor();
@@ -1724,22 +1724,36 @@ Graph graph_of(const std::vector<std::shared_ptr<DeferredNode>>& order) {
       v.num = iv.isInt() ? double(iv.toInt()) : iv.isDouble() ? iv.toDouble() : iv.toScalar().toDouble();
     }
     return v;
-  };
+  }
+
+  static Node node(const c10::OperatorHandle& op) {
+    Node result;
+    result.op = op.schema().name() + "." + op.schema().overload_name();
+    const auto& args = op.schema().arguments();
+    for (size_t i = 0; i < args.size(); ++i)
+      if (args[i].alias_info() && args[i].alias_info()->isWrite()) result.writes.push_back(int(i));
+    return result;
+  }
+};
+
+// The planner's graph of a flush's nodes (as capture_node records them:
+// storage ids, a fresh output always a new id).
+Graph graph_of(const std::vector<std::shared_ptr<DeferredNode>>& order) {
+  GraphEncoder encoder;
   auto weak = [&](const DeferredNode::WeakView& w) {
     auto st = w.storage.lock();
-    return w.defined && st ? tensor(st.get(), w.sizes, w.strides, w.offset, w.dtype, true) : Value();
+    return w.defined && st ? encoder.tensor(st.get(), w.sizes, w.strides, w.offset, w.dtype, true) : Value();
   };
   Graph g;
   g.reserve(order.size());
   for (const auto& np : order) {
     const auto& n = *np;
-    Node pn;
-    pn.op = n.op.schema().name() + "." + n.op.schema().overload_name();
+    Node pn = encoder.node(n.op);
     pn.seq = int64_t(n.seq);
     for (size_t i = 0; i < n.inputs.size(); ++i) {
       auto ww = std::find_if(n.weak_writes.begin(), n.weak_writes.end(), [&](const auto& w) { return w.arg == i; });
       if (ww == n.weak_writes.end()) {
-        pn.args.push_back(value(n.inputs[i]));
+        pn.args.push_back(encoder.value(n.inputs[i]));
       } else if (ww->list) {
         Value l;
         l.kind = Value::List;
@@ -1749,9 +1763,6 @@ Graph graph_of(const std::vector<std::shared_ptr<DeferredNode>>& order) {
         pn.args.push_back(weak(ww->views.at(0)));
       }
     }
-    const auto& args = n.op.schema().arguments();
-    for (size_t i = 0; i < args.size(); ++i)
-      if (args[i].alias_info() && args[i].alias_info()->isWrite()) pn.writes.push_back(int(i));
     for (size_t j = 0; j < n.out_meta.size(); ++j) {
       const auto& m = n.out_meta[j];
       pn.out_alias.push_back(m.alias_arg);
@@ -1761,7 +1772,7 @@ Graph graph_of(const std::vector<std::shared_ptr<DeferredNode>>& order) {
         continue;
       }
       Tensor t;
-      t.sid = id(so.get(), true);
+      t.sid = encoder.id(so.get(), true);
       t.sizes = m.sizes;
       t.strides = m.strides;
       t.dtype = c10::toString(m.dtype);

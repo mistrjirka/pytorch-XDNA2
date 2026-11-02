@@ -1929,6 +1929,22 @@ exact saved gradient across two optimizer updates in graph-off and graph-on
 execution. Its second update supplies a different explicit gradient without
 another backward. Existing steady-training direct-G counts remain strict.
 
+### Shared native graph metadata encoding
+
+`step_plan::GraphEncoder` owns graph-local storage IDs, recursive argument
+encoding and schema-declared mutable arguments. It retains complete views,
+dtypes, device flags and pending markers without resolving graph storage or
+retaining a tensor/BO owner. Fresh outputs still receive new IDs even when a
+storage address appeared earlier. Nested tensor lists retain exact read/write
+paths. The captured graph adapter still reconstructs weak written views and
+publishes output/alias metadata as before.
+
+This is the shared boundary for the C1 single-op planner. It does not yet
+activate single-op plans or remove the null-invocation optimizer adapter. Those
+calls must reuse this encoder and the registered handler, with explicit external
+gradient demands and separate captured-vs-single-op telemetry. A fabricated
+`DeferredNode` or a second guessed optimizer write list is not that migration.
+
 ### Optimizer effects before engine admission
 
 Registered optimizer handlers have preparation and execution phases. Preparation
