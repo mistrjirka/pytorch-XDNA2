@@ -1949,6 +1949,28 @@ exact saved gradient across two optimizer updates in graph-off and graph-on
 execution. Its second update supplies a different explicit gradient without
 another backward. Existing steady-training direct-G counts remain strict.
 
+### Early internal-row stream declarations
+
+Normal convolution and sum handlers construct window stream descriptors from
+source row strides and block counts, not allocated buffer targets. When every
+normal input is a declared internal row value, metadata preparation retains the
+complete descriptor before source/output buffers are allocated. The later
+controller preserves execution order and checks actual source layouts against
+that declaration before emitting the retained descriptor.
+
+Boundary, transformed, composite and prerequisite inputs still need complete
+layout declarations. Their current late path calls the same constructor after
+source preparation. It does not guess a future producer's format or inspect
+runtime rows during metadata preparation. Coefficient and activation transforms
+retain their existing prologues. This is partial early lowering, not a complete
+whole-step stream schedule or active program selection.
+
+`lazy_graph_declared_forward_windows` counts declarations actually consumed by
+execution. The existing ResNet all-five runner requires positive coverage. Pure
+actual-method tests cover bias/1x1/narrow/multi-block/pool-width descriptions,
+allocation-free declaration, unknown-source deferral and late layout mismatch
+rejection. Full fingerprints guard exact stream order, keys and bindings.
+
 ### Backward input instructions
 
 The generic backward input projection reads the declared `Window.prologue` bit

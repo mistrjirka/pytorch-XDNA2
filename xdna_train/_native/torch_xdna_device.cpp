@@ -772,6 +772,7 @@ std::atomic<uint64_t> g_planned_optimizer_executions{0}, g_single_optimizer_exec
 std::optional<uint64_t> planned_deferred_producer(const char* engine);
 std::atomic<uint64_t> g_planned_dw_job_origins{0};
 std::atomic<uint64_t> g_planned_dw_claims{0};
+std::atomic<uint64_t> g_declared_forward_windows{0};
 
 // Recorded nodes that touch one storage, guarded by lazy_graph_mutex().
 // Readers run before the next write to it; writers (pending, in record order)
@@ -12744,6 +12745,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["single_op_optimizer_executions"] = pybind11::int_(g_single_optimizer_executions.load());
     out["step_plan_cache_hits"] = pybind11::int_(g_step_plan_cache_hits.load());
     out["step_plan_cache_misses"] = pybind11::int_(g_step_plan_cache_misses.load());
+    out["lazy_graph_declared_forward_windows"] = pybind11::int_(g_declared_forward_windows.load());
     out["lazy_graph_dw_job_origins"] = pybind11::int_(g_planned_dw_job_origins.load());
     out["lazy_graph_planned_dw_claims"] = pybind11::int_(g_planned_dw_claims.load());
     out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());

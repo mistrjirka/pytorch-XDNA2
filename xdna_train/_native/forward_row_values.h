@@ -16,6 +16,11 @@ struct Value {
   size_t blocks;
   std::variant<Identity, Coefficients, Activation, ActivatedCoefficients> transform;
 };
+struct InputLayout {
+  int64_t row_stride = 0;
+  size_t blocks = 0;
+  bool operator==(const InputLayout& other) const { return row_stride == other.row_stride && blocks == other.blocks; }
+};
 struct Argument { size_t node, operand; };
 struct PreparedInput { size_t stage; };
 using Source = std::variant<Argument, PreparedInput, Value>;

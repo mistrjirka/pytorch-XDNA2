@@ -1102,6 +1102,7 @@ bool run_prepared(std::unique_ptr<ExecBase>& prepared) {
 namespace forward_exec {
 struct Exec;
 struct Source;
+using InputLayouts = std::array<forward_row_values::InputLayout, 2>;
 struct Handler {
   const char* kind;
   void (Exec::*declare_geometry)(size_t);
@@ -1122,6 +1123,7 @@ struct Handler {
   float (Exec::*coefficient_activation)(size_t) = nullptr;
   void (Exec::*publish_statistics)(size_t, size_t, XdnaChannelStats&) = nullptr;
   void (Exec::*prepare_boundary)(size_t, const at::Tensor&, Source&) = nullptr;
+  chain_exec::WindowStream (Exec::*describe_window)(size_t, const InputLayouts&) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -1153,6 +1155,10 @@ struct Exec : ExecBase {
   };
 
   using Src = Source;
+  struct NormalWindow {
+    InputLayouts inputs;
+    WindowStream descriptor;
+  };
 
   // A conv input that is a channel concatenation and / or a nearest 2x
   // upsample (lazy segments: lazy_cat, lazy_upsample2x): a source part per
@@ -1248,6 +1254,7 @@ struct Exec : ExecBase {
   std::vector<int64_t> part_chunks = per_stage<int64_t>(0);
   Grid ghalf = Grid(0, 0, 0), gup = Grid(0, 0, 0), gfull = Grid(0, 0, 0);  // gup: a transposed conv's input grid; gfull: a stride-2 conv's
   std::vector<std::array<Src, 2>> src = per_stage<std::array<Src, 2>>();
+  std::vector<std::optional<NormalWindow>> normal_windows = per_stage<std::optional<NormalWindow>>();
   std::vector<TConvRuns> tcr = per_stage<TConvRuns>();
   std::vector<int> split_of = per_stage<int>(-1);
   std::vector<std::optional<OutsideSource>> split_src = per_stage<std::optional<OutsideSource>>();
@@ -1390,7 +1397,9 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k)
       if (const auto declare = S[k].handler->declare_packing) (this->*declare)(k);
     declare_composite_parts();
-    return plan_inputs();
+    if (!plan_inputs()) return false;
+    declare_normal_windows();
+    return true;
   }
 
   void require_saved_sources(SavedSources& values, size_t consumer, size_t event) const override {
@@ -1700,19 +1709,20 @@ struct Exec : ExecBase {
     }
   }
 
-  void streams_conv(size_t k) {
+  WindowStream describe_conv_window(size_t k, const InputLayouts& inputs) {
     const bool nr = Grid::narrow(cout[k]);
     // Input: one direct-rows source, or a source per buffer (blocks); a
     // bias is one more input chunk in the 1-tap class: a source of ones
     // (channel 0) times the bias, added inside the matmul.
-    const auto& sr = src[k][0];
-    const int64_t per = cin[k] / int64_t(sr.at.size()), n = cin[k] / 64, nall = n + (bias[k] ? 1 : 0);
+    const auto& sr = inputs[0];
+    TORCH_CHECK(sr.blocks > 0 && sr.blocks <= uint64_t(cin[k]), "forward window has an invalid source layout");
+    const int64_t per = cin[k] / int64_t(sr.blocks), n = cin[k] / 64, nall = n + (bias[k] ? 1 : 0);
     auto s = g.conv(cout[k]);
     s.chunks = nall;
-    if (sr.at.size() == 1 && !bias[k]) {
-      s.in_cin = sr.rs;
+    if (sr.blocks == 1 && !bias[k]) {
+      s.in_cin = sr.row_stride;
     } else {
-      for (size_t j = 0; j < sr.at.size(); ++j) s.srcs.emplace_back(per / 64, sr.rs);
+      for (size_t j = 0; j < sr.blocks; ++j) s.srcs.emplace_back(per / 64, sr.row_stride);
       if (bias[k]) s.srcs.emplace_back(1, 64);
     }
     // 1x1: every chunk (the bias one too) in class 1, each with its prologue.
@@ -1721,6 +1731,41 @@ struct Exec : ExecBase {
     s.prologue = k1[k] ? 2 : 1;
     s.narrow = nr;
     s.stats = stats[k];
+    return s;
+  }
+  WindowStream describe_sum_window(size_t k, const InputLayouts& inputs) {
+    return g.sum(Grid::bw(cin[k]), inputs[0].row_stride, inputs[1].row_stride);
+  }
+  void declare_normal_windows() {
+    for (size_t k = 0; k < n_st; ++k) {
+      const auto describe = S[k].handler->describe_window;
+      const size_t count = source_count(k);
+      if (!describe || !count) continue;
+      InputLayouts inputs{};
+      bool complete = true;
+      for (size_t i = 0; i < count; ++i) {
+        const auto& source = source_plans[k][i];
+        const auto* value = source ? std::get_if<forward_row_values::Value>(&*source) : nullptr;
+        if (!value) { complete = false; break; }
+        inputs[i] = {value->rows.row_stride, value->blocks};
+      }
+      // TODO(B3/B5): boundary/composite/prerequisite layouts must be declared
+      // before they can use this early path. Never inspect future runtime rows.
+      if (complete) normal_windows[k] = NormalWindow{inputs, (this->*describe)(k, inputs)};
+    }
+  }
+  WindowStream normal_window(size_t k) {
+    InputLayouts inputs{};
+    for (size_t i = 0; i < source_count(k); ++i) inputs[i] = {src[k][i].rs, src[k][i].at.size()};
+    if (const auto& planned = normal_windows[k]) {
+      TORCH_CHECK(inputs == planned->inputs, "forward source layout changed after stream declaration");
+      g_declared_forward_windows.fetch_add(1, std::memory_order_relaxed);
+      return planned->descriptor;
+    }
+    return (this->*S[k].handler->describe_window)(k, inputs);
+  }
+  void streams_conv(size_t k) {
+    const auto s = normal_window(k);
     for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
       sk[k].push_back(stream.size());
       add_stream(stream, s);
@@ -1743,9 +1788,10 @@ struct Exec : ExecBase {
   }
 
   void streams_sum(size_t k) {
+    const auto s = normal_window(k);
     for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
       sk[k].push_back(stream.size());
-      add_stream(stream, g.sum(Grid::bw(cin[k]), src[k][0].rs, src[k][1].rs));
+      add_stream(stream, s);
     }
   }
 
@@ -2723,7 +2769,8 @@ const std::map<std::string, Handler>& handlers() {
                      &Exec::lower_conv, &Exec::host_window, &Exec::results_rows,
                      &Exec::declare_conv_output, &Exec::allocate_rows,
                      &Exec::prepare_conv_inputs, &Exec::bind_conv_inputs, 1, std::nullopt,
-                     &Exec::declare_conv_packing, &Exec::matrix_coefficients}},
+                     &Exec::declare_conv_packing, &Exec::matrix_coefficients,
+                     nullptr, nullptr, nullptr, nullptr, &Exec::describe_conv_window}},
     {"window.coef", {"bn", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
                      &Exec::declare_coef_output, &Exec::no_stage_work,
@@ -2738,7 +2785,7 @@ const std::map<std::string, Handler>& handlers() {
                     &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
                     &Exec::declare_sum_output, &Exec::allocate_rows,
                     &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients,
-                    nullptr, nullptr, nullptr, &Exec::prepare_sum_boundary}},
+                    nullptr, nullptr, nullptr, &Exec::prepare_sum_boundary, &Exec::describe_sum_window}},
     {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,

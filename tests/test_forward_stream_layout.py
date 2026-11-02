@@ -1,0 +1,132 @@
+"""Internal forward streams lower from metadata before source buffers exist."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+class ForwardStreamLayoutTest(unittest.TestCase):
+    def test_actual_declaration_constructors_and_late_layout_validation(self):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        root = Path(__file__).resolve().parents[1]
+        native = (root / "xdna_train/_native/chain_executor.inc").read_text()
+        begin = native.index("struct WindowStream {")
+        descriptor = native[begin:native.index("\nvoid add_stream(", begin)]
+        begin = native.index("  static bool narrow(")
+        widths = native[begin:native.index("  // Groups of a conv stream", begin)]
+        begin = native.index("  WindowStream conv(")
+        geometry = native[begin:native.index("  // The merge (DMA only)", begin)]
+        begin = native.index("  WindowStream describe_conv_window(")
+        methods = native[begin:native.index("  void streams_conv(", begin)]
+        source = r'''
+#include "forward_row_values.h"
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <string>
+#include <vector>
+#define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("layout mismatch");}while(false)
+''' + descriptor + r'''
+using InputLayouts=std::array<forward_row_values::InputLayout,2>;
+struct Exec;
+struct Handler {WindowStream(Exec::*describe_window)(size_t,const InputLayouts&)=nullptr;};
+struct Grid {
+  int64_t groups=2,wp=18,gs=3;
+''' + widths + r'''
+  int64_t conv_groups(int64_t c)const{return narrow(c)?4:groups;}
+''' + geometry + r'''
+};
+std::atomic<uint64_t> g_declared_forward_windows{0};
+struct Exec {
+  struct Stage {const Handler* handler=nullptr;};
+  struct Source {std::vector<int> at;int64_t rs=0;};
+  struct NormalWindow {InputLayouts inputs;WindowStream descriptor;};
+  size_t n_st=1,count=1;
+  Grid g;
+  std::vector<Stage> S{1};
+  std::vector<int64_t> cin{256},cout{128};
+  std::vector<bool> bias{false},k1{false},stats{false};
+  std::vector<std::array<std::optional<forward_row_values::Source>,2>> source_plans{1};
+  std::vector<std::array<Source,2>> src{1};
+  std::vector<std::optional<NormalWindow>> normal_windows{1};
+  size_t source_count(size_t)const{return count;}
+''' + methods + r'''
+};
+int main(){
+  Handler conv{&Exec::describe_conv_window},sum{&Exec::describe_sum_window},opaque;
+  const auto rows=window_inputs::output_rows(18,324,128,51200,204800);assert(rows);
+  for(int64_t channels:{64,128,256})for(bool bias:{false,true})for(bool k1:{false,true})for(bool stats:{false,true}){
+    Exec e;e.S[0].handler=&conv;e.cin[0]=channels;e.cout[0]=channels;
+    e.bias[0]=bias;e.k1[0]=k1;e.stats[0]=stats;
+    const size_t blocks=channels>128?2:1;
+    const int64_t stride=channels==64?64:128;
+    auto layout=*rows;layout.row_stride=stride;
+    e.source_plans[0][0]=forward_row_values::Value{0,layout,blocks,forward_row_values::Identity{}};
+    const auto before=g_declared_forward_windows.load();
+    e.declare_normal_windows();assert(e.normal_windows[0] && e.src[0][0].at.empty());
+    assert(g_declared_forward_windows==before); // Declared, not yet consumed.
+    const auto planned=e.normal_windows[0]->descriptor;
+    assert(planned.chunks==channels/64+int(bias) && planned.narrow==(channels==64) && planned.stats==stats);
+    assert(planned.prologue==(k1?2:1));
+    assert(planned.groups==(channels==64?4:2) && planned.wp==18);
+    if(blocks==1 && !bias)assert(planned.in_cin==stride && planned.srcs.empty());
+    else{assert(planned.in_cin==0 && planned.srcs.size()==blocks+size_t(bias));
+      for(size_t i=0;i<blocks;++i)assert(planned.srcs[i]==std::make_pair(channels/int64_t(blocks)/64,stride));
+      if(bias)assert(planned.srcs.back()==std::make_pair(int64_t(1),int64_t(64)));}
+    if(k1)assert(planned.classes==std::vector<int64_t>({0,channels/64+int(bias),0,0,0}));
+    else if(bias)assert(planned.classes==std::vector<int64_t>({channels/64,1,0,0,0}));
+    else assert(planned.classes.empty());
+    e.src[0][0].rs=stride;e.src[0][0].at.resize(blocks);
+    const auto bound=e.normal_window(0);assert(bound.key()==planned.key() && bound.args()==planned.args());
+    assert(g_declared_forward_windows==before+1);
+    for(bool block_count:{false,true}){
+      if(block_count)e.src[0][0].at.push_back(0);else e.src[0][0].rs+=64;
+      bool rejected=false;try{e.normal_window(0);}catch(const std::runtime_error&){rejected=true;}assert(rejected);
+      assert(g_declared_forward_windows==before+1);
+      e.src[0][0].rs=stride;e.src[0][0].at.resize(blocks);
+    }
+    // Unknown boundary and prepared formats are not inferred from live/future rows.
+    for(int external=0;external<3;++external){
+      e.normal_windows[0].reset();
+      e.source_plans[0][0].reset();
+      if(external==0)e.source_plans[0][0]=forward_row_values::Argument{7,0};
+      if(external==1)e.source_plans[0][0]=forward_row_values::PreparedInput{0};
+      e.declare_normal_windows();assert(!e.normal_windows[0]);
+      const auto fallback=e.normal_window(0);assert(fallback.key()==planned.key() && fallback.args()==planned.args());
+      assert(g_declared_forward_windows==before+1);
+    }
+  }
+  Exec e;e.S[0].handler=&sum;e.count=2;e.cin[0]=e.cout[0]=128;
+  e.source_plans[0][0]=forward_row_values::Value{0,*rows,1,forward_row_values::Activation{0.2f}};
+  auto pool=*rows;pool.row_stride=256;
+  e.source_plans[0][1]=forward_row_values::Value{1,pool,1,forward_row_values::Identity{}};
+  e.declare_normal_windows();assert(e.normal_windows[0]);
+  const auto planned=e.normal_windows[0]->descriptor;
+  assert(planned.add==2 && planned.groups==3 && planned.prologue==1 && planned.chunks==2);
+  assert((planned.srcs==std::vector<std::pair<int64_t,int64_t>>{{2,128},{2,256}}));
+  e.src[0][0].rs=128;e.src[0][0].at.resize(1);e.src[0][1].rs=256;e.src[0][1].at.resize(1);
+  assert(e.normal_window(0).key()==planned.key());
+  e.normal_windows[0].reset();e.source_plans[0][1]=forward_row_values::Argument{7,1};
+  e.declare_normal_windows();assert(!e.normal_windows[0]); // One unknown operand keeps the whole stream late.
+  e.S[0].handler=&opaque;e.declare_normal_windows();assert(!e.normal_windows[0]);
+  e.S[0].handler=&conv;e.count=0;e.declare_normal_windows();assert(!e.normal_windows[0]);
+  InputLayouts invalid{};bool rejected=false;
+  try{e.describe_conv_window(0,invalid);}catch(const std::runtime_error&){rejected=true;}assert(rejected);
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / "streams.cpp", Path(folder) / "streams"
+            cpp.write_text(source)
+            built = subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(root / "xdna_train/_native"),
+                                    str(cpp), "-o", str(binary)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

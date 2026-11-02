@@ -78,6 +78,7 @@ for name in names:
     claims = after["lazy_graph_planned_dw_claims"] - claims_before
     if name == "resnet18":
         assert state_requests > 0, "planned optimizer state requests were not consumed"
+        assert after["lazy_graph_declared_forward_windows"] > before["lazy_graph_declared_forward_windows"], "early internal-row streams were not consumed"
         assert optimizer_executions > 0, "optimizer did not use its planned node handler"
         assert origins > 0, "actual dW jobs did not retain planned producer identities"
         assert claims > 0, "optimizer did not claim declared dW producers"
