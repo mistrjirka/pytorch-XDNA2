@@ -534,6 +534,32 @@ check("transposed dW declaration uses reversed operands", len(declarations) == 1
 changed["args"][7] = [1, 0]
 check("unsupported output padding has no transformed declaration", _C.plan_step_graph([changed])["dw_operands"] == [])
 
+# Native dW declarations remain when the corresponding dX stage is dropped.
+weight3 = {"s": 943, "sh": [64, 64, 3, 3], "st": [576, 9, 3, 1], "o": 0, "dt": "BFloat16", "x": 1}
+native_dw = {"seq": 82, "op": "aten::convolution_backward_overrideable.",
+             "args": [view_image(941, 64, 12), view_image(942, 64, 12), weight3,
+                      [1, 1], [1, 1], [1, 1], False, [0, 0], 1, [True, True, False]],
+             "w": [], "out": [view_image(944, 64, 12), {**weight3, "s": 945}, None]}
+native_plan = _C.plan_step_graph([native_dw])
+native_recipes = native_plan["native_dw_geometry"]
+check("native dW geometry without optimizer state or placed dX", len(native_recipes) == 1, str(native_recipes))
+if native_recipes:
+    check("native dW exact scalar geometry", native_recipes[0]["geometry"] == {
+        "batch": 2, "cin": 64, "cout": 64, "h": 12, "w": 12, "strips": 1, "strip_out": 12,
+        "grid_w": 12, "groups": 1, "wp": 14, "chunks": 1, "cochunks": 1, "real_cin": 64, "stride2": False}, str(native_recipes))
+    check("native dW exact source reads", native_recipes[0]["reads"] == [{"reader": 82, "operand": i} for i in range(3)])
+    check("native dW has declared kernel needs", native_recipes[0]["needs"]["capabilities"] == ["dw"])
+for label, argument, value in [("unrequested", 9, [True, False, False]), ("dilation", 5, [2, 2]),
+                               ("output padding", 7, [1, 0]), ("groups", 8, 2)]:
+    changed = copy.deepcopy(native_dw)
+    changed["args"][argument] = value
+    check("unsupported native dW " + label, _C.plan_step_graph([changed])["native_dw_geometry"] == [])
+changed = copy.deepcopy(native_dw)
+changed["args"][0]["dt"] = "Float"
+unsupported = _C.plan_step_graph([changed])
+check("native dW dtype guard", unsupported["native_dw_geometry"] == [])
+check("missing native geometry does not erase logical batch producer", unsupported["deferred_producers"] == native_plan["deferred_producers"])
+
 # Optional bias is a real data read. Its host producer separates submissions,
 # not programs. Removing the bias or using an already available bias does not.
 bias_tensor = {"s": 940, "sh": [128], "st": [1], "o": 0, "dt": "BFloat16", "x": 1}

@@ -2054,6 +2054,26 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Planned native dW geometry
+
+One declared dW list now carries either native scalar geometry or transformed
+operand choices, with exact gradient/input/weight reads. Native records pair
+geometry with catalogue-derived kernel requirements before jobs or optimizer
+state exist. Dropping a dX stage does not discard its requested dW metadata.
+
+Replay binds the declaration to its original node. Runtime native geometry
+consumes it only after its original dtype/attribute checks and exact source
+shape/stride/padding match. Transformed calls keep their original request
+matching, so recursive base-3x3 calls cannot reuse an outer declaration.
+Unplanned calls use the same pure geometry core. Source preparation and all
+claims, allocations, gradient output layouts and batch timing stay unchanged.
+
+The report adds `native_dw_geometry`. Existing transformed `dw_operands` fields
+are unchanged. A validated geometry-use counter proves real ResNet consumption,
+not new allocations or job counts. Unsupported geometry does not erase logical
+batch producers. Complete row formats, transformed-stream alternatives and
+active whole-step program selection remain separate unfinished work.
+
 ### Tensor-free dW geometry
 
 The dW scalar plan now lives with its pure stream recipe. Geometry accepts

@@ -15,7 +15,7 @@ class OptimizerBindingTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/step_planner.inc").read_text()
         start = native.index("struct DeferredProducer {")
-        binding = native[start:native.index("struct TransformedDw {", start)]
+        binding = native[start:native.index("struct Plan {", start)]
         source = r'''
 #include "optimizer_execution.h"
 #include <cassert>

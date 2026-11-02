@@ -64,6 +64,7 @@
 #include "conv_input_geometry.h"
 #include "dw_operand_geometry.h"
 #include "dw_stream.h"
+#include "dw_execution.h"
 #include "forward_row_values.h"
 #include "coefficient_layout.h"
 #include "gradient_sources.h"
@@ -769,6 +770,8 @@ struct XdnaChannelStats {
 struct DeferredNode;
 const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request);
 std::atomic<uint64_t> g_planned_dw_operand_uses{0};
+const dw_stream::Plan* planned_dw_geometry(const dw_operand_geometry::Request& request);
+std::atomic<uint64_t> g_planned_dw_geometry_uses{0};
 std::atomic<uint64_t> g_planned_optimizer_state_requests{0}, g_planned_optimizer_packing_requests{0}, g_boundary_optimizer_packing_requests{0};
 std::atomic<uint64_t> g_planned_optimizer_executions{0}, g_single_optimizer_executions{0};
 std::optional<uint64_t> planned_deferred_producer(const char* engine);
@@ -4578,10 +4581,12 @@ struct XdnaConv3x3wDwRuntime {
         output_padding[0] != 0 || output_padding[1] != 0 || groups != 1) {
       return std::nullopt;
     }
-    return dw_stream::geometry(
+    const dw_operand_geometry::Request request{
         {input.size(0), input.size(1), input.size(2), input.size(3)},
         {grad_output.size(0), grad_output.size(1), grad_output.size(2), grad_output.size(3)},
-        {weight.size(0), weight.size(1), weight.size(2), weight.size(3)}, stride[0] == 2, conv3x3w_strips);
+        {weight.size(0), weight.size(1), weight.size(2), weight.size(3)}, stride[0] == 2 ? 2 : 1, 1, false};
+    if (const auto* retained = planned_dw_geometry(request)) return *retained;
+    return dw_stream::geometry(request.input, request.gradient, request.weight, request.stride == 2, conv3x3w_strips);
   }
 
   // Actual published rows can run pending materialization. This is execution
@@ -10209,7 +10214,7 @@ struct DeferredNode {
   std::vector<c10::IValue> inputs;                    // dropped once the node ran
   // Empty selections are authoritative. No recipe means no registered optimizer entry.
   std::optional<optimizer_execution::Invocation> optimizer;
-  std::optional<dw_operand_geometry::Choices> transformed_dw;
+  std::optional<dw_execution::Recipe> dw_recipe;
   std::optional<std::string> deferred_engine;
   // Output (out=) arguments, held weakly: their storage owns this node
   // (pending writer), so a strong reference would be a cycle, and a write
@@ -10249,11 +10254,16 @@ std::optional<uint64_t> planned_deferred_producer(const char* engine) {
 }
 
 const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request) {
-  if (!g_lazy_running || !g_lazy_running->transformed_dw ||
-      !dw_operand_geometry::same_request(g_lazy_running->transformed_dw->request, request)) return nullptr;
-  // A recursive base-3x3 adapter call must not reuse its outer declaration.
-  g_planned_dw_operand_uses.fetch_add(1, std::memory_order_relaxed);
-  return &*g_lazy_running->transformed_dw;
+  if (!g_lazy_running) return nullptr;
+  const auto* retained = dw_execution::transformed_operands(g_lazy_running->dw_recipe, request);
+  if (retained) g_planned_dw_operand_uses.fetch_add(1, std::memory_order_relaxed);
+  return retained;
+}
+const dw_stream::Plan* planned_dw_geometry(const dw_operand_geometry::Request& request) {
+  if (!g_lazy_running) return nullptr;
+  const auto* retained = dw_execution::native_geometry(g_lazy_running->dw_recipe, request);
+  if (retained) g_planned_dw_geometry_uses.fetch_add(1, std::memory_order_relaxed);
+  return retained;
 }
 
 void deferred_marker_deleter(void* ctx) {
@@ -10805,7 +10815,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   if (order.empty()) return;
   for (const auto& node : order) {
     node->optimizer.reset();
-    node->transformed_dw.reset();
+    node->dw_recipe.reset();
     node->deferred_engine.reset();
   }
   g_lg_flushes.fetch_add(1, std::memory_order_relaxed);
@@ -10880,7 +10890,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
         node.optimizer = step_plan::bind_optimizer(step, plan.deferred_producers,
             [&](size_t producer) { return order.at(producer)->seq; }, packing, optimizer_execution::Origin::Captured);
       }
-      for (const auto& dw : plan.transformed_dws) order[size_t(dw.node)]->transformed_dw = dw.operands;
+      for (const auto& dw : plan.dw_declarations) order[size_t(dw.node)]->dw_recipe = dw.recipe;
     }
     for (const auto& sub : plan.subs) {
       if (sub.stages.empty()) continue;
@@ -12689,6 +12699,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_backward_chains"] = pybind11::int_(g_chain_bwd_runs.load());
     out["lazy_graph_boundary_source_snapshots"] = pybind11::int_(g_boundary_source_snapshots.load());
     out["lazy_graph_dw_operand_uses"] = pybind11::int_(g_planned_dw_operand_uses.load());
+    out["lazy_graph_dw_geometry_uses"] = pybind11::int_(g_planned_dw_geometry_uses.load());
     out["lazy_graph_optimizer_state_requests"] = pybind11::int_(g_planned_optimizer_state_requests.load());
     out["lazy_graph_optimizer_packing_requests"] = pybind11::int_(g_planned_optimizer_packing_requests.load());
     out["lazy_graph_optimizer_boundary_packing_requests"] = pybind11::int_(g_boundary_optimizer_packing_requests.load());

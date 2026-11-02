@@ -33,6 +33,7 @@ class DwStreamTest(unittest.TestCase):
                            or line.startswith("constexpr int64_t kConv3x3wMaxStrip ="))
         source = r'''
 #include "dw_stream.h"
+#include "dw_execution.h"
 #include <cassert>
 #include <iostream>
 #include <type_traits>
@@ -84,6 +85,21 @@ SETUP
   assert(calls==bounded);
   const auto partial=dw_stream::geometry({2,3,16,16},{2,7,16,16},{7,3,3,3},false,tiling);
   assert(partial && partial->chunks==1 && partial->cochunks==1);
+  const dw_operand_geometry::Request native_request{{2,128,16,16},{2,256,16,16},{256,128,3,3},1,1,false};
+  auto native=dw_execution::declare_native(native_request,tiling,c);assert(native);
+  std::optional<dw_execution::Recipe> retained{*native};
+  assert(dw_execution::native_geometry(retained,native_request) && !dw_execution::transformed_operands(retained,native_request));
+  const auto& owned=std::get<dw_execution::Native>(*retained);
+  assert(owned.work.recipe.passes.empty() && owned.work.needs.capabilities==std::set<std::string>{c.engine_of.at("conv3x3w_dw")});
+  auto changed=native_request;changed.input[0]=3;assert(!dw_execution::native_geometry(retained,changed));
+  changed=native_request;changed.stride=2;assert(!dw_execution::native_geometry(retained,changed));
+  native->request.input[0]=99;assert(dw_execution::native_geometry(retained,native_request));
+  auto transformed=dw_operand_geometry::plan({2,128,16,16},{2,256,16,16},{256,128,1,1},1,0,false);assert(transformed);
+  retained=*transformed;assert(dw_execution::transformed_operands(retained,transformed->request));
+  assert(!dw_execution::native_geometry(retained,native_request));
+  const dw_operand_geometry::Request recursive{transformed->primary.input,transformed->primary.gradient,transformed->primary.weight,1,1,false};
+  assert(!dw_execution::transformed_operands(retained,recursive));
+  retained.reset();assert(!dw_execution::native_geometry(retained,native_request) && !dw_execution::transformed_operands(retained,native_request));
   Conv3x3wDwPlan p;
   while(std::cin>>p.groups>>p.wp>>p.chunks>>p.cochunks>>p.stride2>>p.x_rs>>p.d_rs){
     // Requirements need neither input layout, tensor, runtime, job nor state.

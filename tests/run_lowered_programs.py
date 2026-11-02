@@ -29,6 +29,7 @@ for name in names:
     before = C.allocator_stats()
     boundary_before = before["lazy_graph_boundary_source_snapshots"]
     dw_before = before["lazy_graph_dw_operand_uses"]
+    geometry_before = before["lazy_graph_dw_geometry_uses"]
     merge_before = before["lazy_graph_merge_plans_used"]
     saved_before = before["lazy_graph_saved_source_bindings"]
     state_before = before["lazy_graph_optimizer_state_requests"]
@@ -70,6 +71,7 @@ for name in names:
     after = C.allocator_stats()
     boundary_snapshots = after["lazy_graph_boundary_source_snapshots"] - boundary_before
     dw_uses = after["lazy_graph_dw_operand_uses"] - dw_before
+    geometry_uses = after["lazy_graph_dw_geometry_uses"] - geometry_before
     merge_plans = after["lazy_graph_merge_plans_used"] - merge_before
     saved_bindings = after["lazy_graph_saved_source_bindings"] - saved_before
     state_requests = after["lazy_graph_optimizer_state_requests"] - state_before
@@ -77,6 +79,7 @@ for name in names:
     origins = after["lazy_graph_dw_job_origins"] - origins_before
     claims = after["lazy_graph_planned_dw_claims"] - claims_before
     if name == "resnet18":
+        assert geometry_uses > 0, "planned native dW geometry was not consumed"
         assert state_requests > 0, "planned optimizer state requests were not consumed"
         assert after["lazy_graph_declared_forward_windows"] > before["lazy_graph_declared_forward_windows"], "early internal-row streams were not consumed"
         assert after["lazy_graph_declared_backward_inputs"] > before["lazy_graph_declared_backward_inputs"], "early backward input declarations were not consumed"
@@ -95,6 +98,6 @@ for name in names:
     results[name] = {"losses": losses, "subs": fingerprints, "lowered": lowered, "proposals": proposals}
     output.write_text(json.dumps(results, indent=0))
     print(name, "losses", losses, "lowered streams", [sum(len(s["streams"]) for s in step) for step in lowered],
-          "ready boundary snapshots", boundary_snapshots, "planned dW operands", dw_uses, "global merge plans", merge_plans,
+          "ready boundary snapshots", boundary_snapshots, "planned dW operands", dw_uses, "native dW geometry", geometry_uses, "global merge plans", merge_plans,
           "saved source bindings", saved_bindings, "optimizer state requests", state_requests, "optimizer executions", optimizer_executions, "planned dW origins", origins, "planned dW claims", claims, flush=True)
 print("LOWERED WHOLE-STEP PROGRAM PROPOSALS OK", flush=True)

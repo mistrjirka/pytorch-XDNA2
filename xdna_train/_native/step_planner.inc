@@ -307,11 +307,6 @@ optimizer_execution::Invocation bind_optimizer(const OptimizerStep& step, const 
   return invocation;
 }
 
-struct TransformedDw {
-  int node;
-  gradient_source::DxOperands inputs;
-  dw_operand_geometry::Choices operands;
-};
 struct Plan {
   std::shared_ptr<const execution_pipeline::Timeline> timeline;
   // Prepared metadata can outlive its cache entry during a nested flush.
@@ -322,7 +317,7 @@ struct Plan {
   std::vector<BatchStart> batch_starts;
   std::vector<DeferredProducer> deferred_producers;
   std::vector<OptimizerStep> optimizer_steps;
-  std::vector<TransformedDw> transformed_dws;
+  std::vector<dw_execution::Declaration> dw_declarations;
   std::vector<std::string> placement;  // per node
   std::vector<int> dropped;            // nodes of submissions without an engine (plan_step reruns)
 };
@@ -370,6 +365,26 @@ bool ints_are(const Value& v, int64_t x) {
   return true;
 }
 double num(const Value& v) { return v.kind == Value::Bool ? double(v.b) : v.num; }
+std::optional<dw_execution::Native> native_dw_geometry(const Node& node) {
+  const auto* gradient = T(node, 0);
+  const auto* input = T(node, 1);
+  const auto* weight = T(node, 2);
+  if (node.args.size() < 10 || !gradient || !input || !weight || gradient->sizes.size() != 4 ||
+      input->sizes.size() != 4 || weight->sizes.size() != 4 || gradient->dtype != "BFloat16" ||
+      input->dtype != "BFloat16" || weight->dtype != "BFloat16" ||
+      node.args[8].kind != Value::Scalar || num(node.args[8]) != 1 || node.args[9].kind != Value::Bools ||
+      node.args[9].bools.size() != 3 || !node.args[9].bools[1]) return std::nullopt;
+  for (size_t i : {size_t(3), size_t(4), size_t(5), size_t(7)})
+    if (node.args[i].kind != Value::Ints || node.args[i].ints.size() != 2) return std::nullopt;
+  const auto& stride = node.args[3].ints;
+  if (stride[0] != stride[1] || !ints_are(node.args[4], 1) || !ints_are(node.args[5], 1) ||
+      !ints_are(node.args[7], 0) || node.args[6].kind != Value::Bool || node.args[6].b) return std::nullopt;
+  auto shape = [](const Tensor& tensor) {
+    return dw_stream::Shape{tensor.sizes[0], tensor.sizes[1], tensor.sizes[2], tensor.sizes[3]};
+  };
+  return dw_execution::declare_native({shape(*input), shape(*gradient), shape(*weight), stride[0], 1, false},
+                                      conv3x3w_strips, program_stream::catalogue());
+}
 std::optional<dw_operand_geometry::Choices> transformed_dw_operands(const Node& node) {
   const auto* gradient = T(node, 0);
   const auto* input = T(node, 1);
@@ -935,9 +950,12 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     const Lowering* low = cat.find(n.op);
     const std::string check = low ? low->check : "";
     // Dropping a dX stage does not erase its requested weight gradient.
-    if (check == "convolution_backward")
-      if (auto operands = transformed_dw_operands(n))
-        p.transformed_dws.push_back({i, gradient_source::dx_operands(i), std::move(*operands)});
+    if (check == "convolution_backward") {
+      if (auto native = native_dw_geometry(n))
+        p.dw_declarations.push_back({i, gradient_source::dx_operands(i), std::move(*native)});
+      else if (auto operands = transformed_dw_operands(n))
+        p.dw_declarations.push_back({i, gradient_source::dx_operands(i), std::move(*operands)});
+    }
     if (banned.count(i)) {
       p.placement[size_t(i)] = "host: alone in its submission";
       continue;
@@ -2106,9 +2124,12 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     value["weight"] = plan.weight;
     return value;
   };
-  for (const auto& dw : p.transformed_dws) {
+  py::list native_dws;
+  for (const auto& dw : p.dw_declarations) {
+    const auto* transformed = std::get_if<dw_operand_geometry::Choices>(&dw.recipe);
+    const auto* native = std::get_if<dw_execution::Native>(&dw.recipe);
     py::dict value, request;
-    const auto& source = dw.operands.request;
+    const auto& source = transformed ? transformed->request : native->request;
     request["input"] = source.input;
     request["gradient"] = source.gradient;
     request["weight"] = source.weight;
@@ -2117,8 +2138,23 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     request["transposed"] = source.transposed;
     value["node"] = g[size_t(dw.node)].seq;
     value["request"] = request;
-    value["primary"] = operand_plan(dw.operands.primary);
-    value["stem"] = dw.operands.stem ? py::object(operand_plan(*dw.operands.stem)) : py::none();
+    if (transformed) {
+      value["primary"] = operand_plan(transformed->primary);
+      value["stem"] = transformed->stem ? py::object(operand_plan(*transformed->stem)) : py::none();
+    } else {
+      const auto& geometry = native->work.recipe;
+      py::dict numeric, needs;
+      numeric["batch"] = geometry.batch; numeric["cin"] = geometry.cin; numeric["cout"] = geometry.cout;
+      numeric["h"] = geometry.h; numeric["w"] = geometry.w; numeric["strips"] = geometry.strips;
+      numeric["strip_out"] = geometry.strip_out; numeric["grid_w"] = geometry.grid_w;
+      numeric["groups"] = geometry.groups; numeric["wp"] = geometry.wp;
+      numeric["chunks"] = geometry.chunks; numeric["cochunks"] = geometry.cochunks;
+      numeric["real_cin"] = geometry.real_cin; numeric["stride2"] = geometry.stride2;
+      py::list capabilities;
+      for (const auto& capability : native->work.needs.capabilities) capabilities.append(capability);
+      needs["profile"] = native->work.needs.profile; needs["capabilities"] = capabilities;
+      value["geometry"] = numeric; value["needs"] = needs;
+    }
     py::list reads;
     for (const auto& read : {dw.inputs.gradient, dw.inputs.input, dw.inputs.weight}) {
       py::dict input;
@@ -2127,9 +2163,11 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
       reads.append(input);
     }
     value["reads"] = reads;
-    dw_operands.append(value);
+    if (transformed) dw_operands.append(value);
+    else native_dws.append(value);
   }
   out["dw_operands"] = dw_operands;
+  out["native_dw_geometry"] = native_dws;
   out["optimizer_steps"] = optimizers;
   py::list timeline;
   if (p.timeline) for (const auto& event : *p.timeline) {
