@@ -1907,6 +1907,28 @@ unread values, two real NPU updates, the planned node entry in graph-on mode,
 three necessary old-state fills and exact saved/current P/M/V. Existing steady
 training checks still require no additional host fills without saved readers.
 
+### Saved gradients before state-G repacking
+
+The state-G buffer can hold an unread gradient tensor after an optimizer has
+consumed it. A later explicit-gradient update can repack G without another
+backward. Waiting only in `dw_target` protects next-backward overwrites, not
+this path. Before any dW claim, gradient preparation either authorizes direct
+G reuse or finishes the preceding saved read and reads the actual new input.
+All parameters finish this preparation before any state job is claimed, since
+a saved read may itself need another parameter's pending job.
+
+Completed/dropped reads do not run again. Missing old state still reads the
+actual input. Direct G reuse performs no extra host fill. The callback retains
+only its existing S owner and dimensions, not a parameter or tensor. This is
+host preservation for correctness. Device-version snapshots remain B4/D3 work.
+
+The actual job/helper sanitizer test guards unread/done/dropped/failed reads,
+changed allocation at equal epoch, declared producer rejection, no-state reads
+and preparation before claims. The registered saved-value runner checks an
+exact saved gradient across two optimizer updates in graph-off and graph-on
+execution. Its second update supplies a different explicit gradient without
+another backward. Existing steady-training direct-G counts remain strict.
+
 ### Optimizer effects before engine admission
 
 Registered optimizer handlers have preparation and execution phases. Preparation

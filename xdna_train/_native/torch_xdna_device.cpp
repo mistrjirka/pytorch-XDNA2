@@ -5542,6 +5542,19 @@ void preserve_optimizer_writes(const std::vector<step_graph::Argument>& writes,
   }
 }
 
+// G is also a saved tensor value. A new explicit gradient can replace it
+// without another backward (whose dw_target already preserves the old read).
+// Finish that read before any dW claim, since it can need another state job.
+// TODO(B4/D3): device-version snapshots instead of this host preservation.
+bool prepare_state_gradient(Param& q, const at::Tensor& gradient, const optimizer_execution::Gradient* request) {
+  if (q.g_job && allocation_matches(q.gradient, *allocation_from_tensor(gradient)) &&
+      (!request || optimizer_execution::permits_state_gradient(request->source, q.g_job->inputs, q.g_job->id)))
+    return true;
+  if (q.g_read) q.g_read->run_or_wait();
+  ensure_host_current(gradient);
+  return false;
+}
+
 // A step of parameter q before the joined run (torch's fused Adam semantics,
 // adam.py): its state in S current, its scalars in P, both flushed.
 void step_prepare(Param& q, const at::Tensor& param, const at::Tensor& grad, const at::Tensor& m, const at::Tensor& v,
@@ -5743,6 +5756,14 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       if (npu[i].first) preserve_optimizer_readers(ps[i], ms[i], vs[i]);
   }
   std::vector<bool> g_in_state(ps.size(), false);
+  {
+    ScopedMappedCpu grads("npu_adam.gradients");
+    for (size_t i = 0; i < ps.size(); ++i) {
+      const auto* read = invocation ? optimizer_execution::gradient_request(invocation->gradients, i) : nullptr;
+      TORCH_CHECK(!invocation || read, "optimizer parameter is missing its gradient read");
+      if (auto* q = npu[i].first) g_in_state[i] = prepare_state_gradient(*q, gs[i], read);
+    }
+  }
   // Separate ordered groups preserve host-first/state-second stream order.
   // Both own the same output/emission/completion protocol, not Param pointers.
   DwBatch host_dws, state_dws;
@@ -5750,24 +5771,13 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   std::vector<std::pair<Param*, const std::vector<uint32_t>*>> runs;
   std::exception_ptr failure;
   try {
-    {
-      ScopedMappedCpu grads("npu_adam.gradients");
-      for (size_t i = 0; i < ps.size(); ++i) {
-        auto* q = npu[i].first;
-        const auto* read = invocation ? optimizer_execution::gradient_request(invocation->gradients, i) : nullptr;
-        TORCH_CHECK(!invocation || read, "optimizer parameter is missing its gradient read");
-        if (q && q->g_job && allocation_matches(q->gradient, *allocation_from_tensor(gs[i])) &&
-            (!invocation || optimizer_execution::permits_state_gradient(read->source, q->g_job->inputs, q->g_job->id))) {
-          // The engine consumes the dW (as its first reader would: the async
-          // dW epoch ends).
-          if (!q->g_read->consumed.exchange(true) && q->g_read->ends_dw_epoch) async_dw_epoch_end();
-          if (!claim_state_dw(state_dws, *q)) q->g_job->run_or_wait();
-          g_npu_adam_g_state.fetch_add(1, std::memory_order_relaxed);
-          g_in_state[i] = true;
-        } else if (q) {
-          ensure_host_current(gs[i]);
-        }
-      }
+    for (size_t i = 0; i < ps.size(); ++i) {
+      if (!g_in_state[i]) continue;
+      auto& q = *npu[i].first;
+      // Preparation finished every replaced saved-G read before these claims.
+      if (!q.g_read->consumed.exchange(true) && q.g_read->ends_dw_epoch) async_dw_epoch_end();
+      if (!claim_state_dw(state_dws, q)) q.g_job->run_or_wait();
+      g_npu_adam_g_state.fetch_add(1, std::memory_order_relaxed);
     }
     // Every other pending dW of the step (weights the host steps) joins this
     // submission; their gradients are read after it (no switch back).

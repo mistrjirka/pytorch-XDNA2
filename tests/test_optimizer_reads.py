@@ -15,7 +15,7 @@ class OptimizerReadsTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
         begin = native.index("void preserve_optimizer_readers(")
-        preserve = native[begin:native.index("\n// A step of parameter q", begin)]
+        preserve = native[begin:native.index("\n// G is also a saved tensor value", begin)]
         source = r'''
 #include "optimizer_execution.h"
 #include <array>

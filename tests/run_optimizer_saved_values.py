@@ -89,6 +89,49 @@ def child(graph):
         assert torch.equal(saved.cpu(), expected), "saved first-optimizer moments changed"
     print(f"graph{graph}: shared P and independent A/B/A moments exact, no moment spill", flush=True)
 
+    # A later explicit-gradient update can replace G without another backward.
+    # Two identical backwards give an exact NPU reference, not an FP32 oracle.
+    torch.manual_seed(23)
+    net = torch.nn.Conv2d(128, 128, 3, padding=1, bias=False).to("xdna", torch.bfloat16)
+    x = torch.randn(8, 128, 8, 8).to("xdna", torch.bfloat16)
+    optimizer = torch.optim.Adam(net.parameters(), lr=1e-3)
+
+    def backward():
+        loss = net(x).float().square().mean()
+        loss.backward()
+        xdna_train.synchronize()
+        return loss
+
+    for _ in range(3):
+        optimizer.zero_grad(set_to_none=True)
+        loss = backward()
+        optimizer.step()
+        loss.item()
+    optimizer.zero_grad(set_to_none=True)
+    loss = backward()
+    reference_gradient = net.weight.grad.detach().cpu().clone()
+    optimizer.zero_grad(set_to_none=True)
+    loss = backward()
+    saved_gradient = net.weight.grad.detach()
+    before = xdna_train.allocator_stats()
+    optimizer.step()
+    xdna_train.synchronize()
+    after = xdna_train.allocator_stats()
+    assert after["npu_adam_g_state"] - before["npu_adam_g_state"] == 1, "fixture did not consume state G"
+    state = optimizer.state[net.weight]
+    other = torch.full_like(net.weight, -0.125)
+    step = state["step"].detach().cpu().clone() + 1
+    before = xdna_train.allocator_stats()
+    torch._fused_adam_([net.weight], [other], [state["exp_avg"]], [state["exp_avg_sq"]], [], [step],
+                       lr=1e-3, beta1=0.9, beta2=0.999, weight_decay=0., eps=1e-8,
+                       amsgrad=False, maximize=False)
+    xdna_train.synchronize()
+    after = xdna_train.allocator_stats()
+    assert after["npu_adam_params"] - before["npu_adam_params"] == 1, "explicit-gradient update was not on NPU"
+    assert after["npu_adam_g_state"] == before["npu_adam_g_state"], "new gradient was not repacked"
+    assert torch.equal(saved_gradient.cpu(), reference_gradient), "saved gradient changed after explicit-gradient repack"
+    print(f"graph{graph}: saved gradient exact after a later explicit-gradient repack", flush=True)
+
 
 if len(sys.argv) == 3 and sys.argv[1] == "--child":
     child(int(sys.argv[2]))
