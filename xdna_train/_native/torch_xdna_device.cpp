@@ -5106,6 +5106,10 @@ struct Param {
   // The parameter's storage: the maps are keyed by its address, which a new
   // tensor can reuse once it dies (its state must not be taken over).
   c10::weak_intrusive_ptr<c10::StorageImpl> owner{c10::intrusive_ptr<c10::StorageImpl>()};
+  // Independent optimizers can share a parameter, but not their moments.
+  c10::weak_intrusive_ptr<c10::StorageImpl> m_owner{c10::intrusive_ptr<c10::StorageImpl>()};
+  c10::weak_intrusive_ptr<c10::StorageImpl> v_owner{c10::intrusive_ptr<c10::StorageImpl>()};
+  std::array<const c10::StorageImpl*, 2> moment_storages{};
   int64_t cin = 0, cout = 0, chunks = 0, f_obs = 0, d_obs = 0;
   int64_t d_slot = kSlot;  // D's objects per dY chunk: 10 (prologue slot + taps) or 9 (taps only)
   // A stride-2 conv's layouts (adam.py --f-s2 / --d-s2; 0: the plain ones).
@@ -5152,22 +5156,43 @@ bool claim_state_dw(DwBatch& batch, Param& q) {
   return true;
 }
 
-std::unordered_map<const c10::StorageImpl*, Param>& params() {
-  static auto* m = new std::unordered_map<const c10::StorageImpl*, Param>();  // process lifetime
+struct ParameterStates {
+  std::vector<std::unique_ptr<Param>> states;  // stable addresses while calls hold their parameter/moments
+  Param* active = nullptr;  // the last successful update owns the current F/D/G
+};
+
+std::unordered_map<const c10::StorageImpl*, ParameterStates>& params() {
+  static auto* m = new std::unordered_map<const c10::StorageImpl*, ParameterStates>();  // process lifetime
   return *m;
 }
 
-// The state of a live parameter, or null.  Drops a dead one's state (the
-// address reused by another tensor).
+void prune_states(ParameterStates& parameter) {
+  std::erase_if(parameter.states, [&](const auto& state) {
+    return state.get() != parameter.active && (state->m_owner.expired() || state->v_owner.expired());
+  });
+}
+
+// Weight readers use the latest completed state, not the next optimizer's
+// uninitialized state. Weak owners also prevent storage-address takeover.
 Param* find_param(const at::Tensor& p) {
   auto& m = params();
   auto it = m.find(p.storage().unsafeGetStorageImpl());
   if (it == m.end()) return nullptr;
-  if (it->second.owner.expired()) {
+  if (it->second.states.empty() || it->second.states.front()->owner.expired()) {
     m.erase(it);
     return nullptr;
   }
-  return &it->second;
+  auto* active = it->second.active;
+  return active && p.dim() == 4 && active->cin == p.size(1) && active->cout == p.size(0) ? active : nullptr;
+}
+
+void activate_param(const at::Tensor& p, Param& state) {
+  auto& parameter = params().at(p.storage().unsafeGetStorageImpl());
+  TORCH_CHECK(std::any_of(parameter.states.begin(), parameter.states.end(),
+                         [&](const auto& item) { return item.get() == &state; }),
+              "optimizer state does not belong to its parameter");
+  parameter.active = &state;
+  prune_states(parameter);
 }
 
 // A buffer the parameter owns (not the replay arena's: it lives across steps).
@@ -5230,24 +5255,62 @@ void set_layout(Param& q) {
   apply_layout(q, state_layout(q.cin, q.cout, q.f_s2, q.d_slot, q.d_s2, stride2_tap_counts()));
 }
 
-Param& state_of(const at::Tensor& p, const StateLayout* initial = nullptr) {
+// Layout requests belong to the shared parameter's consumers, even when
+// the next update uses another optimizer's moments. Apply only at this use point.
+void follow_parameter_layout(Param& q, const Param* active) {
+  if (!active || active == &q || active->cin != q.cin || active->cout != q.cout ||
+      (active->f_s2 == q.f_s2 && active->d_slot == q.d_slot && active->d_s2 == q.d_s2)) return;
+  const auto layout = state_layout(q.cin, q.cout, active->f_s2, active->d_slot, active->d_s2, stride2_tap_counts());
+  q.f_epoch = 0;
+  apply_layout(q, layout);
+  q.f_s2 = active->f_s2;
+  q.d_slot = active->d_slot;
+  q.d_s2 = active->d_s2;
+}
+
+Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, const StateLayout* initial = nullptr) {
   if (initial) {
     TORCH_CHECK(initial->cin == p.size(1) && initial->cout == p.size(0),
                 "optimizer initial state request does not match its parameter");
     g_planned_optimizer_state_requests.fetch_add(1, std::memory_order_relaxed);
   }
-  // An initial request never resets an existing parameter's packed layouts.
-  if (auto* q = find_param(p)) return *q;
-  auto& m = params();
-  for (auto it = m.begin(); it != m.end();) it = it->second.owner.expired() ? m.erase(it) : std::next(it);
+  auto& cache = params();
+  const auto* storage = p.storage().unsafeGetStorageImpl();
+  const std::array<const c10::StorageImpl*, 2> moments{m.storage().unsafeGetStorageImpl(), v.storage().unsafeGetStorageImpl()};
+  auto it = cache.find(storage);
+  if (it != cache.end() && (it->second.states.empty() || it->second.states.front()->owner.expired())) {
+    cache.erase(it);
+    it = cache.end();
+  }
+  if (it != cache.end()) {
+    prune_states(it->second);
+    for (const auto& state : it->second.states) {
+      if (state->moment_storages == moments && !state->m_owner.expired() && !state->v_owner.expired() &&
+          state->cin == p.size(1) && state->cout == p.size(0)) {
+        follow_parameter_layout(*state, it->second.active);
+        return *state;
+      }
+    }
+  }
+  for (auto old = cache.begin(); old != cache.end();) {
+    if (old->second.states.empty() || old->second.states.front()->owner.expired()) old = cache.erase(old);
+    else { prune_states(old->second); ++old; }
+  }
   const auto layout = initial ? *initial : initial_state_layout(p.size(1), p.size(0), stride2_tap_counts());
-  auto& q = m[p.storage().unsafeGetStorageImpl()];
+  auto state = std::make_unique<Param>();
+  auto& q = *state;
   q.owner = p.storage().getWeakStorageImpl();
+  q.m_owner = m.storage().getWeakStorageImpl();
+  q.v_owner = v.storage().getWeakStorageImpl();
+  q.moment_storages = moments;
   q.cout = layout.cout;
   q.cin = layout.cin;
   q.chunks = layout.chunks;
   q.s = own_buffer(layout.state_bytes);
-  apply_layout(q, layout);  // plain until a chain stage declares another packing layout
+  apply_layout(q, layout);
+  auto& parameter = cache[storage];
+  follow_parameter_layout(q, parameter.active);
+  parameter.states.push_back(std::move(state));
   return q;
 }
 
@@ -5374,11 +5437,12 @@ namespace adam_engine {
 Param* dw_target(const at::Tensor& weight, const Conv3x3wDwPlan& plan, XdnaConv3x3wDwRuntime& rt) {
   if (!adam_runtime_slot() || g_npu_mode.load(std::memory_order_relaxed) < 2) return nullptr;
   if (!npu_adam_weight(weight) || !rt.state_ready(plan)) return nullptr;
-  auto& q = state_of(weight);
+  auto* q = find_param(weight);
+  if (!q) return nullptr;
   // The last step's gradient may still be unread: fill it before G is
   // overwritten (its tensor alive: gradient accumulation, a later read).
-  if (q.g_read) q.g_read->run_or_wait();
-  return &q;
+  if (q->g_read) q->g_read->run_or_wait();
+  return q;
 }
 
 // One step of parameter i on the NPU (torch's fused Adam semantics, adam.py).
@@ -5487,6 +5551,7 @@ void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const a
     q.pmv_epoch[i] = write_epoch_of(*pmv[i]);
   }
   q.f_epoch = q.pmv_epoch[0];
+  activate_param(param, q);
   g_npu_adam_params.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -5519,7 +5584,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     const auto* request = selected ? parameter_request(*selected, i) : nullptr;
     const bool planned = !selected || request;
     if (planned && eligible(ps[i], gs[i], ms[i], vs[i])) {
-      auto& q = state_of(ps[i], request ? &request->initial : nullptr);
+      auto& q = state_of(ps[i], ms[i], vs[i], request ? &request->initial : nullptr);
       if (const auto* words = stream(*slot, q)) {
         npu[i] = {&q, words};
         done[i] = true;

@@ -51,6 +51,44 @@ def child(graph):
         assert torch.equal(got, now), (name, "current", got.flatten()[0], now.flatten()[0])
     print(f"graph{graph}: saved and current P/M/V exact, two NPU steps", flush=True)
 
+    # Two optimizers share P, but their moment storages are independent.
+    shared = torch.full(shape, 0.5, dtype=torch.bfloat16, device="xdna")
+    shared_ref = torch.full(shape, 0.5, dtype=torch.bfloat16)
+    moments = [(torch.zeros_like(shared), torch.zeros_like(shared)) for _ in range(2)]
+    moment_refs = [(torch.zeros(shape, dtype=torch.bfloat16), torch.zeros(shape, dtype=torch.bfloat16)) for _ in range(2)]
+    before = xdna_train.allocator_stats()
+    for iteration, (index, value, step) in enumerate(((0, 0.25, 1), (1, -0.125, 1), (0, 0.25, 2))):
+        gradient = torch.full(shape, value, dtype=torch.bfloat16, device="xdna")
+        gradient_ref = torch.full(shape, value, dtype=torch.bfloat16)
+        m, v = moments[index]
+        mr, vr = moment_refs[index]
+        fills_before = xdna_train.allocator_stats()["npu_adam_host_fills"]
+        torch._fused_adam_([shared], [gradient], [m], [v], [], [torch.tensor(float(step))],
+                           lr=0.125, beta1=0.9, beta2=0.999, weight_decay=0., eps=1e-8,
+                           amsgrad=False, maximize=False)
+        xdna_train.synchronize()
+        torch._fused_adam_([shared_ref], [gradient_ref], [mr], [vr], [], [torch.tensor(float(step))],
+                           lr=0.125, beta1=0.9, beta2=0.999, weight_decay=0., eps=1e-8,
+                           amsgrad=False, maximize=False)
+        if iteration == 0:
+            saved_moments = [F.relu(tensor) for tensor in moments[0]]
+            old_moments = [tensor.clone() for tensor in moment_refs[0]]
+            xdna_train.synchronize()
+        if iteration == 1:
+            # Only P transfers to B. A's moments must stay device-resident.
+            assert xdna_train.allocator_stats()["npu_adam_host_fills"] - fills_before == 1, "switch spilled independent moments"
+    after = xdna_train.allocator_stats()
+    assert after["npu_adam_params"] - before["npu_adam_params"] == 3, "shared-parameter updates were not on NPU"
+    assert after["lazy_graph_optimizer_executions"] - before["lazy_graph_optimizer_executions"] == 3 * graph
+    for index in range(2):
+        for name, tensor, expected in zip(("M", "V"), moments[index], moment_refs[index]):
+            got = tensor.cpu()
+            assert torch.equal(got, expected), (index, name, got.flatten()[0], expected.flatten()[0])
+    assert torch.equal(shared.cpu(), shared_ref), "shared parameter update differs"
+    for saved, expected in zip(saved_moments, old_moments):
+        assert torch.equal(saved.cpu(), expected), "saved first-optimizer moments changed"
+    print(f"graph{graph}: shared P and independent A/B/A moments exact, no moment spill", flush=True)
+
 
 if len(sys.argv) == 3 and sys.argv[1] == "--child":
     child(int(sys.argv[2]))

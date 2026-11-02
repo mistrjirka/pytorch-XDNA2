@@ -25,7 +25,7 @@ class DwBatchTest(unittest.TestCase):
         emission = section("void add_dw_batch(", "// A reader needs one registered dW:")
         reader = section("void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {",
                          "// ---- Optimizer engine")
-        state_claim = section("bool claim_state_dw(", "std::unordered_map<const c10::StorageImpl*, Param>& params()")
+        state_claim = section("bool claim_state_dw(", "struct ParameterStates {")
         source = r'''
 #include "deferred_batches.h"
 #include <atomic>

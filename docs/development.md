@@ -1667,6 +1667,34 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Independent optimizer-state contexts
+
+Parameter storage alone does not identify an optimizer state. Two optimizers
+can update the same parameter with different moment tensors. Reusing one S for
+both corrupts the first optimizer's unread moments when the second overwrites
+its slots. Each parameter now owns stable contexts keyed by both moment-storage
+identities and weak owners. Expired/reused addresses never inherit old state.
+
+Weight and dW lookups use the latest successfully completed context. A pending
+new context is not published as the current packed weight. Inactive contexts
+with dead moments are collected. The active context stays while the parameter
+needs its current P/F/D/G, and saved reads retain their actual S buffers. Context
+construction publishes only after allocation/layout setup succeeds.
+
+At optimizer use, another context follows the active parameter's consumer layout
+without resetting ordinary existing-state layouts or mutating earlier readers.
+The initial declared allocation is still consumed first. TODO(B4/B5): declare
+context-specific initial layouts to avoid temporary default-layout allocations
+when introducing another context. Switching contexts can still read/pack P/G
+from the current value. Direct state/version handoffs remain B4/D3 work, not a
+reason to force moment states through the host or leave convolutions on CPU.
+
+The registered saved-state test also alternates A/B/A on one parameter, compares
+P and both moment pairs exactly with CPU fused Adam, keeps first-A snapshots
+valid, and rejects mandatory host spills of A's moments when B steps. Pure
+actual-cache sanitizer tests cover context reuse, activation, shape guards,
+layout inheritance/failure, weak-owner address reuse and saved-buffer lifetime.
+
 ### Planned optimizer gradient reads
 
 The plan retains each optimizer gradient's exact argument/list path and writer:
