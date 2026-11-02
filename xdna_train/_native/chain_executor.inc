@@ -1104,6 +1104,7 @@ namespace forward_exec {
 struct Exec;
 struct Source;
 using InputLayouts = std::array<forward_row_values::InputLayout, 2>;
+enum class LayoutContract { Internal, Conditional };
 struct Handler {
   const char* kind;
   void (Exec::*declare_geometry)(size_t);
@@ -1160,6 +1161,7 @@ struct Exec : ExecBase {
   struct NormalWindow {
     InputLayouts inputs;
     WindowStream descriptor;
+    LayoutContract contract = LayoutContract::Internal;
   };
   struct CoefficientWindow {
     coefficient_layout::Plan layout;
@@ -1452,6 +1454,7 @@ struct Exec : ExecBase {
         merge_plans[k][i] = MergePlan{*source, g.output_plan(g.m_total, source->output_width)};
       }
     }
+    declare_global_windows(values);
   }
 
   bool prepare_data() {
@@ -1776,13 +1779,41 @@ struct Exec : ExecBase {
       if (complete) normal_windows[k] = NormalWindow{inputs, (this->*describe)(k, inputs)};
     }
   }
+  void declare_global_windows(const row_declarations::Table& values) {
+    for (size_t k = 0; k < n_st; ++k) {
+      const auto describe = S[k].handler->describe_window;
+      const size_t count = source_count(k);
+      if (!describe || !count || normal_windows[k]) continue;
+      InputLayouts inputs{};
+      bool complete = true;
+      for (size_t i = 0; i < count; ++i) {
+        const auto& source = source_plans[k][i];
+        if (const auto* value = source ? std::get_if<forward_row_values::Value>(&*source) : nullptr) {
+          inputs[i] = {value->rows.row_stride, value->blocks};
+          continue;
+        }
+        const auto* argument = source ? std::get_if<forward_row_values::Argument>(&*source) : nullptr;
+        const auto* read = argument ? provenance->read(argument->node, argument->operand) : nullptr;
+        const auto* value = read ? row_declarations::primary_rows(values, *provenance, *read) : nullptr;
+        const auto rows = value ? row_declarations::merge_source(*value, {g.wp, g.m_total, cin[k], g.read_rows, 0})
+                                : std::nullopt;
+        if (!rows) { complete = false; break; }
+        inputs[i] = {rows->row_stride, rows->blocks};
+      }
+      if (complete) normal_windows[k] = NormalWindow{inputs, (this->*describe)(k, inputs), LayoutContract::Conditional};
+    }
+  }
   WindowStream normal_window(size_t k) {
     InputLayouts inputs{};
     for (size_t i = 0; i < source_count(k); ++i) inputs[i] = {src[k][i].rs, src[k][i].at.size()};
     if (const auto& planned = normal_windows[k]) {
-      TORCH_CHECK(inputs == planned->inputs, "forward source layout changed after stream declaration");
-      g_declared_forward_windows.fetch_add(1, std::memory_order_relaxed);
-      return planned->descriptor;
+      if (inputs == planned->inputs) {
+        g_declared_forward_windows.fetch_add(1, std::memory_order_relaxed);
+        if (planned->contract == LayoutContract::Conditional)
+          g_declared_forward_boundary_windows.fetch_add(1, std::memory_order_relaxed);
+        return planned->descriptor;
+      }
+      TORCH_CHECK(planned->contract == LayoutContract::Conditional, "forward source layout changed after stream declaration");
     }
     return (this->*S[k].handler->describe_window)(k, inputs);
   }

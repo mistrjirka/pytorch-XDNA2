@@ -24,6 +24,7 @@ class ForwardStreamLayoutTest(unittest.TestCase):
         methods = native[begin:native.index("  void streams_conv(", begin)]
         source = r'''
 #include "forward_row_values.h"
+#include "row_declarations.h"
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -32,19 +33,20 @@ class ForwardStreamLayoutTest(unittest.TestCase):
 #define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("layout mismatch");}while(false)
 ''' + descriptor + r'''
 using InputLayouts=std::array<forward_row_values::InputLayout,2>;
+enum class LayoutContract {Internal,Conditional};
 struct Exec;
 struct Handler {WindowStream(Exec::*describe_window)(size_t,const InputLayouts&)=nullptr;};
 struct Grid {
-  int64_t groups=2,wp=18,gs=3;
+  int64_t groups=2,wp=18,gs=3,m_total=324,read_rows=324;
 ''' + widths + r'''
   int64_t conv_groups(int64_t c)const{return narrow(c)?4:groups;}
 ''' + geometry + r'''
 };
-std::atomic<uint64_t> g_declared_forward_windows{0};
+std::atomic<uint64_t> g_declared_forward_windows{0},g_declared_forward_boundary_windows{0};
 struct Exec {
   struct Stage {const Handler* handler=nullptr;};
   struct Source {std::vector<int> at;int64_t rs=0;};
-  struct NormalWindow {InputLayouts inputs;WindowStream descriptor;};
+  struct NormalWindow {InputLayouts inputs;WindowStream descriptor;LayoutContract contract=LayoutContract::Internal;};
   size_t n_st=1,count=1;
   Grid g;
   std::vector<Stage> S{1};
@@ -53,6 +55,7 @@ struct Exec {
   std::vector<std::array<std::optional<forward_row_values::Source>,2>> source_plans{1};
   std::vector<std::array<Source,2>> src{1};
   std::vector<std::optional<NormalWindow>> normal_windows{1};
+  std::shared_ptr<const step_graph::Dataflow> provenance;
   size_t source_count(size_t)const{return count;}
 ''' + methods + r'''
 };
@@ -114,6 +117,26 @@ int main(){
   e.declare_normal_windows();assert(!e.normal_windows[0]); // One unknown operand keeps the whole stream late.
   e.S[0].handler=&opaque;e.declare_normal_windows();assert(!e.normal_windows[0]);
   e.S[0].handler=&conv;e.count=0;e.declare_normal_windows();assert(!e.normal_windows[0]);
+  // An earlier declared producer supplies a conditional layout, without a tensor lookup.
+  Exec global;global.S[0].handler=&conv;
+  global.source_plans[0][0]=forward_row_values::Argument{1,0};
+  step_graph::Tensor view;view.sid=7;view.dtype="BFloat16";view.sizes={1,256,16,16};view.strides={65536,256,16,1};
+  step_graph::Dataflow flow;flow.writes.resize(2);flow.reads.resize(2);
+  flow.writes[0].push_back({view,step_graph::Output{0}});flow.reads[1].push_back({view,{0,{}},0});
+  global.provenance=std::make_shared<const step_graph::Dataflow>(flow);
+  row_declarations::Table table;table.declare({0,0},{view,{0,*rows,2,forward_row_values::Identity{}}});
+  global.declare_global_windows(table);assert(global.normal_windows[0]);
+  assert(global.normal_windows[0]->contract==LayoutContract::Conditional && global.src[0][0].at.empty());
+  global.src[0][0].rs=128;global.src[0][0].at.resize(2);
+  const auto boundary_before=g_declared_forward_boundary_windows.load();
+  const auto global_plan=global.normal_window(0);assert(global_plan.srcs.size()==2 && global_plan.in_cin==0);
+  assert(g_declared_forward_boundary_windows==boundary_before+1);
+  global.src[0][0].rs=256;global.src[0][0].at.resize(1);
+  const auto materialized=global.normal_window(0);assert(materialized.in_cin==256 && materialized.srcs.empty());
+  assert(g_declared_forward_boundary_windows==boundary_before+1); // Changed formats are not counted as validated use.
+  global.normal_windows[0].reset();flow.writes[0][0].origin=step_graph::Output{1};
+  global.provenance=std::make_shared<const step_graph::Dataflow>(flow);
+  global.declare_global_windows(table);assert(!global.normal_windows[0]);
   InputLayouts invalid{};bool rejected=false;
   try{e.describe_conv_window(0,invalid);}catch(const std::runtime_error&){rejected=true;}assert(rejected);
 }

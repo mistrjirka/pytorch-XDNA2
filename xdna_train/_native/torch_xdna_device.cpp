@@ -773,6 +773,7 @@ std::optional<uint64_t> planned_deferred_producer(const char* engine);
 std::atomic<uint64_t> g_planned_dw_job_origins{0};
 std::atomic<uint64_t> g_planned_dw_claims{0};
 std::atomic<uint64_t> g_declared_forward_windows{0};
+std::atomic<uint64_t> g_declared_forward_boundary_windows{0};
 std::atomic<uint64_t> g_declared_backward_inputs{0};
 std::atomic<uint64_t> g_declared_backward_windows{0};
 std::atomic<uint64_t> g_declared_epilogue_windows{0};
@@ -12749,6 +12750,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["step_plan_cache_hits"] = pybind11::int_(g_step_plan_cache_hits.load());
     out["step_plan_cache_misses"] = pybind11::int_(g_step_plan_cache_misses.load());
     out["lazy_graph_declared_forward_windows"] = pybind11::int_(g_declared_forward_windows.load());
+    out["lazy_graph_declared_forward_boundary_windows"] = pybind11::int_(g_declared_forward_boundary_windows.load());
     out["lazy_graph_declared_backward_inputs"] = pybind11::int_(g_declared_backward_inputs.load());
     out["lazy_graph_declared_backward_windows"] = pybind11::int_(g_declared_backward_windows.load());
     out["lazy_graph_declared_epilogue_windows"] = pybind11::int_(g_declared_epilogue_windows.load());

@@ -39,6 +39,7 @@ with torch.no_grad():
         output = model(device_x)
         xdna_train.synchronize()
         output.cpu()
+    before = _C.allocator_stats()
     for _ in range(2):
         _C.record_program_streams(True)
         output = model(device_x)
@@ -50,4 +51,8 @@ with torch.no_grad():
         chains = [record for record in records if record["phase"] == "npu_chain.fwd"]
         assert len(chains) >= 2, ("host bias did not split forward submissions", records)
         assert len({record["program"] for record in chains}) == 1, "host dependency forced a program switch"
-print("FORWARD BIAS DEPENDENCY OK: FP32 reference and two submissions on one program", flush=True)
+    after = _C.allocator_stats()
+    used = after["lazy_graph_declared_forward_boundary_windows"] - before["lazy_graph_declared_forward_boundary_windows"]
+    assert used > 0, "global forward row layouts were not consumed"
+print("FORWARD BIAS DEPENDENCY AND GLOBAL ROW LAYOUTS OK:", used,
+      "validated uses, FP32 reference and two submissions on one program", flush=True)
