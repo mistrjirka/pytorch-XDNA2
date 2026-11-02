@@ -1159,6 +1159,10 @@ struct Exec : ExecBase {
     InputLayouts inputs;
     WindowStream descriptor;
   };
+  struct CoefficientWindow {
+    coefficient_layout::Plan layout;
+    WindowStream descriptor;
+  };
 
   // A conv input that is a channel concatenation and / or a nearest 2x
   // upsample (lazy segments: lazy_cat, lazy_upsample2x): a source part per
@@ -1238,8 +1242,7 @@ struct Exec : ExecBase {
   Grid g = Grid(0, 0, 0);
   std::vector<std::vector<int>> users = per_stage<std::vector<int>>();
   std::vector<CoefTarget> coef = per_stage<CoefTarget>();
-  std::vector<std::optional<coefficient_layout::Plan>> coefficient_plans =
-      per_stage<std::optional<coefficient_layout::Plan>>();
+  std::vector<std::optional<CoefficientWindow>> coefficient_plans = per_stage<std::optional<CoefficientWindow>>();
   std::vector<bool> stats = per_stage<bool>(false);
   std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
@@ -1382,7 +1385,13 @@ struct Exec : ExecBase {
       const size_t consumer = size_t(coef[k].stage);
       const auto declare = S.at(consumer).handler->coefficient_destination;
       TORCH_CHECK(declare, "coefficient consumer has no declared prologue layout");
-      coefficient_plans[k] = (this->*declare)(consumer, Grid::blocks(cin[k]), Grid::bw(cin[k]) / 64, coef[k].slot);
+      auto layout = (this->*declare)(consumer, Grid::blocks(cin[k]), Grid::bw(cin[k]) / 64, coef[k].slot);
+      WindowStream descriptor;
+      descriptor.groups = 1;
+      descriptor.wp = 18;
+      descriptor.chunks = descriptor.coef = Grid::bw(cin[k]) / 64;
+      descriptor.coef_slot = layout.object_stride;
+      coefficient_plans[k] = CoefficientWindow{std::move(layout), std::move(descriptor)};
     }
   }
 
@@ -1399,6 +1408,7 @@ struct Exec : ExecBase {
     declare_composite_parts();
     if (!plan_inputs()) return false;
     declare_normal_windows();
+    prerequisite_streams();
     return true;
   }
 
@@ -1773,17 +1783,11 @@ struct Exec : ExecBase {
   }
 
   void streams_coef(size_t k) {
-    const auto& layout = coefficient_plans[k].value();
-    // Geometry-free: the consumer's geometry is in the parameter object.
-    WindowStream s;
-    s.groups = 1;
-    s.wp = 18;
-    s.chunks = s.coef = Grid::bw(cin[k]) / 64;
-    s.coef_slot = layout.object_stride;
-    for (const auto& placement : layout.writes) {
+    const auto& plan = coefficient_plans[k].value();
+    for (const auto& placement : plan.layout.writes) {
       coef_runs.push_back({k, placement});
       coef_stream.push_back(stream.size());
-      add_stream(stream, s);
+      add_stream(stream, plan.descriptor);
     }
   }
 
@@ -2456,16 +2460,13 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->lower)(k);
   }
 
-  void lower() {
-    streams();
-    prerequisite_streams();
-  }
+  void lower() { streams(); }
 
   void prerequisite_streams() {
-    // Lower every prerequisite before loading a program. Shapes and
-    // selectors, not the containing conv label, supply its requirements.
+    // Shapes and the declared split/phase choice suffice before source data
+    // exists. Loading/binding/dispatch still follow normal preparation.
     for (size_t k = 0; k < n_st; ++k) {
-      if (!s2[k] || split_of[k] >= 0) continue;
+      if (!s2[k] || std::holds_alternative<SplitRows>(auxiliary[k])) continue;
       // Several blocks: a run per block into rows of 4 cin channels (--out-rs,
       // block b at channel b * 128 of each phase).
       const auto& x = *tensor_arg(node(k), 0);

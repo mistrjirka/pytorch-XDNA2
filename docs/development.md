@@ -1949,6 +1949,23 @@ exact saved gradient across two optimizer updates in graph-off and graph-on
 execution. Its second update supplies a different explicit gradient without
 another backward. Existing steady-training direct-G counts remain strict.
 
+### Early geometry-complete stream declarations
+
+Coefficient output plans retain the exact coefficient stream descriptor beside
+ordered consumer placements before effects. Execution emits that descriptor for
+each placement, preserving stream order and saved-stat replicas.
+
+Phase/pool prerequisite streams also lower during metadata preparation. The
+split-versus-phase choice comes from the declared auxiliary recipe, not whether
+a runtime split has already allocated rows. Existing geometry supplies stream
+arguments, duplicate-key sharing and per-stage stream indices. Source admission,
+packing, image loading, dispatch and publication stay at their original points.
+The compatibility phase/pool program choice remains an open B5 adapter.
+
+These descriptors do not require a tensor value or buffer. External main-stream
+layouts, composite/prerequisite input layouts, backward/state/optimizer lowering
+and complete whole-step selection remain unfinished.
+
 ### Early internal-row stream declarations
 
 Normal convolution and sum handlers construct window stream descriptors from
