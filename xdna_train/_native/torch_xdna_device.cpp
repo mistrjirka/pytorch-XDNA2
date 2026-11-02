@@ -73,6 +73,7 @@
 #include "deferred_batches.h"
 #include "deferred_jobs.h"
 #include "adam_layout.h"
+#include "allocation_version.h"
 #include "optimizer_execution.h"
 #include "parameter_layout.h"
 #include "program_outcome.h"
@@ -814,7 +815,7 @@ struct XdnaAllocation {
   std::mutex virtual_mutex;
   // Lazy metadata token, not a BO owner. Epochs can restart when storage
   // replaces its allocation, even while the StorageImpl remains alive.
-  std::shared_ptr<const parameter_layout::AllocationIdentity> packing_identity;
+  std::shared_ptr<const allocation_version::Identity> identity;
   std::shared_ptr<XdnaVirtualValue> virtual_value;
   std::shared_ptr<XdnaChannelStats> channel_stats;
   // A chain pool's indices: its index rows (struct XdnaPoolIndex).
@@ -1459,6 +1460,24 @@ XdnaAllocation* xdna_allocation_of(c10::StorageImpl* storage) {
     return nullptr;
   auto* a = static_cast<XdnaAllocation*>(storage->data_ptr().get_context());
   return a != nullptr && a->magic == kXdnaAllocationMagic ? a : nullptr;
+}
+
+// Identity creation is lazy for tracked values, not every tensor allocation.
+// Neither a stamp nor its empty identity token owns the allocation or BO.
+std::shared_ptr<const allocation_version::Identity> allocation_identity(XdnaAllocation& allocation, bool create) {
+  std::lock_guard<std::mutex> lock(allocation.virtual_mutex);
+  if (create && !allocation.identity) allocation.identity = std::make_shared<const allocation_version::Identity>();
+  return allocation.identity;
+}
+allocation_version::Stamp allocation_stamp(XdnaAllocation& allocation) {
+  const auto identity = allocation_identity(allocation, true);
+  return {identity, allocation.write_epoch.load(std::memory_order_acquire)};
+}
+bool allocation_matches(const std::optional<allocation_version::Stamp>& stamp, XdnaAllocation& allocation) {
+  if (!stamp) return false;
+  const auto epoch = allocation.write_epoch.load(std::memory_order_acquire);
+  return allocation_version::matches(stamp, allocation_identity(allocation, false), epoch) &&
+         allocation.write_epoch.load(std::memory_order_acquire) == epoch;
 }
 
 // Prerequisite inspection must not execute pending graph or tensor work.
@@ -5120,7 +5139,7 @@ struct Param {
   // The step's dW, written into G by the dW program (g_job), and the
   // gradient tensor's pending host write filling it from G (g_read).  The
   // engine takes G as it lies if the optimizer's gradient is that tensor
-  // unchanged since (g_grad, g_epoch); else (gradient accumulation, a
+  // unchanged since its allocation stamp; else (gradient accumulation, a
   // host-modified gradient) it repacks G from the tensor.  The tensor is
   // known by its allocation: the lazy graph adopts a node's result into the
   // storage the caller holds, the allocation moves with it.
@@ -5129,8 +5148,7 @@ struct Param {
   XdnaConv3x3wDwRuntime* g_rt = nullptr;
   Conv3x3wDwPlan g_plan;
   std::shared_ptr<Conv3x3wDwJob> g_dw;
-  const XdnaAllocation* g_grad = nullptr;
-  uint64_t g_epoch = 0;
+  std::optional<allocation_version::Stamp> gradient;
   // F holds the weight's forward objects while the weight is what the engine
   // last wrote (its write epoch then; 0 = never stepped).  f_views: per
   // output block a buffer over F's slice, bound by the chain stages as
@@ -5141,8 +5159,7 @@ struct Param {
   // P, M, V of S are the parameter's and its moments' values while those
   // tensors are the allocations and write epochs the last step left (their
   // host bytes are then pending host writes filled from S if read).
-  std::array<const XdnaAllocation*, 3> pmv_alloc{};
-  std::array<uint64_t, 3> pmv_epoch{};
+  std::array<std::optional<allocation_version::Stamp>, 3> pmv;
 };
 
 // Selection already matched the gradient allocation/epoch. Own a complete
@@ -5161,7 +5178,7 @@ struct ParameterStates {
   // Identity is needed before physical state exists, and rejects address reuse.
   c10::weak_intrusive_ptr<c10::StorageImpl> owner{c10::intrusive_ptr<c10::StorageImpl>()};
   std::optional<parameter_layout::Boundary> packing;
-  std::weak_ptr<const parameter_layout::AllocationIdentity> packing_allocation;
+  std::weak_ptr<const allocation_version::Identity> packing_allocation;
   std::vector<std::unique_ptr<Param>> states;  // stable addresses while calls hold their parameter/moments
   Param* active = nullptr;  // the last successful update owns the current F/D/G
 };
@@ -5352,12 +5369,7 @@ void request_layout(const at::Tensor& weight, const parameter_layout::Request& r
   auto* allocation = xdna_allocation_of(weight.storage().unsafeGetStorageImpl());
   if (allocation && parameter_view_matches(weight, request.value.view)) {
     const auto epoch = allocation->write_epoch.load(std::memory_order_acquire);
-    std::shared_ptr<const parameter_layout::AllocationIdentity> identity;
-    {
-      std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
-      if (!allocation->packing_identity) allocation->packing_identity = std::make_shared<const parameter_layout::AllocationIdentity>();
-      identity = allocation->packing_identity;
-    }
+    const auto identity = allocation_identity(*allocation, true);
     auto& parameter = parameter_states(weight);
     if (allocation->write_epoch.load(std::memory_order_acquire) == epoch) {
       if (parameter.packing_allocation.lock() != identity) parameter.packing.reset();
@@ -5374,17 +5386,18 @@ std::optional<parameter_layout::Demand> boundary_layout(const at::Tensor& parame
   const auto found = params().find(storage);
   if (!allocation || found == params().end() || found->second.owner.expired()) return std::nullopt;
   const auto epoch = allocation->write_epoch.load(std::memory_order_acquire);
-  std::shared_ptr<const parameter_layout::AllocationIdentity> identity;
-  {
-    std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
-    identity = allocation->packing_identity;
-  }
+  const auto identity = allocation_identity(*allocation, false);
   if (!identity || found->second.packing_allocation.lock() != identity) return std::nullopt;
   const auto* demand = parameter_layout::boundary_demand(found->second.packing, epoch, view);
   if (!demand) return std::nullopt;
   const auto result = *demand;
   if (allocation->write_epoch.load(std::memory_order_acquire) != epoch) return std::nullopt;
   return result;
+}
+
+bool packed_current(const Param& state, const at::Tensor& parameter) {
+  return state.f_epoch && allocation_matches(state.pmv[0], *allocation_from_tensor(parameter)) &&
+         state.pmv[0]->epoch == state.f_epoch;
 }
 
 // The parameter's stream words once it and the program exist, else null
@@ -5446,7 +5459,7 @@ std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, in
   auto* qp = adam_engine::find_param(weight);
   if (!qp) return nullptr;
   auto& q = *qp;
-  if (!q.f_epoch || write_epoch_of(weight) != q.f_epoch || !npu_adam_layout(q, dx, slot, s2)) return nullptr;
+  if (!adam_engine::packed_current(q, weight) || !npu_adam_layout(q, dx, slot, s2)) return nullptr;
   const auto& buf = dx ? q.d : q.f;
   const int64_t nb = dx ? q.cin / 128 : q.cout / 128, parts = dx && s2 ? 4 : 1;
   const size_t block = static_cast<size_t>(dx ? q.d_obs : q.f_obs) * adam_engine::kObj;
@@ -5470,7 +5483,7 @@ std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, in
 bool npu_adam_current(const at::Tensor& weight, bool dx, int64_t slot, int64_t s2 = 0, size_t bytes = 0) {
   if (!adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return false;
   auto* q = adam_engine::find_param(weight);
-  return q && q->f_epoch && write_epoch_of(weight) == q->f_epoch && npu_adam_layout(*q, dx, slot, s2) &&
+  return q && adam_engine::packed_current(*q, weight) && npu_adam_layout(*q, dx, slot, s2) &&
          bytes <= static_cast<size_t>(dx ? q->d_obs : q->f_obs) * adam_engine::kObj;
 }
 
@@ -5545,7 +5558,7 @@ void step_prepare(Param& q, const at::Tensor& param, const at::Tensor& grad, con
   std::array<uint16_t*, 3> hp{};
   for (size_t i = 0; i < 3; ++i) {
     auto* a = allocation_from_tensor(*pmv[i]);
-    if (q.pmv_alloc[i] == a && q.pmv_epoch[i] && write_epoch_of(*pmv[i]) == q.pmv_epoch[i])
+    if (allocation_matches(q.pmv[i], *a))
       release_pending_host_write(a);
     else
       hp[i] = host(*pmv[i]);
@@ -5598,10 +5611,9 @@ void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const a
       for_each_value(cin, cout, [&](int64_t base, int64_t j, int64_t w) { dst[w] = st[base + (2 + int64_t(i)) * kChunk + j]; });
       g_npu_adam_host_fills.fetch_add(1, std::memory_order_relaxed);
     }, deferred_jobs::Known{}));
-    q.pmv_alloc[i] = allocation_from_tensor(*pmv[i]);
-    q.pmv_epoch[i] = write_epoch_of(*pmv[i]);
+    q.pmv[i] = allocation_stamp(*allocation_from_tensor(*pmv[i]));
   }
-  q.f_epoch = q.pmv_epoch[0];
+  q.f_epoch = q.pmv[0]->epoch;
   activate_param(param, q);
   g_npu_adam_params.fetch_add(1, std::memory_order_relaxed);
 }
@@ -5717,7 +5729,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
         auto* q = npu[i].first;
         const auto* read = invocation ? optimizer_execution::gradient_request(invocation->gradients, i) : nullptr;
         TORCH_CHECK(!invocation || read, "optimizer parameter is missing its gradient read");
-        if (q && q->g_job && allocation_from_tensor(gs[i]) == q->g_grad && write_epoch_of(gs[i]) == q->g_epoch &&
+        if (q && q->g_job && allocation_matches(q->gradient, *allocation_from_tensor(gs[i])) &&
             (!invocation || optimizer_execution::permits_state_gradient(read->source, q->g_job->inputs, q->g_job->id))) {
           // The engine consumes the dW (as its first reader would: the async
           // dW epoch ends).
@@ -9917,8 +9929,7 @@ convolution_backward_overrideable_xdna(
       q->g_rt = rt;
       q->g_plan = *w3_dw_plan;
       q->g_dw = w3_dw_job;
-      q->g_grad = allocation_from_tensor(gw);
-      q->g_epoch = write_epoch_of(gw);
+      q->gradient = allocation_stamp(*allocation_from_tensor(gw));
       // Not on the async launcher: the step plan runs it in the weight-update
       // submission (with every other weight's dW and the optimizer step).
       // TODO: start that submission's dW part asynchronously after the last

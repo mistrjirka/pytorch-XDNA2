@@ -1667,6 +1667,33 @@ Direct/per-op readers and opaque prerequisite execution still need the common
 C1/B4 path. State-output jobs retain actual gradient allocation/epoch dependencies.
 Full saved-value mutation/version authority and active program selection remain open.
 
+### Allocation versions for persistent values
+
+An epoch belongs to one actual allocation, not its storage address. The old
+packed-current check accepted a new allocation with the same epoch and reused
+old F/D. A compiled exact-helper counterexample confirms that contract failure.
+Raw allocation-pointer plus epoch can also collide after address reuse.
+
+`allocation_version::Stamp` holds a weak identity and epoch. Unknown, expired,
+foreign-generation and changed-epoch stamps reject. Known epoch zero remains
+valid. Capture creates the existing lazy identity token, not another identity
+system. Matching reads metadata only and rechecks the epoch. No stamp retains a
+tensor, allocation or BO. The identity moves with the allocation during deferred
+result adoption.
+
+Packed F/D share one `packed_current` guard. P/M/V mirrors and the source G
+value use the same stamp protocol. Capture follows logical pending-write
+publication, so the stamp names the value promised by its real producer.
+Mismatch means pack/read the current tensor rather than consume stale S or
+assume missing work. Packed-layout invalidation remains a separate `f_epoch=0`
+condition. Gradient producer/base-job checks and declared read/view/eligibility
+constraints remain separate safeguards.
+
+Actual helper/cache sanitizer tests reproduce equal-epoch replacement, same
+address with another generation, changed epochs, expired/unknown identities,
+zero epochs and layout staleness. This fixes allocation-generation validity,
+not complete alias/version scheduling, device snapshots or NPU residency.
+
 ### Packing demands across host flushes
 
 The existing weak parameter entry can now hold metadata before any optimizer
@@ -1696,9 +1723,10 @@ changed/missing allocations, ownership generations, epoch zero and view changes.
 
 Only one current boundary view is retained. Simultaneous view/format demands
 still need planned output variants or layout movers, not indefinite metadata
-retention. Pointer/epoch checks elsewhere in the old state/packed-value caches
-still need full allocation-version authority. This boundary descriptor is not
-completion of that migration or active whole-step program selection.
+retention. The same lazy
+identity now validates persistent optimizer and packed values through allocation
+stamps. Complete alias/version scheduling and active whole-step program
+selection remain unfinished.
 
 ### Consumer demands at optimizer initialization
 

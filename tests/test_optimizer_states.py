@@ -20,8 +20,11 @@ class OptimizerStatesTest(unittest.TestCase):
         state = native[start:native.index("// Consumers declare packing", start)]
         start = native.index("void apply_layout_demand(")
         packing = native[start:native.index("// The parameter's stream words", start)]
+        start = native.index("std::shared_ptr<const allocation_version::Identity> allocation_identity(")
+        versions = native[start:native.index("// Prerequisite inspection", start)]
         source = r'''
 #include "parameter_layout.h"
+#include "allocation_version.h"
 #include <atomic>
 #include <cassert>
 #include <memory>
@@ -43,7 +46,7 @@ const char* toString(int){return "BFloat16";}
 constexpr int kXdnaType=1;
 struct XdnaAllocation {
   std::atomic<uint64_t> write_epoch{0};std::mutex virtual_mutex;
-  std::shared_ptr<const parameter_layout::AllocationIdentity> packing_identity;
+  std::shared_ptr<const allocation_version::Identity> identity;
 };
 std::unordered_map<c10::StorageImpl*,XdnaAllocation*> allocations;
 XdnaAllocation* xdna_allocation_of(c10::StorageImpl* storage){auto it=allocations.find(storage);return it==allocations.end()?nullptr:it->second;}
@@ -73,6 +76,10 @@ struct Tensor {
   int64_t size(size_t d) const{return dimensions[d];}
 };
 }
+XdnaAllocation* allocation_from_tensor(const at::Tensor& tensor){
+  auto* a=xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
+  if(!a)throw std::runtime_error("missing fake allocation");return a;
+}
 using namespace adam_layout;
 struct Conv3x3wPacked {int tag=0;};
 struct Param {
@@ -82,6 +89,7 @@ struct Param {
   uint64_t f_epoch=0;
   std::shared_ptr<Conv3x3wPacked> s;
   std::string key;
+  std::array<std::optional<allocation_version::Stamp>,3> pmv;
 };
 std::atomic<uint64_t> g_planned_optimizer_state_requests{0};
 std::vector<std::weak_ptr<Conv3x3wPacked>> allocated;
@@ -91,7 +99,7 @@ std::array<int64_t,4> stride2_tap_counts(){return {1,2,2,4};}
 void apply_layout(Param& q,const StateLayout& layout){
   if(fail_layout)throw std::runtime_error("layout failed");q.key=layout.key;
 }
-''' + cache + state + packing + r'''
+''' + versions + cache + state + packing + r'''
 int main(){
   at::Tensor p,ma,va,mb,vb;
   const auto initial=initial_state_layout(128,128,stride2_tap_counts());
@@ -191,7 +199,7 @@ int main(){
   request_layout(boundary_p,parameter_layout::dense_dx(flow,{0,1},false));
   demand=boundary_layout(boundary_p,other_scope);assert(demand && !demand->forward && demand->dx->slot==9);
   // Even reuse of the allocation object's address gets a different generation.
-  next_memory.packing_identity.reset();assert(!boundary_layout(boundary_p,other_scope));
+  next_memory.identity.reset();assert(!boundary_layout(boundary_p,other_scope));
   request_layout(boundary_p,forward);assert(boundary_layout(boundary_p,other_scope)->forward->stride2==3);
   const auto key=boundary_p.value.identity;std::weak_ptr<c10::StorageImpl> old_owner=boundary_p.value.owner;
   boundary_p.value.owner.reset();assert(old_owner.expired());
@@ -201,6 +209,25 @@ int main(){
   assert(!parameter_states(reused).packing && !find_param(reused));
   request_layout(reused,forward);assert(boundary_layout(reused,other_scope));
   allocations.erase(key);assert(!boundary_layout(reused,other_scope));
+  // The old packed-current guard accepted replacement bytes with an equal epoch.
+  XdnaAllocation original,replacement_allocation;original.write_epoch=7;replacement_allocation.write_epoch=7;
+  allocations[p.value.identity]=&original;d.pmv[0]=allocation_stamp(original);d.f_epoch=7;
+  assert(packed_current(d,p));allocations[p.value.identity]=&replacement_allocation;
+  assert(!packed_current(d,p));
+  // Pointer reuse alone cannot make P/M/V or G versions equal either.
+  d.pmv[0]=allocation_stamp(replacement_allocation);assert(packed_current(d,p));
+  auto gradient=d.pmv[0];replacement_allocation.identity.reset();
+  assert(!packed_current(d,p) && !allocation_matches(gradient,replacement_allocation));
+  const auto current_stamp=allocation_stamp(replacement_allocation);
+  assert(!allocation_matches(gradient,replacement_allocation));
+  d.pmv[0]=current_stamp;assert(packed_current(d,p));d.f_epoch=0;assert(!packed_current(d,p));
+  d.f_epoch=7;++replacement_allocation.write_epoch;assert(!packed_current(d,p));
+  // Epoch zero is a valid known version, but unknown/expired stamps never match.
+  replacement_allocation.write_epoch=0;std::optional<allocation_version::Stamp> zero=allocation_stamp(replacement_allocation);
+  assert(allocation_matches(zero,replacement_allocation));
+  assert(!allocation_matches(std::nullopt,replacement_allocation));
+  replacement_allocation.identity.reset();assert(zero->identity.expired() && !allocation_matches(zero,replacement_allocation));
+  bool invalid=false;try{allocation_version::Stamp bad({},0);}catch(const std::invalid_argument&){invalid=true;}assert(invalid);
   params().clear();
   for(const auto& buffer:allocated)assert(buffer.expired());
 }

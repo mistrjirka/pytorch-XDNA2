@@ -30,7 +30,6 @@ struct Demand {
 inline bool same_boundary_view(const step_graph::Tensor& a, const step_graph::Tensor& b) {
   return std::tie(a.sizes, a.strides, a.offset, a.dtype, a.xdna) == std::tie(b.sizes, b.strides, b.offset, b.dtype, b.xdna);
 }
-struct AllocationIdentity {};
 struct Boundary {
   uint64_t epoch;
   step_graph::Tensor view;
