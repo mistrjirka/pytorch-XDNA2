@@ -2,11 +2,13 @@
 
 #include "program_partition.h"
 #include <array>
+#include <bitset>
 #include <codecvt>
 #include <locale>
 #include <map>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 
 namespace program_stream {
 
@@ -15,6 +17,16 @@ namespace program_stream {
 inline constexpr std::array<const char*, 13> kWindowFields = {
     "merge", "split", "fold", "unfold", "coef", "phase", "pool", "add", "mat", "maxp", "prologue", "stats", "epilogue"};
 using WindowSelectors = std::array<int64_t, kWindowFields.size()>;
+using WindowFeatures = std::bitset<kWindowFields.size()>;
+inline WindowFeatures window_features(const WindowSelectors& selectors) {
+  WindowFeatures features;
+  for (size_t i = 0; i < selectors.size(); ++i) {
+    if (selectors[i] < 0) throw std::invalid_argument("invalid window stream selector");
+    features.set(i, selectors[i] != 0);
+  }
+  return features;
+}
+
 inline constexpr size_t selector_index(std::string_view field) {
   for (size_t i = 0; i < kWindowFields.size(); ++i)
     if (field == kWindowFields[i]) return i;
@@ -157,7 +169,10 @@ struct Catalogue {
     return "{\"engines\":[" + engines + "],\"profile\":" + quote_json(profile) + ",\"schema\":1,\"target\":" + quote_json(target) + "}";
   }
 
-  Selection select(const std::string& family, const std::optional<WindowSelectors>& selectors) const {
+private:
+  template <class Fields>
+  Selection select_fields(const std::string& family, const std::optional<Fields>& selectors) const {
+    static_assert(std::is_same_v<Fields, WindowSelectors> || std::is_same_v<Fields, WindowFeatures>);
     auto found = engine_of.find(family);
     if (found == engine_of.end()) throw std::invalid_argument("unknown program stream family: " + family);
     Selection result{found->second, {}, {}, {target + "/" + profile, {}}};
@@ -167,11 +182,11 @@ struct Catalogue {
       return result;
     }
     if (!selectors) throw std::invalid_argument("window stream needs every selector");
-    if (std::any_of(selectors->begin(), selectors->end(), [](int64_t v) { return v < 0; }))
-      throw std::invalid_argument("invalid window stream selector");
-    auto value = [&](const std::string& field) {
-      return (*selectors)[selector_index(field)];
-    };
+    const WindowFeatures features = [&] {
+      if constexpr (std::is_same_v<Fields, WindowSelectors>) return window_features(*selectors);
+      else return *selectors;
+    }();
+    auto value = [&](const std::string& field) { return features.test(selector_index(field)); };
     for (const auto& mode : modes) {
       if (!mode.any.empty() && !std::any_of(mode.any.begin(), mode.any.end(),
                                            [&](const auto& field) { return value(field) != 0; })) continue;
@@ -188,6 +203,13 @@ struct Catalogue {
       result.needs.capabilities.insert("window/fragment/" + fragment);
     }
     return result;
+  }
+public:
+  Selection select_features(const std::string& family, const std::optional<WindowFeatures>& features) const {
+    return select_fields(family, features);
+  }
+  Selection select(const std::string& family, const std::optional<WindowSelectors>& selectors) const {
+    return select_fields(family, selectors);
   }
   Selection select(const Stream& stream) const { return select(stream.family, stream.selectors); }
 

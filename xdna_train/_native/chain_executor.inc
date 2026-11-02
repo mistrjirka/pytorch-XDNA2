@@ -3053,6 +3053,7 @@ struct Handler {
   bool (Exec::*bind)(size_t);
   void (Exec::*declare_geometry_streams)(size_t) = nullptr;
   WindowStream (Exec::*describe_window)(size_t, int64_t, int64_t) = nullptr;
+  program_stream::WindowFeatures (Exec::*describe_window_features)(size_t) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -3115,6 +3116,11 @@ struct Exec : ExecBase {
     int t, dy, dx;
   };
 
+  struct WindowMode {
+    program_stream::WindowFeatures features;
+    program_partition::Requirement needs;
+  };
+  std::vector<std::optional<WindowMode>> window_modes = per_stage<std::optional<WindowMode>>();
   std::vector<window_inputs::Inputs> inputs = per_stage<window_inputs::Inputs>();
   std::vector<bool> internal_inputs_declared = per_stage<bool>(false);
   std::vector<std::optional<window_inputs::Source>> prerequisite_input = per_stage<std::optional<window_inputs::Source>>();
@@ -4304,6 +4310,27 @@ struct Exec : ExecBase {
       stream.push_back(geometry_streams[k].at(1));
     }
   }
+  program_stream::WindowFeatures describe_window_features(size_t k) {
+    program_stream::WindowFeatures features;
+    features.set(program_stream::selector_index("prologue"), backward_inputs::requires_window_prologue(S[k].input_plan));
+    features.set(program_stream::selector_index("epilogue"), stage_handlers[k]->epilogue);
+    return features;
+  }
+  void declare_window_modes() {
+    for (size_t k = 0; k < n_st; ++k) {
+      window_modes[k].reset();
+      if (!stage_handlers[k]->describe_window) continue;
+      const auto describe = stage_handlers[k]->describe_window_features;
+      TORCH_CHECK(describe, "backward window has no declared program features");
+      auto features = (this->*describe)(k);
+      auto selected = program_stream::catalogue().select_features("conv3x3w", features);
+      window_modes[k] = WindowMode{features, std::move(selected.needs)};
+    }
+  }
+  void validate_window_mode(size_t k, const WindowStream& stream) const {
+    TORCH_CHECK(program_stream::window_features(stream.selectors()) == window_modes.at(k).value().features,
+                "backward window features changed after declaration");
+  }
   WindowStream describe_window(size_t k, int64_t mask_stride, int64_t dot_stride) {
     const int64_t c = cw[k];
     auto s = g.conv(c);
@@ -4323,6 +4350,7 @@ struct Exec : ExecBase {
       s.classes = {0, n, n, n, n};
       s.prologue = 30;
       s.kernel = 4;
+      validate_window_mode(k, s);
       return s;
     }
     const auto input_layout = window_inputs::layout(inputs[k]);
@@ -4334,9 +4362,11 @@ struct Exec : ExecBase {
         s.classes = {input_layout.dense_chunks, input_layout.identity_chunks, 0, 0, 0};
     }
     s.prologue = input_layout.prologue_mask;
+    validate_window_mode(k, s);
     return s;
   }
   void declare_internal_window_streams() {
+    declare_window_modes();
     for (size_t k = 0; k < n_st; ++k) {
       const auto describe = stage_handlers[k]->describe_window;
       if (describe && internal_inputs_declared[k] && !stage_handlers[k]->epilogue)
@@ -4580,13 +4610,13 @@ struct Exec : ExecBase {
 const std::map<std::string, Handler>& handlers() {
   static const std::map<std::string, Handler> registered{
     {"window.epilogue", {"epi", true, &Exec::declare_window_output, &Exec::prepare_epi_mask, &Exec::prepare_epi_rows,
-                         &Exec::lower_window, &Exec::host_window, &Exec::bind_stage, nullptr, &Exec::describe_window}},
+                         &Exec::lower_window, &Exec::host_window, &Exec::bind_stage, nullptr, &Exec::describe_window, &Exec::describe_window_features}},
     {"window.backward_coef", {"bnb", false, &Exec::declare_sum_output, &Exec::no_stage_data, &Exec::no_stage_data,
                               &Exec::lower_bn, &Exec::host_bn, &Exec::bind_bn, &Exec::declare_bn_geometry_streams}},
     {"window.gradient_sum", {"sum", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                             &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_window}},
+                             &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_window, &Exec::describe_window_features}},
     {"window.dx", {"dx", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                   &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_window}},
+                   &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_window, &Exec::describe_window_features}},
     {"window.upsample", {"up", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
                          &Exec::lower_upsample, &Exec::host_up, &Exec::no_stage_data, &Exec::declare_upsample_geometry_streams}},
   };

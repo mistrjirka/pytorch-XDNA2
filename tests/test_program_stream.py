@@ -42,6 +42,9 @@ SETUP
       set(field, 16);
       const auto selected = c.select(stream);
       const auto declared = c.select(stream.family, stream.selectors);
+      const auto features = window_features(*stream.selectors);
+      const auto unbound = c.select_features(stream.family, features);
+      assert(unbound.needs.profile == selected.needs.profile && unbound.needs.capabilities == selected.needs.capabilities);
       assert(declared.needs.profile == selected.needs.profile && declared.needs.capabilities == selected.needs.capabilities);
       assert(selected.window_engine == mode.engine && selected.fragments.empty());
       assert(selected.needs.capabilities == std::set<std::string>{"window/engine/" + mode.engine});
@@ -53,6 +56,11 @@ SETUP
   assert((selected.fragments == std::vector<std::string>{"prologue", "stats", "epilogue"}));
   assert(selected.needs.capabilities.size() == 4);
   assert(selected.needs.profile == c.target + "/" + c.profile);
+  for(int64_t width : {64,128,256,512}) {
+    set("epilogue",width);
+    const auto unbound=c.select_features(stream.family,window_features(*stream.selectors));
+    assert(unbound.needs.capabilities==selected.needs.capabilities);
+  }
   bool invalid = false;
   set("split", 16);
   try { c.select(stream); } catch (const std::invalid_argument&) { invalid = true; }
@@ -74,6 +82,11 @@ SETUP
     assert(invalid);
   }
   assert(c.select("adam", std::nullopt).needs.capabilities == std::set<std::string>{"state"});
+  assert(c.select_features("adam",std::nullopt).needs.capabilities==std::set<std::string>{"state"});
+  for(const auto& bad : std::vector<std::pair<std::string,std::optional<WindowFeatures>>>{
+      {"missing",std::nullopt},{"conv3x3w",std::nullopt},{"adam",WindowFeatures{}}}) {
+    invalid=false;try{c.select_features(bad.first,bad.second);}catch(const std::invalid_argument&){invalid=true;}assert(invalid);
+  }
   for (const auto& bad : std::vector<std::pair<std::string,std::optional<WindowSelectors>>>{
       {"missing",std::nullopt},{"conv3x3w",std::nullopt},{"adam",WindowSelectors{}}}) {
     invalid=false;try{c.select(bad.first,bad.second);}catch(const std::invalid_argument&){invalid=true;}assert(invalid);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gradient_sources.h"
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -98,6 +99,14 @@ struct Plan {
     return found;
   }
 };
+inline bool requires_window_prologue(const Plan& plan) {
+  if (plan.transposed()) return true;  // The split's unwritten pads need masking.
+  const auto* window = std::get_if<Window>(&plan.recipe);
+  if (!window || window->empty()) throw std::invalid_argument("normal backward window needs selected inputs");
+  return std::any_of(window->begin(), window->end(), [](const Input& input) {
+    return std::visit([](const auto& value) { return value.prologue; }, input);
+  });
+}
 }  // namespace backward_inputs
 
 // Deferred host readers need either the original op or only its dW work.

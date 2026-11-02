@@ -2033,6 +2033,27 @@ without claiming that they exercise this specific path.
 This remains format scaffolding until publication/lifetime authority guarantees
 future physical layouts. It does not remove host packs or activate selection.
 
+### Backward program features before mask layouts
+
+The catalogue accepts a complete bitset of selector presence separately from
+an executable stream's numeric selectors. Both forms use one selection core.
+Presence can declare an epilogue without inventing its mask width. Numeric
+selectors still reject negative values, and non-window families reject either
+form of window metadata.
+
+Registered backward window handlers derive prologue presence from the retained
+input instructions and epilogue presence from their existing contract. They
+retain kernel requirements before external tensor rows or mask widths exist.
+The normal descriptor still requires real widths and validates its final
+features against that declaration before loading. Transposed split inputs keep
+their existing padding prologue. Empty/missing normal recipes reject, rather
+than imply that no work is required.
+
+The pure actual-method fixture uses the compiler catalogue and checks unknown
+inputs, missing mask widths, several real widths, transposed inputs and changed
+features. These are normal-window requirements only. Prerequisite, coefficient,
+upsample, dW and optimizer schedules still need complete whole-step integration.
+
 ### Normal-stage program modes before row layouts
 
 Registered normal forward constructors declare selectors independently of

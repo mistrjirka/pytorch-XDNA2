@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 import unittest
 
+from cpp_program_catalogue import catalogue_setup
+from xdna_train._designs.program_catalogue import catalogue
+
 
 class BackwardWindowStreamsTest(unittest.TestCase):
     def test_actual_constructor_and_metadata_admission_without_buffers(self):
@@ -20,7 +23,7 @@ class BackwardWindowStreamsTest(unittest.TestCase):
         descriptor = section("struct WindowStream {", "\nvoid add_stream(")
         widths = section("  static bool narrow(", "  // Groups of a conv stream")
         geometry = section("  WindowStream conv(", "  // The sum stage of two")
-        methods = section("  WindowStream describe_window(", "  void lower_window(")
+        methods = section("  program_stream::WindowFeatures describe_window_features(", "  void lower_window(")
         handoffs = section("  const row_declarations::Declaration* declared_rows(", "  void declare_values(")
         handoffs = handoffs.replace(" override {", " {")
         source = r'''
@@ -43,13 +46,16 @@ struct Entry {std::string key,arguments;WindowStream descriptor;};
 using StreamList=std::vector<Entry>;
 void add_stream(std::vector<Entry>& entries,const WindowStream& s){entries.push_back({s.key(),s.args(),s});}
 struct Exec;
-struct Handler {bool epilogue=false;WindowStream(Exec::*describe_window)(size_t,int64_t,int64_t)=nullptr;};
+struct Handler {bool epilogue=false;WindowStream(Exec::*describe_window)(size_t,int64_t,int64_t)=nullptr;
+  program_stream::WindowFeatures(Exec::*describe_window_features)(size_t)=nullptr;};
 struct Exec {
   size_t n_st=1;Grid g;
   std::vector<BackwardStage> S{1};
   std::vector<int64_t> cw{128},cdy{256};
   std::vector<const Handler*> stage_handlers{1};
   std::vector<bool> internal_inputs_declared{true};
+  struct WindowMode {program_stream::WindowFeatures features;program_partition::Requirement needs;};
+  std::vector<std::optional<WindowMode>> window_modes{1};
   std::vector<window_inputs::Inputs> inputs{1};
   std::vector<std::vector<Entry>> geometry_streams{1};
   struct EpilogueWindow {row_declarations::EpilogueLayout layout;Entry descriptor;};
@@ -58,10 +64,17 @@ struct Exec {
 ''' + methods + handoffs + r'''
 };
 int main(){
-  Handler window{false,&Exec::describe_window},epilogue{true,&Exec::describe_window},other;
+  auto& catalogue=program_stream::catalogue();
+SETUP
+  catalogue.validate();
+  Handler window{false,&Exec::describe_window,&Exec::describe_window_features},
+    epilogue{true,&Exec::describe_window,&Exec::describe_window_features},other;
   using namespace window_inputs;
   for(int64_t width:{64,128,256})for(bool dense_prologue:{false,true})for(bool identity:{false,true}){
     Exec e;e.stage_handlers[0]=&window;e.cw[0]=width;
+    e.S[0].input_plan.recipe=backward_inputs::Window{backward_inputs::Dense{0,dense_prologue,gradient_source::dx_operands(17)}};
+    if(identity)std::get<backward_inputs::Window>(e.S[0].input_plan.recipe).push_back(
+      backward_inputs::Identity{backward_inputs::StageRows{1,0},true,0});
     e.inputs[0]={{StageRows{0,0,false},2,128,Weights::Dense,dense_prologue}};
     if(identity)e.inputs[0].push_back({StageRows{1,0,true},2,128,Weights::Identity,true});
     e.declare_internal_window_streams();assert(e.geometry_streams[0].size()==1);
@@ -74,7 +87,8 @@ int main(){
     else assert(s.in_cin==128 && s.srcs.empty() && s.classes.empty());
     // Unknown tensor layout must stay late even though the constructor is shared.
     e.geometry_streams[0].clear();e.internal_inputs_declared[0]=false;
-    e.declare_internal_window_streams();assert(e.geometry_streams[0].empty());
+    e.declare_internal_window_streams();assert(e.geometry_streams[0].empty() && e.window_modes[0]);
+    assert(e.window_modes[0]->needs.capabilities.count("window/engine/conv"));
     e.internal_inputs_declared[0]=true;e.stage_handlers[0]=&epilogue;
     e.declare_internal_window_streams();assert(e.geometry_streams[0].empty());
     const auto masked=e.describe_window(0,256,128);assert(masked.epilogue==256 && masked.epi_dot==128);
@@ -87,9 +101,33 @@ int main(){
   const auto& split=transposed.geometry_streams[0].at(0).descriptor;
   assert(split.chunks==8 && split.in_cin==512 && split.prologue==30 && split.kernel==4);
   assert(split.classes==std::vector<int64_t>({0,2,2,2,2}));
+  // Features exist with neither input rows nor a mask stride. The actual
+  // descriptor must still await a real width and agree with that declaration.
+  Exec unknown;unknown.stage_handlers[0]=&epilogue;unknown.internal_inputs_declared[0]=false;
+  unknown.S[0].input_plan.recipe=backward_inputs::Window{
+    backward_inputs::Identity{backward_inputs::Tensor{0},true,0}};
+  unknown.S[0].input_plan.tensors={{0,0}};
+  unknown.declare_internal_window_streams();assert(unknown.geometry_streams[0].empty() && unknown.inputs[0].empty());
+  assert(unknown.window_modes[0] && unknown.window_modes[0]->needs.capabilities==std::set<std::string>({
+    "window/engine/conv","window/fragment/prologue","window/fragment/epilogue"}));
+  bool no_width=false;try{unknown.describe_window(0,0,0);}catch(const std::runtime_error&){no_width=true;}assert(no_width);
+  unknown.inputs[0]={{TensorRows{0},2,512,Weights::Identity,true}};
+  for(int64_t mask_width:{128,256,512}) {
+    auto descriptor=unknown.describe_window(0,mask_width,0);assert(descriptor.epilogue==mask_width);
+    const auto actual=program_stream::catalogue().select("conv3x3w",descriptor.selectors());
+    assert(actual.needs.capabilities==unknown.window_modes[0]->needs.capabilities);
+  }
+  unknown.inputs[0][0].prologue=false;
+  bool mismatch=false;try{unknown.describe_window(0,128,0);}catch(const std::runtime_error&){mismatch=true;}assert(mismatch);
+  unknown.S[0].input_plan.recipe=backward_inputs::Window{};
+  bool missing=false;try{unknown.declare_window_modes();}catch(const std::invalid_argument&){missing=true;}assert(missing);
+  Handler incomplete{true,&Exec::describe_window};unknown.stage_handlers[0]=&incomplete;
+  bool missing_handler=false;try{unknown.declare_window_modes();}catch(const std::runtime_error&){missing_handler=true;}assert(missing_handler);
   // The actual handoff consumes only declared views/writers, with no tensors or BOs.
   Exec e;e.stage_handlers[0]=&epilogue;
   e.inputs[0]={{StageRows{0,0,true},2,128,Weights::Identity,false}};
+  e.S[0].input_plan.recipe=backward_inputs::Window{backward_inputs::Identity{backward_inputs::StageRows{0,0},false,0}};
+  e.declare_window_modes();
   e.S[0].mask=backward_mask::Plan{{1,1},backward_mask::Linear{}};
   step_graph::Tensor view;view.sid=7;view.dtype="BFloat16";view.xdna=true;
   view.sizes={1,128,16,16};view.strides={32768,256,16,1};
@@ -106,7 +144,7 @@ int main(){
   flow.reads[1][0].producer.reset();e.provenance=std::make_shared<const step_graph::Dataflow>(flow);
   e.epilogue_windows[0].reset();e.plan_row_handoffs(table);assert(!e.epilogue_windows[0]);
 }
-'''
+'''.replace('SETUP', catalogue_setup(catalogue(), 'catalogue'))
         with tempfile.TemporaryDirectory() as folder:
             cpp, binary = Path(folder) / "windows.cpp", Path(folder) / "windows"
             cpp.write_text(source)
