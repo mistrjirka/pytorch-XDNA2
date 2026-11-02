@@ -1932,6 +1932,32 @@ exact saved gradient across two optimizer updates in graph-off and graph-on
 execution. Its second update supplies a different explicit gradient without
 another backward. Existing steady-training direct-G counts remain strict.
 
+### Forward handler relations and effects
+
+Coefficient handlers declare their logical producer/consumer links in metadata.
+Consumers expose a coefficient-destination contract. Compatible affine handlers
+expose the slope that the coefficient object can fold. Traversal, source slot,
+statistics demand and single-consumer rejection preserve the existing rules.
+They no longer depend on a forward execution-role enum or a handler-name test.
+Missing source links reject before effects.
+
+Sum handlers also own their existing wide plain boundary-input conversion.
+Coefficient handlers own publication of saved mean/inverse-standard-deviation
+copies. The common source/results controllers invoke these capabilities at the
+same old preparation/publication points. No new host pass or earlier pending
+input execution is introduced. The source type is shared with handlers but its
+buffers/keepers remain owned by the existing execution state.
+
+The duplicate forward `ChainStage::Kind` enum is removed. This does not remove
+the planner's `Kind`, retained shape/source-form flags, backward input-padding
+adapters or the two family-specific states. Those remain B2/B3 work. Complete
+source layouts, active whole-step selection and general C1/D/E remain open.
+
+The actual relation-method test uses stages without role tags. It guards direct
+and compatible-affine consumers, both input slots, slopes, missing capabilities,
+invalid source links and the existing multiple-consumer rejection. Full training
+checks guard unchanged boundary conversions and saved-stat publication order.
+
 ### Consumer-owned coefficient placement
 
 Before effects, each coefficient consumer declares object stride and an ordered
@@ -1950,10 +1976,11 @@ coefficient stage, behind its normal producer barrier.
 
 Pure layout tests apply placements to poisoned object tables, checking every
 coefficient slot, untouched weight/other-input slots, output replicas and exactly
-one saved-stat copy per source block. Logical coefficient-consumer linking still
-uses compatibility roles and the existing single-consumer restriction. This is
-not multi-consumer support, complete generic source lowering or active program
-selection. Those B2/B3/B5 and remaining residency tasks stay open.
+one saved-stat copy per source block. Logical coefficient relations now use
+registered consumer/activation capabilities. The existing single-consumer
+restriction remains. This is not multi-consumer support, complete generic source
+lowering or active program selection. Those B2/B3/B5 and remaining residency
+tasks stay open.
 
 ### Handler-owned forward geometry
 
@@ -1965,13 +1992,13 @@ recipe and stride/transposed modes. Max handlers declare their kernel/stride and
 split-versus-pool shape choice. View/sum/coefficient handlers reuse their input
 shape and channel count.
 
-This removes `Kind` dispatch from shape/mode/channel declaration, not the whole
-forward model. The current window-family grid anchor remains unchanged. Logical
-coefficient-consumer linking and destinations still use compatibility roles.
-Other engine families must supply their own geometry contract, not inherit an
-assumed convolution grid. All actual transforms, allocations, packs, flushes and
-stream order remain at their previous execution points. Generic family state,
-complete metadata-only lowering and active whole-step selection remain open.
+This removes `Kind` dispatch from forward geometry. The current window-family
+grid anchor remains unchanged. Coefficient relations and destinations use
+registered consumer contracts. Other engine families must supply their own
+geometry contract, not inherit an assumed convolution grid. All actual
+transforms, allocations, packs, flushes and stream order remain at their previous
+execution points. Generic family state, complete metadata-only lowering and
+active whole-step selection remain open.
 
 ### Single-op optimizer plans
 

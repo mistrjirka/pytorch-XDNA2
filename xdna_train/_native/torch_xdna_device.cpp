@@ -10665,7 +10665,6 @@ void execute_node(DeferredNode& n) {
 // input; an input with no link comes from outside the chain.
 namespace forward_exec { struct Handler; }
 struct ChainStage {
-  enum Kind { Conv, Bn, Act, Add, Pool } kind;
   const forward_exec::Handler* handler = nullptr;
   size_t node = 0;          // index into the flush's order
   int src = -1, src2 = -1;  // stages feeding it (-1: a tensor from outside)

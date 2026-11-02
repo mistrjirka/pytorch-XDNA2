@@ -1101,6 +1101,7 @@ bool run_prepared(std::unique_ptr<ExecBase>& prepared) {
 
 namespace forward_exec {
 struct Exec;
+struct Source;
 struct Handler {
   const char* kind;
   void (Exec::*declare_geometry)(size_t);
@@ -1117,11 +1118,25 @@ struct Handler {
   std::optional<size_t> same_view_argument = std::nullopt;
   void (Exec::*declare_packing)(size_t) = nullptr;
   coefficient_layout::Plan (Exec::*coefficient_destination)(size_t, int64_t, int64_t, int64_t) = nullptr;
+  bool (Exec::*declare_relations)(size_t) = nullptr;
+  float (Exec::*coefficient_activation)(size_t) = nullptr;
+  void (Exec::*publish_statistics)(size_t, size_t, XdnaChannelStats&) = nullptr;
+  void (Exec::*prepare_boundary)(size_t, const at::Tensor&, Source&) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
 using namespace chain_match;
 using namespace chain_exec;
+
+// A source's rows and the prologue that reads them. Handlers own boundary
+// format adaptation, while the execution owner retains the existing keepers.
+struct Source {
+  std::vector<Target> at;
+  int64_t rs = 0;
+  std::optional<XdnaLazySegment> seg;
+  bool coef = false;
+  bool raw = false;  // no prologue: the pad rows carry stem-shift data
+};
 
 // Plan B3: the forward chain executor as phases (geometry, buffers, sources,
 // streams, programs and pre-runs, host objects, bindings, submission,
@@ -1137,16 +1152,7 @@ struct Exec : ExecBase {
     float slope = 1.f;
   };
 
-  // Source i of stage k: its rows (one buffer of rs-channel rows, or blocks
-  // of 128) and the prologue that reads them (host-written object, or the
-  // coef stage's).
-  struct Src {
-    std::vector<Target> at;
-    int64_t rs = 0;
-    std::optional<XdnaLazySegment> seg;
-    bool coef = false;
-    bool raw = false;  // no prologue at all: its pad rows are data (stem_shift_operands)
-  };
+  using Src = Source;
 
   // A conv input that is a channel concatenation and / or a nearest 2x
   // upsample (lazy segments: lazy_cat, lazy_upsample2x): a source part per
@@ -1504,12 +1510,15 @@ struct Exec : ExecBase {
     s.at = o->at;
     s.rs = o->rs;
     s.seg = o->seg;
-    // Preserve the boundary pack of a wide plain add source.
-    if (S[k].kind == ChainStage::Add && Grid::blocks(cin[k]) > 1 && s.rs != 128 && !s.seg && !virtual_value_of(t)) {
+    if (const auto prepare = S[k].handler->prepare_boundary) (this->*prepare)(k, t, s);
+    return s;
+  }
+  void prepare_sum_boundary(size_t k, const at::Tensor& t, Src& s) {
+    // Preserve the existing boundary pack of a wide plain sum input.
+    if (Grid::blocks(cin[k]) > 1 && s.rs != 128 && !s.seg && !virtual_value_of(t)) {
       s.at = host.blocks(t, g);
       s.rs = 128;
     }
-    return s;
   }
   bool cat_parts(size_t k) {
     auto v = consumable_value_of(*tensor_arg(node(k), 0));
@@ -2078,6 +2087,26 @@ struct Exec : ExecBase {
     finish_node(node(k), std::move(res));
   }
 
+  void publish_coefficient_statistics(size_t k, size_t source, XdnaChannelStats& st) {
+    if (size_t(S[source].src) != k || saved[source].empty()) return;
+    // Mean/invstd for chunk c occupy 1024 + 512*c in its saved object.
+    const int64_t cbw = Grid::bw(cout[k]);
+    st.coef_mean.resize(size_t(cout[k]));
+    st.coef_invstd.resize(size_t(cout[k]));
+    for (size_t ib = 0; ib < saved[source].size(); ++ib) {
+      TORCH_CHECK(shim_bo_sync_from_device(saved[source][ib]->bo) == 0, "failed to sync conv chain stats: ",
+                  shim_last_error());
+      const auto* sp = static_cast<const uint8_t*>(saved[source][ib]->ptr);
+      for (int64_t ch = 0; ch < cbw / 64; ++ch) {
+        const size_t at = static_cast<size_t>(int64_t(ib) * cbw + ch * 64);
+        std::memcpy(st.coef_mean.data() + at, sp + 1024 + 512 * ch, 64 * sizeof(float));
+        std::memcpy(st.coef_invstd.data() + at, sp + 1024 + 512 * ch + 256, 64 * sizeof(float));
+      }
+    }
+    st.coef_mean.resize(size_t(cout_r[k]));
+    st.coef_invstd.resize(size_t(cout_r[k]));
+  }
+
   void results_rows(size_t k) {
     auto r = g.rows_tensor(out[k], cout_r[k]);
     std::shared_ptr<XdnaChannelStats> st;
@@ -2093,25 +2122,8 @@ struct Exec : ExecBase {
       st->sum.resize(size_t(cout_r[k]));
       st->sumsq.resize(size_t(cout_r[k]));
       st->count = double(g.B * g.H * g.W);
-      // The coef stage's mean[64], invstd[64] of chunk c at 1024 + 512 c of
-      // the parameter object it saved (per block).
-      for (size_t bn = 0; bn < n_st; ++bn) {
-        if (S[bn].kind != ChainStage::Bn || size_t(S[bn].src) != k || saved[bn].empty()) continue;
-        st->coef_mean.resize(size_t(cout[k]));
-        st->coef_invstd.resize(size_t(cout[k]));
-        for (size_t ib = 0; ib < saved[bn].size(); ++ib) {
-          TORCH_CHECK(shim_bo_sync_from_device(saved[bn][ib]->bo) == 0, "failed to sync conv chain stats: ",
-                      shim_last_error());
-          const auto* sp = static_cast<const uint8_t*>(saved[bn][ib]->ptr);
-          for (int64_t ch = 0; ch < cbw / 64; ++ch) {
-            const size_t at = static_cast<size_t>(int64_t(ib) * cbw + ch * 64);
-            std::memcpy(st->coef_mean.data() + at, sp + 1024 + 512 * ch, 64 * sizeof(float));
-            std::memcpy(st->coef_invstd.data() + at, sp + 1024 + 512 * ch + 256, 64 * sizeof(float));
-          }
-        }
-        st->coef_mean.resize(size_t(cout_r[k]));
-        st->coef_invstd.resize(size_t(cout_r[k]));
-      }
+      for (size_t source = 0; source < n_st; ++source)
+        if (const auto publish = S[source].handler->publish_statistics) (this->*publish)(k, source, *st);
     }
     if (!node(k).out_meta.empty() && node(k).out_meta[0].alias_arg == 0) {
       // In place (add_): self becomes the rows, as the eager rows add does.
@@ -2164,6 +2176,25 @@ struct Exec : ExecBase {
       bias[k] = &node(k).inputs[2].toTensor();
   }
 
+  bool declare_coefficient_relations(size_t b) {
+    if (S[b].src < 0 || size_t(S[b].src) >= n_st) return skip("coefficient source has no declared stage");
+    stats[size_t(S[b].src)] = true;
+    std::vector<std::pair<int, float>> via{{int(b), 1.f}};
+    for (int a : users[b])
+      if (const auto activation = S[size_t(a)].handler->coefficient_activation)
+        via.emplace_back(a, (this->*activation)(size_t(a)));
+    int n = 0;
+    for (auto [v, slope] : via)
+      for (int u : users[size_t(v)]) {
+        if (!S[size_t(u)].handler->coefficient_destination) continue;
+        coef[b] = {u, S[size_t(u)].src == v ? 0 : 1, slope};
+        ++n;
+      }
+    // TODO(B2/B3): declare a separate coefficient write per compatible consumer.
+    if (n > 1) return skip("a BatchNorm with several consumers");
+    return true;
+  }
+
   bool geometry() {
     for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->declare_geometry)(k);
     if (!x0) return skip("a forward chain without convolution geometry");
@@ -2196,22 +2227,9 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k)
       for (int s : {S[k].src, S[k].src2})
         if (s >= 0) users[size_t(s)].push_back(int(k));
-    for (size_t b = 0; b < n_st; ++b) {
-      if (S[b].kind != ChainStage::Bn) continue;
-      stats[size_t(S[b].src)] = true;
-      std::vector<std::pair<int, float>> via{{int(b), 1.f}};
-      for (int a : users[b])
-        if (S[a].kind == ChainStage::Act) via.emplace_back(a, act_slope(size_t(a)));
-      int n = 0;
-      for (auto [v, slope] : via)
-        for (int u : users[size_t(v)]) {
-          if (S[u].kind != ChainStage::Conv && S[u].kind != ChainStage::Add) continue;
-          coef[b] = {u, S[u].src == v ? 0 : 1, slope};
-          ++n;
-        }
-      // TODO: a coef stage per consumer when a BatchNorm feeds several.
-      if (n > 1) return skip("a BatchNorm with several consumers");
-    }
+    for (size_t k = 0; k < n_st; ++k)
+      if (const auto declare = S[k].handler->declare_relations)
+        if (!(this->*declare)(k)) return false;
     return true;
   }
 
@@ -2709,15 +2727,18 @@ const std::map<std::string, Handler>& handlers() {
     {"window.coef", {"bn", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
                      &Exec::declare_coef_output, &Exec::no_stage_work,
-                     &Exec::prepare_inputs, &Exec::no_stage_work, 0}},
+                     &Exec::prepare_inputs, &Exec::no_stage_work, 0, std::nullopt,
+                     nullptr, nullptr, &Exec::declare_coefficient_relations, nullptr, &Exec::publish_coefficient_statistics}},
     {"window.affine", {"act", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                        &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_rows,
                        &Exec::declare_activation_output, &Exec::no_stage_work,
-                       &Exec::prepare_inputs, &Exec::no_stage_work, 0, size_t(0)}},
+                       &Exec::prepare_inputs, &Exec::no_stage_work, 0, size_t(0),
+                       nullptr, nullptr, nullptr, &Exec::act_slope}},
     {"window.sum", {"add", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                     &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
                     &Exec::declare_sum_output, &Exec::allocate_rows,
-                    &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients}},
+                    &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients,
+                    nullptr, nullptr, nullptr, &Exec::prepare_sum_boundary}},
     {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,
@@ -4279,8 +4300,6 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
   for (int k : sub.stages) {
     const auto& st = p.stages[size_t(k)];
     ChainStage cs;
-    cs.kind = st.kind == Kind::Conv ? ChainStage::Conv : st.kind == Kind::Bn ? ChainStage::Bn
-            : st.kind == Kind::Act ? ChainStage::Act : st.kind == Kind::Pool ? ChainStage::Pool : ChainStage::Add;
     const auto& id = catalogue().stage_handlers.at("fwd").at(kKindNames[int(st.kind)]);
     cs.handler = &forward_exec::handlers().at(id);
     cs.node = size_t(st.node);
