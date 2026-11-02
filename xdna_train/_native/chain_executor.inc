@@ -3014,6 +3014,13 @@ struct Exec : ExecBase {
     int64_t blocks;
   };
   std::vector<std::optional<PhaseRecipe>> phase_recipes = per_stage<std::optional<PhaseRecipe>>();
+  struct PoolRecipe {
+    program_stream::Required<window_stream::TapRows> select;
+    int64_t selections;
+    std::vector<program_stream::Required<window_stream::TapRows>> sums;
+    StreamList::value_type merge;
+  };
+  std::vector<std::optional<PoolRecipe>> pool_recipes = per_stage<std::optional<PoolRecipe>>();
   struct UpsampleRecipe {
     std::optional<program_stream::Required<window_stream::TapRows>> window;
     program_stream::Required<window_stream::Split> split;
@@ -3157,11 +3164,39 @@ struct Exec : ExecBase {
       declare_parameter_packing(k);
       declare_phase_recipe(k);
       declare_source_prerequisites(k);
+      declare_pool_recipe(k);
       if (const auto declare = stage_handlers[k]->declare_geometry_streams) (this->*declare)(k);
     }
     declare_internal_window_inputs();
     declare_internal_window_streams();
     return true;
+  }
+
+  void declare_pool_recipe(size_t k) {
+    const auto* pool = S[k].input_plan.pool();
+    if (!pool) return;
+    const int64_t channels = Grid::bw(cw[k]), chunks = channels / 64;
+    program_stream::WindowFeatures features;
+    features.set(program_stream::selector_index("prologue"));
+    features.set(program_stream::selector_index("epilogue"));
+    window_stream::TapRows select{{gh.conv_groups(cw[k]), gh.wp, Grid::narrow(cw[k]),
+                                  features},
+                                  {window_stream::InputRows{0, chunks, 1}}, 2, 0};
+    std::vector<program_stream::Required<window_stream::TapRows>> sums;
+    if (pool->kernel == 3) {
+      features.reset(program_stream::selector_index("epilogue"));
+      for (size_t phase = 1; phase < 4; ++phase) {
+        const auto terms = pool3_terms(kStride2Phases[phase][0], kStride2Phases[phase][1]);
+        std::vector<window_stream::TapSource> sources(terms.size(), window_stream::FixedRows{chunks, channels, 1});
+        window_stream::TapRows sum{{gh.conv_groups(cw[k]), gh.wp, Grid::narrow(cw[k]),
+                                   features}, std::move(sources), 2, 0};
+        sums.push_back(window_stream::require_program(std::move(sum), program_stream::catalogue()));
+      }
+    }
+    StreamList merged;
+    add_stream(merged, g.merge(chunks));
+    pool_recipes[k] = PoolRecipe{window_stream::require_program(std::move(select), program_stream::catalogue()),
+                                pool->kernel == 3 ? 9 : 4, std::move(sums), std::move(merged.at(0))};
   }
 
   void declare_source_prerequisites(size_t k) {
@@ -3376,6 +3411,19 @@ struct Exec : ExecBase {
       for (const auto& window : plan.windows) add_stream(stream, window_stream::describe(window.recipe, inputs));
       stream.push_back(plan.merge);
     }
+  }
+  void emit_pool_windows(size_t k) {
+    const auto& plan = pool_recipes.at(k).value();
+    window_stream::InputLayouts inputs{};
+    // The existing pool binder reads one channel-block view, not every
+    // buffer of a wider logical gradient. Its admission remains unchanged.
+    inputs[0] = {pdx[k].dy.rs, 1};
+    const auto epilogue = window_stream::bind_epilogue(plan.select.recipe.matrix, pidx_rows[k].value().rs, 0);
+    const auto select = window_stream::describe(plan.select.recipe, inputs, epilogue);
+    pre_stream[k] = stream.size();
+    for (int64_t index = 0; index < plan.selections; ++index) add_stream(stream, select);
+    for (const auto& sum : plan.sums) add_stream(stream, window_stream::describe(sum.recipe, inputs));
+    stream.push_back(plan.merge);
   }
   void emit_up_dx(size_t k) {
     const auto& window = upsample_recipes.at(k).value().window.value();
@@ -4296,7 +4344,6 @@ struct Exec : ExecBase {
     // Up: per block [the dX conv,] the split, the identity sum (sk[k][b]);
     // up_pre[k][b] its block's first stream.
     for (size_t k = 0; k < n_st; ++k) {
-      const int64_t c = cw[k], cb = Grid::bw(c);
       if (S[k].input_plan.upsample_stage()) {
         (this->*stage_handlers[k]->lower)(k);
         continue;
@@ -4309,33 +4356,7 @@ struct Exec : ExecBase {
         if (plan.window) emit_up_dx(k);
         emit_split(plan.split, up_xrs[k]);
       }
-      if (S[k].input_plan.pool()) {
-        // Per phase the select (identity conv of dY, identity prologue on its
-        // class-1 chunks, eq epilogue on the index rows), then the merge.
-        pre_stream[k] = stream.size();
-        const int64_t ay = cb / 64;
-        auto s = gh.conv(c);
-        s.chunks = ay;
-        s.in_cin = pdx[k].dy.rs;
-        s.classes = {0, ay, 0, 0, 0};
-        s.prologue = 2;
-        s.narrow = Grid::narrow(c);
-        s.epilogue = pidx_rows[k]->rs;
-        // pool3: a select per window index t (9), then the sums of phases 1-3.
-        for (int ph = 0; ph < (pool3[k] ? 9 : 4); ++ph) add_stream(stream, s);
-        for (int ph = 1; ph < 4 && pool3[k]; ++ph) {
-          const auto terms = pool3_terms(kStride2Phases[ph][0], kStride2Phases[ph][1]);
-          const int64_t n = int64_t(terms.size()) * ay;
-          auto sm = gh.conv(c);
-          sm.chunks = n;
-          sm.srcs.assign(terms.size(), {ay, cb});
-          sm.classes = {0, n, 0, 0, 0};
-          sm.prologue = 2;
-          sm.narrow = Grid::narrow(c);
-          add_stream(stream, sm);
-        }
-        add_stream(stream, g.merge(ay));
-      }
+      if (S[k].input_plan.pool()) emit_pool_windows(k);
       if (S[k].input_plan.transposed()) {
         pre_stream[k] = stream.size();
         emit_split(transposed_splits.at(k).value(), dxt_rs[k]);

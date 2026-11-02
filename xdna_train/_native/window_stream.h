@@ -216,7 +216,8 @@ struct TapRows {
   }
 };
 template <class Layouts>
-inline Descriptor describe(const TapRows& recipe, const Layouts& layouts) {
+inline Descriptor describe(const TapRows& recipe, const Layouts& layouts,
+                           const std::optional<window_inputs::EpilogueLayout>& epilogue = std::nullopt) {
   int64_t chunks = 0;
   std::array<int64_t, 5> classes{};
   std::vector<std::pair<int64_t, int64_t>> sources;
@@ -237,7 +238,7 @@ inline Descriptor describe(const TapRows& recipe, const Layouts& layouts) {
   MatrixOperands operands{chunks, DirectRows{sources.at(0).second}, std::nullopt, recipe.prologue, recipe.kernel};
   if (sources.size() > 1) operands.rows = SourceRows{std::move(sources)};
   if (std::any_of(classes.begin() + 1, classes.end(), [](int64_t count) { return count != 0; })) operands.classes = classes;
-  return describe(recipe.matrix, std::move(operands));
+  return describe(recipe.matrix, std::move(operands), epilogue);
 }
 inline TapRows convolution_taps(int64_t groups, int64_t wp, int64_t channels, bool narrow, bool bias,
                                 bool pointwise, bool statistics) {

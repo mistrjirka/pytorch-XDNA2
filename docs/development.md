@@ -2054,6 +2054,25 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Declared pool-backward primitives
+
+Pool backward now declares its index-select matrix recipe, select count,
+ordered phase-sum recipes and merge descriptor before source preparation.
+Kernel features declare the select epilogue without a numeric mask width.
+The real prepared index-row stride binds later through the shared tap/matrix
+core. Missing index rows reject before emitting a select stream.
+
+A 2x2 pool retains four selects and a merge. A 3x3 pool retains nine selects,
+three phase sums with 2/2/4 source terms, then its merge. Eq-mask values,
+physical source-block admission, target offsets, weight objects and padding
+policy remain at their existing execution points. The descriptor builder does
+not infer border zeros from the epilogue.
+
+The actual no-buffer fixture covers narrow/blocked widths, absent index data,
+late real strides and exact select/sum/merge order. Full native/model gates
+preserve the existing arithmetic. This does not complete weight-update recipe
+integration, common runtime state or active whole-step selection.
+
 ### Paired prerequisite and kernel declarations
 
 A shared `program_stream::Required<Recipe>` record pairs each owned primitive

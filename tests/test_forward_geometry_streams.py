@@ -29,9 +29,12 @@ class ForwardGeometryStreamsTest(unittest.TestCase):
         backward = section("  void declare_upsample_geometry_streams(", "  void lower_upsample(")
         backward += section("  void declare_bn_geometry_streams(", "  void lower_bn(")
         phases = section("  void declare_phase_recipe(", "  bool prepare_metadata()")
-        phases += section("  void emit_phase_windows(", "  void emit_up_dx(")
+        phases += section("  void emit_phase_windows(", "  void emit_pool_windows(")
         up = section("  void declare_source_prerequisites(", "  const row_declarations::Declaration* declared_rows(")
         up += section("  void emit_up_dx(", "  // Per stage variant (Epi mask and rows,")
+        pools = section("  void declare_pool_recipe(", "  void declare_source_prerequisites(")
+        pools += section("  static std::vector<Pool3Term> pool3_terms(", "  void emit_phase_windows(")
+        pools += section("  void emit_pool_windows(", "  void emit_up_dx(")
         up += section("  void lower_upsample(", "  void declare_bn_geometry_streams(")
         source = r'''
 #include "program_stream.h"
@@ -55,6 +58,7 @@ struct Grid {
   int64_t conv_groups(int64_t c)const{return narrow(c)?4:groups;}
 ''' + geometry + r'''
 };
+constexpr int kStride2Phases[4][2]={{0,0},{0,1},{1,0},{1,1}};
 struct Entry {std::string key;WindowStream descriptor;};
 using StreamList=std::vector<Entry>;
 void add_stream(std::vector<Entry>& list,const WindowStream& s){list.push_back({s.key(),s});}
@@ -74,6 +78,11 @@ struct Exec {
   struct PhaseRecipe {std::array<program_stream::Required<window_stream::TapRows>,4> windows;Entry merge;int64_t blocks;};
   struct PhaseDx {Source dy,dy2;};
   std::vector<std::optional<PhaseRecipe>> phase_recipes{5};
+  struct Pool3Term {int t,dy,dx;};
+  struct PoolRecipe {program_stream::Required<window_stream::TapRows> select;int64_t selections;std::vector<program_stream::Required<window_stream::TapRows>> sums;Entry merge;};
+  struct Rows {int64_t rs;};
+  std::vector<std::optional<PoolRecipe>> pool_recipes{5};
+  std::vector<std::optional<Rows>> pidx_rows{5};
   std::vector<PhaseDx> pdx{5};
   struct UpsampleRecipe {std::optional<program_stream::Required<window_stream::TapRows>> window;program_stream::Required<window_stream::Split> split;int64_t blocks;};
   std::vector<std::optional<UpsampleRecipe>> upsample_recipes{5};
@@ -107,7 +116,7 @@ struct Exec {
   const Tensor& planned_tensor(gradient_source::Read read)const{assert(read.operand==0);return nodes.at(size_t(read.reader)).input;}
   coefficient_layout::Plan matrix(size_t,int64_t blocks,int64_t chunks,int64_t){return coefficient_layout::matrix(blocks,chunks,2,10);}
   coefficient_layout::Plan identity(size_t,int64_t blocks,int64_t,int64_t slot){return coefficient_layout::identity(blocks,slot);}
-''' + coefficient + prerequisites + forward + backward + phases + up + r'''
+''' + coefficient + prerequisites + forward + backward + phases + up + pools + r'''
 };
 int main(){
   auto& compiler_catalogue=program_stream::catalogue();
@@ -243,6 +252,36 @@ SETUP
     q.cdy[0]=512;q.gf.wp=38;q.gf.H=32;
     q.emit_split(*q.transposed_splits[0],Grid::bw(input));const auto& split=q.stream.at(0).descriptor;
     assert(split.wp==18 && split.split==16 && split.chunks==Grid::bw(input)/64 && split.in_cin==Grid::bw(input));
+  }
+  for(int64_t width:{64,128,256})for(int kernel:{2,3}) {
+    Exec q;q.cw[0]=width;
+    const gradient_source::PoolDx pool{{0,0},{0,1},{0,2},kernel};
+    q.S[0].input_plan.recipe=backward_inputs::Window{backward_inputs::Identity{
+      backward_inputs::Merged{gradient_source::Merged{pool}},true,0}};
+    q.declare_pool_recipe(0);
+    assert(q.pool_recipes[0] && !q.pidx_rows[0] && q.pdx[0].dy.at.empty() && q.stream.empty());
+    assert(q.pool_recipes[0]->select.needs.capabilities==std::set<std::string>({
+      "window/engine/conv","window/fragment/prologue","window/fragment/epilogue"}));
+    assert(q.pool_recipes[0]->selections==(kernel==3?9:4) && q.pool_recipes[0]->sums.size()==size_t(kernel==3?3:0));
+    bool missing_indices=false;try{q.emit_pool_windows(0);}catch(const std::bad_optional_access&){missing_indices=true;}assert(missing_indices && q.stream.empty());
+    q.pdx[0].dy=Exec::Source{{7},Grid::bw(width)};q.pidx_rows[0]=Exec::Rows{2*Grid::bw(width)};
+    q.cw[0]=512;q.g.wp=38;q.gh.wp=10;
+    q.emit_pool_windows(0);assert(q.pre_stream[0]==0 && q.stream.size()==size_t(kernel==3?13:5));
+    const size_t count=kernel==3?9:4;const int64_t chunks=Grid::bw(width)/64;
+    for(size_t index=0;index<count;++index){
+      const auto& select=q.stream[index].descriptor;
+      assert(select.groups==(width==64?4:2) && select.wp==18 && select.chunks==chunks);
+      assert(select.in_cin==Grid::bw(width) && select.srcs.empty() && select.prologue==2 && select.narrow==(width==64));
+      assert(select.classes==std::vector<int64_t>({0,chunks,0,0,0}) && select.epilogue==2*Grid::bw(width) && select.epi_dot==0);
+    }
+    if(kernel==3)for(size_t phase=0;phase<3;++phase){
+      const auto& sum=q.stream[count+phase].descriptor;const size_t terms=phase==2?4:2;
+      assert(sum.groups==(width==64?4:2) && sum.wp==18 && sum.chunks==int64_t(terms)*chunks && sum.prologue==2 && sum.epilogue==0);
+      assert(sum.classes==std::vector<int64_t>({0,int64_t(terms)*chunks,0,0,0}));
+      assert((sum.srcs==std::vector<std::pair<int64_t,int64_t>>(terms,{chunks,Grid::bw(width)})));
+      assert(q.pool_recipes[0]->sums[phase].needs.capabilities==std::set<std::string>({"window/engine/conv","window/fragment/prologue"}));
+    }
+    const auto& merge=q.stream.back().descriptor;assert(merge.merge==16 && merge.wp==18 && merge.chunks==chunks);
   }
   for(int64_t c:{64,128,256})for(const auto mode:{std::pair<int,int>{2,2},{3,2},{3,1}}){
     Exec q;q.cin[0]=c;q.mx[0]=true;q.psh[0]={mode.first,mode.second};q.declare_max_geometry_streams(0);
