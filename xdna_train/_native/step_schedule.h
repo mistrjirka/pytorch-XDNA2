@@ -17,7 +17,9 @@ struct Declarations {
 // One kernel list for the whole step, before any source exists. Deferred work
 // joins the optimizer that consumes it, or its own batch start after the last
 // producer. A program split is not implied by any of these positions.
-inline Kernels compose(const execution_pipeline::Timeline& timeline, const Declarations& declared) {
+// `offsets` receives each submission's first index, in submissions iteration order.
+inline Kernels compose(const execution_pipeline::Timeline& timeline, const Declarations& declared,
+                       std::vector<size_t>* offsets = nullptr) {
   Kernels schedule, pending;
   const auto append = [&](const Kernels& kernels) { schedule.insert(schedule.end(), kernels.begin(), kernels.end()); };
   const auto drain = [&] {
@@ -27,7 +29,10 @@ inline Kernels compose(const execution_pipeline::Timeline& timeline, const Decla
   for (const auto& event : timeline) {
     if (const auto* prepared = std::get_if<execution_pipeline::Prepared>(&event)) {
       const auto range = declared.submissions.equal_range(prepared->node);
-      for (auto entry = range.first; entry != range.second; ++entry) append(entry->second);
+      for (auto entry = range.first; entry != range.second; ++entry) {
+        if (offsets) offsets->push_back(schedule.size());
+        append(entry->second);
+      }
     } else if (const auto* node = std::get_if<execution_pipeline::Node>(&event)) {
       if (const auto optimizer = declared.optimizers.find(node->node); optimizer != declared.optimizers.end()) {
         drain();

@@ -10694,6 +10694,7 @@ struct StepPlanCache {
     std::shared_ptr<const step_plan::Plan> plan;
     std::shared_ptr<ReplayArena> arena;
     uint64_t flushes = 0, last = 0;
+    std::shared_ptr<chain_exec::StepSelection> selection = std::make_shared<chain_exec::StepSelection>();
   };
   static constexpr size_t kPlans = 64, kArenas = 4;
   std::mutex mutex;
@@ -10782,6 +10783,56 @@ void run_lazy_result(DeferredNode& n, LazyResult kind) {
   chain_exec::finish_node(n, std::move(res));
 }
 
+// Chooses this structure's programs from its declared kernels, before any graph
+// effect. A submission spanning two images keeps its compatibility program.
+// TODO(B5): split such a submission at the chosen boundary.
+void select_step_programs(const execution_pipeline::Timeline& timeline, const step_schedule::Declarations& schedule,
+                          std::multimap<size_t, std::unique_ptr<chain_exec::ExecBase>>& prepared,
+                          chain_exec::StepSelection& selection) {
+  std::vector<size_t> offsets;
+  const auto kernels = step_schedule::compose(timeline, schedule, &offsets);
+  std::vector<program_partition::Requirement> requirements;
+  for (const auto& kernel : kernels) requirements.push_back(kernel.needs);
+  const auto same = [](const program_partition::Requirement& a, const program_partition::Requirement& b) {
+    return a.profile == b.profile && a.capabilities == b.capabilities;
+  };
+  if (requirements.empty()) return;
+  if (!std::equal(requirements.begin(), requirements.end(), selection.requirements.begin(), selection.requirements.end(), same)) {
+    const auto service = program_compiler_service();
+    TORCH_CHECK(service, "XDNA program compiler is not configured");
+    const auto plan = service->prepare_images(requirements, program_stream::catalogue());
+    const auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result);
+    TORCH_CHECK(ready, "whole-step program choice is not ready");
+    std::map<size_t, std::shared_ptr<const chain_exec::SelectedProgram>> chosen;
+    selection.programs.clear();
+    for (const size_t index : ready->programs) {
+      auto& program = chosen[index];
+      if (!program) {
+        const auto& canonical = plan.choice.candidates.at(index).identity;
+        const auto& image = plan.cached.at(canonical);
+        const auto& built = std::get<program_outcome::Image>(image.outcome.result);
+        program = std::make_shared<const chain_exec::SelectedProgram>(chain_exec::SelectedProgram{canonical, image,
+            program_kernel::Identity::compiled((image.directory / "program.xclbin").string(), image.outcome.source_identity,
+                                               image.outcome.request_identity, built.static_identity)});
+      }
+      selection.programs.push_back(program);
+    }
+    selection.requirements = requirements;
+  }
+  size_t next = 0;
+  for (auto& [start, execution] : prepared) {
+    if (!execution) continue;
+    const size_t first = offsets.at(next++);
+    const size_t count = execution->declared_kernels().size();
+    if (!count) continue;
+    const auto& program = selection.programs.at(first);
+    const bool single = std::all_of(selection.programs.begin() + first, selection.programs.begin() + first + count,
+                                    [&](const auto& other) { return other == program; });
+    if (single) execution->selected_program = program;
+    else chain_exec::g_unselected_split_submissions.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
 // Several roots at once (a full flush): one order, so chains across them match.
 void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
@@ -10857,6 +10908,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   std::shared_ptr<const execution_pipeline::Timeline> timeline;
   std::shared_ptr<const step_graph::Dataflow> provenance;
   step_schedule::Declarations schedule;
+  std::shared_ptr<chain_exec::StepSelection> selection;
   auto packing = std::make_shared<parameter_layout::Demands>();
   std::map<std::string, std::vector<std::pair<size_t,uint64_t>>> batch_scope;
   if (chain_dry_run().on || chain_exec_enabled()) {
@@ -10899,6 +10951,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
       for (const auto& dw : plan.dw_declarations) order[size_t(dw.node)]->dw_recipe = dw.recipe;
       schedule = step_plan::deferred_schedule(plan);
+      selection = entry.selection;
     }
     for (const auto& sub : plan.subs) {
       if (sub.stages.empty()) continue;
@@ -10961,14 +11014,15 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
     for (const auto& [start, execution] : prepared)
       if (execution) execution->plan_row_handoffs(values);
-    // TODO(B5): passive so far. The whole-step chooser will consume this before
-    // any graph effect, replacing the per-submission fixed program names.
     for (const auto& [start, execution] : prepared)
       if (execution) schedule.submissions.emplace(start, execution->declared_kernels());
     if (timeline) {
-      auto& log = chain_exec::submission_log();
-      std::lock_guard<std::mutex> lock(log.mutex);
-      if (log.lowered_on) log.schedules.push_back(step_schedule::compose(*timeline, schedule));
+      {
+        auto& log = chain_exec::submission_log();
+        std::lock_guard<std::mutex> lock(log.mutex);
+        if (log.lowered_on) log.schedules.push_back(step_schedule::compose(*timeline, schedule));
+      }
+      if (chain_exec::g_program_selection.load(std::memory_order_relaxed)) select_step_programs(*timeline, schedule, prepared, *selection);
     }
     size_t consumer = 0;
     for (const auto& [start, execution] : prepared) {
@@ -12507,6 +12561,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     });
   }
   m.def("set_npu_mode", [](int mode) { g_npu_mode.store(mode); });
+  m.def("set_program_selection", [](bool on) { chain_exec::g_program_selection.store(on); });
+  m.def("program_selection_stats", [] {
+    return std::map<std::string, uint64_t>{{"selected", chain_exec::g_selected_submissions.load()},
+                                           {"split", chain_exec::g_unselected_split_submissions.load()}};
+  });
   // Test hook: the composed whole-step kernel schedule of each recorded flush.
   m.def("take_program_schedules", [] {
     namespace py = pybind11;

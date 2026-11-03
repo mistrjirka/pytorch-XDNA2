@@ -32,6 +32,8 @@ int main(){
   d.optimizers.clear();d.submissions.insert({2,{kernel("next")}});
   const auto batched=execution_pipeline::timeline(3,{0,2},{{1,"dw"}});
   assert(names(compose(batched,d))=="fwd bwd dw0 dw1 next ");
+  // Offsets locate each submission inside the composed list, past drained dW.
+  std::vector<size_t> offsets;compose(batched,d,&offsets);assert((offsets==std::vector<size_t>{0,1,4}));
   // A producer after the optimizer is not consumed by it, and is never dropped.
   Declarations tail;tail.optimizers[0]={kernel("adam")};tail.producers[0]={kernel("late")};
   assert(names(compose(execution_pipeline::timeline(1,{},{}),tail))=="adam late ");

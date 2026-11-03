@@ -166,22 +166,31 @@ class Service {
     }
     auto plan = prepare_images(requirements, catalogue, cuts);
     if (auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result)) {
-      std::vector<std::pair<Job, Future>> jobs;
-      for (size_t i = 0; i < streams.size(); ++i) {
-        const auto& canonical = plan.choice.candidates.at(ready->programs.at(i)).identity;
-        Job job{compiler_, catalogue, canonical, streams[i]};
-        auto current = completed(job);
-        if (current) require_image(*current, plan.cached.at(canonical));
-        else jobs.emplace_back(job, request(job));
-      }
-      for (auto& [job, result] : jobs) {
-        result.get();
-        const auto current = completed(job);
-        if (!current) throw std::runtime_error("selected stream disappeared during compilation");
-        require_image(*current, plan.cached.at(job.request));
-      }
+      std::vector<std::pair<std::string, program_stream::Stream>> selected;
+      for (size_t i = 0; i < streams.size(); ++i)
+        selected.emplace_back(plan.choice.candidates.at(ready->programs.at(i)).identity, streams[i]);
+      lower_selected(selected, catalogue, plan.cached);
     }
     return plan;
+  }
+
+  // Lowers actual streams onto images a whole-step choice already selected.
+  void lower_selected(const std::vector<std::pair<std::string, program_stream::Stream>>& selected,
+                      const program_stream::Catalogue& catalogue,
+                      const std::map<std::string, program_coordination::Cached>& images) {
+    std::vector<std::pair<Job, Future>> jobs;
+    for (const auto& [canonical, stream] : selected) {
+      Job job{compiler_, catalogue, canonical, stream};
+      auto current = completed(job);
+      if (current) require_image(*current, images.at(canonical));
+      else jobs.emplace_back(job, request(job));
+    }
+    for (auto& [job, result] : jobs) {
+      result.get();
+      const auto current = completed(job);
+      if (!current) throw std::runtime_error("selected stream disappeared during compilation");
+      require_image(*current, images.at(job.request));
+    }
   }
 
   program_coordination::Plan prepare_images(const std::vector<program_partition::Requirement>& requirements,

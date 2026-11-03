@@ -81,6 +81,48 @@ XdnaLazySegment act_segment(float slope) {
 
 // The program's kernel and its streams' words once every stream and the
 // xclbin exist (queues the missing builds), else null with *why set.
+// TODO(B5): off by default while each engine family migrates. Remove this switch
+// once dW, the optimizer and split submissions all load from the whole-step choice.
+std::atomic<bool> g_program_selection{false};
+std::atomic<uint64_t> g_selected_submissions{0}, g_unselected_split_submissions{0};
+struct SelectedProgram {
+  std::string canonical;
+  program_coordination::Cached image;
+  program_kernel::Identity identity;
+};
+// A structure's choice, reused while its declared kernels stay the same.
+struct StepSelection {
+  std::vector<program_partition::Requirement> requirements;
+  std::vector<std::shared_ptr<const SelectedProgram>> programs;  // per requirement
+};
+// Streams lower at the selected image's final ABI, and a chosen image is never
+// replaced by a per-submission choice.
+ChainProgram* selected_chain_program(const SelectedProgram& selected, R* rt, const StreamList& stream) {
+  static auto* programs = new std::map<program_kernel::Identity, ChainProgram>();  // process lifetime
+  auto& prog = (*programs)[selected.identity];
+  if (!prog.program) {
+    prog.program = selected.identity;
+    prog.name = "selected:" + selected.identity.image;
+    prog.scratch_binding = rt->scratch_binding;
+    register_chain_program(&prog);
+  }
+  std::vector<std::pair<std::string, program_stream::Stream>> missing;
+  for (const auto& entry : stream)
+    if (!entry.key.empty() && !prog.words.count(entry.key)) missing.emplace_back(selected.canonical, entry);
+  if (missing.empty()) return &prog;
+  const auto service = program_compiler_service();
+  TORCH_CHECK(service, "XDNA program compiler is not configured");
+  service->lower_selected(missing, program_stream::catalogue(), {{selected.canonical, selected.image}});
+  for (const auto& [canonical, entry] : missing) {
+    auto blob = XdnaGemmRuntime::read_file((selected.image.directory / (entry.key + ".bin")).string());
+    TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "selected stream is not word aligned: ", entry.key);
+    auto& words = prog.words[entry.key];
+    words.resize(blob.size() / 4);
+    std::memcpy(words.data(), blob.data(), blob.size());
+  }
+  return &prog;
+}
+
 ChainProgram* ready_program(R* rt, const std::string& program, StreamList& stream, const char** why) {
   const auto identity = compatibility_program(program == "base" ? rt->xclbin_path() :
       std::filesystem::path(rt->builder.dir) / ("conv3x3w-" + program + ".xclbin"));
@@ -982,6 +1024,7 @@ struct ExecBase {
   StreamList stream;
   std::vector<StreamList> geometry_streams;  // typed descriptors, no buffer targets
   std::vector<program_stream::ScheduledKernel> program_stages;  // kernel order, known before source data
+  std::shared_ptr<const SelectedProgram> selected_program;
   std::vector<Targets> targets;
   ChainProgram* prog = nullptr;
   std::optional<ScopedMappedCpu> phase;
@@ -2679,12 +2722,17 @@ struct Exec : ExecBase {
 
   bool load_programs() {
     program_stream::validate_schedule(program_stages, stream, program_stream::catalogue());
+    if (selected_program) {
+      prog = selected_chain_program(*selected_program, rt, stream);
+      if (!pstream.empty()) pprog = selected_chain_program(*selected_program, rt, pstream);
+      g_selected_submissions.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
     const char* why = nullptr;
     prog = ready_program(rt, c.program, stream, &why);
     if (!prog) return skip(why);
     if (!pstream.empty()) {
-      // TODO(B5): compatibility image assignment only. The whole-step
-      // chooser must assign these already-lowered prerequisite streams too.
+      // Compatibility image assignment, for submissions without a selected program.
       pprog = ready_program(rt, "phase+pool", pstream, &why);
       if (!pprog) return skip(why);
     }
@@ -4526,6 +4574,11 @@ struct Exec : ExecBase {
 
   bool load_programs() {
     program_stream::validate_schedule(program_stages, stream, program_stream::catalogue());
+    if (selected_program) {
+      prog = selected_chain_program(*selected_program, rt, stream);
+      g_selected_submissions.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
     const char* why = nullptr;
     prog = ready_program(rt, c.program, stream, &why);
     if (!prog) return skip(why);

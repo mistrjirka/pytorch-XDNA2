@@ -34,6 +34,7 @@ uint64_t builds=0;
 std::string structure_key(const Graph& graph){return graph;}
 Plan plan_step(const Graph& graph){if(graph=="fail")throw std::runtime_error("planner failure");return {graph,++builds};}
 }
+namespace chain_exec { struct StepSelection {}; }
 struct ReplayArena {std::atomic<int> active{0};};
 ''' + cache + r'''
 int main(){
