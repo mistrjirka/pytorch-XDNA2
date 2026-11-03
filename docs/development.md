@@ -2054,6 +2054,30 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Request-only program images
+
+`build_program_image` and `build_catalogue_image` build the requested engines
+without a seed stream or future tensor layout. The catalogue CLI accepts
+`image` after the request. Its result has a directory and static identity, not
+a made-up stream key. The same measured-stack/resource/publication path serves
+both image-only and normal stream builds.
+
+Image compilation keeps five opaque dynamic byte handles for the existing
+pointer ABI. Its empty runtime sequence stays private compiler input. It is
+never published as a `.bin` file. Real streams lower later at the verified
+placement and retain their original typed arguments and cache keys.
+
+Pinned mlir-aie 1.3.4 supports dynamic memrefs through `runtime_sequence` and
+`ShapedType.get_dynamic_size`. A private no-dispatch dW image proof matched
+all 32 seeded core ELFs, code/data/stack and placement exactly. Managed tests
+cover image-only warm reuse, later stream lowering, ordinary failure and cached
+verified conflict without publishing a stream. Numerical catalogue fixtures
+now build their image before any family stream and require one static ABI.
+
+The native compiler service and graph caller still need request-only job
+integration. This is not active whole-step selection or a changed boundary
+policy. Existing family images and numerical kernels are unchanged.
+
 ### Required optimizer stream recipes
 
 Each optimizer parameter request now owns a `Required<StateLayout>` pair.

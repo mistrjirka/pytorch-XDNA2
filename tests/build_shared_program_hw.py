@@ -51,18 +51,22 @@ request = None
 catalogue_streams = {}
 if args.catalogue:
     from program_catalogue import DwRequest, OptimizerRequest, ProgramRequest, WindowRequest
-    from program_streams import build_catalogue_stream
+    from program_streams import build_catalogue_image, build_catalogue_stream
     if selection is None:
         raise ValueError("catalogue requests use explicit window engines")
     request = ProgramRequest((WindowRequest(selection), DwRequest(), *((OptimizerRequest(),) if args.optimizer else ())))
     root = args.output
+    previous_streams = set(root.glob("*/*/*.bin"))
+    image_directory, image_placement = build_catalogue_image(root, request, keep_prj=True)
+    assert set(root.glob("*/*/*.bin")) == previous_streams, "image build unexpectedly published a seed stream"
     stream_options = {k: v for k, v in options.items() if k not in ("x_elems", "d_elems", "c_elems")}
     families = [("conv3x3w", {"groups": 1, "wp": 18, "chunks": 2, "in_cin": 128}),
                 ("conv3x3w_dw", dict(stream_options, g_state=1))]
     if args.optimizer:
         families.append(("adam", dict(chunks=state_chunks, cin=128, cout=128, f_obs=21, d_obs=21)))
     for family, settings in families:
-        directory, stream_key, _ = build_catalogue_stream(root, request, family, settings, keep_prj=True)
+        directory, stream_key, stream_placement = build_catalogue_stream(root, request, family, settings, keep_prj=True)
+        assert directory == image_directory and stream_placement.identity == image_placement.identity
         catalogue_streams[family] = stream_key
     args.output = directory
     root.mkdir(parents=True, exist_ok=True)

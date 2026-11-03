@@ -1,9 +1,7 @@
 """Compile catalogue-requested streams on their program's final static ABI."""
-from dataclasses import dataclass
 import inspect
 from pathlib import Path
 import sys
-from typing import Callable
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -11,7 +9,7 @@ if __package__ in (None, ""):
 import numpy as np
 
 from program_catalogue import IMAGE_ENGINES, STREAM_ABI, ProgramRequest, WindowRequest
-from shared_program import build_program_stream, program_source_identity
+from shared_program import ProgramStream, build_program_image, build_program_stream, program_source_identity
 from program_outcome import export_program_outcome
 from program_resources import ResourceOverflow
 
@@ -31,13 +29,6 @@ def bind_stream_options(function, options, *, exclude=()):
         if type(value) is not expected:
             raise ValueError(f"stream option {name} must be {expected.__name__}")
     return dict(bound.arguments)
-
-
-@dataclass(frozen=True)
-class ProgramStream:
-    key: str
-    argument_types: tuple
-    emit: Callable
 
 
 def create_program_stream(request, family, options):
@@ -103,9 +94,17 @@ def create_program_stream(request, family, options):
 
 
 def build_catalogue_stream(root, request, family, options, *, keep_prj=False):
-    import shared_engines
-
     stream = create_program_stream(request, family, options)
+    directory, placement = _build_catalogue_program(root, request, stream, keep_prj=keep_prj)
+    return directory, stream.key, placement
+
+
+def build_catalogue_image(root, request, *, keep_prj=False):
+    return _build_catalogue_program(root, request, None, keep_prj=keep_prj)
+
+
+def _build_catalogue_program(root, request, stream, *, keep_prj=False):
+    import shared_engines
     engines = []
     for variant in request.engines:
         adapter = getattr(shared_engines, IMAGE_ENGINES[variant.name].adapter)
@@ -115,13 +114,16 @@ def build_catalogue_stream(root, request, family, options, *, keep_prj=False):
     source = program_source_identity()
     directory = Path(root) / source / request.identity
     try:
-        placement = build_program_stream(directory, engines, stream.argument_types, stream.emit, stream.key,
-                                         keep_prj=keep_prj, contract=request.stream_contract)
+        if stream is None:
+            placement = build_program_image(directory, engines, keep_prj=keep_prj, contract=request.stream_contract)
+        else:
+            placement = build_program_stream(directory, engines, stream.argument_types, stream.emit, stream.key,
+                                             keep_prj=keep_prj, contract=request.stream_contract)
     except ResourceOverflow:
         export_program_outcome(root, source, request.to_dict())
         raise
     export_program_outcome(root, source, request.to_dict())
-    return directory, stream.key, placement
+    return directory, placement
 
 
 def main():
@@ -135,6 +137,7 @@ def main():
     parser.add_argument("--request", required=True, help="program request as JSON from the catalogue")
     parser.add_argument("--keep-prj", action="store_true")
     kinds = parser.add_subparsers(dest="family", required=True)
+    kinds.add_parser("image", help="compile the requested image without a seed stream")
     for family, factory, exclude in (("conv3x3w", cw.stream_schedule, ("program", "engines")),
                                       ("conv3x3w_dw", wu.dw_program, ()), ("adam", wu.adam_program, ())):
         command = kinds.add_parser(family)
@@ -151,8 +154,13 @@ def main():
     args = vars(parser.parse_args())
     root, value, keep, family = (args.pop(name) for name in ("out", "request", "keep_prj", "family"))
     request = ProgramRequest.from_dict(json.loads(value))
-    directory, key, placement = build_catalogue_stream(root, request, family, args, keep_prj=keep)
-    print(json.dumps({"directory": str(directory), "key": key, "static_identity": placement.identity}))
+    if family == "image":
+        directory, placement = build_catalogue_image(root, request, keep_prj=keep)
+        result = {"directory": str(directory), "static_identity": placement.identity}
+    else:
+        directory, key, placement = build_catalogue_stream(root, request, family, args, keep_prj=keep)
+        result = {"directory": str(directory), "key": key, "static_identity": placement.identity}
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

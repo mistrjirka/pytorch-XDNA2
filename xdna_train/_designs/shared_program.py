@@ -11,6 +11,13 @@ from program_catalogue import PROFILE, STREAM_ABI, ResourceConflict
 
 
 @dataclass(frozen=True)
+class ProgramStream:
+    key: str
+    argument_types: tuple
+    emit: Callable
+
+
+@dataclass(frozen=True)
 class PreparedEngine:
     kernels: tuple
     bind_core: Callable
@@ -227,6 +234,15 @@ def verified_link_data_overflow(project, error, measured, budget):
 
 
 def build_program_stream(out, engines, argument_types, emit_sequence, key, *, keep_prj=False, contract=None):
+    return _build_program(out, engines, ProgramStream(key, argument_types, emit_sequence),
+                          keep_prj=keep_prj, contract=contract)
+
+
+def build_program_image(out, engines, *, keep_prj=False, contract=None):
+    return _build_program(out, engines, None, keep_prj=keep_prj, contract=contract)
+
+
+def _build_program(out, engines, stream, *, keep_prj=False, contract=None):
     """Link, observe, rebudget and verify an image before publishing any stream.
 
     The initial small stack is a non-executable placement probe. Re-link with
@@ -247,10 +263,21 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
     from stage_storage import align_up
 
     engines = tuple(engines)
-    if len(argument_types) != STREAM_ABI["arguments"]:
-        raise ValueError("the shared program ABI requires five tensor arguments")
-    if not key or Path(key).name != key or key in (".", ".."):
-        raise ValueError("stream key must be one filename component")
+    if stream is None:
+        import numpy as np
+        from aie.ir import ShapedType
+
+        # Image compilation needs the five-pointer ABI, not future tensor
+        # extents or a fabricated transfer. The empty sequence is never published.
+        opaque = np.ndarray[(ShapedType.get_dynamic_size(),), np.dtype[np.uint8]]
+        argument_types = (opaque,) * STREAM_ABI["arguments"]
+        key = "image"
+    else:
+        argument_types, key = stream.argument_types, stream.key
+        if len(argument_types) != STREAM_ABI["arguments"]:
+            raise ValueError("the shared program ABI requires five tensor arguments")
+        if not key or Path(key).name != key or key in (".", ".."):
+            raise ValueError("stream key must be one filename component")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     image, report_path = out / "program.xclbin", out / "program.resources.json"
@@ -279,7 +306,8 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
 
                 @runtime_sequence(*argument_types)
                 def sequence(*arguments):
-                    emit_sequence(program, ProgramDma(), *arguments)
+                    if stream is not None:
+                        stream.emit(program, ProgramDma(), *arguments)
             ctx.module.operation.verify()
             return str(ctx.module)
 
@@ -376,12 +404,13 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
         placement = place_program(engines, stack_bytes=report["stack_budget"])
         if not isinstance(placement, ProgramPlacement) or placement.identity != report["static_identity"]:
             raise ValueError("stream placement differs from the cached program ABI")
-    if not built_stream:
-        work = job / f".{key}.prj"
-        work.mkdir(exist_ok=True)
-        compile_mlir_module(generate(placement), insts_path=str(temporary_stream), work_dir=str(work),
-                            options=["--no-compile", "--no-link", *flags])
-    temporary_stream.replace(out / f"{key}.bin")
+    if stream is not None:
+        if not built_stream:
+            work = job / f".{key}.prj"
+            work.mkdir(exist_ok=True)
+            compile_mlir_module(generate(placement), insts_path=str(temporary_stream), work_dir=str(work),
+                                options=["--no-compile", "--no-link", *flags])
+        temporary_stream.replace(out / f"{key}.bin")
     if not keep_prj:
         shutil.rmtree(job)
     return placement

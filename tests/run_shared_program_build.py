@@ -14,7 +14,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "xdna_train/_designs")]
 from program_resources import CoreResources, DataPlacement, ResourceFacts, ResourceOverflow, StackUse
-from shared_program import ImageEngine, PreparedEngine, build_program_stream
+from shared_program import ImageEngine, PreparedEngine, build_program_image, build_program_stream
 from stage_storage import FrameStorage, StageStorage, StorageType as T
 
 
@@ -42,6 +42,37 @@ class GenericPublicationTest(unittest.TestCase):
         types = (np.ndarray[(16,), np.dtype[np.uint8]],) * 5
         return build_program_stream(out, (engine(),), types,
                                     lambda program, dma, *args: program.select_engine("test"), "stage")
+
+    def test_request_only_image_publishes_no_stream_and_reuses_final_abi(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=compile_fixture) as lower, \
+                    patch("program_resources.collect_resource_facts", side_effect=observations):
+                image = build_program_image(out, (engine(),))
+                self.assertEqual(lower.call_count, 2)
+                self.assertTrue((out / "program.xclbin").is_file())
+                self.assertEqual(list(out.glob("*.bin")), [])
+                again = build_program_image(out, (engine(),))
+                self.assertEqual(lower.call_count, 2)
+                stream = self.build(out)
+                self.assertEqual(lower.call_count, 3)
+            self.assertEqual(image.identity, again.identity)
+            self.assertEqual(image.identity, stream.identity)
+            self.assertEqual([path.name for path in out.glob("*.bin")], ["stage.bin"])
+
+    def test_request_only_failure_does_not_publish_an_image_or_stream(self):
+        def fail(module, **options):
+            compile_fixture(module, **options)
+            raise RuntimeError("ordinary compiler failure")
+
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("aie.utils.compile.utils.compile_mlir_module", side_effect=fail), \
+                    self.assertRaisesRegex(RuntimeError, "ordinary compiler failure"):
+                build_program_image(out, (engine(),))
+            self.assertFalse((out / "program.xclbin").exists())
+            self.assertFalse((out / "program.conflict.json").exists())
+            self.assertEqual(list(out.glob("*.bin")), [])
 
     def test_compact_window_state_cannot_drop_live_reduction_storage(self):
         from engine_catalogue import ProgramSelection
