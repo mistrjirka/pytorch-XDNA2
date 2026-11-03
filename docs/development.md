@@ -2054,6 +2054,23 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Actual forward prerequisite runs
+
+Phase fallback recipes now declare their producer with the same exact-Tensor
+identity helper as splits. Metadata never tests an output buffer to decide
+sharing. Root admission and allocation stay at their existing execution points.
+
+The unique `pstream` cache is not an execution schedule. Metadata separately
+retains the actual typed runs per stage: one phase entry per input block for
+roots only, and one pool entry per pool result. Execution consumes those exact
+lists without constructing another stream schedule. Shared readers retain their
+root's output and emit no extra run. Phase roots still run before pools.
+
+Tests distinguish shared output from shared compiler words, blocked inputs,
+independent same-shaped tensors, phase/split domains and repeated declaration.
+This closes external prerequisite count/order, not forward composite formats,
+main-stage order or active whole-step graph program selection.
+
 ### Declared forward split ownership
 
 Each forward split recipe names its producing stage during metadata

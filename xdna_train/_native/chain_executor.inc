@@ -1230,6 +1230,7 @@ struct Exec : ExecBase {
     Grid source;
     int64_t read_rows;
     size_t bytes, written;
+    size_t producer;
   };
   using AuxiliaryRows = std::variant<std::monostate, TransposedRows, SplitRows, PhaseRows>;
   std::vector<AuxiliaryRows> auxiliary = per_stage<AuxiliaryRows>();
@@ -1288,6 +1289,7 @@ struct Exec : ExecBase {
   std::vector<size_t> mx_st = per_stage<size_t>(0);     // a max-mode pool's first stream (one per 64-channel chunk)
   std::vector<size_t> coef_stream;
   StreamList pstream;
+  std::vector<StreamList> prerequisite_runs = per_stage<StreamList>();
   std::vector<int> pidx = per_stage<int>(-1);
   ChainProgram* pprog = nullptr;
   std::vector<std::shared_ptr<Conv3x3wPacked>> phased = per_stage<std::shared_ptr<Conv3x3wPacked>>();
@@ -1306,20 +1308,20 @@ struct Exec : ExecBase {
     const int64_t blocks = Grid::blocks(cin[k]);
     window_stream::Split split{input.size(0), gfull.wp, Grid::bw(cin[k]) / 64,
                                input.size(2), blocks > 1 ? 4 * cin[k] : 0};
-    size_t producer = k;
-    // Preserve exact Tensor identity, not same-storage/view guesses. This
-    // scalar relation needs no published rows or source-buffer admission.
-    for (size_t j = 0; j < k; ++j) {
-      const auto* prior = split_rows(j);
-      if (prior && prior->producer == j && tensor_arg(node(j), 0)->is_same(input)) {
-        producer = j;
-        break;
-      }
-    }
     return {row_bytes(g.read_rows, 4 * cin[k]),
-            window_stream::require_program(std::move(split), program_stream::catalogue()), blocks, producer};
+            window_stream::require_program(std::move(split), program_stream::catalogue()), blocks, shared_producer<SplitRows>(k)};
   }
   const SplitRows* split_rows(size_t k) const { return std::get_if<SplitRows>(&auxiliary.at(k)); }
+  template <class Rows>
+  size_t shared_producer(size_t k) const {
+    const auto& input = *tensor_arg(node(k), 0);
+    // Exact Tensor identity owns sharing, never ready buffers or equal views.
+    for (size_t j = 0; j < k; ++j) {
+      const auto* prior = std::get_if<Rows>(&auxiliary.at(j));
+      if (prior && prior->producer == j && tensor_arg(node(j), 0)->is_same(input)) return j;
+    }
+    return k;
+  }
   void declare_auxiliary() {
     for (size_t k = 0; k < n_st; ++k) {
       if (tc[k]) {
@@ -1333,7 +1335,8 @@ struct Exec : ExecBase {
         const Grid gin(x.size(0), x.size(2), x.size(3));
         const auto pp = phase_plan(x.size(0), x.size(2), gin.wp);
         const size_t written = row_bytes(pp.units * 64, 4 * cin[k]);
-        auxiliary[k] = PhaseRows{gin, pp.read_rows, std::max(written, row_bytes(g.read_rows, 4 * cin[k])), written};
+        auxiliary[k] = PhaseRows{gin, pp.read_rows, std::max(written, row_bytes(g.read_rows, 4 * cin[k])), written,
+                                 shared_producer<PhaseRows>(k)};
       }
     }
   }
@@ -2550,8 +2553,9 @@ struct Exec : ExecBase {
   void lower() { streams(); }
 
   void prerequisite_streams() {
-    // Shapes and the declared split/phase choice suffice before source data
-    // exists. Loading/binding/dispatch still follow normal preparation.
+    // Unique compiler words and actual executions are different: aliases
+    // share phase output, while each pool still writes its own result.
+    for (auto& runs : prerequisite_runs) runs.clear();
     for (size_t k = 0; k < n_st; ++k) {
       if (!s2[k] || std::holds_alternative<SplitRows>(auxiliary[k])) continue;
       // Several blocks: a run per block into rows of 4 cin channels (--out-rs,
@@ -2571,6 +2575,8 @@ struct Exec : ExecBase {
         pidx[k] = int(pstream.size());
         add_stream(pstream, s);
       }
+      const auto& phase = std::get<PhaseRows>(auxiliary.at(k));
+      if (phase.producer == k) prerequisite_runs[k].assign(size_t(Grid::blocks(cin[k])), pstream.at(size_t(pidx[k])));
     }
     // Pool runs (conv3x3w --pool): input rows of bw channels, one block.
     for (size_t k = 0; k < n_st; ++k) {
@@ -2589,6 +2595,7 @@ struct Exec : ExecBase {
         pidx[k] = int(pstream.size());
         add_stream(pstream, s);
       }
+      prerequisite_runs[k] = {pstream.at(size_t(pidx[k]))};
     }
   }
 
@@ -2621,15 +2628,13 @@ struct Exec : ExecBase {
       }
       if (!s2[k]) continue;
       const auto& x = *tensor_arg(node(k), 0);
-      bool shared = false;
-      for (size_t j = 0; j < k && !shared; ++j) {
-        if (s2[j] && !split_rows(j) && phased[j] && tensor_arg(node(j), 0)->is_same(x)) {
-          phased[k] = phased[j];
-          shared = true;
-        }
-      }
-      if (shared) continue;
       const auto& plan = std::get<PhaseRows>(auxiliary[k]);
+      TORCH_CHECK(plan.producer <= k && tensor_arg(node(plan.producer), 0)->is_same(x), "phase source identity changed after metadata");
+      if (plan.producer != k) {
+        TORCH_CHECK(phased[plan.producer], "declared phase source is not prepared");
+        phased[k] = phased[plan.producer];
+        continue;
+      }
       const auto& gin = plan.source;
       auto o = outside_source(x, gin, cin[k], host, keep, plan.read_rows);
       if (!o || o->at.size() != size_t(Grid::blocks(cin[k]))) return skip("a stride-2 input the phase run cannot read");
@@ -2650,12 +2655,12 @@ struct Exec : ExecBase {
       }
       TORCH_CHECK(shim_bo_sync_to_device(pb->bo) == 0, "failed to sync phase parameters: ", shim_last_error());
       std::vector<Targets> pt(static_cast<size_t>(nb));
-      StreamList runs;
+      const auto& runs = prerequisite_runs.at(k);
+      TORCH_CHECK(runs.size() == size_t(nb), "phase runs differ from declared metadata");
       for (int64_t b = 0; b < nb; ++b) {
         pt[size_t(b)][0] = {o->at[size_t(b)]};
         pt[size_t(b)][1] = {{pb->bo, static_cast<uint64_t>(b * (bw / 64)) * kObj}};
         pt[size_t(b)][2] = {{po->bo, static_cast<uint64_t>(b * bw * 2)}};
-        runs.push_back(pstream[size_t(pidx[k])]);
       }
       submit(*pprog, runs, pt, po->bo, "npu_chain.phase");
       keep.push_back(pb);
@@ -2681,7 +2686,9 @@ struct Exec : ExecBase {
       pt[0][0] = {o->at[0]};
       pt[0][1] = {{pb->bo, 0}};
       pt[0][2] = {{out[k]->bo, 0}};
-      submit(*pprog, {pstream[size_t(pidx[k])]}, pt, out[k]->bo, "npu_chain.pool");
+      const auto& runs = prerequisite_runs.at(k);
+      TORCH_CHECK(runs.size() == 1, "pool runs differ from declared metadata");
+      submit(*pprog, runs, pt, out[k]->bo, "npu_chain.pool");
       keep.push_back(pb);
     }
     return true;

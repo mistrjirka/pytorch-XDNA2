@@ -71,6 +71,7 @@ struct Exec;
 struct Handler {coefficient_layout::Plan(Exec::*coefficient_destination)(size_t,int64_t,int64_t,int64_t)=nullptr;};
 struct Exec {
   struct SplitRows {size_t bytes;program_stream::Required<window_stream::Split> split;int64_t blocks;size_t producer;};
+  struct PhaseRows {Grid source;int64_t read_rows;size_t bytes,written;size_t producer;};
   struct CoefficientWindow {coefficient_layout::Plan layout;WindowStream descriptor;};
   struct TapRecipe {window_stream::TapRows recipe;program_partition::Requirement needs;int64_t blocks;};
   struct Source {std::vector<int> at;int64_t rs;};
@@ -112,9 +113,10 @@ struct Exec {
   std::vector<std::vector<Entry>> geometry_streams{5};
   std::vector<bool> tc=std::vector<bool>(5,false);
   std::vector<bool> s2{true,true,true,false,false},pool{false,false,false,true,true},mx{false,false,false,false,true};
-  std::vector<std::variant<std::monostate,SplitRows>> auxiliary=std::vector<std::variant<std::monostate,SplitRows>>(5);
+  std::vector<std::variant<std::monostate,SplitRows,PhaseRows>> auxiliary=std::vector<std::variant<std::monostate,SplitRows,PhaseRows>>(5);
   std::vector<int> pidx=std::vector<int>(5,-1);
   std::vector<Entry> pstream;
+  std::vector<std::vector<Entry>> prerequisite_runs{5};
   std::vector<CoefTarget> coef{5};
   std::vector<std::optional<CoefficientWindow>> coefficient_plans{5};
   const Node& node(size_t k)const{return nodes.at(k);}
@@ -128,14 +130,30 @@ int main(){
 SETUP
   compiler_catalogue.validate();
   Exec e;e.auxiliary[2]=e.describe_split_rows(2);e.nodes[3].input.shape={1,256,32,32};
+  e.auxiliary[0]=Exec::PhaseRows{e.g,324,1024,1024,e.shared_producer<Exec::PhaseRows>(0)};
+  e.auxiliary[1]=Exec::PhaseRows{e.g,324,1024,1024,e.shared_producer<Exec::PhaseRows>(1)};
   e.prerequisite_streams();
   assert(e.pstream.size()==2 && e.pidx==std::vector<int>({0,0,-1,1,-1}));
+  assert(e.prerequisite_runs[0].size()==1 && e.prerequisite_runs[1].empty() && e.prerequisite_runs[2].empty());
+  assert(e.prerequisite_runs[3].size()==1 && e.prerequisite_runs[4].empty());
+  assert(e.prerequisite_runs[0][0].key==e.pstream[0].key && e.prerequisite_runs[3][0].key==e.pstream[1].key);
+  assert(std::get<Exec::PhaseRows>(e.auxiliary[1]).producer==0);
+  e.prerequisite_streams();assert(e.prerequisite_runs[0].size()==1 && e.prerequisite_runs[3].size()==1);
+  Exec roots;roots.auxiliary[0]=Exec::PhaseRows{roots.g,324,1024,1024,roots.shared_producer<Exec::PhaseRows>(0)};
+  roots.nodes[1].input.identity=1;assert(roots.shared_producer<Exec::PhaseRows>(1)==1);
+  roots.auxiliary[1]=Exec::PhaseRows{roots.g,324,1024,1024,roots.shared_producer<Exec::PhaseRows>(1)};
+  roots.nodes[2].input=roots.nodes[1].input;assert(roots.shared_producer<Exec::PhaseRows>(2)==1);
+  assert(roots.shared_producer<Exec::SplitRows>(2)==2);
   const auto& phase=e.pstream[0].descriptor;const auto& pool=e.pstream[1].descriptor;
   assert(phase.phase==16 && phase.groups==2 && phase.wp==18 && phase.chunks==2 && phase.in_cin==128 && phase.out_rs==0);
   assert(pool.pool==32 && pool.groups==1 && pool.wp==34 && pool.chunks==2 && pool.in_cin==128);
   // Multi-block phase output keeps the existing explicit full row stride.
   Exec wide;wide.auxiliary[2]=wide.describe_split_rows(2);wide.cin[0]=256;wide.nodes[0].input.shape[1]=256;
+  wide.nodes[1].input.identity=1;
+  wide.auxiliary[0]=Exec::PhaseRows{wide.g,324,1024,1024,wide.shared_producer<Exec::PhaseRows>(0)};
+  wide.auxiliary[1]=Exec::PhaseRows{wide.g,324,1024,1024,wide.shared_producer<Exec::PhaseRows>(1)};
   wide.prerequisite_streams();
+  assert(wide.prerequisite_runs[0].size()==2 && wide.prerequisite_runs[1].size()==1);
   assert(wide.pstream[0].descriptor.out_rs==1024 && wide.pidx[0]!=wide.pidx[1]);
   Handler matrix{&Exec::matrix},identity{&Exec::identity},missing;
   e.S[1].handler=&matrix;e.S[2].handler=&identity;
