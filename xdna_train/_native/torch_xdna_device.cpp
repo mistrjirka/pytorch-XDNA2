@@ -10784,8 +10784,7 @@ void run_lazy_result(DeferredNode& n, LazyResult kind) {
 }
 
 // Chooses this structure's programs from its declared kernels, before any graph
-// effect. A submission spanning two images keeps its compatibility program.
-// TODO(B5): split such a submission at the chosen boundary.
+// effect. A submission spanning two images runs as one submission per image.
 void select_step_programs(const execution_pipeline::Timeline& timeline, const step_schedule::Declarations& schedule,
                           std::multimap<size_t, std::unique_ptr<chain_exec::ExecBase>>& prepared,
                           chain_exec::StepSelection& selection) {
@@ -10825,11 +10824,11 @@ void select_step_programs(const execution_pipeline::Timeline& timeline, const st
     const size_t first = offsets.at(next++);
     const size_t count = execution->declared_kernels().size();
     if (!count) continue;
+    execution->selected_kernels.assign(selection.programs.begin() + first, selection.programs.begin() + first + count);
     const auto& program = selection.programs.at(first);
-    const bool single = std::all_of(selection.programs.begin() + first, selection.programs.begin() + first + count,
-                                    [&](const auto& other) { return other == program; });
-    if (single) execution->selected_program = program;
-    else chain_exec::g_unselected_split_submissions.fetch_add(1, std::memory_order_relaxed);
+    if (!std::all_of(execution->selected_kernels.begin(), execution->selected_kernels.end(),
+                     [&](const auto& other) { return other == program; }))
+      chain_exec::g_split_submissions.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -12564,7 +12563,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_program_selection", [](bool on) { chain_exec::g_program_selection.store(on); });
   m.def("program_selection_stats", [] {
     return std::map<std::string, uint64_t>{{"selected", chain_exec::g_selected_submissions.load()},
-                                           {"split", chain_exec::g_unselected_split_submissions.load()}};
+                                           {"split", chain_exec::g_split_submissions.load()}};
   });
   // Test hook: the composed whole-step kernel schedule of each recorded flush.
   m.def("take_program_schedules", [] {

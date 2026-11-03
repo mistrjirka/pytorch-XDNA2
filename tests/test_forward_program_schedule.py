@@ -144,6 +144,12 @@ SETUP
   assert(kernels[0].needs.capabilities==c.select(stream("phase")).needs.capabilities);
   assert(kernels[1].needs.capabilities==c.select(stream("pool")).needs.capabilities);
   assert(kernels.back().needs.capabilities==c.select(reduce).needs.capabilities);
+  // Alignment names the declared kernel behind each stream, which is what lets
+  // a submission split where the whole-step choice moves to another image.
+  Exec aligned;aligned.S[0].handler=&conv;aligned.normal_recipes[0]=normal();
+  aligned.source_plans[0][0]=forward_row_values::PreparedInput{0};aligned.declare_forward_schedule();
+  assert((program_stream::align_schedule(aligned.program_stages,{merge,merge,main_stream},c)==std::vector<size_t>{0,0,1}));
+  assert((program_stream::align_schedule(aligned.program_stages,{main_stream},c)==std::vector<size_t>{1}));
   // A stage with no kernel is declared as no work, unlike a missing handler.
   Exec act;act.S[0].handler=&affine;declared(act,{});
   act.S[0].handler=&missing;bool rejected=false;

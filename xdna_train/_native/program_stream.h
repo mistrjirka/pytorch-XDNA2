@@ -228,23 +228,30 @@ struct ScheduledKernel {
       : needs(std::move(required)), optional_runs(optional) {}
 };
 
-inline void validate_schedule(const std::vector<ScheduledKernel>& declared,
-                              const StreamList& streams, const Catalogue& catalogue) {
+// The declared kernel each lowered stream implements. Rejects any mismatch.
+inline std::vector<size_t> align_schedule(const std::vector<ScheduledKernel>& declared,
+                                          const StreamList& streams, const Catalogue& catalogue) {
   const auto matches = [&](const ScheduledKernel& kernel, const Stream& stream) {
     const auto actual = catalogue.select(stream).needs;
     return kernel.needs.profile == actual.profile && kernel.needs.capabilities == actual.capabilities;
   };
-  size_t at = 0;
+  std::vector<size_t> assigned;
+  assigned.reserve(streams.size());
   for (size_t i = 0; i < declared.size(); ++i) {
     if (declared[i].optional_runs) {
-      while (at < streams.size() && matches(declared[i], streams[at])) ++at;
+      while (assigned.size() < streams.size() && matches(declared[i], streams[assigned.size()])) assigned.push_back(i);
       continue;
     }
-    if (at == streams.size()) throw std::invalid_argument("lowered stream count differs from declared program schedule");
-    if (!matches(declared[i], streams[at])) throw std::invalid_argument("lowered kernels differ from declared program stage " + std::to_string(i));
-    ++at;
+    if (assigned.size() == streams.size()) throw std::invalid_argument("lowered stream count differs from declared program schedule");
+    if (!matches(declared[i], streams[assigned.size()])) throw std::invalid_argument("lowered kernels differ from declared program stage " + std::to_string(i));
+    assigned.push_back(i);
   }
-  if (at != streams.size()) throw std::invalid_argument("lowered stream count differs from declared program schedule");
+  if (assigned.size() != streams.size()) throw std::invalid_argument("lowered stream count differs from declared program schedule");
+  return assigned;
+}
+inline void validate_schedule(const std::vector<ScheduledKernel>& declared,
+                              const StreamList& streams, const Catalogue& catalogue) {
+  align_schedule(declared, streams, catalogue);
 }
 
 inline Catalogue& catalogue() {

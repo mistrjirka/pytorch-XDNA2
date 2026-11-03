@@ -84,7 +84,7 @@ XdnaLazySegment act_segment(float slope) {
 // TODO(B5): off by default while each engine family migrates. Remove this switch
 // once dW, the optimizer and split submissions all load from the whole-step choice.
 std::atomic<bool> g_program_selection{false};
-std::atomic<uint64_t> g_selected_submissions{0}, g_unselected_split_submissions{0};
+std::atomic<uint64_t> g_selected_submissions{0}, g_split_submissions{0};
 struct SelectedProgram {
   std::string canonical;
   program_coordination::Cached image;
@@ -1024,7 +1024,11 @@ struct ExecBase {
   StreamList stream;
   std::vector<StreamList> geometry_streams;  // typed descriptors, no buffer targets
   std::vector<program_stream::ScheduledKernel> program_stages;  // kernel order, known before source data
-  std::shared_ptr<const SelectedProgram> selected_program;
+  // Per declared kernel. Consecutive streams on one image share a submission,
+  // and every stream ends with a full worker barrier, so any kernel can cut.
+  std::vector<std::shared_ptr<const SelectedProgram>> selected_kernels;
+  struct Segment { ChainProgram* program; size_t first, count; };
+  std::vector<Segment> segments;
   std::vector<Targets> targets;
   ChainProgram* prog = nullptr;
   std::optional<ScopedMappedCpu> phase;
@@ -1102,9 +1106,47 @@ struct ExecBase {
     }
     return view;
   }
+  bool load_selected_stream(size_t prerequisites) {
+    if (selected_kernels.empty() || stream.empty()) return false;
+    const auto assigned = program_stream::align_schedule(program_stages, stream, program_stream::catalogue());
+    segments.clear();
+    std::vector<const SelectedProgram*> owners;
+    for (size_t i = 0; i < stream.size(); ++i) {
+      const auto* owner = selected_kernels.at(prerequisites + assigned[i]).get();
+      if (owners.empty() || owners.back() != owner) {
+        owners.push_back(owner);
+        segments.push_back({nullptr, i, 0});
+      }
+      ++segments.back().count;
+    }
+    try {
+      for (size_t s = 0; s < segments.size(); ++s) {
+        const auto first = stream.begin() + segments[s].first;
+        segments[s].program = selected_chain_program(*owners[s], rt, StreamList(first, first + segments[s].count));
+      }
+    } catch (const std::runtime_error& error) {
+      // A stream the design cannot build is missing coverage, not a resource
+      // split. The compatibility path reports it and keeps the existing fallback.
+      if (lazy_debug()) std::fprintf(stderr, "lazy %s: selected stream failed: %s\n", contract.what, error.what());
+      segments.clear();
+      return false;
+    }
+    prog = segments.front().program;
+    g_selected_submissions.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
   void dispatch() {
     phase.reset();
-    chain_exec::submit(*prog, stream, targets, scratch->bo, contract.submission_label);
+    if (segments.size() < 2) {
+      chain_exec::submit(*prog, stream, targets, scratch->bo, contract.submission_label);
+      return;
+    }
+    for (const auto& segment : segments) {
+      const auto first = stream.begin() + segment.first;
+      const auto bound = targets.begin() + segment.first;
+      std::vector<Targets> part(bound, bound + segment.count);
+      chain_exec::submit(*segment.program, StreamList(first, first + segment.count), part, scratch->bo, contract.submission_label);
+    }
   }
   template <class T> std::vector<T> per_stage(T v = T()) const { return std::vector<T>(n_st, v); }
   bool skip(const char* why) const {
@@ -1337,6 +1379,7 @@ struct Exec : ExecBase {
   std::vector<size_t> coef_stream;
   StreamList pstream;
   std::vector<StreamList> prerequisite_runs = per_stage<StreamList>();
+  std::vector<ChainProgram*> stage_prerequisite = per_stage<ChainProgram*>(nullptr);
   std::vector<int> pidx = per_stage<int>(-1);
   ChainProgram* pprog = nullptr;
   std::vector<std::shared_ptr<Conv3x3wPacked>> phased = per_stage<std::shared_ptr<Conv3x3wPacked>>();
@@ -2722,17 +2765,22 @@ struct Exec : ExecBase {
 
   bool load_programs() {
     program_stream::validate_schedule(program_stages, stream, program_stream::catalogue());
-    if (selected_program) {
-      prog = selected_chain_program(*selected_program, rt, stream);
-      if (!pstream.empty()) pprog = selected_chain_program(*selected_program, rt, pstream);
-      g_selected_submissions.fetch_add(1, std::memory_order_relaxed);
+    size_t prerequisites = 0;
+    for (const auto& runs : prerequisite_runs) prerequisites += runs.size();
+    if (load_selected_stream(prerequisites)) {
+      // Runs of one stage share their kernel, so its first image serves them all.
+      size_t declared = 0;
+      for (size_t k = 0; k < n_st; ++k) {
+        if (prerequisite_runs[k].empty()) continue;
+        stage_prerequisite[k] = selected_chain_program(*selected_kernels.at(declared), rt, prerequisite_runs[k]);
+        declared += prerequisite_runs[k].size();
+      }
       return true;
     }
     const char* why = nullptr;
     prog = ready_program(rt, c.program, stream, &why);
     if (!prog) return skip(why);
     if (!pstream.empty()) {
-      // Compatibility image assignment, for submissions without a selected program.
       pprog = ready_program(rt, "phase+pool", pstream, &why);
       if (!pprog) return skip(why);
     }
@@ -2789,7 +2837,7 @@ struct Exec : ExecBase {
         pt[size_t(b)][1] = {{pb->bo, static_cast<uint64_t>(b * (bw / 64)) * kObj}};
         pt[size_t(b)][2] = {{po->bo, static_cast<uint64_t>(b * bw * 2)}};
       }
-      submit(*pprog, runs, pt, po->bo, "npu_chain.phase");
+      submit(stage_prerequisite[k] ? *stage_prerequisite[k] : *pprog, runs, pt, po->bo, "npu_chain.phase");
       keep.push_back(pb);
       phased[k] = po;
     }
@@ -2815,7 +2863,7 @@ struct Exec : ExecBase {
       pt[0][2] = {{out[k]->bo, 0}};
       const auto& runs = prerequisite_runs.at(k);
       TORCH_CHECK(runs.size() == 1, "pool runs differ from declared metadata");
-      submit(*pprog, runs, pt, out[k]->bo, "npu_chain.pool");
+      submit(stage_prerequisite[k] ? *stage_prerequisite[k] : *pprog, runs, pt, out[k]->bo, "npu_chain.pool");
       keep.push_back(pb);
     }
     return true;
@@ -4574,11 +4622,7 @@ struct Exec : ExecBase {
 
   bool load_programs() {
     program_stream::validate_schedule(program_stages, stream, program_stream::catalogue());
-    if (selected_program) {
-      prog = selected_chain_program(*selected_program, rt, stream);
-      g_selected_submissions.fetch_add(1, std::memory_order_relaxed);
-      return true;
-    }
+    if (load_selected_stream(0)) return true;
     const char* why = nullptr;
     prog = ready_program(rt, c.program, stream, &why);
     if (!prog) return skip(why);

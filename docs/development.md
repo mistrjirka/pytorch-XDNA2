@@ -2073,12 +2073,12 @@ happens at use. A declared kernel never means the program must split there.
 
 `select_step_programs` chooses images from this list before any graph effect,
 and reuses the choice while the structure's kernels stay the same. A submission
-whose kernels all map to one image loads it, with streams lowered at that image's
-final ABI. This is behind the native test switch `set_program_selection`, off by
-default. All five benchmark models keep exact losses with it on.
+loads its image, with streams lowered at that image's final ABI. A submission
+spanning two images runs as one submission per image, in order. This is behind
+the native test switch `set_program_selection`, off by default. All five benchmark
+models keep exact losses with it on.
 
-Open before it can become the default: a submission spanning two images still
-keeps its compatibility program, and dW and the optimizer still load the fixed
+Open before it can become the default: dW and the optimizer still load the fixed
 weight-update image.
 
 ### Actual forward prerequisite runs
