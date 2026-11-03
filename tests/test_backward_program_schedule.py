@@ -43,7 +43,7 @@ struct Exec {
   std::vector<int64_t>cw{128};
   std::vector<const Handler*>stage_handlers{1};
   std::vector<StreamList>geometry_streams{1};
-  std::vector<Need>program_stages;
+  std::vector<program_stream::ScheduledKernel>program_stages;
 ''' + records + methods + r'''
 };
 program_stream::Stream stream(const std::string& mode,bool pro=false,bool epi=false){
@@ -103,7 +103,7 @@ SETUP
   for(StreamList bad:{StreamList{coef},StreamList{materialize,coef},StreamList{coef,main}}){
     bool rejected=false;try{program_stream::validate_schedule(e.program_stages,bad,c);}catch(const std::invalid_argument&){rejected=true;}assert(rejected);
   }
-  e.program_stages[0].profile="foreign";bool rejected=false;try{program_stream::validate_schedule(e.program_stages,{coef,materialize},c);}catch(const std::invalid_argument&){rejected=true;}assert(rejected);
+  e.program_stages[0].needs.profile="foreign";bool rejected=false;try{program_stream::validate_schedule(e.program_stages,{coef,materialize},c);}catch(const std::invalid_argument&){rejected=true;}assert(rejected);
   e.stage_handlers[0]=&missing;rejected=false;try{e.declare_program_schedule();}catch(const std::runtime_error&){rejected=true;}assert(rejected);
   Exec empty;empty.n_st=0;check(empty,{});
 }

@@ -980,6 +980,7 @@ struct ExecBase {
   HostInputs host;
   StreamList stream;
   std::vector<StreamList> geometry_streams;  // typed descriptors, no buffer targets
+  std::vector<program_stream::ScheduledKernel> program_stages;  // kernel order, known before source data
   std::vector<Targets> targets;
   ChainProgram* prog = nullptr;
   std::optional<ScopedMappedCpu> phase;
@@ -1125,6 +1126,7 @@ struct Handler {
   void (Exec::*prepare_boundary)(size_t, const at::Tensor&, Source&) = nullptr;
   void (Exec::*declare_geometry_streams)(size_t) = nullptr;
   window_stream::Normal (Exec::*describe_normal_recipe)(size_t) = nullptr;
+  void (Exec::*declare_program_stages)(size_t) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -1452,6 +1454,7 @@ struct Exec : ExecBase {
     prerequisite_streams();
     for (size_t k = 0; k < n_st; ++k)
       if (const auto declare = S[k].handler->declare_geometry_streams) (this->*declare)(k);
+    declare_forward_schedule();
     return true;
   }
 
@@ -2534,6 +2537,71 @@ struct Exec : ExecBase {
     return true;
   }
 
+  void schedule_stream(const StreamList::value_type& entry, size_t runs = 1) {
+    program_stages.insert(program_stages.end(), runs, program_stream::catalogue().select(entry).needs);
+  }
+  void schedule_split(size_t k) {
+    const auto* declared = split_rows(k);
+    if (declared && declared->producer == k)
+      program_stages.insert(program_stages.end(), size_t(declared->blocks), declared->split.needs);
+  }
+  // Materialization can remove a declared resize, and a boundary value can add
+  // one. Its kernel stays declared while only its run count waits for the format.
+  void schedule_composite_merges(size_t k) {
+    bool possible;
+    if (S[k].parts && declared_parts[k]) {
+      possible = false;
+      for (const auto& part : *declared_parts[k]) possible = possible || part.up != 1;
+    } else {
+      const auto& source = source_plans[k][0];
+      possible = S[k].parts || !source || !std::holds_alternative<forward_row_values::Value>(*source);
+    }
+    if (!possible) return;
+    program_stream::WindowSelectors fields{};
+    fields[program_stream::selector_index("merge")] = 1;
+    program_stages.emplace_back(program_stream::catalogue().select_features("conv3x3w", program_stream::window_features(fields)).needs, true);
+  }
+  void declare_conv_program_stages(size_t k) {
+    const size_t outputs = size_t(Grid::blocks(cout[k]));
+    if (tc[k]) {
+      const auto& plan = tap_recipes.at(k).value();
+      for (int64_t output = 0; output < plan.blocks; ++output) {
+        program_stages.insert(program_stages.end(), 4, plan.needs);
+        schedule_stream(geometry_streams.at(k).at(0));
+      }
+    } else if (s2[k]) {
+      schedule_split(k);
+      schedule_stream(geometry_streams.at(k).at(0), outputs);
+    } else {
+      schedule_composite_merges(k);
+      program_stages.insert(program_stages.end(), outputs, normal_recipes.at(k).value().needs);
+    }
+  }
+  void declare_coef_program_stages(size_t k) {
+    if (coef[k].stage < 0) return;
+    const auto& plan = coefficient_plans.at(k).value();
+    StreamList entry;
+    add_stream(entry, plan.descriptor);
+    schedule_stream(entry.at(0), plan.layout.writes.size());
+  }
+  void declare_sum_program_stages(size_t k) {
+    program_stages.insert(program_stages.end(), size_t(Grid::blocks(cout[k])), normal_recipes.at(k).value().needs);
+  }
+  void declare_max_program_stages(size_t k) {
+    if (!mx[k]) return;
+    schedule_split(k);
+    schedule_stream(geometry_streams.at(k).at(0), size_t(cin[k] / 64));
+  }
+  // Phase and pool prerequisites keep their own retained run lists.
+  void declare_forward_schedule() {
+    program_stages.clear();
+    for (size_t k = 0; k < n_st; ++k) {
+      const auto declare = S[k].handler->declare_program_stages;
+      TORCH_CHECK(declare, "forward handler has no declared kernel schedule");
+      (this->*declare)(k);
+    }
+  }
+
   void lower_conv(size_t k) {
     if (tc[k]) streams_tconv(k);
     else if (s2[k]) streams_s2(k);
@@ -2600,6 +2668,7 @@ struct Exec : ExecBase {
   }
 
   bool load_programs() {
+    program_stream::validate_schedule(program_stages, stream, program_stream::catalogue());
     const char* why = nullptr;
     prog = ready_program(rt, c.program, stream, &why);
     if (!prog) return skip(why);
@@ -2866,27 +2935,32 @@ const std::map<std::string, Handler>& handlers() {
                      &Exec::declare_conv_output, &Exec::allocate_rows,
                      &Exec::prepare_conv_inputs, &Exec::bind_conv_inputs, 1, std::nullopt,
                      &Exec::declare_conv_packing, &Exec::matrix_coefficients,
-                     nullptr, nullptr, nullptr, nullptr, &Exec::declare_conv_geometry_streams, &Exec::describe_conv_recipe}},
+                     nullptr, nullptr, nullptr, nullptr, &Exec::declare_conv_geometry_streams, &Exec::describe_conv_recipe,
+                     &Exec::declare_conv_program_stages}},
     {"window.coef", {"bn", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_coef, &Exec::host_coefficients, &Exec::results_rows,
                      &Exec::declare_coef_output, &Exec::no_stage_work,
                      &Exec::prepare_inputs, &Exec::no_stage_work, 0, std::nullopt,
-                     nullptr, nullptr, &Exec::declare_coefficient_relations, nullptr, &Exec::publish_coefficient_statistics}},
+                     nullptr, nullptr, &Exec::declare_coefficient_relations, nullptr, &Exec::publish_coefficient_statistics,
+                     nullptr, nullptr, nullptr, &Exec::declare_coef_program_stages}},
     {"window.affine", {"act", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                        &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_rows,
                        &Exec::declare_activation_output, &Exec::no_stage_work,
                        &Exec::prepare_inputs, &Exec::no_stage_work, 0, size_t(0),
-                       nullptr, nullptr, nullptr, &Exec::act_slope}},
+                       nullptr, nullptr, nullptr, &Exec::act_slope,
+                       nullptr, nullptr, nullptr, nullptr, &Exec::no_stage_work}},
     {"window.sum", {"add", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                     &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
                     &Exec::declare_sum_output, &Exec::allocate_rows,
                     &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients,
-                    nullptr, nullptr, nullptr, &Exec::prepare_sum_boundary, nullptr, &Exec::describe_sum_recipe}},
+                    nullptr, nullptr, nullptr, &Exec::prepare_sum_boundary, nullptr, &Exec::describe_sum_recipe,
+                    &Exec::declare_sum_program_stages}},
     {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,
                      &Exec::prepare_inputs, &Exec::no_stage_work, 0, std::nullopt,
-                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &Exec::declare_max_geometry_streams}},
+                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &Exec::declare_max_geometry_streams,
+                     nullptr, &Exec::declare_max_program_stages}},
   };
   return registered;
 }
@@ -2987,7 +3061,6 @@ struct Exec : ExecBase {
     StreamList::value_type descriptor;
   };
   std::vector<std::optional<EpilogueWindow>> epilogue_windows = per_stage<std::optional<EpilogueWindow>>();
-  std::vector<program_partition::Requirement> program_stages;
 
   // C > 128: per 128-channel block (Grid::blocks).  A dX stage runs one
   // stream per output block (all dY chunks, that block's identity chunks,

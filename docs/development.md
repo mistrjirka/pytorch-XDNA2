@@ -2054,6 +2054,20 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Forward kernel schedule
+
+Forward metadata now declares its main-stream kernel order before source data,
+through registered handlers, as backward metadata already does. `load_programs`
+checks every lowered stream against it before loading.
+
+Composite merge movers are the one late count. A materialized input drops a
+declared resize, and a boundary value can add one. They stay declared as optional
+runs of a known kernel, so the kernel is never absent from the schedule. Internal
+row sources declare no mover and reject one.
+
+This declares order per submission. Joining forward, backward, dW and optimizer
+into one whole-step caller, and loading programs from it, remain open.
+
 ### Actual forward prerequisite runs
 
 Phase fallback recipes now declare their producer with the same exact-Tensor

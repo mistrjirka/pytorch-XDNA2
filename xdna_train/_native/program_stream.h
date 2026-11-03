@@ -219,14 +219,32 @@ public:
   Selection select(const Stream& stream) const { return select(stream.family, stream.selectors); }
 
 };
-inline void validate_schedule(const std::vector<program_partition::Requirement>& declared,
+// One declared kernel in execution order. Some movers exist only for a physical
+// source format known at execution: they stay declared, with a late run count.
+struct ScheduledKernel {
+  program_partition::Requirement needs;
+  bool optional_runs = false;  // zero or more runs, adjacent to their consumer
+  ScheduledKernel(program_partition::Requirement required, bool optional = false)
+      : needs(std::move(required)), optional_runs(optional) {}
+};
+
+inline void validate_schedule(const std::vector<ScheduledKernel>& declared,
                               const StreamList& streams, const Catalogue& catalogue) {
-  if (declared.size() != streams.size()) throw std::invalid_argument("lowered stream count differs from declared program schedule");
-  for (size_t i = 0; i < streams.size(); ++i) {
-    const auto actual = catalogue.select(streams[i]).needs;
-    if (declared[i].profile != actual.profile || declared[i].capabilities != actual.capabilities)
-      throw std::invalid_argument("lowered kernels differ from declared program stage " + std::to_string(i));
+  const auto matches = [&](const ScheduledKernel& kernel, const Stream& stream) {
+    const auto actual = catalogue.select(stream).needs;
+    return kernel.needs.profile == actual.profile && kernel.needs.capabilities == actual.capabilities;
+  };
+  size_t at = 0;
+  for (size_t i = 0; i < declared.size(); ++i) {
+    if (declared[i].optional_runs) {
+      while (at < streams.size() && matches(declared[i], streams[at])) ++at;
+      continue;
+    }
+    if (at == streams.size()) throw std::invalid_argument("lowered stream count differs from declared program schedule");
+    if (!matches(declared[i], streams[at])) throw std::invalid_argument("lowered kernels differ from declared program stage " + std::to_string(i));
+    ++at;
   }
+  if (at != streams.size()) throw std::invalid_argument("lowered stream count differs from declared program schedule");
 }
 
 inline Catalogue& catalogue() {
