@@ -24,6 +24,7 @@ class ForwardProgramScheduleTest(unittest.TestCase):
 #include "window_stream.h"
 #include "coefficient_layout.h"
 #include "forward_row_values.h"
+#include "step_schedule.h"
 #include <cassert>
 #include <variant>
 #define TORCH_CHECK(ok,...) do{if(!(ok))throw std::runtime_error("missing handler");}while(false)
@@ -36,7 +37,8 @@ struct Geometry {int64_t channels,up;};
 struct Exec;
 struct Handler {void(Exec::*declare_program_stages)(size_t)=nullptr;};
 struct Stage {const Handler* handler=nullptr;std::optional<int> parts;};
-struct Exec {
+struct Base {virtual ~Base()=default;virtual step_schedule::Kernels declared_kernels()const{return {};}};
+struct Exec : Base {
   struct SplitRows {program_stream::Required<window_stream::Split> split;int64_t blocks;size_t producer;};
   struct TapRecipe {program_partition::Requirement needs;int64_t blocks;};
   struct CoefficientWindow {coefficient_layout::Plan layout;WindowStream descriptor;};
@@ -53,6 +55,7 @@ struct Exec {
   std::vector<std::optional<TapRecipe>> tap_recipes{1};
   std::vector<std::optional<CoefficientWindow>> coefficient_plans{1};
   std::vector<StreamList> geometry_streams{1};
+  std::vector<StreamList> prerequisite_runs{1};
   std::vector<program_stream::ScheduledKernel> program_stages;
   const SplitRows* split_rows(size_t k)const{return splits[k]?&*splits[k]:nullptr;}
   void no_stage_work(size_t){}
@@ -133,6 +136,14 @@ SETUP
   StreamList entry;add_stream(entry,d);
   declared(bn,StreamList(bn.coefficient_plans[0]->layout.writes.size(),entry[0]));
   bn.coef[0].stage=-1;declared(bn,{});
+  // Prerequisites are separate submissions, declared before the main stream.
+  Exec prerun;prerun.S[0].handler=&max;prerun.mx[0]=true;prerun.geometry_streams[0]={reduce};
+  prerun.prerequisite_runs[0]={stream("phase"),stream("pool")};prerun.declare_forward_schedule();
+  const auto kernels=prerun.declared_kernels();
+  assert(kernels.size()==2+prerun.program_stages.size());
+  assert(kernels[0].needs.capabilities==c.select(stream("phase")).needs.capabilities);
+  assert(kernels[1].needs.capabilities==c.select(stream("pool")).needs.capabilities);
+  assert(kernels.back().needs.capabilities==c.select(reduce).needs.capabilities);
   // A stage with no kernel is declared as no work, unlike a missing handler.
   Exec act;act.S[0].handler=&affine;declared(act,{});
   act.S[0].handler=&missing;bool rejected=false;

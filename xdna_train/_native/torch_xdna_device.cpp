@@ -61,6 +61,7 @@
 #include "window_stream.h"
 #include "window_inputs.h"
 #include "execution_pipeline.h"
+#include "step_schedule.h"
 #include "conv_input_geometry.h"
 #include "dw_operand_geometry.h"
 #include "dw_stream.h"
@@ -10855,6 +10856,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   bool has_plan = false;
   std::shared_ptr<const execution_pipeline::Timeline> timeline;
   std::shared_ptr<const step_graph::Dataflow> provenance;
+  step_schedule::Declarations schedule;
   auto packing = std::make_shared<parameter_layout::Demands>();
   std::map<std::string, std::vector<std::pair<size_t,uint64_t>>> batch_scope;
   if (chain_dry_run().on || chain_exec_enabled()) {
@@ -10896,6 +10898,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
             [&](size_t producer) { return order.at(producer)->seq; }, packing, optimizer_execution::Origin::Captured);
       }
       for (const auto& dw : plan.dw_declarations) order[size_t(dw.node)]->dw_recipe = dw.recipe;
+      schedule = step_plan::deferred_schedule(plan);
     }
     for (const auto& sub : plan.subs) {
       if (sub.stages.empty()) continue;
@@ -10958,6 +10961,15 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       }
     for (const auto& [start, execution] : prepared)
       if (execution) execution->plan_row_handoffs(values);
+    // TODO(B5): passive so far. The whole-step chooser will consume this before
+    // any graph effect, replacing the per-submission fixed program names.
+    for (const auto& [start, execution] : prepared)
+      if (execution) schedule.submissions.emplace(start, execution->declared_kernels());
+    if (timeline) {
+      auto& log = chain_exec::submission_log();
+      std::lock_guard<std::mutex> lock(log.mutex);
+      if (log.lowered_on) log.schedules.push_back(step_schedule::compose(*timeline, schedule));
+    }
     size_t consumer = 0;
     for (const auto& [start, execution] : prepared) {
       if (execution) execution->connect_saved_sources(saved_sources, consumer, start);
@@ -12495,6 +12507,31 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     });
   }
   m.def("set_npu_mode", [](int mode) { g_npu_mode.store(mode); });
+  // Test hook: the composed whole-step kernel schedule of each recorded flush.
+  m.def("take_program_schedules", [] {
+    namespace py = pybind11;
+    std::vector<step_schedule::Kernels> schedules;
+    {
+      auto& log = chain_exec::submission_log();
+      std::lock_guard<std::mutex> lock(log.mutex);
+      schedules = std::exchange(log.schedules, {});
+    }
+    py::list result;
+    for (const auto& kernels : schedules) {
+      py::list flush;
+      for (const auto& kernel : kernels) {
+        py::dict entry;
+        entry["profile"] = kernel.needs.profile;
+        py::list capabilities;
+        for (const auto& capability : kernel.needs.capabilities) capabilities.append(capability);
+        entry["capabilities"] = capabilities;
+        entry["optional"] = kernel.optional_runs;
+        flush.append(entry);
+      }
+      result.append(flush);
+    }
+    return result;
+  });
   // Test hook (plan B3 equivalence): start / stop recording submission
   // fingerprints; returns and clears what was recorded.
   m.def("record_submissions", [](bool on) {

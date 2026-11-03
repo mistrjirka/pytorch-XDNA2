@@ -48,6 +48,13 @@ for name in names:
         fingerprints.append(C.record_submissions(False))
         records = C.record_program_streams(False)
         lowered.append(records)
+        # Every kernel that ran must have been declared before any effect.
+        declared = {(k["profile"], tuple(sorted(k["capabilities"]))) for flush in C.take_program_schedules() for k in flush}
+        for record in records:
+            for stream in record["streams"]:
+                need = planner_catalogue.program_requirement(stream["request"])
+                actual = (need["profile"], tuple(sorted(need["capabilities"])))
+                assert actual in declared, (name, step, stream["key"], actual, sorted(declared))
         if not records:
             continue
         assert len(records) == len(fingerprints[-1])

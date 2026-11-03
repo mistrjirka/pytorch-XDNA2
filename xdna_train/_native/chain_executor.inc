@@ -149,6 +149,7 @@ struct SubmissionLog {
   bool on = false, lowered_on = false;
   std::vector<std::string> entries;
   std::vector<LoweredSubmission> lowered;
+  std::vector<step_schedule::Kernels> schedules;
 };
 SubmissionLog& submission_log() {
   static auto* log = new SubmissionLog();
@@ -1009,6 +1010,7 @@ struct ExecBase {
   }
   virtual bool prepare_metadata() = 0;
   virtual bool run() = 0;
+  virtual step_schedule::Kernels declared_kernels() const { return program_stages; }
   virtual void declare_values(row_declarations::Table& values) const = 0;
   // Project handoffs only after every producer has declared its output layout.
   virtual void plan_row_handoffs(const row_declarations::Table&) {}
@@ -2591,6 +2593,14 @@ struct Exec : ExecBase {
     if (!mx[k]) return;
     schedule_split(k);
     schedule_stream(geometry_streams.at(k).at(0), size_t(cin[k] / 64));
+  }
+  // Prerequisites are separate submissions that run before the main stream.
+  step_schedule::Kernels declared_kernels() const override {
+    step_schedule::Kernels kernels;
+    for (const auto& runs : prerequisite_runs)
+      for (const auto& run : runs) kernels.emplace_back(program_stream::catalogue().select(run).needs);
+    kernels.insert(kernels.end(), program_stages.begin(), program_stages.end());
+    return kernels;
   }
   // Phase and pool prerequisites keep their own retained run lists.
   void declare_forward_schedule() {

@@ -2065,8 +2065,14 @@ declared resize, and a boundary value can add one. They stay declared as optiona
 runs of a known kernel, so the kernel is never absent from the schedule. Internal
 row sources declare no mover and reject one.
 
-This declares order per submission. Joining forward, backward, dW and optimizer
-into one whole-step caller, and loading programs from it, remain open.
+`step_schedule::compose` joins these per-submission lists with deferred dW and
+optimizer kernels in timeline order, before any source exists. dW joins the
+optimizer that consumes it, or its own batch start after the last producer. Both
+have late run counts, because passes follow layouts and optimizer selection
+happens at use. A declared kernel never means the program must split there.
+
+The composed list is passive so far. The whole-step chooser that loads programs
+from it remains open.
 
 ### Actual forward prerequisite runs
 

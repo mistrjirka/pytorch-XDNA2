@@ -322,6 +322,33 @@ struct Plan {
   std::vector<int> dropped;            // nodes of submissions without an engine (plan_step reruns)
 };
 
+// Deferred kernels per node, before any job or state exists. Run counts depend
+// on layouts and on selection at use, so each stays declared with a late count.
+inline step_schedule::Declarations deferred_schedule(const Plan& plan) {
+  step_schedule::Declarations declared;
+  const auto add = [](step_schedule::Kernels& kernels, const program_partition::Requirement& needs) {
+    kernels.emplace_back(needs, true);
+  };
+  const auto geometry = [&](step_schedule::Kernels& kernels, const dw_execution::Geometry& candidate) {
+    if (const auto* native = std::get_if<dw_execution::Native>(&candidate)) add(kernels, native->work.needs);
+  };
+  for (const auto& dw : plan.dw_declarations) {
+    auto& kernels = declared.producers[size_t(dw.node)];
+    if (const auto* native = std::get_if<dw_execution::Native>(&dw.recipe)) {
+      add(kernels, native->work.needs);
+    } else {
+      const auto& transformed = std::get<dw_execution::Transformed>(dw.recipe);
+      geometry(kernels, transformed.primary);
+      if (transformed.stem) geometry(kernels, *transformed.stem);
+    }
+  }
+  for (const auto& step : plan.optimizer_steps) {
+    auto& kernels = declared.optimizers[size_t(step.node)];
+    for (const auto& parameter : step.parameters) add(kernels, parameter.initial.needs);
+  }
+  return declared;
+}
+
 // Batch timing is plan data, not a second schema scan in the executor.
 // A consuming submission owns its batch. Otherwise start after the final
 // producer has registered its work, preserving the last-dX barrier.
