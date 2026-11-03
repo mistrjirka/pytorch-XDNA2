@@ -2054,6 +2054,25 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Declared backward kernel schedule
+
+Backward metadata records one ordered kernel-requirement list before any
+source buffer, mask stride or runtime is available. Registered handlers declare
+the main window, coefficient/sum and standalone upsample sequences. Retained
+primitives supply attached upsample, pool-select/sum/merge, transposed split
+and four-phase dX/merge prerequisites, with their actual block counts.
+
+Before program loading, the common catalogue selector checks the count, order,
+profile and capabilities of every actual lowered stream against that list.
+Unknown source strides remain late executable arguments, not fake metadata.
+A missing declaration or changed kernel rejects before loading or dispatch.
+Pure actual-method tests cover narrow/multi-block inputs, computed/finished
+upsampling, pool2/pool3, phase groups, transposed split and mismatched stages.
+
+This supplies the backward part of the future common program schedule. The
+forward composite/live-sharing order and full dW/optimizer integration still
+need that common metadata contract before graph program selection activates.
+
 ### One native image-preparation path
 
 Stream preparation now derives real selector requirements and calls the same

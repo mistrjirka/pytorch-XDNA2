@@ -2948,6 +2948,7 @@ struct Handler {
   bool (Exec::*bind)(size_t);
   void (Exec::*declare_geometry_streams)(size_t) = nullptr;
   window_stream::MatrixRows (Exec::*describe_matrix_recipe)(size_t) = nullptr;
+  void (Exec::*declare_program_stages)(size_t) = nullptr;
 };
 const std::map<std::string, Handler>& handlers();
 
@@ -2966,6 +2967,7 @@ struct Exec : ExecBase {
     StreamList::value_type descriptor;
   };
   std::vector<std::optional<EpilogueWindow>> epilogue_windows = per_stage<std::optional<EpilogueWindow>>();
+  std::vector<program_partition::Requirement> program_stages;
 
   // C > 128: per 128-channel block (Grid::blocks).  A dX stage runs one
   // stream per output block (all dY chunks, that block's identity chunks,
@@ -3173,6 +3175,7 @@ struct Exec : ExecBase {
     }
     declare_internal_window_inputs();
     declare_internal_window_streams();
+    declare_program_schedule();
     return true;
   }
 
@@ -4250,6 +4253,54 @@ struct Exec : ExecBase {
     return true;
   }
 
+  void declare_window_program_stages(size_t k) {
+    for (int64_t block = 0; block < Grid::blocks(cw[k]); ++block)
+      program_stages.push_back(matrix_recipes.at(k).value().needs);
+  }
+  void declare_bn_program_stages(size_t k) {
+    const auto& catalogue = program_stream::catalogue();
+    for (int64_t block = 0; block < Grid::blocks(cw[k]); ++block) {
+      program_stages.push_back(catalogue.select(geometry_streams.at(k).at(0)).needs);
+      program_stages.push_back(catalogue.select(geometry_streams.at(k).at(1)).needs);
+    }
+  }
+  void declare_upsample_program_stages(size_t k) {
+    const auto& plan = upsample_recipes.at(k).value();
+    const auto sum = program_stream::catalogue().select(geometry_streams.at(k).at(0)).needs;
+    for (int64_t block = 0; block < plan.blocks; ++block) {
+      if (plan.window) program_stages.push_back(plan.window->needs);
+      program_stages.push_back(plan.split.needs);
+      program_stages.push_back(sum);
+    }
+  }
+  void declare_program_schedule() {
+    const auto& catalogue = program_stream::catalogue();
+    program_stages.clear();
+    for (size_t k = 0; k < n_st; ++k) {
+      if (!S[k].input_plan.upsample_stage()) {
+        if (const auto& up = upsample_recipes.at(k)) {
+          if (up->window) program_stages.push_back(up->window->needs);
+          program_stages.push_back(up->split.needs);
+        }
+        if (const auto& pool = pool_recipes.at(k)) {
+          for (int64_t index = 0; index < pool->selections; ++index) program_stages.push_back(pool->select.needs);
+          for (const auto& sum : pool->sums) program_stages.push_back(sum.needs);
+          program_stages.push_back(catalogue.select(pool->merge).needs);
+        }
+        if (const auto& split = transposed_splits.at(k)) program_stages.push_back(split->needs);
+        if (const auto& phase = phase_recipes.at(k)) {
+          for (int64_t block = 0; block < phase->blocks; ++block) {
+            for (const auto& window : phase->windows) program_stages.push_back(window.needs);
+            program_stages.push_back(catalogue.select(phase->merge).needs);
+          }
+        }
+      }
+      const auto declare = stage_handlers.at(k)->declare_program_stages;
+      TORCH_CHECK(declare, "backward stage has no program requirement declaration");
+      (this->*declare)(k);
+    }
+  }
+
   void declare_upsample_geometry_streams(size_t k) {
     const int64_t c = cw[k], cb = Grid::bw(c);
     const int64_t n4 = 4 * cb / 64;
@@ -4371,6 +4422,7 @@ struct Exec : ExecBase {
   }
 
   bool load_programs() {
+    program_stream::validate_schedule(program_stages, stream, program_stream::catalogue());
     const char* why = nullptr;
     prog = ready_program(rt, c.program, stream, &why);
     if (!prog) return skip(why);
@@ -4510,15 +4562,15 @@ struct Exec : ExecBase {
 const std::map<std::string, Handler>& handlers() {
   static const std::map<std::string, Handler> registered{
     {"window.epilogue", {"epi", true, &Exec::declare_window_output, &Exec::prepare_epi_mask, &Exec::prepare_epi_rows,
-                         &Exec::lower_window, &Exec::host_window, &Exec::bind_stage, nullptr, &Exec::describe_matrix_recipe}},
+                         &Exec::lower_window, &Exec::host_window, &Exec::bind_stage, nullptr, &Exec::describe_matrix_recipe, &Exec::declare_window_program_stages}},
     {"window.backward_coef", {"bnb", false, &Exec::declare_sum_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                              &Exec::lower_bn, &Exec::host_bn, &Exec::bind_bn, &Exec::declare_bn_geometry_streams}},
+                              &Exec::lower_bn, &Exec::host_bn, &Exec::bind_bn, &Exec::declare_bn_geometry_streams, nullptr, &Exec::declare_bn_program_stages}},
     {"window.gradient_sum", {"sum", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                             &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_matrix_recipe}},
+                             &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_matrix_recipe, &Exec::declare_window_program_stages}},
     {"window.dx", {"dx", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                   &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_matrix_recipe}},
+                   &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_matrix_recipe, &Exec::declare_window_program_stages}},
     {"window.upsample", {"up", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                         &Exec::lower_upsample, &Exec::host_up, &Exec::no_stage_data, &Exec::declare_upsample_geometry_streams}},
+                         &Exec::lower_upsample, &Exec::host_up, &Exec::no_stage_data, &Exec::declare_upsample_geometry_streams, nullptr, &Exec::declare_upsample_program_stages}},
   };
   return registered;
 }

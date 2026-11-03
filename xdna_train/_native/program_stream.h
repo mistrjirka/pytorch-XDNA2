@@ -219,6 +219,16 @@ public:
   Selection select(const Stream& stream) const { return select(stream.family, stream.selectors); }
 
 };
+inline void validate_schedule(const std::vector<program_partition::Requirement>& declared,
+                              const StreamList& streams, const Catalogue& catalogue) {
+  if (declared.size() != streams.size()) throw std::invalid_argument("lowered stream count differs from declared program schedule");
+  for (size_t i = 0; i < streams.size(); ++i) {
+    const auto actual = catalogue.select(streams[i]).needs;
+    if (declared[i].profile != actual.profile || declared[i].capabilities != actual.capabilities)
+      throw std::invalid_argument("lowered kernels differ from declared program stage " + std::to_string(i));
+  }
+}
+
 inline Catalogue& catalogue() {
   static auto* value = new Catalogue();  // set once, before graph execution
   return *value;
