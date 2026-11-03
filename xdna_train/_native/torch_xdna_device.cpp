@@ -2410,15 +2410,15 @@ struct IronBuildReport {
   bool thread_started = false;
   std::chrono::steady_clock::time_point t0{}, last_print{};
 
-  // XDNA_BUILD_JOBS, default min(4, max(1, cpus / 4)): a build is mostly one
-  // single-threaded compiler process plus short parallel phases.
+  // Independent compiler jobs can use every logical CPU. The shared slot
+  // limit applies across engine families, not once per worker pool.
   int max_jobs() {
     if (jobs == 0) {
       int n = 0;
       if (const char* raw = std::getenv("XDNA_BUILD_JOBS")) n = std::atoi(raw);
       if (n <= 0) {
         const int cpus = static_cast<int>(std::thread::hardware_concurrency());
-        n = std::min(4, std::max(1, cpus / 4));
+        n = std::max(1, cpus);
       }
       jobs = n;
     }

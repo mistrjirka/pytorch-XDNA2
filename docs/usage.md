@@ -177,8 +177,9 @@ Shapes are discovered while the first training step runs, which uses the CPU for
 convolutions whose program does not exist yet. At the end of that step (the
 optimizer step) training pauses until all requested programs are compiled, then
 continues on the NPU. Shapes that first appear later are handled the same way at
-the next optimizer step. Up to `XDNA_BUILD_JOBS` programs compile at once (default
-`min(4, max(1, cpus // 4))`). `xdna_train.wait_for_builds()` does the same wait on
+the next optimizer step. Up to `XDNA_BUILD_JOBS` programs compile at once (default:
+one job per logical CPU, 20 on a 20-thread machine). The limit is shared across
+engine families. `xdna_train.wait_for_builds()` does the same wait on
 demand (useful in scripts without an optimizer). Set `XDNA_WAIT_FOR_BUILDS=0` to
 keep the old behaviour (train on the CPU while programs compile in the background;
 the progress messages still appear).
