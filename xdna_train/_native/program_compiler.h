@@ -157,37 +157,31 @@ class Service {
   program_coordination::Plan prepare(const program_stream::StreamList& streams,
                                      const program_stream::Catalogue& catalogue,
                                      const std::vector<bool>& cuts = {}) {
-    for (;;) {
-      auto plan = program_coordination::coordinate(streams, catalogue, compiler_.root, compiler_.source, cuts);
-      if (plan.builds.empty()) {
-        if (auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result)) {
-          std::vector<std::pair<Job, Future>> jobs;
-          for (size_t i = 0; i < streams.size(); ++i) {
-            const auto& canonical = plan.choice.candidates.at(ready->programs.at(i)).identity;
-            Job job{compiler_, catalogue, canonical, streams[i]};
-            auto current = completed(job);
-            if (current) require_image(*current, plan.cached.at(canonical));
-            else jobs.emplace_back(job, request(job));
-          }
-          for (auto& [job, result] : jobs) {
-            result.get();
-            const auto current = completed(job);
-            if (!current) throw std::runtime_error("selected stream disappeared during compilation");
-            require_image(*current, plan.cached.at(job.request));
-          }
-        }
-        return plan;
-      }
+    catalogue.validate();
+    std::vector<program_partition::Requirement> requirements;
+    for (const auto& stream : streams) {
+      if (stream.key.empty() || stream.arguments.empty())
+        throw std::invalid_argument("a lowered stream needs its compiler key and arguments");
+      requirements.push_back(catalogue.select(stream).needs);
+    }
+    auto plan = prepare_images(requirements, catalogue, cuts);
+    if (auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result)) {
       std::vector<std::pair<Job, Future>> jobs;
-      for (const auto& build : plan.builds) {
-        Job job{compiler_, catalogue, build.request, streams.at(build.seed)};
-        jobs.emplace_back(job, request(job));
+      for (size_t i = 0; i < streams.size(); ++i) {
+        const auto& canonical = plan.choice.candidates.at(ready->programs.at(i)).identity;
+        Job job{compiler_, catalogue, canonical, streams[i]};
+        auto current = completed(job);
+        if (current) require_image(*current, plan.cached.at(canonical));
+        else jobs.emplace_back(job, request(job));
       }
       for (auto& [job, result] : jobs) {
         result.get();
-        if (!completed(job)) throw std::runtime_error("compiler result disappeared after completion");
+        const auto current = completed(job);
+        if (!current) throw std::runtime_error("selected stream disappeared during compilation");
+        require_image(*current, plan.cached.at(job.request));
       }
     }
+    return plan;
   }
 
   program_coordination::Plan prepare_images(const std::vector<program_partition::Requirement>& requirements,

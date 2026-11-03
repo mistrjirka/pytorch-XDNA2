@@ -2054,6 +2054,24 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### One native image-preparation path
+
+Stream preparation now derives real selector requirements and calls the same
+`prepare_images` service as metadata-only callers. The former seeded cold
+bootstrap loop is removed. Once verified images are selected, only missing
+actual streams lower at their final static identities.
+
+Image and stream completion remain distinct. An abnormal image exit fails its
+caller even if it left an independently verified image. A later call can reuse
+that image, but an abnormal stream exit still fails its own caller. Neither
+failure becomes a program boundary. Shared pending/wait/deduplication and
+compiler-slot ownership still cover both jobs.
+
+The real cold proof requires two compiler jobs: one keyless image result and
+one real stream result. Existing progress, concurrency, cached-failure,
+resource-conflict and final-ABI tests remain active. This removes the worker's
+bootstrap compatibility branch, not the still-unwired graph program chooser.
+
 ### Native requirement-only image jobs
 
 The native coordinator accepts kernel requirements directly, with no compiler

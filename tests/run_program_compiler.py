@@ -53,10 +53,15 @@ assert len(result["images"]) == 1 and result["images"][0]["request_identity"] ==
 path = cold / source / request.identity
 assert (path / "dw_g1_w18_c2_d2_p0_q0_xr128_dr128_g.bin").is_file()
 assert json.loads((path / "program.resources.json").read_text())["source_identity"] == source
+cold_logs = list((cold / source).glob("build-*.log"))
+assert len(cold_logs) == 2, "cold stream must prepare an image, then lower its stream"
+cold_results = [json.loads(path.read_text().splitlines()[-1]) for path in cold_logs]
+assert sum("key" not in result for result in cold_results) == 1
+assert sum("key" in result for result in cold_results) == 1
 warm = set((cold / source).glob("build-*.log"))
 assert C.compile_program_streams([streams[1]]) == result
 assert set((cold / source).glob("build-*.log")) == warm
-print("REAL NATIVE WORKER COLD IMAGE AND CHECKED READY RESULT OK", flush=True)
+print("REAL NATIVE WORKER IMAGE-FIRST BOOTSTRAP AND LATER CHECKED STREAM OK", flush=True)
 
 # Requirement-only preparation must not invent a key or complete a later stream.
 images = cold.with_name(cold.name + "_images")

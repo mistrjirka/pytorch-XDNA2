@@ -65,15 +65,16 @@ SETUP
         failures += result == Completion::Failed;
       }});
   if (mode == "fail" || mode == "noresult" || mode == "foreign" || mode == "badexit" || mode == "signal") {
-    for (int repeat = 0; repeat < 2; ++repeat) {
+    const int failed_jobs = mode == "badexit" ? 2 : 1;
+    for (int repeat = 0; repeat < (mode == "badexit" ? 3 : 2); ++repeat) {
       bool failed = false;
       try { service.prepare({streams[0]}, catalogue); }
       catch (const std::runtime_error&) { failed = true; }
-      // A fully verified image from a prior abnormal CLI exit can be read on
-      // its own later. It still cannot make the failed child a resource cut.
-      if (mode != "badexit" || repeat == 0) assert(failed);
+      // Each abnormal image/stream exit fails its own caller. A later call
+      // may consume the independently validated artifact, never a fake cut.
+      assert(failed == (mode != "badexit" || repeat < 2));
     }
-    assert(calls == 1 && queued == 1 && completed_jobs == 1 && conflicts == 0 && failures == 1);
+    assert(calls == failed_jobs && queued == failed_jobs && completed_jobs == failed_jobs && conflicts == 0 && failures == failed_jobs);
     return 0;
   }
   if (mode == "missing") {
