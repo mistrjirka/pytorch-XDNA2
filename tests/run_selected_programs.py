@@ -37,5 +37,6 @@ for step in range(4):
 stats = C.program_selection_stats()
 print(name, "losses", losses, "expected", expected, stats, flush=True)
 assert stats["selected"] > 0, "no submission ran on a selected program"
+assert stats["weight_update"] > 0, "no dW or optimizer stream ran on a selected program"
 assert losses == expected, "selected programs changed the numerics"
 print("SELECTED PROGRAMS EXACT", flush=True)

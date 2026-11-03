@@ -13,6 +13,8 @@
 
 namespace parameter_layout { class Demands; }
 
+namespace program_selection { struct Program; }
+
 namespace optimizer_execution {
 struct StateInputs {
   step_graph::Read parameter, first_moment, second_moment;
@@ -109,6 +111,8 @@ struct Invocation {
   std::vector<Gradient> gradients;
   std::shared_ptr<parameter_layout::Demands> packing;
   Origin origin = Origin::Captured;
+  // Per parameter request, from the whole-step choice. Empty: compatibility image.
+  std::vector<std::shared_ptr<const program_selection::Program>> programs;
 
   const deferred_batches::Demand* batch(const std::string& engine) const {
     const auto found = batches.find(engine);

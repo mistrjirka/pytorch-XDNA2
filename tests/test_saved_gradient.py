@@ -135,10 +135,13 @@ int main(){
 #include <string>
 #include <thread>
 #include <vector>
+#include <memory>
 struct ShimBo {};
 struct Conv3x3wDwPlan {};
-struct Conv3x3wDwJob {};
+namespace program_selection {struct Program {};}
+struct Conv3x3wDwJob {std::shared_ptr<const program_selection::Program> program;};
 struct ChainProgram {};
+using WeightUpdateOwners=std::vector<std::shared_ptr<const program_selection::Program>>;
 namespace chain_exec {
 using StreamList=std::vector<int>;
 using Targets=int;
@@ -167,7 +170,7 @@ struct XdnaConv3x3wDwRuntime {
     assert(!other_thread_can_lock());events.push_back(1);
     if(fail==1)throw std::runtime_error("load failed");program=17;
   }
-  void state_pass_entries(ChainProgram&,chain_exec::StreamList& streams,std::vector<int>& targets,
+  void state_pass_entries(ChainProgram*,chain_exec::StreamList& streams,std::vector<int>& targets,
                           ShimBo* s,const Conv3x3wDwPlan& p,const Conv3x3wDwJob& job){
     assert(!other_thread_can_lock() && s==state && &p==expected_plan && &job==expected_job);
     events.push_back(3);
@@ -184,6 +187,12 @@ void chain_exec::submit(ChainProgram&,const StreamList& streams,std::vector<Targ
   assert((streams==std::vector<int>{4,9}) && (targets==std::vector<int>{12,13}));
   events.push_back(4);
   if(fail==3)throw std::runtime_error("dispatch failed");
+}
+void submit_weight_update(ChainProgram* compatibility,const chain_exec::StreamList& stream,
+                          std::vector<chain_exec::Targets>& targets,const WeightUpdateOwners& owners,ShimBo* base,
+                          const char* label){
+  assert(owners.size()==stream.size());
+  chain_exec::submit(*compatibility,stream,targets,base,label);
 }
 ''' + method + r'''
 int main(){

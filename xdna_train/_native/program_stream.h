@@ -92,6 +92,7 @@ struct Catalogue {
   std::vector<Mode> modes;
   std::vector<std::pair<std::string, std::string>> attachments;
   std::map<std::string, std::set<std::string>> compatible;
+  std::map<std::string, int64_t> completion;  // private completion storage every stream writes
 
   void validate() const {
     if (target.empty() || profile.empty() || engine_of.empty() || fields.empty() || modes.empty() ||

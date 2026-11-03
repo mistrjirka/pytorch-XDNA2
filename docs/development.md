@@ -2078,8 +2078,13 @@ spanning two images runs as one submission per image, in order. This is behind
 the native test switch `set_program_selection`, off by default. All five benchmark
 models keep exact losses with it on.
 
-Open before it can become the default: dW and the optimizer still load the fixed
+dW jobs and optimizer steps hold the image their schedule position chose. Their
+submission splits where the image changes, so a state dW still completes before
+the optimizer step that reads it. Compatibility streams stay on the fixed
 weight-update image.
+
+Open before it can become the default: legacy readiness checks and contexts still
+run beside the selected path, and the planner still reports `program_for` names.
 
 ### Actual forward prerequisite runs
 

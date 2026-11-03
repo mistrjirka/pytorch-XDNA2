@@ -23,6 +23,7 @@ class DwBatchTest(unittest.TestCase):
         batch = section("struct DwBatch {", "// Planned consumers")
         claims = section("DwBatch claim_pending_dws(", "// The batch's passes")
         emission = section("void add_dw_batch(", "// A reader needs one registered dW.")
+        submission = section("using WeightUpdateOwners =", "void XdnaConv3x3wDwRuntime::compute_state(")
         reader = section("void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {",
                          "// ---- Optimizer engine")
         state_claim = section("bool claim_state_dw(", "struct ParameterStates {")
@@ -72,7 +73,9 @@ struct Conv3x3wDwPlan {
   Conv3x3wDwPlan& operator=(const Conv3x3wDwPlan&)=default;
   Conv3x3wDwPlan& operator=(Conv3x3wDwPlan&&) noexcept=default;
 };
+namespace program_selection {struct Program {int image=0;};}
 struct Conv3x3wDwJob {
+  std::shared_ptr<const program_selection::Program> program;
   std::optional<uint64_t> producer;
   std::shared_ptr<const deferred_batches::Bound> batch;
   std::shared_ptr<int> operand;
@@ -101,13 +104,13 @@ struct XdnaConv3x3wDwRuntime {
   std::mutex mutex;std::optional<int> program=1;
   bool fail_load=false,fail_emit=false;
   void load_kernel(){if(fail_load)throw std::runtime_error("fixture load failure");}
-  void pass_entries(ChainProgram&,chain_exec::StreamList& stream,std::vector<uint64_t>& targets,
+  void pass_entries(ChainProgram*,chain_exec::StreamList& stream,std::vector<uint64_t>& targets,
                     ShimBo*,uint64_t off,const Conv3x3wDwPlan& p,const Conv3x3wDwJob&){
     assert(!other_can_lock(mutex));events.push_back("host"+std::to_string(p.tag));
     if(fail_emit)throw std::runtime_error("fixture emission failure");
     for(size_t i=0;i<p.passes.size();++i){stream.push_back(p.tag);targets.push_back(off+i*kPassBytes);}
   }
-  void state_pass_entries(ChainProgram&,chain_exec::StreamList& stream,std::vector<uint64_t>& targets,
+  void state_pass_entries(ChainProgram*,chain_exec::StreamList& stream,std::vector<uint64_t>& targets,
                           ShimBo*,const Conv3x3wDwPlan& p,const Conv3x3wDwJob&){
     assert(!other_can_lock(mutex));events.push_back("state"+std::to_string(p.tag));
     if(fail_emit)throw std::runtime_error("fixture emission failure");
@@ -122,6 +125,11 @@ struct XdnaConv3x3wDwRuntime {
   static void stride2_taps(uint16_t* output,const uint16_t* phase,const Conv3x3wDwPlan&){++remaps;output[0]=phase[0]+100;}
 };
 ChainProgram& weight_update_program(int image){static ChainProgram p;assert(image==1);return p;}
+std::vector<std::vector<int>> selected_parts;
+ChainProgram* selected_chain_program(const program_selection::Program& selected,const chain_exec::StreamList& part){
+  static ChainProgram p;selected_parts.push_back(part);selected_parts.back().push_back(-selected.image);return &p;
+}
+''' + submission + r'''
 ''' + outputs + r'''
 struct PendingDws {std::mutex m;std::vector<PendingDw> v;};
 PendingDws& pending_dws(){static PendingDws p;return p;}
@@ -139,6 +147,22 @@ int main(){
   static_assert(std::is_nothrow_move_constructible_v<DwBatch::Item>);
   XdnaConv3x3wDwRuntime runtime,foreign;foreign.program=2;
   ChainProgram program;
+  {  // An image change splits one submission and keeps stream order. Each stream keeps its own image.
+    auto image=std::make_shared<program_selection::Program>();image->image=7;
+    chain_exec::StreamList streams{1,2,3,4};std::vector<uint64_t> targets{0,0,0,0};
+    WeightUpdateOwners owners{nullptr,image,image,nullptr};
+    ChainProgram compatibility;events.clear();selected_parts.clear();
+    submit_weight_update(&compatibility,streams,targets,owners,nullptr,"fixture");
+    assert((events==std::vector<std::string>{"submit","submit","submit"}));
+    assert((selected_parts==std::vector<std::vector<int>>{{2,3,-7}}));
+    owners.pop_back();bool rejected=false;
+    try{submit_weight_update(&compatibility,streams,targets,owners,nullptr,"fixture");}catch(const std::runtime_error&){rejected=true;}
+    assert(rejected);
+    // No compatibility program exists for a stream without a choice: never a silent skip.
+    owners={nullptr,image,image,nullptr};rejected=false;
+    try{submit_weight_update(nullptr,streams,targets,owners,nullptr,"fixture");}catch(const std::runtime_error&){rejected=true;}
+    assert(rejected);
+  }
   auto item=[&](int tag,DwOutput output,int passes=1,XdnaConv3x3wDwRuntime* rt=nullptr){
     auto job=std::make_shared<DeferredHostJob>();assert(job->claim());
     Conv3x3wDwPlan plan;plan.tag=tag;plan.passes.resize(passes);
@@ -159,10 +183,10 @@ int main(){
     state.reset();assert(!weak.expired());
     int old_alloc=allocations,old_unpack=unpacks,old_remap=remaps;
     events.clear();runtime.fail_emit=failure==1;runtime.fail_load=failure==6;
-    chain_exec::StreamList streams;std::vector<uint64_t> targets;
+    chain_exec::StreamList streams;std::vector<uint64_t> targets;WeightUpdateOwners owners;
     std::exception_ptr error;
     try{
-      add_dw_batch(work,program,streams,targets);
+      add_dw_batch(work,&program,streams,targets,owners);
       assert((streams==std::vector<int>{10,10,20,30}));
       assert((targets==std::vector<uint64_t>{0,16,0,32}));
       assert((events==std::vector<std::string>{"host10","state20","host30"}));
@@ -187,11 +211,20 @@ int main(){
     state_work.items.push_back(item(41,StateDwOutput{state}));
     state_work.items.push_back(item(42,StateDwOutput{state},1,&foreign));
     int old_alloc=allocations,old_unpack=unpacks;events.clear();
-    chain_exec::StreamList streams;std::vector<uint64_t> targets;
-    add_dw_batch(state_work,program,streams,targets);
+    chain_exec::StreamList streams;std::vector<uint64_t> targets;WeightUpdateOwners owners;
+    add_dw_batch(state_work,&program,streams,targets,owners);
     assert((events==std::vector<std::string>{"state41","separate42"}) && (streams==std::vector<int>{41}));
     assert(!state_work.c && allocations==old_alloc && !finish_dw_batch(state_work,nullptr));
     assert(unpacks==old_unpack && state->handle.syncs==0);
+    // A selected job joins this submission whatever its compatibility image, and
+    // every stream records its choice.
+    auto image=std::make_shared<program_selection::Program>();
+    DwBatch chosen;chosen.items.push_back(item(43,StateDwOutput{state},1,&foreign));
+    chosen.items.back().e.dw->program=image;
+    chain_exec::StreamList more;std::vector<uint64_t> more_targets;WeightUpdateOwners more_owners;events.clear();
+    add_dw_batch(chosen,&program,more,more_targets,more_owners);
+    assert((events==std::vector<std::string>{"state43"}) && (more==std::vector<int>{43}));
+    assert(more_owners.size()==1 && more_owners[0]==image && !finish_dw_batch(chosen,nullptr));
   }
   // Selected state snapshots survive entry deletion and are built before claims.
   {
@@ -205,8 +238,8 @@ int main(){
     assert(rejected && job->state==DeferredHostJob::State::Pending && work.items.empty() && q->g_dw);
     copy_failure=-1;assert(claim_state_dw(work,*q) && !q->g_dw);assert(!claim_state_dw(work,*q));
     q.reset();assert(!weak.expired());
-    chain_exec::StreamList streams;std::vector<uint64_t> targets;
-    add_dw_batch(work,program,streams,targets);assert(!finish_dw_batch(work,nullptr));
+    chain_exec::StreamList streams;std::vector<uint64_t> targets;WeightUpdateOwners owners;
+    add_dw_batch(work,&program,streams,targets,owners);assert(!finish_dw_batch(work,nullptr));
     assert(job->completions==1);work.items.clear();assert(weak.expired());
   }
   // A later allocating plan copy cannot leave earlier claimed host work Running.

@@ -85,44 +85,12 @@ XdnaLazySegment act_segment(float slope) {
 // once dW, the optimizer and split submissions all load from the whole-step choice.
 std::atomic<bool> g_program_selection{false};
 std::atomic<uint64_t> g_selected_submissions{0}, g_split_submissions{0};
-struct SelectedProgram {
-  std::string canonical;
-  program_coordination::Cached image;
-  program_kernel::Identity identity;
-};
+using SelectedProgram = program_selection::Program;
 // A structure's choice, reused while its declared kernels stay the same.
 struct StepSelection {
   std::vector<program_partition::Requirement> requirements;
   std::vector<std::shared_ptr<const SelectedProgram>> programs;  // per requirement
 };
-// Streams lower at the selected image's final ABI, and a chosen image is never
-// replaced by a per-submission choice.
-ChainProgram* selected_chain_program(const SelectedProgram& selected, R* rt, const StreamList& stream) {
-  static auto* programs = new std::map<program_kernel::Identity, ChainProgram>();  // process lifetime
-  auto& prog = (*programs)[selected.identity];
-  if (!prog.program) {
-    prog.program = selected.identity;
-    prog.name = "selected:" + selected.identity.image;
-    prog.scratch_binding = rt->scratch_binding;
-    register_chain_program(&prog);
-  }
-  std::vector<std::pair<std::string, program_stream::Stream>> missing;
-  for (const auto& entry : stream)
-    if (!entry.key.empty() && !prog.words.count(entry.key)) missing.emplace_back(selected.canonical, entry);
-  if (missing.empty()) return &prog;
-  const auto service = program_compiler_service();
-  TORCH_CHECK(service, "XDNA program compiler is not configured");
-  service->lower_selected(missing, program_stream::catalogue(), {{selected.canonical, selected.image}});
-  for (const auto& [canonical, entry] : missing) {
-    auto blob = XdnaGemmRuntime::read_file((selected.image.directory / (entry.key + ".bin")).string());
-    TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "selected stream is not word aligned: ", entry.key);
-    auto& words = prog.words[entry.key];
-    words.resize(blob.size() / 4);
-    std::memcpy(words.data(), blob.data(), blob.size());
-  }
-  return &prog;
-}
-
 ChainProgram* ready_program(R* rt, const std::string& program, StreamList& stream, const char** why) {
   const auto identity = compatibility_program(program == "base" ? rt->xclbin_path() :
       std::filesystem::path(rt->builder.dir) / ("conv3x3w-" + program + ".xclbin"));
@@ -1122,7 +1090,7 @@ struct ExecBase {
     try {
       for (size_t s = 0; s < segments.size(); ++s) {
         const auto first = stream.begin() + segments[s].first;
-        segments[s].program = selected_chain_program(*owners[s], rt, StreamList(first, first + segments[s].count));
+        segments[s].program = selected_chain_program(*owners[s], StreamList(first, first + segments[s].count));
       }
     } catch (const std::runtime_error& error) {
       // A stream the design cannot build is missing coverage, not a resource
@@ -2772,7 +2740,7 @@ struct Exec : ExecBase {
       size_t declared = 0;
       for (size_t k = 0; k < n_st; ++k) {
         if (prerequisite_runs[k].empty()) continue;
-        stage_prerequisite[k] = selected_chain_program(*selected_kernels.at(declared), rt, prerequisite_runs[k]);
+        stage_prerequisite[k] = selected_chain_program(*selected_kernels.at(declared), prerequisite_runs[k]);
         declared += prerequisite_runs[k].size();
       }
       return true;
