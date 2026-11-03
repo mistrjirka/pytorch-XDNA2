@@ -69,7 +69,7 @@ int main(){
     view.sizes={128,128,3,3};view.strides={1152,9,3,1};view.dtype="BFloat16";
     return step_graph::Read{view,{argument,{index}},std::nullopt};
   };
-  auto request=[&](size_t index){return optimizer_execution::ParameterRequest{index,state,
+  auto request=[&](size_t index){return optimizer_execution::ParameterRequest{index,{state,{"test-profile",{"state"}}},
       {read(0,index),read(2,index),read(3,index)}};};
   optimizer_execution::Invocation invocation{"first",{},{{"dw",deferred_batches::Demand({0,2},{0})}}};
   const c10::OperatorHandle op;

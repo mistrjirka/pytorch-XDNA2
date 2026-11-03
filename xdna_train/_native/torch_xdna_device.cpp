@@ -5678,7 +5678,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       const auto* local = invocation.packing ? invocation.packing->find(request->inputs.parameter) : nullptr;
       const auto boundary = boundary_layout(parameter, request->inputs.parameter.view);
       const auto* demand = boundary ? &*boundary : local;
-      auto& q = state_of(parameter, first, second, &request->initial, demand);
+      auto& q = state_of(parameter, first, second, &request->initial.recipe, demand);
       if (demand) {
         apply_layout_demand(q, *demand);
         g_planned_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);

@@ -490,6 +490,9 @@ check("optimizer plan: external gradient reads exist without runtime jobs", sele
       str(selection[0]["gradients"]))
 expected_writes = [{"argument": argument, "elements": [index]}
                    for argument in (0, 2, 3) for index in range(2)]
+check("optimizer state recipes declare kernel needs before runtime state", all(
+    state["needs"]["capabilities"] == ["state"] and state["needs"]["profile"]
+    for state in selection[0]["initial_states"]))
 check("optimizer plan: all write barriers exist without runtime state", selection[0]["writes"] == expected_writes,
       str(selection[0]["writes"]))
 changed = copy.deepcopy(optimizer)

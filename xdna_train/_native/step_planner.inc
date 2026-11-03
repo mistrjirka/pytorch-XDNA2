@@ -1478,8 +1478,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         if (at(1).kind != Value::Tensor_) continue;
         if (at(0).kind == Value::Tensor_ && at(2).kind == Value::Tensor_ && at(3).kind == Value::Tensor_ &&
             optimizer_param_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
-          parameters.push_back(optimizer_execution::state_request(k, adam_layout::initial_state_layout(
-              at(0).t.sizes[1], at(0).t.sizes[0], adam_engine::stride2_tap_counts()),
+          parameters.push_back(optimizer_execution::state_request(k, optimizer_execution::require_state(adam_layout::initial_state_layout(
+              at(0).t.sizes[1], at(0).t.sizes[0], adam_engine::stride2_tap_counts()), program_stream::catalogue()),
               dataflow, size_t(i), {0, {k}}, {2, {k}}, {3, {k}}));
         }
         const step_graph::Argument read{1, {k}};
@@ -1956,7 +1956,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     py::list parameters, initial_states;
     for (const auto& parameter : step.parameters) {
       parameters.append(parameter.index);
-      const auto& layout = parameter.initial;
+      const auto& layout = parameter.initial.recipe;
       py::dict initial;
       initial["parameter"] = parameter.index;
       py::dict reads;
@@ -1977,6 +1977,11 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
       describe_read("first_moment", parameter.inputs.first_moment);
       describe_read("second_moment", parameter.inputs.second_moment);
       initial["reads"] = reads;
+      py::dict needs;
+      py::list capabilities;
+      for (const auto& capability : parameter.initial.needs.capabilities) capabilities.append(capability);
+      needs["profile"] = parameter.initial.needs.profile; needs["capabilities"] = capabilities;
+      initial["needs"] = needs;
       initial["cin"] = layout.cin;
       initial["cout"] = layout.cout;
       initial["chunks"] = layout.chunks;

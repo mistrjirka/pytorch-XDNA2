@@ -27,12 +27,13 @@ int main(){
     step_graph::Tensor view;view.sid=int64_t(arg);view.sizes={128,128,3,3};view.strides={1152,9,3,1};
     return step_graph::Read{view,{arg,{0}},writer};
   };
-  OptimizerStep step{3,{{0,initial,{read(0,0),read(2,2),read(3,std::nullopt)}}},{{"dw",{0}}},"optimizer.adam",
+  OptimizerStep step{3,{{0,{initial,{"test-profile",{"state"}}},{read(0,0),read(2,2),read(3,std::nullopt)}}},{{"dw",{0}}},"optimizer.adam",
     {{0,{0}},{2,{0}},{3,{0}}},{{0,{1,{0}},DwGradient{0}},{1,{1,{1}},ValueGradient{2}},{2,{1,{2}},ExternalGradient{}}}};
   const std::vector<DeferredProducer> producers{{0,"dw"},{1,"other"},{2,"dw"}};
   const std::vector<uint64_t> sequences{0,17,41,99};
   const auto bound=bind_optimizer(step,producers,[&](size_t i){return sequences.at(i);},nullptr,Origin::Captured);
   assert(bound.origin==Origin::Captured && bound.handler=="optimizer.adam" && bound.parameters.size()==1);
+  assert(bound.parameters[0].initial.recipe.key==initial.key && bound.parameters[0].initial.needs.profile=="test-profile");
   assert(bound.parameters[0].inputs.parameter.producer==0 && bound.parameters[0].inputs.first_moment.producer==41);
   assert(!bound.parameters[0].inputs.second_moment.producer);
   assert(std::get<DwGradient>(bound.gradients[0].source).producer==0 && std::get<ValueGradient>(bound.gradients[1].source).producer==41);

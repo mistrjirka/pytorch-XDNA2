@@ -125,7 +125,7 @@ int main(){
   // Coverage, exact paths and state identities must reject before any effects.
   const auto initial=adam_layout::initial_state_layout(128,128,{1,2,2,4});
   auto read=[](size_t arg,size_t at){return step_graph::Read{{},{arg,{at}},std::nullopt};};
-  const optimizer_execution::ParameterRequest parameter{0,initial,{read(0,0),read(2,0),read(3,0)}};
+  const optimizer_execution::ParameterRequest parameter{0,{initial,{"test-profile",{"state"}}},{read(0,0),read(2,0),read(3,0)}};
   for(int invalid=0;invalid<10;++invalid){
     reset();auto bad=recipe;auto s=stack();auto wrong=op;
     if(invalid==0)bad.gradients.pop_back();

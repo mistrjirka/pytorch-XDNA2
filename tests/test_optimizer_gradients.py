@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 import unittest
 
+from cpp_program_catalogue import catalogue_setup
+from xdna_train._designs.program_catalogue import catalogue
+
 
 class OptimizerGradientsTest(unittest.TestCase):
     def test_sources_output_roles_mutations_and_state_job_origins(self):
@@ -22,6 +25,9 @@ Value tensor(int sid){Value v;v.kind=Value::Tensor_;v.t.sid=sid;v.t.sizes={128,1
 Value list(std::vector<Value> values){Value v;v.kind=Value::List;v.list=std::move(values);return v;}
 int main(){
   using namespace optimizer_execution;
+  program_stream::Catalogue programs;
+SETUP
+  programs.validate();
   Graph graph(4);
   graph[0].out={tensor(11).t,tensor(10).t,tensor(40).t};
   graph[1].args={list({tensor(20),tensor(21)}),list({tensor(10),tensor(11),tensor(30)}),
@@ -31,17 +37,20 @@ int main(){
   auto flow=trace(graph);
   auto declared=[](size_t node)->std::optional<size_t>{return node==0?std::optional<size_t>{1}:std::nullopt;};
   const auto initial=adam_layout::initial_state_layout(128,128,{1,2,2,4});
+  const auto required=require_state(initial,programs);
+  assert(required.needs.profile==programs.target+"/"+programs.profile && required.needs.capabilities==std::set<std::string>{programs.engine_of.at("adam")});
+  static_assert(!std::is_constructible_v<ParameterRequest,size_t,adam_layout::StateLayout,StateInputs>);
   static_assert(!std::is_constructible_v<ParameterRequest,size_t,adam_layout::StateLayout>);
-  const auto first=state_request(0,initial,flow,1,{0,{0}},{2,{0}},{3,{0}});
-  const auto second=state_request(1,initial,flow,1,{0,{1}},{2,{1}},{3,{1}});
+  const auto first=state_request(0,required,flow,1,{0,{0}},{2,{0}},{3,{0}});
+  const auto second=state_request(1,required,flow,1,{0,{1}},{2,{1}},{3,{1}});
   const std::vector<ParameterRequest> requests{first,second};
   assert(parameter_request(requests,0)==&requests[0] && parameter_request(requests,1)==&requests[1]);
   assert(!parameter_request(requests,2) && !parameter_request(requests,4) && !parameter_request({},0));
-  assert(first.initial.key==initial.key && first.inputs.parameter.view.sid==20);
+  assert(first.initial.recipe.key==initial.key && first.initial.needs.capabilities==required.needs.capabilities && first.inputs.parameter.view.sid==20);
   assert(first.inputs.first_moment.view.sid==40 && first.inputs.first_moment.producer==0);
   assert(first.inputs.second_moment.argument.index==3 && first.inputs.second_moment.argument.elements==std::vector<size_t>{0});
   bool missing=false;
-  try{state_request(0,initial,flow,1,{0,{0}},{2,{9}},{3,{0}});}catch(const std::invalid_argument&){missing=true;}
+  try{state_request(0,required,flow,1,{0,{0}},{2,{9}},{3,{0}});}catch(const std::invalid_argument&){missing=true;}
   assert(missing);
   auto altered=flow;altered.reads[1][5].view.sid=999;
   assert(first.inputs.first_moment.view.sid==40 && first.inputs.first_moment.view.sizes==std::vector<int64_t>({128,128,3,3}));
@@ -76,7 +85,7 @@ int main(){
   assert(!permits_state_gradient(external,known,9) && !permits_state_gradient(dw,deferred_jobs::Opaque{},0));
   assert(!permits_state_gradient(external,deferred_jobs::Known{},0));
 }
-'''
+'''.replace('SETUP', catalogue_setup(catalogue(), 'programs'))
         with tempfile.TemporaryDirectory() as folder:
             cpp, binary = Path(folder) / "optimizer_gradients.cpp", Path(folder) / "optimizer_gradients"
             cpp.write_text(source)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "adam_layout.h"
+#include "program_stream.h"
 #include "deferred_batches.h"
 #include "deferred_jobs.h"
 #include "step_graph.h"
@@ -18,14 +19,19 @@ struct StateInputs {
 };
 struct ParameterRequest {
   size_t index;
-  adam_layout::StateLayout initial;
+  program_stream::Required<adam_layout::StateLayout> initial;
   StateInputs inputs;
 
-  ParameterRequest(size_t index, adam_layout::StateLayout initial, StateInputs inputs)
+  ParameterRequest(size_t index, program_stream::Required<adam_layout::StateLayout> initial, StateInputs inputs)
       : index(index), initial(std::move(initial)), inputs(std::move(inputs)) {}
 };
 
-inline ParameterRequest state_request(size_t index, adam_layout::StateLayout initial,
+inline program_stream::Required<adam_layout::StateLayout> require_state(adam_layout::StateLayout layout,
+                                                                       const program_stream::Catalogue& catalogue) {
+  auto selection = catalogue.select("adam", std::nullopt);
+  return {std::move(layout), std::move(selection.needs)};
+}
+inline ParameterRequest state_request(size_t index, program_stream::Required<adam_layout::StateLayout> initial,
                                       const step_graph::Dataflow& flow, size_t node,
                                       const step_graph::Argument& parameter, const step_graph::Argument& first,
                                       const step_graph::Argument& second) {

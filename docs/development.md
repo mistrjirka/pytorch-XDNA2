@@ -2054,6 +2054,22 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Required optimizer stream recipes
+
+Each optimizer parameter request now owns a `Required<StateLayout>` pair.
+The layout and its catalogue-derived kernel requirements cannot be omitted
+independently. Exact parameter/moment reads remain mandatory. Requirements
+are declared before contexts or deferred jobs exist, using the existing
+optimizer stream family rather than an operator-name guess.
+
+Invocation binding keeps the complete pair. The runtime consumes the same
+numeric layout at its original state-creation point. Consumer demands still
+select actual packing modes there, with no early allocation or mutation.
+The report adds only `initial_states[].needs`. A real-catalogue pure contract
+checks requirements with no tensors/runtime, and all prior layout/state
+read/provenance tests remain active. This does not activate the whole-step
+chooser or complete physical state-version/layout authority.
+
 ### Planned transformed dW candidates
 
 Transformed dW records retain scalar geometry and kernel requirements for
