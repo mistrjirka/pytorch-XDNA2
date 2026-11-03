@@ -2054,6 +2054,20 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Declared forward split ownership
+
+Each forward split recipe names its producing stage during metadata
+preparation. The existing exact Tensor identity rule selects the earliest
+split producer. Equal storage or equal shapes do not imply shared input.
+There is no separate late split-owner array.
+
+Source preparation validates that identity and prepares only the declared
+root. Split emission, output allocation, prologue selection and bindings
+consume the same recipe. Admission, allocation order and root lifetime stay
+at their existing execution points. Metadata names ownership, not readiness.
+Phase/pool pre-runs and composite formats still need their complete ordered
+metadata contract before whole-step graph selection activates.
+
 ### Declared backward kernel schedule
 
 Backward metadata records one ordered kernel-requirement list before any

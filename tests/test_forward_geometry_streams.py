@@ -64,13 +64,13 @@ constexpr int kStride2Phases[4][2]={{0,0},{0,1},{1,0},{1,1}};
 struct Entry {std::string key;WindowStream descriptor;};
 using StreamList=std::vector<Entry>;
 void add_stream(std::vector<Entry>& list,const WindowStream& s){list.push_back({s.key(),s});}
-struct Tensor {std::array<int64_t,4> shape;int64_t size(size_t i)const{return shape.at(i);}};
+struct Tensor {std::array<int64_t,4> shape;size_t identity=0;int64_t size(size_t i)const{return shape.at(i);}bool is_same(const Tensor& other)const{return identity==other.identity;}};
 struct Node {Tensor input;};
 const Tensor* tensor_arg(const Node& n,size_t index){assert(index==0);return &n.input;}
 struct Exec;
 struct Handler {coefficient_layout::Plan(Exec::*coefficient_destination)(size_t,int64_t,int64_t,int64_t)=nullptr;};
 struct Exec {
-  struct SplitRows {size_t bytes;program_stream::Required<window_stream::Split> split;int64_t blocks;};
+  struct SplitRows {size_t bytes;program_stream::Required<window_stream::Split> split;int64_t blocks;size_t producer;};
   struct CoefficientWindow {coefficient_layout::Plan layout;WindowStream descriptor;};
   struct TapRecipe {window_stream::TapRows recipe;program_partition::Requirement needs;int64_t blocks;};
   struct Source {std::vector<int> at;int64_t rs;};
@@ -78,7 +78,6 @@ struct Exec {
   std::vector<std::optional<TapRecipe>> tap_recipes{5};
   std::vector<TConvRuns> tcr{5};
   std::vector<std::optional<Source>> split_src{5};
-  std::vector<int> split_of=std::vector<int>(5,-1);
   std::vector<size_t> split_st=std::vector<size_t>(5,0);
   static size_t row_bytes(int64_t rows,int64_t channels){auto result=window_inputs::rows_bytes(rows,channels);assert(result);return *result;}
   struct PhaseRecipe {std::array<program_stream::Required<window_stream::TapRows>,4> windows;Entry merge;int64_t blocks;};
@@ -295,14 +294,26 @@ SETUP
     const auto& declared=std::get<Exec::SplitRows>(q.auxiliary[0]);
     assert(declared.bytes==size_t(324*4*channels*2) && !q.split_src[0] && q.stream.empty());
     assert(declared.split.needs.capabilities==std::set<std::string>{"window/engine/copy"});
-    q.split_of[0]=0;q.split_src[0]=Exec::Source{{7},stride};
+    q.split_src[0]=Exec::Source{{7},stride};
     q.cin[0]=1024;q.nodes[0].input.shape={7,1024,64,64};q.gfull.wp=66;
     q.emit_split(0);assert(q.split_st[0]==0 && q.stream.size()==size_t(Grid::blocks(channels)));
     for(const auto& entry:q.stream){const auto& split=entry.descriptor;
       assert(split.groups==3 && split.wp==34 && split.chunks==Grid::bw(channels)/64 && split.split==32);
       assert(split.in_cin==stride && split.out_rs==(channels>128?4*channels:0));
     }
-    const size_t before=q.stream.size();q.split_of[0]=1;q.emit_split(0);assert(q.stream.size()==before);
+    // A later reader of the exact same Tensor shares producer0, without
+    // allocating/admitting its source or emitting another split.
+    q.nodes[1].input=q.nodes[0].input;q.cin[1]=q.cin[0];
+    q.auxiliary[1]=q.describe_split_rows(1);
+    assert(std::get<Exec::SplitRows>(q.auxiliary[1]).producer==0 && !q.split_src[1]);
+    const size_t before=q.stream.size();q.emit_split(1);assert(q.stream.size()==before);
+    // Equal shape/storage-like metadata alone must not merge Tensor identities.
+    q.nodes[2].input=q.nodes[1].input;q.nodes[2].input.identity=2;
+    q.auxiliary[2]=q.describe_split_rows(2);assert(std::get<Exec::SplitRows>(q.auxiliary[2]).producer==2);
+    q.nodes[3].input=q.nodes[2].input;q.auxiliary[3]=q.describe_split_rows(3);
+    assert(std::get<Exec::SplitRows>(q.auxiliary[3]).producer==2);
+    q.nodes[4].input=q.nodes[1].input;q.auxiliary[4]=q.describe_split_rows(4);
+    assert(std::get<Exec::SplitRows>(q.auxiliary[4]).producer==0);
   }
   bool invalid_output=false;try{window_stream::Split split{1,18,1,16,-1};}
   catch(const std::runtime_error&){invalid_output=true;}assert(invalid_output);

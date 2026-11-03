@@ -1224,6 +1224,7 @@ struct Exec : ExecBase {
     size_t bytes;
     program_stream::Required<window_stream::Split> split;
     int64_t blocks;
+    size_t producer;
   };
   struct PhaseRows {
     Grid source;
@@ -1278,13 +1279,12 @@ struct Exec : ExecBase {
   std::vector<std::optional<NormalWindow>> normal_windows = per_stage<std::optional<NormalWindow>>();
   std::vector<std::optional<TapRecipe>> tap_recipes = per_stage<std::optional<TapRecipe>>();
   std::vector<TConvRuns> tcr = per_stage<TConvRuns>();
-  std::vector<int> split_of = per_stage<int>(-1);
   std::vector<std::optional<OutsideSource>> split_src = per_stage<std::optional<OutsideSource>>();
   std::vector<std::optional<OutsideSource>> mx_src = per_stage<std::optional<OutsideSource>>();
   std::vector<CoefRun> coef_runs;
   std::vector<MergeRun> merge_runs;
   std::vector<std::vector<size_t>> sk = per_stage<std::vector<size_t>>();
-  std::vector<size_t> split_st = per_stage<size_t>(0);  // a split_of[k] == k stage's first split stream
+  std::vector<size_t> split_st = per_stage<size_t>(0);  // a declared split producer's first stream
   std::vector<size_t> mx_st = per_stage<size_t>(0);     // a max-mode pool's first stream (one per 64-channel chunk)
   std::vector<size_t> coef_stream;
   StreamList pstream;
@@ -1306,9 +1306,20 @@ struct Exec : ExecBase {
     const int64_t blocks = Grid::blocks(cin[k]);
     window_stream::Split split{input.size(0), gfull.wp, Grid::bw(cin[k]) / 64,
                                input.size(2), blocks > 1 ? 4 * cin[k] : 0};
+    size_t producer = k;
+    // Preserve exact Tensor identity, not same-storage/view guesses. This
+    // scalar relation needs no published rows or source-buffer admission.
+    for (size_t j = 0; j < k; ++j) {
+      const auto* prior = split_rows(j);
+      if (prior && prior->producer == j && tensor_arg(node(j), 0)->is_same(input)) {
+        producer = j;
+        break;
+      }
+    }
     return {row_bytes(g.read_rows, 4 * cin[k]),
-            window_stream::require_program(std::move(split), program_stream::catalogue()), blocks};
+            window_stream::require_program(std::move(split), program_stream::catalogue()), blocks, producer};
   }
+  const SplitRows* split_rows(size_t k) const { return std::get_if<SplitRows>(&auxiliary.at(k)); }
   void declare_auxiliary() {
     for (size_t k = 0; k < n_st; ++k) {
       if (tc[k]) {
@@ -1638,10 +1649,11 @@ struct Exec : ExecBase {
     }
     return true;
   }
-  // Stage k's split runs (split_of[k] == k), one per input block: rows of 4
+  // Only the declared producer emits split runs, one per input block: rows of 4
   // cin channels, block b at channel b * 128 of each phase.
   void emit_split(size_t k) {
-    if (split_of[k] != int(k)) return;
+    const auto* declared = split_rows(k);
+    if (!declared || declared->producer != k) return;
     const auto& plan = std::get<SplitRows>(auxiliary[k]);
     const auto descriptor = window_stream::describe(plan.split.recipe, split_src[k]->rs);
     split_st[k] = stream.size();
@@ -1973,7 +1985,7 @@ struct Exec : ExecBase {
       if (k1[k]) {
         // B: per chunk [its prologue object (stride 1),] its centre tap; the
         // bias chunk's [identity prologue,] tap; the stats geometry object.
-        const bool pro = !s2[k] || split_of[k] >= 0;
+        const bool pro = !s2[k] || split_rows(k);
         std::vector<int> c0, tap;
         for (int64_t ch = 0; ch < chunks; ++ch) {
           c0.push_back(int(ch * R::kKStep));
@@ -2040,7 +2052,7 @@ struct Exec : ExecBase {
                                                 c0.data(), tap.data(), int(ob));
         // With the split: each chunk's prologue object before its taps (the
         // bias chunk's an identity: it zeroes pads of the ones only).
-        const bool pro = split_of[k] >= 0;
+        const bool pro = split_rows(k) != nullptr;
         const size_t nbias = bias[k] ? taps[0].size() : 0;
         const size_t b_bytes =
             (c0.size() + nbias + (stats[k] ? 1 : 0) + (pro ? size_t(4 * chunks) + (bias[k] ? 1 : 0) : 0)) * kObj;
@@ -2488,7 +2500,7 @@ struct Exec : ExecBase {
     // pads the split leaves unwritten).  The phase run (its own program: a
     // switch there and one back per stride-2 layer) only where the split's
     // sizes do not fit (its DMA moves MERGE_OBJ = 256-element pieces).
-    // split_of[k]: the stage whose split rows k reads (two stride-2 convs of
+    // The declared producer owns shared split rows (two stride-2 convs of
     // one input share them: resnet's downsample), split_src its input.
     // A stride-2 max pool reads the split's rows too (one split per input);
     // a stride-1 one its input's rows (mx_src).
@@ -2501,10 +2513,11 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       if (!std::holds_alternative<SplitRows>(auxiliary[k])) continue;
       const auto& x = *tensor_arg(node(k), 0);
-      for (size_t j = 0; j < k && split_of[k] < 0; ++j)
-        if (split_of[j] == int(j) && tensor_arg(node(j), 0)->is_same(x)) split_of[k] = int(j);
-      if (split_of[k] >= 0) {
-        src[k][0].seg = split_src[size_t(split_of[k])]->seg;
+      const size_t producer = split_rows(k)->producer;
+      TORCH_CHECK(producer <= k && tensor_arg(node(producer), 0)->is_same(x), "split source identity changed after metadata");
+      if (producer != k) {
+        TORCH_CHECK(split_src[producer], "declared split source is not prepared");
+        src[k][0].seg = split_src[producer]->seg;
         continue;
       }
       // The split reads from conv output row 0 (padded pixel wp + 1).
@@ -2512,7 +2525,6 @@ struct Exec : ExecBase {
       if (!o || o->at.size() != size_t(Grid::blocks(cin[k])) || o->rs != Grid::bw(cin[k])) {
         return skip("a stride-2 input the split cannot read");
       }
-      split_of[k] = int(k);
       src[k][0].seg = o->seg;
       split_src[k] = std::move(o);
     }
@@ -2602,8 +2614,8 @@ struct Exec : ExecBase {
     // Keyed by the input tensor: two stride-2 convs of one input (resnet's
     // downsample block) share its phase rows.
     for (size_t k = 0; k < n_st; ++k) {
-      if (split_of[k] >= 0) {  // the split's rows (from padded half-grid row 0)
-        const size_t j = size_t(split_of[k]);
+      if (const auto* split = split_rows(k)) {  // from padded half-grid row 0
+        const size_t j = split->producer;
         phased[k] = j == k ? acquire_npu_out(std::get<SplitRows>(auxiliary[k]).bytes) : phased[j];
         continue;
       }
@@ -2611,7 +2623,7 @@ struct Exec : ExecBase {
       const auto& x = *tensor_arg(node(k), 0);
       bool shared = false;
       for (size_t j = 0; j < k && !shared; ++j) {
-        if (s2[j] && split_of[j] < 0 && phased[j] && tensor_arg(node(j), 0)->is_same(x)) {
+        if (s2[j] && !split_rows(j) && phased[j] && tensor_arg(node(j), 0)->is_same(x)) {
           phased[k] = phased[j];
           shared = true;
         }
@@ -2712,7 +2724,8 @@ struct Exec : ExecBase {
     targets = std::vector<Targets>(stream.size());
     for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->bind_inputs)(k);
     for (size_t k = 0; k < n_st; ++k) {
-      if (split_of[k] != int(k)) continue;
+      const auto* split = split_rows(k);
+      if (!split || split->producer != k) continue;
       // Input from conv output row 0; output from padded half-grid row 0
       // (the split writes row r = padded pixel r + wp + 1), block b at its
       // channels of each phase.
@@ -2732,7 +2745,7 @@ struct Exec : ExecBase {
     // (a, b) of a 2x2; stride 1: class 0's taps (dy, dx).
     for (size_t k = 0; k < n_st; ++k) {
       if (!(pool[k] && mx[k])) continue;
-      const auto& in = psh[k].s == 2 ? *split_src[size_t(split_of[k])] : *mx_src[k];
+      const auto& in = psh[k].s == 2 ? *split_src[std::get<SplitRows>(auxiliary[k]).producer] : *mx_src[k];
       const XdnaLazySegment* seg = in.seg ? &*in.seg : nullptr;
       const int64_t K = psh[k].k, n = cin[k] / 64;
       std::vector<std::pair<int, int>> taps;  // (class chunk, window index) in stream order
