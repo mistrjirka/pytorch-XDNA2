@@ -34,6 +34,17 @@ SETUP
                                       {"adam", "optimizer", "--chunks 160", {}}};
   auto proposals = propose(streams, c);
   assert(proposals.stages.size() == 3 && proposals.requests.size() == 7);
+  std::vector<pp::Requirement> requirements;
+  for(const auto& stream:streams)requirements.push_back(c.select(stream).needs);
+  const auto declared=propose_requirements(requirements,c);
+  assert(declared.stages.size()==proposals.stages.size() && declared.requests.size()==proposals.requests.size());
+  for(const auto& [key,request]:proposals.requests){
+    const auto& from_metadata=declared.requests.at(key);
+    assert(request.needs.profile==from_metadata.needs.profile && request.needs.capabilities==from_metadata.needs.capabilities && request.seed==from_metadata.seed);
+  }
+  bool bad_requirement=false;
+  try{propose_requirements({{"foreign",{"dw"}}},c);}catch(const std::invalid_argument&){bad_requirement=true;}assert(bad_requirement);
+
   const std::string all = ALL, window = WINDOW, update = UPDATE;
   auto cold = choose(proposals, {});
   const auto& pending = std::get<pp::NeedsBuild>(cold.result);

@@ -10,7 +10,7 @@ using Facts = std::map<std::string, Outcome>;  // canonical request -> checked c
 
 struct Request {
   pp::Requirement needs;
-  size_t seed;  // An actual emitted stream this image implements.
+  size_t seed;  // First covered requirement, also the real stream index in the stream API.
 };
 struct Proposals {
   std::vector<pp::Stage> stages;
@@ -25,16 +25,14 @@ struct Cached {
   program_outcome::Outcome outcome;
 };
 
-inline Proposals propose(const program_stream::StreamList& streams, const program_stream::Catalogue& catalogue,
-                         const std::vector<bool>& cuts = {}) {
+inline Proposals propose_requirements(const std::vector<pp::Requirement>& requirements,
+                                      const program_stream::Catalogue& catalogue, const std::vector<bool>& cuts = {}) {
   catalogue.validate();
-  if (!cuts.empty() && cuts.size() != streams.size()) throw std::invalid_argument("stream cut count differs from schedule");
+  if (!cuts.empty() && cuts.size() != requirements.size()) throw std::invalid_argument("requirement cut count differs from schedule");
   Proposals result;
   std::map<std::string, Request> primitives;
-  for (size_t i = 0; i < streams.size(); ++i) {
-    if (streams[i].key.empty() || streams[i].arguments.empty())
-      throw std::invalid_argument("a lowered stream needs its compiler key and arguments");
-    auto needs = catalogue.select(streams[i]).needs;
+  for (size_t i = 0; i < requirements.size(); ++i) {
+    auto needs = requirements[i];
     const auto canonical = catalogue.request_json(needs);
     result.stages.push_back({needs, cuts.empty() || cuts[i]});
     primitives.emplace(canonical, Request{std::move(needs), i});
@@ -54,6 +52,18 @@ inline Proposals propose(const program_stream::StreamList& streams, const progra
     }
   }
   return result;
+}
+
+inline Proposals propose(const program_stream::StreamList& streams, const program_stream::Catalogue& catalogue,
+                         const std::vector<bool>& cuts = {}) {
+  catalogue.validate();
+  std::vector<pp::Requirement> requirements;
+  for (const auto& stream : streams) {
+    if (stream.key.empty() || stream.arguments.empty())
+      throw std::invalid_argument("a lowered stream needs its compiler key and arguments");
+    requirements.push_back(catalogue.select(stream).needs);
+  }
+  return propose_requirements(requirements, catalogue, cuts);
 }
 
 inline Choice choose(const Proposals& proposals, const Facts& facts) {
@@ -143,9 +153,8 @@ struct Plan {
   std::vector<Build> builds;
 };
 
-inline Plan coordinate(const program_stream::StreamList& streams, const program_stream::Catalogue& catalogue,
-                       const std::filesystem::path& root, const std::string& source, const std::vector<bool>& cuts = {}) {
-  auto proposals = propose(streams, catalogue, cuts);
+inline Plan coordinate(Proposals proposals, const program_stream::Catalogue& catalogue,
+                       const std::filesystem::path& root, const std::string& source) {
   auto cached = load_cache(root, source, catalogue, proposals);
   Facts facts;
   for (const auto& [canonical, entry] : cached) {
@@ -173,6 +182,16 @@ inline Plan coordinate(const program_stream::StreamList& streams, const program_
       builds.push_back({canonical, proposals.requests.at(canonical).seed});
     }
   return {std::move(proposals), std::move(choice), std::move(cached), std::move(builds)};
+}
+
+inline Plan coordinate(const program_stream::StreamList& streams, const program_stream::Catalogue& catalogue,
+                       const std::filesystem::path& root, const std::string& source, const std::vector<bool>& cuts = {}) {
+  return coordinate(propose(streams, catalogue, cuts), catalogue, root, source);
+}
+inline Plan coordinate_requirements(const std::vector<pp::Requirement>& requirements, const program_stream::Catalogue& catalogue,
+                                    const std::filesystem::path& root, const std::string& source,
+                                    const std::vector<bool>& cuts = {}) {
+  return coordinate(propose_requirements(requirements, catalogue, cuts), catalogue, root, source);
 }
 
 }  // namespace program_coordination

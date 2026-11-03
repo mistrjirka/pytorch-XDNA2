@@ -2054,6 +2054,26 @@ inputs, missing mask widths, several real widths, transposed inputs and changed
 features. These are normal-window requirements only. Prerequisite, coefficient,
 upsample, dW and optimizer schedules still need complete whole-step integration.
 
+### Native requirement-only image jobs
+
+The native coordinator accepts kernel requirements directly, with no compiler
+key, row stride or stream arguments. Both APIs use one cyclic candidate and
+verified-conflict policy. The worker job is an explicit image-or-stream sum.
+Image jobs carry their full capability set and must reproduce their canonical
+request. They invoke the verified request-only compiler entry point.
+
+A ready image never completes a stream job. Stream completion still requires
+the real final-ABI `.bin` file. Image and stream work have separate deduplication
+keys, share the owned queue/progress/wait service and use shell-free
+`posix_spawn`. No compiler worker loads an NPU context. The new
+`compile_program_images` boundary validates profile/capability/cut metadata.
+
+Tests cover requirement/stream policy equivalence, concurrent image callers,
+conflict replanning, no invented streams, warm reuse and later real stream
+lowering. The real compiler proof starts from an image-only request and checks
+the later stream retains its image identity. Graph execution still needs the
+complete metadata schedule wired to this service. It is not activated here.
+
 ### Request-only program images
 
 `build_program_image` and `build_catalogue_image` build the requested engines

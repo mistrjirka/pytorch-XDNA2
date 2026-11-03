@@ -85,6 +85,30 @@ SETUP
     assert(failed);
     return 0;
   }
+  if(mode=="images"){
+    std::vector<program_partition::Requirement> requirements;
+    for(const auto& stream:streams)requirements.push_back(catalogue.select(stream).needs);
+    auto first=std::async(std::launch::async,[&]{return service.prepare_images(requirements,catalogue);});
+    auto second=std::async(std::launch::async,[&]{return service.prepare_images(requirements,catalogue);});
+    for(auto* future:{&first,&second}){
+      const auto plan=future->get();const auto& ready=std::get<program_partition::Ready>(plan.choice.result);
+      assert(ready.programs.size()==streams.size() && ready.switches.size()==2);
+      for(const auto& [request,cached]:plan.cached)
+        for(const auto& file:std::filesystem::directory_iterator(cached.directory))assert(file.path().extension()!=".bin");
+    }
+    const auto count=calls.load();assert(count>0 && conflicts>0 && failures==0 && queued==count && completed_jobs==count);
+    auto warm=service.prepare_images(requirements,catalogue);assert(calls==count && std::holds_alternative<program_partition::Ready>(warm.choice.result));
+    auto ready=service.prepare(streams,catalogue);assert(calls>count);
+    const auto& selected=std::get<program_partition::Ready>(ready.choice.result);
+    for(size_t i=0;i<streams.size();++i){
+      const auto request=ready.choice.candidates.at(selected.programs[i]).identity;
+      assert(std::filesystem::is_regular_file(ready.cached.at(request).directory/(catalogue.compiler_key(streams[i])+".bin")));
+    }
+    const auto before=calls.load();service.prepare_images(requirements,catalogue);assert(calls==before);
+    bool invalid=false;
+    try{compile(Job{compiler,catalogue,"{}",Image{requirements[0]}});}catch(const std::invalid_argument&){invalid=true;}assert(invalid && calls==before);
+    return 0;
+  }
   auto first = std::async(std::launch::async, [&] { return service.prepare(streams, catalogue); });
   auto second = std::async(std::launch::async, [&] { return service.prepare(streams, catalogue); });
   for (auto* future : {&first, &second}) {
@@ -133,7 +157,7 @@ args = sys.argv[2:]
 root = Path(args[args.index('--out') + 1])
 request = ProgramRequest.from_dict(json.loads(args[args.index('--request') + 1]))
 family = args[args.index('--request') + 2]
-key = args[args.index('--key') + 1]
+key = '' if family == 'image' else args[args.index('--key') + 1]
 source = 'fedcba9876543210' if mode == 'foreign' else '0123456789abcdef'
 with (root / 'calls').open('a') as log:
     fcntl.flock(log, fcntl.LOCK_EX)
@@ -165,8 +189,9 @@ data = {'schema': 2, 'program': 'shared_program', 'source_identity': source,
                    'stack': {'worst_case': 64, 'reserved': 128}} for c in range(8) for r in range(2, 6)]}
 publish('program.resources.json', json.dumps(data).encode())
 publish('program.xclbin', b'fixture, never executed')
-prefix = next(e.prefix for e in IMAGE_ENGINES.values() if e.family == family)
-publish(prefix + key + '.bin', b'fixture, never executed')
+if family != 'image':
+    prefix = next(e.prefix for e in IMAGE_ENGINES.values() if e.family == family)
+    publish(prefix + key + '.bin', b'fixture, never executed')
 export_program_outcome(root, source, request.to_dict())
 sys.exit(7 if mode == 'badexit' else 0)
 ''')
@@ -187,6 +212,9 @@ sys.exit(7 if mode == 'badexit' else 0)
 
     def test_queue_consumes_conflicts_replans_and_builds_all_selected_streams(self):
         self.run_mode("prepare")
+
+    def test_requirement_only_jobs_deduplicate_replan_and_never_complete_a_stream(self):
+        self.run_mode("images")
 
     def test_child_arguments_are_literal_not_shell_commands(self):
         self.run_mode("spawn")

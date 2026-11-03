@@ -32,6 +32,28 @@ inline program_stream::StreamList streams(const pybind11::list& values, const pr
   return streams;
 }
 
+inline std::vector<program_partition::Requirement> requirements(const pybind11::list& values,
+                                                               const program_stream::Catalogue& catalogue) {
+  namespace py = pybind11;
+  std::vector<program_partition::Requirement> result;
+  for (const auto& item : values) {
+    const auto data = item.cast<py::dict>();
+    TORCH_CHECK(data.size() == 2 && data.contains("profile") && data.contains("capabilities"),
+                "XDNA program images: expected profile and capabilities");
+    TORCH_CHECK(py::isinstance<py::str>(data["profile"]) && py::isinstance<py::list>(data["capabilities"]),
+                "XDNA program images: expected a profile name and capability list");
+    program_partition::Requirement required{data["profile"].cast<std::string>(), {}};
+    for (const auto& value : data["capabilities"].cast<py::list>()) {
+      TORCH_CHECK(py::isinstance<py::str>(value), "XDNA program images: capability must be a name");
+      const auto name = value.cast<std::string>();
+      TORCH_CHECK(!name.empty() && required.capabilities.insert(name).second, "XDNA program images: duplicate or empty capability");
+    }
+    catalogue.request_json(required);
+    result.push_back(std::move(required));
+  }
+  return result;
+}
+
 inline std::vector<bool> cuts(const pybind11::object& cut_data, size_t count) {
   namespace py = pybind11;
   std::vector<bool> cuts;
@@ -46,7 +68,7 @@ inline std::vector<bool> cuts(const pybind11::object& cut_data, size_t count) {
   return cuts;
 }
 
-inline pybind11::dict describe(const program_coordination::Plan& plan, const program_stream::StreamList& streams) {
+inline pybind11::dict describe(const program_coordination::Plan& plan, const program_stream::StreamList* streams = nullptr) {
   namespace py = pybind11;
   namespace pp = program_partition;
   py::dict result;
@@ -92,9 +114,13 @@ inline pybind11::dict describe(const program_coordination::Plan& plan, const pro
   for (const auto& build : plan.builds) {
     py::dict job;
     job["request"] = build.request;
-    job["seed"] = build.seed;
-    job["family"] = streams.at(build.seed).family;
-    job["arguments"] = streams.at(build.seed).arguments;
+    if (streams) {
+      job["seed"] = build.seed;
+      job["family"] = streams->at(build.seed).family;
+      job["arguments"] = streams->at(build.seed).arguments;
+    } else {
+      job["stage"] = build.seed;
+    }
     builds.append(job);
   }
   result["programs"] = programs;
@@ -102,5 +128,8 @@ inline pybind11::dict describe(const program_coordination::Plan& plan, const pro
   result["builds"] = builds;
   result["images"] = images;
   return result;
+}
+inline pybind11::dict describe(const program_coordination::Plan& plan, const program_stream::StreamList& streams) {
+  return describe(plan, &streams);
 }
 }  // namespace program_bindings

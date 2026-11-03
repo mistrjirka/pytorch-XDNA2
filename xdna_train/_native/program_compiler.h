@@ -62,43 +62,54 @@ struct Compiler {
   std::string source;
   std::vector<std::string> command;
 };
+struct Image { program_partition::Requirement needs; };
+using Work = std::variant<Image, program_stream::Stream>;
 struct Job {
   Compiler compiler;
   program_stream::Catalogue catalogue;
   std::string request;
-  program_stream::Stream seed;
+  Work work;
 };
 
 inline std::optional<program_coordination::Cached> completed(const Job& job) {
-  auto proposals = program_coordination::propose({job.seed}, job.catalogue);
+  const auto* stream = std::get_if<program_stream::Stream>(&job.work);
+  auto proposals = stream ? program_coordination::propose({*stream}, job.catalogue)
+      : program_coordination::propose_requirements({std::get<Image>(job.work).needs}, job.catalogue);
   auto cache = program_coordination::load_cache(job.compiler.root, job.compiler.source, job.catalogue, proposals);
   const auto found = cache.find(job.request);
   if (found == cache.end()) return std::nullopt;
-  if (std::holds_alternative<program_outcome::Image>(found->second.outcome.result) &&
-      !std::filesystem::is_regular_file(found->second.directory / (job.catalogue.compiler_key(job.seed) + ".bin"))) return std::nullopt;
+  if (stream && std::holds_alternative<program_outcome::Image>(found->second.outcome.result) &&
+      !std::filesystem::is_regular_file(found->second.directory / (job.catalogue.compiler_key(*stream) + ".bin"))) return std::nullopt;
   return found->second;
 }
 
 inline program_coordination::Cached compile(const Job& job) {
   if (job.request.empty() || job.request.size() > program_outcome::kMaxRequestBytes ||
-      !program_outcome::identity(job.compiler.source) || job.compiler.root.empty() ||
-      job.seed.key.empty() || std::filesystem::path(job.seed.key).filename() != job.seed.key ||
-      job.seed.key == "." || job.seed.key == ".." || job.seed.key.find('\0') != std::string::npos)
+      !program_outcome::identity(job.compiler.source) || job.compiler.root.empty())
     throw std::invalid_argument("invalid source-bound compiler job");
-  job.catalogue.select(job.seed);
   std::vector<std::string> options;
-  std::istringstream arguments(job.seed.arguments);
-  std::string flag, value;
-  while (arguments >> flag) {
-    if (flag.size() < 3 || flag.substr(0, 2) != "--" || !(arguments >> value) || value.substr(0, 2) == "--")
-      throw std::invalid_argument("compiler stream arguments must be flat flag/value pairs");
-    options.insert(options.end(), {flag, value});
+  std::string family = "image";
+  if (const auto* seed = std::get_if<program_stream::Stream>(&job.work)) {
+    if (seed->key.empty() || std::filesystem::path(seed->key).filename() != seed->key || seed->key == "." ||
+        seed->key == ".." || seed->key.find('\0') != std::string::npos)
+      throw std::invalid_argument("invalid compiler stream key");
+    job.catalogue.select(*seed);
+    family = seed->family;
+    std::istringstream arguments(seed->arguments);
+    std::string flag, value;
+    while (arguments >> flag) {
+      if (flag.size() < 3 || flag.substr(0, 2) != "--" || !(arguments >> value) || value.substr(0, 2) == "--")
+        throw std::invalid_argument("compiler stream arguments must be flat flag/value pairs");
+      options.insert(options.end(), {flag, value});
+    }
+    if (options.empty()) throw std::invalid_argument("compiler seed needs stream arguments");
+  } else if (job.catalogue.request_json(std::get<Image>(job.work).needs) != job.request) {
+    throw std::invalid_argument("compiler image requirements differ from canonical request");
   }
-  if (options.empty()) throw std::invalid_argument("compiler seed needs stream arguments");
   if (auto cached = completed(job)) return *cached;
   if (job.compiler.command.empty()) throw std::runtime_error("program compiler is not configured");
   auto command = job.compiler.command;
-  command.insert(command.end(), {"--out", job.compiler.root.string(), "--request", job.request, job.seed.family});
+  command.insert(command.end(), {"--out", job.compiler.root.string(), "--request", job.request, family});
   command.insert(command.end(), options.begin(), options.end());
   const auto directory = job.compiler.root / job.compiler.source;
   std::filesystem::create_directories(directory);
@@ -179,6 +190,24 @@ class Service {
     }
   }
 
+  program_coordination::Plan prepare_images(const std::vector<program_partition::Requirement>& requirements,
+                                            const program_stream::Catalogue& catalogue,
+                                            const std::vector<bool>& cuts = {}) {
+    for (;;) {
+      auto plan = program_coordination::coordinate_requirements(requirements, catalogue, compiler_.root, compiler_.source, cuts);
+      if (plan.builds.empty()) return plan;
+      std::vector<std::pair<Job, Future>> jobs;
+      for (const auto& build : plan.builds) {
+        Job job{compiler_, catalogue, build.request, Image{plan.proposals.requests.at(build.request).needs}};
+        jobs.emplace_back(job, request(job));
+      }
+      for (auto& [job, result] : jobs) {
+        result.get();
+        if (!completed(job)) throw std::runtime_error("compiler image disappeared after completion");
+      }
+    }
+  }
+
   Service(Compiler compiler, size_t workers, Compile compile_job = compile, Observer observer = {})
       : compiler_(std::move(compiler)), compile_(std::move(compile_job)), observer_(std::move(observer)), max_workers_(workers) {
     if (!workers || !compile_ || compiler_.root.empty() || !program_outcome::identity(compiler_.source))
@@ -213,7 +242,8 @@ class Service {
   }
 
   Future request(Job job) {
-    const Key key{job.request, job.seed.family, job.seed.key, job.seed.arguments};
+    const auto* stream = std::get_if<program_stream::Stream>(&job.work);
+    const Key key{job.request, stream ? stream->family : "", stream ? stream->key : "", stream ? stream->arguments : ""};
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopping_) throw std::logic_error("compiler queue is stopping");
     const auto known = results_.find(key);
