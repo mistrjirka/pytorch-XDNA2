@@ -14,6 +14,7 @@ import model_zoo
 
 xdna_train.register_xdna_device()
 C = device._C
+C.set_program_selection(False)  # exact comparison against the fixed programs
 output = Path(sys.argv[1])
 names = sys.argv[2:] or ["resnet18", "vgg11_128", "unet", "conv_autoencoder", "style_net"]
 results = {}

@@ -10887,27 +10887,36 @@ void select_step_programs(const execution_pipeline::Timeline& timeline, const st
   };
   if (requirements.empty()) return;
   if (!std::equal(requirements.begin(), requirements.end(), selection.requirements.begin(), selection.requirements.end(), same)) {
-    const auto service = program_compiler_service();
-    TORCH_CHECK(service, "XDNA program compiler is not configured");
-    const auto plan = service->prepare_images(requirements, program_stream::catalogue());
-    const auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result);
-    TORCH_CHECK(ready, "whole-step program choice is not ready");
-    std::map<size_t, std::shared_ptr<const chain_exec::SelectedProgram>> chosen;
-    selection.programs.clear();
-    for (const size_t index : ready->programs) {
-      auto& program = chosen[index];
-      if (!program) {
-        const auto& canonical = plan.choice.candidates.at(index).identity;
-        const auto& image = plan.cached.at(canonical);
-        const auto& built = std::get<program_outcome::Image>(image.outcome.result);
-        program = std::make_shared<const chain_exec::SelectedProgram>(chain_exec::SelectedProgram{canonical, image,
-            program_kernel::Identity::compiled((image.directory / "program.xclbin").string(), image.outcome.source_identity,
-                                               image.outcome.request_identity, built.static_identity)});
-      }
-      selection.programs.push_back(program);
-    }
+    // Decided once per structure. A failed compiler job is missing coverage, not a
+    // resource split, so this structure keeps its fixed programs for this process.
     selection.requirements = requirements;
+    selection.programs.clear();
+    const auto service = program_compiler_service();
+    if (!service) return;
+    try {
+      const auto plan = service->prepare_images(requirements, program_stream::catalogue());
+      const auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result);
+      TORCH_CHECK(ready, "no verified program set covers this step");
+      std::map<size_t, std::shared_ptr<const chain_exec::SelectedProgram>> chosen;
+      for (const size_t index : ready->programs) {
+        auto& program = chosen[index];
+        if (!program) {
+          const auto& canonical = plan.choice.candidates.at(index).identity;
+          const auto& image = plan.cached.at(canonical);
+          const auto& built = std::get<program_outcome::Image>(image.outcome.result);
+          program = std::make_shared<const chain_exec::SelectedProgram>(chain_exec::SelectedProgram{canonical, image,
+              program_kernel::Identity::compiled((image.directory / "program.xclbin").string(), image.outcome.source_identity,
+                                                 image.outcome.request_identity, built.static_identity)});
+        }
+        selection.programs.push_back(program);
+      }
+    } catch (const std::exception& error) {
+      selection.programs.clear();
+      chain_exec::g_failed_program_choices.fetch_add(1, std::memory_order_relaxed);
+      std::fprintf(stderr, "torch-xdna2: whole-step program choice failed; using fixed programs. %s\n", error.what());
+    }
   }
+  if (selection.programs.empty()) return;
   size_t next = 0;
   for (auto& [start, execution] : prepared) {
     if (!execution) continue;
@@ -12663,6 +12672,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("program_selection_stats", [] {
     return std::map<std::string, uint64_t>{{"selected", chain_exec::g_selected_submissions.load()},
                                            {"split", chain_exec::g_split_submissions.load()},
+                                           {"failed_choices", chain_exec::g_failed_program_choices.load()},
                                            {"weight_update", g_selected_weight_updates.load()}};
   });
   // Test hook: the composed whole-step kernel schedule of each recorded flush.

@@ -2074,17 +2074,21 @@ happens at use. A declared kernel never means the program must split there.
 `select_step_programs` chooses images from this list before any graph effect,
 and reuses the choice while the structure's kernels stay the same. A submission
 loads its image, with streams lowered at that image's final ABI. A submission
-spanning two images runs as one submission per image, in order. This is behind
-the native test switch `set_program_selection`, off by default. All five benchmark
-models keep exact losses with it on.
+spanning two images runs as one submission per image, in order. Selection is on
+by default. The native test switch `set_program_selection` retains the fixed
+programs as a comparison path. All five benchmark models keep exact losses with
+selection on.
 
 dW jobs and optimizer steps hold the image their schedule position chose. Their
 submission splits where the image changes, so a state dW still completes before
 the optimizer step that reads it. Compatibility streams stay on the fixed
 weight-update image.
 
-Open before it can become the default: legacy readiness checks and contexts still
-run beside the selected path, and the planner still reports `program_for` names.
+A failed whole-step image choice keeps fixed programs for that structure in the
+current process. A compiler failure is not evidence of a hardware resource split.
+Legacy readiness checks and contexts still run beside the selected path, and the
+planner still reports `program_for` names. These remain migration work until the
+other single-op paths run through plans and the fixed programs can be removed.
 
 ### Actual forward prerequisite runs
 

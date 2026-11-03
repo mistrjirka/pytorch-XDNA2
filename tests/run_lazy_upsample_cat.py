@@ -151,9 +151,10 @@ def rel(a, b):
 # slice and c2's stride-2 dX: FromDx2, 2).
 # skipcat: 16x16 forward (c1..c4, 1 submission); backward one submission.
 MIN = {"unet": (4, 3, 25), "style": (4, 4, 28), "skipcat": (1, 1, 10)}
+# Run ALL reference children before the parent acquires any hardware context.
+# Loading another model does not release the parent's cached contexts.
+references = {}
 for name in NETS:
-    # The reference first: while this process holds NPU contexts, a second
-    # process may not get its own.
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "off.pt")
         child = subprocess.run([sys.executable, __file__], env=dict(os.environ, _UPCAT_CHILD=path, _UPCAT_NET=name),
@@ -161,7 +162,9 @@ for name in NETS:
         if child.returncode != 0:
             print(child.stdout[-3000:], child.stderr[-3000:], sep="\n")
             sys.exit(1)
-        ref = torch.load(path)
+        references[name] = torch.load(path)
+for name in NETS:
+    ref = references.pop(name)
     fp32 = train(name, "cpu", torch.float32)
     s0 = xdna_train.allocator_stats()
     got = train(name)

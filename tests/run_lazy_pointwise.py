@@ -9,7 +9,9 @@ inputs.
 Run with the hardware Python: PYTHONPATH=<repo> python tests/run_lazy_pointwise.py
 """
 import os
+import subprocess
 import sys
+import tempfile
 
 # The per-op path (the step planner's fallback, and every op of a
 # shape-learning first step): its own counters, not the planned chains'.
@@ -29,6 +31,15 @@ import xdna_train
 xdna_train.register_xdna_device()
 failures = []
 SLOPE = 0.2
+
+# Obtain the reference before any parent test loads an NPU context.
+if not os.environ.get("_LAZY_CHILD"):
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "eager.pt")
+        env = dict(os.environ, XDNA_LAZY_POINTWISE="0", _LAZY_CHILD=path)
+        subprocess.run([sys.executable, __file__], env=env, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        eager = torch.load(path)
 
 
 def check(name, ok, detail=""):
@@ -442,13 +453,6 @@ MODES = ("plain", "bn", "res", "dec", "vgg")
 if os.environ.get("_LAZY_CHILD"):
     torch.save({m: net("xdna", m) for m in MODES}, os.environ["_LAZY_CHILD"])
     sys.exit(0)
-import subprocess, tempfile
-with tempfile.TemporaryDirectory() as d:
-    path = os.path.join(d, "eager.pt")
-    env = dict(os.environ, XDNA_LAZY_POINTWISE="0", _LAZY_CHILD=path)
-    subprocess.run([sys.executable, __file__], env=env, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    eager = torch.load(path)
 for tag in MODES:
     names = ["dx", "dw1", "dw2"] + (["dw3"] if tag in ("res", "dec") else [])
     for i in range({"plain": 0, "bn": 1, "res": 2, "dec": 2, "vgg": 0}[tag]):

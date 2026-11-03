@@ -81,10 +81,10 @@ XdnaLazySegment act_segment(float slope) {
 
 // The program's kernel and its streams' words once every stream and the
 // xclbin exist (queues the missing builds), else null with *why set.
-// TODO(B5): off by default while each engine family migrates. Remove this switch
-// once dW, the optimizer and split submissions all load from the whole-step choice.
-std::atomic<bool> g_program_selection{false};
-std::atomic<uint64_t> g_selected_submissions{0}, g_split_submissions{0};
+// TODO(C1): tests turn this off to compare against fixed programs. Remove it with
+// those programs, once per-op paths also run through a plan.
+std::atomic<bool> g_program_selection{true};
+std::atomic<uint64_t> g_selected_submissions{0}, g_split_submissions{0}, g_failed_program_choices{0};
 using SelectedProgram = program_selection::Program;
 // A structure's choice, reused while its declared kernels stay the same.
 struct StepSelection {

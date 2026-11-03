@@ -190,9 +190,9 @@ def rel(a, b):
 # backward: t3, t2, t1 (FromDxT: the split, the _f4 conv), c3, c2 (FromDx2),
 # each a dX with the act backward, 5.
 MIN = {"resnet": (1, 1, 9), "wide": (1, 1, 18), "style": (1, 1, 5), "enc": (3, 0, 7), "auto": (6, 5, 16)}
+# Run all reference children before parent training loads cached NPU contexts.
+references = {}
 for name in NETS:
-    # The reference first: while this process holds NPU contexts, a second
-    # process may not get its own.
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "off.pt")
         child = subprocess.run([sys.executable, __file__], env=dict(os.environ, _KERN_CHILD=path, _KERN_NET=name),
@@ -200,7 +200,9 @@ for name in NETS:
         if child.returncode != 0:
             print(child.stdout[-3000:], child.stderr[-3000:], sep="\n")
             sys.exit(1)
-        ref = torch.load(path)
+        references[name] = torch.load(path)
+for name in NETS:
+    ref = references.pop(name)
     fp32 = train(name, "cpu", torch.float32)
     s0 = xdna_train.allocator_stats()
     got = train(name)
