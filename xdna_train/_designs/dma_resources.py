@@ -101,6 +101,10 @@ class DmaResources:
         self._standing = set()
         self._entries = Counter()
         self._lease_entries = Counter()
+        # Started finite tasks per channel, kept in step with _active: a
+        # queue check then reads one channel instead of recounting every
+        # task (quadratic in a long stream's task count).
+        self._active_on = Counter()
 
     def reserve(self, channel: DmaChannel, count: int):
         tile = channel.column, channel.row
@@ -124,17 +128,15 @@ class DmaResources:
         self._require_owned(leases)
         if any(id(lease) in self._active or id(lease) in self._standing for lease in leases):
             raise ValueError("DMA task was already started")
-        occupied = self._occupied()
         requested = Counter(lease.channel for lease in leases)
         for channel, count in requested.items():
-            if occupied[channel] + count > 4:
-                return DmaOverflow("queue", channel, count, 4 - occupied[channel])
+            if self._occupied(channel) + count > 4:
+                return DmaOverflow("queue", channel, count, 4 - self._occupied(channel))
         self._active.update(id(lease) for lease in leases)
+        self._active_on.update(requested)
 
-    def _occupied(self):
-        occupied = Counter(self._leases[key].channel for key in self._active)
-        occupied.update(self._entries)
-        return occupied
+    def _occupied(self, channel):
+        return self._active_on[channel] + self._entries[channel]
 
     def stand(self, lease):
         """Mark a configured ring as startable many times."""
@@ -149,7 +151,7 @@ class DmaResources:
         require_integer(count, "queue entries")
         if id(lease) not in self._standing:
             raise ValueError("DMA ring is not standing")
-        room = 4 - self._occupied()[lease.channel]
+        room = 4 - self._occupied(lease.channel)
         if count > room:
             return DmaOverflow("queue", lease.channel, count, room)
         self._entries[lease.channel] += count
@@ -174,7 +176,9 @@ class DmaResources:
         self.require_active(leases)
         for lease in leases:
             self._used[lease.channel.column, lease.channel.row].difference_update(lease.descriptors)
-            self._active.discard(id(lease))
+            if id(lease) in self._active:
+                self._active.remove(id(lease))
+                self._active_on[lease.channel] -= 1
             if id(lease) in self._standing:
                 # The drain proves every remaining entry complete as well.
                 self._standing.remove(id(lease))
