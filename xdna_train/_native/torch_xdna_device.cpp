@@ -10301,6 +10301,8 @@ struct DeferredOutMeta {
   at::ScalarType dtype = at::ScalarType::Undefined;
 };
 
+using PreparedResult = std::variant<at::Tensor, std::shared_ptr<XdnaVirtualValue>>;
+
 struct DeferredNode {
   explicit DeferredNode(c10::OperatorHandle h) : op(std::move(h)) {}
   ~DeferredNode() {
@@ -10330,6 +10332,8 @@ struct DeferredNode {
     std::vector<WeakView> views;
   };
   std::vector<WeakWrite> weak_writes;
+  // Producer rows wait for this node's original logical-write event.
+  std::optional<std::vector<PreparedResult>> prepared_results;
   std::vector<std::shared_ptr<DeferredNode>> after;   // ordering dependencies
   std::vector<DeferredOutMeta> out_meta;
   std::vector<c10::weak_intrusive_ptr<c10::StorageImpl>> outputs;  // fresh returns
@@ -10520,6 +10524,8 @@ bool node_arguments(const DeferredNode& n, torch::jit::Stack& stack) {
   return needed;
 }
 
+#include "prepared_outputs.inc"
+
 // Graph capture (lazy_graph_capture_begin/end, plan step 4): every node that
 // runs inside the window, described before it runs, as JSON for the planner.
 // A storage is identified by a small id; a fresh output always gets a new id
@@ -10679,6 +10685,7 @@ void execute_node(DeferredNode& n) {
   torch::jit::Stack stack;
   if (!node_arguments(n, stack)) {
     n.done = true;  // writes only into storages that died: dropped
+    n.prepared_results.reset();
     n.inputs.clear();
     n.after.clear();
     g_lg_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -10698,7 +10705,8 @@ void execute_node(DeferredNode& n) {
       ~RestoreSettings() { g_current_device = device; }
     } restore;
     g_current_device = n.device;
-    if (n.optimizer) execute_planned_optimizer(n.op, &stack, *n.optimizer);
+    if (n.prepared_results) publish_node_results(n, stack);
+    else if (n.optimizer) execute_planned_optimizer(n.op, &stack, *n.optimizer);
     else n.op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), &stack);
     TORCH_INTERNAL_ASSERT(stack.size() == n.out_meta.size(), "XDNA lazy graph: return count");
     for (size_t j = 0; j < stack.size(); ++j) {
@@ -10711,6 +10719,7 @@ void execute_node(DeferredNode& n) {
     }
   } catch (const std::exception& e) {
     n.done = true;
+    n.prepared_results.reset();
     n.inputs.clear();
     n.after.clear();
     try {

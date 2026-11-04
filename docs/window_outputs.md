@@ -65,3 +65,25 @@ bytes and 65,536 data bytes. Retain each actual compiler conflict instead of
 turning this fixture's operation set into a permanent forward/backward or
 engine boundary. This proof does not establish new graph coverage or a
 performance result.
+
+## Logical publication
+
+A physical export can finish before its graph node. `stage_node_results` keeps
+its producer rows on that node without changing the output target or marking
+the node complete. The normal node executor publishes those rows at the
+original event, under the original dispatch context. It rebuilds weak output
+arguments through `node_arguments`, as ordinary execution does.
+
+Aliased returns use their declared argument index, not an assumed argument 0.
+Before changing any destination, publication validates every complete target
+view and prepares independent row metadata. It finishes old pending writes and
+preserves old dependent values before installing new rows and advancing the
+write epoch. Fresh returns still use the normal `adopt_result` path. No storage
+or data pointer is replaced for an aliased return.
+
+Only exact whole-storage contiguous bf16 four-dimensional destinations are
+supported by this row publication path. A partial or strided destination cannot
+replace a storage-wide lazy value. Such writes need a device scatter or a
+per-view storage protocol. Reject them before selecting this attachment, rather
+than publish the wrong view. Production unary lowering does not stage these
+results yet.
