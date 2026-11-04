@@ -12,12 +12,13 @@
 // the division a reciprocal, both Newton steps (AIE2P has no fp32 divide or
 // sqrt; its fp32 multiply is emulated).  tests/run_adam_hw.py bounds the
 // effect on the bf16 results: P within 1 ulp (99.998 % exact), M, V exact.
-// TODO(speed): ~1.75 ns per value on 32 cores (resnet18's 11 M parameters
-// ~20 ms NPU), bound by the emulated multiply (~27 per 16 values).  One
-// Newton step fewer each is 22 % faster but up to 20 ulp off; the upgrade is
-// native bf16 MACs on hi + lo splits where fp32 is not needed (the update
-// term needs ~2^-12).  Revisit when the optimizer's NPU time shows in a step
-// breakdown.
+// The loop runs 32 lanes: run_adam_hw.py's warm dispatch fell from about
+// 2.47 to 1.89 ms (ABBA, two rounds) with bit-identical P, M and V.
+// TODO(speed): still bound by the emulated multiply.  One Newton step fewer
+// each is 22 % faster but up to 20 ulp off.  A bf16-piece rewrite (exact
+// bf16 x constant-piece MACs, two pieces for the update term) needed fewer
+// multiplies but more conversions, and was slower as written (gates/
+// adam_kernel_variants_v1).  Revisit in the performance phase.
 //   in:  [G fp32 x 1024 | P | M | V bf16 x 1024];  out: [P | M | V] updated
 //   prm: adam.py PRM floats, in PRM_* order.
 
@@ -186,29 +187,69 @@ void adam_params(const bfloat16 *__restrict in, float *__restrict prm) {
 #endif
 
 #ifdef ADAM_ONLY
+// 32 lanes match the fp32 multiply emulation, which always works on 32 lanes
+// (aie_api muls_per_mul): a 16-lane loop wasted half of every multiply.
+// No in-loop branches: on 32-lane vectors they make wide PHIs, and Peano's
+// register bank selection asserts on them. One loop per decay mode would
+// cost about 15 KB of code.
+using vf32 = aie::vector<float, 32>;
+using vi32 = aie::vector<int32_t, 32>;
+static inline vf32 mul32(vf32 a, vf32 b) { return aie::mul(a, b).template to_vector<float>(); }
+static inline vf32 bc32(float v) { return aie::broadcast<float, 32>(v); }
+static inline vi32 ibc32(int32_t v) { return aie::broadcast<int32_t, 32>(v); }
+static inline vf32 load32(const bfloat16 *p) {
+  aie::accum<accfloat, 32> a;
+  a.from_vector(aie::load_v<32>(p));
+  return a.template to_vector<float>();
+}
+static inline vi32 round_bits32(vf32 x) {
+  const vi32 b = aie::vector_cast<int32_t>(x);
+  const vi32 h = aie::downshift(b, 16);
+  const vi32 lsb = aie::sub(h, aie::upshift(aie::downshift(h, 1), 1));
+  return aie::add(aie::add(b, ibc32(0x7fff)), lsb);
+}
+static inline vf32 round32(vf32 x) {
+  return aie::vector_cast<float>(aie::upshift(aie::downshift(round_bits32(x), 16), 16));
+}
+static inline void store32(bfloat16 *p, vf32 x) {
+  aie::accum<acc32, 32> a;
+  a.from_vector(aie::downshift(round_bits32(x), 16));
+  aie::store_v(reinterpret_cast<int16_t *>(p), a.template to_vector<int16_t>(0));
+}
+static inline vf32 rsqrt32(vf32 x) {
+  vf32 y = aie::vector_cast<float>(aie::sub(ibc32(0x5f3759df), aie::downshift(aie::vector_cast<int32_t>(x), 1)));
+  const vf32 hx = mul32(x, bc32(0.5f));
+  for (int it = 0; it < 3; ++it) y = mul32(y, aie::sub(bc32(1.5f), mul32(hx, mul32(y, y))));
+  return y;
+}
+static inline vf32 recip32(vf32 x) {
+  vf32 y = aie::vector_cast<float>(aie::sub(ibc32(0x7ef311c3), aie::vector_cast<int32_t>(x)));
+  for (int it = 0; it < 4; ++it) y = mul32(y, aie::sub(bc32(2.f), mul32(x, y)));
+  return y;
+}
 void adam_chunk(const bfloat16 *__restrict in, bfloat16 *__restrict out, const float *__restrict prm) {
-  const vf nstep = bcast(prm[PRM_NSTEP]), ibc2 = bcast(prm[PRM_IBC2]), eps = bcast(prm[PRM_EPS]);
-  const vf c1 = bcast(prm[PRM_C1]), b2 = bcast(prm[PRM_B2]), c2 = bcast(prm[PRM_C2]);
-  const vf wd = bcast(prm[PRM_WD]), decay = bcast(prm[PRM_DECAY]);
-  const bool l2 = prm[PRM_WD] != 0.f, decoupled = prm[PRM_DECAY] != 1.f;
-  // sqrt(v) = v rsqrt(max(v, tiny)): v = 0 gives 0 (rsqrt(0) is inf).  tiny
-  // is far above the smallest normal: 0.5 tiny (inside rsqrt) must not flush
-  // to zero.  Below tiny the error is hidden by eps.
-  const vf tiny = bcast(1e-30f);
+  const vf32 nstep = bc32(prm[PRM_NSTEP]), ibc2 = bc32(prm[PRM_IBC2]), eps = bc32(prm[PRM_EPS]);
+  const vf32 c1 = bc32(prm[PRM_C1]), b2 = bc32(prm[PRM_B2]), c2 = bc32(prm[PRM_C2]);
+  const vf32 wd = bc32(prm[PRM_WD]), decay = bc32(prm[PRM_DECAY]);
+  const vf32 tiny = bc32(1e-30f);
+  // Lane masks, not branches: selecting keeps the untouched value bit-exact
+  // (multiplying by 1 or adding 0 would not, for infinities and -0).
+  const auto l2 = aie::neq(ibc32(prm[PRM_WD] != 0.f), ibc32(0));
+  const auto decoupled = aie::neq(ibc32(prm[PRM_DECAY] != 1.f), ibc32(0));
   const float *g = reinterpret_cast<const float *>(in);
   const bfloat16 *s = in + 2 * kChunk;
-  for (int i = 0; i < kChunk; i += 16) {
-    vf gv = round_bf16(aie::load_v<16>(g + i));
-    vf p = load_bf16(s + i), m = load_bf16(s + kChunk + i), v = load_bf16(s + 2 * kChunk + i);
-    if (decoupled) p = mulf(p, decay);
-    if (l2) gv = aie::add(gv, mulf(p, wd));
-    m = aie::add(m, mulf(c1, aie::sub(gv, m)));
-    v = aie::add(mulf(v, b2), mulf(mulf(c2, gv), gv));
-    const vf den = aie::add(mulf(mulf(v, rsqrt(aie::max(v, tiny))), ibc2), eps);
-    p = aie::add(p, mulf(mulf(nstep, m), recip(den)));
-    store_bf16(out + i, p);
-    store_bf16(out + kChunk + i, m);
-    store_bf16(out + 2 * kChunk + i, v);
+  for (int i = 0; i < kChunk; i += 32) {
+    vf32 gv = round32(aie::load_v<32>(g + i));
+    vf32 p = load32(s + i), m = load32(s + kChunk + i), v = load32(s + 2 * kChunk + i);
+    p = aie::select(p, mul32(p, decay), decoupled);
+    gv = aie::select(gv, aie::add(gv, mul32(p, wd)), l2);
+    m = aie::add(m, mul32(c1, aie::sub(gv, m)));
+    v = aie::add(mul32(v, b2), mul32(mul32(c2, gv), gv));
+    const vf32 den = aie::add(mul32(mul32(v, rsqrt32(aie::max(v, tiny))), ibc2), eps);
+    p = aie::add(p, mul32(mul32(nstep, m), recip32(den)));
+    store32(out + i, p);
+    store32(out + kChunk + i, m);
+    store32(out + 2 * kChunk + i, v);
   }
 }
 

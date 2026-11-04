@@ -12,7 +12,7 @@ order, one step, and every forward and dX weight object in F and D
 byte-equal to the host packer's (conv_pack.cpp, ported below) of the NPU's
 updated weights, prologue slots and the block's extra object untouched.
 
-usage: run_adam_hw.py ARTIFACT_DIR [CHUNKS CIN COUT [D_SLOT [F_S2 D_S2]]] [--combined]
+usage: run_adam_hw.py ARTIFACT_DIR [CHUNKS CIN COUT [D_SLOT [F_S2 D_S2]]] [--combined] [--dump DIR]
 (holds adam.xclbin and the stream: adam.py --chunks CHUNKS --cin CIN --cout
 COUT --f-obs F --d-obs D [--d-slot 9] with F = 10 CIN / 64 + 1, D = D_SLOT
 COUT / 64 + 1; default 608 256 256, D_SLOT 10.  F_S2 / D_S2 > 0: the
@@ -28,6 +28,13 @@ import pyxrt
 # --combined: the streams of weight_update.py (dW, Adam and packs in one image).
 COMBINED = "--combined" in sys.argv
 sys.argv = [a for a in sys.argv if a != "--combined"]
+# --dump DIR: save each step's NPU P/M/V bits, to compare two kernels value for value.
+DUMP = None
+if "--dump" in sys.argv:
+    at = sys.argv.index("--dump")
+    DUMP = Path(sys.argv[at + 1])
+    del sys.argv[at:at + 2]
+    DUMP.mkdir(parents=True, exist_ok=True)
 art = Path(sys.argv[1])
 CHUNKS, CIN, COUT = (int(v) for v in sys.argv[2:5]) if len(sys.argv) > 4 else (608, 256, 256)
 CHUNK = 1024
@@ -172,6 +179,8 @@ for step, (wd, adamw) in enumerate(((0.0, False), (0.01, False), (0.01, True)), 
     o = np.frombuffer(obo.read(s.nbytes, 0), np.uint16).reshape(CHUNKS, 5 * CHUNK)
     got = [o[:, (2 + i) * CHUNK:(3 + i) * CHUNK].reshape(N) for i in range(3)]
     ref = reference(g, p, m, v, lr, b1, b2, eps, wd, step, adamw)
+    if DUMP is not None:
+        np.savez(DUMP / f"step{step}.npz", p=got[0], m=got[1], v=got[2])
     for name, a, b in zip("PMV", got, ref):
         ulp = np.abs(a.astype(np.int32) - b.astype(np.int32))  # same sign: bits differ by ulps
         exact = float(np.mean(ulp == 0))

@@ -209,14 +209,13 @@ operands into three bf16 pieces and always works on 32 lanes
 (`muls_per_mul`). A 16-lane float loop therefore wastes half of every
 multiply.
 
-TODO(adam_chunk): a 32-lane loop with exact `aie::select` for the two decay
-modes (instead of in-loop branches) needs about 15% fewer instruction bundles
-per value, with the same arithmetic. In-loop branches on wide vectors crash
-Peano at 32 lanes (RegBankSelect "Why do we split?"). A loop per mode costs
-15 KB of code. A bf16-piece rewrite needs fewer multiplies but more
-conversions, so it was slower as written. Adopt the 32-lane version after a
-hardware check: outputs identical to the current kernel and within the
-`run_adam_hw.py` contract.
+`adam_chunk` now runs 32 lanes with exact `aie::select` for the two decay
+modes. Its P, M and V are bit-identical to the 16-lane kernel on hardware,
+and `run_adam_hw.py`'s warm dispatch fell from about 2.47 to 1.89 ms (ABBA,
+two rounds), for 272 more code bytes and 256 more stack bytes. In-loop
+branches on 32-lane vectors crash Peano (RegBankSelect "Why do we split?").
+A loop per decay mode costs about 15 KB of code. A bf16-piece rewrite needed
+fewer multiplies but more conversions, and was slower as written.
 
 ## Shared stage storage
 
