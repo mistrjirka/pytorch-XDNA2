@@ -39,8 +39,12 @@ for case in cases:
   p[half*1024+768:half*1024+776]=[wp,image,total,u32(1.0),0 if narrow and half else count,0,0,0]
  start=61 if stride==128 else 0 if channels==4 else 3
  count=channels-start-1 if channels==4 else channels-start
- specs=[(0,0,channels),(1,start,count),(2,channels-1,1)]
- if case['exports']==4:specs.append((3,0,channels))
+ if case['exports']==2:
+  assert case['mask'] in (1,4)
+  specs=[(0,0,channels),(1 if case['mask']==1 else 3,start,count)]
+ else:
+  specs=[(0,0,channels),(1,start,count),(2,channels-1,1)]
+  if case['exports']==4:specs.append((3,0,channels))
  records=[[mode,first,number,u32(-0.10011) if mode==3 else 0,u32(0.7001) if mode==3 else 0,3 if mode==3 else 0]
           for mode,first,number in specs]
  encode_exports(host,p,case['shape'],case['mask'],records)

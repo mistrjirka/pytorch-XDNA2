@@ -1,0 +1,91 @@
+"""Tagged output attachment for existing window producers.
+
+Use the original ports for reduction tails and auxiliary engines. Only producer
+ports use this wrapper, so a sums tile cannot consume another parameter object.
+The host must validate a uniform output action for the whole stage.
+"""
+from dataclasses import dataclass
+from pathlib import Path
+from kernel_declarations import KernelSpec
+
+CONTROL_SOURCE = Path(__file__).with_name("window_output_control.cc")
+
+
+def control_kernel_specs():
+    return (KernelSpec("window_output_control", ("b", "control"),
+                       ("-I" + str(CONTROL_SOURCE.parent.parent / "_native"),)),)
+
+
+@dataclass
+class TileOutputs:
+    ports: object
+    parts: object
+    read_control: object
+    export_part: object
+    control: object
+    recycle_tile: object
+    legacy: object = None
+    statistics: object = None
+
+    def release(self, count):
+        from aie.dialects.arith import index_cast, subi
+        from aie.extras.dialects.arith import constant
+        from aie.ir import IntegerType
+        from aie.iron.controlflow import range_
+
+        if count != 1:
+            raise ValueError("tile outputs release one producer tile")
+        tile = self.tile
+        attached = self.ports.field("EPI")
+        for _ in range_(attached):
+            # Forward exports have no saved A. Decode B before acquiring A,
+            # unlike the legacy caller's fixed saved-window-first protocol.
+            parameters = self.ports.objects.acquire(1)
+            self.read_control(parameters, self.control)
+            if self.legacy is not None:
+                for _ in range_(self.control[0]):
+                    saved = self.ports.windows.acquire(1)
+                    self.legacy._halves(saved, parameters, tile, 0)
+                    self.ports.windows.release(1)
+                    for _ in range_(self.ports.field("EPID")):
+                        dot = self.ports.windows.acquire(1)
+                        self.legacy._halves(dot, parameters, tile, 1)
+                        self.ports.windows.release(1)
+            if self.statistics is not None:
+                self.statistics.apply(tile)
+            for _ in range_(self.control[1]):
+                for output in range_(self.control[2]):
+                    for ordinal in range_(16):
+                        part = self.parts.acquire(1)
+                        self.export_part(tile, parameters, part, self.ports.rtp, self.control[3],
+                                         index_cast(IntegerType.get_signless(32), output),
+                                         index_cast(IntegerType.get_signless(32), ordinal))
+                        self.parts.release(1)
+                self.recycle_tile(1)
+            for _ in range_(self.control[0]):
+                self.ports.tiles.release(1)
+            self.ports.objects.release(1)
+        for _ in range_(subi(constant(1), attached)):
+            if self.statistics is not None:
+                self.statistics.apply(tile)
+            self.ports.tiles.release(1)
+        self.control[3] = self.control[3] + 1
+
+    def initialize(self):
+        for index in range(4):
+            self.control[index] = 0
+
+    def acquire(self, count):
+        # The mutable view is generation-time bookkeeping, not a runtime owner.
+        # This wrapper is not frozen because each producer loop has its own SSA view.
+        if count != 1:
+            raise ValueError("tile outputs acquire one producer tile")
+        self.tile = self.ports.tiles.acquire(1)
+        return self.tile
+
+    def drain_epilogue(self, count):
+        from aie.iron.controlflow import range_
+
+        if self.legacy is not None:
+            for _ in range_(self.control[0]):
+                self.legacy.drain(count)
