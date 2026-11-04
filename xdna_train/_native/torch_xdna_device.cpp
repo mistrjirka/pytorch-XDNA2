@@ -60,6 +60,7 @@
 #include "program_stream.h"
 #include "window_stream.h"
 #include "window_inputs.h"
+#include "output_storage.h"
 #include "execution_pipeline.h"
 #include "selected_program.h"
 #include "step_schedule.h"

@@ -2090,6 +2090,19 @@ Legacy readiness checks and contexts still run beside the selected path, and the
 planner still reports `program_for` names. These remain migration work until the
 other single-op paths run through plans and the fixed programs can be removed.
 
+### Output storage regions
+
+`output_storage::Plan` separates an allocation from its logical row regions.
+Each region keeps its own checked layout, extent and head/tail clear ranges.
+Additional regions start on 64-byte boundaries. Metadata owns no tensor or BO.
+
+`Grid::allocate_outputs` allocates once at the original buffer-preparation point,
+clears each region, then creates bounded device views that retain their parent.
+A failed preparation or view leaves no published result. An exactly sized
+single-output allocation returns the original buffer and BO, without creating a
+view or allocating a region vector. Extra graph-result publication and stream routing are separate
+integration work. This storage contract alone does not fuse a unary operation.
+
 ### Unary arithmetic library
 
 `unary_math.h` supplies bf16 tanh and sigmoid forward/backward arithmetic in

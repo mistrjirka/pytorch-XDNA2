@@ -453,17 +453,25 @@ struct Grid {
     TORCH_CHECK(plan, "conv chain output has an invalid storage declaration");
     return *plan;
   }
+  output_storage::Allocation<Conv3x3wPacked> allocate_outputs(const output_storage::Plan& plan) const {
+    return output_storage::allocate<Conv3x3wPacked>(plan,
+        [](size_t bytes) { return acquire_npu_out(bytes); },
+        [](const std::shared_ptr<Conv3x3wPacked>& parent, const output_storage::Region& region) {
+          for (size_t b = 0; b < region.output.blocks; ++b) {
+            const auto [head, tail] = region.clear_ranges(b);
+            if (head.bytes) std::memset(static_cast<uint8_t*>(parent->ptr) + head.offset, 0, head.bytes);
+            if (tail.bytes) std::memset(static_cast<uint8_t*>(parent->ptr) + tail.offset, 0, tail.bytes);
+            TORCH_CHECK((!head.bytes || shim_bo_sync_to_device(parent->sub(head.offset, head.bytes)) == 0) &&
+                            (!tail.bytes || shim_bo_sync_to_device(parent->sub(tail.offset, tail.bytes)) == 0),
+                        "failed to sync conv chain margins: ", shim_last_error());
+          }
+        },
+        [](const std::shared_ptr<Conv3x3wPacked>& parent, size_t offset, size_t bytes) {
+          return packed_buffer::device_view(parent, offset, bytes);
+        });
+  }
   std::shared_ptr<Conv3x3wPacked> out(const window_inputs::OutputBuffer& plan) const {
-    auto o = acquire_npu_out(plan.rows.bytes);
-    for (size_t b = 0; b < plan.blocks; ++b) {
-      const auto [head, tail] = plan.clear_ranges(b);
-      std::memset(static_cast<uint8_t*>(o->ptr) + head.offset, 0, head.bytes);
-      std::memset(static_cast<uint8_t*>(o->ptr) + tail.offset, 0, tail.bytes);
-      TORCH_CHECK(shim_bo_sync_to_device(o->sub(head.offset, head.bytes)) == 0 &&
-                      shim_bo_sync_to_device(o->sub(tail.offset, tail.bytes)) == 0,
-                  "failed to sync conv chain margins: ", shim_last_error());
-    }
-    return o;
+    return allocate_outputs(output_storage::Plan(plan)).first;
   }
   std::shared_ptr<Conv3x3wPacked> out(int64_t rows, int64_t c) const {
     return out(output_plan(rows, c));
