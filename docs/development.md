@@ -167,6 +167,57 @@ cache. The dependency check runs without PyTorch or IRON:
 python -m unittest discover -s tests -p 'test_design_sources.py'
 ```
 
+## Kernel inlining and unrolling (Peano)
+
+Peano at `-O2` inlines helpers and unrolls loops aggressively. Inside a hot
+loop this often exceeds the vector registers. The compiler then spills to the
+stack, so code size, stack and run time all grow. Each core has only 16 KB of
+program memory and 64 KB of data memory, shared with the engine's buffers.
+
+- Example: tanh math inlined into the 512-value export loop grew that frame
+  from 704 to 4,416 bytes and the code by about 700 bytes. The image then did
+  not fit core data. `noinline` on `unary_math::forward` fixed it.
+- Measure each kernel object before you trust a design. Compile it alone with
+  the same flags and `-Rpass-analysis=prologepilog`. This prints the stack
+  bytes per function. `llvm-readelf -S` gives the `.text` size.
+- Keep heavy math out of line in per-element loops (`noinline`).
+- Add `#pragma clang loop unroll(disable)` on loops whose body is large or
+  whose unrolled copies only add code.
+- Then confirm with a linked image. Its resource report has the real stack
+  path (`stack.deepest_path`, `stack.frames`) and code size.
+- Global `-fno-inline-functions` is not a fix: `aie_api` relies on inlining,
+  and code grows up to 15 times. `-fno-unroll-loops` changes almost nothing,
+  because the kernels already disable unrolling where it mattered.
+
+Audit of every production kernel object (2026-11-04, default flags):
+
+| Kernel | Frame (bytes) | Cause |
+|---|---|---|
+| `adam_chunk` | 2,752 | Mostly constant pieces: the fp32 multiply emulation splits each constant into bf16 pieces once, before the loop. The loop reloads them. |
+| `pack_half` | 1,216 | Its own arrays (the concat miscompile workaround). No stack traffic inside loops. |
+| `coef_chunk` | 1,088 | Mostly its local arrays. |
+| `epilogue_half` | 768 | Small real spill: 3 stores and 15 loads inside its loops. |
+| `unary_export_part` tanh+sigmoid | 1,344 | Both math instantiations, already out of line. |
+| others | 0 to 320 | No action. |
+
+Read a frame together with where its stores happen. Stores before a loop and
+reloads inside it are hoisted constants. Those reloads are cheaper than
+recomputing the pieces each iteration. Stores inside the loop are real spills.
+
+AIE2P has no native fp32 vector multiply. `aie::mul` on floats splits both
+operands into three bf16 pieces and always works on 32 lanes
+(`muls_per_mul`). A 16-lane float loop therefore wastes half of every
+multiply.
+
+TODO(adam_chunk): a 32-lane loop with exact `aie::select` for the two decay
+modes (instead of in-loop branches) needs about 15% fewer instruction bundles
+per value, with the same arithmetic. In-loop branches on wide vectors crash
+Peano at 32 lanes (RegBankSelect "Why do we split?"). A loop per mode costs
+15 KB of code. A bf16-piece rewrite needs fewer multiplies but more
+conversions, so it was slower as written. Adopt the 32-lane version after a
+hardware check: outputs identical to the current kernel and within the
+`run_adam_hw.py` contract.
+
 ## Shared stage storage
 
 `stage_storage.py` proposes one aligned byte arena for stages separated by full

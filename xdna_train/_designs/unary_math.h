@@ -54,9 +54,12 @@ static inline F bounded_exp(const Exponential &x) {
 }
 // One instantiation per program preserves shared math when both modes are
 // requested. The stage's validated operation must belong to Operations.
+// Keep it out of line: inlined into a caller's 512-value export loop, Peano
+// spilled the polynomial vectors and grew that frame from 704 to 4416 bytes,
+// which overflowed core data beside a window engine's buffers.
 template <unsigned Operations>
-static inline void forward(Forward operation, const uint16_t *input,
-                           uint16_t *output) {
+__attribute__((noinline)) static void forward(Forward operation, const uint16_t *input,
+                                              uint16_t *output) {
   static_assert(Operations > 0 && Operations < 4);
   const int mode = Operations == 1              ? 0
                    : Operations == 2            ? 1

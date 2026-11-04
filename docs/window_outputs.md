@@ -80,18 +80,30 @@ activation backward and a separate dot phase. Legacy parameters and saved
 inputs change across three rounds. It checks exact raw outputs and sums,
 projected clamp outputs within one bf16 ULP, guards and immutable input bytes.
 
-The production clamp request fits (see above). The same request with tanh
-instead of clamp is rejected for core data: 67,328 > 65,536 bytes. Its
-`unary_export_part` stack frame is 4,416 bytes, against 128 bytes for clamp.
-An earlier private image with core B depth 1 rejected tanh for code instead
-(17,776 bytes).
+Measured linked images per core (code / stack / data end, bytes):
 
-TODO: reduce the tanh/sigmoid export stack frame (cost: tanh and sigmoid
-exports cannot attach to convolution with the legacy epilogue). Revisit when
-graph lowering requests a tanh or sigmoid export. Upgrade path: inspect the
-spilled vectors in the tanh path and keep the math in registers. Then reverify
-the existing tanh and sigmoid numerical proofs. Separate requested-set tanh/sigmoid
-arithmetic and export proofs remain valid. Resource limits stay at 16,384 code
+| Engines | Fragments | Result |
+|---|---|---|
+| conv+materialize | epilogue+clamp | 13,712 / 1,024 / 64,896 |
+| conv+materialize | tanh | 13,856 / 960 / 63,744 |
+| conv+materialize | sigmoid | 13,392 / 640 / 63,424 |
+| conv | tanh+sigmoid+clamp | 15,040 / 1,664 / 64,448 |
+| conv | epilogue+tanh | 14,736 / 960 / 64,832 |
+| conv+materialize | epilogue+tanh | code 17,472, rejected |
+| conv+materialize | tanh+sigmoid | code 16,704, rejected |
+| conv | epilogue+tanh+sigmoid | code 17,584, rejected |
+
+The unary forward math stays out of line (`noinline`). Inlined into the
+512-value export loop, the compiler spilled its vectors: the tanh frame grew
+from 704 to 4,416 bytes and overflowed core data. A rejected request is one
+image that does not fit. The planner must split it into compatible images,
+for example forward exports apart from the legacy backward epilogue.
+
+TODO: each producer loop emits its own copy of the controller, so a
+materialize loop adds about 2.7 KB of code. One shared release routine would
+leave more room for attachments. Revisit when a needed request is rejected for
+code. The scalar per-lane gather and rounding paths are a second candidate.
+Resource limits stay at 16,384 code
 bytes and 65,536 data bytes. Retain each actual compiler conflict instead of
 turning this fixture's operation set into a permanent forward/backward or
 engine boundary. This proof does not establish new graph coverage or a
