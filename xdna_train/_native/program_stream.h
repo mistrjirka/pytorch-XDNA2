@@ -14,8 +14,11 @@ namespace program_stream {
 
 // Arguments remain the exact family command line. Selectors are the typed
 // fields the catalogue reads, not an inference from the graph stage's kind.
-inline constexpr std::array<const char*, 13> kWindowFields = {
-    "merge", "split", "fold", "unfold", "coef", "phase", "pool", "add", "mat", "maxp", "prologue", "stats", "epilogue"};
+// tanh, sigmoid and clamp name the operations a stream's tag-7 export packets
+// may request: each requires its compiled fragment, like prologue does.
+inline constexpr std::array<const char*, 16> kWindowFields = {
+    "merge", "split", "fold", "unfold", "coef", "phase", "pool", "add", "mat", "maxp", "prologue", "stats", "epilogue",
+    "tanh", "sigmoid", "clamp"};
 using WindowSelectors = std::array<int64_t, kWindowFields.size()>;
 using WindowFeatures = std::bitset<kWindowFields.size()>;
 inline WindowFeatures window_features(const WindowSelectors& selectors) {

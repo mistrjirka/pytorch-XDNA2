@@ -29,6 +29,10 @@ class EngineCatalogueTest(unittest.TestCase):
                 self.assertEqual(window_stream_requirements(dict(fields, **{flag: 1})), (engine, ()))
         self.assertEqual(window_stream_requirements(dict(fields, prologue=2, stats=1, epilogue=128)),
                          ("conv", ("prologue", "stats", "epilogue")))
+        # Export streams require the image to compile each unary operation
+        # their packets may request.
+        self.assertEqual(window_stream_requirements(dict(fields, mat=1, tanh=1, clamp=1)),
+                         ("materialize", ("tanh", "clamp")))
         # A copy run does not carry conv code even if another mode flag is set.
         self.assertEqual(window_stream_requirements(dict(fields, split=16, coef=2)), ("copy", ()))
         for bad in ({}, {**fields, "foreign": 1}, dict(fields, phase=-1), dict(fields, phase="16")):

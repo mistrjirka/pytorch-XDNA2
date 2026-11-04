@@ -15,7 +15,8 @@ from dma_program import DmaLocks
 import split_transfers as transfers
 from stage_barriers import worker_completion
 from stage_storage import StoragePlan, plan_stage_storage, require_integer
-from window_stage import (K, WIN, WINDOW_ELEMENTS, OBJECT_RECORDS, TILE_ELEMENTS, OBJ, WINDOW, PARTS, window_storage)
+from window_stage import (K, WIN, WINDOW_ELEMENTS, OBJECT_RECORDS, TILE_ELEMENTS, OBJ, WINDOW, PARTS, PART_FREE_LOCK,
+                          PART_FULL_LOCK, window_storage)
 from aie.dialects.aie import DMAChannelDir as D
 from aie.dialects.aiex import npu_write32
 
@@ -143,8 +144,15 @@ def create_window_stream(*, placement=None, **stream):
              "M_IN": cw.MERGE_OBJ, "M_OUT": cw.MERGE_OBJ}
     planned_bounds = group_frame_bounds(schedule.ops, units)
     dummy_objects = dict(schedule.params[0])[cw.RTP_BDROP]
+    exports = stream["exports"]
 
-    def emit(array, dma, completed, buffers, *, complete=None):
+    def emit(array, dma, completed, buffers, *, complete=None, export_parts=None):
+        """export_parts: (column, row) -> (free, full) part locks of an image
+        whose window engine has tagged outputs (ProgramImage.engine_resources)."""
+        # Plain and legacy streams also run on an image with tagged outputs:
+        # their parameter objects keep tag 0, and they leave the part locks alone.
+        if exports and not export_parts:
+            raise ValueError("an export stream needs the image's part locks")
 
         class ChannelRing:
             """Standing descriptors of one channel, driven by FIFO frame counts.
@@ -219,12 +227,21 @@ def create_window_stream(*, placement=None, **stream):
             # The core stores a window as 8-channel blocks of all its rows (the
             # compatibility FIFOs' dims_from_stream).
             window_dims = ((WIN, 16), (K // 8, WIN * 16), (16, 1))
-            for binding in array.cores[column]:
+            for row, binding in enumerate(array.cores[column]):
                 ie, iff, de, df, oe, of, _ = binding.locks
                 tasks += slot_tasks(("A", column), binding.tile, D.S2MM, 0, windows, inp.frame.depth, lambda slot, b=binding, ie=ie, iff=iff: [
                     frame(b.arena, WINDOW, inp.slot_offset(slot), DmaLocks(ie, iff), window_dims)])
                 tasks += slot_tasks(("B", 0), binding.tile, D.S2MM, 1, objects, second.frame.depth, lambda slot, b=binding, de=de, df=df: [
                     frame(b.arena, OBJ, second.slot_offset(slot), DmaLocks(de, df))])
+                if exports:
+                    # Each export tile leaves as 16 row-major 512-value parts
+                    # through the one export slot (window_output.py).
+                    free, full = export_parts[column, row]
+                    part = cc.frame("export_part")
+                    tasks += slot_tasks(("C", column), binding.tile, D.MM2S, 0, tiles, 1,
+                        lambda slot, binding=binding, free=free, full=full, part=part: [
+                            frame(binding.arena, 1024, part.offset, DmaLocks(full, free))], factor=PARTS)
+                    continue
                 tasks += slot_tasks(("C", column), binding.tile, D.MM2S, 0, tiles, 1,
                     lambda slot, binding=binding, of=of, oe=oe: [
                         frame(binding.arena, 1024, out.slot_offset(0), DmaLocks(of, oe),
@@ -367,6 +384,9 @@ def create_window_stream(*, placement=None, **stream):
         for column in range(cw.COLS):
             for row in range(cw.ROWS):
                 npu_write32(address=lock_value_address(column, row + 2, 4), value=PARTS)
+                if exports:  # one free export slot, nothing to drain yet
+                    npu_write32(address=lock_value_address(column, row + 2, PART_FREE_LOCK), value=1)
+                    npu_write32(address=lock_value_address(column, row + 2, PART_FULL_LOCK), value=0)
         # Copy input 5 counts whole slots, object input 5 counts four
         # row parts. The previous stage's completion markers prove both
         # paths drained before their free-count interpretation changes.

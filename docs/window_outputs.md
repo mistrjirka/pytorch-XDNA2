@@ -3,9 +3,10 @@
 `window_output.TileOutputs` finalizes a producer tile without changing its
 engine loop. A window selection that names `tanh`, `sigmoid` or `clamp`
 (`engine_catalogue.UNARY_OUTPUTS`) builds the production window engine with
-this controller. Convolution, sum and materialize accept these fragments. Graph
-lowering does not request them yet. Stream selectors, packet writes, saved-value
-binding and new unary backward integration remain unfinished.
+this controller. Convolution, sum and materialize accept these fragments.
+Production streams can request exports (below). Graph lowering does not request
+them yet. Native stream selectors, packet writes, saved-value binding and unary
+backward integration remain unfinished.
 
 ## Production binding
 
@@ -24,6 +25,51 @@ binding and new unary backward integration remain unfinished.
   the raw ports.
 - The core B depth stays 2. The production clamp image fits at 13,712 code
   bytes, 1,024 stack bytes and a 64,896-byte data end per core.
+
+## Production export streams
+
+`conv3x3w.stream_schedule(exports=N, tanh=, sigmoid=, clamp=)` (key suffix
+`_zN` plus `t`, `s`, `c`) makes a stream whose producer tiles leave only as
+tagged exports:
+
+- Each tile reads one more B object, the tag-7 packet. It follows the tile's
+  other objects, in the slot the legacy epilogue object uses. Exports and the
+  legacy epilogue are exclusive per stream.
+- Export j lands in C region j (`1 << 27` elements each). It has the raw
+  tile's row layout, so the host binds each region to its own tensor. The raw
+  tile is not drained. A Copy export writes it when a consumer needs it.
+- Each iteration queues N C drains per shim channel. N is at most 4 (queue
+  depth), and the groups in flight drop to `4 // N`.
+- The core C channel sends 16 row-major 1 KB parts per export tile from the
+  `export_part` slot on part locks 9 (full) -> 8 (free). The stream resets
+  them to 1 free / 0 full for each dispatch. Streams without exports run on
+  the same image and leave these locks alone.
+- `tanh`, `sigmoid` and `clamp` are catalogue attachment selectors
+  (`WINDOW_STREAM_ATTACHMENTS`, native `kWindowFields`). Each names an
+  operation the packets may request, so the selected image must compile its
+  fragment, otherwise the schedule rejects the stream. `exports` is a count,
+  not a selector.
+- Plain conv, narrow conv, sum without a prologue, and materialize accept
+  exports. Materialize without a prologue is the standalone unary stage
+  (rows -> f -> rows). Statistics, coefficients, epilogues, phase, pool, max,
+  merge, split and fold streams reject them.
+
+Hardware proof (one image `conv+sum+materialize` with `tanh+clamp`, 3 exports
+per stream, Copy/tanh/clamp, 32 workers, 3 replays each):
+
+```sh
+python tests/build_window_exports_hw.py ROOT          # managed IRON Python
+python3 tests/run_window_exports_hw.py IMAGE_DIR HOST_DIR RUN_DIR
+python tests/check_window_exports.py IMAGE_DIR RUN_DIR  # training Python
+```
+
+HOST_DIR holds `unary_exports_host.so` and `window_exports_host.so`, built with
+`g++ -std=c++17 -O2 -shared -fPIC -Ixdna_train/_native` from the matching
+`tests/*.cc`. The checker compares each export against the raw tile of the
+plain stream of the same producer on the same image (materialize: its input
+rows). Measured (generic identity 0bb296d5bf6af47b): all 12 exports exact, tanh 0 ULP, padding rows and pixels past
+`total` zero, inputs and guards unchanged. The image fits at 14,832 code
+bytes, 960 stack bytes and a 63,744-byte data end per core.
 
 ## Ownership and ordering
 

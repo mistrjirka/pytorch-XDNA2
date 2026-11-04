@@ -56,7 +56,8 @@ def create_program_stream(request, family, options):
             stream.emit(program.array, dma, program.completed,
                         WindowBuffers(*(BufferTarget(arg) for arg in (x, b, c, xe, s))),
                         complete=lambda tasks: program.complete_stage(engine.name, dma, s, marker_offset // 2,
-                                                                       element_bytes=2, upstream=tasks))
+                                                                       element_bytes=2, upstream=tasks),
+                        export_parts=program.engine_resources(engine.name).get("export_parts"))
         # S is also the numerical statistics argument. Do not change its element
         # type merely to make completion look uniform in the host contract.
         return ProgramStream(key, descriptor.argument_types, emit)

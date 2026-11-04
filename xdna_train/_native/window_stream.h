@@ -31,9 +31,13 @@ struct Descriptor {
   int64_t epi_dot = 0, phase = 0, merge = 0, pool = 0, split = 0, kernel = 0;  // _d _x _y _v _u _f
   bool max = false;                               // _r
   int64_t fold = 0, unfold = 0;                   // _h _j
+  // _zN[t][s][c]: each tile leaves as N tag-7 exports (C regions 0..N-1),
+  // whose packets may request the named unary operations.
+  int64_t exports = 0;
+  bool tanh = false, sigmoid = false, clamp = false;
 
   program_stream::WindowSelectors selectors() const {
-    return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue};
+    return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue, tanh, sigmoid, clamp};
   }
   void apply_selectors(const program_stream::WindowSelectors& selectors) {
     merge = selectors[program_stream::selector_index("merge")];
@@ -49,6 +53,9 @@ struct Descriptor {
     prologue = selectors[program_stream::selector_index("prologue")];
     stats = selectors[program_stream::selector_index("stats")];
     epilogue = selectors[program_stream::selector_index("epilogue")];
+    tanh = selectors[program_stream::selector_index("tanh")];
+    sigmoid = selectors[program_stream::selector_index("sigmoid")];
+    clamp = selectors[program_stream::selector_index("clamp")];
   }
 
   std::string key() const {
@@ -74,6 +81,7 @@ struct Descriptor {
     if (max) k += "_r";
     if (fold) k += "_h" + n(fold);
     if (unfold) k += "_j" + n(unfold);
+    if (exports) k += "_z" + n(exports) + (tanh ? "t" : "") + (sigmoid ? "s" : "") + (clamp ? "c" : "");
     return k;
   }
   std::string args() const {
@@ -99,6 +107,10 @@ struct Descriptor {
     if (max) a += " --max 1";
     if (fold) a += " --fold " + n(fold);
     if (unfold) a += " --unfold " + n(unfold);
+    if (exports) a += " --exports " + n(exports);
+    if (tanh) a += " --tanh 1";
+    if (sigmoid) a += " --sigmoid 1";
+    if (clamp) a += " --clamp 1";
     return a;
   }
 };

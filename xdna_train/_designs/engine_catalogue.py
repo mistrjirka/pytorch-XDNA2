@@ -59,7 +59,10 @@ WINDOW_STREAM_MODES = (
     {"engine": "max", "any": ("maxp",)},
     {"engine": "conv", "any": ()},
 )
-WINDOW_STREAM_ATTACHMENTS = {"prologue": "prologue", "stats": "stats", "epilogue": "epilogue"}
+# A unary selector names an operation the stream's tag-7 packets may request
+# (conv3x3w.stream_schedule exports), so the image must compile its fragment.
+WINDOW_STREAM_ATTACHMENTS = {"prologue": "prologue", "stats": "stats", "epilogue": "epilogue",
+                             **{name: name for name in UNARY_OUTPUTS}}
 WINDOW_STREAM_FIELDS = tuple(dict.fromkeys((*[field for mode in WINDOW_STREAM_MODES for field in mode["any"]],
                                           *WINDOW_STREAM_ATTACHMENTS.values())))
 

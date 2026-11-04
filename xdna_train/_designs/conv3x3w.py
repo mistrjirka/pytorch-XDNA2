@@ -267,7 +267,8 @@ MERGE_COLS = (1, 2, 3, 4)  # column 0's memtile channels are all in use (B)
 
 def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
                mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0, phase=0,
-               merge=0, pool=0, split=0, kernel=0, maxp=0, fold=0, unfold=0):
+               merge=0, pool=0, split=0, kernel=0, maxp=0, fold=0, unfold=0, exports=0, tanh=0, sigmoid=0,
+               clamp=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
             + ("_s" + srcs.replace(":", "x").replace(",", "-") if srcs else "")
             + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue == 1 else f"_p{prologue}" if prologue else "")
@@ -275,7 +276,8 @@ def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, e
             + (f"_o{out_rs}" if out_rs else "") + (f"_a{add}" if add else "") + ("_b" if stats else "") + (f"_k{'b' if coef_bwd else ''}{coef}" if coef else "") + (f"s{coef_slot}" if coef and coef_slot != 10 else "")
             + (f"_d{epi_dot}" if epi_dot else "") + (f"_x{phase}" if phase else "") + (f"_y{merge}" if merge else "") + (f"_v{pool}" if pool else "")
             + (f"_u{split}" if split else "") + (f"_f{kernel}" if kernel else "") + ("_r" if maxp else "")
-            + (f"_h{fold}" if fold else "") + (f"_j{unfold}" if unfold else ""))
+            + (f"_h{fold}" if fold else "") + (f"_j{unfold}" if unfold else "")
+            + (f"_z{exports}" + "t" * bool(tanh) + "s" * bool(sigmoid) + "c" * bool(clamp) if exports else ""))
 
 
 def phase_plan(batch, height, wp):
@@ -490,6 +492,10 @@ def stream_schedule(*,
     engines: str = "",
     srcs: str = "",
     out_rs: int = 0,
+    exports: int = 0,
+    tanh: int = 0,
+    sigmoid: int = 0,
+    clamp: int = 0,
 ):
     """The stream's stage parameters and shim transfers, without IRON objects.
 
@@ -583,7 +589,9 @@ def stream_schedule(*,
         assert f_h <= 64, "fold: H is the outer (iteration) dimension"
         assert groups * f_c % MERGE_OBJ == 0, "fold: a pixel's transfer not a multiple of MERGE_OBJ"
         assert not fold or (out_rs % (f_h * f_w) == 0 and out_rs // (f_h * f_w) >= f_c)
-    assert not mat or ((prologue or add) and chunks <= 2 and not classes and not narrow and not epilogue)
+    # A plain copy is a DMA-only stage. Materialize without a prologue is the
+    # producer of a standalone unary export (rows -> tanh/sigmoid/clamp -> rows).
+    assert not mat or ((prologue or add or exports) and chunks <= 2 and not classes and not narrow and not epilogue)
     # out_rs (materialize, phase): row stride of the output rows, so the chunk
     # pairs (phase: input blocks) of a wider input land side by side in one
     # buffer (the host points C at their channel offset).
@@ -614,18 +622,30 @@ def stream_schedule(*,
     # drained into S.  x cannot have its own input: a core has two input
     # DMA channels (A and B).
     n_ep = 1 if epilogue else 0
+    # Tagged exports: per producer tile one more B object (the tag-7 packet,
+    # unary_export_packet.h) follows the tile's other objects, and the tile
+    # leaves as `exports` projected tiles, export j into C region j. The raw
+    # tile itself is not drained (a Copy export writes it when needed).
+    # At most 4: each iteration queues one C drain per export, and a shim
+    # channel's queue holds 4.
+    n_ex = 1 if exports else 0
+    assert 0 <= exports <= 4 and all(v in (0, 1) for v in (tanh, sigmoid, clamp)) and \
+        bool(exports) == bool(tanh or sigmoid or clamp), "exports name at least one unary operation"
+    assert not exports or not (stats or coef or epilogue or phase or pool or merge or split or fold or unfold
+                               or maxp or (add and prologue)), "exports attach to plain conv, materialize or sum"
     # epi_dot (row stride of x2's direct rows): per group one more A window,
     # x2 = Xe region 1 (x stays region 0), for the epilogue's phase 1: the
     # product sums use x2 (a residual block's BN2 input) while the mask
     # comes from x.  3 A tasks per group: one group in flight.
     assert not epi_dot or epilogue
     selection = select_window_program(engines, program)
+    assert not exports or selection is not None, "exports need a selected program with their unary fragments"
     kept = program_keeps(program) if selection is None else selection.bodies
     if selection is not None:
         stage_engine, attachments = window_stream_requirements({
             "merge": merge, "split": split, "fold": fold, "unfold": unfold, "coef": coef, "phase": phase,
             "pool": pool, "add": add, "mat": mat, "maxp": maxp, "prologue": prologue, "stats": stats,
-            "epilogue": epilogue})
+            "epilogue": epilogue, "tanh": tanh, "sigmoid": sigmoid, "clamp": clamp})
         selection.require(stage_engine, attachments)
     drops = tuple(f for f in FRAGMENTS if f not in kept)
     assert not (phase and "phase" in drops), f"program {program} leaves out the phase fragment"
@@ -670,7 +690,7 @@ def stream_schedule(*,
     # valid pixels), both halves use the parameters at 0 and sum into
     # channels 0-63; the iteration's x window (and the B object) follow its
     # second group.
-    K_B += k * n_ep
+    K_B += k * (n_ep or n_ex)
     # B objects per group (0 for a sum: its B carries one dummy object, which
     # the BO type and the sequence's B producer need).
     if add and prologue:
@@ -728,7 +748,7 @@ def stream_schedule(*,
         c_rs = NH * chunks
         c_elems = groups * 2 * GROUP_OUT_ROWS * c_rs
     OBJ = k * N // 8 * 9 // 2               # one B object in bf16 elements (9216 B)
-    C_REGION = 1 << 27   # forward coef: C region j's patches go to its own buffer (host)
+    C_REGION = 1 << 27   # forward coef / exports: C region j's patches go to its own buffer (host)
     if coef:
         c_elems = coef * 2 * OBJ if coef_bwd else 2 * C_REGION
         xe_elems = max(xe_elems, ROWS * M_CORE * N)
@@ -747,12 +767,19 @@ def stream_schedule(*,
         c_elems = groups * 9 * out_rs
     if unfold:
         c_elems = groups * f_ip * out_rs
+    if exports:
+        assert c_elems <= C_REGION, "an export output exceeds its C region"
+        c_elems = exports * C_REGION
     C_ty = np.ndarray[(c_elems,), np.dtype[bfloat16]]
     B_tap = TensorTiler2D.group_tiler((1, max(n_b, k) * N // 8), (1, max(n_b, k) * N // 8), (1, 1))[0]
 
-    def c_tap(it, col):
+    def c_tap(it, col, region=0):
         # The column's object of iteration it, streamed as (core, half) slabs
         # of 64 rows x 64 channels; the leading entry iterates the cores.
+        # An export tile has the raw tile's layout, in C region `region`.
+        if region:
+            raw = c_tap(it, col)
+            return TensorAccessPattern((c_elems,), raw.offset + region * C_REGION, raw.sizes, raw.strides)
         if add:  # iteration (group, plane): a core's 128 rows, half h = rows 64h..
             g, pl = divmod(it, chunks)
             base = (g * 2 * GROUP_OUT_ROWS + col * ROWS * 2 * M_CORE) * c_rs + pl * NH
@@ -831,7 +858,7 @@ def stream_schedule(*,
     offs = [ty * (SEG_ROWS if wide else wp) + tx for tl in tap_lists for ty, tx in tl]
     params = ([0 if mat else groups // 2 if narrow else groups] + counts
               + offs + [0] * (RTP_PRO - RTP_OFFS[0] - len(offs))
-              + [1 if prologue else 0, 0 if narrow else 3 if maxp else 2, 1 if narrow else 0, n_ep])
+              + [1 if prologue else 0, 0 if narrow else 3 if maxp else 2, 1 if narrow else 0, n_ep or n_ex])
     assert len(params) == RTP_CORE and RTP_CORE < RTP_LEN
 
     def write_params(*bufs):
@@ -940,6 +967,8 @@ def stream_schedule(*,
     # A narrow epilogue iteration queues 3 (with epi_dot 4) A tasks.
     if narrow and n_ep:
         slots_n = 1
+    if exports:
+        slots_n = max(1, min(slots_n, 4 // exports))
     rt = ScheduleRecorder()
     writes = [CoreWrites() for _ in range(ROWS * COLS)]
     write_params(*writes)
@@ -1103,7 +1132,7 @@ def stream_schedule(*,
                 if add and prologue:
                     bt = TensorAccessPattern((b_elems,), (grp % chunks) * n_b * N // 8,
                                              [1, 1, 1, n_b * N // 8], [0, 0, 0, 1])
-                if narrow and n_ep and not last:  # the epilogue object follows the second group
+                if narrow and (n_ep or n_ex) and not last:  # the epilogue/packet object follows the second group
                     bt = TensorAccessPattern((b_elems,), 0, [1, 1, 1, (n_b - k) * N // 8], [0, 0, 0, 1])
                 rt.fill(("B", 0), b, tap=bt, task_group=gtg, wait=gw, tile=Tile(0, 0))
                 if stats and grp == 0 and narrow:
@@ -1159,8 +1188,9 @@ def stream_schedule(*,
             if gtg is not tg:
                 rt.finish_task_group(gtg)
         for col in range(COLS):
-            rt.drain(("C", col), c, tap=c_tap(it, col), task_group=tg,
-                     wait=True, tile=Tile(col, 0))
+            for region in range(exports or 1):
+                rt.drain(("C", col), c, tap=c_tap(it, col, region), task_group=tg,
+                         wait=True, tile=Tile(col, 0))
     for i in range(1, slots_n + 1):
         finish((iters + i - 1) % slots_n)
     if n_ep or stats:
