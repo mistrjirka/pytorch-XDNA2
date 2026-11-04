@@ -2090,6 +2090,39 @@ Legacy readiness checks and contexts still run beside the selected path, and the
 planner still reports `program_for` names. These remain migration work until the
 other single-op paths run through plans and the fixed programs can be removed.
 
+### Unary arithmetic library
+
+`unary_math.h` supplies bf16 tanh and sigmoid forward/backward arithmetic in
+16-value blocks. Template operation sets omit unrequested math while sharing
+common bodies within a program. `unary_bits.h` supplies IEEE classification, scaled bf16 rounding and
+configurable interval-gradient rules. Stage callers still own physical layouts,
+valid-lane masks and saved-value lifetimes.
+
+This library is not yet a graph lowering or an active attachment. The hardware
+fixture is not a standalone production activation path. Add the headers to the
+compiler dependency lists when production engines first include them.
+
+The pinned SDK's tanh/exp2 approximations exceeded the required bf16 bound.
+The library uses range reduction, polynomials and refined reciprocal arithmetic.
+Integer helpers preserve subnormals and handle non-finite inputs explicitly.
+Clamp tests distinguish bf16 scalar-bound conversion, open/closed endpoints,
+absent bounds and explicit infinities.
+
+Build `tests/build_unary_hw.py OUT MASK` with the managed IRON Python. Mask bits
+0..5 select tanh, sigmoid, clamp, tanh backward, sigmoid backward and interval
+gradient. Every build requests an explicit nonempty subset. The full test union
+can exceed core code memory. Masks `7` and `56` cover all operations in two test
+images. Mask `1` verifies a smaller tanh-only image. These fixture groups do not
+impose program boundaries on production.
+
+Generate CPU references with `tests/unary_reference.py REFERENCES` in the
+training environment. Run `tests/run_unary_hw.py OUT REFERENCES` with system
+Python/pyxrt for every built subset. Build in performance mode, then select
+power-saver before hardware checks. Each build requires a fresh output
+directory. The test checks exhaustive bf16 forward inputs, exhaustive gradient
+patterns at selected saved values, non-finite classes, clamp boundaries and
+partial-channel/row padding. It reports no timing.
+
 ### Full-frame instruction residency
 
 Full-frame streams keep validated instruction bytes on the host during setup.
