@@ -2114,6 +2114,12 @@ part locks, DMA scatter, complete stage barrier and logical result publication.
 `unary_parameters` validates source columns, bounded clamp arguments and the
 compiled operation set before changing the parameter object. The shared wire
 header uses tag 7, a counted descriptor list and the existing geometry fields.
+Its explicit tile shape separates channel halves from pixel halves and declares
+row-group stride, half-row spacing, core-origin scale and tiles per row group.
+Sum uses adjacent 64-row halves and 128-row core origins. Narrow convolution
+uses 2,048-row-separated halves and 64-row core origins. The fragment must not
+infer either from another engine's pass-count RTP. Parameters and RTPs have
+separate kernel argument types.
 It does not consume a new RTP word or change legacy tag 0. Bounds are float32
 bits here. Framework scalar validation belongs to graph lowering.
 
@@ -2126,10 +2132,24 @@ proof of a ready buffer, compatible producer tile or safe aliased write.
 The durable one-core fixtures are `build_unary_exports_hw.py`,
 `unary_exports_reference.py` and `run_unary_exports_hw.py`. Their host helper
 uses the real output-storage and instruction-relocation headers. Other workers'
-unwritten regions remain canaries. These interfaces are not registered graph
-lowerings. Full-array controllers, saved-value bindings and `out=` publication
-remain integration work. Add the new kernel/module/headers to compiler input
-lists when production builders consume them, then prebuild all affected keys.
+unwritten regions remain canaries.
+
+The full-array fixtures are `build_unary_exports_array_hw.py`,
+`unary_exports_array_reference.py` and `run_unary_exports_array_hw.py`.
+They reuse the real tap walk, materialize/sum loop, program resource verifier
+and all-worker completion barrier. All 32 workers write complete canonical
+row spans through one part slot per core. One image can host convolution,
+copy and sum with requested unary operations. Rejected unions retain measured
+code/data evidence, not a permanent engine-family boundary.
+
+Use one virtual region per output, with column offsets inside it. Virtual
+byte offsets above 4 GiB wrapped during pinned lowering. The host fixture
+requires every declared output region to appear in the actual patches.
+
+These interfaces are not registered graph lowerings. Tagged legacy/reduction
+controllers, saved-value bindings and `out=` publication remain integration
+work. Add the new kernel/module/headers to compiler input lists when production
+builders consume them, then prebuild all affected keys.
 
 ### Unary arithmetic library
 

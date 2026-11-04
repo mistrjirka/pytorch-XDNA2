@@ -15,11 +15,11 @@ from unary_fragments import export_kernel_specs
 class UnaryExportsTest(unittest.TestCase):
     def test_kernel_contract_validation(self):
         for mask in range(8):
-            spec, = export_kernel_specs(mask, core_word=28, passes_word=47, group_rows=2048)
+            spec, = export_kernel_specs(mask, core_word=28)
             self.assertIn(f"-DUNARY_EXPORT_MASK={mask}", spec.flags)
-        for field, value in (("mask", -1), ("mask", 8), ("mask", True), ("core_word", 63),
-                             ("passes_word", 28), ("group_rows", 65), ("group_rows", 0)):
-            args = dict(mask=7, core_word=28, passes_word=47, group_rows=2048)
+            self.assertEqual(spec.arguments[3], "rtp")
+        for field, value in (("mask", -1), ("mask", 8), ("mask", True), ("core_word", 63), ("core_word", -1)):
+            args = dict(mask=7, core_word=28)
             args[field] = value
             with self.assertRaises((TypeError, ValueError)):
                 export_kernel_specs(**args)
@@ -31,6 +31,7 @@ class UnaryExportsTest(unittest.TestCase):
         source = r'''
 #include "unary_parameters.h"
 #include "row_declarations.h"
+#include "instruction_binding.h"
 #include <cassert>
 #include <iostream>
 
@@ -126,6 +127,7 @@ void projections() {
 void packets() {
   using namespace unary_parameters;
   namespace wire=unary_export_packet;
+  const wire::TileShape wide{128,2048,0,1,1}, narrow{64,4096,2048,1,1};
   std::array<uint32_t,wire::object_words> object; object.fill(0x5a5a5a5a);
   for (size_t half=0;half<2;++half) {
     auto* h=object.data()+half*wire::half_words+wire::header_word;
@@ -135,11 +137,11 @@ void packets() {
   const auto before=object;
   const std::vector<Export> exports{{Copy{},0,96},{Tanh{},61,35},{Sigmoid{},95,1},
       {Clamp{Upper{0x7f800000}},0,96}};
-  write(object.data(),object.size(),128,7,exports);
+  write(object.data(),object.size(),wide,7,exports);
   for (size_t i=0;i<object.size();++i) {
     const bool record=i>=wire::records_word && i<wire::records_word+exports.size()*wire::record_words;
     const size_t local=i%wire::half_words;
-    const bool owned=i<2*wire::half_words && (local==wire::header_word+7 || local==wire::header_word+8);
+    const bool owned=i<2*wire::half_words && local>=wire::header_word+7 && local<=wire::header_word+13;
     if (!record && !owned) assert(object[i]==before[i]);
   }
   const auto raw=wire::read(object.data(),0), tanh=wire::read(object.data(),1), sigmoid=wire::read(object.data(),2);
@@ -151,33 +153,60 @@ void packets() {
     assert(object[half*wire::half_words+wire::header_word+7]==wire::tag);
     assert(object[half*wire::half_words+wire::header_word+8]==exports.size());
   }
+  const auto layout=wire::shape(object.data());
+  assert(layout.columns==128 && layout.group_rows==2048 && layout.half_rows==0 &&
+         layout.core_scale==1 && layout.tiles_per_group==1);
   auto rejects=[&](auto fn) { const auto saved=object; bool caught=false;
     try { fn(); } catch(const std::invalid_argument&) { caught=true; }
     assert(caught && object==saved);
   };
-  rejects([&] { write(object.data(),object.size(),128,3,exports); });
-  rejects([&] { write(object.data(),object.size(),128,7,{{Tanh{},95,2}}); });
-  rejects([&] { write(object.data(),object.size(),128,7,{{Tanh{},UINT32_MAX,1}}); });
-  rejects([&] { write(object.data(),object.size()-1,128,7,exports); });
-  rejects([&] { write(object.data(),object.size(),128,7,{}); });
-  rejects([&] { write(object.data(),object.size(),128,7,std::vector<Export>(wire::max_records+1,{Copy{},0,1})); });
-  rejects([&] { write(object.data(),object.size(),64,7,exports); });
-  rejects([&] { write(object.data(),object.size(),128,8,exports); });
+  rejects([&] { write(object.data(),object.size(),wide,3,exports); });
+  rejects([&] { write(object.data(),object.size(),wide,7,{{Tanh{},95,2}}); });
+  rejects([&] { write(object.data(),object.size(),wide,7,{{Tanh{},UINT32_MAX,1}}); });
+  rejects([&] { write(object.data(),object.size()-1,wide,7,exports); });
+  rejects([&] { write(object.data(),object.size(),wide,7,{}); });
+  rejects([&] { write(object.data(),object.size(),wide,7,std::vector<Export>(wire::max_records+1,{Copy{},0,1})); });
+  rejects([&] { write(object.data(),object.size(),narrow,7,exports); });
+  rejects([&] { write(object.data(),object.size(),wide,8,exports); });
+  for (const auto shape : {wire::TileShape{128,2048,64,1,1}, wire::TileShape{64,4096,0,2,1},
+                           wire::TileShape{64,4096,64,0,1}, wire::TileShape{64,4096,64,2,0},
+                           wire::TileShape{64,4095,64,2,1}})
+    rejects([&] { write(object.data(),object.size(),shape,7,{{Copy{},0,64}}); });
+  const wire::TileShape sum{64,4096,64,2,2};
+  write(object.data(),object.size(),sum,7,{{Copy{},0,64},{Tanh{},3,61}});
+  const auto sum_layout=wire::shape(object.data());
+  assert(sum_layout.columns==64 && sum_layout.group_rows==4096 && sum_layout.half_rows==64 &&
+         sum_layout.core_scale==2 && sum_layout.tiles_per_group==2);
   auto record=encode({Clamp{Lower{0x7fc12345}},0,1},64,4);
   assert(record.present==1 && record.lower==0x7fc12345);
   record=encode({Clamp{Between{0xff800000,0x7f800000}},0,1},64,4);
   assert(record.present==3);
   object[wire::header_word]=0;
-  rejects([&] { write(object.data(),object.size(),128,7,exports); });
+  rejects([&] { write(object.data(),object.size(),wide,7,exports); });
 }
-int main() { projections(); packets(); std::cout<<"UNARY EXPORT PACKETS AND PROJECTIONS OK\n"; }
+extern "C" int unary_export_relocate(uint32_t*,size_t,uint64_t,uint64_t,uint64_t,uint64_t,const uint64_t*,size_t);
+void relocation() {
+  std::vector<uint32_t> words(4+4*12);
+  for (size_t p=4;p<words.size();p+=12) { words[p]=0x81; words[p+1]=48; }
+  words[4+12+8]=1; words[4+24+8]=2; words[4+36+8]=2;
+  const uint64_t destinations[]={0x400000,0x500000};
+  const auto before=words;
+  // Enough patches is not enough: a wrapped descriptor can alias region zero.
+  assert(unary_export_relocate(words.data(),words.size(),0x100000,0x200000,0x300000,0,destinations,2)==-1);
+  assert(words==before);
+  words[4+36+10]=uint32_t(instruction_binding::kRegion);
+  assert(unary_export_relocate(words.data(),words.size(),0x100000,0x200000,0x300000,0,destinations,2)==4);
+  assert(words[4+24+10]==0x300000 && words[4+36+10]==0x400000);
+}
+int main() { projections(); packets(); relocation(); std::cout<<"UNARY EXPORT PACKETS AND PROJECTIONS OK\n"; }
 '''
         with tempfile.TemporaryDirectory() as folder:
             cpp, exe = Path(folder) / "exports.cpp", Path(folder) / "exports"
             cpp.write_text(source)
             subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined",
                             "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-                            "-I", str(ROOT / "xdna_train/_native"), str(cpp), "-o", str(exe)], check=True)
+                            "-I", str(ROOT / "xdna_train/_native"), str(cpp),
+                            str(ROOT / "tests/unary_exports_host.cc"), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
 

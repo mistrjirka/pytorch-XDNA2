@@ -8,18 +8,19 @@ static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 7);
 // row-major DMA slot, not a full-tile backup or a restore between operations.
 extern "C" void unary_export_part(const bfloat16* tile, const void* parameters,
                                   bfloat16* part, const int32_t* rtp,
-                                  int32_t group, int32_t output, int32_t ordinal) {
+                                  int32_t tile_index, int32_t output, int32_t ordinal) {
   namespace packet = unary_export_packet;
   const auto rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
   const auto* object = static_cast<const uint32_t*>(parameters);
   const auto* header = object + packet::header_word;
   const auto spec = packet::read(object, unsigned(output));
-  const bool narrow = rtp[RTP_NPASS] == 2;
+  const auto shape = packet::shape(object);
+  const bool narrow = shape.columns == 64;
   const unsigned half = unsigned(ordinal) / 8;
   const unsigned first_row = (unsigned(ordinal) % 8) * 8;
   const unsigned channels = narrow ? header[4] : header[4] + object[packet::half_words + packet::header_word + 4];
-  const auto valid = unary_tile::pixels({header[0], header[1], header[2], header[5]},
-      group + (narrow ? half : 0), rtp[RTP_CORE], GROUP_OUT);
+  const auto valid = unary_tile::pixels({header[0], header[1], header[2], header[5] + half * shape.half_rows},
+      uint32_t(tile_index) / shape.tiles_per_group, uint32_t(rtp[RTP_CORE]) * shape.core_scale, shape.group_rows);
   const auto* source = reinterpret_cast<const uint16_t*>(tile);
   auto* target = reinterpret_cast<uint16_t*>(part);
   #pragma clang loop unroll(disable)

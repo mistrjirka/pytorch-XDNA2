@@ -40,11 +40,14 @@ inline unary_export_packet::Record encode(const Export& value, unsigned width, u
   return result;
 }
 
-inline void write(uint32_t* object, size_t words, unsigned width, unsigned mask,
+inline void write(uint32_t* object, size_t words, const unary_export_packet::TileShape& shape, unsigned mask,
                   const std::vector<Export>& exports) {
   using namespace unary_export_packet;
+  const unsigned width = shape.columns;
   if (!object || words < object_words || exports.empty() || exports.size() > max_records ||
-      (width != 64 && width != 128) || mask > 7)
+      (width != 64 && width != 128) || mask > 7 || shape.group_rows < 64 || shape.group_rows % 64 ||
+      !shape.core_scale || !shape.tiles_per_group || shape.half_rows % 64 ||
+      (width == 64 ? !shape.half_rows : shape.half_rows != 0))
     throw std::invalid_argument("invalid unary export packet");
   const auto* a = object + header_word;
   const auto* b = object + half_words + header_word;
@@ -71,6 +74,9 @@ inline void write(uint32_t* object, size_t words, unsigned width, unsigned mask,
   for (size_t half = 0; half < 2; ++half) {
     object[half * half_words + header_word + 7] = tag;
     object[half * half_words + header_word + 8] = uint32_t(exports.size());
+    const std::array<uint32_t, 5> geometry{shape.columns, shape.group_rows, shape.half_rows,
+                                           shape.core_scale, shape.tiles_per_group};
+    for (size_t j = 0; j < geometry.size(); ++j) object[half * half_words + header_word + 9 + j] = geometry[j];
   }
 }
 }  // namespace unary_parameters

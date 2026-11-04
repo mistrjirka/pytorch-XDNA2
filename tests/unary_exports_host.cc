@@ -8,11 +8,11 @@ namespace { thread_local std::string error; }
 extern "C" const char* unary_export_error() { return error.c_str(); }
 extern "C" uint64_t unary_export_region_bytes() { return instruction_binding::kRegion; }
 
-extern "C" int unary_export_encode(uint32_t* object, size_t words, unsigned width, unsigned mask,
+extern "C" int unary_export_encode(uint32_t* object, size_t words, const uint32_t* geometry, unsigned mask,
                                      const uint32_t* data, size_t count) {
   try {
     using namespace unary_parameters;
-    if (!data || !count || count > unary_export_packet::max_records)
+    if (!geometry || !data || !count || count > unary_export_packet::max_records)
       throw std::invalid_argument("invalid fixture export list");
     std::vector<Export> exports;
     for (size_t i = 0; i < count; ++i) {
@@ -32,13 +32,14 @@ extern "C" int unary_export_encode(uint32_t* object, size_t words, unsigned widt
       }
       exports.push_back({std::move(operation), r[1], r[2]});
     }
-    unary_parameters::write(object, words, width, mask, exports);
+    const unary_export_packet::TileShape shape{geometry[0], geometry[1], geometry[2], geometry[3], geometry[4]};
+    unary_parameters::write(object, words, shape, mask, exports);
     return int(count);
   } catch (const std::exception& e) { error = e.what(); return -1; }
 }
 
-// This fixture has one worker. Unwritten parts of the producer's declared
-// full-grid span remain canaries, so they cannot masquerade as computed rows.
+// The caller declares the full producer span. Partial-worker fixtures keep
+// uncomputed parts as canaries rather than publish them as computed rows.
 extern "C" int unary_export_storage(int64_t wp, int64_t rows, int64_t stride,
     int64_t allocated_rows, int64_t written_rows, int outputs, uint64_t* values) {
   try {
@@ -68,20 +69,23 @@ extern "C" int unary_export_storage(int64_t wp, int64_t rows, int64_t stride,
 }
 
 extern "C" int unary_export_relocate(uint32_t* data, size_t count, uint64_t base,
-    uint64_t input, uint64_t parameters, const uint64_t* destinations, size_t regions) {
+    uint64_t input, uint64_t parameters, uint64_t markers, const uint64_t* destinations, size_t regions) {
   try {
-    if (count < 4 || count > (1U << 19) || regions < 2 || regions > 8)
+    if (count < 4 || count > (1U << 19) || regions < 2 || regions > 8 || !destinations)
       throw std::invalid_argument("invalid export instruction contract");
     std::vector<uint32_t> words(data, data + count);
+    std::vector<bool> used(regions);
     int patches = 0;
     instruction_binding::relocate(words, base, [&](uint32_t argument, size_t region) -> std::optional<uint64_t> {
       ++patches;
       if (argument == 0 && region == 0) return input;
       if (argument == 1 && region == 0) return parameters;
-      if (argument == 2 && region < regions) return destinations[region];
+      if (argument == 2 && region < regions) { used[region] = true; return destinations[region]; }
+      if (argument == 4 && region == 0 && markers) return markers;
       throw std::invalid_argument("unexpected export DMA target");
     });
-    if (patches < int(regions + 2)) throw std::invalid_argument("missing export DMA targets");
+    if (patches < int(regions + 2) || std::find(used.begin(), used.end(), false) != used.end())
+      throw std::invalid_argument("missing export DMA targets");
     std::copy(words.begin(), words.end(), data);
     return patches;
   } catch (const std::exception& e) { error = e.what(); return -1; }

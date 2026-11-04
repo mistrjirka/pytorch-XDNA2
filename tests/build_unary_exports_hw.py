@@ -51,8 +51,8 @@ with mlir_mod_ctx() as ctx:
   mat=declare_kernels(cw.KERNEL_SRC,{'a':x_type,'c':y_type,'i32':np.int32},
       {'DIM_M':cw.M_CORE,'DIM_K':cw.K_STEP,'DIM_N':cw.NH,'WIN_R':win,'include':cw.default_aie_kernels()},specs)['materialize_half']
   render=declare_kernels(KERNEL_SOURCE,
-      {'c':y_type,'b':b_type,'part':part_type,'i32':np.int32},{},
-      export_kernel_specs(args.mask,core_word=cw.RTP_CORE,passes_word=cw.RTP_NPASS,group_rows=cw.GROUP_OUT_ROWS))['unary_export_part']
+      {'c':y_type,'b':b_type,'part':part_type,'rtp':b_type,'i32':np.int32},{},
+      export_kernel_specs(args.mask,core_word=cw.RTP_CORE))['unary_export_part']
   read=declare_kernels(Path(__file__).with_name('unary_exports_hw.cc'),
       {'b':b_type,'control':control_type},{},
       [KernelSpec('unary_export_controls',('b','control'),('-I'+str(repo/'xdna_train/_native'),))])['unary_export_controls']

@@ -68,7 +68,7 @@ for sources in (1,2):
      at=plan['destinations'][2*output+half]//2
      positions=at+np.arange(64)[:,None]*plan['stride']+np.arange(64)[None,:]
      indices.append(positions.reshape(-1));expected.append(bits(block).reshape(-1))
-   encode_exports(host,parameters,plan['stride'],7,wire_records)
+   encode_exports(host,parameters,(plan['stride'],step,step if narrow else 0,1,1),7,wire_records)
    prefix=f'case{len(cases)}';locations=np.concatenate(indices)
    assert len(np.unique(locations))==len(locations)
    arrays[prefix+'_input']=inputs.reshape(-1);arrays[prefix+'_parameters']=parameters

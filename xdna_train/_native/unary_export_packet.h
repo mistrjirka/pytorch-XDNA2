@@ -18,6 +18,15 @@ struct Record {
   Mode mode;
   uint32_t first, channels, lower, upper, present;
 };
+// Sum has adjacent pixel halves and scaled core origins. Convolution may
+// instead split channels or distant pixel groups. Do not infer one from its RTPs.
+struct TileShape {
+  uint32_t columns, group_rows, half_rows, core_scale, tiles_per_group;
+};
+inline TileShape shape(const uint32_t* object) {
+  const auto* words = object + header_word + 9;
+  return {words[0], words[1], words[2], words[3], words[4]};
+}
 
 // The host validates bounds and the program's requested operation mask before
 // upload. Reading individual words avoids aliasing a uint32_t array as a struct.
