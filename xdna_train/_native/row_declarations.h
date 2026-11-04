@@ -65,6 +65,54 @@ inline const Declaration* primary_rows(const Table& table, const step_graph::Dat
   const auto output = flow.output(read);
   return read.producer && output == std::optional<size_t>(0) ? table.read({*read.producer, *output}, read.view) : nullptr;
 }
+struct ChannelProjection {
+  Output source;
+  Declaration parent;
+  step_graph::Read read;
+  int64_t first, channels;
+};
+
+// A scoped projection never relaxes Table::read's whole-view identity. First
+// match the writer's complete output, then describe its exact channel slice.
+// This declares a future read, not physical availability or fragment admission.
+inline std::optional<ChannelProjection> projected_channels(const Table& table, const step_graph::Dataflow& flow,
+                                                           const step_graph::Read& read) {
+  const auto* write = flow.output_write(read);
+  const auto output = flow.output(read);
+  if (!write || !output || !read.producer) return std::nullopt;
+  const auto* parent = table.read({*read.producer, *output}, write->view);
+  if (!parent || !std::holds_alternative<forward_row_values::Identity>(parent->value.transform)) return std::nullopt;
+  const auto& a = write->view;
+  const auto& b = read.view;
+  if (!a.xdna || !b.xdna || a.dtype != "BFloat16" || b.dtype != a.dtype || a.sizes.size() != 4 ||
+      b.sizes.size() != 4 || !step_graph::contiguous(a) || b.strides.size() != 4 ||
+      a.offset < 0 || b.offset < a.offset) return std::nullopt;
+  for (size_t d = 0; d < 4; ++d) {
+    if (a.sizes[d] <= 0 || b.sizes[d] <= 0 || b.strides[d] < 0 ||
+        (d != 1 && a.sizes[d] != b.sizes[d]) ||
+        (b.sizes[d] > 1 && a.strides[d] != b.strides[d])) return std::nullopt;
+  }
+  if (a.sizes[2] > std::numeric_limits<int64_t>::max() / a.sizes[3]) return std::nullopt;
+  const int64_t pixels = a.sizes[2] * a.sizes[3], offset = b.offset - a.offset;
+  if (offset % pixels) return std::nullopt;
+  const int64_t first = offset / pixels, channels = b.sizes[1];
+  if (first >= a.sizes[1] || channels > a.sizes[1] - first) return std::nullopt;
+  const auto& rows = parent->value.rows;
+  const int64_t limit = std::numeric_limits<int64_t>::max();
+  if (a.sizes[2] > limit - 2 || a.sizes[3] > limit - 2) return std::nullopt;
+  const int64_t wp = a.sizes[3] + 2, hp = a.sizes[2] + 2;
+  if (a.sizes[0] > limit / hp || a.sizes[0] * hp > limit / wp ||
+      rows.wp != wp || rows.rows != a.sizes[0] * hp * wp) return std::nullopt;
+  const size_t blocks = parent->value.blocks;
+  if ((rows.row_stride != 64 && rows.row_stride != 128) || !blocks ||
+      blocks > size_t(std::numeric_limits<int64_t>::max() / rows.row_stride) ||
+      size_t((a.sizes[1] - 1) / rows.row_stride + 1) != blocks ||
+      (rows.row_stride == 64 && blocks != 1)) return std::nullopt;
+  const int64_t physical_channels = int64_t(blocks) * rows.row_stride;
+  if (!merge_source(*parent, {rows.wp, rows.rows, physical_channels, rows.rows, 0})) return std::nullopt;
+  return ChannelProjection{{*read.producer, *output}, *parent, read, first, channels};
+}
+
 // These are conditional format declarations. Materialization can change the
 // actual mask layout, so execution must validate before consuming the stream.
 inline std::optional<window_inputs::EpilogueLayout> epilogue_layout(const Declaration& mask, const Declaration* dot,

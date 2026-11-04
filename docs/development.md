@@ -2103,6 +2103,34 @@ single-output allocation returns the original buffer and BO, without creating a
 view or allocating a region vector. Extra graph-result publication and stream routing are separate
 integration work. This storage contract alone does not fuse a unary operation.
 
+### Unary tile exports
+
+`unary_fragments.export_kernel_specs` declares the requested forward operations
+for the existing blocked window tile. `unary_export_part` leaves that tile
+unchanged and produces one row-major 512-bf16 part. Independent raw, tanh,
+sigmoid and clamp exports share this 1-KiB output slot. The caller owns the
+part locks, DMA scatter, complete stage barrier and logical result publication.
+
+`unary_parameters` validates source columns, bounded clamp arguments and the
+compiled operation set before changing the parameter object. The shared wire
+header uses tag 7, a counted descriptor list and the existing geometry fields.
+It does not consume a new RTP word or change legacy tag 0. Bounds are float32
+bits here. Framework scalar validation belongs to graph lowering.
+
+`row_declarations::projected_channels` first matches the writer's complete
+output and then retains an exact channel projection, including its read view.
+It accepts the noncontiguous batch stride and nonzero channel offset of a
+channel slice. Existing whole-view lookup stays strict. This is metadata, not
+proof of a ready buffer, compatible producer tile or safe aliased write.
+
+The durable one-core fixtures are `build_unary_exports_hw.py`,
+`unary_exports_reference.py` and `run_unary_exports_hw.py`. Their host helper
+uses the real output-storage and instruction-relocation headers. Other workers'
+unwritten regions remain canaries. These interfaces are not registered graph
+lowerings. Full-array controllers, saved-value bindings and `out=` publication
+remain integration work. Add the new kernel/module/headers to compiler input
+lists when production builders consume them, then prebuild all affected keys.
+
 ### Unary arithmetic library
 
 `unary_math.h` supplies bf16 tanh and sigmoid forward/backward arithmetic in

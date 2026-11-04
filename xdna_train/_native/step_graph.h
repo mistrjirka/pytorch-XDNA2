@@ -90,20 +90,22 @@ struct Dataflow {
     return result;
   }
 
-  std::optional<size_t> output(const Read& read) const {
-    if (!read.producer) return std::nullopt;
-    size_t candidates = 0;
-    std::optional<size_t> result;
+  const Write* output_write(const Read& read) const {
+    if (!read.producer) return nullptr;
+    const Write* result = nullptr;
     for (const auto& write : writes.at(*read.producer)) {
-      if (write.view.sid != read.view.sid) continue;
-      std::optional<size_t> output;
-      if (const auto* fresh = std::get_if<Output>(&write.origin)) output = fresh->index;
-      else if (const auto* alias = std::get_if<AliasedOutput>(&write.origin)) output = alias->index;
-      if (!output) continue;
-      ++candidates;
-      result = output;
+      if (write.view.sid != read.view.sid ||
+          (!std::holds_alternative<Output>(write.origin) && !std::holds_alternative<AliasedOutput>(write.origin))) continue;
+      if (result) return nullptr;
+      result = &write;
     }
-    return candidates == 1 ? result : std::nullopt;
+    return result;
+  }
+  std::optional<size_t> output(const Read& read) const {
+    const auto* write = output_write(read);
+    if (!write) return std::nullopt;
+    if (const auto* fresh = std::get_if<Output>(&write->origin)) return fresh->index;
+    return std::get<AliasedOutput>(write->origin).index;
   }
 
   const Read* read(size_t node, size_t argument, const std::vector<size_t>& elements = {}) const {

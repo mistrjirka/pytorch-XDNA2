@@ -1,0 +1,185 @@
+"""Unary packets and sliced row reads must preserve operation and view identity."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "xdna_train/_designs"))
+from unary_fragments import export_kernel_specs
+
+
+class UnaryExportsTest(unittest.TestCase):
+    def test_kernel_contract_validation(self):
+        for mask in range(8):
+            spec, = export_kernel_specs(mask, core_word=28, passes_word=47, group_rows=2048)
+            self.assertIn(f"-DUNARY_EXPORT_MASK={mask}", spec.flags)
+        for field, value in (("mask", -1), ("mask", 8), ("mask", True), ("core_word", 63),
+                             ("passes_word", 28), ("group_rows", 65), ("group_rows", 0)):
+            args = dict(mask=7, core_word=28, passes_word=47, group_rows=2048)
+            args[field] = value
+            with self.assertRaises((TypeError, ValueError)):
+                export_kernel_specs(**args)
+
+    def test_packets_and_projected_reads(self):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        if compiler is None:
+            self.skipTest("C++ compiler is unavailable")
+        source = r'''
+#include "unary_parameters.h"
+#include "row_declarations.h"
+#include <cassert>
+#include <iostream>
+
+using Tensor = step_graph::Tensor;
+Tensor tensor(int64_t sid, int64_t channels) {
+  return {sid, {64,channels,64,64}, {channels*4096,4096,64,1}, 0, "BFloat16", true, false};
+}
+step_graph::Value argument(const Tensor& view) {
+  step_graph::Value value; value.kind=step_graph::Value::Tensor_; value.t=view; return value;
+}
+row_declarations::Declaration rows(const Tensor& parent, int64_t stride) {
+  const int64_t wp=parent.sizes[3]+2, total=parent.sizes[0]*(parent.sizes[2]+2)*wp;
+  const int64_t block_rows=total+wp+1+198;
+  const int64_t blocks=(parent.sizes[1]-1)/stride+1;
+  auto storage=window_inputs::output_rows(wp,total,stride,block_rows*stride,size_t(blocks*block_rows*stride*2));
+  assert(storage);
+  return {parent,{0,*storage,size_t(blocks),forward_row_values::Identity{}}};
+}
+
+void projections() {
+  auto parent=tensor(223,4), rgb=parent, mask=parent;
+  rgb.sizes[1]=3; mask.sizes[1]=1; mask.offset=12288;
+  step_graph::Graph graph(3); graph[0].out={parent}; graph[0].out_alias={-1};
+  graph[1].args={argument(rgb)}; graph[2].args={argument(mask)};
+  auto flow=step_graph::trace(graph);
+  row_declarations::Table table; table.declare({0,0},rows(parent,64));
+  assert(!table.read({0,0},rgb));
+  assert(!row_declarations::primary_rows(table,flow,*flow.read(1,0)));
+  auto a=row_declarations::projected_channels(table,flow,*flow.read(1,0));
+  auto b=row_declarations::projected_channels(table,flow,*flow.read(2,0));
+  assert(a && b && a->first==0 && a->channels==3 && b->first==3 && b->channels==1);
+  assert(a->source.node==0 && a->source.index==0 && a->parent.view.sizes[1]==4);
+  assert(a->read.view.strides[0]==16384 && a->parent.value.rows.row_stride==64);
+  assert(b->read.view.offset==12288 && b->read.producer==std::optional<size_t>(0));
+  auto bad=*flow.read(2,0); bad.view.offset=1;
+  assert(!row_declarations::projected_channels(table,flow,bad));
+  bad=*flow.read(2,0); bad.view.sizes[1]=2;
+  assert(!row_declarations::projected_channels(table,flow,bad));
+  bad=*flow.read(1,0); bad.view.strides[0]=12288;
+  assert(!row_declarations::projected_channels(table,flow,bad));
+  bad=*flow.read(1,0); bad.view.sizes[2]=32;
+  assert(!row_declarations::projected_channels(table,flow,bad));
+  bad=*flow.read(1,0); bad.view.dtype="Float";
+  assert(!row_declarations::projected_channels(table,flow,bad));
+  bad=*flow.read(1,0); bad.view.xdna=false;
+  assert(!row_declarations::projected_channels(table,flow,bad));
+  bad=*flow.read(1,0); bad.producer.reset();
+  assert(!row_declarations::projected_channels(table,flow,bad));
+  graph[0].out={parent,parent}; flow=step_graph::trace(graph);
+  assert(!flow.output_write(*flow.read(1,0)) && !flow.output(*flow.read(1,0)));
+  assert(!row_declarations::projected_channels(table,flow,*flow.read(1,0)));
+  graph[0].out={std::nullopt,parent}; flow=step_graph::trace(graph);
+  row_declarations::Table secondary; secondary.declare({0,1},rows(parent,64));
+  a=row_declarations::projected_channels(secondary,flow,*flow.read(1,0));
+  assert(a && a->source.index==1);
+  assert(!row_declarations::projected_channels(table,flow,*flow.read(1,0)));
+  graph[0].out={std::nullopt}; graph[0].args={argument(parent)};
+  graph[0].out_alias={0}; graph[0].writes={0}; flow=step_graph::trace(graph);
+  a=row_declarations::projected_channels(table,flow,*flow.read(1,0));
+  assert(a && a->source.index==0);  // duplicate argument write is not a second output
+  for (int64_t channels : {96,128,257,512}) {
+    parent=tensor(223,channels); auto view=parent;
+    view.offset=61*4096; view.sizes[1]=35;
+    graph=step_graph::Graph(2); graph[0].out={parent}; graph[1].args={argument(view)};
+    flow=step_graph::trace(graph); row_declarations::Table current;
+    current.declare({0,0},rows(parent,128));
+    auto projection=row_declarations::projected_channels(current,flow,*flow.read(1,0));
+    assert(projection && projection->first==61 && projection->channels==35);
+    assert(projection->parent.value.blocks==size_t((channels+127)/128));
+    auto original=rows(parent,128); original.value.transform=forward_row_values::Coefficients{0};
+    row_declarations::Table affine; affine.declare({0,0},original);
+    assert(!row_declarations::projected_channels(affine,flow,*flow.read(1,0)));
+    original=rows(parent,128); original.value.rows.wp++;
+    row_declarations::Table wrong_grid; wrong_grid.declare({0,0},original);
+    assert(!row_declarations::projected_channels(wrong_grid,flow,*flow.read(1,0)));
+    original=rows(parent,128); original.value.rows.bytes=1;
+    row_declarations::Table short_storage; short_storage.declare({0,0},original);
+    assert(!row_declarations::projected_channels(short_storage,flow,*flow.read(1,0)));
+    current.declare({0,0},rows(parent,128));
+    assert(!row_declarations::projected_channels(current,flow,*flow.read(1,0)));
+    view.sizes[1]=2; view.offset=127*4096; graph[1].args={argument(view)};
+    if (channels>128) {
+      flow=step_graph::trace(graph); row_declarations::Table cross;
+      cross.declare({0,0},rows(parent,128));
+      projection=row_declarations::projected_channels(cross,flow,*flow.read(1,0));
+      assert(projection && projection->first==127 && projection->channels==2);
+      // A valid logical read is not proof that one producer tile can export it.
+    }
+  }
+  assert(b->first==3 && b->parent.view.sizes[1]==4 && b->read.view.offset==12288);
+}
+
+void packets() {
+  using namespace unary_parameters;
+  namespace wire=unary_export_packet;
+  std::array<uint32_t,wire::object_words> object; object.fill(0x5a5a5a5a);
+  for (size_t half=0;half<2;++half) {
+    auto* h=object.data()+half*wire::half_words+wire::header_word;
+    const uint32_t geometry[]={7,35,70,0x3f800000,half==0?64U:32U,0,0,0};
+    std::copy(std::begin(geometry),std::end(geometry),h);
+  }
+  const auto before=object;
+  const std::vector<Export> exports{{Copy{},0,96},{Tanh{},61,35},{Sigmoid{},95,1},
+      {Clamp{Upper{0x7f800000}},0,96}};
+  write(object.data(),object.size(),128,7,exports);
+  for (size_t i=0;i<object.size();++i) {
+    const bool record=i>=wire::records_word && i<wire::records_word+exports.size()*wire::record_words;
+    const size_t local=i%wire::half_words;
+    const bool owned=i<2*wire::half_words && (local==wire::header_word+7 || local==wire::header_word+8);
+    if (!record && !owned) assert(object[i]==before[i]);
+  }
+  const auto raw=wire::read(object.data(),0), tanh=wire::read(object.data(),1), sigmoid=wire::read(object.data(),2);
+  assert(raw.mode==wire::Mode::Copy && raw.channels==96);
+  assert(tanh.mode==wire::Mode::Tanh && tanh.first==61 && tanh.channels==35);
+  assert(sigmoid.mode==wire::Mode::Sigmoid && sigmoid.first==95 && sigmoid.channels==1);
+  assert(wire::read(object.data(),3).present==2 && wire::read(object.data(),3).upper==0x7f800000);
+  for (size_t half=0;half<2;++half) {
+    assert(object[half*wire::half_words+wire::header_word+7]==wire::tag);
+    assert(object[half*wire::half_words+wire::header_word+8]==exports.size());
+  }
+  auto rejects=[&](auto fn) { const auto saved=object; bool caught=false;
+    try { fn(); } catch(const std::invalid_argument&) { caught=true; }
+    assert(caught && object==saved);
+  };
+  rejects([&] { write(object.data(),object.size(),128,3,exports); });
+  rejects([&] { write(object.data(),object.size(),128,7,{{Tanh{},95,2}}); });
+  rejects([&] { write(object.data(),object.size(),128,7,{{Tanh{},UINT32_MAX,1}}); });
+  rejects([&] { write(object.data(),object.size()-1,128,7,exports); });
+  rejects([&] { write(object.data(),object.size(),128,7,{}); });
+  rejects([&] { write(object.data(),object.size(),128,7,std::vector<Export>(wire::max_records+1,{Copy{},0,1})); });
+  rejects([&] { write(object.data(),object.size(),64,7,exports); });
+  rejects([&] { write(object.data(),object.size(),128,8,exports); });
+  auto record=encode({Clamp{Lower{0x7fc12345}},0,1},64,4);
+  assert(record.present==1 && record.lower==0x7fc12345);
+  record=encode({Clamp{Between{0xff800000,0x7f800000}},0,1},64,4);
+  assert(record.present==3);
+  object[wire::header_word]=0;
+  rejects([&] { write(object.data(),object.size(),128,7,exports); });
+}
+int main() { projections(); packets(); std::cout<<"UNARY EXPORT PACKETS AND PROJECTIONS OK\n"; }
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, exe = Path(folder) / "exports.cpp", Path(folder) / "exports"
+            cpp.write_text(source)
+            subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined",
+                            "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                            "-I", str(ROOT / "xdna_train/_native"), str(cpp), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
