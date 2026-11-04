@@ -2090,6 +2090,19 @@ Legacy readiness checks and contexts still run beside the selected path, and the
 planner still reports `program_for` names. These remain migration work until the
 other single-op paths run through plans and the fixed programs can be removed.
 
+### Full-frame instruction residency
+
+Full-frame streams keep validated instruction bytes on the host during setup.
+They upload through the shared instruction allocator only at their first
+admitted dispatch, under the runtime mutex. A failed allocation, write or sync
+publishes no instruction buffer, so a later attempt can retry. Shape admission
+uses configured word counts, not device-buffer presence.
+
+This avoids reserving about 30 MiB of the shared instruction heap for unused
+bundled full-frame streams. Lab04 exposed this startup reservation when selected
+programs needed instruction space during backward. Full-frame context ownership
+and eviction after actual use remain migration work, not completed by lazy upload.
+
 ### Actual forward prerequisite runs
 
 Phase fallback recipes now declare their producer with the same exact-Tensor

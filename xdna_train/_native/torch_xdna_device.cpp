@@ -5906,6 +5906,7 @@ bool conv3x3w_dw_wants(int64_t batch, int64_t cin, int64_t cout, int64_t h, int6
 
 struct XdnaFullFrameConvStream {
   std::string name;
+  std::vector<char> instructions;
   int64_t cin = 0;
   int64_t h = 0;
   int64_t w = 0;
@@ -5979,11 +5980,8 @@ struct XdnaFullFrameConvRuntime {
     stream.k_gemm = k_gemm;
     stream.n_phys = n_phys;
 
-    const int gid_instr = shim_kernel_group_id(kernel, 1);
     const int gid_tmp = shim_kernel_group_id(kernel, 6);
     const int gid_trace = shim_kernel_group_id(kernel, 7);
-    stream.instr = shim_bo_alloc(
-        xdna_device(), kernel, blob.size(), 1, gid_instr);
     stream.a = shim_bo_alloc(
         xdna_device(), kernel, a_elems(cin, h, w_sched) * 2, 2, 0);
     stream.b = shim_bo_alloc(
@@ -5991,13 +5989,8 @@ struct XdnaFullFrameConvRuntime {
     stream.tmp = shim_bo_alloc(xdna_device(), kernel, 1, 2, gid_tmp);
     stream.trace = shim_bo_alloc(xdna_device(), kernel, 4, 2, gid_trace);
     TORCH_CHECK(
-        stream.instr && stream.a && stream.b && stream.tmp && stream.trace,
+        stream.a && stream.b && stream.tmp && stream.trace,
         "failed to allocate full-frame XDNA Conv buffers: ",
-        shim_last_error());
-    TORCH_CHECK(
-        shim_bo_write(stream.instr, blob.data(), blob.size(), 0) == 0 &&
-            shim_bo_sync_to_device(stream.instr) == 0,
-        "failed to initialize full-frame Conv instructions: ",
         shim_last_error());
     stream.a_ptr = shim_bo_map(stream.a);
     stream.b_ptr = shim_bo_map(stream.b);
@@ -6009,6 +6002,21 @@ struct XdnaFullFrameConvRuntime {
     std::memset(
         stream.b_ptr, 0, static_cast<size_t>(k_gemm * n_phys * 2));
     stream.instr_words = blob.size() / 4;
+    stream.instructions = std::move(blob);
+  }
+
+  // Unused full-frame programs must not pin the shared instruction heap.
+  // Dispatch holds the runtime mutex through preparation and completion.
+  void prepare_instructions(XdnaFullFrameConvStream& stream) {
+    if (stream.instr) return;
+    TORCH_CHECK(!stream.instructions.empty(), "full-frame Conv stream has no instructions");
+    std::unique_ptr<ShimBo, decltype(&shim_bo_free)> instruction(
+        alloc_instr_bo(kernel, stream.instructions.size()), shim_bo_free);
+    TORCH_CHECK(instruction, "failed to allocate full-frame Conv instructions: ", shim_last_error());
+    TORCH_CHECK(shim_bo_write(instruction.get(), stream.instructions.data(), stream.instructions.size(), 0) == 0 &&
+                    shim_bo_sync_to_device(instruction.get()) == 0,
+                "failed to initialize full-frame Conv instructions: ", shim_last_error());
+    stream.instr = instruction.release();
   }
 
   // Loads the program and sets the pack/unpack width (XDNA_CONV_PACK_THREADS).
@@ -6187,11 +6195,11 @@ struct XdnaFullFrameConvRuntime {
     // instruction stream.
     if (weight.size(1) == 128 &&
         grad_output.size(2) == 146 && grad_output.size(3) == 141 &&
-        forward_streams[0].instr) {
+        forward_streams[0].instr_words) {
       return &forward_streams[0];
     }
     for (auto& stream : dx_streams) {
-      if (!stream.instr ||
+      if (!stream.instr_words ||
           stream.cin != grad_output.size(1) ||
           grad_output.size(3) != stream.w)
         continue;
@@ -6206,6 +6214,7 @@ struct XdnaFullFrameConvRuntime {
   at::Tensor dispatch_raw(
       XdnaFullFrameConvStream& stream,
       at::ScalarType dtype) {
+    prepare_instructions(stream);
     auto raw = empty_memory_format(
         {c10::SymInt(stream.m_sched), c10::SymInt(stream.n_phys)},
         dtype,
