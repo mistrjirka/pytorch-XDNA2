@@ -5,6 +5,8 @@ engine contributes neither its loop nor its kernel calls to core code. Runtime
 parameters still configure stages and shapes inside the selected engines.
 Stage order is the instruction order of the existing worker.
 """
+from dataclasses import replace
+
 from window_fragments import InputPrologue, OutputStatistics, TileEpilogue, WindowPorts
 
 
@@ -126,7 +128,11 @@ def create_window_worker(indices, window_rows, tap_classes, selection=None):
     phase_pool = engine("phase") or engine("pool")
 
     def core_fn(in_a, in_b, out_c, zero, matmul, pro, pro0, epi, epi0, epi_out, matk, stat, stat0,
-                coefk, phk, poolk, rtp, state, est, geo, barrier):
+                coefk, phk, poolk, rtp, state, est, geo, barrier, outputs=None):
+        # `outputs` (window_output.OutputAttachment) wraps only the producer
+        # tile ports. Sum tails, coefficients, dummy objects and phase/pool
+        # keep the raw ports, so they never consume an export parameter object.
+        # Without it the generated code is unchanged.
         ports = WindowPorts(in_a, in_b, out_c, rtp, indices)
         prologue = InputPrologue(ports, pro, state) if fragment("prologue") else None
         epilogue = TileEpilogue(ports, epi, epi_out, est, window_rows) if fragment("epilogue") else None
@@ -147,16 +153,30 @@ def create_window_worker(indices, window_rows, tap_classes, selection=None):
             epi0(est)
         if statistics is not None:
             statistics.load()
+        if outputs is not None:
+            outputs.initialize()
         if engine("coef"):
             emit_coefficients(ports, coefk)
-        if tap_walk:
+        tap_outputs = None
+        if tap_walk and outputs is not None:
+            # The wrapper applies the legacy epilogue and statistics itself,
+            # after it decodes the tile's parameter object.
+            tap_outputs = outputs.producer(ports, epilogue, statistics)
+            emit_tap_walk(replace(ports, tiles=tap_outputs), zero, matmul, n_groups, tap_classes, prologue)
+        elif tap_walk:
             emit_tap_walk(ports, zero, matmul, n_groups, tap_classes, prologue, epilogue, n_epi, statistics)
         if epilogue is not None:
-            epilogue.drain(n_epi)
+            # Exports leave no channel sums. The wrapper drains only after a
+            # legacy action, which the host keeps uniform within one stage.
+            if tap_outputs is not None:
+                tap_outputs.drain_epilogue(n_epi)
+            else:
+                epilogue.drain(n_epi)
         if statistics is not None:
             statistics.drain()
         if transform:
-            emit_window_transform(ports, matk, n_mat, n_mat2, mat_r, prologue)
+            transform_ports = ports if outputs is None else replace(ports, tiles=outputs.producer(ports))
+            emit_window_transform(transform_ports, matk, n_mat, n_mat2, mat_r, prologue)
         if tap_walk or transform or engine("coef") or phase_pool:
             emit_dummy_objects(ports)
         if phase_pool:

@@ -1,9 +1,29 @@
 # Tagged window outputs
 
 `window_output.TileOutputs` finalizes a producer tile without changing its
-engine loop. It is not registered by production builders yet. Graph lowering,
-`out=` publication, saved-value binding and new unary backward integration
-remain unfinished.
+engine loop. A window selection that names `tanh`, `sigmoid` or `clamp`
+(`engine_catalogue.UNARY_OUTPUTS`) builds the production window engine with
+this controller. Convolution, sum and materialize accept these fragments. Graph
+lowering does not request them yet. Stream selectors, packet writes, saved-value
+binding and new unary backward integration remain unfinished.
+
+## Production binding
+
+- `ProgramSelection.output_mask` sets the compiled unary operations. Zero emits
+  no controller, no export kernels and no extra storage. The generated program
+  is then unchanged.
+- `window_storage(outputs=True)` adds one 512-bf16 `export_part` core frame.
+  The four control words follow the sum block in persistent core memory.
+- `WindowStage.bind` creates part locks 8 (free) and 9 (full). The stream reads
+  them from `ProgramImage.engine_resources("window")["export_parts"]` and must
+  reset them, like the other stage locks, for each dispatch.
+- `create_window_worker(..., outputs=...)` resets the control words once per
+  dispatch and wraps only the tap walk and the window transform. The tap
+  wrapper applies the legacy epilogue and statistics after it decodes the
+  parameter object. Sum tails, coefficients, dummy objects and phase/pool keep
+  the raw ports.
+- The core B depth stays 2. The production clamp image fits at 13,712 code
+  bytes, 1,024 stack bytes and a 64,896-byte data end per core.
 
 ## Ownership and ordering
 
@@ -37,8 +57,11 @@ Unknown tags are not executable actions. The decoder is not a packet validator.
 Use the managed IRON Python to build:
 
 ```sh
-python tests/build_unary_exports_array_hw.py OUT/program 1 OUT/host.so 4 conv+materialize --tagged-controller
+python tests/build_unary_exports_array_hw.py OUT/program 2 OUT/host.so 4 conv+materialize --tagged-controller
 ```
+
+The fixture builds `shared_engines.window_engine` with the selection
+`conv+materialize` / `epilogue+clamp`. Only its DMA program is test code.
 
 Build `OUT/host.so` from `tests/unary_exports_host.cc` and
 `OUT/legacy_host.so` from `tests/window_output_legacy_host.cc`, with
@@ -57,9 +80,17 @@ activation backward and a separate dot phase. Legacy parameters and saved
 inputs change across three rounds. It checks exact raw outputs and sums,
 projected clamp outputs within one bf16 ULP, guards and immutable input bytes.
 
-The clamp request fits at 13,312 code bytes and 1,024 stack bytes per core.
-The same convolution/materialize/legacy request with tanh instead of clamp
-requires 17,776 code bytes and is rejected. Separate requested-set tanh/sigmoid
+The production clamp request fits (see above). The same request with tanh
+instead of clamp is rejected for core data: 67,328 > 65,536 bytes. Its
+`unary_export_part` stack frame is 4,416 bytes, against 128 bytes for clamp.
+An earlier private image with core B depth 1 rejected tanh for code instead
+(17,776 bytes).
+
+TODO: reduce the tanh/sigmoid export stack frame (cost: tanh and sigmoid
+exports cannot attach to convolution with the legacy epilogue). Revisit when
+graph lowering requests a tanh or sigmoid export. Upgrade path: inspect the
+spilled vectors in the tanh path and keep the math in registers. Then reverify
+the existing tanh and sigmoid numerical proofs. Separate requested-set tanh/sigmoid
 arithmetic and export proofs remain valid. Resource limits stay at 16,384 code
 bytes and 65,536 data bytes. Retain each actual compiler conflict instead of
 turning this fixture's operation set into a permanent forward/backward or

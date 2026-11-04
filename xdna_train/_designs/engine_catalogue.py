@@ -19,13 +19,19 @@ class EngineSpec:
     body: str | None = None
 
 
+# Tagged output exports read a finished producer tile without changing it.
+# Each name compiles one unary operation into the shared export kernel. The
+# value is its bit in UNARY_EXPORT_MASK. Copy exports need no operation bit.
+UNARY_OUTPUTS = {"tanh": 1, "sigmoid": 2, "clamp": 4}
+OUTPUTS = tuple(UNARY_OUTPUTS)
+
 ENGINES = {
     "conv": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("zero_kernel_bf16", "matmul_window"),
-                       ("prologue", "stats", "epilogue")),
+                       ("prologue", "stats", "epilogue", *OUTPUTS)),
     "max": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("zero_kernel_bf16", "matmul_window"),
                       ("prologue",), "max"),
-    "sum": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue",)),
-    "materialize": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue",)),
+    "sum": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", *OUTPUTS)),
+    "materialize": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", *OUTPUTS)),
     "coef": EngineSpec(ChunkKind.WINDOW, ChunkKind.COEFFICIENTS, ("coef_chunk",), body="coef"),
     # These older fallback engines include affine/activation internally and
     # use the same state initializer as the reusable input prologue.
@@ -37,6 +43,7 @@ FRAGMENT_KERNELS = {
     "prologue": ("prologue_begin", "prologue_window"),
     "stats": ("epilogue_begin", "epilogue_emit", "stats_group", "stats_begin"),
     "epilogue": ("epilogue_begin", "epilogue_emit", "epilogue_half"),
+    **{name: ("window_output_control", "unary_export_part") for name in OUTPUTS},
 }
 
 
@@ -91,6 +98,11 @@ class ProgramSelection:
     def bodies(self):
         return frozenset(self.fragments) | frozenset(
             ENGINES[name].body for name in self.engines if ENGINES[name].body is not None)
+
+    @property
+    def output_mask(self):
+        """Compiled unary export operations. Zero means no output controller."""
+        return sum(UNARY_OUTPUTS[name] for name in self.fragments if name in UNARY_OUTPUTS)
 
     @property
     def identity(self):

@@ -35,7 +35,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_program_service_configuration_does_not_install_or_load_a_family(self):
         for source in design_sources(self.root/'_designs','shared_program'):
-            if not source.exists():source.write_text('source')
+            if not source.exists():source.parent.mkdir(parents=True,exist_ok=True);source.write_text('source')
         configure=Mock();self.state['_C']=types.SimpleNamespace(configure_program_compiler=configure)
         with patch.object(toolchain,'managed_python',return_value=None),patch.object(toolchain,'automatic_python') as auto:
             self.state['_configure_program_compiler']()
@@ -109,7 +109,7 @@ class SelectionTests(unittest.TestCase):
         binding={"argument":4,"region_bytes":1<<28,"bytes":128}
         (cache/'conv3x3w.resources.json').write_text(json.dumps({"stream_contract":{"completion":binding}}))
         for source in design_sources(self.root/'_designs','window_shared'):
-            if not source.exists():source.write_text('source')
+            if not source.exists():source.parent.mkdir(parents=True,exist_ok=True);source.write_text('source')
         os.environ.update(XDNA_IRON_PYTHON='/custom/python',XDNA_CONV3X3W_DIR=str(cache))
         self.state['_iron_python'].return_value='/custom/python'
         self.fn('conv3x3w',self.configure)

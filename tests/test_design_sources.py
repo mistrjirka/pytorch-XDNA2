@@ -1,5 +1,6 @@
 """Guard compiler cache invalidation without importing PyTorch or IRON."""
 import ast
+import os
 import tempfile
 from pathlib import Path
 import unittest
@@ -13,9 +14,12 @@ DESIGNS = Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"
 class DesignSourcesTest(unittest.TestCase):
     def test_program_source_identity_tracks_every_compiler_input(self):
         with tempfile.TemporaryDirectory() as folder:
-            directory = Path(folder)
+            # Keep the relative layout: shared native headers live beside _designs.
+            directory = Path(folder) / "_designs"
             for source in design_sources(DESIGNS, "shared_program"):
-                (directory / source.name).write_bytes(source.read_bytes())
+                target = directory / os.path.relpath(source, DESIGNS)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source.read_bytes())
             first = program_source_identity(directory)
             self.assertEqual(first, program_source_identity(DESIGNS))
             source = directory / "program_catalogue.py"

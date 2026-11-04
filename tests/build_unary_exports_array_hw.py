@@ -28,8 +28,8 @@ parser.add_argument('--reuse-image',type=Path)
 parser.add_argument('--tagged-controller',action='store_true')
 args=parser.parse_args()
 if args.tagged_controller:
- if args.depth!=1 or args.mask not in (1,4) or args.producers!='conv+materialize':
-  parser.error('tagged fixture requires depth 1, mask 1/4 and conv+materialize')
+ if args.depth!=2 or args.mask not in (1,4) or args.producers!='conv+materialize':
+  parser.error('tagged fixture requires the production B depth 2, mask 1/4 and conv+materialize')
 elif args.mask not in (3,7):parser.error('export fixture requires mask 3/7')
 root=args.directory;depth=args.depth;mask=args.mask;producers=frozenset(args.producers.split('+'));root.mkdir()
 if args.reuse_image is not None:
@@ -59,7 +59,7 @@ arguments=(type_of((8*2*4*win*64,),bfloat16),type_of((3*1024,),v8bfp16ebs8),
            type_of((4*region,),bfloat16),type_of((1,),bfloat16),type_of((64,),bfloat16))
 if args.tagged_controller:
  from window_output_array_profile import engine as tagged_engine
- provider,part_locks=tagged_engine(mask)
+ provider,part_locks=tagged_engine(mask),None
 else:provider,part_locks=engine(depth,mask,producers)
 
 def sequence(case):
@@ -67,6 +67,8 @@ def sequence(case):
   array=image.array
   cc=image.placement.core.stage('window');mc=image.placement.memory.stage('window')
   image.select_engine('window')
+  locks=part_locks if part_locks is not None else image.engine_resources('window')['export_parts']
+  if cc.frame('second').frame.depth!=depth:raise ValueError('stream B depth differs from the image')
   wp=case['width']+2
   params=[0]*63
   params[cw.RTP_NPASS]=2 if case['kind']=='conv_narrow' else 1
@@ -102,7 +104,7 @@ def sequence(case):
        locks=DmaLocks(ie,iff),dimensions=((win,16),(8,win*16),(16,1)))],repeat_count=case['inputs']-1))
     tasks.append(dma.configure(binding.tile,D.S2MM,1,[DmaFrame(binding.arena,OBJ,cc.frame('second').slot_offset(i%depth),
        locks=DmaLocks(de,df)) for i in range(case['objects'])]))
-    empty,full=part_locks[col,row]
+    empty,full=locks[col,row]
     tasks.append(dma.configure(binding.tile,D.MM2S,0,[DmaFrame(binding.arena,1024,cc.frame('export_part').offset,
        locks=DmaLocks(full,empty))],repeat_count=16*case['exports']-1))
     tasks.append(dma.configure(mt.tile,D.S2MM,row,[DmaFrame(mt.arena,tile_bytes,mo.offset+row*tile_bytes,

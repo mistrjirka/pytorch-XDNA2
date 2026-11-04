@@ -16,6 +16,32 @@ def control_kernel_specs():
                        ("-I" + str(CONTROL_SOURCE.parent.parent / "_native"),)),)
 
 
+def reset_output_control(control):
+    for index in range(4):
+        control[index] = 0
+
+
+@dataclass(frozen=True)
+class OutputAttachment:
+    """One core's export resources, shared by its producer loops.
+
+    The worker resets the control words once per dispatch. Only one producer
+    loop runs per stage, so the tile counter in word 3 starts at zero for it.
+    """
+    parts: object
+    read_control: object
+    export_part: object
+    control: object
+    recycle_tile: object
+
+    def initialize(self):
+        reset_output_control(self.control)
+
+    def producer(self, ports, legacy=None, statistics=None):
+        return TileOutputs(ports, self.parts, self.read_control, self.export_part, self.control,
+                           self.recycle_tile, legacy, statistics)
+
+
 @dataclass
 class TileOutputs:
     ports: object
@@ -72,8 +98,7 @@ class TileOutputs:
         self.control[3] = self.control[3] + 1
 
     def initialize(self):
-        for index in range(4):
-            self.control[index] = 0
+        reset_output_control(self.control)
 
     def acquire(self, count):
         # The mutable view is generation-time bookkeeping, not a runtime owner.

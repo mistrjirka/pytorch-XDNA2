@@ -14,7 +14,8 @@ def window_engine(selection=None, *, program="base"):
     # Statistics and the backward epilogue use the sum block. Plain selected
     # engines do not. Their separately keyed ABI need not reserve that 1 KiB.
     sums = SUMS[0] if selection is None or {"stats", "epilogue"} & set(selection.fragments) else 4
-    core, memory, persistent = window_storage(sum_elements=sums)
+    outputs = selection is not None and selection.output_mask != 0
+    core, memory, persistent = window_storage(sum_elements=sums, outputs=outputs)
 
     def prepare():
         stage = declare_window_stage(kept, selection, sum_elements=sums)
@@ -23,7 +24,9 @@ def window_engine(selection=None, *, program="base"):
             bound = stage.bind(binding, placement.core, column, row, done=done)
             return lambda: bound.emit(EnteredDispatch())
 
-        return PreparedEngine(tuple(stage.kernels.values()), bind)
+        # Streams program the export DMA on the part locks bind creates.
+        resources = {} if stage.export_parts is None else {"export_parts": stage.export_parts}
+        return PreparedEngine(tuple(stage.kernels.values()), bind, resources)
 
     return ImageEngine("window", selection.identity if selection is not None else program,
                        core, memory, persistent, words, 1, prepare)

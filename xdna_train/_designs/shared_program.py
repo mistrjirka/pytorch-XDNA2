@@ -21,6 +21,9 @@ class ProgramStream:
 class PreparedEngine:
     kernels: tuple
     bind_core: Callable
+    # Generation-time handles a stream needs, such as locks bind_core creates.
+    # bind_core may fill the mapping, so read it only after emit_program.
+    resources: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +111,10 @@ class ProgramImage:
     array: object
     kernels: tuple
     completed: dict
+    resources: dict | None = None
+
+    def engine_resources(self, name):
+        return (self.resources or {}).get(name, {})
 
     def complete_stage(self, name, dma, target, offset, *, element_bytes, upstream=()):
         from stage_barriers import worker_completion
@@ -162,7 +169,8 @@ def emit_program(placement):
                         for _ in range_(andi(shrui(selected, constant(index)), constant(1))):
                             emit()
                     use_lock(done, LockAction.Release, value=1)
-    return ProgramImage(placement, array, kernels, completed)
+    resources = {e.name: p.resources or {} for e, p in zip(placement.engines, prepared)}
+    return ProgramImage(placement, array, kernels, completed, resources)
 
 
 def program_source_identity():
