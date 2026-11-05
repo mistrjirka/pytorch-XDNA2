@@ -3,7 +3,8 @@ conv as tagged exports of that conv's stream (planner "unary" stages), and
 their backwards as tagged exports reading the saved outputs (planner
 "activation_backward" stages with a unary mask).
 
-usage: run_unary_head_hw.py PROGRAM_ROOT IRON_PYTHON
+usage: run_unary_head_hw.py PROGRAM_ROOT IRON_PYTHON [KERNEL]
+KERNEL is the output conv's size: 1 (default, lab04's head, pad 0) or 3 (pad 1).
 The oracle is torch on the CPU, applied to the conv output the same stream
 publishes (its Copy export): the export arithmetic is checked without the
 bfp16 weight rounding of the conv itself. The backward oracle is torch's
@@ -23,6 +24,8 @@ from xdna_train import device
 from xdna_tools.design_sources import program_source_identity
 
 root, python = sys.argv[1:3]
+kernel = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+assert kernel in (1, 3), kernel
 C = device._C
 xdna_train.register_xdna_device()
 repo = Path(__file__).resolve().parents[1]
@@ -37,7 +40,7 @@ class Head(nn.Module):
         super().__init__()
         self.c1 = nn.Conv2d(64, 64, 3, padding=1, bias=False)
         self.n1 = nn.BatchNorm2d(64)
-        self.out = nn.Conv2d(64, 4, 3, padding=1)
+        self.out = nn.Conv2d(64, 4, kernel, padding=kernel // 2)
 
     def forward(self, x):
         o = self.out(F.leaky_relu(self.n1(self.c1(x)), 0.2))
@@ -103,7 +106,7 @@ for name, got, want in (("tanh", tc, torch.tanh(oc[:, :3])), ("sigmoid", sc, tor
     distance = (ordered(got.view(torch.int16)) - ordered(want.view(torch.int16))).abs()
     worst[name] = int(distance.max())
 stats = C.program_selection_stats()
-print("max ulp", worst, stats, flush=True)
+print("kernel", kernel, "max ulp", worst, stats, flush=True)
 assert stats["selected"] > 0 and stats["failed_choices"] == 0, stats
 assert all(v <= 1 for v in worst.values()), worst
 print("UNARY HEAD OK", flush=True)

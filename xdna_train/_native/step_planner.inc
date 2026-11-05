@@ -1056,8 +1056,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       } else if (!x || x->dtype != "BFloat16" || st.c0 < 0) {
         why = "unary: input not a bf16 channel range";
       } else if (!conv || conv->kind != Kind::Conv || conv->im2col || conv->tconv || stride2(cn) ||
-                 T(cn, 1)->sizes[2] != 3) {
-        why = "unary: input not a plain 3x3 NPU conv stage";
+                 (T(cn, 1)->sizes[2] != 3 && T(cn, 1)->sizes[2] != 1)) {
+        // A 1x1 (pad 0) is the same window conv with only its centre tap, on
+        // the same output grid: lab04's output head.
+        why = "unary: input not a plain 3x3 or 1x1 NPU conv stage";
       } else if (cn.out.empty() || !cn.out[0] || !single_block(cn.out[0]->sizes[1])) {
         why = "unary: conv wider than 128 channels";
       } else if (std::any_of(p.stages.begin(), p.stages.end(), [&](const Stage& s) {

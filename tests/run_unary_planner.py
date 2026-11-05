@@ -31,11 +31,11 @@ def check(name, ok, detail=""):
 class Head(nn.Module):
     """lab04's output head shape: a conv block, then 64 -> 4 channels."""
 
-    def __init__(self, heads, norm_out=False, norm_first=False):
+    def __init__(self, heads, norm_out=False, norm_first=False, kernel=3):
         super().__init__()
         self.c1 = nn.Conv2d(64, 64, 3, padding=1, bias=False)
         self.n1 = nn.BatchNorm2d(64)
-        self.out = nn.Conv2d(64, 4, 3, padding=1)
+        self.out = nn.Conv2d(64, 4, kernel, padding=kernel // 2)
         self.n2 = nn.BatchNorm2d(4) if norm_out else None
         self.heads = heads
         self.norm_first = norm_first
@@ -49,9 +49,9 @@ class Head(nn.Module):
         return sum(v.float().mean() for v in values)
 
 
-def placements(heads, norm_out=False, norm_first=False):
+def placements(heads, norm_out=False, norm_first=False, kernel=3):
     torch.manual_seed(0)
-    net = Head(heads, norm_out, norm_first).to("xdna", torch.bfloat16)
+    net = Head(heads, norm_out, norm_first, kernel).to("xdna", torch.bfloat16)
     opt = torch.optim.Adam(net.parameters(), lr=1e-3)
     x = torch.randn(2, 64, 16, 16).bfloat16().to("xdna")
 
@@ -86,6 +86,12 @@ check("tanh and sigmoid slices export from the head conv",
 check("tanh and sigmoid backwards run as NPU stages",
       all(where.get(op, "").endswith(" epi") for op in ("aten::tanh_backward.grad_input", "aten::sigmoid_backward.grad_input")),
       str(where))
+forward, where, _ = placements([tanh_rgb, sigmoid_mask], kernel=1)
+check("a 1x1 head conv (lab04's) exports tanh and sigmoid, backwards on the NPU",
+      forward[-3:] == ["conv", "unary", "unary"] and
+      all(w.endswith(" unary") for op, w in where.items() if op.endswith(".out")) and
+      all(where.get(op, "").endswith(" epi") for op in ("aten::tanh_backward.grad_input", "aten::sigmoid_backward.grad_input")),
+      str((forward, where)))
 forward, where, _ = placements([clamp_all])
 check("a clamp of the whole conv output exports too", forward[-2:] == ["conv", "unary"], str((forward, where)))
 _, _, why = placements([tanh_rgb, sigmoid_mask, clamp_all, lambda o: torch.tanh(o[:, 1:2])])
