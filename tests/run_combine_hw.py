@@ -48,9 +48,14 @@ class Head(nn.Module):
         self.n1 = nn.BatchNorm2d(64)
         self.out = nn.Conv2d(64, 4, 1)
         self.c2 = nn.Conv2d(64, 64, 3, padding=1)  # 64-channel operands: every prologue block
+        # lab04's residual identity: a clone of a 128-channel act(BN(conv)).
+        self.c3 = nn.Conv2d(64, 128, 3, padding=1, bias=False)
+        self.n3 = nn.BatchNorm2d(128)
 
     def forward(self, x):
-        o = self.out(F.leaky_relu(self.n1(self.c1(x)), 0.2))
+        h = F.leaky_relu(self.n1(self.c1(x)), 0.2)
+        o = self.out(h)
+        r = F.leaky_relu(self.n3(self.c3(x)), 0.2)
         t, m = torch.tanh(o[:, :3]), torch.sigmoid(o[:, 3:4])
         blend = m * t
         # lab04's scalar pieces: (t + 1) / 2, 1 - m, t * std + mean (per channel).
@@ -65,7 +70,7 @@ class Head(nn.Module):
         # pow(t, 2) and -w: x's prologue (scale 1 or -1) times x or ones.
         # t * 0: torch's -0 for a negative t (the prologue shift must be -0).
         return (t, m, blend.clamp(-1, 1), t * t, t - blend, error, image, keep, shown, w, half, w - half,
-                (error * error).mean(), t ** 2, -w, t * 0)
+                (error * error).mean(), t ** 2, -w, t * 0, (h, h.clone(), w.clone(), r, r.clone()))
 
 
 torch.manual_seed(0)
@@ -77,24 +82,25 @@ std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).bfloat16().to("xdna")
 mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).bfloat16().to("xdna")
 for step in range(4):
     opt.zero_grad()
-    t, m, blend, square, rest, error, image, keep, shown, w, half, other, mse, power, negated, zero = net(x)
+    t, m, blend, square, rest, error, image, keep, shown, w, half, other, mse, power, negated, zero, copies = net(x)
     loss = (blend.float().mean() + square.float().mean() + rest.float().mean() + error.abs().float().mean()
             + image.float().mean() + keep.float().mean() + shown.float().mean() + half.float().mean()
             + other.float().mean() + mse.float() + power.float().mean() + negated.float().mean()
-            + zero.float().mean())
+            + zero.float().mean() + sum(c.float().mean() for c in copies))
     loss.backward()
     opt.step()
     print("step", step, "loss", loss.item(), flush=True)
 # Bit-equal results also come from the host, so the plan must place all 14
 # forward elementwise ops (2 products, 3 differences, 7 with a constant, a
-# square and a negation) on NPU add stages.
+# square and a negation) on NPU add stages. A clone stays a lazy value of its
+# source (clone_xdna: no copy), so it must equal its source bit for bit.
 with xdna_train.lazy_graph_capture() as nodes:
     opt.zero_grad()
-    t, m, blend, square, rest, error, image, keep, shown, w, half, other, mse, power, negated, zero = net(x)
+    t, m, blend, square, rest, error, image, keep, shown, w, half, other, mse, power, negated, zero, copies = net(x)
     loss = (blend.float().mean() + square.float().mean() + rest.float().mean() + error.abs().float().mean()
             + image.float().mean() + keep.float().mean() + shown.float().mean() + half.float().mean()
             + other.float().mean() + mse.float() + power.float().mean() + negated.float().mean()
-            + zero.float().mean())
+            + zero.float().mean() + sum(c.float().mean() for c in copies))
     loss.backward()
     opt.step()
     loss.item()
@@ -118,7 +124,9 @@ checks = {"clamped blend": (blend.cpu(), bc.clamp(-1, 1)), "square": (square.cpu
           "keep": (keep.cpu(), 1 - mc), "shown": (shown.cpu(), tc * std.cpu() + mean.cpu()),
           "half": (half.cpu(), w.cpu() * 0.5), "wide difference": (other.cpu(), w.cpu() - w.cpu() * 0.5),
           "power": (power.cpu(), tc ** 2), "negated": (negated.cpu(), -w.cpu()),
-          "signed zero": (zero.cpu(), tc * 0)}
+          "signed zero": (zero.cpu(), tc * 0),
+          "clone act": (copies[1].cpu(), copies[0].cpu()), "clone conv": (copies[2].cpu(), w.cpu()),
+          "clone act 128": (copies[4].cpu(), copies[3].cpu())}
 # The mean sums in another order than torch (fp32 per core): within 1 bf16 ulp.
 ec = error.cpu()
 want_mse = (ec * ec).mean()

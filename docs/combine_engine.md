@@ -141,5 +141,15 @@ operation and a channel broadcast per source.
   Revisit with the next prologue kernel change (test the mac's operand
   order): a kernel change rebuilds every cached image.
 
+- `clone` needs no stage: `clone_xdna` makes the clone another lazy value of
+  its source (no copy), and a consumer stage reads the source rows with their
+  pending prologue. `run_combine_hw.py` requires clones of a conv output and
+  of 64- and 128-channel `leaky_relu(bn(conv))` to equal their sources.
+  A clone as a copy stage was tried and dropped: an extra pass, and it
+  exposed that a BatchNorm output has two views. NPU consumers apply the
+  coefficients in the prologue (bf16 scale), while the host-published value
+  differs by about 1 bf16 ulp on 128 channels. TODO: one arithmetic for both
+  views (revisit when a graph compares a BN output read on both sides).
+
 TODO: the cost of the ones source (a second window read per tile), and a
 two-op affine as one stage, are speed work for step 8.
