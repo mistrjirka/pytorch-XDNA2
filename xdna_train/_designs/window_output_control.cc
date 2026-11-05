@@ -9,4 +9,5 @@ extern "C" void window_output_control(const void* parameters, int32_t* control) 
   control[1] = kind == unary_export_packet::tag;
   control[2] = control[1] ? int32_t(object[unary_export_packet::header_word + 8]) : 0;
   // Word three belongs to the producer's tile counter.
+  control[4] = control[1] ? int32_t(object[unary_export_packet::saved_word]) : 0;
 }

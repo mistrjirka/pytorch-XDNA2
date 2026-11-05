@@ -268,7 +268,7 @@ MERGE_COLS = (1, 2, 3, 4)  # column 0's memtile channels are all in use (B)
 def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
                mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0, phase=0,
                merge=0, pool=0, split=0, kernel=0, maxp=0, fold=0, unfold=0, exports=0, tanh=0, sigmoid=0,
-               clamp=0):
+               clamp=0, tanh_backward=0, sigmoid_backward=0, clamp_backward=0, saved=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
             + ("_s" + srcs.replace(":", "x").replace(",", "-") if srcs else "")
             + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue == 1 else f"_p{prologue}" if prologue else "")
@@ -277,7 +277,9 @@ def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, e
             + (f"_d{epi_dot}" if epi_dot else "") + (f"_x{phase}" if phase else "") + (f"_y{merge}" if merge else "") + (f"_v{pool}" if pool else "")
             + (f"_u{split}" if split else "") + (f"_f{kernel}" if kernel else "") + ("_r" if maxp else "")
             + (f"_h{fold}" if fold else "") + (f"_j{unfold}" if unfold else "")
-            + (f"_z{exports}" + "t" * bool(tanh) + "s" * bool(sigmoid) + "c" * bool(clamp) if exports else ""))
+            + (f"_z{exports}" + "t" * bool(tanh) + "s" * bool(sigmoid) + "c" * bool(clamp) + "T" * bool(tanh_backward)
+               + "S" * bool(sigmoid_backward) + "C" * bool(clamp_backward) if exports else "")
+            + (f"_q{saved}" if saved else ""))
 
 
 def phase_plan(batch, height, wp):
@@ -496,6 +498,10 @@ def stream_schedule(*,
     tanh: int = 0,
     sigmoid: int = 0,
     clamp: int = 0,
+    tanh_backward: int = 0,
+    sigmoid_backward: int = 0,
+    clamp_backward: int = 0,
+    saved: int = 0,
 ):
     """The stream's stage parameters and shim transfers, without IRON objects.
 
@@ -628,9 +634,16 @@ def stream_schedule(*,
     # tile itself is not drained (a Copy export writes it when needed).
     # At most 4: each iteration queues one C drain per export, and a shim
     # channel's queue holds 4.
+    # saved (the row stride of direct rows): the backwards' saved window, one
+    # more A window per iteration beside the tile like the epilogue's x (e_tap),
+    # which the controller acquires after the packet.
     n_ex = 1 if exports else 0
-    assert 0 <= exports <= 4 and all(v in (0, 1) for v in (tanh, sigmoid, clamp)) and \
-        bool(exports) == bool(tanh or sigmoid or clamp), "exports name at least one unary operation"
+    backward = tanh_backward or sigmoid_backward or clamp_backward
+    assert 0 <= exports <= 4 and all(v in (0, 1) for v in (tanh, sigmoid, clamp, *(
+        tanh_backward, sigmoid_backward, clamp_backward))) and \
+        bool(exports) == bool(tanh or sigmoid or clamp or backward), "exports name at least one unary operation"
+    assert saved >= 0 and bool(saved) == bool(backward), "a saved window exactly for backward exports"
+    assert not saved or saved % 8 == 0, "saved rows hold whole 8-channel blocks"
     assert not exports or not (stats or coef or epilogue or phase or pool or merge or split or fold or unfold
                                or maxp or (add and prologue)), "exports attach to plain conv, materialize or sum"
     # epi_dot (row stride of x2's direct rows): per group one more A window,
@@ -645,7 +658,8 @@ def stream_schedule(*,
         stage_engine, attachments = window_stream_requirements({
             "merge": merge, "split": split, "fold": fold, "unfold": unfold, "coef": coef, "phase": phase,
             "pool": pool, "add": add, "mat": mat, "maxp": maxp, "prologue": prologue, "stats": stats,
-            "epilogue": epilogue, "tanh": tanh, "sigmoid": sigmoid, "clamp": clamp})
+            "epilogue": epilogue, "tanh": tanh, "sigmoid": sigmoid, "clamp": clamp,
+            "tanh_backward": tanh_backward, "sigmoid_backward": sigmoid_backward, "clamp_backward": clamp_backward})
         selection.require(stage_engine, attachments)
     drops = tuple(f for f in FRAGMENTS if f not in kept)
     assert not (phase and "phase" in drops), f"program {program} leaves out the phase fragment"
@@ -728,7 +742,7 @@ def stream_schedule(*,
     if unfold:
         x_elems = groups * 9 * in_cin
     X_ty = np.ndarray[(x_elems,), np.dtype[bfloat16]]
-    xe_elems = (groups * GROUP_OUT_ROWS + win_span) * max(epilogue, 1)
+    xe_elems = (groups * GROUP_OUT_ROWS + win_span) * max(epilogue, saved, 1)
     XE_REGION = 1 << 27  # epi_dot: x2's patches (region 1) go to its own buffer (host)
     if epi_dot:
         xe_elems = 2 * XE_REGION
@@ -917,7 +931,7 @@ def stream_schedule(*,
     # Groups in flight.  Each group queues one task per shim channel, and a
     # shim channel's task queue holds 4: more silently drops tasks (hang).
     # The epilogue's x window is a second task per group on the A channel.
-    assert 1 <= slots <= 4 and (not narrow or slots <= 2) and (not epilogue or slots <= 2)
+    assert 1 <= slots <= 4 and (not narrow or slots <= 2) and (not (epilogue or saved) or slots <= 2)
     slots_n = slots
     # Multi-source: a group's chunks are one chained task (ChainFill), so the
     # groups stay in flight (B16 64x64 256->128, 3 sources: 3.6 ms, the same
@@ -930,7 +944,7 @@ def stream_schedule(*,
         slots_n = 1
     # Wide, one source: a task per chunk (the cores as its BD iteration) while
     # a slot's A tasks fit the queue, else a chain of a BD per core and chunk.
-    n_ep_tasks = (1 + (1 if epi_dot else 0)) if n_ep else 0
+    n_ep_tasks = (1 + (1 if epi_dot else 0)) if n_ep else 1 if saved else 0
     wide_tasks = wide and not srcs and (2 if narrow else 1) * chunks + n_ep_tasks <= 4
     # Narrow wide chains (a BD per core and chunk, 2 groups per iteration)
     # beyond 8 BDs: see gtg below.
@@ -965,7 +979,7 @@ def stream_schedule(*,
     if epi_dot:
         slots_n = 1
     # A narrow epilogue iteration queues 3 (with epi_dot 4) A tasks.
-    if narrow and n_ep:
+    if narrow and (n_ep or saved):
         slots_n = 1
     if exports:
         slots_n = max(1, min(slots_n, 4 // exports))
@@ -1179,8 +1193,8 @@ def stream_schedule(*,
                     rt.fill(("A", col), x, tap=a_tap(grp, col), task_group=gtg,
                             wait=gw, tile=Tile(col, 0))
                 first = it * per_it
-                if n_ep and last:
-                    rt.fill(("A", col), xe, tap=e_tap(first, col), task_group=tg,
+                if (n_ep or saved) and last:
+                    rt.fill(("A", col), xe, tap=e_tap(first, col, rs=epilogue or saved), task_group=tg,
                             wait=False, tile=Tile(col, 0))
                 if epi_dot and last:
                     rt.fill(("A", col), xe, tap=e2_tap(first, col), task_group=tg,

@@ -14,12 +14,14 @@ from unary_fragments import export_kernel_specs
 
 class UnaryExportsTest(unittest.TestCase):
     def test_kernel_contract_validation(self):
-        for mask in range(8):
-            spec, = export_kernel_specs(mask, core_word=28)
+        for mask in range(64):
+            spec, = export_kernel_specs(mask, core_word=28, window_rows=198)
             self.assertIn(f"-DUNARY_EXPORT_MASK={mask}", spec.flags)
-            self.assertEqual(spec.arguments[3], "rtp")
-        for field, value in (("mask", -1), ("mask", 8), ("mask", True), ("core_word", 63), ("core_word", -1)):
-            args = dict(mask=7, core_word=28)
+            self.assertEqual(spec.arguments[1], "a")  # the saved window
+            self.assertEqual(spec.arguments[4], "rtp")
+        for field, value in (("mask", -1), ("mask", 64), ("mask", True), ("core_word", 63), ("core_word", -1),
+                             ("window_rows", 1)):
+            args = dict(mask=7, core_word=28, window_rows=198)
             args[field] = value
             with self.assertRaises((TypeError, ValueError)):
                 export_kernel_specs(**args)
@@ -141,7 +143,7 @@ void packets() {
   for (size_t i=0;i<object.size();++i) {
     const bool record=i>=wire::records_word && i<wire::records_word+exports.size()*wire::record_words;
     const size_t local=i%wire::half_words;
-    const bool owned=i<2*wire::half_words && local>=wire::header_word+7 && local<=wire::header_word+13;
+    const bool owned=i<2*wire::half_words && local>=wire::header_word+7 && local<=wire::header_word+14;
     if (!record && !owned) assert(object[i]==before[i]);
   }
   const auto raw=wire::read(object.data(),0), tanh=wire::read(object.data(),1), sigmoid=wire::read(object.data(),2);
@@ -152,6 +154,7 @@ void packets() {
   for (size_t half=0;half<2;++half) {
     assert(object[half*wire::half_words+wire::header_word+7]==wire::tag);
     assert(object[half*wire::half_words+wire::header_word+8]==exports.size());
+    assert(object[half*wire::half_words+wire::saved_word]==0);  // forward exports read no saved window
   }
   const auto layout=wire::shape(object.data());
   assert(layout.columns==128 && layout.group_rows==2048 && layout.half_rows==0 &&
@@ -181,6 +184,14 @@ void packets() {
   assert(record.present==1 && record.lower==0x7fc12345);
   record=encode({Clamp{Between{0xff800000,0x7f800000}},0,1},64,4);
   assert(record.present==3);
+  // Backwards: the mask's high bits, and every half asks for the saved window.
+  write(object.data(),object.size(),wide,63,{{TanhBackward{},0,96},{ClampBackward{Between{0xbf800000,0x3f800000},1},0,96}});
+  assert(wire::read(object.data(),0).mode==wire::Mode::TanhBackward);
+  record=encode({ClampBackward{Lower{0x3f800000},2},0,1},64,32);
+  assert(record.mode==wire::Mode::ClampBackward && record.present==(1|(2<<2)) && record.lower==0x3f800000);
+  for (size_t half=0;half<2;++half) assert(object[half*wire::half_words+wire::saved_word]==1);
+  rejects([&] { write(object.data(),object.size(),wide,7,{{SigmoidBackward{},0,96}}); });
+  rejects([&] { write(object.data(),object.size(),wide,63,{{ClampBackward{Lower{0},4},0,96}}); });
   object[wire::header_word]=0;
   rejects([&] { write(object.data(),object.size(),wide,7,exports); });
 }

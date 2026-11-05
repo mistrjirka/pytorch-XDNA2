@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Planner "unary" stages: tanh / sigmoid / clamp of a conv's output (or a
+channel slice of it) join the conv's forward submission as exports of its
+stream, and stay on the host with a reason where no export tile exists. No
+NPU work: the planner only reads the captured graph.
+
+Run: PYTHONPATH=<repo> python tests/run_unary_planner.py
+"""
+import os
+
+os.environ["XDNA_LAZY_GRAPH"] = "1"
+os.environ["XDNA_NPU_MODE"] = "0"
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import xdna_train
+
+xdna_train.register_xdna_device()
+from xdna_train.device import _C  # noqa: E402
+
+failures = []
+
+
+def check(name, ok, detail=""):
+    print(f"{name}: {'OK' if ok else 'FAIL'} {detail}", flush=True)
+    if not ok:
+        failures.append(name)
+
+
+class Head(nn.Module):
+    """lab04's output head shape: a conv block, then 64 -> 4 channels."""
+
+    def __init__(self, heads, norm_out=False, norm_first=False):
+        super().__init__()
+        self.c1 = nn.Conv2d(64, 64, 3, padding=1, bias=False)
+        self.n1 = nn.BatchNorm2d(64)
+        self.out = nn.Conv2d(64, 4, 3, padding=1)
+        self.n2 = nn.BatchNorm2d(4) if norm_out else None
+        self.heads = heads
+        self.norm_first = norm_first
+
+    def forward(self, x):
+        o = self.out(F.leaky_relu(self.n1(self.c1(x)), 0.2))
+        values = [self.n2(o)] if self.n2 is not None and self.norm_first else []
+        values += [head(o) for head in self.heads]
+        if self.n2 is not None and not self.norm_first:
+            values.append(self.n2(o))
+        return sum(v.float().mean() for v in values)
+
+
+def placements(heads, norm_out=False, norm_first=False):
+    torch.manual_seed(0)
+    net = Head(heads, norm_out, norm_first).to("xdna", torch.bfloat16)
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+    x = torch.randn(2, 64, 16, 16).bfloat16().to("xdna")
+
+    def step():
+        opt.zero_grad(set_to_none=True)
+        loss = net(x)
+        loss.backward()
+        opt.step()
+        return loss.item()  # the recorded nodes run inside the capture
+
+    step()  # first calls run eagerly (they learn the output shapes)
+    with xdna_train.lazy_graph_capture() as nodes:
+        step()
+    plan = _C.plan_step_graph(nodes)
+    forward = [s.split("#")[0] for s in plan["submissions"][0]["stages"]]
+    where = {op: w for _, op, w in plan["placement"]
+             if op in ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out", "aten::native_batch_norm.",
+                       "aten::tanh_backward.grad_input", "aten::sigmoid_backward.grad_input")}
+    return forward, where, [w for _, op, w in plan["placement"] if op in where and "batch_norm" not in op]
+
+
+tanh_rgb = lambda o: torch.tanh(o[:, :3])
+sigmoid_mask = lambda o: torch.sigmoid(o[:, 3:4])
+clamp_all = lambda o: o.clamp(-0.5, 0.5)
+
+forward, where, _ = placements([tanh_rgb, sigmoid_mask])
+check("tanh and sigmoid slices export from the head conv",
+      forward[-3:] == ["conv", "unary", "unary"] and
+      all(w.endswith(" unary") for op, w in where.items() if op.endswith(".out")), str((forward, where)))
+# Their backwards read the saved outputs: identity passes of the outside
+# gradient with a derivative export.
+check("tanh and sigmoid backwards run as NPU stages",
+      all(where.get(op, "").endswith(" epi") for op in ("aten::tanh_backward.grad_input", "aten::sigmoid_backward.grad_input")),
+      str(where))
+forward, where, _ = placements([clamp_all])
+check("a clamp of the whole conv output exports too", forward[-2:] == ["conv", "unary"], str((forward, where)))
+_, _, why = placements([tanh_rgb, sigmoid_mask, clamp_all, lambda o: torch.tanh(o[:, 1:2])])
+check("at most three unary exports per conv", sum(w.endswith(" unary") for w in why) == 3 and
+      "host: unary: its conv has 3 exports" in why, str(why))
+# Statistics and exports are exclusive per stream: the first reader in graph
+# order keeps the conv, the other runs on the host with its reason.
+_, where, _ = placements([tanh_rgb], norm_out=True, norm_first=True)
+check("a conv feeding a BatchNorm first keeps its statistics stream",
+      where.get("aten::tanh.out") == "host: unary: its conv feeds a BatchNorm", str(where))
+forward, where, _ = placements([tanh_rgb], norm_out=True)
+check("a BatchNorm after an export of its conv stays on the host",
+      forward[-2:] == ["conv", "unary"] and
+      any(w == "host: BN: its conv has unary exports" for op, w in where.items() if "batch_norm" in op), str((forward, where)))
+_C.set_program_selection(False)
+_, where, _ = placements([tanh_rgb])
+_C.set_program_selection(True)
+check("fixed programs keep unary ops on the host",
+      where.get("aten::tanh.out") == "host: unary: fixed programs have no exports" and
+      where.get("aten::tanh_backward.grad_input") == "host: unary backward: fixed programs have no exports", str(where))
+print("UNARY PLANNER OK" if not failures else f"UNARY PLANNER FAILED {failures}")
+raise SystemExit(1 if failures else 0)

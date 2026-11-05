@@ -23,6 +23,7 @@ class BackwardWindowStreamsTest(unittest.TestCase):
         widths = section("  static bool narrow(", "  // Groups of a conv stream")
         geometry = section("  WindowStream conv(", "  // The sum stage of two")
         methods = section("  window_stream::MatrixRows describe_matrix_recipe(", "  void lower_window(")
+        unary = section("  bool unary_backward(size_t k)", "\n\n")
         handoffs = section("  const row_declarations::Declaration* declared_rows(", "  void declare_values(")
         handoffs = handoffs.replace(" override {", " {")
         source = r'''
@@ -61,7 +62,7 @@ struct Exec {
   struct EpilogueWindow {window_inputs::EpilogueLayout layout;Entry descriptor;};
   std::vector<std::optional<EpilogueWindow>> epilogue_windows{1};
   std::shared_ptr<const step_graph::Dataflow> provenance;
-''' + methods + handoffs + r'''
+''' + unary + methods + handoffs + r'''
 };
 int main(){
   auto& catalogue=program_stream::catalogue();

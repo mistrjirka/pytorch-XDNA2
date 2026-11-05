@@ -48,7 +48,7 @@ def engine(second_depth,mask,producers):
         specs=[s for s in window_kernel_specs() if s.symbol in symbols]
         kernels=declare_kernels(cw.KERNEL_SRC,types,
             {'DIM_M':64,'DIM_K':64,'DIM_N':64,'WIN_R':cw.WIN_ROWS,'include':cw.default_aie_kernels()},specs)
-        kernels.update(declare_kernels(KERNEL_SOURCE,types,{},export_kernel_specs(mask,core_word=cw.RTP_CORE)))
+        kernels.update(declare_kernels(KERNEL_SOURCE,types,{},export_kernel_specs(mask,core_word=cw.RTP_CORE,window_rows=cw.WIN_ROWS)))
         kernels.update(declare_kernels(REPO/'tests/unary_exports_hw.cc',types,{},
             [KernelSpec('unary_export_controls',('b','state'),('-I'+str(REPO/'xdna_train/_native'),))]))
         for value in kernels.values():value.resolve()
@@ -78,7 +78,9 @@ def engine(second_depth,mask,producers):
                     for output in range_(control[3]):
                         for ordinal in range_(16):
                             part=pp.acquire(1)
-                            kernels['unary_export_part'](self.tile,parameters,part,binding.parameters,binding.cursors[2],
+                            # Forward masks never read the saved window: an unlocked view fills it.
+                            kernels['unary_export_part'](self.tile,frame_view(binding.arena,layout.frame('in'),0),
+                                parameters,part,binding.parameters,binding.cursors[2],
                                 index_cast(IntegerType.get_signless(32),output),index_cast(IntegerType.get_signless(32),ordinal))
                             pp.release(1)
                     bp.release(1)

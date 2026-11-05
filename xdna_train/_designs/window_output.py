@@ -17,7 +17,7 @@ def control_kernel_specs():
 
 
 def reset_output_control(control):
-    for index in range(4):
+    for index in range(5):
         control[index] = 0
 
 
@@ -79,14 +79,27 @@ class TileOutputs:
                         self.ports.windows.release(1)
             if self.statistics is not None:
                 self.statistics.apply(tile)
+
             for _ in range_(self.control[1]):
+                # A backward export reads one saved window per tile (word 4),
+                # acquired after the packet like the legacy saved window.
+                # One export call site for both cases: a second copy of the
+                # loop cost 1.9 KB of core code and overflowed the head image.
+                # Without a saved window the cursor's frame is passed unlocked
+                # and the kernel never reads it.
+                windows = self.ports.windows
+                for _ in range_(self.control[4]):
+                    windows.wait()
+                saved = windows.current()
                 for output in range_(self.control[2]):
                     for ordinal in range_(16):
                         part = self.parts.acquire(1)
-                        self.export_part(tile, parameters, part, self.ports.rtp, self.control[3],
+                        self.export_part(tile, saved, parameters, part, self.ports.rtp, self.control[3],
                                          index_cast(IntegerType.get_signless(32), output),
                                          index_cast(IntegerType.get_signless(32), ordinal))
                         self.parts.release(1)
+                for _ in range_(self.control[4]):
+                    windows.release(1)
                 self.recycle_tile(1)
             for _ in range_(self.control[0]):
                 self.ports.tiles.release(1)

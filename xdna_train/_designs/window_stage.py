@@ -34,7 +34,7 @@ GEO_AT, SUMS_AT = STATE_AT + 32, STATE_AT + 64
 PERSISTENT = SUMS_AT + 4 * SUMS[0]
 # Tagged exports: four control words after the sums, one 512-value part slot,
 # and two core locks the stream resets per dispatch (window_output.py).
-CONTROL = (4,)
+CONTROL = (5,)
 EXPORT_PART = 512
 PART_FREE_LOCK, PART_FULL_LOCK = 8, 9
 
@@ -231,7 +231,7 @@ def declare_window_stage(kept, selection, *, sum_elements=SUMS[0]):
         from unary_fragments import KERNEL_SOURCE, export_kernel_specs
         from window_output import CONTROL_SOURCE, control_kernel_specs
 
-        kernels.update(declare_kernels(KERNEL_SOURCE, types, {}, export_kernel_specs(mask, core_word=cw.RTP_CORE)))
+        kernels.update(declare_kernels(KERNEL_SOURCE, types, {}, export_kernel_specs(mask, core_word=cw.RTP_CORE, window_rows=WIN)))
         kernels.update(declare_kernels(CONTROL_SOURCE, types, {}, control_kernel_specs()))
     for kernel in kernels.values():
         kernel.resolve()

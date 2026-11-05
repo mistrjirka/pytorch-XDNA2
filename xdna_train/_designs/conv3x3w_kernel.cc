@@ -859,9 +859,11 @@ __attribute__((noinline)) static void vfill(uint32_t *__restrict d, float v) {
 __attribute__((noinline)) static void vround(uint32_t *__restrict d, const uint32_t *__restrict x) {
   NOUNROLL for (int l = 0; l < 16; ++l) d[l] = (x[l] + 0x7FFFu + ((x[l] >> 16) & 1u)) & 0xFFFF0000u;
 }
-// d = 1 / sqrt(x): bit-trick guess, 4 Newton steps.
+// d = 1 / sqrt(x): bit-trick guess, 4 Newton steps, iterated in d itself
+// (d never aliases x) to keep this frame small.
 __attribute__((noinline)) static void vrsqrt(uint32_t *__restrict d, const uint32_t *__restrict x) {
-  alignas(64) uint32_t y[16], hx[16], t[16], c[16];
+  alignas(64) uint32_t hx[16], t[16], c[16];
+  uint32_t *__restrict y = d;
   stf(y, aie::vector_cast<float>(aie::sub(aie::broadcast<int32_t, 16>(0x5f3759df),
                                           aie::downshift(aie::load_v<16>(reinterpret_cast<const int32_t *>(x)), 1))));
   vfill(c, 0.5f);
@@ -873,7 +875,6 @@ __attribute__((noinline)) static void vrsqrt(uint32_t *__restrict d, const uint3
     vop(t, c, t, kSub);
     vop(y, y, t, kMul);
   }
-  copy16(d, y);
 }
 // The BatchNorm math of 16 channels on io rows (float bits).  In: io[0]
 // sum, io[1] second sum, io[2] gamma, io[3] beta (forward) or mean
@@ -938,7 +939,12 @@ void coef_chunk(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
   const uint32_t *__restrict hdr = reinterpret_cast<const uint32_t *>(ps + 3072);
   const uint16_t *__restrict w16 = reinterpret_cast<const uint16_t *>(win);
   uint16_t *__restrict o = reinterpret_cast<uint16_t *>(pC);
-  alignas(64) uint32_t t1[16], t2[16], io[12][16];
+  // The gather rows live in io's scratch rows 8 / 9, unused until the BN math:
+  // 128 frame bytes less (core data binds images with exports), 48 code bytes
+  // more (the whole-step image has the margin since frame cursors stopped
+  // calling __modsi3).
+  alignas(64) uint32_t io[12][16];
+  uint32_t *__restrict t1 = io[8], *__restrict t2 = io[9];
   NOUNROLL for (unsigned q = 0; q < 4; ++q) {  // channels 16 q + l, l < 16
     aie::accum<accfloat, 16> s1 = aie::zeros<accfloat, 16>(), s2 = aie::zeros<accfloat, 16>();
     NOUNROLL for (unsigned p = 0; p < 32; ++p) {

@@ -1,12 +1,13 @@
 # Tagged window outputs
 
 `window_output.TileOutputs` finalizes a producer tile without changing its
-engine loop. A window selection that names `tanh`, `sigmoid` or `clamp`
-(`engine_catalogue.UNARY_OUTPUTS`) builds the production window engine with
-this controller. Convolution, sum and materialize accept these fragments.
-Production streams can request exports (below). Graph lowering does not request
-them yet. Native stream selectors, packet writes, saved-value binding and unary
-backward integration remain unfinished.
+engine loop. A window selection that names `tanh`, `sigmoid`, `clamp` or
+their backwards (`engine_catalogue.UNARY_OUTPUTS`) builds the production
+window engine with this controller. Convolution, sum and materialize accept
+these fragments. Production streams can request exports (below). The planner
+lowers forward tanh, sigmoid and clamp, and the tanh and sigmoid backwards,
+onto them (Graph lowering). Clamp backward lowers in step 4: autograd
+decomposes it into comparisons and `where`.
 
 ## Production binding
 
@@ -71,6 +72,61 @@ rows). Measured (generic identity 0bb296d5bf6af47b): all 12 exports exact, tanh 
 `total` zero, inputs and guards unchanged. The image fits at 14,832 code
 bytes, 960 stack bytes and a 63,744-byte data end per core.
 
+## Graph lowering
+
+- `planner_catalogue` lowering `unary` takes `aten::tanh.out`,
+  `aten::sigmoid.out` and `aten::clamp.out`. Its input is a conv stage's
+  output or a channel slice of it (`step_plan::channel_slice`), so lab04's
+  `tanh(out[:, :3])` and `sigmoid(out[:, 3:4])` are two exports of the head
+  conv. The stage joins the conv's forward submission.
+- The planner keeps the op on the host, with a reason, when no export tile
+  exists:
+  - the selection switch is off (fixed programs have no export controller);
+  - the producer is not a plain one-block 3x3 conv;
+  - the producer has 3 exports already (Copy plus 3 fill the C queue);
+  - the producer feeds a BatchNorm (statistics and exports are exclusive per
+    stream). The first reader in graph order keeps the conv.
+- The forward executor (`window.unary`) has no stream of its own:
+  - `describe_normal_window` adds the exports and their selectors to the
+    conv's descriptor, so image selection sees the fragments.
+  - Export 0 is a Copy of the conv's own rows. It keeps C region 0, so the
+    conv's other readers are unchanged. Unary stage j takes C region j.
+  - `host_conv` writes the packet (`window_exports::write_packet`) as the last
+    B object.
+  - The result keeps the conv's row stride and publishes into the op's `out=`
+    allocation.
+- A failed image choice falls back to fixed programs. A stream with exports
+  never reaches them (`program_stream::needs_selected_program`): that chain
+  runs per op.
+
+### Backwards
+
+- `tanh_backward.grad_input` and `sigmoid_backward.grad_input` take the
+  `activation_backward` check. Their mask is `backward_mask::Unary`: the saved
+  forward output (argument 1) is read where a ReLU backward reads its result.
+- The stage is the same identity window pass as an activation backward, with
+  one export (the derivative, C region 0) in place of the legacy epilogue. It
+  has no statistic sums, so a BatchNorm backward of it stays on the host.
+- The stream's `saved` option (`_qS`, the saved rows' row stride) sends one
+  saved window per tile on the A channel (`e_tap`, like the epilogue's x). The
+  packet's header word 14 tells the controller to acquire it after the packet.
+  Forward exports pass an unread, unlocked view of the cursor's window
+  instead. Both cases share one export call site: a second copy of the
+  export loop cost 1.9 KB of core code.
+- The gradient enters through the identity matmul, so its A operand is bfp16
+  like every identity pass: per pixel, 8 channels share the block maximum's
+  exponent, rounded to nearest (a maximum that rounds to 128 takes the next
+  exponent). Small gradients beside a large one lose low bits (measured: 18
+  bf16 ULP on lab04's head against torch on the raw gradient, 0 against torch
+  on the rounded one). The derivative math itself is exact.
+- The result publishes into the node's `out=` allocation
+  (`backward_results::OutRows`).
+- A unary backward alone in a submission still dispatches: it is NPU work the
+  per-op path would run on the host. TODO: lab04's two backwards run as two
+  single-stage dispatches, and the slice-backward and add that merge them
+  into the conv's gradient stay on the host. Step 4's two-input elementwise
+  engine and the loss engine join them into one chain.
+
 ## Ownership and ordering
 
 - Keep the original `TilePort` for reduction tails and auxiliary engines.
@@ -88,8 +144,9 @@ bytes, 960 stack bytes and a 63,744-byte data end per core.
 - The common all-worker completion barrier must finish before another stage
   changes parameters, descriptors or lock counts.
 
-The four control words mean legacy action, export action, export count and
-producer tile index. The decoder writes only the first three. Initialize the
+The five control words mean legacy action, export action, export count,
+producer tile index and saved window (backward exports). The decoder writes
+all but the tile index. Initialize the
 counter once at dispatch entry. It is not a new numerical RTP allocation.
 
 The host must validate a uniform stage action and matching DMA transfers before

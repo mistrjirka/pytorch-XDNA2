@@ -181,6 +181,26 @@ program memory and 64 KB of data memory, shared with the engine's buffers.
   the same flags and `-Rpass-analysis=prologepilog`. This prints the stack
   bytes per function. `llvm-readelf -S` gives the `.text` size.
 - Keep heavy math out of line in per-element loops (`noinline`).
+- The opposite case: a small vector helper that two callers share can be
+  outlined. The call then forces every live vector to the stack. With both
+  tanh and sigmoid compiled, the outlined `negative_exp` grew their frames
+  from 576 / 256 to 1,280 / 1,088 bytes, and a prologue conv image missed core
+  data by 128 bytes. Mark such helpers `always_inline`, and give each heavy
+  operation its own `noinline` function, so that frames take the maximum of
+  the operations, not their sum.
+- Code is the other budget (16 KB per core). Inlined into both operations,
+  exp and reciprocal pushed a prologue conv with tanh and sigmoid to 17,632
+  bytes. Share such a core as one `noinline` function that takes and returns
+  only pointers, and keep vector work before the call, so no vector is live
+  across it (`unary_math::logistic`: code 10,160 -> 8,608, frame 576 kept).
+  A shared core that leaves vectors live across its call spilled them all
+  (tanh frame 2,304 with the polynomial after the call).
+- Generated core loops count too. Emit each kernel call once and select its
+  arguments before it (a duplicated export loop added 1.9 KB). Avoid `%` on
+  runtime values in the core: it becomes a `__modsi3` call per site (frame
+  cursors compare and reset instead). Vector `aie::select` beats a masking
+  lane loop. These took the prologue conv with tanh and sigmoid from
+  18,032 to 16,256 bytes.
 - Add `#pragma clang loop unroll(disable)` on loops whose body is large or
   whose unrolled copies only add code.
 - Then confirm with a linked image. Its resource report has the real stack
@@ -195,9 +215,10 @@ Audit of every production kernel object (2026-11-04, default flags):
 |---|---|---|
 | `adam_chunk` | 2,752 | Mostly constant pieces: the fp32 multiply emulation splits each constant into bf16 pieces once, before the loop. The loop reloads them. |
 | `pack_half` | 1,216 | Its own arrays (the concat miscompile workaround). No stack traffic inside loops. |
-| `coef_chunk` | 1,088 | Mostly its local arrays. |
+| `coef_chunk` | 960 | Mostly its local arrays. `t1`/`t2` alias its scratch rows (128 bytes less, 48 code bytes more). |
 | `epilogue_half` | 768 | Small real spill: 3 stores and 15 loads inside its loops. |
-| `unary_export_part` tanh+sigmoid | 1,344 | Both math instantiations, already out of line. |
+| `unary_export_part` tanh+sigmoid | 576 | Export loop 128 plus `forward_tanh` 448 (`logistic_shared` 0). Was 1,344 before the math helpers became `always_inline`. |
+| `unary_export_part` backwards | 576 | Export loop 192 plus `backward` 384. |
 | others | 0 to 320 | No action. |
 
 Read a frame together with where its stores happen. Stores before a loop and

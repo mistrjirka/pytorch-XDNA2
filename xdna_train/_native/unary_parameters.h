@@ -15,26 +15,42 @@ struct Upper { uint32_t bits; };
 struct Between { uint32_t lower, upper; };
 // An absent clamp bound is not an explicitly supplied infinity or NaN.
 struct Clamp { std::variant<Lower, Upper, Between> bounds; };
-using Operation = std::variant<Copy, Tanh, Sigmoid, Clamp>;
+// Backwards read the saved window: tanh / sigmoid their forward output, clamp
+// its forward input. Inclusive bit 0 / 1: a gradient flows at the lower /
+// upper bound itself (torch's clamp backward is inclusive).
+struct TanhBackward {};
+struct SigmoidBackward {};
+struct ClampBackward { std::variant<Lower, Upper, Between> bounds; uint32_t inclusive = 3; };
+using Operation = std::variant<Copy, Tanh, Sigmoid, Clamp, TanhBackward, SigmoidBackward, ClampBackward>;
 struct Export { Operation operation; uint32_t first, channels; };
 
 inline unary_export_packet::Record encode(const Export& value, unsigned width, unsigned mask) {
   using namespace unary_export_packet;
-  if ((width != 64 && width != 128) || mask > 7 || !value.channels ||
+  if ((width != 64 && width != 128) || mask > 63 || !value.channels ||
       value.first >= width || value.channels > width - value.first)
     throw std::invalid_argument("invalid unary export columns");
   Record result{Mode::Copy, value.first, value.channels, 0, 0, 0};
   unsigned required = 0;
+  const auto bounds = [&](const std::variant<Lower, Upper, Between>& value) {
+    if (const auto* lower = std::get_if<Lower>(&value)) { result.lower = lower->bits; result.present = 1; }
+    else if (const auto* upper = std::get_if<Upper>(&value)) { result.upper = upper->bits; result.present = 2; }
+    else {
+      const auto between = std::get<Between>(value);
+      result.lower = between.lower; result.upper = between.upper; result.present = 3;
+    }
+  };
   if (std::holds_alternative<Tanh>(value.operation)) { result.mode = Mode::Tanh; required = 1; }
   else if (std::holds_alternative<Sigmoid>(value.operation)) { result.mode = Mode::Sigmoid; required = 2; }
   else if (const auto* clamp = std::get_if<Clamp>(&value.operation)) {
     result.mode = Mode::Clamp; required = 4;
-    if (const auto* lower = std::get_if<Lower>(&clamp->bounds)) { result.lower = lower->bits; result.present = 1; }
-    else if (const auto* upper = std::get_if<Upper>(&clamp->bounds)) { result.upper = upper->bits; result.present = 2; }
-    else {
-      const auto bounds = std::get<Between>(clamp->bounds);
-      result.lower = bounds.lower; result.upper = bounds.upper; result.present = 3;
-    }
+    bounds(clamp->bounds);
+  } else if (std::holds_alternative<TanhBackward>(value.operation)) { result.mode = Mode::TanhBackward; required = 8; }
+  else if (std::holds_alternative<SigmoidBackward>(value.operation)) { result.mode = Mode::SigmoidBackward; required = 16; }
+  else if (const auto* clamp = std::get_if<ClampBackward>(&value.operation)) {
+    if (clamp->inclusive > 3) throw std::invalid_argument("invalid clamp backward bounds");
+    result.mode = Mode::ClampBackward; required = 32;
+    bounds(clamp->bounds);
+    result.present |= clamp->inclusive << 2;  // the kernel's present >> 2
   }
   if (required & ~mask) throw std::invalid_argument("unary export is absent from the compiled operation set");
   return result;
@@ -45,7 +61,7 @@ inline void write(uint32_t* object, size_t words, const unary_export_packet::Til
   using namespace unary_export_packet;
   const unsigned width = shape.columns;
   if (!object || words < object_words || exports.empty() || exports.size() > max_records ||
-      (width != 64 && width != 128) || mask > 7 || shape.group_rows < 64 || shape.group_rows % 64 ||
+      (width != 64 && width != 128) || mask > 63 || shape.group_rows < 64 || shape.group_rows % 64 ||
       !shape.core_scale || !shape.tiles_per_group || shape.half_rows % 64 ||
       (width == 64 ? !shape.half_rows : shape.half_rows != 0))
     throw std::invalid_argument("invalid unary export packet");
@@ -59,8 +75,10 @@ inline void write(uint32_t* object, size_t words, const unary_export_packet::Til
   if (!channels) throw std::invalid_argument("unary export has no source channels");
   std::vector<Record> records;
   records.reserve(exports.size());
+  bool saved = false;
   for (const auto& value : exports) {
     records.push_back(encode(value, width, mask));
+    saved |= records.back().mode >= Mode::TanhBackward;
     if (value.first >= channels || value.channels > channels - value.first)
       throw std::invalid_argument("unary export exceeds its logical source");
   }
@@ -74,6 +92,7 @@ inline void write(uint32_t* object, size_t words, const unary_export_packet::Til
   for (size_t half = 0; half < 2; ++half) {
     object[half * half_words + header_word + 7] = tag;
     object[half * half_words + header_word + 8] = uint32_t(exports.size());
+    object[saved_word + half * half_words] = saved ? 1 : 0;  // the tile's saved window
     const std::array<uint32_t, 5> geometry{shape.columns, shape.group_rows, shape.half_rows,
                                            shape.core_scale, shape.tiles_per_group};
     for (size_t j = 0; j < geometry.size(); ++j) object[half * half_words + header_word + 9 + j] = geometry[j];

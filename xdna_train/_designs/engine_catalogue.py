@@ -22,7 +22,8 @@ class EngineSpec:
 # Tagged output exports read a finished producer tile without changing it.
 # Each name compiles one unary operation into the shared export kernel. The
 # value is its bit in UNARY_EXPORT_MASK. Copy exports need no operation bit.
-UNARY_OUTPUTS = {"tanh": 1, "sigmoid": 2, "clamp": 4}
+# The backwards (8, 16, 32) also read the stream's saved window.
+UNARY_OUTPUTS = {"tanh": 1, "sigmoid": 2, "clamp": 4, "tanh_backward": 8, "sigmoid_backward": 16, "clamp_backward": 32}
 OUTPUTS = tuple(UNARY_OUTPUTS)
 
 ENGINES = {

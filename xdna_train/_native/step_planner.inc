@@ -28,6 +28,7 @@
 // (design case A).
 // Channels: every handoff is 64 (narrow rows) or 128 channels wide, each
 // stage reading and writing its tensors' own widths.
+namespace chain_exec { extern std::atomic<bool> g_program_selection; }
 namespace step_plan {
 
 // Optional fragments (conv3x3w.py window_program FRAGMENTS).  A program
@@ -160,7 +161,7 @@ unsigned fragment_bit(const std::string& name) {
   TORCH_CHECK(false, "XDNA planner catalogue: unknown fragment ", name);
 }
 // Checks and gradient sources the planner implements (the catalogue names them).
-const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation",
+const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation", "unary",
                                                  "activation_backward", "batch_norm_backward", "add",
                                                  "upsample_backward", "convolution_backward", "optimizer"};
 const std::unordered_set<std::string> kGradientSources = {"slice", "dx", "up", "skip", "dx2", "dxt", "dx2_pair",
@@ -185,8 +186,11 @@ using step_graph::contiguous;
 // (conv: that node); Opt: the optimizer step of the parameters the engine
 // steps.  Both run in the weight-update submission at the optimizer node,
 // after every dX of the step.
-enum class Kind { Conv, Bn, Act, Add, Pool, Epi, BnB, Sum, Dx, Up, Dw, Opt };
-constexpr const char* kKindNames[] = {"conv", "bn", "act", "add", "pool", "epi", "bnb", "sum", "dx", "up", "dw", "opt"};
+// Unary: tanh / sigmoid / clamp as an export of the conv stage that makes its
+// input (src; c0: its first channel of that conv's output).
+enum class Kind { Conv, Bn, Act, Add, Pool, Unary, Epi, BnB, Sum, Dx, Up, Dw, Opt };
+constexpr const char* kKindNames[] = {"conv", "bn", "act", "add", "pool", "unary", "epi", "bnb", "sum", "dx", "up", "dw",
+                                      "opt"};
 // FromEpi: a second BatchNorm backward of an Epi stage's gradient (resnet's
 // downsample: bn2 and the shortcut's BatchNorm read the same g): an identity
 // conv of that g whose epilogue sums g and g z for this BatchNorm's input z.
@@ -697,6 +701,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     return -1;
   };
   auto kind_of = [&](int s) { return s < 0 ? -1 : int(p.stages[size_t(s)].kind); };
+  // Unary stages exporting from conv stage s.
+  auto exports_of = [&](int s) {
+    return std::count_if(p.stages.begin(), p.stages.end(), [&](const Stage& x) { return x.kind == Kind::Unary && x.src == s; });
+  };
   std::map<std::string, int> open;  // program + grid -> submission
 
   // What stage s reads from outside its links: (reader node, operand).
@@ -1027,8 +1035,42 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         why = "BN: parameters not bf16 per channel";
       } else if (why = linked(st, *low, n); why.empty() && p.stages[size_t(st.src)].tconv) {
         why = "BN: of a transposed conv";  // TODO: stats over the merged rows
+      } else if (why.empty() && exports_of(st.src)) {
+        why = "BN: its conv has unary exports";  // exports and statistics are exclusive per stream
       }
       if (why.empty()) why = place_linked(st, *low, n);
+    } else if (check == "unary") {
+      st.kind = Kind::Unary;
+      const auto* x = T(n, 0);
+      const int pr = x ? producer_of(i, x) : -1;
+      const auto f = x ? fresh.find(x->sid) : fresh.end();
+      st.src = pr >= 0 && f != fresh.end() && f->second.first == pr && f->second.second == 0 ? stage_of[size_t(pr)] : -1;
+      st.c0 = x && !whole(x) ? channel_slice(x) : 0;
+      const auto* conv = st.src >= 0 ? &p.stages[size_t(st.src)] : nullptr;
+      const auto& cn = conv ? g[size_t(conv->node)] : n;
+      // torch.clamp needs at least one bound; a Tensor bound is another overload.
+      const bool bounded = n.op != "aten::clamp.out" ||
+          (n.args.size() >= 3 && (n.args[1].kind != Value::None || n.args[2].kind != Value::None));
+      if (!chain_exec::g_program_selection.load(std::memory_order_relaxed)) {
+        why = "unary: fixed programs have no exports";
+      } else if (!x || x->dtype != "BFloat16" || st.c0 < 0) {
+        why = "unary: input not a bf16 channel range";
+      } else if (!conv || conv->kind != Kind::Conv || conv->im2col || conv->tconv || stride2(cn) ||
+                 T(cn, 1)->sizes[2] != 3) {
+        why = "unary: input not a plain 3x3 NPU conv stage";
+      } else if (cn.out.empty() || !cn.out[0] || !single_block(cn.out[0]->sizes[1])) {
+        why = "unary: conv wider than 128 channels";
+      } else if (std::any_of(p.stages.begin(), p.stages.end(), [&](const Stage& s) {
+                   return s.kind == Kind::Bn && s.src == st.src;
+                 })) {
+        why = "unary: its conv feeds a BatchNorm";
+      } else if (exports_of(st.src) >= 3) {
+        why = "unary: its conv has 3 exports";  // the Copy export and 3 unary: the C queue depth
+      } else if (!bounded) {
+        why = "unary: clamp without bounds";
+      } else if (place(st, "fwd", grid_of(*x), {st.src}, low->needs) < 0) {
+        why = "unary: input in another submission";
+      }
     } else if (check == "activation") {
       // In place too: a consumer then reads the act's input storage, last
       // written by this node (from()).
@@ -1042,10 +1084,23 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       st.result_recipe.publication = backward_results::EpilogueRows{};
       st.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
       const bool relu = n.op == "aten::threshold_backward.";
-      const auto mask_plan = relu ? backward_mask::Plan{{i, 1}, backward_mask::Relu{}}
-                                  : backward_mask::Plan{{i, 1}, backward_mask::Leaky{float(num(n.args[2]))}};
+      // tanh / sigmoid backward read the saved output (argument 1) like a
+      // ReLU's result; their derivative is a tagged unary export.
+      const bool tanh = n.op == "aten::tanh_backward.grad_input", sigmoid = n.op == "aten::sigmoid_backward.grad_input";
+      using backward_mask::Derivative;
+      const auto mask_plan = tanh || sigmoid
+          ? backward_mask::Plan{{i, 1}, backward_mask::Unary{tanh ? Derivative::Tanh : Derivative::Sigmoid}}
+          : relu ? backward_mask::Plan{{i, 1}, backward_mask::Relu{}}
+                 : backward_mask::Plan{{i, 1}, backward_mask::Leaky{float(num(n.args[2]))}};
       st.mask = mask_plan;
-      if (relu ? num(n.args[2]) != 0 : num(n.args[3]) != 0 || num(n.args[2]) > 1.0) {
+      // Every stage this check builds for the node publishes the same way.
+      const backward_results::Publication publication = tanh || sigmoid
+          ? backward_results::Publication{backward_results::OutRows{}}
+          : backward_results::Publication{backward_results::EpilogueRows{}};
+      if (tanh || sigmoid) {
+        st.result_recipe.publication = publication;
+        if (!chain_exec::g_program_selection.load(std::memory_order_relaxed)) why = "unary backward: fixed programs have no exports";
+      } else if (relu ? num(n.args[2]) != 0 : num(n.args[3]) != 0 || num(n.args[2]) > 1.0) {
         why = "act backward: result form / slope / threshold";
       }
       // A channel slice (a cat's backward) of a dX or an upsample backward
@@ -1295,7 +1350,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             } else {
               st = Stage();
               st.kind = Kind::Epi;
-              st.result_recipe.publication = backward_results::EpilogueRows{};
+              st.result_recipe.publication = publication;
               st.node = i;
               st.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
               st.mask = mask_plan;
@@ -1384,7 +1439,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           // Its dX in another submission: the gradient as an outside input.
           Stage o;
           o.kind = Kind::Epi;
-          o.result_recipe.publication = backward_results::EpilogueRows{};
+          o.result_recipe.publication = publication;
           o.node = i;
           o.gradient = st.gradient;
           o.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
@@ -1404,6 +1459,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       if (n.args.size() < 10 || num(n.args[7]) == 0) why = "BN backward: eval mode";
       else if (!grid_ok(z) || !per_channel(T(n, 2), z->sizes[1])) why = "BN backward: not a 64 / 128-ch bf16 grid";
       else if (why = linked(st, *low, n); !why.empty()) {
+      } else if (const auto& e = p.stages[size_t(st.src)]; e.mask && e.mask->unary()) {
+        why = "BN backward: of a unary backward";  // its tagged exports carry no statistic sums
       } else if (p.stages[size_t(st.src)].consumer >= 0 &&
                  [&] {
                    Stage d;  // a second BatchNorm of that gradient (FromEpi)
@@ -1564,8 +1621,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       const auto kd = st.kind;
       const bool dx = !gradient_source::identity_only(st.gradient_inputs);
       const bool cpu_per_op = kd == Kind::Conv && (st.tconv || st.im2col || T(g[size_t(st.node)], 1)->sizes[2] == 4);
-      engine = engine || kd == Kind::Conv || kd == Kind::BnB || dx;
-      lone_ok = lone_ok || dx || cpu_per_op;
+      // A tanh / sigmoid backward computes its derivative on the NPU (an
+      // export), unlike an identity epilogue the per-op path runs the same.
+      const bool unary = st.mask && st.mask->unary();
+      engine = engine || kd == Kind::Conv || kd == Kind::BnB || dx || unary;
+      lone_ok = lone_ok || dx || cpu_per_op || unary;
     }
     if (engine && (sub.stages.size() >= 2 || lone_ok)) continue;
     for (int s : sub.stages) {

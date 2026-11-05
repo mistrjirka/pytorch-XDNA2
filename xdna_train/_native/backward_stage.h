@@ -12,15 +12,20 @@ namespace backward_mask {
 struct Relu {};
 struct Leaky { float slope; };
 struct Linear {};
+// tanh / sigmoid backward from the saved output (input reads it): a tagged
+// unary export of the identity pass instead of the legacy epilogue.
+enum class Derivative { Tanh, Sigmoid };
+struct Unary { Derivative derivative; };
 struct Plan {
   gradient_source::Read input;
-  std::variant<Relu, Leaky, Linear> operation;
+  std::variant<Relu, Leaky, Linear, Unary> operation;
 
   gradient_source::Read read() const {
     if (input.reader < 0 || input.operand < 0) throw std::invalid_argument("invalid backward mask read");
     return input;
   }
   bool relu() const { return std::holds_alternative<Relu>(operation); }
+  const Unary* unary() const { return std::get_if<Unary>(&operation); }
   float slope() const {
     if (const auto* leaky = std::get_if<Leaky>(&operation)) return leaky->slope;
     return relu() ? 0.f : 1.f;
@@ -117,8 +122,10 @@ struct NoNode {};
 struct DxRows {};
 struct Rows {};
 struct EpilogueRows {};
+// The rows go to the node's out= argument (tanh_backward.grad_input).
+struct OutRows {};
 struct BatchNormRows {};
-using Publication = std::variant<NoNode, DxRows, Rows, EpilogueRows, BatchNormRows>;
+using Publication = std::variant<NoNode, DxRows, Rows, EpilogueRows, BatchNormRows, OutRows>;
 struct Plan {
   Publication publication;
   std::vector<Deferred> deferred;
@@ -151,6 +158,7 @@ inline const char* publication_name(const Publication& publication) {
   if (std::holds_alternative<DxRows>(publication)) return "dx";
   if (std::holds_alternative<Rows>(publication)) return "rows";
   if (std::holds_alternative<EpilogueRows>(publication)) return "epilogue";
+  if (std::holds_alternative<OutRows>(publication)) return "out";
   return "batch_norm";
 }
 inline const char* deferred_name(LazyResult kind) {

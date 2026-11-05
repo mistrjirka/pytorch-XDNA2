@@ -54,15 +54,31 @@ class ArenaPort:
         self.cursor[self.cursor_index] = 0
 
     def acquire(self, count):
-        from aie.dialects.aie import LockAction, use_lock
         if type(count) is not int or count != 1:
             raise ValueError("arena ports acquire one frame at a time")
+        self.wait()
+        return self.current()
+
+    def wait(self):
+        """Take the next frame's lock without a view, for a conditional acquire
+        whose view is used by one call site after the condition."""
+        from aie.dialects.aie import LockAction, use_lock
         use_lock(self.acquire_lock, LockAction.AcquireGreaterEqual, value=1)
+
+    def current(self):
+        """The cursor's frame. Unlocked unless wait() or acquire() ran for it."""
         return frame_view(self.arena, self.placement, self.cursor[self.cursor_index])
 
     def release(self, count):
         from aie.dialects.aie import LockAction, use_lock
         if type(count) is not int or count != 1:
             raise ValueError("arena ports release one frame at a time")
-        self.cursor[self.cursor_index] = (self.cursor[self.cursor_index] + 1) % self.placement.frame.depth
+        from aie.dialects.arith import select
+        from aie.extras.dialects.arith import constant
+        from aie.ir import IntegerType
+        # Compare and reset, not `% depth`: Peano lowers the remainder to a
+        # __modsi3 call at every release site, and core code is the limit.
+        following = self.cursor[self.cursor_index] + 1
+        self.cursor[self.cursor_index] = select(following < self.placement.frame.depth, following,
+                                                constant(0, IntegerType.get_signless(32)))
         use_lock(self.release_lock, LockAction.Release, value=1)

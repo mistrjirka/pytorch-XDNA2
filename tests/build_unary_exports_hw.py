@@ -28,7 +28,7 @@ parser.add_argument('sources',type=int,choices=(1,2))
 parser.add_argument('exports',type=int,choices=(3,4))
 parser.add_argument('narrow',type=int,choices=(0,1))
 parser.add_argument('host_library',type=Path)
-parser.add_argument('--mask',type=int,choices=range(8),default=7)
+parser.add_argument('--mask',type=int,choices=range(8),default=7)  # forward sets: no saved window
 args=parser.parse_args()
 out=args.directory;sources=args.sources;exports=args.exports;narrow=bool(args.narrow)
 host=ctypes.CDLL(str(args.host_library));host.unary_export_region_bytes.restype=ctypes.c_uint64
@@ -51,8 +51,8 @@ with mlir_mod_ctx() as ctx:
   mat=declare_kernels(cw.KERNEL_SRC,{'a':x_type,'c':y_type,'i32':np.int32},
       {'DIM_M':cw.M_CORE,'DIM_K':cw.K_STEP,'DIM_N':cw.NH,'WIN_R':win,'include':cw.default_aie_kernels()},specs)['materialize_half']
   render=declare_kernels(KERNEL_SOURCE,
-      {'c':y_type,'b':b_type,'part':part_type,'rtp':b_type,'i32':np.int32},{},
-      export_kernel_specs(args.mask,core_word=cw.RTP_CORE))['unary_export_part']
+      {'c':y_type,'a':x_type,'b':b_type,'part':part_type,'rtp':b_type,'i32':np.int32},{},
+      export_kernel_specs(args.mask,core_word=cw.RTP_CORE,window_rows=win))['unary_export_part']
   read=declare_kernels(Path(__file__).with_name('unary_exports_hw.cc'),
       {'b':b_type,'control':control_type},{},
       [KernelSpec('unary_export_controls',('b','control'),('-I'+str(repo/'xdna_train/_native'),))])['unary_export_controls']
@@ -73,7 +73,7 @@ with mlir_mod_ctx() as ctx:
     for output in range_(controls[3]):
      for ordinal in range_(16):
       use_lock(ye,LockAction.AcquireGreaterEqual,value=1)
-      render(raw,obj,part,obj,controls[0],index_cast(IntegerType.get_signless(32),output),
+      render(raw,x,obj,part,obj,controls[0],index_cast(IntegerType.get_signless(32),output),
              index_cast(IntegerType.get_signless(32),ordinal))
       use_lock(yf,LockAction.Release,value=1)
     use_lock(be,LockAction.Release,value=1)

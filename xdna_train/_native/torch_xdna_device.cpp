@@ -87,6 +87,7 @@
 #include "program_coordination.h"
 #include "program_compiler.h"
 #include "program_coordination_bindings.h"
+#include "window_exports.h"
 
 #include <algorithm>
 #include <atomic>

@@ -72,6 +72,7 @@ struct Exec {
   std::vector<std::array<Source,2>> src{1};
   std::vector<std::optional<NormalRecipe>> normal_recipes{1};
   std::vector<std::optional<NormalWindow>> normal_windows{1};
+  std::vector<window_stream::Exports> export_recipes{1};
   std::shared_ptr<const step_graph::Dataflow> provenance;
   size_t source_count(size_t)const{return count;}
 ''' + methods + composite + r'''

@@ -22,6 +22,10 @@ binder = ctypes.CDLL(str(host_dir / 'window_exports_host.so'))
 binder.window_exports_relocate.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_size_t, ctypes.c_uint64,
                                            ctypes.POINTER(ctypes.c_uint64)]
 binder.window_exports_relocate.restype = ctypes.c_int
+binder.window_exports_packet.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_int, ctypes.c_uint, ctypes.c_int64,
+                                         ctypes.c_int64, ctypes.c_int64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+                                         ctypes.c_size_t]
+binder.window_exports_packet.restype = ctypes.c_int
 cases = json.loads((image_dir / 'cases.json').read_text())
 GUARD = 0x7fc1
 WP, HEIGHT, BATCH = 18, 16, 12
@@ -67,16 +71,25 @@ def weights(objects):
 
 
 def packet(record):
-    shape, channels = record['shape'], record['channels']
-    p = np.zeros(2304, np.uint32)
-    narrow = shape[0] == 64
-    for half in range(2):
-        count = channels if narrow else max(0, min(64, channels - 64 * half))
-        p[half * 1024 + 768:half * 1024 + 776] = [WP, IMAGE, TOTAL, u32(1.0), 0 if narrow and half else count, 0, 0, 0]
+    """The production writer (window_exports.h), checked against the fixture encoder."""
+    shape, channels, options = record['shape'], record['channels'], record['options']
     lower, upper = u32(-0.10011), u32(0.7001)
     records = [[mode, first, count, lower if mode == 3 else 0, upper if mode == 3 else 0, 3 if mode == 3 else 0]
                for mode, first, count in record['specs']]
-    encode_exports(packets, p, shape, 5, records)
+    kind = 2 if options.get('add') else 1 if options.get('narrow') else 0
+    mask = (1 if options.get('tanh') else 0) | (2 if options.get('sigmoid') else 0) | (4 if options.get('clamp') else 0)
+    p = np.zeros(2304, np.uint32)
+    data = (ctypes.c_uint32 * (6 * len(records)))(*(v for r in records for v in r))
+    rc = binder.window_exports_packet(p.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), kind, mask, WP, HEIGHT, TOTAL,
+                                      channels, data, len(records))
+    assert rc == len(records), 'production packet writer rejected the stream'
+    q = np.zeros(2304, np.uint32)
+    narrow = shape[0] == 64
+    for half in range(2):
+        count = channels if narrow else max(0, min(64, channels - 64 * half))
+        q[half * 1024 + 768:half * 1024 + 776] = [WP, IMAGE, TOTAL, u32(1.0), 0 if narrow and half else count, 0, 0, 0]
+    encode_exports(packets, q, shape, mask, records)
+    assert np.array_equal(p, q), 'production packet differs from the fixture encoder'
     return p.view(np.uint8)
 
 

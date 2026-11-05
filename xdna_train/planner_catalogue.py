@@ -47,6 +47,12 @@ LOWERINGS = (
     {"name": "batch_norm", "ops": ("aten::native_batch_norm.",), "stages": ("bn",), "executor": "fwd",
      "needs": ("stats", "coef"), "check": "batch_norm",
      "link": {"arg": 0, "producers": ("conv",), "local": True, "label": "BN"}},
+    # tanh / sigmoid / clamp of a conv's output or of a channel range of it:
+    # a tagged export of that conv's stream (conv3x3w exports), placed beside
+    # the conv. The check links it itself (a channel slice is not a whole
+    # stage output) and needs a selected image (the export fragments).
+    {"name": "unary", "ops": ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out"), "stages": ("unary",),
+     "executor": "fwd", "needs": (), "check": "unary"},
     # The consumer's prologue applies it: its input is a stage's output.
     {"name": "activation", "ops": ("aten::leaky_relu.", "aten::relu.", "aten::leaky_relu_.", "aten::relu_."),
      "stages": ("act",), "executor": "fwd", "needs": (), "check": "activation",
@@ -62,7 +68,10 @@ LOWERINGS = (
     # those as extra identity sources; else a sum as its top-level add's two
     # operands ("outside+outside"). No form: an identity pass.
     # order (first match wins); "outside" (an identity pass) is the fallback.
-    {"name": "activation_backward", "ops": ("aten::leaky_relu_backward.", "aten::threshold_backward."),
+    # tanh / sigmoid backward take the same gradient forms; their derivative
+    # from the saved output is a tagged unary export instead of the epilogue.
+    {"name": "activation_backward", "ops": ("aten::leaky_relu_backward.", "aten::threshold_backward.",
+                                            "aten::tanh_backward.grad_input", "aten::sigmoid_backward.grad_input"),
      "stages": ("epi",), "executor": "bwd", "needs": ("epilogue",), "check": "activation_backward",
      "gradient_forms": (
          {"terms": ("rows",), "source": "slice"},
@@ -107,7 +116,7 @@ LOWERINGS = (
      "executor": "weight_update", "needs": (), "check": "optimizer"},
 )
 
-STAGE_KINDS = ("conv", "bn", "act", "add", "pool", "epi", "bnb", "sum", "dx", "up", "dw", "opt")
+STAGE_KINDS = ("conv", "bn", "act", "add", "pool", "unary", "epi", "bnb", "sum", "dx", "up", "dw", "opt")
 
 # Data-path profiles. A program's static configuration (FIFOs, routes, DMA
 # channels) belongs to one profile; submissions of two profiles cannot share a
@@ -133,7 +142,7 @@ EXECUTORS = {
 # Both normal stage families use registered handlers. Prerequisite recipes
 # and family-specific state adapters still need the unified stage protocol.
 STAGE_HANDLERS = {"fwd": {"conv": "window.conv", "bn": "window.coef", "act": "window.affine",
-                          "add": "window.sum", "pool": "window.max"},
+                          "add": "window.sum", "pool": "window.max", "unary": "window.unary"},
                   "bwd": {"epi": "window.epilogue", "bnb": "window.backward_coef", "sum": "window.gradient_sum",
                           "dx": "window.dx", "up": "window.upsample"}}
 
@@ -145,6 +154,7 @@ STAGE_READS = {
     "act": (),
     "add": ({"argument": 0, "link": 0}, {"argument": 1, "link": 1}),
     "pool": ({"argument": 0},),
+    "unary": ({"argument": 0, "link": 0},),
     "epi": (), "bnb": tuple({"argument": a} for a in (1, 2, 5, 6)),
     "sum": (), "dx": (), "up": (),
 }

@@ -2,11 +2,22 @@
 #include "unary_tile_geometry.h"
 #include "unary_export_packet.h"
 
-static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 7);
+// Bits 0..2: tanh, sigmoid, clamp. Bits 3..5: their backwards, which read a
+// saved window (the forward output for tanh / sigmoid, the input for clamp).
+static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 63);
+
+// Invalid lanes went in as zero but leave the math as f(0). A vector select is
+// smaller than a lane loop (the head image is code bound). It is a leaf of its
+// own: inlined, its vector cost the caller 64 frame bytes, and core data binds.
+__attribute__((noinline)) static void zero_invalid(uint16_t* lanes, unsigned keep) {
+  aie::store_v(lanes, aie::select(aie::zeros<uint16_t, 16>(), aie::load_v<16>(lanes), aie::mask<16>::from_uint32(keep)));
+}
 
 // Keep the producer tile immutable. Independent exports share one 512-value
 // row-major DMA slot, not a full-tile backup or a restore between operations.
-extern "C" void unary_export_part(const bfloat16* tile, const void* parameters,
+// saved: the tile's saved window (window layout: channel blocks of 8, half h
+// from row h * WIN_R / 2), or an unread placeholder without backward exports.
+extern "C" void unary_export_part(const bfloat16* tile, const bfloat16* saved, const void* parameters,
                                   bfloat16* part, const int32_t* rtp,
                                   int32_t tile_index, int32_t output, int32_t ordinal) {
   namespace packet = unary_export_packet;
@@ -22,7 +33,11 @@ extern "C" void unary_export_part(const bfloat16* tile, const void* parameters,
   const auto valid = unary_tile::pixels({header[0], header[1], header[2], header[5] + half * shape.half_rows},
       uint32_t(tile_index) / shape.tiles_per_group, uint32_t(rtp[RTP_CORE]) * shape.core_scale, shape.group_rows);
   const auto* source = reinterpret_cast<const uint16_t*>(tile);
+  const auto* stored = reinterpret_cast<const uint16_t*>(saved);
   auto* target = reinterpret_cast<uint16_t*>(part);
+  const bool backward = spec.mode == packet::Mode::TanhBackward || spec.mode == packet::Mode::SigmoidBackward ||
+                        spec.mode == packet::Mode::ClampBackward;
+  alignas(64) uint16_t kept[16];
   #pragma clang loop unroll(disable)
   for (unsigned index = 0; index < 512; index += 16) {
     unsigned keep = 0;
@@ -34,6 +49,10 @@ extern "C" void unary_export_part(const bfloat16* tile, const void* parameters,
       const unsigned input = spec.first + column;
       const bool real = valid.contains(row) && column < spec.channels && input < channels;
       target[at] = real ? source[unary_tile::offset(narrow ? half : input / 64, row, input % 64)] : 0;
+      if constexpr (UNARY_EXPORT_MASK & 56) {
+        const unsigned block = narrow ? half : input / 64, c = input % 64;
+        kept[lane] = real && backward ? stored[(c / 8) * WIN_R * 8 + (block * (WIN_R / 2) + row) * 8 + c % 8] : 0;
+      }
       if (real) keep |= 1U << lane;
     }
     if constexpr (UNARY_EXPORT_MASK & 3)
@@ -46,9 +65,17 @@ extern "C" void unary_export_part(const bfloat16* tile, const void* parameters,
         for (unsigned lane = 0; lane < 16; ++lane)
           target[index + lane] = unary_bits::clamp(target[index + lane],
               spec.present & 1 ? spec.lower : 0xff800000U, spec.present & 2 ? spec.upper : 0x7f800000U);
-    #pragma clang loop unroll(disable)
-    for (unsigned lane = 0; lane < 16; ++lane)
-      if (!(keep & (1U << lane))) target[index + lane] = 0;
+    if constexpr (UNARY_EXPORT_MASK & 24)
+      if (spec.mode == packet::Mode::TanhBackward || spec.mode == packet::Mode::SigmoidBackward)
+        unary_math::backward<(UNARY_EXPORT_MASK >> 3) & 3>(spec.mode == packet::Mode::TanhBackward ?
+            unary_math::Backward::Tanh : unary_math::Backward::Sigmoid, target + index, kept, target + index);
+    if constexpr (UNARY_EXPORT_MASK & 32)
+      if (spec.mode == packet::Mode::ClampBackward)
+        #pragma clang loop unroll(disable)
+        for (unsigned lane = 0; lane < 16; ++lane)
+          target[index + lane] = unary_bits::interval_gradient(target[index + lane], kept[lane], spec.lower, spec.upper,
+                                                               int(spec.present >> 2) & 3, int(spec.present) & 3);
+    zero_invalid(target + index, keep);
   }
   aie::set_rounding(rounding);
 }

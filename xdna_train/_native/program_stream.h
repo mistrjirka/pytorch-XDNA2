@@ -14,11 +14,12 @@ namespace program_stream {
 
 // Arguments remain the exact family command line. Selectors are the typed
 // fields the catalogue reads, not an inference from the graph stage's kind.
-// tanh, sigmoid and clamp name the operations a stream's tag-7 export packets
-// may request: each requires its compiled fragment, like prologue does.
-inline constexpr std::array<const char*, 16> kWindowFields = {
+// tanh, sigmoid, clamp and their backwards name the operations a stream's
+// tag-7 export packets may request: each requires its compiled fragment, like
+// prologue does.
+inline constexpr std::array<const char*, 19> kWindowFields = {
     "merge", "split", "fold", "unfold", "coef", "phase", "pool", "add", "mat", "maxp", "prologue", "stats", "epilogue",
-    "tanh", "sigmoid", "clamp"};
+    "tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward"};
 using WindowSelectors = std::array<int64_t, kWindowFields.size()>;
 using WindowFeatures = std::bitset<kWindowFields.size()>;
 inline WindowFeatures window_features(const WindowSelectors& selectors) {
@@ -42,6 +43,16 @@ struct Stream {
   std::optional<WindowSelectors> selectors;
 };
 using StreamList = std::vector<Stream>;
+// Tagged unary exports exist only in catalogue-selected images: the fixed
+// programs neither compile their fragments nor parse their stream options.
+inline bool needs_selected_program(const StreamList& streams) {
+  for (const auto& stream : streams) {
+    if (!stream.selectors) continue;
+    for (const char* field : {"tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward"})
+      if ((*stream.selectors)[selector_index(field)]) return true;
+  }
+  return false;
+}
 
 struct Mode {
   std::string engine;

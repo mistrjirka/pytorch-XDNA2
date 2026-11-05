@@ -579,6 +579,31 @@ void finish_node(DeferredNode& n, std::vector<at::Tensor> results) {
   g_lg_executed.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Gives an out= node (tanh.out, tanh_backward.grad_input) its rows: the node
+// holds its out= argument weakly (not in its inputs), and that allocation
+// takes the rows. Nobody holds it: no reader, nothing to publish.
+void publish_out_rows(DeferredNode& n, at::Tensor r) {
+  const auto& meta = n.out_meta;
+  TORCH_CHECK(!meta.empty() && meta[0].alias_arg >= 0, "XDNA chain: a rows result without an out= argument");
+  const auto write = std::find_if(n.weak_writes.begin(), n.weak_writes.end(),
+                                  [&](const auto& w) { return w.arg == size_t(meta[0].alias_arg); });
+  TORCH_CHECK(write != n.weak_writes.end() && !write->list && write->views.size() == 1 && write->views[0].defined,
+              "XDNA chain: an out= argument that is not one tensor");
+  const auto& view = write->views[0];
+  if (const auto storage = view.storage.lock()) {
+    TORCH_CHECK(view.offset == 0 && view.sizes == r.sizes().vec() && view.strides == r.strides().vec(),
+                "XDNA chain: an out= argument that is not the whole contiguous result");
+    auto* allocation = xdna_allocation_of(storage.get());
+    TORCH_CHECK(allocation, "XDNA chain: an out= argument that is not an XDNA allocation");
+    {
+      std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+      allocation->virtual_value = virtual_value_of(r);
+    }
+    ++allocation->write_epoch;
+  }
+  finish_node(n, {});
+}
+
 // Host rows of plain tensor t for the stages (one pack per tensor and chain).
 struct HostInputs {
   using Key = std::pair<std::array<int64_t, 12>, std::array<int64_t, 5>>;
@@ -1328,6 +1353,12 @@ struct Exec : ExecBase {
   std::vector<CoefTarget> coef = per_stage<CoefTarget>();
   std::vector<std::optional<CoefficientWindow>> coefficient_plans = per_stage<std::optional<CoefficientWindow>>();
   std::vector<bool> stats = per_stage<bool>(false);
+  // Unary stages a conv stage's stream exports (declare_unary_relations), in C
+  // region order from 1: region 0 keeps the conv's own rows (a Copy export).
+  std::vector<std::vector<size_t>> exports = per_stage<std::vector<size_t>>();
+  // Their operations, as the conv's recipe requires them.
+  std::vector<window_stream::Exports> export_recipes = per_stage<window_stream::Exports>();
+  std::vector<std::optional<WindowStream>> export_streams = per_stage<std::optional<WindowStream>>();
   std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   std::vector<std::optional<window_inputs::OutputBuffer>> output_plans = per_stage<std::optional<window_inputs::OutputBuffer>>();
@@ -1855,8 +1886,10 @@ struct Exec : ExecBase {
   }
 
   window_stream::Normal describe_conv_recipe(size_t k) {
-    return window_stream::Convolution{g.conv_groups(cout[k]), g.wp, cin[k], Grid::narrow(cout[k]),
+    window_stream::Convolution recipe{g.conv_groups(cout[k]), g.wp, cin[k], Grid::narrow(cout[k]),
                                       bool(bias[k]), k1[k], stats[k]};
+    recipe.exports = export_recipes[k];
+    return recipe;
   }
   window_stream::Normal describe_sum_recipe(size_t k) { return window_stream::Sum{g.gs, g.wp, Grid::bw(cin[k])}; }
   void declare_normal_recipes() {
@@ -1933,6 +1966,7 @@ struct Exec : ExecBase {
   }
   void streams_conv(size_t k) {
     const auto s = normal_window(k);
+    if (!exports[k].empty()) export_streams[k] = s;
     for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
       sk[k].push_back(stream.size());
       add_stream(stream, s);
@@ -2173,7 +2207,7 @@ struct Exec : ExecBase {
       // ob's); the bias chunk's tap; with stats one more object whose
       // header gives the stats engine the geometry.
       const int64_t nb = bias[k] ? 1 : 0;
-      const size_t b_bytes = static_cast<size_t>(10 * chunks + nb + (stats[k] ? 1 : 0)) * kObj;
+      const size_t b_bytes = static_cast<size_t>(10 * chunks + nb + (stats[k] || !exports[k].empty() ? 1 : 0)) * kObj;
       // Plan step 5: the optimizer engine's packed weights (F) when it
       // stepped this weight last; only the non-weight objects written.
       auto bb = parts[k].empty() && chunks == weight.size(1) / 64 ? npu_adam_b(weight, false, ob, b_bytes, 10) : nullptr;
@@ -2203,9 +2237,38 @@ struct Exec : ExecBase {
         std::memcpy(b + static_cast<size_t>(10 * chunks) * kObj, packed.data() + 4 * kObj, kObj);
       }
       if (stats[k]) object(b + static_cast<size_t>(10 * chunks + nb) * kObj, Src{}, 0, cin[k]);
+      if (!exports[k].empty()) write_export_packet(k, b + static_cast<size_t>(10 * chunks + nb) * kObj);
       bbuf[k].push_back(bb);
       sync(bb);
     }
+  }
+
+  // The tag-7 packet of conv k's exports: its own rows (Copy), then each
+  // unary stage's operation over its channel range.
+  void write_export_packet(size_t k, uint8_t* object) {
+    const auto float_bits = [](const c10::IValue& v) {
+      const float value = float(v.toScalar().toDouble());
+      uint32_t bits;
+      std::memcpy(&bits, &value, sizeof bits);
+      return bits;
+    };
+    std::vector<unary_parameters::Export> list{{unary_parameters::Copy{}, 0, uint32_t(cout_r[k])}};
+    for (size_t u : exports[k]) {
+      const auto& n = node(u);
+      const auto& name = n.op.schema().name();
+      unary_parameters::Operation operation = unary_parameters::Tanh{};
+      if (name == "aten::sigmoid") operation = unary_parameters::Sigmoid{};
+      if (name == "aten::clamp") {
+        using namespace unary_parameters;
+        const bool lower = !n.inputs[1].isNone(), upper = !n.inputs[2].isNone();
+        operation = Clamp{lower && upper ? std::variant<Lower, Upper, Between>{Between{float_bits(n.inputs[1]), float_bits(n.inputs[2])}}
+                          : lower        ? std::variant<Lower, Upper, Between>{Lower{float_bits(n.inputs[1])}}
+                                         : std::variant<Lower, Upper, Between>{Upper{float_bits(n.inputs[2])}}};
+      }
+      list.push_back({operation, uint32_t(unary_first_channel(u)), uint32_t(cout_r[u])});
+    }
+    window_exports::write_packet(reinterpret_cast<uint32_t*>(object), export_streams[k].value(), {g.wp, g.H, g.m_total},
+                                 uint32_t(cout_r[k]), list);
   }
 
   void host_sum(size_t k) {
@@ -2488,6 +2551,11 @@ struct Exec : ExecBase {
   void declare_coef_output(size_t k) {
     if (const auto* parent = parent_value(k)) row_values[k] = forward_row_values::coefficients(*parent, k);
   }
+  // A unary stage's rows keep its conv's tile layout (row stride, margins).
+  void declare_unary_output(size_t k) {
+    const size_t c = size_t(S[k].src);
+    declare_rows(k, g.output_plan(g.conv_groups(cout[c]) * R::kGroupOutRows, cout[c]));
+  }
   void declare_activation_output(size_t k) {
     if (const auto* parent = parent_value(k)) row_values[k] = forward_row_values::activation(*parent, act_slope(k));
   }
@@ -2538,6 +2606,41 @@ struct Exec : ExecBase {
     if (shifted_input(k)) src[k][0].raw = true;
     return true;
   }
+  // The first channel a unary stage reads of its conv's output (a channel
+  // slice view: step_plan::channel_slice).
+  int64_t unary_first_channel(size_t k) {
+    const auto& x = *tensor_arg(node(k), 0);
+    return x.storage_offset() / (x.size(2) * x.size(3));
+  }
+  bool declare_unary_relations(size_t k) {
+    const int p = S[k].src;
+    if (p < 0 || size_t(p) >= k || std::string(S[size_t(p)].handler->kind) != "conv")
+      return skip("a unary stage without its conv");
+    const size_t c = size_t(p);
+    const auto& x = *tensor_arg(node(k), 0);
+    const int64_t hw = x.size(2) * x.size(3);
+    if (s2[c] || tc[c] || k1[c] || k4[c] || S[c].im2col || Grid::blocks(cout[c]) != 1 || x.storage_offset() % hw ||
+        unary_first_channel(k) + cin_r[k] > cout_r[c])
+      return skip("a unary export without its conv's export tile");
+    exports[c].push_back(k);
+    if (exports[c].size() > 3) return skip("more than 3 unary exports of one conv");
+    // The planner admits only the .out overloads (planner_catalogue "unary").
+    const auto& op = node(k).op.schema().name();
+    auto& recipe = export_recipes[c];
+    recipe.count = int64_t(exports[c].size()) + 1;  // export 0: the conv's own rows
+    recipe.tanh = recipe.tanh || op == "aten::tanh";
+    recipe.sigmoid = recipe.sigmoid || op == "aten::sigmoid";
+    recipe.clamp = recipe.clamp || op == "aten::clamp";
+    cout[k] = cout[c];  // its rows have the conv's width
+    return true;
+  }
+  bool prepare_unary_inputs(size_t k) {
+    const size_t c = size_t(S[k].src);
+    // Statistics and cat parts have no export tile (window_exports::tile_shape).
+    if (stats[c] || !parts[c].empty()) return skip("a unary export of a conv with statistics or cat inputs");
+    return true;
+  }
+  void results_unary(size_t k) { publish_out_rows(node(k), g.rows_tensor(out[k], cout_r[k], cout[k])); }
   bool prepare_conv_inputs(size_t k) {
     if (S[k].src < 0) {
       if (!cat_parts(k)) return skip("a cat / upsample input the parts cannot read");
@@ -2753,6 +2856,7 @@ struct Exec : ExecBase {
       }
       return true;
     }
+    if (program_stream::needs_selected_program(stream)) return skip("tagged exports without a selected program");
     const char* why = nullptr;
     prog = ready_program(rt, c.program, stream, &why);
     if (!prog) return skip(why);
@@ -2866,6 +2970,7 @@ struct Exec : ExecBase {
       }
       t[1] = {{bbuf[k][ob]->bo, 0}};
       t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
+      for (size_t u : exports[k]) t[2].push_back(g.block(out[u], cout[k], 0, true));  // C region j: export j
       if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
     }
   }
@@ -3037,6 +3142,13 @@ const std::map<std::string, Handler>& handlers() {
                     &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients,
                     nullptr, nullptr, nullptr, &Exec::prepare_sum_boundary, nullptr, &Exec::describe_sum_recipe,
                     &Exec::declare_sum_program_stages}},
+    // Its conv's stream does the work, so it declares no kernel of its own.
+    {"window.unary", {"unary", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
+                      &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_unary,
+                      &Exec::declare_unary_output, &Exec::allocate_rows,
+                      &Exec::prepare_unary_inputs, &Exec::no_stage_work, 0, std::nullopt,
+                      nullptr, nullptr, &Exec::declare_unary_relations, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      &Exec::no_stage_work}},
     {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,
@@ -3143,6 +3255,11 @@ struct Exec : ExecBase {
     StreamList::value_type descriptor;
   };
   std::vector<std::optional<EpilogueWindow>> epilogue_windows = per_stage<std::optional<EpilogueWindow>>();
+  // An epilogue stage whose mask is a tanh / sigmoid backward: its stream
+  // exports the derivative (tag 7) from a saved window of the forward output
+  // instead of running the legacy epilogue, and it produces no sums.
+  bool unary_backward(size_t k) const { return S[k].mask && S[k].mask->unary(); }
+  bool legacy_epilogue(size_t k) const { return stage_handlers[k]->epilogue && !unary_backward(k); }
 
   // C > 128: per 128-channel block (Grid::blocks).  A dX stage runs one
   // stream per output block (all dY chunks, that block's identity chunks,
@@ -3656,6 +3773,20 @@ struct Exec : ExecBase {
     const bool relu = declaration.relu();
     const auto& xt = planned_tensor(declaration.read());
     const auto m = rows_operand(xt, false);
+    if (declaration.unary()) {
+      // The saved forward output: plain NPU rows (a forward unary stage's
+      // export), else host rows of the written-out tensor.
+      if (m && !m->seg && g.npu_rows(*m->rows, cw[k])) {
+        mask[k] = m->rows;
+      } else if (!virtual_value_of(xt) && xt.is_contiguous()) {
+        mask[k] = host_rows(xt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(xt.size(1)));
+        flush_for_npu_read(*mask[k]->npu, "unary backward saved output");
+        host.keep.push_back(mask[k]);
+      } else {
+        return skip("a unary backward's saved output in another lazy form");
+      }
+      return S[k].consumer < 0 || skip("a BatchNorm backward of a unary backward");
+    }
     const XdnaAct want = relu ? XdnaAct::Relu : XdnaAct::None;
     // Rows of another layout without a pending pointwise (the per-op path's
     // strips, W > 64): through host rows.  TODO: one host pack, gone once
@@ -3737,11 +3868,23 @@ struct Exec : ExecBase {
       t[1] = {{bbuf[k][size_t(ob)]->bo, 0}};
       t[2] = {g.block(out[k], cw[k], ob, true)};
       if (!stage_handlers[k]->epilogue) continue;
-      t[3] = {mrows[k][size_t(ob)].at};
+      t[3] = {mrows[k][size_t(ob)].at};  // the mask's rows, or a unary backward's saved output
+      if (unary_backward(k)) continue;
       if (dot[k]) t[3].push_back(drows[k][size_t(ob)].at);
       t[4] = {{sums[k][size_t(ob)]->bo, 0}};
     }
     return true;
+  }
+
+  // The tag-7 packet of a unary backward: the derivative of the stage's
+  // gradient tile over all its channels, from the saved output.
+  void write_derivative_packet(size_t k, uint8_t* object, int64_t ob) {
+    const bool tanh = S[k].mask->unary()->derivative == backward_mask::Derivative::Tanh;
+    const uint32_t channels = uint32_t(std::min<int64_t>(128, cw_r[k] - ob * 128));
+    unary_parameters::Operation operation = unary_parameters::TanhBackward{};
+    if (!tanh) operation = unary_parameters::SigmoidBackward{};
+    window_exports::write_packet(reinterpret_cast<uint32_t*>(object), describe_window(k, mrows[k][size_t(ob)].rs, 0),
+                                 {g.wp, g.H, g.m_total}, channels, {{operation, 0, channels}});
   }
 
   bool host_stage(size_t k) {
@@ -3780,7 +3923,7 @@ struct Exec : ExecBase {
       wpk.resize(static_cast<size_t>(9 * ay) * kObj);
     }
     for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
-      if (epilogue) sums[k].push_back(acquire_npu_out(kSumBytes));
+      if (legacy_epilogue(k)) sums[k].push_back(acquire_npu_out(kSumBytes));
       // Plan step 5: the optimizer engine's packed dX weights (D) when it
       // stepped this weight last and packed them in this stage's layout.
       auto bb = dense && ay == dx_weight->size(0) / 64
@@ -3820,7 +3963,8 @@ struct Exec : ExecBase {
         for (size_t j = 0; j < idn; ++j)
           std::memcpy(b + (dense + j) * kObj, identity_objects(cb).data() + (j % size_t(nc)) * kObj, kObj);
       }
-      if (epilogue) write_epilogue_object(b + (dense + idn_objs) * kObj, epi[k], g, cw_r[k], ob * 128);
+      if (unary_backward(k)) write_derivative_packet(k, b + (dense + idn_objs) * kObj, ob);
+      else if (epilogue) write_epilogue_object(b + (dense + idn_objs) * kObj, epi[k], g, cw_r[k], ob * 128);
       bbuf[k].push_back(bb);
       sync(bb);
     }
@@ -4517,14 +4661,21 @@ struct Exec : ExecBase {
   window_stream::MatrixRows describe_matrix_recipe(size_t k) {
     program_stream::WindowFeatures features;
     features.set(program_stream::selector_index("prologue"), backward_inputs::requires_window_prologue(S[k].input_plan));
-    features.set(program_stream::selector_index("epilogue"), stage_handlers[k]->epilogue);
+    features.set(program_stream::selector_index("epilogue"), legacy_epilogue(k));
     std::optional<window_stream::MatrixOperands> fixed;
     if (S[k].input_plan.transposed()) {
       const int64_t channels = Grid::bw(cdy[k]), chunks = channels / 64;
       fixed = window_stream::MatrixOperands{4 * chunks, window_stream::DirectRows{4 * channels},
           std::array<int64_t, 5>{0, chunks, chunks, chunks, chunks}, 30, 4};
     }
-    return {g.conv_groups(cw[k]), g.wp, Grid::narrow(cw[k]), features, std::move(fixed)};
+    window_stream::MatrixRows recipe{g.conv_groups(cw[k]), g.wp, Grid::narrow(cw[k]), features, std::move(fixed)};
+    if (unary_backward(k)) {
+      const bool tanh = S[k].mask->unary()->derivative == backward_mask::Derivative::Tanh;
+      recipe.exports.count = 1;  // the derivative is the stage's result: C region 0
+      recipe.exports.tanh_backward = tanh;
+      recipe.exports.sigmoid_backward = !tanh;
+    }
+    return recipe;
   }
   void declare_matrix_recipes() {
     for (size_t k = 0; k < n_st; ++k) {
@@ -4537,10 +4688,12 @@ struct Exec : ExecBase {
   }
   WindowStream describe_window(size_t k, int64_t mask_stride, int64_t dot_stride) {
     const auto& recipe = matrix_recipes.at(k).value().recipe;
-    const auto epilogue = window_stream::bind_epilogue(recipe, mask_stride, dot_stride);
+    // A unary backward reads its saved output where an epilogue reads its mask.
+    const bool unary = unary_backward(k);
+    const auto epilogue = unary ? std::nullopt : window_stream::bind_epilogue(recipe, mask_stride, dot_stride);
     auto operands = recipe.fixed_inputs ? *recipe.fixed_inputs
         : window_stream::matrix_operands(window_inputs::layout(inputs[k]));
-    return window_stream::describe(recipe, std::move(operands), epilogue);
+    return window_stream::describe(recipe, std::move(operands), epilogue, unary ? mask_stride : 0);
   }
   void declare_internal_window_streams() {
     declare_matrix_recipes();
@@ -4599,6 +4752,7 @@ struct Exec : ExecBase {
   bool load_programs() {
     program_stream::validate_schedule(program_stages, stream, program_stream::catalogue());
     if (load_selected_stream(0)) return true;
+    if (program_stream::needs_selected_program(stream)) return skip("tagged exports without a selected program");
     const char* why = nullptr;
     prog = ready_program(rt, c.program, stream, &why);
     if (!prog) return skip(why);
@@ -4685,6 +4839,10 @@ struct Exec : ExecBase {
         std::vector<at::Tensor> res;
         res.push_back(std::move(r));
         finish_node(n, std::move(res));
+        continue;
+      }
+      if (std::holds_alternative<backward_results::OutRows>(publication)) {
+        publish_out_rows(n, std::move(r));
         continue;
       }
       if (std::holds_alternative<backward_results::EpilogueRows>(publication)) {

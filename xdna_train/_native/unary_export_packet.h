@@ -12,8 +12,14 @@ inline constexpr size_t records_word = 256;
 inline constexpr size_t record_words = 6;
 inline constexpr size_t max_records = (header_word - records_word) / record_words;
 inline constexpr uint32_t tag = 7;
+// Header word: 1 when the stage sends one saved window per tile (Xe), which
+// the backward modes read. The controller acquires it after the packet.
+inline constexpr size_t saved_word = header_word + 14;
 
-enum class Mode : uint32_t { Copy = 0, Tanh = 1, Sigmoid = 2, Clamp = 3 };
+// The backward modes read the saved value at the tile's position: tanh and
+// sigmoid their forward output, clamp its forward input.
+enum class Mode : uint32_t { Copy = 0, Tanh = 1, Sigmoid = 2, Clamp = 3, TanhBackward = 4, SigmoidBackward = 5,
+                             ClampBackward = 6 };
 struct Record {
   Mode mode;
   uint32_t first, channels, lower, upper, present;

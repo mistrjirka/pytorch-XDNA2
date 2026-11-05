@@ -26,3 +26,35 @@ extern "C" int window_exports_relocate(uint32_t* data, size_t count, uint64_t ba
     return patches;
   } catch (...) { return -1; }
 }
+
+#include "window_exports.h"
+// The production packet writer for one stream: kind 0 wide conv / materialize,
+// 1 narrow conv, 2 one-plane sum. records: (mode, first, count, lower, upper,
+// present) per export, as unary_export_packet::Record.
+extern "C" int window_exports_packet(uint32_t* object, int kind, unsigned mask, int64_t wp, int64_t height,
+                                     int64_t total, uint32_t channels, const uint32_t* records, size_t count) {
+  try {
+    window_stream::Descriptor d;
+    d.groups = 1; d.wp = wp; d.chunks = 1;
+    d.narrow = kind == 1;
+    if (kind == 2) { d.add = 2; d.srcs = {{1, 64}, {1, 64}}; }
+    d.exports = int64_t(count);
+    d.tanh = mask & 1; d.sigmoid = mask & 2; d.clamp = mask & 4;
+    std::vector<unary_parameters::Export> exports;
+    for (size_t i = 0; i < count; ++i) {
+      const uint32_t* r = records + 6 * i;
+      unary_parameters::Operation op = unary_parameters::Copy{};
+      if (r[0] == 1) op = unary_parameters::Tanh{};
+      else if (r[0] == 2) op = unary_parameters::Sigmoid{};
+      else if (r[0] == 3) {
+        using namespace unary_parameters;
+        op = Clamp{r[5] == 1 ? std::variant<Lower, Upper, Between>{Lower{r[3]}}
+                   : r[5] == 2 ? std::variant<Lower, Upper, Between>{Upper{r[4]}}
+                               : std::variant<Lower, Upper, Between>{Between{r[3], r[4]}}};
+      }
+      exports.push_back({op, r[1], r[2]});
+    }
+    window_exports::write_packet(object, d, {wp, height, total}, channels, exports);
+    return int(count);
+  } catch (...) { return -1; }
+}

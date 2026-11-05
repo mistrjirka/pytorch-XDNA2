@@ -32,22 +32,24 @@ class WindowOutputTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.folder.cleanup()
 
-    def fixture(self,tag,*,attached=1,dot=0,legacy=True):
-        events=[];packet=(ctypes.c_uint32*2304)();packet[775]=tag;packet[776]=2
-        control=[99]*4
+    def fixture(self,tag,*,attached=1,dot=0,legacy=True,saved=0):
+        events=[];packet=(ctypes.c_uint32*2304)();packet[775]=tag;packet[776]=2;packet[782]=saved
+        control=[99]*5
         class Port:
-            def __init__(self,name):self.name=name
+            def __init__(self,name):self.name=name;self.arena=name+'-arena';self.placement=name+'-frame'
             def acquire(self,count):events.append((self.name,'acquire',count));return packet if self.name=='objects' else self.name
             def release(self,count):events.append((self.name,'release',count))
+            def wait(self):events.append((self.name,'wait'))
+            def current(self):return ('view',self.name)
         ports=SimpleNamespace(windows=Port('saved'),objects=Port('objects'),tiles=Port('tile'),rtp='rtp',
                               field=lambda name:{'EPI':attached,'EPID':dot}[name])
         def decode(parameters,destination):
             events.append(('decode',))
-            words=(ctypes.c_int32*4)(*destination)
+            words=(ctypes.c_int32*5)(*destination)
             self.library.window_output_control(parameters,words)
             destination[:]=words
-        def export(tile,parameters,part,rtp,index,output,ordinal):
-            events.append(('export',index,output,ordinal))
+        def export(tile,window,parameters,part,rtp,index,output,ordinal):
+            events.append(('export',index,output,ordinal,window))
             self.assertEqual(tile,'tile');self.assertEqual(rtp,'rtp')
         old=SimpleNamespace(_halves=lambda saved,parameters,tile,phase:events.append(('legacy',saved,phase)),
                             drain=lambda count:events.append(('drain',count))) if legacy else None
@@ -73,15 +75,30 @@ class WindowOutputTest(unittest.TestCase):
             wrapper,control,events=self.fixture(7,dot=1,legacy=legacy)
             self.run_controller(wrapper)
             self.assertNotIn(('saved','acquire',1),events)
+            self.assertNotIn(('saved','wait'),events)
+            self.assertNotIn(('saved','release',1),events)
             self.assertNotIn(('tile','release',1),events)
             self.assertNotIn(('drain',1),events)
             self.assertEqual([e for e in events if e[0]=='export'],
-                             [('export',0,output,ordinal) for output in range(2) for ordinal in range(16)])
+                             [('export',0,output,ordinal,('view','saved')) for output in range(2) for ordinal in range(16)])
             self.assertEqual(events.count(('recycle',1)),1)
             self.assertEqual(events.count(('part','acquire',1)),32)
             self.assertEqual(events.count(('part','release',1)),32)
             self.assertLess(events.index(('recycle',1)),events.index(('objects','release',1)))
-            self.assertEqual(control,[0,1,2,1])
+            self.assertEqual(control,[0,1,2,1,0])
+
+    def test_backward_exports_read_one_saved_window_after_the_packet(self):
+        wrapper,control,events=self.fixture(7,saved=1,legacy=False)
+        self.run_controller(wrapper)
+        self.assertLess(events.index(('decode',)),events.index(('saved','wait')))
+        self.assertEqual(events.count(('saved','wait')),1)
+        self.assertEqual(events.count(('saved','release',1)),1)
+        exports=[e for e in events if e[0]=='export']
+        self.assertEqual(exports,[('export',0,output,ordinal,('view','saved')) for output in range(2) for ordinal in range(16)])
+        self.assertLess(events.index(('saved','wait')),events.index(exports[0]))
+        self.assertLess(events.index(exports[-1]),events.index(('saved','release',1)))
+        self.assertNotIn(('tile','release',1),events)
+        self.assertEqual(control,[0,1,2,1,1])
 
     def test_legacy_decodes_before_saved_and_keeps_dot_and_drain(self):
         for dot in (0,1):
@@ -94,20 +111,21 @@ class WindowOutputTest(unittest.TestCase):
             self.assertEqual(events.count(('tile','release',1)),1)
             self.assertEqual(events[-1],('drain',1))
             self.assertFalse(any(e[0] in ('part','export','recycle') for e in events))
-            self.assertEqual(control,[1,0,0,1])
+            self.assertEqual(control,[1,0,0,1,0])
 
     def test_no_attachment_does_not_consume_parameters(self):
         wrapper,control,events=self.fixture(7,attached=0)
         self.run_controller(wrapper)
         self.assertEqual(events,[('tile','acquire',1),('stats','tile'),('tile','release',1)])
-        self.assertEqual(control,[0,0,0,1])
+        self.assertEqual(control,[0,0,0,1,0])
 
     def test_decoder_keeps_tile_counter_across_kind_changes(self):
-        packet=(ctypes.c_uint32*2304)();control=(ctypes.c_int32*4)(99,99,99,123)
+        packet=(ctypes.c_uint32*2304)();control=(ctypes.c_int32*5)(99,99,99,123,99)
         for tag in (7,0,7):
-            packet[775]=tag;packet[776]=2
+            packet[775]=tag;packet[776]=2;packet[782]=1
             self.library.window_output_control(packet,control)
-            self.assertEqual(list(control),[int(tag==0),int(tag==7),2 if tag==7 else 0,123])
+            # A legacy packet never asks for an export's saved window.
+            self.assertEqual(list(control),[int(tag==0),int(tag==7),2 if tag==7 else 0,123,int(tag==7)])
 
 
 if __name__=='__main__':unittest.main()

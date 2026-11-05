@@ -31,13 +31,18 @@ struct Descriptor {
   int64_t epi_dot = 0, phase = 0, merge = 0, pool = 0, split = 0, kernel = 0;  // _d _x _y _v _u _f
   bool max = false;                               // _r
   int64_t fold = 0, unfold = 0;                   // _h _j
-  // _zN[t][s][c]: each tile leaves as N tag-7 exports (C regions 0..N-1),
-  // whose packets may request the named unary operations.
+  // _zN[t][s][c][T][S][C]: each tile leaves as N tag-7 exports (C regions
+  // 0..N-1), whose packets may request the named unary operations (capitals:
+  // their backwards). _qS: a saved window of S-channel rows per tile (Xe),
+  // what the backwards read.
   int64_t exports = 0;
   bool tanh = false, sigmoid = false, clamp = false;
+  bool tanh_backward = false, sigmoid_backward = false, clamp_backward = false;
+  int64_t saved = 0;
 
   program_stream::WindowSelectors selectors() const {
-    return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue, tanh, sigmoid, clamp};
+    return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue, tanh, sigmoid, clamp,
+            tanh_backward, sigmoid_backward, clamp_backward};
   }
   void apply_selectors(const program_stream::WindowSelectors& selectors) {
     merge = selectors[program_stream::selector_index("merge")];
@@ -56,6 +61,9 @@ struct Descriptor {
     tanh = selectors[program_stream::selector_index("tanh")];
     sigmoid = selectors[program_stream::selector_index("sigmoid")];
     clamp = selectors[program_stream::selector_index("clamp")];
+    tanh_backward = selectors[program_stream::selector_index("tanh_backward")];
+    sigmoid_backward = selectors[program_stream::selector_index("sigmoid_backward")];
+    clamp_backward = selectors[program_stream::selector_index("clamp_backward")];
   }
 
   std::string key() const {
@@ -81,7 +89,10 @@ struct Descriptor {
     if (max) k += "_r";
     if (fold) k += "_h" + n(fold);
     if (unfold) k += "_j" + n(unfold);
-    if (exports) k += "_z" + n(exports) + (tanh ? "t" : "") + (sigmoid ? "s" : "") + (clamp ? "c" : "");
+    if (exports)
+      k += "_z" + n(exports) + (tanh ? "t" : "") + (sigmoid ? "s" : "") + (clamp ? "c" : "") + (tanh_backward ? "T" : "") +
+           (sigmoid_backward ? "S" : "") + (clamp_backward ? "C" : "");
+    if (saved) k += "_q" + n(saved);
     return k;
   }
   std::string args() const {
@@ -111,6 +122,10 @@ struct Descriptor {
     if (tanh) a += " --tanh 1";
     if (sigmoid) a += " --sigmoid 1";
     if (clamp) a += " --clamp 1";
+    if (tanh_backward) a += " --tanh-backward 1";
+    if (sigmoid_backward) a += " --sigmoid-backward 1";
+    if (clamp_backward) a += " --clamp-backward 1";
+    if (saved) a += " --saved " + n(saved);
     return a;
   }
 };
@@ -136,11 +151,44 @@ struct MatrixOperands {
   std::optional<std::array<int64_t, 5>> classes;
   int64_t prologue, kernel;
 };
+// Tagged unary exports of a stream's tiles (conv3x3w exports): each tile
+// leaves as `count` exports whose packets may request the named operations.
+// A backward reads a saved window per tile (Descriptor::saved).
+struct Exports {
+  int64_t count = 0;
+  bool tanh = false, sigmoid = false, clamp = false;
+  bool tanh_backward = false, sigmoid_backward = false, clamp_backward = false;
+  bool backward() const { return tanh_backward || sigmoid_backward || clamp_backward; }
+  bool any() const { return tanh || sigmoid || clamp || backward(); }
+  void select(program_stream::WindowSelectors& fields) const {
+    fields[program_stream::selector_index("tanh")] = tanh;
+    fields[program_stream::selector_index("sigmoid")] = sigmoid;
+    fields[program_stream::selector_index("clamp")] = clamp;
+    fields[program_stream::selector_index("tanh_backward")] = tanh_backward;
+    fields[program_stream::selector_index("sigmoid_backward")] = sigmoid_backward;
+    fields[program_stream::selector_index("clamp_backward")] = clamp_backward;
+  }
+  // Copies the exports onto a stream; saved: the row stride of its saved
+  // window (0: none), which exactly the backward operations need.
+  void apply(Descriptor& stream, int64_t saved) const {
+    if (count < 0 || count > 4 || bool(count) != any() || bool(saved) != backward() || saved < 0)
+      throw std::runtime_error("window exports need 1..4 exports naming an operation, a saved window iff a backward");
+    stream.exports = count;
+    stream.tanh = tanh;
+    stream.sigmoid = sigmoid;
+    stream.clamp = clamp;
+    stream.tanh_backward = tanh_backward;
+    stream.sigmoid_backward = sigmoid_backward;
+    stream.clamp_backward = clamp_backward;
+    stream.saved = saved;
+  }
+};
 struct MatrixRows {
   int64_t groups, wp;
   bool narrow;
   program_stream::WindowFeatures features;
   std::optional<MatrixOperands> fixed_inputs;
+  Exports exports{};  // its features() include their operations
   MatrixRows(int64_t groups, int64_t wp, bool narrow, program_stream::WindowFeatures features,
              std::optional<MatrixOperands> fixed_inputs = std::nullopt)
       : groups(groups), wp(wp), narrow(narrow), features(features), fixed_inputs(std::move(fixed_inputs)) {
@@ -160,8 +208,15 @@ inline std::optional<window_inputs::EpilogueLayout> bind_epilogue(const MatrixRo
   if (mask <= 0 || dot < 0) throw std::runtime_error("backward window mask layout is undeclared");
   return window_inputs::EpilogueLayout{mask, dot};
 }
+inline program_stream::WindowFeatures features(const MatrixRows& recipe) {
+  program_stream::WindowSelectors fields{};
+  recipe.exports.select(fields);
+  return recipe.features | program_stream::window_features(fields);
+}
+// saved: the row stride of the saved window a backward export reads (0: none).
 inline Descriptor describe(const MatrixRows& recipe, MatrixOperands inputs,
-                           const std::optional<window_inputs::EpilogueLayout>& epilogue = std::nullopt) {
+                           const std::optional<window_inputs::EpilogueLayout>& epilogue = std::nullopt,
+                           int64_t saved = 0) {
   if (inputs.chunks <= 0) throw std::runtime_error("matrix rows need positive input chunks");
   Descriptor stream;
   stream.groups = recipe.groups;
@@ -197,7 +252,8 @@ inline Descriptor describe(const MatrixRows& recipe, MatrixOperands inputs,
     stream.epilogue = epilogue->mask_stride;
     stream.epi_dot = epilogue->dot_stride;
   }
-  if (program_stream::window_features(stream.selectors()) != recipe.features)
+  recipe.exports.apply(stream, saved);
+  if (program_stream::window_features(stream.selectors()) != features(recipe))
     throw std::runtime_error("window features changed after declaration");
   return stream;
 }
@@ -265,6 +321,7 @@ inline TapRows convolution_taps(int64_t groups, int64_t wp, int64_t channels, bo
 }
 struct Convolution {
   TapRows taps;
+  Exports exports{};
   Convolution(int64_t groups, int64_t wp, int64_t channels, bool narrow, bool bias, bool pointwise, bool statistics)
       : taps(convolution_taps(groups, wp, channels, narrow, bias, pointwise, statistics)) {}
 };
@@ -281,6 +338,8 @@ inline program_stream::WindowSelectors selectors(const Convolution& recipe) {
   program_stream::WindowSelectors fields{};
   fields[program_stream::selector_index("prologue")] = recipe.taps.prologue;
   fields[program_stream::selector_index("stats")] = recipe.taps.matrix.features.test(program_stream::selector_index("stats"));
+  // The image must compile each operation an export packet may request.
+  recipe.exports.select(fields);
   return fields;
 }
 inline program_stream::WindowSelectors sum_selectors() {
@@ -295,7 +354,10 @@ inline program_stream::WindowSelectors selectors(const Normal& recipe) {
 }
 
 inline Descriptor describe(const Convolution& recipe, const InputLayouts& inputs) {
-  return describe(recipe.taps, inputs);
+  auto stream = describe(recipe.taps, inputs);
+  if (recipe.exports.backward()) throw std::runtime_error("forward conv exports have no saved window");
+  recipe.exports.apply(stream, 0);
+  return stream;
 }
 inline Descriptor describe(const Sum& recipe, const InputLayouts& inputs) {
   if (!inputs[0].blocks || !inputs[1].blocks || inputs[0].row_stride <= 0 || inputs[1].row_stride <= 0)
@@ -335,8 +397,7 @@ inline Descriptor describe(const Split& recipe, int64_t stride) {
   stream.apply_selectors(selectors(recipe));
   return stream;
 }
-inline program_stream::WindowFeatures features(const MatrixRows& recipe) { return recipe.features; }
-inline program_stream::WindowFeatures features(const TapRows& recipe) { return recipe.matrix.features; }
+inline program_stream::WindowFeatures features(const TapRows& recipe) { return features(recipe.matrix); }
 inline program_stream::WindowFeatures features(const Normal& recipe) { return program_stream::window_features(selectors(recipe)); }
 inline program_stream::WindowFeatures features(const Split& recipe) { return program_stream::window_features(selectors(recipe)); }
 template <class Recipe>

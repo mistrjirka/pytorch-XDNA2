@@ -135,7 +135,10 @@ class ArenaPortTest(unittest.TestCase):
         dialect.LockAction = types.SimpleNamespace(AcquireGreaterEqual="acquire", Release="release")
         dialect.use_lock = lambda lock, action, *, value: events.append((action, lock, value))
         modules = {"aie": types.ModuleType("aie"), "aie.dialects": types.ModuleType("aie.dialects"),
-                   "aie.dialects.aie": dialect}
+                   "aie.dialects.aie": dialect,
+                   "aie.dialects.arith": types.SimpleNamespace(select=lambda c, t, f: t if c else f),
+                   "aie.extras.dialects.arith": types.SimpleNamespace(constant=lambda value, kind: value),
+                   "aie.ir": types.SimpleNamespace(IntegerType=types.SimpleNamespace(get_signless=lambda bits: bits))}
         with patch.dict(sys.modules, modules), patch("arena_port.frame_view", side_effect=lambda a, p, s: ("slot", s)):
             port.reset()
             for slot in (0, 1, 0, 1, 0):
