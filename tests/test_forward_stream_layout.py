@@ -51,7 +51,7 @@ struct Grid {
 void add_stream(std::vector<WindowStream>& list,const WindowStream& stream){list.push_back(stream);}
 std::atomic<uint64_t> g_declared_forward_windows{0},g_declared_forward_boundary_windows{0};
 struct Exec {
-  struct Stage {const Handler* handler=nullptr;};
+  struct Stage {const Handler* handler=nullptr;int64_t combine=0;};
   struct Source {std::vector<int> at;int64_t rs=0;};
   struct Part {int64_t c;Source src;bool merged;};
   struct MergeRun {const Part* part;size_t b,stream;};

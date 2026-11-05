@@ -49,7 +49,7 @@ class Head(nn.Module):
         return sum(v.float().mean() for v in values)
 
 
-def placements(heads, norm_out=False, norm_first=False, kernel=3):
+def placements(heads, norm_out=False, norm_first=False, kernel=3, plan_too=False):
     torch.manual_seed(0)
     net = Head(heads, norm_out, norm_first, kernel).to("xdna", torch.bfloat16)
     opt = torch.optim.Adam(net.parameters(), lr=1e-3)
@@ -70,7 +70,8 @@ def placements(heads, norm_out=False, norm_first=False, kernel=3):
     where = {op: w for _, op, w in plan["placement"]
              if op in ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out", "aten::native_batch_norm.",
                        "aten::tanh_backward.grad_input", "aten::sigmoid_backward.grad_input")}
-    return forward, where, [w for _, op, w in plan["placement"] if op in where and "batch_norm" not in op]
+    why = [w for _, op, w in plan["placement"] if op in where and "batch_norm" not in op]
+    return (forward, where, why, plan) if plan_too else (forward, where, why)
 
 
 tanh_rgb = lambda o: torch.tanh(o[:, :3])
@@ -92,6 +93,17 @@ check("a 1x1 head conv (lab04's) exports tanh and sigmoid, backwards on the NPU"
       all(w.endswith(" unary") for op, w in where.items() if op.endswith(".out")) and
       all(where.get(op, "").endswith(" epi") for op in ("aten::tanh_backward.grad_input", "aten::sigmoid_backward.grad_input")),
       str((forward, where)))
+# A product of the two exports (lab04's mask blend: the 1-channel mask
+# broadcasts into the 3 colour channels) is a combine stage of the same
+# forward submission.
+def blend(o):
+    return torch.sigmoid(o[:, 3:4]) * torch.tanh(o[:, :3])
+
+
+forward, _, _, plan = placements([blend], kernel=1, plan_too=True)
+products = [w for _, op, w in plan["placement"] if op.startswith("aten::mul")]
+check("a broadcast product of two exports joins their forward submission",
+      forward[-3:] == ["unary", "unary", "add"] and any(w.endswith(" add") for w in products), str((forward, products)))
 forward, where, _ = placements([clamp_all])
 check("a clamp of the whole conv output exports too", forward[-2:] == ["conv", "unary"], str((forward, where)))
 _, _, why = placements([tanh_rgb, sigmoid_mask, clamp_all, lambda o: torch.tanh(o[:, 1:2])])

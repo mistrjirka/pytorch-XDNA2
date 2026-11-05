@@ -258,6 +258,11 @@ RTP_SEG = RTP_PWIN + 1
 # (RTP_PCH chunks, RTP_PIT units, RTP_PNW windows).
 RTP_QCH = RTP_SEG + 1
 assert RTP_QCH < RTP_LEN and RTP_MATR < RTP_LEN
+# Combine engine (--combine, see conv3x3w()): per-source operations, byte j for
+# source j (combine_half in the kernel). The block's 63 words are taken, and a
+# window transform runs no taps (rtp[0] = 0), so it reuses class 0's first tap
+# offset word.
+RTP_COMB = RTP_OFFS[0]
 # Merge mode's object (shim -> memtile -> shim): the xclbin is shared by all
 # streams, so a fixed size; a merge's phase transfer must be a multiple.
 MERGE_OBJ = 256
@@ -268,7 +273,7 @@ MERGE_COLS = (1, 2, 3, 4)  # column 0's memtile channels are all in use (B)
 def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
                mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0, phase=0,
                merge=0, pool=0, split=0, kernel=0, maxp=0, fold=0, unfold=0, exports=0, tanh=0, sigmoid=0,
-               clamp=0, tanh_backward=0, sigmoid_backward=0, clamp_backward=0, saved=0):
+               clamp=0, tanh_backward=0, sigmoid_backward=0, clamp_backward=0, saved=0, combine=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
             + ("_s" + srcs.replace(":", "x").replace(",", "-") if srcs else "")
             + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue == 1 else f"_p{prologue}" if prologue else "")
@@ -279,7 +284,7 @@ def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, e
             + (f"_h{fold}" if fold else "") + (f"_j{unfold}" if unfold else "")
             + (f"_z{exports}" + "t" * bool(tanh) + "s" * bool(sigmoid) + "c" * bool(clamp) + "T" * bool(tanh_backward)
                + "S" * bool(sigmoid_backward) + "C" * bool(clamp_backward) if exports else "")
-            + (f"_q{saved}" if saved else ""))
+            + (f"_q{saved}" if saved else "") + (f"_l{combine}" if combine else ""))
 
 
 def phase_plan(batch, height, wp):
@@ -502,6 +507,7 @@ def stream_schedule(*,
     sigmoid_backward: int = 0,
     clamp_backward: int = 0,
     saved: int = 0,
+    combine: int = 0,
 ):
     """The stream's stage parameters and shim transfers, without IRON objects.
 
@@ -653,12 +659,19 @@ def stream_schedule(*,
     assert not epi_dot or epilogue
     selection = select_window_program(engines, program)
     assert not exports or selection is not None, "exports need a selected program with their unary fragments"
+    # Combine: byte j of `combine` is source j's operation (bits 0-1: 0 add,
+    # 1 multiply; source 0 copies) and broadcast count (bits 2-5, <= 8).
+    assert not combine or (add >= 2 and selection is not None and 0 < combine < 1 << 32), \
+        "combine is a selected sum of at least two sources"
+    assert all((combine >> 8 * j & 3) < 2 and (combine >> 8 * j + 2 & 15) <= 8 and combine >> 8 * j + 6 & 3 == 0
+               for j in range(4)), "combine: operation 0 / 1, broadcast count <= 8 per source"
+    assert not combine >> 8 * min(add, 4), "combine names only the stream's sources"
     kept = program_keeps(program) if selection is None else selection.bodies
     if selection is not None:
         stage_engine, attachments = window_stream_requirements({
             "merge": merge, "split": split, "fold": fold, "unfold": unfold, "coef": coef, "phase": phase,
             "pool": pool, "add": add, "mat": mat, "maxp": maxp, "prologue": prologue, "stats": stats,
-            "epilogue": epilogue, "tanh": tanh, "sigmoid": sigmoid, "clamp": clamp,
+            "combine": combine, "epilogue": epilogue, "tanh": tanh, "sigmoid": sigmoid, "clamp": clamp,
             "tanh_backward": tanh_backward, "sigmoid_backward": sigmoid_backward, "clamp_backward": clamp_backward})
         selection.require(stage_engine, attachments)
     drops = tuple(f for f in FRAGMENTS if f not in kept)
@@ -894,6 +907,8 @@ def stream_schedule(*,
             buf[RTP_EPID] = 1 if epi_dot else 0
             buf[RTP_BDROP] = 0 if n_b else 1
             buf[RTP_MATR] = wp + 1 - add_shift
+            if combine:
+                buf[RTP_COMB] = combine
             for c in range(len(TAPS)):
                 buf[RTP_NTAPS + c] = ntaps[c]
                 buf[RTP_NPRO + c] = prologue >> c & 1
@@ -1305,7 +1320,7 @@ def conv3x3w(
         "NPRO": RTP_NPRO, "NTAPS": RTP_NTAPS, "TBASE": RTP_TBASE, "NPASS": RTP_NPASS,
         "MODE": RTP_MODE, "EPID": RTP_EPID, "MSRC": RTP_MSRC, "PRO": RTP_PRO,
         "MINNER": RTP_MINNER, "BDROP": RTP_BDROP, "PCH": RTP_PCH, "PIT": RTP_PIT,
-        "PNW": RTP_PNW,
+        "PNW": RTP_PNW, "COMB": RTP_COMB,
     }, WIN_ROWS, len(TAPS), selection)
 
     workers = Worker.grid(ROWS, COLS, lambda row, col: Worker(

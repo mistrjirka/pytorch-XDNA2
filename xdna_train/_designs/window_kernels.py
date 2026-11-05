@@ -10,11 +10,17 @@ from kernel_declarations import KernelSpec, declare_kernels
 def declare_window_kernels(source, types, defines, kept, selection=None):
     specs = window_kernel_specs()
     extra_flags = {}
-    if selection is not None:
+    if selection is None:
+        # Compatibility programs keep their exact kernel set.
+        specs = tuple(spec for spec in specs if spec.symbol != "combine_half")
+    else:
         kept = selection.bodies
         specs = tuple(spec for spec in specs if spec.symbol in selection.kernels)
         if "max" in selection.engines and "conv" not in selection.engines:
             extra_flags["matmul_window"] = ("-DMAX_ONLY",)
+        if "combine" in selection.engines:
+            # combine_half runs sums and materializations too (zero operations).
+            specs = tuple(spec for spec in specs if spec.symbol != "materialize_half")
     return declare_kernels(source, types, defines, specs, kept=kept, extra_flags=extra_flags)
 
 
@@ -39,6 +45,8 @@ def window_kernel_specs():
         KernelSpec("epilogue_emit", ("c", "est"), epi + ("-DEPI_EMIT",)),
         KernelSpec("materialize_half", ("a", "c", "i32", "i32", "i32", "i32"),
                    common + ("-DMATERIALIZE_ONLY", "-DWIN_R={WIN_R}")),
+        KernelSpec("combine_half", ("a", "c", "i32", "i32", "i32", "i32", "i32"),
+                   common + ("-DCOMBINE_ONLY", "-DWIN_R={WIN_R}")),
         KernelSpec("stats_group", ("c", "rtp", "est", "geo"), stats, "stats"),
         KernelSpec("stats_begin", ("b", "geo"), stats + ("-DSTATS_BEGIN",), "stats"),
         KernelSpec("coef_chunk", ("a", "b", "c", "rtp"),

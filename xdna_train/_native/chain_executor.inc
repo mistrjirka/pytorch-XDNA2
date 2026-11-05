@@ -1891,7 +1891,9 @@ struct Exec : ExecBase {
     recipe.exports = export_recipes[k];
     return recipe;
   }
-  window_stream::Normal describe_sum_recipe(size_t k) { return window_stream::Sum{g.gs, g.wp, Grid::bw(cin[k])}; }
+  window_stream::Normal describe_sum_recipe(size_t k) {
+    return window_stream::Sum{g.gs, g.wp, Grid::bw(cin[k]), S[k].combine};
+  }
   void declare_normal_recipes() {
     for (size_t k = 0; k < n_st; ++k) {
       normal_recipes[k].reset();
@@ -2281,7 +2283,10 @@ struct Exec : ExecBase {
       auto bb = acquire_packed(static_cast<size_t>(2 * cb) * kObj);
       auto* b = static_cast<uint8_t*>(bb->ptr);
       for (int64_t ch = 0; ch < cb; ++ch)
-        for (size_t j = 0; j < 2; ++j) object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, cin_r[k]);
+        // Each source's own channels: its prologue zeroes channels past them,
+        // and a product's broadcast source has one.
+        for (size_t j = 0; j < 2; ++j)
+          object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, tensor_arg(node(k), j)->size(1));
       bbuf[k].push_back(bb);
       sync(bb);
     }
@@ -2398,6 +2403,12 @@ struct Exec : ExecBase {
       for (size_t source = 0; source < n_st; ++source)
         if (const auto publish = S[source].handler->publish_statistics) (this->*publish)(k, source, *st);
     }
+    if (!node(k).out_meta.empty() && node(k).out_meta[0].alias_arg > 0) {
+      // An out= overload (mul.out): the rows publish into that allocation.
+      TORCH_CHECK(!st, "XDNA chain: statistics of an out= result");
+      publish_out_rows(node(k), std::move(r));
+      return;
+    }
     if (!node(k).out_meta.empty() && node(k).out_meta[0].alias_arg == 0) {
       // In place (add_): self becomes the rows, as the eager rows add does.
       auto* allocation = allocation_from_tensor(*tensor_arg(node(k), 0));
@@ -2442,6 +2453,9 @@ struct Exec : ExecBase {
     mx[k] = psh[k].s == 1 || step_plan::split_fits(x.size(0), x.size(2), x.size(3), x.size(1));
   }
   void declare_same_channels(size_t k) { cout_r[k] = cin_r[k]; }
+  // A product's 1-channel operand (either argument) broadcasts into the
+  // other's channels (step_plan::Stage::combine).
+  void declare_add_channels(size_t k) { cout_r[k] = std::max(cin_r[k], tensor_arg(node(k), 1)->size(1)); }
   void declare_conv_channels(size_t k) {
     // A transposed conv's weight is (cin, cout, 4, 4).
     cout_r[k] = tensor_arg(node(k), 1)->size(tc[k] ? 1 : 0);
@@ -3141,7 +3155,7 @@ const std::map<std::string, Handler>& handlers() {
                        &Exec::prepare_inputs, &Exec::no_stage_work, 0, size_t(0),
                        nullptr, nullptr, nullptr, &Exec::act_slope,
                        nullptr, nullptr, nullptr, nullptr, &Exec::no_stage_work}},
-    {"window.sum", {"add", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
+    {"window.sum", {"add", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_add_channels,
                     &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
                     &Exec::declare_sum_output, &Exec::allocate_rows,
                     &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients,
@@ -4941,6 +4955,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.src2 = local_index(sub, st.src2);
     cs.im2col = st.im2col;
     cs.tconv = st.tconv;
+    cs.combine = st.combine;
     cs.parts = st.forward_parts;
     c.stages.push_back(cs);
   }

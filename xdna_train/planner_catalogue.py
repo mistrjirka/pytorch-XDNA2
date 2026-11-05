@@ -99,9 +99,12 @@ LOWERINGS = (
     # A forward residual add, or a backward skip sum no activation backward
     # takes. The forward add reads its operands from forward stages or from
     # outside, at least one from a stage (the link is the forward add's).
-    {"name": "add", "ops": ("aten::add.Tensor", "aten::add_.Tensor"), "stages": ("add", "sum"), "executor": "fwd",
+    # A product of two such operands is the same stage with a combine
+    # operation (the combine engine), a 1-channel operand broadcast.
+    {"name": "add", "ops": ("aten::add.Tensor", "aten::add_.Tensor", "aten::mul.Tensor", "aten::mul.out"),
+     "stages": ("add", "sum"), "executor": "fwd",
      "needs": (), "check": "add",
-     "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool"), "local": False, "label": "add",
+     "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool", "unary"), "local": False, "label": "add",
               "why_producer": "no NPU forward input", "why_place": "inputs not ready"}},
     # Upsample and conv backward stages only when a cat's backward reads
     # their result as channel slices; otherwise an attached epilogue takes them.

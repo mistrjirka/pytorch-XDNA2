@@ -33,6 +33,10 @@ ENGINES = {
                       ("prologue",), "max"),
     "sum": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", *OUTPUTS)),
     "materialize": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", *OUTPUTS)),
+    # The sum loop with a per-source operation (multiply) and channel
+    # broadcast. Its kernel also runs plain sums and materializations (zero
+    # operations), so an image with it never links materialize_half too.
+    "combine": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("combine_half",), ("prologue", *OUTPUTS)),
     "coef": EngineSpec(ChunkKind.WINDOW, ChunkKind.COEFFICIENTS, ("coef_chunk",), body="coef"),
     # These older fallback engines include affine/activation internally and
     # use the same state initializer as the reusable input prologue.
@@ -55,6 +59,7 @@ WINDOW_STREAM_MODES = (
     {"engine": "coef", "any": ("coef",)},
     {"engine": "phase", "any": ("phase",)},
     {"engine": "pool", "any": ("pool",)},
+    {"engine": "combine", "any": ("combine",)},
     {"engine": "sum", "any": ("add",)},
     {"engine": "materialize", "any": ("mat",)},
     {"engine": "max", "any": ("maxp",)},

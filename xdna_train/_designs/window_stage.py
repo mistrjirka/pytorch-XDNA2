@@ -241,6 +241,6 @@ def declare_window_stage(kept, selection, *, sum_elements=SUMS[0]):
         "NPRO": cw.RTP_NPRO, "NTAPS": cw.RTP_NTAPS, "TBASE": cw.RTP_TBASE, "NPASS": cw.RTP_NPASS,
         "MODE": cw.RTP_MODE, "EPID": cw.RTP_EPID, "MSRC": cw.RTP_MSRC, "PRO": cw.RTP_PRO,
         "MINNER": cw.RTP_MINNER, "BDROP": cw.RTP_BDROP, "PCH": cw.RTP_PCH, "PIT": cw.RTP_PIT,
-        "PNW": cw.RTP_PNW,
+        "PNW": cw.RTP_PNW, "COMB": cw.RTP_COMB,
     }, WIN, len(cw.TAPS), selection)
     return WindowStage(kernels, core_fn, sum_elements, {} if mask else None)

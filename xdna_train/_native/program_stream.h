@@ -17,9 +17,10 @@ namespace program_stream {
 // tanh, sigmoid, clamp and their backwards name the operations a stream's
 // tag-7 export packets may request: each requires its compiled fragment, like
 // prologue does.
-inline constexpr std::array<const char*, 19> kWindowFields = {
+// combine: a sum's per-source operations (conv3x3w combine), the combine engine.
+inline constexpr std::array<const char*, 20> kWindowFields = {
     "merge", "split", "fold", "unfold", "coef", "phase", "pool", "add", "mat", "maxp", "prologue", "stats", "epilogue",
-    "tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward"};
+    "tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward", "combine"};
 using WindowSelectors = std::array<int64_t, kWindowFields.size()>;
 using WindowFeatures = std::bitset<kWindowFields.size()>;
 inline WindowFeatures window_features(const WindowSelectors& selectors) {

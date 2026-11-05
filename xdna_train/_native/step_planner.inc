@@ -247,6 +247,9 @@ struct Stage {
   int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
   int consumer = -1;                 // Epi: the BnB stage reading it
   int sub = -1;
+  // Add: its sources' operations (conv3x3w combine, byte j for argument j:
+  // bits 0-1 0 add / 1 multiply, bits 2-5 a channel broadcast count); 0 a sum.
+  int64_t combine = 0;
   bool dropped = false;
 };
 struct Submission {
@@ -698,6 +701,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     if (catalogue().in_place.count(pn.op) && T(pn, 0) && T(pn, 0)->sid == t->sid) {
       return stage_of[size_t(pr)];
     }
+    // An out= overload's result (tanh.out writes its out argument): output j
+    // of its producer through the aliased write.
+    if (const auto* read = read_of(i, t))
+      if (const auto output = dataflow.output(*read); output && int(*output) == j) return stage_of[size_t(pr)];
     return -1;
   };
   auto kind_of = [&](int s) { return s < 0 ? -1 : int(p.stages[size_t(s)].kind); };
@@ -1500,9 +1507,31 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       } else {
         const auto *a = T(n, 0), *b = T(n, 1);
         st.kind = Kind::Add;
-        if (n.args.size() < 3 || num(n.args[2]) != 1.0) why = "add: alpha";
-        else if (!grid_ok(a) || !grid_ok(b) || a->sizes != b->sizes) why = "add: not two 64 / 128-ch (blocks) grids";
-        else if (why = linked(st, *low, n); why.empty()) why = place_linked(st, *low, n);
+        // A product (the combine engine): exact like torch (one rounding of
+        // the exact fp32 product). A 1-channel operand broadcasts into the
+        // other's channels (lab04's mask) when those fit one 8-channel block.
+        const bool product = n.op == "aten::mul.Tensor" || n.op == "aten::mul.out";
+        const auto broadcast = [&](const Tensor* one, const Tensor* many) {
+          return one && many && one->sizes.size() == 4 && same_grid(*one, *many) && one->sizes[1] == 1 &&
+                 many->sizes[1] > 1 && many->sizes[1] <= 8;
+        };
+        if (!product && (n.args.size() < 3 || num(n.args[2]) != 1.0)) {
+          why = "add: alpha";
+        } else if (product && (!a || !b)) {
+          why = "mul: a scalar operand";  // TODO: a materialize prologue (x * c, one rounding like torch)
+        } else if (!grid_ok(a) || !grid_ok(b)) {
+          why = product ? "mul: operands not whole bf16 NPU grids" : "add: not two 64 / 128-ch (blocks) grids";
+        } else if (a->sizes != b->sizes && !(product && (broadcast(a, b) || broadcast(b, a)))) {
+          why = product ? "mul: operands neither equal nor a 1-channel broadcast into <= 8 channels"
+                        : "add: not two 64 / 128-ch (blocks) grids";
+        } else {
+          if (product) {
+            st.combine = int64_t(1) << 8;  // source 1 multiplies source 0
+            if (broadcast(a, b)) st.combine |= b->sizes[1] << 2;
+            if (broadcast(b, a)) st.combine |= a->sizes[1] << 10;
+          }
+          if (why = linked(st, *low, n); why.empty()) why = place_linked(st, *low, n);
+        }
       }
     } else if (check == "upsample_backward") {
       if (!(up_bwd_ok(n) && read_sliced(i) && [&] {

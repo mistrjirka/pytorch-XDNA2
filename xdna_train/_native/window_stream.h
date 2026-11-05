@@ -39,10 +39,14 @@ struct Descriptor {
   bool tanh = false, sigmoid = false, clamp = false;
   bool tanh_backward = false, sigmoid_backward = false, clamp_backward = false;
   int64_t saved = 0;
+  // _lW: a sum's per-source operations, byte j for source j (conv3x3w
+  // combine): bits 0-1 the operation (0 add, 1 multiply), bits 2-5 a channel
+  // broadcast count. Selects the combine engine.
+  int64_t combine = 0;
 
   program_stream::WindowSelectors selectors() const {
     return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue, tanh, sigmoid, clamp,
-            tanh_backward, sigmoid_backward, clamp_backward};
+            tanh_backward, sigmoid_backward, clamp_backward, combine};
   }
   void apply_selectors(const program_stream::WindowSelectors& selectors) {
     merge = selectors[program_stream::selector_index("merge")];
@@ -64,6 +68,7 @@ struct Descriptor {
     tanh_backward = selectors[program_stream::selector_index("tanh_backward")];
     sigmoid_backward = selectors[program_stream::selector_index("sigmoid_backward")];
     clamp_backward = selectors[program_stream::selector_index("clamp_backward")];
+    combine = selectors[program_stream::selector_index("combine")];
   }
 
   std::string key() const {
@@ -93,6 +98,7 @@ struct Descriptor {
       k += "_z" + n(exports) + (tanh ? "t" : "") + (sigmoid ? "s" : "") + (clamp ? "c" : "") + (tanh_backward ? "T" : "") +
            (sigmoid_backward ? "S" : "") + (clamp_backward ? "C" : "");
     if (saved) k += "_q" + n(saved);
+    if (combine) k += "_l" + n(combine);
     return k;
   }
   std::string args() const {
@@ -126,6 +132,7 @@ struct Descriptor {
     if (sigmoid_backward) a += " --sigmoid-backward 1";
     if (clamp_backward) a += " --clamp-backward 1";
     if (saved) a += " --saved " + n(saved);
+    if (combine) a += " --combine " + n(combine);
     return a;
   }
 };
@@ -325,11 +332,20 @@ struct Convolution {
   Convolution(int64_t groups, int64_t wp, int64_t channels, bool narrow, bool bias, bool pointwise, bool statistics)
       : taps(convolution_taps(groups, wp, channels, narrow, bias, pointwise, statistics)) {}
 };
+// combine: the two sources' operations (Descriptor::combine, 0 a plain sum).
 struct Sum {
-  int64_t groups, wp, channels;
-  Sum(int64_t groups, int64_t wp, int64_t channels) : groups(groups), wp(wp), channels(channels) {
+  int64_t groups, wp, channels, combine;
+  Sum(int64_t groups, int64_t wp, int64_t channels, int64_t combine = 0)
+      : groups(groups), wp(wp), channels(channels), combine(combine) {
     if (groups <= 0 || wp <= 0 || channels <= 0 || channels % 64)
       throw std::runtime_error("normal sum needs a positive grid and whole channel chunks");
+    // Two sources: bytes 0 and 1 only, each operation 0 / 1 and a broadcast
+    // count <= 8 (conv3x3w.stream_schedule checks the same).
+    for (int j = 0; j < 2; ++j) {
+      const int64_t mode = combine >> (8 * j) & 0xff;
+      if ((mode & 3) > 1 || (mode >> 2) > 8) throw std::runtime_error("invalid sum source operation");
+    }
+    if (combine < 0 || combine >> 16) throw std::runtime_error("sum operations name only its two sources");
   }
 };
 using Normal = std::variant<Convolution, Sum>;
@@ -348,7 +364,11 @@ inline program_stream::WindowSelectors sum_selectors() {
   fields[program_stream::selector_index("add")] = 2;
   return fields;
 }
-inline program_stream::WindowSelectors selectors(const Sum&) { return sum_selectors(); }
+inline program_stream::WindowSelectors selectors(const Sum& recipe) {
+  auto fields = sum_selectors();
+  fields[program_stream::selector_index("combine")] = recipe.combine;
+  return fields;
+}
 inline program_stream::WindowSelectors selectors(const Normal& recipe) {
   return std::visit([](const auto& value) { return selectors(value); }, recipe);
 }

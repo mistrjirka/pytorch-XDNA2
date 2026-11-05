@@ -14,7 +14,7 @@ from window_fragments import InputPrologue, OutputStatistics, TileEpilogue, Wind
 WORKER_KERNELS = (
     "zero_kernel_bf16", "matmul_window", "prologue_window", "prologue_begin", "epilogue_half",
     "epilogue_begin", "epilogue_emit", "materialize_half", "stats_group", "stats_begin",
-    "coef_chunk", "phase_unit", "pool_unit",
+    "coef_chunk", "phase_unit", "pool_unit", "combine_half",
 )
 
 
@@ -65,8 +65,9 @@ def emit_tap_walk(ports, zero, matmul, groups, tap_classes, prologue=None, epilo
         ports.tiles.release(1)
 
 
-def emit_window_transform(ports, materialize, tiles, halves, row, prologue=None):
-    """Sum or materialize source windows into output tiles."""
+def emit_window_transform(ports, materialize, tiles, halves, row, prologue=None, combine=False):
+    """Sum, combine or materialize source windows into output tiles. With
+    `combine` the kernel is combine_half and takes the sources' operations."""
     from aie.dialects.arith import index_cast
     from aie.iron.controlflow import range_
     from aie.ir import IntegerType
@@ -79,7 +80,9 @@ def emit_window_transform(ports, materialize, tiles, halves, row, prologue=None)
                 window = ports.windows.acquire(1)
                 if prologue is not None:
                     prologue.apply(window, ports.field("PRO"))
-                materialize(window, tile, index_cast(i32, hh), row, index_cast(i32, sj), ports.field("MINNER"))
+                operations = (ports.field("COMB"),) if combine else ()
+                materialize(window, tile, index_cast(i32, hh), row, index_cast(i32, sj), ports.field("MINNER"),
+                            *operations)
                 ports.windows.release(1)
         ports.tiles.release(1)
 
@@ -124,11 +127,13 @@ def create_window_worker(indices, window_rows, tap_classes, selection=None):
         return selection is None or name in selection.fragments
 
     tap_walk = engine("conv") or engine("max")
-    transform = engine("sum") or engine("materialize")
+    transform = engine("sum") or engine("materialize") or engine("combine")
+    # Compatibility programs (no selection) keep materialize_half.
+    combine = selection is not None and "combine" in selection.engines
     phase_pool = engine("phase") or engine("pool")
 
     def core_fn(in_a, in_b, out_c, zero, matmul, pro, pro0, epi, epi0, epi_out, matk, stat, stat0,
-                coefk, phk, poolk, rtp, state, est, geo, barrier, outputs=None):
+                coefk, phk, poolk, combk, rtp, state, est, geo, barrier, outputs=None):
         # `outputs` (window_output.OutputAttachment) wraps only the producer
         # tile ports. Sum tails, coefficients, dummy objects and phase/pool
         # keep the raw ports, so they never consume an export parameter object.
@@ -176,7 +181,8 @@ def create_window_worker(indices, window_rows, tap_classes, selection=None):
             statistics.drain()
         if transform:
             transform_ports = ports if outputs is None else replace(ports, tiles=outputs.producer(ports))
-            emit_window_transform(transform_ports, matk, n_mat, n_mat2, mat_r, prologue)
+            emit_window_transform(transform_ports, combk if combine else matk, n_mat, n_mat2, mat_r, prologue,
+                                  combine)
         if tap_walk or transform or engine("coef") or phase_pool:
             emit_dummy_objects(ports)
         if phase_pool:
