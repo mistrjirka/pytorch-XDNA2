@@ -13,8 +13,19 @@ output the NPU stage read (tensor hooks). The gradient enters the stage through
 the identity matmul, whose A operand is bfp16: the oracle rounds it the same way
 (`identity_input`). All at most 1 bf16 ULP.
 """
+import os
 from pathlib import Path
 import sys
+
+# The executor reports a stage it does not run ("not run") only in its debug
+# log, and a host fallback would still give exact numerics: keep the log
+# (stderr, read before torch loads the backend) and require no such line.
+root, python = sys.argv[1:3]
+os.environ["XDNA_LAZY_GRAPH_DEBUG"] = "1"
+debug_log = Path(root).parent / "unary_head_debug.log"
+debug_log.parent.mkdir(parents=True, exist_ok=True)
+os.dup2(os.open(debug_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), 2)
+print("debug log (stderr)", debug_log, flush=True)
 
 import torch
 import torch.nn as nn
@@ -23,7 +34,6 @@ import xdna_train
 from xdna_train import device
 from xdna_tools.design_sources import program_source_identity
 
-root, python = sys.argv[1:3]
 kernel = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 assert kernel in (1, 3), kernel
 C = device._C
@@ -109,4 +119,6 @@ stats = C.program_selection_stats()
 print("kernel", kernel, "max ulp", worst, stats, flush=True)
 assert stats["selected"] > 0 and stats["failed_choices"] == 0, stats
 assert all(v <= 1 for v in worst.values()), worst
+skipped = [line for line in debug_log.read_text().splitlines() if "not run" in line]
+assert not skipped, skipped
 print("UNARY HEAD OK", flush=True)

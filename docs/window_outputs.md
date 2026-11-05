@@ -70,7 +70,11 @@ HOST_DIR holds `unary_exports_host.so` and `window_exports_host.so`, built with
 plain stream of the same producer on the same image (materialize: its input
 rows). Measured (generic identity 0bb296d5bf6af47b): all 12 exports exact, tanh 0 ULP, padding rows and pixels past
 `total` zero, inputs and guards unchanged. The image fits at 14,832 code
-bytes, 960 stack bytes and a 63,744-byte data end per core.
+bytes, 960 stack bytes and a 63,744-byte data end per core. The `conv1x1` case
+(classes `0,1,0,0,0`) adds a 1x1 producer: 15 exports exact (generic 25837e1e7e155475).
+In the executor a 1x1 conv's B objects come from their own branch (`k1`), which
+must end with the packet like the dense branch: without it the core waits for
+the packet and the dispatch times out.
 
 ## Graph lowering
 
@@ -82,7 +86,8 @@ bytes, 960 stack bytes and a 63,744-byte data end per core.
 - The planner keeps the op on the host, with a reason, when no export tile
   exists:
   - the selection switch is off (fixed programs have no export controller);
-  - the producer is not a plain one-block 3x3 conv;
+  - the producer is not a plain one-block 3x3 or 1x1 conv (a 1x1, pad 0, is
+    the same window stream with only its centre tap, lab04's output head);
   - the producer has 3 exports already (Copy plus 3 fill the C queue);
   - the producer feeds a BatchNorm (statistics and exports are exclusive per
     stream). The first reader in graph order keeps the conv.

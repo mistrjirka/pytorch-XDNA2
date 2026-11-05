@@ -22,6 +22,9 @@ REQUEST = {"schema": 1, "target": "npu2", "profile": "broadcast_split_one_hot_v1
 CASES = {
     "conv": (dict(groups=2, wp=18, chunks=1, in_cin=64), [128, 2048, 0, 1, 1], 128,
              [(0, 0, 128), (1, 61, 40), (3, 5, 100)]),
+    # A 1x1 conv: the centre tap only (tap class 1), lab04's output head.
+    "conv1x1": (dict(groups=2, wp=18, chunks=1, in_cin=64, classes="0,1,0,0,0"), [128, 2048, 0, 1, 1], 128,
+                [(0, 0, 128), (1, 61, 40), (3, 5, 100)]),
     "narrow": (dict(groups=2, wp=18, chunks=1, in_cin=64, narrow=1), [64, 4096, 2048, 1, 1], 64,
                [(0, 0, 64), (1, 3, 50), (3, 0, 64)]),
     "sum": (dict(groups=1, wp=18, chunks=1, add=2, srcs="1:64,1:64"), [64, 4096, 64, 2, 1], 64,

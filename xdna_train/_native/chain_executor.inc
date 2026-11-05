@@ -2099,7 +2099,9 @@ struct Exec : ExecBase {
         xdna_conv3x3w_pack_weights_plan_bfp16(wptr, taps.data(), int(cout_r[k]), int(cin_r[k]), int(c0.size()), c0.data(),
                                               tap.data(), int(ob));
         const size_t per = pro ? 2 : 1, nb = bias[k] ? 1 : 0;
-        auto bb = acquire_packed(((size_t(chunks) + nb) * per + (stats[k] ? 1 : 0)) * kObj);
+        // Statistics' geometry object or the exports' tag-7 packet last (they
+        // are exclusive per stream).
+        auto bb = acquire_packed(((size_t(chunks) + nb) * per + (stats[k] || !exports[k].empty() ? 1 : 0)) * kObj);
         auto* b = static_cast<uint8_t*>(bb->ptr);
         for (int64_t ch = 0; ch < chunks; ++ch) {
           if (pro) object(b + size_t(ch) * per * kObj, src[k][0], ch, cin_r[k]);
@@ -2118,6 +2120,7 @@ struct Exec : ExecBase {
           std::memcpy(o + (per - 1) * kObj, packed.data() + 4 * kObj, kObj);
         }
         if (stats[k]) object(b + (size_t(chunks) + nb) * per * kObj, Src{}, 0, cin[k]);
+        if (!exports[k].empty()) write_export_packet(k, b + (size_t(chunks) + nb) * per * kObj);
         bbuf[k].push_back(bb);
         sync(bb);
         continue;
@@ -2619,7 +2622,9 @@ struct Exec : ExecBase {
     const size_t c = size_t(p);
     const auto& x = *tensor_arg(node(k), 0);
     const int64_t hw = x.size(2) * x.size(3);
-    if (s2[c] || tc[c] || k1[c] || k4[c] || S[c].im2col || Grid::blocks(cout[c]) != 1 || x.storage_offset() % hw ||
+    // A 1x1 conv is the same window stream with only its centre tap: its
+    // tiles are the 3x3's (lab04's output head).
+    if (s2[c] || tc[c] || k4[c] || S[c].im2col || Grid::blocks(cout[c]) != 1 || x.storage_offset() % hw ||
         unary_first_channel(k) + cin_r[k] > cout_r[c])
       return skip("a unary export without its conv's export tile");
     exports[c].push_back(k);
