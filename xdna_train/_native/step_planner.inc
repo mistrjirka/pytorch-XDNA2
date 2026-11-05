@@ -251,6 +251,11 @@ struct Stage {
   // bits 0-1 0 add / 1 multiply, bits 2-5 a channel broadcast count); 0 a sum.
   int64_t combine = 0;
   bool subtract = false;  // Add: a - b, source 1's prologue negated (exact: -b, then one rounding)
+  // Add: x op c with a constant c (a scalar, a 0-dim tensor or one value per
+  // channel): "add", "mul", "div", "sub" or "rsub" (c - x, the tensor is
+  // argument 1). Source 0's prologue applies x * scale + shift (one rounding,
+  // as torch's single op), multiplied by ones (exact for every value).
+  std::string scalar;
   bool dropped = false;
 };
 struct Submission {
@@ -1514,11 +1519,53 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         const bool product = n.op == "aten::mul.Tensor" || n.op == "aten::mul.out";
         // a - b as a + (-b): negation is exact, so one rounding like torch.
         const bool difference = n.op == "aten::sub.Tensor" || n.op == "aten::sub.out";
+        const bool quotient = n.op == "aten::div.Tensor" || n.op == "aten::div.out";
+        // A constant operand: a scalar, a 0-dim tensor (read at run time) or
+        // one bf16 value per channel of x ([1, C, 1, 1] or [C, 1, 1]).
+        const auto constant = [&](size_t argument, const Tensor* x) {
+          if (argument >= n.args.size()) return false;
+          const auto& v = n.args[argument];
+          if (v.kind == Value::Scalar) return true;
+          if (v.kind != Value::Tensor_) return false;
+          const auto& c = v.t;
+          if (c.sizes.empty()) return true;
+          const int64_t channels = x && x->sizes.size() == 4 ? x->sizes[1] : -1;
+          return c.dtype == "BFloat16" && ((c.sizes.size() == 4 && c.sizes[0] == 1 && c.sizes[1] == channels &&
+                                            c.sizes[2] == 1 && c.sizes[3] == 1) ||
+                                           (c.sizes.size() == 3 && c.sizes[0] == channels && c.sizes[1] == 1 &&
+                                            c.sizes[2] == 1));
+        };
+        // A [1, C, 1, 1] constant is a 4-D grid too: it is the constant
+        // whenever its shape differs from the tensor operand's.
+        const auto other = [&](const Tensor* c, const Tensor* x) { return !grid_ok(c) || c->sizes != x->sizes; };
+        if (grid_ok(a) && constant(1, a) && other(b, a) && (product || difference || quotient || n.op == "aten::add.Tensor"))
+          st.scalar = product ? "mul" : difference ? "sub" : quotient ? "div" : "add";
+        else if (difference && grid_ok(b) && constant(0, b) && other(a, b))
+          st.scalar = "rsub";
         const auto broadcast = [&](const Tensor* one, const Tensor* many) {
           return one && many && one->sizes.size() == 4 && same_grid(*one, *many) && one->sizes[1] == 1 &&
                  many->sizes[1] > 1 && many->sizes[1] <= 8;
         };
-        if (!product && (n.args.size() < 3 || num(n.args[2]) != 1.0)) {
+        if (!st.scalar.empty()) {
+          st.combine = int64_t(1) << 8;  // x's affine prologue times source 1 (ones)
+          // The constant is no stage: only the tensor operand links.
+          if (!product && !quotient && (n.args.size() < 3 || num(n.args[2]) != 1.0)) {
+            why = st.scalar + ": alpha";
+          } else if (why = linked(st, *low, n); why.empty()) {
+            const int tensor_stage = st.scalar == "rsub" ? st.src2 : st.src;
+            if (tensor_stage >= 0 && (p.stages[size_t(tensor_stage)].kind == Kind::Bn ||
+                                      p.stages[size_t(tensor_stage)].kind == Kind::Act))
+              why = st.scalar + ": operand a pending BatchNorm / activation";  // no affine of act(z)
+            else if (st.scalar != "rsub")
+              why = place_linked(st, *low, n);
+            else if (place(st, low->executor, grid_of(*b), {}, low->needs) < 0)  // argument 0 is the constant
+              why = "rsub: inputs not ready";
+          }
+        } else if (quotient) {
+          // TODO: a tensor divisor (one rounding of x / y needs a divide, not
+          // the combine engine's multiply).
+          why = grid_ok(a) ? "div: not a constant divisor" : "div: dividend not a whole bf16 NPU grid";
+        } else if (!product && (n.args.size() < 3 || num(n.args[2]) != 1.0)) {
           why = "add: alpha";
         } else if ((product || difference) && (!a || !b)) {
           // TODO: a materialize prologue (x * c, c - x: one rounding like torch).

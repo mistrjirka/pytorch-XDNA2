@@ -1633,15 +1633,18 @@ struct Exec : ExecBase {
   bool plan_inputs() {
     using namespace forward_row_values;
     for (size_t k = 0; k < n_st; ++k) {
-      for (size_t i = 0; i < source_count(k); ++i) {
+      for (size_t i0 = 0; i0 < source_count(k); ++i0) {
+        // c - x: source 0 is the tensor (argument 1); source 1 (ones) is no
+        // argument, so its declaration stays the unread constant.
+        const size_t i = S[k].scalar == "rsub" ? 1 - i0 : i0;
         const int parent = i ? S[k].src2 : S[k].src;
         if (parent >= 0) {
           if (size_t(parent) >= k || !row_values[size_t(parent)]) return skip("an undeclared forward row value");
-          source_plans[k][i] = *row_values[size_t(parent)];
+          source_plans[k][i0] = *row_values[size_t(parent)];
         } else if (i == 0 && transforms[k]) {
-          source_plans[k][i] = PreparedInput{k};
+          source_plans[k][i0] = PreparedInput{k};
         } else {
-          source_plans[k][i] = Argument{S[k].node, i};
+          source_plans[k][i0] = Argument{S[k].node, i};
         }
       }
     }
@@ -2276,14 +2279,32 @@ struct Exec : ExecBase {
                                  uint32_t(cout_r[k]), list);
   }
 
-  // An identity prologue object (bf16 scale at 0, fp32 shift at 1024 per
-  // channel) times -1: the core then reads -x exactly.
+  // A prologue object holds per 8-channel block 8 copies of the block's
+  // scales (bf16 at 0) and shifts (fp32 at 1024): channel j at
+  // (j / 8) * 64 + r * 8 + j % 8 for r < 8 (write_prologue_object).
+  static size_t prologue_slot(int64_t j, int64_t r) { return size_t((j / 8) * 64 + r * 8 + j % 8); }
+  // An identity prologue object times -1: the core then reads -x exactly.
   static void negate_prologue(uint8_t* o) {
     auto* scale = reinterpret_cast<uint16_t*>(o);
     auto* shift = reinterpret_cast<float*>(o + 1024);
-    for (int j = 0; j < 64; ++j) {
-      if (scale[j] & 0x7fff) scale[j] ^= 0x8000;
-      shift[j] = -shift[j] + 0.f;  // + 0: a zero shift stays +0
+    for (size_t i = 0; i < 512; ++i) {
+      if (scale[i] & 0x7fff) scale[i] ^= 0x8000;
+      shift[i] = -shift[i] + 0.f;  // + 0: a zero shift stays +0
+    }
+  }
+  // An identity prologue object set to x * scale + shift on chunk `chunk`'s
+  // channels.
+  static void scalar_prologue(uint8_t* o, const std::pair<std::vector<uint16_t>, std::vector<float>>& affine,
+                              int64_t chunk) {
+    auto* scale = reinterpret_cast<uint16_t*>(o);
+    auto* shift = reinterpret_cast<float*>(o + 1024);
+    for (int64_t j = 0; j < 64; ++j) {
+      const size_t c = size_t(chunk * 64 + j);
+      if (c >= affine.first.size()) break;
+      for (int64_t r = 0; r < 8; ++r) {
+        scale[prologue_slot(j, r)] = affine.first[c];
+        shift[prologue_slot(j, r)] = affine.second[c];
+      }
     }
   }
   void host_sum(size_t k) {
@@ -2296,8 +2317,9 @@ struct Exec : ExecBase {
         // Each source's own channels: its prologue zeroes channels past them,
         // and a product's broadcast source has one.
         for (size_t j = 0; j < 2; ++j)
-          object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, tensor_arg(node(k), j)->size(1));
+          object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, add_source_channels(k, j));
         if (S[k].subtract) negate_prologue(b + static_cast<size_t>(ch * 2 + 1) * kObj);
+        if (!S[k].scalar.empty()) scalar_prologue(b + static_cast<size_t>(ch * 2) * kObj, *scalar_affine(k), ob * cb + ch);
       }
       bbuf[k].push_back(bb);
       sync(bb);
@@ -2467,7 +2489,16 @@ struct Exec : ExecBase {
   void declare_same_channels(size_t k) { cout_r[k] = cin_r[k]; }
   // A product's 1-channel operand (either argument) broadcasts into the
   // other's channels (step_plan::Stage::combine).
-  void declare_add_channels(size_t k) { cout_r[k] = std::max(cin_r[k], tensor_arg(node(k), 1)->size(1)); }
+  void declare_add_channels(size_t k) {
+    cout_r[k] = S[k].scalar.empty() ? std::max(cin_r[k], tensor_arg(node(k), 1)->size(1)) : cin_r[k];
+  }
+  // The tensor operand of x op c (argument 1 for c - x), else argument 0.
+  const at::Tensor& add_operand(size_t k) { return *tensor_arg(node(k), S[k].scalar == "rsub" ? 1 : 0); }
+  conv_input_geometry::Shape add_shape(size_t k) { return shape(add_operand(k)); }
+  // Source j's channels: the ones source of x op c has x's.
+  int64_t add_source_channels(size_t k, size_t j) {
+    return S[k].scalar.empty() ? tensor_arg(node(k), j)->size(1) : add_operand(k).size(1);
+  }
   void declare_conv_channels(size_t k) {
     // A transposed conv's weight is (cin, cout, 4, 4).
     cout_r[k] = tensor_arg(node(k), 1)->size(tc[k] ? 1 : 0);
@@ -2679,7 +2710,74 @@ struct Exec : ExecBase {
     }
     return prepare_inputs(k);
   }
+  // x op c: the prologue's per-channel scale (bf16) and shift (fp32) for
+  // source 0, one rounding like torch's single op, or nullopt where that op is
+  // not one exact affine (a non-bf16 factor, a divisor not a power of two).
+  std::optional<std::pair<std::vector<uint16_t>, std::vector<float>>> scalar_affine(size_t k) {
+    const auto& n = node(k);
+    const std::string& op = S[k].scalar;
+    const auto& value = n.inputs[op == "rsub" ? 0 : 1];
+    const int64_t channels = add_operand(k).size(1);
+    std::vector<double> c(static_cast<size_t>(channels), 0.0);
+    if (value.isScalar()) {
+      std::fill(c.begin(), c.end(), value.toScalar().toDouble());
+    } else {
+      const auto& t = value.toTensor();
+      if (t.device().type() == kXdnaType) ensure_host_current(t);
+      const auto host = (t.device().type() == kXdnaType ? cpu_alias(t) : t).to(at::kDouble).contiguous().reshape({-1});
+      if (host.numel() != 1 && host.numel() != channels) return std::nullopt;
+      for (int64_t j = 0; j < channels; ++j) c[size_t(j)] = host[host.numel() == 1 ? 0 : j].item<double>();
+    }
+    std::vector<uint16_t> scale(static_cast<size_t>(channels), 0);
+    std::vector<float> shift(static_cast<size_t>(channels), 0.f);
+    for (size_t j = 0; j < c.size(); ++j) {
+      // torch computes in float: the constant as float, then one rounding.
+      double factor = 1.0;
+      if (op == "mul") factor = c[j];
+      else if (op == "div") factor = 1.0 / c[j];
+      else if (op == "rsub") factor = -1.0;
+      const float f = float(factor);
+      const c10::BFloat16 b(f);
+      // x * f is torch's x * c only if f is c exactly (div: 1/c a power of two).
+      if (float(b) != f || double(f) != factor || (op == "div" && float(c[j]) != c[j])) return std::nullopt;
+      scale[j] = b.x;
+      if (op == "add" || op == "rsub") shift[j] = float(c[j]);
+      else if (op == "sub") shift[j] = -float(c[j]);
+    }
+    return std::make_pair(std::move(scale), std::move(shift));
+  }
   bool prepare_sum_inputs(size_t k) {
+    if (!S[k].scalar.empty()) {
+      // x op c: source 0 is x, source 1 ones (x * 1 is exact for every value).
+      if (!scalar_affine(k)) return skip("an operation with a constant that is no exact affine");
+      auto x = source(k, 0);
+      if (!x) return skip("an outside input the stages cannot read");
+      if (x->seg || x->coef || x->raw) return skip("an operation with a constant on a pending transform");
+      src[k][0] = std::move(*x);
+      const auto& t = add_operand(k);
+      static std::mutex mutex;
+      static auto* ones = new std::map<std::vector<int64_t>, at::Tensor>();  // process lifetime, per shape
+      at::Tensor one;
+      {
+        std::lock_guard<std::mutex> guard(mutex);
+        auto& cached = (*ones)[t.sizes().vec()];
+        if (!cached.defined()) {
+          // An XDNA allocation (host.rows packs those), filled through its
+          // host view: no op is recorded inside the executor.
+          std::vector<c10::SymInt> sizes;
+          for (const int64_t d : t.sizes()) sizes.emplace_back(d);
+          cached = empty_memory_format(sizes, at::ScalarType::BFloat16, at::Layout::Strided, c10::Device(kXdnaType, 0),
+                                       false, at::MemoryFormat::Contiguous);
+          cpu_alias(cached).fill_(1.0);
+        }
+        one = cached;
+      }
+      Src s;
+      s.at = {host.rows(one, g)};
+      s.rs = Grid::pad(one.size(1));
+      src[k][1] = std::move(s);
+      return true;
+    }
     if (!prepare_inputs(k)) return false;
     // a - b negates source 1's prologue: only an identity one can take it.
     if (S[k].subtract && (src[k][1].seg || src[k][1].coef || src[k][1].raw))
@@ -3170,7 +3268,7 @@ const std::map<std::string, Handler>& handlers() {
                        &Exec::prepare_inputs, &Exec::no_stage_work, 0, size_t(0),
                        nullptr, nullptr, nullptr, &Exec::act_slope,
                        nullptr, nullptr, nullptr, nullptr, &Exec::no_stage_work}},
-    {"window.sum", {"add", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_add_channels,
+    {"window.sum", {"add", &Exec::no_stage_work, &Exec::add_shape, &Exec::declare_add_channels,
                     &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
                     &Exec::declare_sum_output, &Exec::allocate_rows,
                     &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients,
@@ -4972,6 +5070,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.tconv = st.tconv;
     cs.combine = st.combine;
     cs.subtract = st.subtract;
+    cs.scalar = st.scalar;
     cs.parts = st.forward_parts;
     c.stages.push_back(cs);
   }

@@ -109,6 +109,15 @@ differences = [w for _, op, w in plan["placement"] if op.startswith("aten::sub")
 check("a difference of NPU stages joins their forward submission",
       forward[-1] == "add" and forward.count("add") == 2 and any(w.endswith(" add") for w in differences),
       str((forward, differences)))
+# Operations with a constant: x's prologue times ones, stages of the same
+# submission (lab04's (t + 1) / 2 and 1 - mask).
+_, _, _, plan = placements([lambda o: (torch.tanh(o[:, :3]) + 1) / 2, lambda o: 1 - torch.sigmoid(o[:, 3:4])],
+                           kernel=1, plan_too=True)
+scalars = {op: w for _, op, w in plan["placement"]
+           if op in ("aten::add.Tensor", "aten::div.out", "aten::div.Tensor", "aten::sub.out", "aten::sub.Tensor",
+                     "aten::rsub.Scalar") and "#0 add" in w}
+check("operations with a constant join the forward submission", len(scalars) >= 3, str(
+    [(op, w) for _, op, w in plan["placement"] if op.split(".")[0] in ("aten::add", "aten::div", "aten::sub", "aten::rsub")]))
 forward, where, _ = placements([clamp_all])
 check("a clamp of the whole conv output exports too", forward[-2:] == ["conv", "unary"], str((forward, where)))
 _, _, why = placements([tanh_rgb, sigmoid_mask, clamp_all, lambda o: torch.tanh(o[:, 1:2])])

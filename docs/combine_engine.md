@@ -61,6 +61,33 @@ operation and a channel broadcast per source.
   differences (both operands NPU stages; one from outside) are bit-equal to
   torch, with no stage skipped.
 
-TODO: scalar operands (a materialize prologue: x + c, x * c, x / 2^k, c - x,
-each one rounding like torch) and a two-op affine (x * s + t is two roundings
-in torch: two stages). Revisit with lab04's denormalize and loss pieces.
+- Operations with a constant (`Stage::scalar`): `x + c`, `x * c`, `x / c`,
+  `x - c` and `c - x` (`add.Tensor`, `mul`, `div`, `sub`), with c a scalar, a
+  0-dim tensor or one bf16 value per channel (`[1, C, 1, 1]`, `[C, 1, 1]`).
+  - Source 0 is x. `scalar_prologue` sets its prologue to `x * scale +
+    shift`, which rounds once like torch's single op (torch computes in float
+    with the constant as float).
+  - Source 1 is a ones tensor (cached per shape, packed through `host.rows`).
+    The combine engine multiplies by it, which is exact for every value
+    (-0, inf, NaN). A `0 * x + 1` constant from x would turn inf into NaN.
+  - `scalar_affine` reads the constant at run time. It skips the stage when
+    the op is no exact affine: a factor that is not bf16, or a divisor whose
+    reciprocal is not exact (only powers of two divide on the NPU).
+  - `c - x`: x is argument 1, so `plan_inputs` swaps the sources and the
+    planner places on x's grid.
+  - An operand with a pending BatchNorm or activation stays on the host.
+- A tensor divisor stays on the host (`div: not a constant divisor`). TODO: a
+  divide in the combine kernel when a network needs it.
+- A `[1, C, 1, 1]` constant is a 4-D grid too: it is the constant whenever
+  its shape differs from the tensor operand's.
+- A prologue object holds 8 copies of each 8-channel block's scales and
+  shifts (`prologue_slot`): writing only the first 64 entries changes
+  channels 0..7 alone, which 3-channel tests cannot see.
+- `run_combine_hw.py` adds `(t + 1) / 2`, `1 - m`, `t * std + mean`
+  (per-channel bf16 constants) and 64-channel `w * 0.5`, `w - w * 0.5`:
+  bit-equal to torch, no stage skipped, and it plans one captured step to
+  require all 11 forward elementwise ops on NPU stages (a host result is
+  exact too).
+
+TODO: the cost of the ones source (a second window read per tile), and a
+two-op affine as one stage, are speed work for step 8.
