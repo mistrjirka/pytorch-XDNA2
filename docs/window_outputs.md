@@ -50,8 +50,12 @@ tagged exports:
   operation the packets may request, so the selected image must compile its
   fragment, otherwise the schedule rejects the stream. `exports` is a count,
   not a selector.
-- Plain conv, narrow conv, sum without a prologue, and materialize accept
-  exports. Materialize without a prologue is the standalone unary stage
+- Plain conv, narrow conv, sum (with or without its prologue, one
+  64-channel plane), and materialize accept exports. A prologue sum's B
+  objects per iteration are the sources' prologue objects, then the packet.
+  Its `rtp[RTP_CORE]` already holds the doubled core origin, so its packet
+  takes `core_scale` 1 (`window_exports::tile_shape`). With scale 2 the
+  exporter's row base doubled and later rows came out zero. Materialize without a prologue is the standalone unary stage
   (rows -> f -> rows). Statistics, coefficients, epilogues, phase, pool, max,
   merge, split and fold streams reject them.
 

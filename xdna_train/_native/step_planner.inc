@@ -1058,6 +1058,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       const int pr = x ? producer_of(i, x) : -1;
       const auto f = x ? fresh.find(x->sid) : fresh.end();
       st.src = pr >= 0 && f != fresh.end() && f->second.first == pr && f->second.second == 0 ? stage_of[size_t(pr)] : -1;
+      // A whole out= result (mul.out writing the blend) links through its
+      // aliased write like any stage input.
+      if (st.src < 0 && x && whole(x)) st.src = from(i, x);
       st.c0 = x && !whole(x) ? channel_slice(x) : 0;
       const auto* conv = st.src >= 0 ? &p.stages[size_t(st.src)] : nullptr;
       const auto& cn = conv ? g[size_t(conv->node)] : n;
@@ -1068,12 +1071,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         why = "unary: fixed programs have no exports";
       } else if (!x || x->dtype != "BFloat16" || st.c0 < 0) {
         why = "unary: input not a bf16 channel range";
-      } else if (!conv || conv->kind != Kind::Conv || conv->im2col || conv->tconv || stride2(cn) ||
-                 (T(cn, 1)->sizes[2] != 3 && T(cn, 1)->sizes[2] != 1)) {
+      } else if (!conv || (conv->kind == Kind::Add ? x->sizes.size() != 4 || x->sizes[1] > 64
+                           : conv->kind != Kind::Conv || conv->im2col || conv->tconv || stride2(cn) ||
+                             (T(cn, 1)->sizes[2] != 3 && T(cn, 1)->sizes[2] != 1))) {
         // A 1x1 (pad 0) is the same window conv with only its centre tap, on
-        // the same output grid: lab04's output head.
-        why = "unary: input not a plain 3x3 or 1x1 NPU conv stage";
-      } else if (cn.out.empty() || !cn.out[0] || !single_block(cn.out[0]->sizes[1])) {
+        // the same output grid: lab04's output head. A sum or combine stage
+        // exports from its one 64-channel plane (lab04's clamp of the blend).
+        why = "unary: input not a plain 3x3 or 1x1 NPU conv or a 64-channel sum stage";
+      } else if (conv->kind != Kind::Add && (cn.out.empty() || !cn.out[0] || !single_block(cn.out[0]->sizes[1]))) {
         why = "unary: conv wider than 128 channels";
       } else if (std::any_of(p.stages.begin(), p.stages.end(), [&](const Stage& s) {
                    return s.kind == Kind::Bn && s.src == st.src;

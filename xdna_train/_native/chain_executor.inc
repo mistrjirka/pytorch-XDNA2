@@ -1895,7 +1895,9 @@ struct Exec : ExecBase {
     return recipe;
   }
   window_stream::Normal describe_sum_recipe(size_t k) {
-    return window_stream::Sum{g.gs, g.wp, Grid::bw(cin[k]), S[k].combine};
+    window_stream::Sum recipe{g.gs, g.wp, Grid::bw(cin[k]), S[k].combine};
+    recipe.exports = export_recipes[k];
+    return recipe;
   }
   void declare_normal_recipes() {
     for (size_t k = 0; k < n_st; ++k) {
@@ -1989,6 +1991,7 @@ struct Exec : ExecBase {
 
   void streams_sum(size_t k) {
     const auto s = normal_window(k);
+    if (!exports[k].empty()) export_streams[k] = s;
     for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
       sk[k].push_back(stream.size());
       add_stream(stream, s);
@@ -2308,10 +2311,11 @@ struct Exec : ExecBase {
     }
   }
   void host_sum(size_t k) {
-    // Per block: chunk c's object of source j at object 2 c + j.
+    // Per block: chunk c's object of source j at object 2 c + j, then the
+    // exports' packet (one 64-channel plane: declare_unary_relations).
     const int64_t cb = Grid::bw(cin[k]) / 64;
     for (int64_t ob = 0; ob < Grid::blocks(cin[k]); ++ob) {
-      auto bb = acquire_packed(static_cast<size_t>(2 * cb) * kObj);
+      auto bb = acquire_packed(static_cast<size_t>(2 * cb + (exports[k].empty() ? 0 : 1)) * kObj);
       auto* b = static_cast<uint8_t*>(bb->ptr);
       for (int64_t ch = 0; ch < cb; ++ch) {
         // Each source's own channels: its prologue zeroes channels past them,
@@ -2321,6 +2325,7 @@ struct Exec : ExecBase {
         if (S[k].subtract) negate_prologue(b + static_cast<size_t>(ch * 2 + 1) * kObj);
         if (!S[k].scalar.empty()) scalar_prologue(b + static_cast<size_t>(ch * 2) * kObj, *scalar_affine(k), ob * cb + ch);
       }
+      if (!exports[k].empty()) write_export_packet(k, b + static_cast<size_t>(2 * cb) * kObj);
       bbuf[k].push_back(bb);
       sync(bb);
     }
@@ -2674,9 +2679,11 @@ struct Exec : ExecBase {
   }
   bool declare_unary_relations(size_t k) {
     const int p = S[k].src;
-    if (p < 0 || size_t(p) >= k || std::string(S[size_t(p)].handler->kind) != "conv")
-      return skip("a unary stage without its conv");
+    const std::string kind = p >= 0 && size_t(p) < k ? S[size_t(p)].handler->kind : "";
+    if (kind != "conv" && kind != "add") return skip("a unary stage without its conv or sum");
     const size_t c = size_t(p);
+    // A sum exports from its one 64-channel plane (window_exports::tile_shape).
+    if (kind == "add" && Grid::bw(cout[c]) != 64) return skip("a unary export of a sum wider than 64 channels");
     const auto& x = *tensor_arg(node(k), 0);
     const int64_t hw = x.size(2) * x.size(3);
     // A 1x1 conv is the same window stream with only its centre tap: its
@@ -3112,6 +3119,7 @@ struct Exec : ExecBase {
       t[0] = {src[k][0].at[ob], src[k][1].at[ob]};
       t[1] = {{bbuf[k][ob]->bo, 0}};
       t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
+      for (size_t u : exports[k]) t[2].push_back(g.block(out[u], cout[k], 0, true));  // C region j: export j
     }
   }
 

@@ -29,16 +29,24 @@ CASES = {
                [(0, 0, 64), (1, 3, 50), (3, 0, 64)]),
     "sum": (dict(groups=1, wp=18, chunks=1, add=2, srcs="1:64,1:64"), [64, 4096, 64, 2, 1], 64,
             [(0, 0, 64), (1, 10, 30), (3, 1, 60)]),
+    # A sum whose sources go through their prologue (the combine stages'
+    # path): per iteration the sources' objects, then the packet.
+    "sum_prologue": (dict(groups=1, wp=18, chunks=1, add=2, srcs="1:64,1:64", prologue=1), [64, 4096, 64, 2, 1], 64,
+                     [(0, 0, 64), (1, 10, 30), (3, 1, 60)]),
     # Materialize without a prologue: the standalone unary stage. No raw stream.
     "copy": (dict(groups=2, wp=18, chunks=1, in_cin=64, mat=1), [128, 2048, 0, 1, 1], 64,
              [(0, 0, 64), (1, 0, 64), (3, 7, 20)]),
 }
+ENGINES, PROGRAM = "conv+sum+materialize", "tanh+clamp"
+# --prologue-sums: the sums alone on an image with the prologue fragment (the
+# conv image with it exceeds the code limit).
+PROLOGUE_SUMS = ("sum", "sum_prologue")
 C_REGION = 1 << 27
 
 
 def drains(options):
     """Every C drain of the stream as (region, offset in region, sizes, strides)."""
-    schedule = cw.stream_schedule(**options, engines="conv+sum+materialize", program="tanh+clamp")
+    schedule = cw.stream_schedule(**options, engines=ENGINES, program=PROGRAM)
     taps = []
     for op in schedule.ops:
         if op.kind == "drain" and op.fifo[0] == "C":
@@ -49,7 +57,7 @@ def drains(options):
 
 def extents(options):
     """Elements each (argument, 256 MiB region) needs, from every fill and drain."""
-    schedule = cw.stream_schedule(**options, engines="conv+sum+materialize", program="tanh+clamp")
+    schedule = cw.stream_schedule(**options, engines=ENGINES, program=PROGRAM)
     unit = {"x": 1 << 27, "c": 1 << 27, "xe": 1 << 27, "s": 1 << 27, "b": (1 << 28) // 9}
     result = {}
     for op in schedule.ops:
@@ -77,10 +85,17 @@ def sizes(options):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--prologue-sums", action="store_true")
     args = parser.parse_args()
+    global ENGINES, PROGRAM
+    if args.prologue_sums:
+        ENGINES, PROGRAM = "sum", "prologue+tanh+clamp"
+        REQUEST["engines"][0].update(engines=["sum"], fragments=["prologue", "tanh", "clamp"])
     request = ProgramRequest.from_dict(REQUEST)
     records, directory = [], None
     for name, (options, shape, channels, specs) in CASES.items():
+        if (name in PROLOGUE_SUMS) != args.prologue_sums and name != "sum":
+            continue
         variants = [("export", dict(options, exports=len(specs), tanh=1, clamp=1))]
         if name != "copy":
             variants.insert(0, ("raw", dict(options)))

@@ -37,7 +37,7 @@ extern "C" int window_exports_packet(uint32_t* object, int kind, unsigned mask, 
     window_stream::Descriptor d;
     d.groups = 1; d.wp = wp; d.chunks = 1;
     d.narrow = kind == 1;
-    if (kind == 2) { d.add = 2; d.srcs = {{1, 64}, {1, 64}}; }
+    if (kind == 2 || kind == 3) { d.add = 2; d.srcs = {{1, 64}, {1, 64}}; d.prologue = kind == 3; }
     d.exports = int64_t(count);
     d.tanh = mask & 1; d.sigmoid = mask & 2; d.clamp = mask & 4;
     std::vector<unary_parameters::Export> exports;

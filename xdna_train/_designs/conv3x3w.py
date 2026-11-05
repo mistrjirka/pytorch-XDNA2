@@ -651,7 +651,7 @@ def stream_schedule(*,
     assert saved >= 0 and bool(saved) == bool(backward), "a saved window exactly for backward exports"
     assert not saved or saved % 8 == 0, "saved rows hold whole 8-channel blocks"
     assert not exports or not (stats or coef or epilogue or phase or pool or merge or split or fold or unfold
-                               or maxp or (add and prologue)), "exports attach to plain conv, materialize or sum"
+                               or maxp), "exports attach to plain conv, materialize or sum"
     # epi_dot (row stride of x2's direct rows): per group one more A window,
     # x2 = Xe region 1 (x stays region 0), for the epilogue's phase 1: the
     # product sums use x2 (a residual block's BN2 input) while the mask
@@ -721,7 +721,10 @@ def stream_schedule(*,
     # B objects per group (0 for a sum: its B carries one dummy object, which
     # the BO type and the sequence's B producer need).
     if add and prologue:
-        K_B = k * add  # per iteration (group, plane): one object per source
+        # Per iteration (group, plane): one object per source, then the
+        # exports' packet (the wrapper acquires it at the tile's release,
+        # after the transform read every source's prologue object).
+        K_B = k * (add + n_ex)
     n_b = K_B
 
     # in_cin > 0 (stage 6, direct input): X is NHWC rows with in_cin channels

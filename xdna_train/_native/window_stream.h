@@ -335,6 +335,7 @@ struct Convolution {
 // combine: the two sources' operations (Descriptor::combine, 0 a plain sum).
 struct Sum {
   int64_t groups, wp, channels, combine;
+  Exports exports{};  // forward unary exports of its one 64-channel plane
   Sum(int64_t groups, int64_t wp, int64_t channels, int64_t combine = 0)
       : groups(groups), wp(wp), channels(channels), combine(combine) {
     if (groups <= 0 || wp <= 0 || channels <= 0 || channels % 64)
@@ -367,6 +368,7 @@ inline program_stream::WindowSelectors sum_selectors() {
 inline program_stream::WindowSelectors selectors(const Sum& recipe) {
   auto fields = sum_selectors();
   fields[program_stream::selector_index("combine")] = recipe.combine;
+  recipe.exports.select(fields);
   return fields;
 }
 inline program_stream::WindowSelectors selectors(const Normal& recipe) {
@@ -388,6 +390,9 @@ inline Descriptor describe(const Sum& recipe, const InputLayouts& inputs) {
   stream.chunks = recipe.channels / 64;
   stream.srcs = {{stream.chunks, inputs[0].row_stride}, {stream.chunks, inputs[1].row_stride}};
   stream.apply_selectors(selectors(recipe));
+  if (recipe.exports.backward()) throw std::runtime_error("forward sum exports have no saved window");
+  if (recipe.exports.count && stream.chunks != 1) throw std::runtime_error("sum exports need one 64-channel plane");
+  recipe.exports.apply(stream, 0);
   return stream;
 }
 inline Descriptor describe(const Normal& recipe, const InputLayouts& inputs) {

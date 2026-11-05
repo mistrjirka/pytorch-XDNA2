@@ -6,7 +6,8 @@ A 1x1 head conv exports tanh(o[:, :3]) and sigmoid(o[:, 3:4]) (planner
 channels, and t * t multiplies two equal-shape tensors. Both run as "add"
 stages with a combine operation in the head's forward submission. Two
 differences (t - blend, blend - target with an outside target) negate their
-second operand's prologue. Operations with a constant ((t + 1) / 2, 1 - m,
+second operand's prologue. The blend's clamp is a unary export of
+the combine stage. Operations with a constant ((t + 1) / 2, 1 - m,
 t * std + mean with per-channel std and mean) are x's prologue times ones. The oracle
 is torch's bf16 mul on the CPU applied to the t and m the NPU published: one
 rounding of the exact product, so every value must be bit-equal. A host
@@ -58,7 +59,8 @@ class Head(nn.Module):
         shown = t * std + mean
         w = self.c2(x)
         half = w * 0.5
-        return t, m, blend, t * t, t - blend, blend - target, image, keep, shown, w, half, w - half
+        # lab04's clamp of its blended output: a unary export of the combine stage.
+        return t, m, blend.clamp(-1, 1), t * t, t - blend, blend - target, image, keep, shown, w, half, w - half
 
 
 torch.manual_seed(0)
@@ -89,6 +91,8 @@ with xdna_train.lazy_graph_capture() as nodes:
     loss.backward()
     opt.step()
     loss.item()
+clamps = [w for _, op, w in C.plan_step_graph(nodes)["placement"] if op == "aten::clamp.out"]
+assert clamps and all(w.endswith(" unary") for w in clamps), clamps
 plan = C.plan_step_graph(nodes)
 print([(op, w) for _, op, w in plan["placement"] if op.split(".")[0] in ("aten::mul", "aten::sub", "aten::div", "aten::add", "aten::rsub")], flush=True)
 placed = [w for _, op, w in plan["placement"]
@@ -96,8 +100,8 @@ placed = [w for _, op, w in plan["placement"]
 print("elementwise NPU stages", len(placed), flush=True)
 assert len(placed) >= 11, placed
 tc, mc = t.cpu(), m.cpu()
-bc = mc * tc
-checks = {"blend": (blend.cpu(), bc), "square": (square.cpu(), tc * tc), "difference": (rest.cpu(), tc - bc),
+bc = mc * tc  # blend below is the clamped blend; t - blend etc. use the product
+checks = {"clamped blend": (blend.cpu(), bc.clamp(-1, 1)), "square": (square.cpu(), tc * tc), "difference": (rest.cpu(), tc - bc),
           "error": (error.cpu(), bc - target.cpu()), "image": (image.cpu(), (tc + 1) / 2),
           "keep": (keep.cpu(), 1 - mc), "shown": (shown.cpu(), tc * std.cpu() + mean.cpu()),
           "half": (half.cpu(), w.cpu() * 0.5), "wide difference": (other.cpu(), w.cpu() - w.cpu() * 0.5)}

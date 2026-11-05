@@ -18,15 +18,21 @@ namespace window_exports {
 struct Grid { int64_t wp, height, total; };
 
 // Tile shapes measured on hardware (docs/window_outputs.md). Sum keeps its
-// two pixel halves adjacent with doubled core origins, a narrow conv puts its
+// two pixel halves adjacent with doubled core origins (a prologue sum's
+// rtp[RTP_CORE] holds them doubled already), a narrow conv puts its
 // halves a group apart, a wide tile splits channels.
 // TODO: sums over more than 64 channels (plane iterations) and other stream
 // modes; revisit when the planner places exports there.
 inline unary_export_packet::TileShape tile_shape(const window_stream::Descriptor& d) {
   if (!d.exports) throw std::invalid_argument("window stream has no exports");
   if (d.add) {
-    if (d.chunks != 1 || d.prologue) throw std::invalid_argument("sum exports need one plain 64-channel plane");
-    return {64, 4096, 64, 2, 1};
+    if (d.chunks != 1) throw std::invalid_argument("sum exports need one 64-channel plane");
+    // A prologue sum's rtp[RTP_CORE] is already the doubled origin (the
+    // prologue's padding rows), so it takes scale 1. Wide grids add the
+    // segment shift there too.  TODO: wide prologue sums (revisit when the
+    // planner places one).
+    if (d.prologue && d.wp > 66) throw std::invalid_argument("wide prologue sum exports");
+    return {64, 4096, 64, d.prologue ? 1u : 2u, 1};
   }
   if (d.stats || d.coef || d.epilogue || d.phase || d.pool || d.merge || d.split || d.fold || d.unfold || d.max)
     throw std::invalid_argument("window stream mode has no export tile");

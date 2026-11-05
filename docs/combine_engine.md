@@ -89,5 +89,13 @@ operation and a channel broadcast per source.
   require all 11 forward elementwise ops on NPU stages (a host result is
   exact too).
 
+- Unary exports of a sum or combine stage (one 64-channel plane): lab04's
+  `clamp` of its blend. The planner links a whole `out=` result through its
+  aliased write and reads the producer's channels from the input (an `out=`
+  node lists no output). `run_combine_hw.py` clamps the blend and requires
+  the clamp on an NPU unary stage. `build_window_exports_hw.py
+  --prologue-sums` proves the prologue sum's exports on hardware (their own
+  image: the conv image with the prologue exceeds the code limit).
+
 TODO: the cost of the ones source (a second window read per tile), and a
 two-op affine as one stage, are speed work for step 8.

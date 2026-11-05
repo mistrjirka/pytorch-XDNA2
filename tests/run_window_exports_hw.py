@@ -76,7 +76,7 @@ def packet(record):
     lower, upper = u32(-0.10011), u32(0.7001)
     records = [[mode, first, count, lower if mode == 3 else 0, upper if mode == 3 else 0, 3 if mode == 3 else 0]
                for mode, first, count in record['specs']]
-    kind = 2 if options.get('add') else 1 if options.get('narrow') else 0
+    kind = (3 if options.get('prologue') else 2) if options.get('add') else 1 if options.get('narrow') else 0
     mask = (1 if options.get('tanh') else 0) | (2 if options.get('sigmoid') else 0) | (4 if options.get('clamp') else 0)
     p = np.zeros(2304, np.uint32)
     data = (ctypes.c_uint32 * (6 * len(records)))(*(v for r in records for v in r))
@@ -88,7 +88,7 @@ def packet(record):
     for half in range(2):
         count = channels if narrow else max(0, min(64, channels - 64 * half))
         q[half * 1024 + 768:half * 1024 + 776] = [WP, IMAGE, TOTAL, u32(1.0), 0 if narrow and half else count, 0, 0, 0]
-    encode_exports(packets, q, shape, mask, records)
+    encode_exports(packets, q, shape[:3] + [1] + shape[4:] if options.get('prologue') else shape, mask, records)
     assert np.array_equal(p, q), 'production packet differs from the fixture encoder'
     return p.view(np.uint8)
 
@@ -100,6 +100,15 @@ for case in sorted({r['case'] for r in cases}):
     xs = {key: bf16(rng.uniform(-1, 1, n)) for key, n in raw['extents'].items() if key.startswith('x')}
     objects = export['extents']['b0'] // 1024
     w = weights(objects)
+    if export['options'].get('prologue'):
+        # Prologue objects (write_prologue_object): bf16 scales at 0 and fp32
+        # shifts at 1024, 8 copies per 8-channel block, the grid header at 3072.
+        for o in range(objects - 1):
+            obj = np.zeros(9216, np.uint8)
+            obj[:1024] = bf16(np.repeat(rng.uniform(0.5, 1.5, 64), 8).reshape(8, 8, 8).transpose(0, 2, 1).reshape(-1)).view(np.uint8)
+            obj[1024:3072] = np.repeat(rng.uniform(-0.25, 0.25, 64), 8).reshape(8, 8, 8).transpose(0, 2, 1).reshape(-1).astype(np.float32).view(np.uint8)
+            obj[3072:3104] = np.array([WP, IMAGE, TOTAL, int(bf16([1.0])[0]) << 16, 1, 0, 0, 0], np.int32).view(np.uint8)
+            w[o * 9216:(o + 1) * 9216] = obj
     w[(objects - 1) * 9216:] = packet(export)  # the raw stream reads only the objects before it
     inputs[case] = (xs, w)
 
