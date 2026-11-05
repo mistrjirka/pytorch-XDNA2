@@ -69,8 +69,11 @@ with tempfile.TemporaryDirectory() as root:
     assert [b["stage"] for b in reused["boundaries"]] == [1, 2]
     full_bytes = full_path.read_bytes()
     full_path.unlink()
+    # The rejected window + dW union is inside the missing union: it proves
+    # that split without compiling the whole step.
     missing_union = C.coordinate_program_streams(again, root, SOURCE)
-    assert missing_union["status"] == "needs_build" and missing_union["programs"] == [canonical(full)]
+    assert missing_union["status"] == "ready" and missing_union["programs"] == reused["programs"]
+    assert not missing_union["builds"] and len(missing_union["boundaries"]) == 2
     full_path.write_bytes(full_bytes)
     blocked = C.coordinate_program_streams(streams, root, SOURCE, [True, False, True])
     assert blocked["status"] == "infeasible"

@@ -54,6 +54,16 @@ SETUP
     const pp::Candidate candidate{canonical, request.needs, pp::Unbuilt{}};
     assert(pp::covers(candidate, proposals.stages[request.seed]));
   }
+  // A rejected union rejects its unbuilt supersets: the whole union is not
+  // compiled after the window + dW union overflowed.
+  Facts overflow{{PAIR, pp::Rejected{pp::Resource::CoreData, 65664, 65536}}};
+  auto pruned = choose(proposals, overflow);
+  for (const auto& candidate : pruned.candidates)
+    if (candidate.identity == all) {
+      const auto& inferred = std::get<pp::Rejected>(candidate.outcome);
+      assert(inferred.resource == pp::Resource::CoreData && inferred.required == 65664);
+    }
+  for (auto i : std::get<pp::NeedsBuild>(pruned.result).programs) assert(pruned.candidates[i].identity != all);
   Facts facts;
   for (const auto& [canonical, request] : proposals.requests)
     facts[canonical] = pp::Rejected{pp::Resource::Code, 17000, 16384};
@@ -90,6 +100,7 @@ QUOTES
         source = source.replace("SETUP", catalogue_setup(catalogue()))
         source = source.replace("ALL", cpp_string(encode([window, DwRequest(), OptimizerRequest()])))
         source = source.replace("WINDOW", cpp_string(encode([window])))
+        source = source.replace("PAIR", cpp_string(encode([window, DwRequest()])))
         source = source.replace("UPDATE", cpp_string(encode([DwRequest(), OptimizerRequest()])))
         quotes = ["plain", 'quote"\\', "\b\f\n\r\t\x00\x1f\x7f", "ž😀"]
         source = source.replace("QUOTES", "\n".join(f'assert(program_stream::quote_json({cpp_string(value)}) == {cpp_string(json.dumps(value))});'

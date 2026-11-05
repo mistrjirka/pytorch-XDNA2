@@ -471,7 +471,8 @@ itself require a different program. Cuts are allowed only at supplied barriers.
 
 An unbuilt candidate can trigger a build request, never execution. A limited
 candidate pool cannot justify a cut: the chooser requests the missing union.
-Every ready boundary includes that exact union's verified resource overflow.
+Every ready boundary includes a verified resource overflow of that union or of
+a union inside it.
 Equal-switch ties prefer verified images. `run_program_partition.py` exercises
 the native boundary through schema-checked catalogue requests. The standalone
 C++ test also compares the chooser with exhaustive small schedules.
@@ -483,10 +484,23 @@ conflict reports without loading another NPU context.
 
 `partition_program_requests()` forms canonical unions of distinct stage requests,
 not shapes or layers. It removes proposals whose stage coverage is already
-provided by a better candidate, then calls the native chooser. Unknown candidates
-produce only the compiler requests needed by the best proposal. Exact conflicts
+provided by a better candidate, then calls the native chooser. Exact conflicts
 remain available as boundary evidence. Equal-cost verified programs avoid
 unnecessary compilation. Request generation has no forward/backward/dW cases.
+
+The unions number 2^fragments, so `program_coordination::choose` bounds what it
+compiles. An earlier top-down search compiled the largest unbuilt unions first
+and needed 147 images for lab04's output head. Now:
+- The whole union builds first. One build suffices when everything fits.
+- Code, core data and memory-tile data grow with capabilities. An unbuilt
+  superset of a rejected union is rejected with the subset's evidence, which
+  also serves as its split proof.
+- Built images that reach two switches (the minimum without one image) end the
+  search.
+- Otherwise greedy maximal runs over forced blocks (stages joined by a
+  forbidden cut) start at every block. Each chain's first unknown union is
+  compiled, all chains in parallel. A rejected block makes the plan infeasible.
+- The switch DP then runs over built images only.
 
 The training executor now carries typed stream descriptors: family, key,
 unchanged build arguments and fixed-size window selector values. The compiler
@@ -562,8 +576,8 @@ the complete decoder and image-publication checks.
 Known compatible images can contain extra engines. A later submission can
 reuse one at equal switch cost without rebuilding a smaller image. A larger
 rejected image does not prove that a smaller composition fails. Each ready
-boundary still needs its exact union's verified conflict. A missing union
-becomes another build proposal, not an invented cut. Build work carries a real
+boundary still needs a verified conflict of its exact union or of a union
+inside it. A missing union becomes another build proposal, not an invented cut. Build work carries a real
 emitted stream's family and shape arguments plus the selected canonical request.
 New registered image families do not need native coordinator cases.
 
