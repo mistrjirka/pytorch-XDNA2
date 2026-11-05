@@ -144,7 +144,8 @@ for record in cases:
         state = kernel(3, instr, len(patched), marker, marker, marker, marker, marker).wait(10000)
         if state != pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
             raise RuntimeError(f"{record['key']}: device state {state}")
-        outputs = {key: get(bo, (record['extents'][key] + 2048) * 2) for key, bo in buffers.items() if key.startswith('c')}
+        # C tiles, and S (a statistics stream's per-core channel sums).
+        outputs = {key: get(bo, (record['extents'][key] + 2048) * 2) for key, bo in buffers.items() if key[0] in 'cs'}
         for key, source in xs.items():
             assert np.array_equal(get(buffers[key], source.nbytes), source), 'input mutated'
         assert np.array_equal(get(buffers['b0'], record['extents']['b0'] * 9, np.uint8), w[:record['extents']['b0'] * 9]), \
@@ -160,7 +161,7 @@ for record in cases:
 
 for case, (xs, w) in inputs.items():
     arrays = {f'x_{k}': v for k, v in xs.items()}
-    for variant in ('raw', 'export'):
+    for variant in ('raw', 'export', 'stats'):
         for key, value in results.get(f'{case}_{variant}', {}).items():
             arrays[f'{variant}_{key}'] = value
     np.savez(out / f'{case}.npz', **arrays)

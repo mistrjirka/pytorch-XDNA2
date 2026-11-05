@@ -32,7 +32,7 @@ def window_kernel_specs():
     epi = common + ("-DEPILOGUE_ONLY", "-DWIN_R={WIN_R}", "-DGROUP_OUT={GROUP_OUT}",
                     "-DRTP_CORE={RTP_CORE}", "-DRTP_EPID={RTP_EPID}", "-DRTP_NPASS={RTP_NPASS}")
     stats = common + ("-DSTATS_ONLY", "-DGROUP_OUT={GROUP_OUT}", "-DRTP_CORE={RTP_CORE}",
-                      "-DRTP_NPASS={RTP_NPASS}")
+                      "-DRTP_NPASS={RTP_NPASS}", "-DRTP_MINNER={RTP_MINNER}", "-DRTP_PSTEP={RTP_PSTEP}")
     # This order preserves the current builder's external-function declaration
     # order. Max shares the tap walker, and stats shares the epilogue emitter.
     return (
@@ -47,8 +47,10 @@ def window_kernel_specs():
                    common + ("-DMATERIALIZE_ONLY", "-DWIN_R={WIN_R}")),
         KernelSpec("combine_half", ("a", "c", "i32", "i32", "i32", "i32", "i32"),
                    common + ("-DCOMBINE_ONLY", "-DWIN_R={WIN_R}")),
-        KernelSpec("stats_group", ("c", "rtp", "est", "geo"), stats, "stats"),
-        KernelSpec("stats_begin", ("b", "geo"), stats + ("-DSTATS_BEGIN",), "stats"),
+        # reduce (sum statistics) adds the sum stream's tile origins.
+        KernelSpec("stats_group", ("c", "rtp", "est", "geo"), stats, ("stats", "reduce"),
+                   enabled_flags=(("reduce", "-DSUM_STATS"),)),
+        KernelSpec("stats_begin", ("b", "geo"), stats + ("-DSTATS_BEGIN",), ("stats", "reduce")),
         KernelSpec("coef_chunk", ("a", "b", "c", "rtp"),
                    common + ("-DCOEF_ONLY", "-DWIN_R={WIN_R}", "-DRTP_CORE={RTP_CORE}", "-Os"), "coef"),
         KernelSpec("prologue_window", ("a", "b", "rtp", "state"), pro,

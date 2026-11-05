@@ -18,9 +18,11 @@ namespace program_stream {
 // tag-7 export packets may request: each requires its compiled fragment, like
 // prologue does.
 // combine: a sum's per-source operations (conv3x3w combine), the combine engine.
-inline constexpr std::array<const char*, 20> kWindowFields = {
+// reduce: a sum's statistics (its own fragment, so images without a mean keep
+// their code). The stream option stays stats; stats selects only a conv's.
+inline constexpr std::array<const char*, 21> kWindowFields = {
     "merge", "split", "fold", "unfold", "coef", "phase", "pool", "add", "mat", "maxp", "prologue", "stats", "epilogue",
-    "tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward", "combine"};
+    "tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward", "combine", "reduce"};
 using WindowSelectors = std::array<int64_t, kWindowFields.size()>;
 using WindowFeatures = std::bitset<kWindowFields.size()>;
 inline WindowFeatures window_features(const WindowSelectors& selectors) {
@@ -49,7 +51,7 @@ using StreamList = std::vector<Stream>;
 inline bool needs_selected_program(const StreamList& streams) {
   for (const auto& stream : streams) {
     if (!stream.selectors) continue;
-    for (const char* field : {"tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward"})
+    for (const char* field : {"tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward", "reduce"})
       if ((*stream.selectors)[selector_index(field)]) return true;
   }
   return false;

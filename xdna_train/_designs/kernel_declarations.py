@@ -7,7 +7,7 @@ class KernelSpec:
     symbol: str
     arguments: tuple[str, ...]
     flags: tuple[str, ...]
-    body: str | None = None
+    body: str | tuple[str, ...] | None = None  # the fragments (any of them) that keep it
     enabled_flags: tuple[tuple[str, str], ...] = ()
 
 
@@ -27,7 +27,8 @@ def declare_kernels(source, types, defines, specs, *, kept=(), extra_flags=None)
     for spec in unique_kernel_specs(specs):
         flags = [flag.format_map(defines) for flag in spec.flags]
         flags.extend((extra_flags or {}).get(spec.symbol, ()))
-        if spec.body is not None and spec.body not in kept:
+        bodies = (spec.body,) if isinstance(spec.body, str) else spec.body
+        if bodies is not None and not set(bodies) & set(kept):
             flags.append("-DSTUB_BODY")
         flags.extend(flag for fragment, flag in spec.enabled_flags if fragment in kept)
         kernels[spec.symbol] = ExternalFunction(

@@ -754,6 +754,11 @@ void zero_kernel_bf16(bfloat16 *__restrict c) {
 // C row r of the core's 64 output rows is padded pixel r + wp + 1.
 // Narrow stream (rtp[RTP_NPASS] == 2): the halves are two consecutive groups
 // of channels 0-63 (own valid maps, sums into channels 0-63).
+// Sum stream (rtp[RTP_MINNER] == 2, one 64-channel plane with its prologue,
+// compiled with -DSUM_STATS by the reduce fragment):
+// the halves are the tile's two adjacent 64-pixel halves of channels 0-63.
+// Tile t of the core starts at padded pixel row0 + t * rtp[RTP_PSTEP] +
+// rtp[RTP_CORE] (both doubled already, as the prologue reads them) + wp + 1.
 extern "C" {
 #ifdef STATS_BEGIN
 void stats_begin(const bfp16ebs8 *__restrict pS, int32_t *__restrict geo) {
@@ -779,12 +784,26 @@ void stats_group(const bfloat16 *__restrict pC, const int32_t *__restrict rtp,
 #endif
   const int32_t wp = geo[0], ip = geo[1], m_total = geo[2], hp = ip / wp;
   const bool narrow = rtp[RTP_NPASS] == 2;
+#ifdef SUM_STATS
+  // The reduce fragment (sum statistics): h = 1 for a sum stream
+  // (rtp[RTP_MINNER] is 2 there, 1 elsewhere), one expression for both
+  // origins. A conv's rtp[RTP_PSTEP] is GROUP_OUT.
+  const int32_t h = rtp[RTP_MINNER] - 1;
+#else
+  // Conv streams only: images without a mean keep their code (a whole-step
+  // image had 48 bytes of program memory left).
+  constexpr int32_t h = 0;
+#endif
   uint32_t valid[2] = {0, 0};
   float *__restrict sums = reinterpret_cast<float *>(est + 4);
   const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
   for (int hf = 0; hf < 2; ++hf) {
-    if (hf == 0 || narrow) {  // a new group: est[0] counts the groups done
+    if (hf == 0 || narrow || h) {  // a new group: est[0] counts the groups (sum: halves) done
+#ifdef SUM_STATS
+      int32_t q = geo[3] + (est[0] >> h) * rtp[RTP_PSTEP] + (est[0] & h) * 64 + rtp[RTP_CORE] + wp + 1;
+#else
       int32_t q = geo[3] + est[0] * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
+#endif
       const int32_t t = q % ip;
       int32_t y = t / wp, x = t - y * wp;
       valid[0] = valid[1] = 0;
@@ -797,7 +816,7 @@ void stats_group(const bfloat16 *__restrict pC, const int32_t *__restrict rtp,
       }
       est[0] += 1;
     }
-    const int32_t ph = narrow ? 0 : hf;
+    const int32_t ph = narrow || h ? 0 : hf;
     for (int j = 0; j < 8; ++j) {
       aie::accum<accfloat, 64> s1 = aie::zeros<accfloat, 64>(), s2 = aie::zeros<accfloat, 64>();
       for (int zb = 0; zb < DIM_M / 8; ++zb) {

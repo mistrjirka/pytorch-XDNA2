@@ -56,6 +56,15 @@ class EngineCatalogueTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             selection.require("sum", ("stats",))
 
+    def test_sum_statistics_are_their_own_fragment(self):
+        # A mean's sum statistics (reduce) must not grow images that only
+        # hold conv statistics beside sums.
+        selection = select_window_program("conv+sum", "prologue+stats+reduce")
+        selection.require("sum", ("reduce",))
+        selection.require("conv", ("stats",))
+        with self.assertRaises(ValueError):
+            selection.require("conv", ("reduce",))
+
     def test_engine_body_is_selected_without_a_matmul_dependency(self):
         selection = select_window_program("coef", "none")
         self.assertEqual(selection.kernels, {"coef_chunk"})
@@ -63,7 +72,7 @@ class EngineCatalogueTest(unittest.TestCase):
         self.assertEqual(select_window_program("copy", "none").kernels, set())
 
     def test_incompatible_attachment_is_rejected(self):
-        for engines, fragments in (("sum", "stats"), ("copy", "prologue"), ("max", "epilogue")):
+        for engines, fragments in (("sum", "stats"), ("copy", "prologue"), ("max", "epilogue"), ("conv", "reduce")):
             with self.subTest(engines=engines), self.assertRaises(ValueError):
                 select_window_program(engines, fragments)
 

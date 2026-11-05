@@ -1353,6 +1353,7 @@ struct Exec : ExecBase {
   std::vector<CoefTarget> coef = per_stage<CoefTarget>();
   std::vector<std::optional<CoefficientWindow>> coefficient_plans = per_stage<std::optional<CoefficientWindow>>();
   std::vector<bool> stats = per_stage<bool>(false);
+  std::vector<float> mean_value = per_stage<float>(0.f);  // a mean stage's result (publish_mean_statistics)
   // Unary stages a conv stage's stream exports (declare_unary_relations), in C
   // region order from 1: region 0 keeps the conv's own rows (a Copy export).
   std::vector<std::vector<size_t>> exports = per_stage<std::vector<size_t>>();
@@ -1897,6 +1898,7 @@ struct Exec : ExecBase {
   window_stream::Normal describe_sum_recipe(size_t k) {
     window_stream::Sum recipe{g.gs, g.wp, Grid::bw(cin[k]), S[k].combine};
     recipe.exports = export_recipes[k];
+    recipe.statistics = stats[k];
     return recipe;
   }
   void declare_normal_recipes() {
@@ -2292,7 +2294,7 @@ struct Exec : ExecBase {
     auto* shift = reinterpret_cast<float*>(o + 1024);
     for (size_t i = 0; i < 512; ++i) {
       if (scale[i] & 0x7fff) scale[i] ^= 0x8000;
-      shift[i] = -shift[i] + 0.f;  // + 0: a zero shift stays +0
+      shift[i] = -shift[i];  // an identity's 0 becomes -0: x + (-0) is x for every x, -0 too
     }
   }
   // An identity prologue object set to x * scale + shift on chunk `chunk`'s
@@ -2315,7 +2317,8 @@ struct Exec : ExecBase {
     // exports' packet (one 64-channel plane: declare_unary_relations).
     const int64_t cb = Grid::bw(cin[k]) / 64;
     for (int64_t ob = 0; ob < Grid::blocks(cin[k]); ++ob) {
-      auto bb = acquire_packed(static_cast<size_t>(2 * cb + (exports[k].empty() ? 0 : 1)) * kObj);
+      // Statistics (a mean): the geometry object last (conv3x3w B_stat_tap).
+      auto bb = acquire_packed(static_cast<size_t>(2 * cb + (exports[k].empty() ? 0 : 1) + (stats[k] ? 1 : 0)) * kObj);
       auto* b = static_cast<uint8_t*>(bb->ptr);
       for (int64_t ch = 0; ch < cb; ++ch) {
         // Each source's own channels: its prologue zeroes channels past them,
@@ -2326,6 +2329,7 @@ struct Exec : ExecBase {
         if (!S[k].scalar.empty()) scalar_prologue(b + static_cast<size_t>(ch * 2) * kObj, *scalar_affine(k), ob * cb + ch);
       }
       if (!exports[k].empty()) write_export_packet(k, b + static_cast<size_t>(2 * cb) * kObj);
+      if (stats[k]) object(b + static_cast<size_t>(2 * cb) * kObj, Src{}, 0, cin[k]);
       bbuf[k].push_back(bb);
       sync(bb);
     }
@@ -2404,6 +2408,30 @@ struct Exec : ExecBase {
     finish_node(node(k), std::move(res));
   }
 
+  // mean of a sum stage's whole output: that stream's per-channel sums.
+  bool declare_mean_relations(size_t k) {
+    const int p = S[k].src;
+    if (p < 0 || size_t(p) >= k || std::string(S[size_t(p)].handler->kind) != "add")
+      return skip("a mean without its sum");
+    if (Grid::bw(cout[size_t(p)]) != 64) return skip("a mean of a sum wider than 64 channels");
+    stats[size_t(p)] = true;
+    return true;
+  }
+  void publish_mean_statistics(size_t k, size_t source, XdnaChannelStats& st) {
+    if (S[source].handler->publish_statistics != &Exec::publish_mean_statistics || size_t(S[source].src) != k) return;
+    // torch accumulates a bf16 mean in float and rounds once; the NPU sums
+    // per core and lane group in fp32 (another order: about 1 bf16 ulp).
+    double total = 0;
+    for (int64_t c = 0; c < cout_r[k]; ++c) total += st.sum[size_t(c)];
+    mean_value[source] = float(total / (st.count * double(cout_r[k])));
+  }
+  void results_mean(size_t k) {
+    std::vector<at::Tensor> res;
+    res.push_back(host_result(node(k).out_meta[0], &mean_value[k]));
+    finish_node(node(k), std::move(res));
+  }
+  bool prepare_mean_inputs(size_t) { return true; }
+
   void publish_coefficient_statistics(size_t k, size_t source, XdnaChannelStats& st) {
     if (size_t(S[source].src) != k || saved[source].empty()) return;
     // Mean/invstd for chunk c occupy 1024 + 512*c in its saved object.
@@ -2444,7 +2472,7 @@ struct Exec : ExecBase {
     }
     if (!node(k).out_meta.empty() && node(k).out_meta[0].alias_arg > 0) {
       // An out= overload (mul.out): the rows publish into that allocation.
-      TORCH_CHECK(!st, "XDNA chain: statistics of an out= result");
+      // Its statistics (a mean's) were published above.
       publish_out_rows(node(k), std::move(r));
       return;
     }
@@ -2723,8 +2751,13 @@ struct Exec : ExecBase {
   std::optional<std::pair<std::vector<uint16_t>, std::vector<float>>> scalar_affine(size_t k) {
     const auto& n = node(k);
     const std::string& op = S[k].scalar;
-    const auto& value = n.inputs[op == "rsub" ? 0 : 1];
     const int64_t channels = add_operand(k).size(1);
+    if (op == "square" || op == "copy" || op == "neg") {
+      // No constant operand: x (times x for a square), or -x, both exact.
+      return std::make_pair(std::vector<uint16_t>(size_t(channels), c10::BFloat16(op == "neg" ? -1.f : 1.f).x),
+                            std::vector<float>(size_t(channels), -0.f));
+    }
+    const auto& value = n.inputs[op == "rsub" ? 0 : 1];
     std::vector<double> c(static_cast<size_t>(channels), 0.0);
     if (value.isScalar()) {
       std::fill(c.begin(), c.end(), value.toScalar().toDouble());
@@ -2736,7 +2769,9 @@ struct Exec : ExecBase {
       for (int64_t j = 0; j < channels; ++j) c[size_t(j)] = host[host.numel() == 1 ? 0 : j].item<double>();
     }
     std::vector<uint16_t> scale(static_cast<size_t>(channels), 0);
-    std::vector<float> shift(static_cast<size_t>(channels), 0.f);
+    // -0 is the exact additive identity: x * c + 0 would turn torch's -0
+    // (-x of +0, x * 0 of a negative x) into +0.
+    std::vector<float> shift(static_cast<size_t>(channels), -0.f);
     for (size_t j = 0; j < c.size(); ++j) {
       // torch computes in float: the constant as float, then one rounding.
       double factor = 1.0;
@@ -2783,6 +2818,9 @@ struct Exec : ExecBase {
       s.at = {host.rows(one, g)};
       s.rs = Grid::pad(one.size(1));
       src[k][1] = std::move(s);
+      // A square multiplies x by itself: its prologue on source 0 is an
+      // identity, so source 1 reads the same rows.
+      if (S[k].scalar == "square") src[k][1] = src[k][0];
       return true;
     }
     if (!prepare_inputs(k)) return false;
@@ -3120,6 +3158,7 @@ struct Exec : ExecBase {
       t[1] = {{bbuf[k][ob]->bo, 0}};
       t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
       for (size_t u : exports[k]) t[2].push_back(g.block(out[u], cout[k], 0, true));  // C region j: export j
+      if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
     }
   }
 
@@ -3289,6 +3328,13 @@ const std::map<std::string, Handler>& handlers() {
                       &Exec::prepare_unary_inputs, &Exec::no_stage_work, 0, std::nullopt,
                       nullptr, nullptr, &Exec::declare_unary_relations, nullptr, nullptr, nullptr, nullptr, nullptr,
                       &Exec::no_stage_work}},
+    // Its sum's stream does the work (statistics), so it declares no kernel.
+    {"window.mean", {"mean", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
+                     &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_mean,
+                     &Exec::no_stage_work, &Exec::no_stage_work,
+                     &Exec::prepare_mean_inputs, &Exec::no_stage_work, 0, std::nullopt,
+                     nullptr, nullptr, &Exec::declare_mean_relations, nullptr, &Exec::publish_mean_statistics,
+                     nullptr, nullptr, nullptr, &Exec::no_stage_work}},
     {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,

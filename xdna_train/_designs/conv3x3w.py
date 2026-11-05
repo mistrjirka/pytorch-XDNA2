@@ -670,7 +670,9 @@ def stream_schedule(*,
     if selection is not None:
         stage_engine, attachments = window_stream_requirements({
             "merge": merge, "split": split, "fold": fold, "unfold": unfold, "coef": coef, "phase": phase,
-            "pool": pool, "add": add, "mat": mat, "maxp": maxp, "prologue": prologue, "stats": stats,
+            # A sum's statistics are the reduce fragment.
+            "pool": pool, "add": add, "mat": mat, "maxp": maxp, "prologue": prologue, "stats": stats and not add,
+            "reduce": stats if add else 0,
             "combine": combine, "epilogue": epilogue, "tanh": tanh, "sigmoid": sigmoid, "clamp": clamp,
             "tanh_backward": tanh_backward, "sigmoid_backward": sigmoid_backward, "clamp_backward": clamp_backward})
         selection.require(stage_engine, attachments)
@@ -678,7 +680,7 @@ def stream_schedule(*,
     assert not (phase and "phase" in drops), f"program {program} leaves out the phase fragment"
     assert not (maxp and "max" in drops), f"program {program} leaves out the max fragment"
     assert not (pool and "pool" in drops), f"program {program} leaves out the pool fragment"
-    assert not (epilogue and "epilogue" in drops or stats and "stats" in drops or coef and "coef" in drops), \
+    assert not (epilogue and "epilogue" in drops or stats and not add and "stats" in drops or coef and "coef" in drops), \
         f"program {program} leaves out a fragment this stream needs"
     # Stats mode (BatchNorm forward statistics in the producer): after each
     # group the core sums z and z*z per channel over its valid output pixels
@@ -689,7 +691,11 @@ def stream_schedule(*,
     # Narrow (halves are two groups of the same 64 channels): both halves sum
     # into channels 0-63, each with its own group's valid pixels.
     # TODO: the epilogue/stats combination; revisit when a dX chain needs stats.
-    assert not stats or not (epilogue or mat)
+    assert not stats or not (epilogue or (mat and not add))  # a sum sets mat: its tiles are sums
+    # Statistics of a sum (a loss reduction): one 64-channel plane through its
+    # prologue (the kernel's tile origins are the prologue's), not wide.
+    assert not (stats and add) or (prologue and chunks == 1 and wp <= MAX_WIDTH + 2 and selection is not None), \
+        "sum statistics need one prologue plane of a narrow grid and a selected program (reduce)"
     # Coefficient mode (coef = n chunks, 1 or 2: one 128-channel stats block;
     # BatchNorm between a --stats producer and a --prologue consumer, all on
     # the NPU).  X = the producer's S (+ one core region of slack), B = one
@@ -768,10 +774,11 @@ def stream_schedule(*,
     b_elems = (max(n_b, k) + (k if stats else 0)) * N // 8   # + the stats geometry object
     if phase or pool:  # chunk c's prologue object at c objects
         b_elems = chunks * k * N // 8
-    if add and prologue:  # plane c's objects (one per source) at c * add objects
-        b_elems = chunks * n_b * N // 8
+    if add and prologue:  # plane c's objects (one per source) at c * add objects, then the geometry object
+        b_elems = (chunks * n_b + (k if stats else 0)) * N // 8
     B_ty = np.ndarray[(b_elems,), np.dtype[v8bfp16ebs8]]
-    B_stat_tap = TensorAccessPattern((b_elems,), max(n_b, k) * N // 8, [1, 1, 1, k * N // 8], [0, 0, 0, 1]) if stats else None
+    B_stat_tap = TensorAccessPattern((b_elems,), (chunks * n_b if add and prologue else max(n_b, k)) * N // 8,
+                                     [1, 1, 1, k * N // 8], [0, 0, 0, 1]) if stats else None
     c_rs = out_rs or N
     c_elems = groups * GROUP_OUT_ROWS * (out_rs or out_w)
     if add:  # rows of the sources' width, 4096 per group
@@ -1295,7 +1302,7 @@ def conv3x3w(
         {"DIM_M": M_CORE, "DIM_K": k, "DIM_N": NH, "include": aie_kernels, "WIN_R": WIN_ROWS,
          "GROUP_OUT": GROUP_OUT_ROWS, "RTP_CORE": RTP_CORE, "RTP_PSTEP": RTP_PSTEP, "RTP_PWIN": RTP_PWIN,
          "RTP_SEG": RTP_SEG, "RTP_EPID": RTP_EPID, "RTP_NPASS": RTP_NPASS, "RTP_PU": RTP_PU,
-         "RTP_PNW": RTP_PNW, "RTP_PIT": RTP_PIT, "RTP_QCH": RTP_QCH},
+         "RTP_PNW": RTP_PNW, "RTP_PIT": RTP_PIT, "RTP_QCH": RTP_QCH, "RTP_MINNER": RTP_MINNER},
         kept, selection)
 
     data_path = create_window_data_path(

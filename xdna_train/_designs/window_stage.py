@@ -210,7 +210,7 @@ class WindowStage:
 
 def declare_window_stage(kept, selection, *, sum_elements=SUMS[0]):
     require_integer(sum_elements, "window sum elements", minimum=4)
-    if sum_elements < SUMS[0] and (selection is None or {"stats", "epilogue"} & set(selection.fragments)):
+    if sum_elements < SUMS[0] and (selection is None or {"stats", "reduce", "epilogue"} & set(selection.fragments)):
         raise ValueError("window reductions need the complete sum block")
     types = {"a": np.ndarray[(WIN, K), np.dtype[bfloat16]], "b": np.ndarray[(K, cw.N // 8), np.dtype[v8bfp16ebs8]],
              "c": np.ndarray[(cw.M_CORE, cw.N), np.dtype[bfloat16]],
@@ -223,7 +223,8 @@ def declare_window_stage(kept, selection, *, sum_elements=SUMS[0]):
         {"DIM_M": cw.M_CORE, "DIM_K": K, "DIM_N": cw.NH, "include": cw.default_aie_kernels(), "WIN_R": WIN,
          "GROUP_OUT": cw.GROUP_OUT_ROWS, "RTP_CORE": cw.RTP_CORE, "RTP_PSTEP": cw.RTP_PSTEP,
          "RTP_PWIN": cw.RTP_PWIN, "RTP_SEG": cw.RTP_SEG, "RTP_EPID": cw.RTP_EPID, "RTP_NPASS": cw.RTP_NPASS,
-         "RTP_PU": cw.RTP_PU, "RTP_PNW": cw.RTP_PNW, "RTP_PIT": cw.RTP_PIT, "RTP_QCH": cw.RTP_QCH},
+         "RTP_PU": cw.RTP_PU, "RTP_PNW": cw.RTP_PNW, "RTP_PIT": cw.RTP_PIT, "RTP_QCH": cw.RTP_QCH,
+         "RTP_MINNER": cw.RTP_MINNER},
         kept, selection)
     mask = 0 if selection is None else selection.output_mask
     if mask:

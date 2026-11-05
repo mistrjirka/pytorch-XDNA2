@@ -26,6 +26,9 @@ struct Descriptor {
   bool mat = false;
   int64_t out_rs = 0, add = 0;                    // _o, _a
   bool stats = false;                             // _b
+  // A sum's statistics (the reduce fragment): the same stream option (_b,
+  // --stats 1) as a conv's, its own selector.
+  bool reduce = false;
   int64_t coef = 0, coef_slot = 10;               // _k[b]N[sS]
   bool coef_bwd = false;
   int64_t epi_dot = 0, phase = 0, merge = 0, pool = 0, split = 0, kernel = 0;  // _d _x _y _v _u _f
@@ -46,7 +49,7 @@ struct Descriptor {
 
   program_stream::WindowSelectors selectors() const {
     return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue, tanh, sigmoid, clamp,
-            tanh_backward, sigmoid_backward, clamp_backward, combine};
+            tanh_backward, sigmoid_backward, clamp_backward, combine, reduce};
   }
   void apply_selectors(const program_stream::WindowSelectors& selectors) {
     merge = selectors[program_stream::selector_index("merge")];
@@ -61,6 +64,7 @@ struct Descriptor {
     max = selectors[program_stream::selector_index("maxp")];
     prologue = selectors[program_stream::selector_index("prologue")];
     stats = selectors[program_stream::selector_index("stats")];
+    reduce = selectors[program_stream::selector_index("reduce")];
     epilogue = selectors[program_stream::selector_index("epilogue")];
     tanh = selectors[program_stream::selector_index("tanh")];
     sigmoid = selectors[program_stream::selector_index("sigmoid")];
@@ -83,7 +87,7 @@ struct Descriptor {
     if (mat) k += "_m";
     if (out_rs) k += "_o" + n(out_rs);
     if (add) k += "_a" + n(add);
-    if (stats) k += "_b";
+    if (stats || reduce) k += "_b";
     if (coef) k += "_k" + std::string(coef_bwd ? "b" : "") + n(coef) + (coef_slot != 10 ? "s" + n(coef_slot) : "");
     if (epi_dot) k += "_d" + n(epi_dot);
     if (phase) k += "_x" + n(phase);
@@ -113,7 +117,7 @@ struct Descriptor {
     if (mat) a += " --mat 1";
     if (out_rs) a += " --out-rs " + n(out_rs);
     if (add) a += " --add " + n(add);
-    if (stats) a += " --stats 1";
+    if (stats || reduce) a += " --stats 1";
     if (coef) a += " --coef " + n(coef) + (coef_bwd ? " --coef-bwd 1" : "") + (coef_slot != 10 ? " --coef-slot " + n(coef_slot) : "");
     if (epi_dot) a += " --epi-dot " + n(epi_dot);
     if (phase) a += " --phase " + n(phase);
@@ -336,6 +340,7 @@ struct Convolution {
 struct Sum {
   int64_t groups, wp, channels, combine;
   Exports exports{};  // forward unary exports of its one 64-channel plane
+  bool statistics = false;  // per-channel sums of its one plane (a mean)
   Sum(int64_t groups, int64_t wp, int64_t channels, int64_t combine = 0)
       : groups(groups), wp(wp), channels(channels), combine(combine) {
     if (groups <= 0 || wp <= 0 || channels <= 0 || channels % 64)
@@ -368,6 +373,7 @@ inline program_stream::WindowSelectors sum_selectors() {
 inline program_stream::WindowSelectors selectors(const Sum& recipe) {
   auto fields = sum_selectors();
   fields[program_stream::selector_index("combine")] = recipe.combine;
+  fields[program_stream::selector_index("reduce")] = recipe.statistics;
   recipe.exports.select(fields);
   return fields;
 }
@@ -391,7 +397,8 @@ inline Descriptor describe(const Sum& recipe, const InputLayouts& inputs) {
   stream.srcs = {{stream.chunks, inputs[0].row_stride}, {stream.chunks, inputs[1].row_stride}};
   stream.apply_selectors(selectors(recipe));
   if (recipe.exports.backward()) throw std::runtime_error("forward sum exports have no saved window");
-  if (recipe.exports.count && stream.chunks != 1) throw std::runtime_error("sum exports need one 64-channel plane");
+  if ((recipe.exports.count || recipe.statistics) && stream.chunks != 1)
+    throw std::runtime_error("sum exports and statistics need one 64-channel plane");
   recipe.exports.apply(stream, 0);
   return stream;
 }

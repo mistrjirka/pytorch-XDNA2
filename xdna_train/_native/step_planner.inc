@@ -161,7 +161,7 @@ unsigned fragment_bit(const std::string& name) {
   TORCH_CHECK(false, "XDNA planner catalogue: unknown fragment ", name);
 }
 // Checks and gradient sources the planner implements (the catalogue names them).
-const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation", "unary",
+const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation", "unary", "mean",
                                                  "activation_backward", "batch_norm_backward", "add",
                                                  "upsample_backward", "convolution_backward", "optimizer"};
 const std::unordered_set<std::string> kGradientSources = {"slice", "dx", "up", "skip", "dx2", "dxt", "dx2_pair",
@@ -188,9 +188,9 @@ using step_graph::contiguous;
 // after every dX of the step.
 // Unary: tanh / sigmoid / clamp as an export of the conv stage that makes its
 // input (src; c0: its first channel of that conv's output).
-enum class Kind { Conv, Bn, Act, Add, Pool, Unary, Epi, BnB, Sum, Dx, Up, Dw, Opt };
-constexpr const char* kKindNames[] = {"conv", "bn", "act", "add", "pool", "unary", "epi", "bnb", "sum", "dx", "up", "dw",
-                                      "opt"};
+enum class Kind { Conv, Bn, Act, Add, Pool, Unary, Mean, Epi, BnB, Sum, Dx, Up, Dw, Opt };
+constexpr const char* kKindNames[] = {"conv", "bn", "act", "add", "pool", "unary", "mean", "epi", "bnb", "sum", "dx", "up",
+                                      "dw", "opt"};
 // FromEpi: a second BatchNorm backward of an Epi stage's gradient (resnet's
 // downsample: bn2 and the shortcut's BatchNorm read the same g): an identity
 // conv of that g whose epilogue sums g and g z for this BatchNorm's input z.
@@ -332,7 +332,7 @@ struct Plan {
   std::vector<OptimizerStep> optimizer_steps;
   std::vector<dw_execution::Declaration> dw_declarations;
   std::vector<std::string> placement;  // per node
-  std::vector<int> dropped;            // nodes of submissions without an engine (plan_step reruns)
+  std::vector<int> dropped;            // openers of submissions without an engine (plan_step reruns)
 };
 
 // Deferred kernels per node, before any job or state exists. Run counts depend
@@ -1052,6 +1052,25 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         why = "BN: its conv has unary exports";  // exports and statistics are exclusive per stream
       }
       if (why.empty()) why = place_linked(st, *low, n);
+    } else if (check == "mean") {
+      st.kind = Kind::Mean;
+      const auto* x = T(n, 0);
+      if (n.args.size() < 2 || n.args[1].kind != Value::None) {
+        why = "mean: a dtype argument";
+      } else if (!x || x->dtype != "BFloat16" || x->sizes.size() != 4 || x->sizes[1] > 64) {
+        why = "mean: input not a bf16 grid of at most 64 channels";
+      } else if (why = linked(st, *low, n); why.empty()) {
+        const int src = st.src;
+        if (exports_of(src)) {
+          why = "mean: its sum has unary exports";  // exports and statistics are exclusive per stream
+        } else if (std::any_of(p.stages.begin(), p.stages.end(), [&](const Stage& s) {
+                     return s.kind == Kind::Mean && s.src == src;
+                   })) {
+          why = "mean: its sum has a mean";  // TODO: share the sums (revisit when a graph has two)
+        } else {
+          why = place_linked(st, *low, n);
+        }
+      }
     } else if (check == "unary") {
       st.kind = Kind::Unary;
       const auto* x = T(n, 0);
@@ -1081,7 +1100,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       } else if (conv->kind != Kind::Add && (cn.out.empty() || !cn.out[0] || !single_block(cn.out[0]->sizes[1]))) {
         why = "unary: conv wider than 128 channels";
       } else if (std::any_of(p.stages.begin(), p.stages.end(), [&](const Stage& s) {
-                   return s.kind == Kind::Bn && s.src == st.src;
+                   return (s.kind == Kind::Bn || s.kind == Kind::Mean) && s.src == st.src;
                  })) {
         why = "unary: its conv feeds a BatchNorm";
       } else if (exports_of(st.src) >= 3) {
@@ -1543,7 +1562,18 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         // A [1, C, 1, 1] constant is a 4-D grid too: it is the constant
         // whenever its shape differs from the tensor operand's.
         const auto other = [&](const Tensor* c, const Tensor* x) { return !grid_ok(c) || c->sizes != x->sizes; };
-        if (grid_ok(a) && constant(1, a) && other(b, a) && (product || difference || quotient || n.op == "aten::add.Tensor"))
+        // pow(x, 2) is x * x (torch squares in float: one rounding of the
+        // exact product), pow(x, 1) a copy and -x exact: the affine path
+        // with no constant operand ("square" reads x twice).
+        const bool power = n.op.rfind("aten::pow.Tensor_Scalar", 0) == 0, negation = n.op.rfind("aten::neg", 0) == 0;
+        if (power && grid_ok(a) && n.args.size() >= 2 && (num(n.args[1]) == 2.0 || num(n.args[1]) == 1.0))
+          st.scalar = num(n.args[1]) == 2.0 ? "square" : "copy";
+        else if (negation && grid_ok(a))
+          st.scalar = "neg";
+        else if (power || negation)
+          why = power ? "pow: input not a whole bf16 NPU grid or an exponent other than 1 and 2"
+                      : "neg: input not a whole bf16 NPU grid";
+        else if (grid_ok(a) && constant(1, a) && other(b, a) && (product || difference || quotient || n.op == "aten::add.Tensor"))
           st.scalar = product ? "mul" : difference ? "sub" : quotient ? "div" : "add";
         else if (difference && grid_ok(b) && constant(0, b) && other(a, b))
           st.scalar = "rsub";
@@ -1551,10 +1581,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           return one && many && one->sizes.size() == 4 && same_grid(*one, *many) && one->sizes[1] == 1 &&
                  many->sizes[1] > 1 && many->sizes[1] <= 8;
         };
-        if (!st.scalar.empty()) {
-          st.combine = int64_t(1) << 8;  // x's affine prologue times source 1 (ones)
+        if (!why.empty()) {
+        } else if (!st.scalar.empty()) {
+          st.combine = int64_t(1) << 8;  // x's affine prologue times source 1 (ones, or x for a square)
           // The constant is no stage: only the tensor operand links.
-          if (!product && !quotient && (n.args.size() < 3 || num(n.args[2]) != 1.0)) {
+          if (!product && !quotient && !power && !negation && (n.args.size() < 3 || num(n.args[2]) != 1.0)) {
             why = st.scalar + ": alpha";
           } else if (why = linked(st, *low, n); why.empty()) {
             const int tensor_stage = st.scalar == "rsub" ? st.src2 : st.src;
@@ -1711,7 +1742,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   // before the host sigmoid).
   for (size_t k = 0; k < p.subs.size(); ++k) {
     auto& sub = p.subs[k];
-    if (!cat.by_fragments(sub.executor)) continue;  // an image's own submission (the optimizer)
+    if (!cat.by_fragments(sub.executor) || sub.stages.empty()) continue;  // an image's own submission (the optimizer)
     bool engine = false, lone_ok = false;
     for (int s : sub.stages) {
       const auto& st = p.stages[size_t(s)];
@@ -1725,10 +1756,12 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       lone_ok = lone_ok || dx || cpu_per_op || unary;
     }
     if (engine && (sub.stages.size() >= 2 || lone_ok)) continue;
-    for (int s : sub.stages) {
-      p.stages[size_t(s)].dropped = true;
-      p.dropped.push_back(p.stages[size_t(s)].node);
-    }
+    // Only the stage that opened the submission is banned: the others joined
+    // it because it was the open one for their grid, and may join an earlier
+    // submission without it (forward loss ops the lazy graph records after
+    // the backward, behind a backward elementwise op on the same grid).
+    for (int s : sub.stages) p.stages[size_t(s)].dropped = true;
+    p.dropped.push_back(p.stages[size_t(sub.stages.front())].node);
     sub.stages.clear();
   }
   // Consecutive submissions share one program while the union of their
@@ -1805,7 +1838,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
 
 // Placements of later stages may rely on a stage that turns out alone in its
 // submission (its node then runs per op, later than the submission start
-// they assumed): plan again without those nodes until nothing is dropped.
+// they assumed): plan again without the openers of those submissions until
+// nothing is dropped. Each pass bans one node per dropped submission.
 Plan plan_step(const Graph& g) {
   auto dataflow = step_graph::trace(g);
   std::unordered_set<int> banned;

@@ -13,7 +13,7 @@ def window_engine(selection=None, *, program="base"):
     kept = program_keeps(program) if selection is None else selection.bodies
     # Statistics and the backward epilogue use the sum block. Plain selected
     # engines do not. Their separately keyed ABI need not reserve that 1 KiB.
-    sums = SUMS[0] if selection is None or {"stats", "epilogue"} & set(selection.fragments) else 4
+    sums = SUMS[0] if selection is None or {"stats", "reduce", "epilogue"} & set(selection.fragments) else 4
     outputs = selection is not None and selection.output_mask != 0
     core, memory, persistent = window_storage(sum_elements=sums, outputs=outputs)
 

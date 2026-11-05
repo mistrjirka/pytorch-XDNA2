@@ -89,8 +89,8 @@ def main():
     args = parser.parse_args()
     global ENGINES, PROGRAM
     if args.prologue_sums:
-        ENGINES, PROGRAM = "sum", "prologue+tanh+clamp"
-        REQUEST["engines"][0].update(engines=["sum"], fragments=["prologue", "tanh", "clamp"])
+        ENGINES, PROGRAM = "sum", "prologue+reduce+tanh+clamp"
+        REQUEST["engines"][0].update(engines=["sum"], fragments=["prologue", "reduce", "tanh", "clamp"])
     request = ProgramRequest.from_dict(REQUEST)
     records, directory = [], None
     for name, (options, shape, channels, specs) in CASES.items():
@@ -99,6 +99,9 @@ def main():
         variants = [("export", dict(options, exports=len(specs), tanh=1, clamp=1))]
         if name != "copy":
             variants.insert(0, ("raw", dict(options)))
+        if name == "sum_prologue":
+            # Statistics of the sum (a loss reduction): per-channel sums into S.
+            variants.append(("stats", dict(options, stats=1)))
         for variant, stream in variants:
             folder, key, _ = build_catalogue_stream(args.root, request, "conv3x3w", stream)
             assert directory in (None, folder), "every stream must share one image"

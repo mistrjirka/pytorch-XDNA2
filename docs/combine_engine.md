@@ -97,5 +97,49 @@ operation and a channel broadcast per source.
   --prologue-sums` proves the prologue sum's exports on hardware (their own
   image: the conv image with the prologue exceeds the code limit).
 
+## Mean (loss reduction)
+
+- `pow(x, 2)` (x times x), `pow(x, 1)` and `-x` (x's prologue, scale 1 or -1,
+  times ones) are `add` stages of the affine path.
+- The lazy graph records forward loss ops after the backward (only
+  `loss.item()` reads them). A backward elementwise op on the same grid may
+  open an engine-less forward submission first. `plan_step` bans only the
+  opener of a dropped submission, so the loss ops join the forward
+  submission in the next pass (`run_unary_planner.py`).
+
+- `aten::mean.` (no dtype) of a whole sum or combine stage output of at most
+  64 channels is a `mean` stage (planner_catalogue "mean", handler
+  `window.mean`). The producer's stream option `stats` selects the `reduce`
+  fragment (selector `reduce`, not `stats`): the stream sums each channel
+  (`stats_group`, sum mode `rtp[RTP_MINNER] == 2`: the tile's two 64-pixel
+  halves are separate pixel groups of channels 0..63, origins as the
+  prologue reads them). The B buffer ends with the geometry object (a
+  prologue identity object), S takes the per-core sums.
+- `publish_mean_statistics` adds the channel sums and divides by the count
+  in double, then rounds to bf16 once. torch adds in another order: the
+  result is within 1 bf16 ulp (`run_combine_hw.py` checks a bf16 MSE).
+- `reduce` is its own fragment so that images with sums and conv statistics
+  but no mean keep their code: a whole-step image (`conv+max+sum+coef+copy`,
+  `prologue+stats`) had 48 bytes of program memory left, and the transform's
+  statistics call cost 240. Without `reduce`, `stats_group` compiles to the
+  same code as before (`-DSUM_STATS` adds the sum origins) and the drain
+  stays before the transform.
+- Statistics and exports are exclusive per stream: a mean of a stage with
+  unary exports, or a unary of a stage with a mean, stays on the host.
+- Hardware proof of the stream: `build_window_exports_hw.py --prologue-sums`
+  adds a statistics variant of the prologue sum (C unchanged, sums exact).
+- TODO: wider sums (several planes: per-plane sums), and a mean finished on
+  the NPU when a consumer other than the host reads it (the loss scalar is
+  read by the host now).
+
+- Signed zeros: scale-only operations (`x * c`, `x / c`, `-x`, the
+  subtrahend's negation) use the shift -0, the exact additive identity, so
+  `x * 0` gives torch's -0 for a negative x. TODO: the prologue's
+  `x * scale + shift` still gives +0 for a +0 window value and a negative
+  scale (torch: -0; seen for `-w` of a conv output). Only the sign of a zero
+  differs, and `run_combine_hw.py` accepts exactly that case for `-w`.
+  Revisit with the next prologue kernel change (test the mac's operand
+  order): a kernel change rebuilds every cached image.
+
 TODO: the cost of the ones source (a second window read per tile), and a
 two-op affine as one stage, are speed work for step 8.

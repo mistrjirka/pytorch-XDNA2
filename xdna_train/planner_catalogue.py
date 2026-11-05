@@ -53,6 +53,11 @@ LOWERINGS = (
     # stage output) and needs a selected image (the export fragments).
     {"name": "unary", "ops": ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out"), "stages": ("unary",),
      "executor": "fwd", "needs": (), "check": "unary"},
+    # The mean of a whole sum / combine stage output (a loss reduction): that
+    # stage's stream sums each channel (the stats fragment), the scalar
+    # finishes from those sums. In the producer's submission.
+    {"name": "mean", "ops": ("aten::mean.",), "stages": ("mean",), "executor": "fwd", "needs": ("stats",),
+     "check": "mean", "link": {"arg": 0, "producers": ("add",), "local": True, "label": "mean"}},
     # The consumer's prologue applies it: its input is a stage's output.
     {"name": "activation", "ops": ("aten::leaky_relu.", "aten::relu.", "aten::leaky_relu_.", "aten::relu_."),
      "stages": ("act",), "executor": "fwd", "needs": (), "check": "activation",
@@ -104,7 +109,8 @@ LOWERINGS = (
     # difference negates its second operand's prologue; an operation with a
     # constant (x + c, x * c, x / c, c - x) is x's prologue times ones.
     {"name": "add", "ops": ("aten::add.Tensor", "aten::add_.Tensor", "aten::mul.Tensor", "aten::mul.out",
-                            "aten::sub.Tensor", "aten::sub.out", "aten::div.Tensor", "aten::div.out"),
+                            "aten::sub.Tensor", "aten::sub.out", "aten::div.Tensor", "aten::div.out",
+                            "aten::pow.Tensor_Scalar", "aten::pow.Tensor_Scalar_out", "aten::neg.", "aten::neg.out"),
      "stages": ("add", "sum"), "executor": "fwd",
      "needs": (), "check": "add",
      "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool", "unary"), "local": False, "label": "add",
@@ -122,7 +128,7 @@ LOWERINGS = (
      "executor": "weight_update", "needs": (), "check": "optimizer"},
 )
 
-STAGE_KINDS = ("conv", "bn", "act", "add", "pool", "unary", "epi", "bnb", "sum", "dx", "up", "dw", "opt")
+STAGE_KINDS = ("conv", "bn", "act", "add", "pool", "unary", "mean", "epi", "bnb", "sum", "dx", "up", "dw", "opt")
 
 # Data-path profiles. A program's static configuration (FIFOs, routes, DMA
 # channels) belongs to one profile; submissions of two profiles cannot share a
@@ -148,7 +154,8 @@ EXECUTORS = {
 # Both normal stage families use registered handlers. Prerequisite recipes
 # and family-specific state adapters still need the unified stage protocol.
 STAGE_HANDLERS = {"fwd": {"conv": "window.conv", "bn": "window.coef", "act": "window.affine",
-                          "add": "window.sum", "pool": "window.max", "unary": "window.unary"},
+                          "add": "window.sum", "pool": "window.max", "unary": "window.unary",
+                          "mean": "window.mean"},
                   "bwd": {"epi": "window.epilogue", "bnb": "window.backward_coef", "sum": "window.gradient_sum",
                           "dx": "window.dx", "up": "window.upsample"}}
 
@@ -161,6 +168,7 @@ STAGE_READS = {
     "add": ({"argument": 0, "link": 0}, {"argument": 1, "link": 1}),
     "pool": ({"argument": 0},),
     "unary": ({"argument": 0, "link": 0},),
+    "mean": ({"argument": 0, "link": 0},),
     "epi": (), "bnb": tuple({"argument": a} for a in (1, 2, 5, 6)),
     "sum": (), "dx": (), "up": (),
 }

@@ -118,6 +118,22 @@ scalars = {op: w for _, op, w in plan["placement"]
                      "aten::rsub.Scalar") and "#0 add" in w}
 check("operations with a constant join the forward submission", len(scalars) >= 3, str(
     [(op, w) for _, op, w in plan["placement"] if op.split(".")[0] in ("aten::add", "aten::div", "aten::sub", "aten::rsub")]))
+# pow 2 (x times x), pow 1 and neg (x's prologue times ones), and a mean of a
+# sum stage (its stream sums the channels): lab04's loss pieces.
+# One tanh and one sigmoid: a conv has at most three exports.
+def loss_pieces(o):
+    t, m = torch.tanh(o[:, :3]), torch.sigmoid(o[:, 3:4])
+    return (t ** 2).float().mean() + (-m).float().mean() + (t * t).mean().float()
+
+
+_, _, _, plan = placements([loss_pieces], kernel=1, plan_too=True)
+# The lazy graph records these after the backward (only loss.item() reads
+# them): an engine-less submission a backward op opened must not ban them.
+loss = [(op, w) for _, op, w in plan["placement"] if op.split(".")[0] in ("aten::pow", "aten::neg", "aten::mean")]
+check("pow, neg and mean join the forward submission",
+      any(op.startswith("aten::pow") and w.endswith(" add") for op, w in loss) and
+      any(op.startswith("aten::neg") and w.endswith(" add") for op, w in loss) and
+      any(op == "aten::mean." and w.endswith(" mean") for op, w in loss), str(loss))
 forward, where, _ = placements([clamp_all])
 check("a clamp of the whole conv output exports too", forward[-2:] == ["conv", "unary"], str((forward, where)))
 _, _, why = placements([tanh_rgb, sigmoid_mask, clamp_all, lambda o: torch.tanh(o[:, 1:2])])

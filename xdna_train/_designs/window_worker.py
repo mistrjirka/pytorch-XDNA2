@@ -65,9 +65,11 @@ def emit_tap_walk(ports, zero, matmul, groups, tap_classes, prologue=None, epilo
         ports.tiles.release(1)
 
 
-def emit_window_transform(ports, materialize, tiles, halves, row, prologue=None, combine=False):
+def emit_window_transform(ports, materialize, tiles, halves, row, prologue=None, combine=False, statistics=None):
     """Sum, combine or materialize source windows into output tiles. With
-    `combine` the kernel is combine_half and takes the sources' operations."""
+    `combine` the kernel is combine_half and takes the sources' operations.
+    `statistics` sums each finished tile (a loss reduction) unless the tile
+    outputs wrapper (exports) does that at its release."""
     from aie.dialects.arith import index_cast
     from aie.iron.controlflow import range_
     from aie.ir import IntegerType
@@ -84,6 +86,8 @@ def emit_window_transform(ports, materialize, tiles, halves, row, prologue=None,
                 materialize(window, tile, index_cast(i32, hh), row, index_cast(i32, sj), ports.field("MINNER"),
                             *operations)
                 ports.windows.release(1)
+        if statistics is not None:
+            statistics.apply(tile)
         ports.tiles.release(1)
 
 
@@ -141,7 +145,13 @@ def create_window_worker(indices, window_rows, tap_classes, selection=None):
         ports = WindowPorts(in_a, in_b, out_c, rtp, indices)
         prologue = InputPrologue(ports, pro, state) if fragment("prologue") else None
         epilogue = TileEpilogue(ports, epi, epi_out, est, window_rows) if fragment("epilogue") else None
-        statistics = OutputStatistics(ports, stat0, stat, epi_out, est, geo) if fragment("stats") else None
+        # Conv statistics (stats) and sum statistics (reduce, selected
+        # programs only) share one accumulator; each engine loop calls it only
+        # with its own fragment, so an image without a mean keeps its code.
+        reduce = selection is not None and "reduce" in selection.fragments
+        statistics = OutputStatistics(ports, stat0, stat, epi_out, est, geo) if fragment("stats") or reduce else None
+        tap_statistics = statistics if fragment("stats") else None
+        sum_statistics = statistics if reduce else None
 
         barrier.wait_for_value(1)
         n_groups = rtp[0]
@@ -166,10 +176,10 @@ def create_window_worker(indices, window_rows, tap_classes, selection=None):
         if tap_walk and outputs is not None:
             # The wrapper applies the legacy epilogue and statistics itself,
             # after it decodes the tile's parameter object.
-            tap_outputs = outputs.producer(ports, epilogue, statistics)
+            tap_outputs = outputs.producer(ports, epilogue, tap_statistics)
             emit_tap_walk(replace(ports, tiles=tap_outputs), zero, matmul, n_groups, tap_classes, prologue)
         elif tap_walk:
-            emit_tap_walk(ports, zero, matmul, n_groups, tap_classes, prologue, epilogue, n_epi, statistics)
+            emit_tap_walk(ports, zero, matmul, n_groups, tap_classes, prologue, epilogue, n_epi, tap_statistics)
         if epilogue is not None:
             # Exports leave no channel sums. The wrapper drains only after a
             # legacy action, which the host keeps uniform within one stage.
@@ -177,12 +187,19 @@ def create_window_worker(indices, window_rows, tap_classes, selection=None):
                 tap_outputs.drain_epilogue(n_epi)
             else:
                 epilogue.drain(n_epi)
-        if statistics is not None:
+        if statistics is not None and not reduce:
             statistics.drain()
         if transform:
-            transform_ports = ports if outputs is None else replace(ports, tiles=outputs.producer(ports))
+            # The tile outputs wrapper sums a tile at its release; a plain
+            # transform sums it itself.
+            transform_ports = ports if outputs is None else replace(ports, tiles=outputs.producer(ports, None, sum_statistics))
             emit_window_transform(transform_ports, combk if combine else matk, n_mat, n_mat2, mat_r, prologue,
-                                  combine)
+                                  combine, sum_statistics if outputs is None else None)
+        if statistics is not None and reduce:
+            # After both engines: a conv stream runs no transform tiles, a
+            # sum stream no tap groups. Without reduce the drain stays before
+            # the transform (those images keep their code).
+            statistics.drain()
         if tap_walk or transform or engine("coef") or phase_pool:
             emit_dummy_objects(ports)
         if phase_pool:
