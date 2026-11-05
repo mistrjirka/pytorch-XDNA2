@@ -1,10 +1,12 @@
-"""Products on the combine engine (conv3x3w combine): lab04's mask blend.
+"""Products and differences on the combine engine (conv3x3w combine): lab04's mask blend.
 
 usage: run_combine_hw.py PROGRAM_ROOT IRON_PYTHON
 A 1x1 head conv exports tanh(o[:, :3]) and sigmoid(o[:, 3:4]) (planner
 "unary" stages); their product broadcasts the 1-channel mask into the 3
 channels, and t * t multiplies two equal-shape tensors. Both run as "add"
-stages with a combine operation in the head's forward submission. The oracle
+stages with a combine operation in the head's forward submission. Two
+differences (t - blend, blend - target with an outside target) negate their
+second operand's prologue. The oracle
 is torch's bf16 mul on the CPU applied to the t and m the NPU published: one
 rounding of the exact product, so every value must be bit-equal. A host
 fallback is exact too, so the executor's debug log must show no stage that
@@ -47,22 +49,26 @@ class Head(nn.Module):
     def forward(self, x):
         o = self.out(F.leaky_relu(self.n1(self.c1(x)), 0.2))
         t, m = torch.tanh(o[:, :3]), torch.sigmoid(o[:, 3:4])
-        return t, m, m * t, t * t
+        blend = m * t
+        return t, m, blend, t * t, t - blend, blend - target
 
 
 torch.manual_seed(0)
 net = Head().to("xdna", torch.bfloat16)
 opt = torch.optim.Adam(net.parameters(), 1e-3)
 x = torch.randn(2, 64, 16, 16).bfloat16().to("xdna")
+target = (torch.rand(2, 3, 16, 16) * 2 - 1).bfloat16().to("xdna")  # an outside operand
 for step in range(4):
     opt.zero_grad()
-    t, m, blend, square = net(x)
-    loss = blend.float().mean() + square.float().mean()
+    t, m, blend, square, rest, error = net(x)
+    loss = blend.float().mean() + square.float().mean() + rest.float().mean() + error.abs().float().mean()
     loss.backward()
     opt.step()
     print("step", step, "loss", loss.item(), flush=True)
 tc, mc = t.cpu(), m.cpu()
-checks = {"blend": (blend.cpu(), mc * tc), "square": (square.cpu(), tc * tc)}
+bc = mc * tc
+checks = {"blend": (blend.cpu(), bc), "square": (square.cpu(), tc * tc), "difference": (rest.cpu(), tc - bc),
+          "error": (error.cpu(), bc - target.cpu())}
 mismatches = {name: int((got.view(torch.int16) != want.view(torch.int16)).sum()) for name, (got, want) in checks.items()}
 stats = C.program_selection_stats()
 print("mismatches", mismatches, stats, flush=True)

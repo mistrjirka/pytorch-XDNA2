@@ -104,6 +104,11 @@ forward, _, _, plan = placements([blend], kernel=1, plan_too=True)
 products = [w for _, op, w in plan["placement"] if op.startswith("aten::mul")]
 check("a broadcast product of two exports joins their forward submission",
       forward[-3:] == ["unary", "unary", "add"] and any(w.endswith(" add") for w in products), str((forward, products)))
+forward, _, _, plan = placements([lambda o: torch.tanh(o[:, :3]) - blend(o)], kernel=1, plan_too=True)
+differences = [w for _, op, w in plan["placement"] if op.startswith("aten::sub")]
+check("a difference of NPU stages joins their forward submission",
+      forward[-1] == "add" and forward.count("add") == 2 and any(w.endswith(" add") for w in differences),
+      str((forward, differences)))
 forward, where, _ = placements([clamp_all])
 check("a clamp of the whole conv output exports too", forward[-2:] == ["conv", "unary"], str((forward, where)))
 _, _, why = placements([tanh_rgb, sigmoid_mask, clamp_all, lambda o: torch.tanh(o[:, 1:2])])

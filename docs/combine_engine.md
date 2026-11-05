@@ -51,7 +51,16 @@ operation and a channel broadcast per source.
 - A stage's aliased output (`tanh.out` writing its out argument) now links as
   that stage's output (`from()` through `Dataflow::output`). This lets the
   product read the unary exports.
+- `aten::sub.Tensor` / `aten::sub.out` (alpha 1, equal shapes) are the same
+  stage as a plain sum: `negate_prologue` flips source 1's prologue scale and
+  shift, and a + (-b) rounds once like torch (negation is exact). The
+  subtrahend's prologue must be an identity: a BatchNorm or activation
+  subtrahend stays on the host (planner), a pending transform skips the
+  submission (executor).
+- `run_combine_hw.py`: the broadcast and equal-shape products and two
+  differences (both operands NPU stages; one from outside) are bit-equal to
+  torch, with no stage skipped.
 
-TODO: subtraction (a prologue scale of -1 on source 1), scalar operands (a
-materialize prologue: x + c, x * c, x / 2^k, c - x, each one rounding like
-torch) and a two-op affine (x * s + t is two roundings in torch: two stages).
+TODO: scalar operands (a materialize prologue: x + c, x * c, x / 2^k, c - x,
+each one rounding like torch) and a two-op affine (x * s + t is two roundings
+in torch: two stages). Revisit with lab04's denormalize and loss pieces.

@@ -250,6 +250,7 @@ struct Stage {
   // Add: its sources' operations (conv3x3w combine, byte j for argument j:
   // bits 0-1 0 add / 1 multiply, bits 2-5 a channel broadcast count); 0 a sum.
   int64_t combine = 0;
+  bool subtract = false;  // Add: a - b, source 1's prologue negated (exact: -b, then one rounding)
   bool dropped = false;
 };
 struct Submission {
@@ -1511,26 +1512,39 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         // the exact fp32 product). A 1-channel operand broadcasts into the
         // other's channels (lab04's mask) when those fit one 8-channel block.
         const bool product = n.op == "aten::mul.Tensor" || n.op == "aten::mul.out";
+        // a - b as a + (-b): negation is exact, so one rounding like torch.
+        const bool difference = n.op == "aten::sub.Tensor" || n.op == "aten::sub.out";
         const auto broadcast = [&](const Tensor* one, const Tensor* many) {
           return one && many && one->sizes.size() == 4 && same_grid(*one, *many) && one->sizes[1] == 1 &&
                  many->sizes[1] > 1 && many->sizes[1] <= 8;
         };
         if (!product && (n.args.size() < 3 || num(n.args[2]) != 1.0)) {
           why = "add: alpha";
-        } else if (product && (!a || !b)) {
-          why = "mul: a scalar operand";  // TODO: a materialize prologue (x * c, one rounding like torch)
+        } else if ((product || difference) && (!a || !b)) {
+          // TODO: a materialize prologue (x * c, c - x: one rounding like torch).
+          why = product ? "mul: a scalar operand" : "sub: a scalar operand";
         } else if (!grid_ok(a) || !grid_ok(b)) {
-          why = product ? "mul: operands not whole bf16 NPU grids" : "add: not two 64 / 128-ch (blocks) grids";
+          why = product ? "mul: operands not whole bf16 NPU grids"
+                : difference ? "sub: operands not whole bf16 NPU grids"
+                             : "add: not two 64 / 128-ch (blocks) grids";
         } else if (a->sizes != b->sizes && !(product && (broadcast(a, b) || broadcast(b, a)))) {
           why = product ? "mul: operands neither equal nor a 1-channel broadcast into <= 8 channels"
-                        : "add: not two 64 / 128-ch (blocks) grids";
+                : difference ? "sub: operands of different shapes"
+                             : "add: not two 64 / 128-ch (blocks) grids";
         } else {
           if (product) {
             st.combine = int64_t(1) << 8;  // source 1 multiplies source 0
             if (broadcast(a, b)) st.combine |= b->sizes[1] << 2;
             if (broadcast(b, a)) st.combine |= a->sizes[1] << 10;
           }
-          if (why = linked(st, *low, n); why.empty()) why = place_linked(st, *low, n);
+          st.subtract = difference;
+          why = linked(st, *low, n);
+          // The negation folds into source 1's prologue only without a pending
+          // BatchNorm or activation there (-act(z) is no affine of z).
+          if (why.empty() && difference && st.src2 >= 0 &&
+              (p.stages[size_t(st.src2)].kind == Kind::Bn || p.stages[size_t(st.src2)].kind == Kind::Act))
+            why = "sub: subtrahend a pending BatchNorm / activation";
+          if (why.empty()) why = place_linked(st, *low, n);
         }
       }
     } else if (check == "upsample_backward") {

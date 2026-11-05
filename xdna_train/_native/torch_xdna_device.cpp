@@ -10755,6 +10755,7 @@ struct ChainStage {
   bool im2col = false;      // Conv: a 1x1 conv of its input's im2col (im2col_operands)
   bool tconv = false;       // Conv: a 4x4 stride-2 transposed conv (step_plan::tconv_node)
   int64_t combine = 0;      // Add: its sources' operations (step_plan::Stage::combine)
+  bool subtract = false;    // Add: a - b (step_plan::Stage::subtract)
   std::optional<value_views::Parts> parts;
 };
 struct ForwardChain {

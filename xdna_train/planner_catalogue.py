@@ -100,8 +100,10 @@ LOWERINGS = (
     # takes. The forward add reads its operands from forward stages or from
     # outside, at least one from a stage (the link is the forward add's).
     # A product of two such operands is the same stage with a combine
-    # operation (the combine engine), a 1-channel operand broadcast.
-    {"name": "add", "ops": ("aten::add.Tensor", "aten::add_.Tensor", "aten::mul.Tensor", "aten::mul.out"),
+    # operation (the combine engine), a 1-channel operand broadcast; a
+    # difference negates its second operand's prologue.
+    {"name": "add", "ops": ("aten::add.Tensor", "aten::add_.Tensor", "aten::mul.Tensor", "aten::mul.out",
+                            "aten::sub.Tensor", "aten::sub.out"),
      "stages": ("add", "sum"), "executor": "fwd",
      "needs": (), "check": "add",
      "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool", "unary"), "local": False, "label": "add",

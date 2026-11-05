@@ -2276,17 +2276,29 @@ struct Exec : ExecBase {
                                  uint32_t(cout_r[k]), list);
   }
 
+  // An identity prologue object (bf16 scale at 0, fp32 shift at 1024 per
+  // channel) times -1: the core then reads -x exactly.
+  static void negate_prologue(uint8_t* o) {
+    auto* scale = reinterpret_cast<uint16_t*>(o);
+    auto* shift = reinterpret_cast<float*>(o + 1024);
+    for (int j = 0; j < 64; ++j) {
+      if (scale[j] & 0x7fff) scale[j] ^= 0x8000;
+      shift[j] = -shift[j] + 0.f;  // + 0: a zero shift stays +0
+    }
+  }
   void host_sum(size_t k) {
     // Per block: chunk c's object of source j at object 2 c + j.
     const int64_t cb = Grid::bw(cin[k]) / 64;
     for (int64_t ob = 0; ob < Grid::blocks(cin[k]); ++ob) {
       auto bb = acquire_packed(static_cast<size_t>(2 * cb) * kObj);
       auto* b = static_cast<uint8_t*>(bb->ptr);
-      for (int64_t ch = 0; ch < cb; ++ch)
+      for (int64_t ch = 0; ch < cb; ++ch) {
         // Each source's own channels: its prologue zeroes channels past them,
         // and a product's broadcast source has one.
         for (size_t j = 0; j < 2; ++j)
           object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, tensor_arg(node(k), j)->size(1));
+        if (S[k].subtract) negate_prologue(b + static_cast<size_t>(ch * 2 + 1) * kObj);
+      }
       bbuf[k].push_back(bb);
       sync(bb);
     }
@@ -2669,6 +2681,9 @@ struct Exec : ExecBase {
   }
   bool prepare_sum_inputs(size_t k) {
     if (!prepare_inputs(k)) return false;
+    // a - b negates source 1's prologue: only an identity one can take it.
+    if (S[k].subtract && (src[k][1].seg || src[k][1].coef || src[k][1].raw))
+      return skip("a subtraction whose subtrahend has a pending transform");
     // A sum stream reads block b of each source with the block's row stride.
     if (Grid::blocks(cin[k]) > 1)
       for (const auto& sr : src[k])
@@ -4956,6 +4971,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.im2col = st.im2col;
     cs.tconv = st.tconv;
     cs.combine = st.combine;
+    cs.subtract = st.subtract;
     cs.parts = st.forward_parts;
     c.stages.push_back(cs);
   }
