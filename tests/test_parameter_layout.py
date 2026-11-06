@@ -174,6 +174,13 @@ int main(){
     assert(d && p && std::get<Dx>(d->packing).slot==(prologue?10:9) && std::get<Dx>(d->packing).stride2==0);
     assert(std::get<Dx>(p->packing).slot==10 && std::get<Dx>(p->packing).stride2==9);
   }
+  // A 1x1 conv's dense dX packs its centre-tap 3x3 from the host: no D
+  // layout request (the optimizer's D of a 1x1 would be a 3x3 layout's).
+  n->inputs[2].shape={256,128,1,1};
+  backward.S[0].input_plan.recipe=backward_inputs::Window{backward_inputs::Dense{0,false,dense}};
+  backward.parameter_layouts[0].clear();backward.declare_parameter_packing(0);
+  assert(backward.parameter_layouts[0].empty() && applied==1);
+  n->inputs[2].shape={256,128,3,3};
   phase.shortcut.reset();backward.S[0].input_plan.recipe=backward_inputs::Window{phase_input()};
   backward.parameter_layouts[0].clear();backward.declare_parameter_packing(0);
   assert(backward.parameter_layouts[0].size()==1 && std::get<Dx>(backward.parameter_layouts[0][0].packing).stride2==1);

@@ -3636,9 +3636,20 @@ struct Exec : ExecBase {
     return true;
   }
 
+  // A 1x1 conv's dX taps: its weights as a 3x3 with only the centre tap (pad
+  // 0 of a 1x1 is pad 1 of that 3x3), packed from the host.
+  // TODO: the optimizer's D pack of a 1x1 (one tap per chunk, not 9): a host
+  // pack per step and 8 zero taps per chunk now; revisit with step 8 or when
+  // a 1x1 dX dominates a network's backward.
+  static bool centre_tap_only(const at::Tensor& weight) { return weight.size(2) == 1; }
+  static at::Tensor dx_taps(const at::Tensor& weight) {
+    return centre_tap_only(weight) ? at::constant_pad_nd(weight, {1, 1, 1, 1}).contiguous() : weight;
+  }
   void declare_parameter_packing(size_t k) {
     if (const auto* dense = S[k].input_plan.dense()) {
-      parameter_layouts[k].push_back(parameter_layout::dense_dx(*provenance, dense->operands.weight, dense->prologue));
+      // A 1x1 (centre_tap_only): host-packed, no D layout to request.
+      if (planned_tensor(dense->operands.weight).size(2) != 1)
+        parameter_layouts[k].push_back(parameter_layout::dense_dx(*provenance, dense->operands.weight, dense->prologue));
     }
     if (const auto* phase = S[k].input_plan.phase()) {
       const auto& weight = planned_tensor(phase->primary.weight);
@@ -4136,9 +4147,10 @@ struct Exec : ExecBase {
     const int64_t first_block = selected ? selected->operands.channel / 128 : 0;
     const auto* request = selected ? parameter_layout::packing_request(parameter_layouts[k], selected->operands.weight) : nullptr;
     const auto* packing = request ? std::get_if<parameter_layout::Dx>(&request->packing) : nullptr;
-    TORCH_CHECK(!dense || (packing && packing->slot == (dense_prologue ? 10 : 9) && packing->stride2 == 0),
+    const bool centre_tap = dense && centre_tap_only(*dx_weight);
+    TORCH_CHECK(!dense || centre_tap || (packing && packing->slot == (dense_prologue ? 10 : 9) && packing->stride2 == 0),
                 "backward dense input does not match its declared packing");
-    if (dense) request_parameter_layout(*request, *dx_weight);
+    if (dense && !centre_tap) request_parameter_layout(*request, *dx_weight);
     // B: the dX weights of output block ob (dense chunks), the identity
     // centre taps (skip / outside gradient chunks), the epilogue object.
     // Identity objects: idn taps, or with prologues idn_pro (prologue, tap) pairs.
@@ -4146,18 +4158,18 @@ struct Exec : ExecBase {
     const size_t b_bytes = (dense + idn_objs + (epilogue ? 1 : 0)) * kObj;
     // Every block's taps from D: no host weight (unless its identity objects
     // do not fit D's spare room: the weights packed here).
-    const bool w_on_npu = dense && ay == dx_weight->size(0) / 64 &&
+    const bool w_on_npu = dense && !centre_tap && ay == dx_weight->size(0) / 64 &&
                           npu_adam_current(*dx_weight, true, packing->slot, packing->stride2, b_bytes);
     if (dense && !w_on_npu) {
       ensure_host_current(*dx_weight);
-      w = cpu_alias(*dx_weight).contiguous();
+      w = dx_taps(cpu_alias(*dx_weight).contiguous());
       wpk.resize(static_cast<size_t>(9 * ay) * kObj);
     }
     for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
       if (legacy_epilogue(k)) sums[k].push_back(acquire_npu_out(kSumBytes));
       // Plan step 5: the optimizer engine's packed dX weights (D) when it
       // stepped this weight last and packed them in this stage's layout.
-      auto bb = dense && ay == dx_weight->size(0) / 64
+      auto bb = dense && !centre_tap && ay == dx_weight->size(0) / 64
                     ? npu_adam_b(*dx_weight, true, first_block + ob, b_bytes, packing->slot)
                     : nullptr;
       const bool taps_ready = bb != nullptr;
@@ -4284,7 +4296,7 @@ struct Exec : ExecBase {
     if (dx) {
       const auto& weight = planned_tensor(dx->weight);
       ensure_host_current(weight);
-      w = cpu_alias(weight).contiguous();
+      w = dx_taps(cpu_alias(weight).contiguous());
     }
     const int64_t ay = cdy[k] / 64;
     for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
@@ -4340,7 +4352,7 @@ struct Exec : ExecBase {
     const int64_t ay = cdy[k] / 64, xb = xbw[k];
     const auto& weight = planned_tensor(dx->weight);
     ensure_host_current(weight);
-    const auto w = cpu_alias(weight).contiguous();
+    const auto w = dx_taps(cpu_alias(weight).contiguous());
     std::vector<uint8_t> wpk(static_cast<size_t>(9 * ay) * kObj);
     xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
                                         int(cdx_r[k]), int(ay), int(dx->channel / 128));

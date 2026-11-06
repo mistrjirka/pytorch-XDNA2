@@ -29,11 +29,11 @@ def check(name, ok, detail=""):
 
 
 class Net(nn.Module):
-    def __init__(self, relu_head):
+    def __init__(self, relu_head, k=3):
         super().__init__()
         self.c0 = nn.Conv2d(64, 128, 3, padding=1)
-        self.c1 = nn.Conv2d(128, 128, 3, padding=1)
-        self.c2 = nn.Conv2d(128, 128, 3, padding=1)
+        self.c1 = nn.Conv2d(128, 128, k, padding=k // 2)
+        self.c2 = nn.Conv2d(128, 128, k, padding=k // 2)
         self.relu_head = relu_head
 
     def forward(self, x):
@@ -61,13 +61,15 @@ target = torch.rand(2, 128, 16, 16, generator=torch.Generator().manual_seed(2))
 # loss head: c2's gradient is the host loss's (a finished tensor: dense dX
 # of an outside dY); 3 conv + 2 act forward, 2 epilogues backward, both with
 # a fused dX. c0's dX is not needed (x needs no grad).
-for relu_head, stages in ((True, 6 + 3), (False, 5 + 2)):
-    name = "relu head" if relu_head else "loss head"
+# 1x1 loss head: c1 and c2 1x1 (lab04's head conv12): both dX run as a 3x3
+# with only the centre tap, in the same stages as the loss head.
+for relu_head, k, stages in ((True, 3, 6 + 3), (False, 3, 5 + 2), (False, 1, 5 + 2)):
+    name = ("relu head" if relu_head else "loss head") + (" 1x1" if k == 1 else "")
     torch.manual_seed(0)
-    net = Net(relu_head).to("xdna", torch.bfloat16)
+    net = Net(relu_head, k).to("xdna", torch.bfloat16)
     opt = torch.optim.Adam(net.parameters(), lr=1e-4)
     step(net, opt, x.to("xdna"), target.to("xdna"))  # the eager first step learns the shapes
-    reference = Net(relu_head)
+    reference = Net(relu_head, k)
     reference.load_state_dict({k: v.cpu().float() for k, v in net.state_dict().items()})
     reference_opt = torch.optim.Adam(reference.parameters(), lr=1e-4)
     state = copy.deepcopy(opt.state_dict())
@@ -90,4 +92,13 @@ for relu_head, stages in ((True, 6 + 3), (False, 5 + 2)):
     for n, p in reference.named_parameters():
         rel = float((grads[n] - p.grad).norm() / p.grad.norm().clamp_min(1e-12))
         check(f"{name}: {n} gradient within 8 % of CPU fp32", rel <= 0.08, f"relative error {rel:.4f}")
+    # The plan places c1's and c2's dX (c0 has none) in a submission.
+    # Captured in NPU mode 0: running chains would reorder the recorded nodes.
+    xdna_train.set_npu_mode(0)
+    with xdna_train.lazy_graph_capture() as nodes:
+        step(net, opt, x.to("xdna"), target.to("xdna"))
+    xdna_train.set_npu_mode(2)
+    placed = [w for _, op, w in xdna_train.device._C.plan_step_graph(nodes)["placement"]
+              if op.startswith("aten::convolution_backward")]
+    check(f"{name}: both dX in a submission", sum(w.startswith("dX in") for w in placed) == 2, str(placed))
 print("ALL OK" if not failures else f"FAILED: {failures}")

@@ -586,12 +586,17 @@ bool conv_bwd_s2_ok(const Node& n) {
 // the shortcut beside a 3x3 (s2_dx_pair), the phase weights take its
 // centre tap there.  TODO: a lone 1x1 (phase (0, 0) only, the others 0).
 bool conv_bwd_s2_alone_ok(const Node& n) { return conv_bwd_s2_ok(n) && T(n, 2)->sizes[2] != 1; }
+// A stride-1 conv backward whose dX the chain computes: 3x3 pad 1, or 1x1
+// pad 0 as a 3x3 with only the centre tap (the executor pads its weights:
+// dx_taps; lab04's head).
 bool conv_bwd_ok(const Node& n) {
   if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
   const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
-  return grid_ok(g) && grid_ok(x) && same_grid(*x, *g) && w && w->sizes.size() == 4 && w->sizes[0] == g->sizes[1] &&
-         w->sizes[1] == x->sizes[1] && w->sizes[2] == 3 && w->sizes[3] == 3 &&
-         w->dtype == "BFloat16" && ints_are(n.args[3], 1) && ints_are(n.args[4], 1) && ints_are(n.args[5], 1) &&
+  if (!w || w->sizes.size() != 4) return false;
+  const bool k1 = w->sizes[2] == 1 && w->sizes[3] == 1;
+  return grid_ok(g) && grid_ok(x) && same_grid(*x, *g) && w->sizes[0] == g->sizes[1] &&
+         w->sizes[1] == x->sizes[1] && ((w->sizes[2] == 3 && w->sizes[3] == 3) || k1) &&
+         w->dtype == "BFloat16" && ints_are(n.args[3], 1) && ints_are(n.args[4], k1 ? 0 : 1) && ints_are(n.args[5], 1) &&
          num(n.args[6]) == 0 && num(n.args[8]) == 1 && n.args[9].kind == Value::Bools && !n.args[9].bools.empty() &&
          n.args[9].bools[0];
 }
