@@ -256,6 +256,12 @@ struct Stage {
   // argument 1). Source 0's prologue applies x * scale + shift (one rounding,
   // as torch's single op), multiplied by ones (exact for every value).
   std::string scalar;
+  // Add with a constant: the tensor's argument (1 for c - x, c * x, c + x).
+  int scalar_tensor = 0;
+  // The constant is one value repeated (a 0-d value expanded with stride 0,
+  // or an elementwise result of such values: a mean's gradient g / N), so
+  // its first element is the value.
+  bool uniform_constant = false;
   bool dropped = false;
 };
 struct Submission {
@@ -1032,6 +1038,33 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     if (k < 0) return low.label + ": " + (low.why_place.empty() ? "input in another submission" : low.why_place);
     return "";
   };
+  // A value that is one number repeated: a 0-d tensor, a stride-0 expand of
+  // one element, or the result (as node i read it) of an elementwise op of
+  // such values and scalars. Bounded depth: these chains are short.
+  std::function<bool(int, const Tensor*, int)> uniform = [&](int i, const Tensor* t, int depth) -> bool {
+    if (!t || t->dtype != "BFloat16" && t->dtype != "Float") return false;
+    if (t->sizes.empty() || std::all_of(t->strides.begin(), t->strides.end(), [](int64_t v) { return v == 0; }))
+      return true;
+    const int pr = depth < 6 ? producer_of(i, t) : -1;
+    if (pr < 0) return false;
+    const auto& pn = g[size_t(pr)];
+    static const std::set<std::string> kElementwise = {
+        "aten::add.Tensor", "aten::sub.Tensor", "aten::mul.Tensor", "aten::div.Tensor",
+        "aten::add.out", "aten::sub.out", "aten::mul.out", "aten::div.out"};
+    if (!kElementwise.count(pn.op)) return false;
+    // t must be pr's result: its output, or the out= argument it writes.
+    const bool result = (!pn.out.empty() && pn.out[0] && pn.out[0]->sid == t->sid) ||
+                        (!pn.out_alias.empty() && pn.out_alias[0] >= 0 && T(pn, size_t(pn.out_alias[0])) &&
+                         T(pn, size_t(pn.out_alias[0]))->sid == t->sid);
+    if (!result) return false;
+    for (size_t a : {size_t(0), size_t(1)}) {
+      if (a >= pn.args.size()) return false;
+      const auto& v = pn.args[a];
+      if (v.kind == Value::Scalar) continue;
+      if (v.kind != Value::Tensor_ || !uniform(pr, &v.t, depth + 1)) return false;
+    }
+    return true;
+  };
   auto no_engine = [](const Node& n) {
     auto dot = n.op.find("::");
     std::string why = "no engine (" + n.op.substr(dot == std::string::npos ? 0 : dot + 2) + ")";
@@ -1602,6 +1635,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           if (v.kind != Value::Tensor_) return false;
           const auto& c = v.t;
           if (c.sizes.empty()) return true;
+          if (x && c.sizes == x->sizes && uniform(i, &c, 0)) return true;
           const int64_t channels = x && x->sizes.size() == 4 ? x->sizes[1] : -1;
           return c.dtype == "BFloat16" && ((c.sizes.size() == 4 && c.sizes[0] == 1 && c.sizes[1] == channels &&
                                             c.sizes[2] == 1 && c.sizes[3] == 1) ||
@@ -1626,6 +1660,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           st.scalar = product ? "mul" : difference ? "sub" : quotient ? "div" : "add";
         else if (difference && grid_ok(b) && constant(0, b) && other(a, b))
           st.scalar = "rsub";
+        else if ((product || n.op == "aten::add.Tensor") && grid_ok(b) && constant(0, b) && other(a, b))
+          st.scalar = product ? "mul" : "add";  // c * x, c + x: the tensor is argument 1
+        if (!st.scalar.empty() && st.scalar != "square" && st.scalar != "copy" && st.scalar != "neg") {
+          st.scalar_tensor = st.scalar == "rsub" || (constant(0, b) && grid_ok(b) && !(grid_ok(a) && constant(1, a))) ? 1 : 0;
+          const auto& c = n.args[size_t(1 - st.scalar_tensor)];
+          st.uniform_constant = c.kind == Value::Tensor_ && !c.t.sizes.empty() && uniform(i, &c.t, 0);
+        }
         const auto broadcast = [&](const Tensor* one, const Tensor* many) {
           return one && many && one->sizes.size() == 4 && same_grid(*one, *many) && one->sizes[1] == 1 &&
                  many->sizes[1] > 1 && many->sizes[1] <= 8;
@@ -1637,14 +1678,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           if (!product && !quotient && !power && !negation && (n.args.size() < 3 || num(n.args[2]) != 1.0)) {
             why = st.scalar + ": alpha";
           } else if (why = linked(st, *low, n); why.empty()) {
-            const int tensor_stage = st.scalar == "rsub" ? st.src2 : st.src;
+            const int tensor_stage = st.scalar_tensor ? st.src2 : st.src;
             if (tensor_stage >= 0 && (p.stages[size_t(tensor_stage)].kind == Kind::Bn ||
                                       p.stages[size_t(tensor_stage)].kind == Kind::Act))
               why = st.scalar + ": operand a pending BatchNorm / activation";  // no affine of act(z)
-            else if (st.scalar != "rsub")
+            else if (!st.scalar_tensor)
               why = place_linked(st, *low, n);
             else if (place(st, low->executor, grid_of(*b), {}, low->needs) < 0)  // argument 0 is the constant
-              why = "rsub: inputs not ready";
+              why = st.scalar + ": inputs not ready";
           }
         } else if (quotient) {
           // TODO: a tensor divisor (one rounding of x / y needs a divide, not

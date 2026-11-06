@@ -53,6 +53,10 @@ class Head(nn.Module):
         self.n3 = nn.BatchNorm2d(128)
 
     def forward(self, x):
+        # A uniform constant (a mean's gradient g / N has this form): a 0-d
+        # value expanded with stride 0, divided on the host before the
+        # forward submission. Both operand orders are x op c stages.
+        u = k.expand(x.shape[0], 64, x.shape[2], x.shape[3]) / 4
         h = F.leaky_relu(self.n1(self.c1(x)), 0.2)
         o = self.out(h)
         r = F.leaky_relu(self.n3(self.c3(x)), 0.2)
@@ -71,7 +75,7 @@ class Head(nn.Module):
         # t * 0: torch's -0 for a negative t (the NPU gives +0, see below).
         return (t, m, blend.clamp(-1, 1), t * t, t - blend, error, image, keep, shown, w, half, w - half,
                 (error * error).mean(), t ** 2, -w, t * 0, (h, h.clone(), w.clone(), r, r.clone()),
-                (w.abs(), torch.sgn(w), error.abs()))
+                (w.abs(), torch.sgn(w), error.abs(), w * u, u * w))
 
 
 torch.manual_seed(0)
@@ -81,6 +85,7 @@ x = torch.randn(2, 64, 16, 16).bfloat16().to("xdna")
 target = (torch.rand(2, 3, 16, 16) * 2 - 1).bfloat16().to("xdna")  # an outside operand
 std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).bfloat16().to("xdna")
 mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).bfloat16().to("xdna")
+k = torch.tensor(0.75).bfloat16().to("xdna")  # u = 0.1875: exact in bf16
 for step in range(4):
     opt.zero_grad()
     t, m, blend, square, rest, error, image, keep, shown, w, half, other, mse, power, negated, zero, copies, signs = net(x)
@@ -113,6 +118,24 @@ for name in ("aten::abs.out", "aten::sgn.out"):
     placed_unary = [w for _, op, w in placement if op == name]
     print(name, placed_unary, flush=True)
     assert any(w.endswith(" unary") for w in placed_unary), (name, placed_unary)
+# u's division reads the stride-0 expand; both products reading u must be
+# NPU add stages (x op c with a uniform constant, in either operand order).
+# div.out writes u into its out argument (the output aliases it).
+def result_sid(n):
+    out = n["out"][0] if n["out"] else None
+    if not out:
+        return None
+    return n["args"][out["alias"]]["s"] if "alias" in out else out.get("s")
+
+
+u_ids = {result_sid(n) for n in nodes if n["op"].startswith("aten::div") and
+         isinstance(n["args"][0], dict) and n["args"][0].get("st") == [0, 0, 0, 0]}
+uniform = [w for (_, op, w), n in zip(placement, nodes) if op.startswith("aten::mul") and
+           any(isinstance(a, dict) and a.get("s") in u_ids for a in n["args"][:2])]
+print("uniform constant products", uniform, flush=True)
+# The first two are the forward products. Their backward (the gradient
+# times u) waits for backward combine stages (TODO in combine_engine.md).
+assert len(uniform) >= 2 and all(w.endswith(" add") for w in uniform[:2]), uniform
 means = [w for _, op, w in placement if op == "aten::mean."]
 print("means", means, flush=True)
 assert any(w.endswith(" mean") for w in means), means
@@ -134,7 +157,8 @@ checks = {"clamped blend": (blend.cpu(), bc.clamp(-1, 1)), "square": (square.cpu
           "clone act": (copies[1].cpu(), copies[0].cpu()), "clone conv": (copies[2].cpu(), w.cpu()),
           "clone act 128": (copies[4].cpu(), copies[3].cpu()),
           "abs": (signs[0].cpu(), w.cpu().abs()), "sgn": (signs[1].cpu(), torch.sgn(w.cpu())),
-          "abs error": (signs[2].cpu(), bc.sub(target.cpu()).abs())}
+          "abs error": (signs[2].cpu(), bc.sub(target.cpu()).abs()),
+          "uniform product": (signs[3].cpu(), w.cpu() * 0.1875), "uniform first": (signs[4].cpu(), 0.1875 * w.cpu())}
 # The mean sums in another order than torch (fp32 per core): within 1 bf16 ulp.
 ec = error.cpu()
 want_mse = (ec * ec).mean()

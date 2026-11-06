@@ -10990,6 +10990,8 @@ struct ChainStage {
   int64_t combine = 0;      // Add: its sources' operations (step_plan::Stage::combine)
   bool subtract = false;    // Add: a - b (step_plan::Stage::subtract)
   std::string scalar;       // Add: x op constant (step_plan::Stage::scalar)
+  int scalar_tensor = 0;    // Add: the tensor's argument (step_plan::Stage::scalar_tensor)
+  bool uniform_constant = false;  // Add: the constant is one repeated value (its first element)
   std::optional<value_views::Parts> parts;
 };
 struct ForwardChain {

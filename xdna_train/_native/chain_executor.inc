@@ -1646,9 +1646,9 @@ struct Exec : ExecBase {
     using namespace forward_row_values;
     for (size_t k = 0; k < n_st; ++k) {
       for (size_t i0 = 0; i0 < source_count(k); ++i0) {
-        // c - x: source 0 is the tensor (argument 1); source 1 (ones) is no
-        // argument, so its declaration stays the unread constant.
-        const size_t i = S[k].scalar == "rsub" ? 1 - i0 : i0;
+        // c - x, c * x, c + x: source 0 is the tensor (argument 1); source 1
+        // (ones) is no argument, so its declaration stays the unread constant.
+        const size_t i = S[k].scalar_tensor ? 1 - i0 : i0;
         const int parent = i ? S[k].src2 : S[k].src;
         if (parent >= 0) {
           if (size_t(parent) >= k || !row_values[size_t(parent)]) return skip("an undeclared forward row value");
@@ -2547,7 +2547,7 @@ struct Exec : ExecBase {
     cout_r[k] = S[k].scalar.empty() ? std::max(cin_r[k], tensor_arg(node(k), 1)->size(1)) : cin_r[k];
   }
   // The tensor operand of x op c (argument 1 for c - x), else argument 0.
-  const at::Tensor& add_operand(size_t k) { return *tensor_arg(node(k), S[k].scalar == "rsub" ? 1 : 0); }
+  const at::Tensor& add_operand(size_t k) { return *tensor_arg(node(k), size_t(S[k].scalar_tensor)); }
   conv_input_geometry::Shape add_shape(size_t k) { return shape(add_operand(k)); }
   // Source j's channels: the ones source of x op c has x's.
   int64_t add_source_channels(size_t k, size_t j) {
@@ -2782,14 +2782,20 @@ struct Exec : ExecBase {
       return std::make_pair(std::vector<uint16_t>(size_t(channels), c10::BFloat16(op == "neg" ? -1.f : 1.f).x),
                             std::vector<float>(size_t(channels), -0.f));
     }
-    const auto& value = n.inputs[op == "rsub" ? 0 : 1];
+    const auto& value = n.inputs[size_t(1 - S[k].scalar_tensor)];
     std::vector<double> c(static_cast<size_t>(channels), 0.0);
     if (value.isScalar()) {
       std::fill(c.begin(), c.end(), value.toScalar().toDouble());
     } else {
       const auto& t = value.toTensor();
       if (t.device().type() == kXdnaType) ensure_host_current(t);
-      const auto host = (t.device().type() == kXdnaType ? cpu_alias(t) : t).to(at::kDouble).contiguous().reshape({-1});
+      const auto& cpu = t.device().type() == kXdnaType ? cpu_alias(t) : t;
+      // A uniform constant (the plan proved one repeated value): its first
+      // element, not a copy of every element.
+      // TODO: the host node that fills it still writes every element
+      // (revisit when the fill shows in a step profile).
+      const auto host = (S[k].uniform_constant && cpu.numel() > 0 ? cpu.as_strided({1}, {1}, cpu.storage_offset()) : cpu)
+                            .to(at::kDouble).contiguous().reshape({-1});
       if (host.numel() != 1 && host.numel() != channels) return std::nullopt;
       for (int64_t j = 0; j < channels; ++j) c[size_t(j)] = host[host.numel() == 1 ? 0 : j].item<double>();
     }
@@ -5150,6 +5156,8 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.combine = st.combine;
     cs.subtract = st.subtract;
     cs.scalar = st.scalar;
+    cs.scalar_tensor = st.scalar_tensor;
+    cs.uniform_constant = st.uniform_constant;
     cs.parts = st.forward_parts;
     c.stages.push_back(cs);
   }

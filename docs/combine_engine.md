@@ -64,6 +64,13 @@ operation and a channel broadcast per source.
 - Operations with a constant (`Stage::scalar`): `x + c`, `x * c`, `x / c`,
   `x - c` and `c - x` (`add.Tensor`, `mul`, `div`, `sub`), with c a scalar, a
   0-dim tensor or one bf16 value per channel (`[1, C, 1, 1]`, `[C, 1, 1]`).
+  `c * x` and `c + x` take the constant as argument 0 (`scalar_tensor`).
+  c may also be a uniform tensor of x's shape (`uniform_constant`): a 0-dim
+  value expanded with stride 0, or an elementwise result of such values and
+  scalars, as a mean's gradient `expand(g) / N`. The executor reads its first
+  element only. TODO: the host node that makes it still fills every element;
+  and the backward uses of such a constant (gradient times c) wait for
+  backward combine stages (lab04's loss backward, plan file census).
   - Source 0 is x. `scalar_prologue` sets its prologue to `x * scale +
     shift`, which rounds once like torch's single op (torch computes in float
     with the constant as float).
