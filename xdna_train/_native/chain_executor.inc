@@ -2542,6 +2542,11 @@ struct Exec : ExecBase {
     const auto& x = *tensor_arg(node(k), 0);
     mx[k] = psh[k].s == 1 || step_plan::split_fits(x.size(0), x.size(2), x.size(3), x.size(1));
   }
+  // A chain that opens with an elementwise stage (a backward product after
+  // the host finished its uniform operand): the grid is that stage's input.
+  void declare_sum_geometry(size_t k) {
+    if (!x0) { x0 = add_shape(k); k0 = k; }
+  }
   void declare_same_channels(size_t k) { cout_r[k] = cin_r[k]; }
   // A product's 1-channel operand (either argument) broadcasts into the
   // other's channels (step_plan::Stage::combine).
@@ -3348,7 +3353,7 @@ const std::map<std::string, Handler>& handlers() {
                        &Exec::prepare_inputs, &Exec::no_stage_work, 0, size_t(0),
                        nullptr, nullptr, nullptr, &Exec::act_slope,
                        nullptr, nullptr, nullptr, nullptr, &Exec::no_stage_work}},
-    {"window.sum", {"add", &Exec::no_stage_work, &Exec::add_shape, &Exec::declare_add_channels,
+    {"window.sum", {"add", &Exec::declare_sum_geometry, &Exec::add_shape, &Exec::declare_add_channels,
                     &Exec::streams_sum, &Exec::host_sum, &Exec::results_rows,
                     &Exec::declare_sum_output, &Exec::allocate_rows,
                     &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients,

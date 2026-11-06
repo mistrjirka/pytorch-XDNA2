@@ -100,6 +100,12 @@ check("the 64-channel part's fp32 sum is an NPU stage", sums.get((2, 64, 16, 16)
 conv_dy = [by_seq[seq]["args"][0]["sh"] for seq, op, _ in plan["placement"]
            if op == "aten::convolution_backward_overrideable." and by_seq[seq]["args"][1]["sh"] == [2, 64, 8, 8]]
 check("the conv backward reads its gradient part as a 4-D tensor", conv_dy == [[2, 128, 8, 8]], str(conv_dy))
+# The backward's uniform x part products (after the host finished the
+# uniform) run alone in their submissions, on the NPU.
+products = [where for seq, op, where in plan["placement"] if op == "aten::mul.out"
+            and all(len(by_seq[seq]["args"][a].get("sh", [])) == 4 for a in (0, 1))]
+check("the backward's part products are NPU stages", len(products) == 2 and all(w.endswith(" add") for w in products),
+      str(products))
 # Its dX (dY the finished part gradient) is a Dx stage: only the max pool
 # backward reads it, whose epilogue takes the rows as a finished tensor.
 conv_b = [where for seq, op, where in plan["placement"]
@@ -153,7 +159,9 @@ keys = ("lazy_graph_chains", "lazy_graph_chain_stages")
 before = xdna_train.allocator_stats()
 losses = [step(net, opt, x.to("xdna"), t.to("xdna")) for _ in range(2)]
 after = xdna_train.allocator_stats()
-check("graph steps run chains", all(after[k] > before[k] for k in keys), str([after[k] - before[k] for k in keys]))
+# Per step: 2 forward chains, the 2 product chains (a chain opened by an
+# elementwise stage takes its grid from it), 2 backward chains.
+check("graph steps run chains", after[keys[0]] - before[keys[0]] >= 12, str([after[k] - before[k] for k in keys]))
 expected = [step(reference, reference_opt, x.float(), t.float()) for _ in range(2)]
 check("losses within 1 % of CPU fp32", all(abs(a - b) <= 0.01 * abs(b) for a, b in zip(losses, expected)),
       f"{losses} vs {expected}")

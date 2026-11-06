@@ -1929,8 +1929,20 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // A tanh / sigmoid backward computes its derivative on the NPU (an
       // export), unlike an identity epilogue the per-op path runs the same.
       const bool unary = st.mask && st.mask->unary();
-      engine = engine || kd == Kind::Conv || kd == Kind::BnB || dx || unary;
-      lone_ok = lone_ok || dx || cpu_per_op || unary;
+      // A product with a uniform grid the host finished after the forward
+      // submissions (lab04's backward: the mean's gradient times a part):
+      // it cannot join an earlier submission; per op it is a host pass, and
+      // its rows feed the next NPU stage without a pack. Products of stages
+      // join their forward submission instead (a lone one is dropped).
+      const auto& pn = g[size_t(st.node)];
+      const bool product = kd == Kind::Add && (st.combine >> 8 & 3) == 1 && (st.src < 0 || st.src2 < 0) &&
+                           [&] {
+                             for (size_t a : {size_t(0), size_t(1)})
+                               if (const auto* t = T(pn, a); t && !t->sizes.empty() && uniform(st.node, t, 0)) return true;
+                             return false;
+                           }();
+      engine = engine || kd == Kind::Conv || kd == Kind::BnB || dx || unary || product;
+      lone_ok = lone_ok || dx || cpu_per_op || unary || product;
     }
     if (engine && (sub.stages.size() >= 2 || lone_ok)) continue;
     // Only the stage that opened the submission is banned: the others joined
