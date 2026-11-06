@@ -117,8 +117,8 @@ struct Exec {
   std::vector<int> pidx=std::vector<int>(5,-1);
   std::vector<Entry> pstream;
   std::vector<std::vector<Entry>> prerequisite_runs{5};
-  std::vector<CoefTarget> coef{5};
-  std::vector<std::optional<CoefficientWindow>> coefficient_plans{5};
+  std::vector<std::vector<CoefTarget>> coef{5};
+  std::vector<std::vector<CoefficientWindow>> coefficient_plans{5};
   const Node& node(size_t k)const{return nodes.at(k);}
   const Tensor& planned_tensor(gradient_source::Read read)const{assert(read.operand==0);return nodes.at(size_t(read.reader)).input;}
   coefficient_layout::Plan matrix(size_t,int64_t blocks,int64_t chunks,int64_t){return coefficient_layout::matrix(blocks,chunks,2,10);}
@@ -157,10 +157,10 @@ SETUP
   assert(wide.pstream[0].descriptor.out_rs==1024 && wide.pidx[0]!=wide.pidx[1]);
   Handler matrix{&Exec::matrix},identity{&Exec::identity},missing;
   e.S[1].handler=&matrix;e.S[2].handler=&identity;
-  e.coef[0]={1,0};e.coef[1]={2,1};e.cin[1]=256;
+  e.coef[0]={{1,0}};e.coef[1]={{2,1}};e.cin[1]=256;
   e.declare_coefficient_layouts();
-  assert(e.coefficient_plans[0] && e.coefficient_plans[1] && !e.coefficient_plans[2]);
-  const auto& a=*e.coefficient_plans[0];const auto& b=*e.coefficient_plans[1];
+  assert(e.coefficient_plans[0].size()==1 && e.coefficient_plans[1].size()==1 && e.coefficient_plans[2].empty());
+  const auto& a=e.coefficient_plans[0][0];const auto& b=e.coefficient_plans[1][0];
   assert(a.descriptor.groups==1 && a.descriptor.wp==18 && a.descriptor.coef==2 && a.descriptor.chunks==2);
   assert(a.descriptor.coef_slot==10 && a.layout.object_stride==10 && a.layout.writes.size()==2);
   assert(b.descriptor.coef_slot==b.layout.object_stride && b.layout.writes.size()==2);

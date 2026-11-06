@@ -151,6 +151,17 @@ operation and a channel broadcast per source.
   coefficients in the prologue (bf16 scale), while the host-published value
   differs by about 1 bf16 ulp on 128 channels. TODO: one arithmetic for both
   views (revisit when a graph compares a BN output read on both sides).
+  The planner follows a contiguous clone to its source (`from()` in
+  `step_planner.inc`): lab04's residual `x + x_in` with `x_in = x.clone()`
+  is the same skip sum as `x + x`, and autograd's in-place sum of the two
+  gradients (`add_`) becomes the act backward's skip source when nothing else
+  reads its buffer. In one chain the stem's BatchNorm then feeds two
+  prologues (the next conv and the residual add): the forward executor runs
+  one coefficient write per consumer, each in that consumer's layout, and
+  the first saves the statistics (`coef` in `chain_executor.inc`).
+  `run_clone_planner.py` and `run_clone_residual_hw.py` (bit-equal graph
+  steps, every planned stage on the NPU, within 1 % of CPU fp32) cover it.
+  TODO: an in-place skip sum as its own stage (rows written back into self).
 
 TODO: the cost of the ones source (a second window read per tile), and a
 two-op affine as one stage, are speed work for step 8.

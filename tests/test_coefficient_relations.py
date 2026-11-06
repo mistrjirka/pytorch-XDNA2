@@ -35,7 +35,7 @@ struct Exec {
   std::vector<Stage> S;
   std::vector<std::vector<int>> users{5};
   std::vector<bool> stats=std::vector<bool>(5,false);
-  std::vector<Target> coef=std::vector<Target>(5);
+  std::vector<std::vector<Target>> coef=std::vector<std::vector<Target>>(5);
   std::string reason;
   bool skip(const char* why){reason=why;return false;}
   float activation(size_t k){return S.at(k).slope;}
@@ -49,25 +49,27 @@ int main(){
     if(mode==1){e.users[1]={3};e.users[3]={4};}
     if(mode==2){e.users[1]={3};e.users[3]={4};e.S[4].src=0;}
     if(mode==3)e.users[1]={0}; // No coefficient input capability.
-    if(mode==4){e.users[1]={2,3};e.users[3]={4};} // Two real consumers remain unsupported.
+    if(mode==4){e.users[1]={2,3};e.users[3]={4};} // Two consumers: one coefficient write each.
     if(mode==5)e.S[1].src=-1;
     if(mode==6)e.S[1].src=5;
     const bool ok=e.declare_coefficient_relations(1);
-    assert(ok==(mode<4));
+    assert(ok==(mode<5));
     if(mode>=5){for(bool stat:e.stats)assert(!stat);assert(e.reason=="coefficient source has no declared stage");continue;}
     assert(e.stats[0]);for(size_t i=1;i<e.stats.size();++i)assert(!e.stats[i]);
-    const auto& target=e.coef[1];
-    if(mode==0)assert(target.stage==2 && target.slot==0 && target.slope==1.f);
-    if(mode==1 || mode==2)assert(target.stage==4 && target.slot==(mode==2?1:0) && target.slope==0.2f);
-    if(mode==3)assert(target.stage==-1);
-    if(mode==4){assert(target.stage==4 && target.slope==0.2f);assert(e.reason=="a BatchNorm with several consumers");}
+    const auto& targets=e.coef[1];
+    if(mode==0)assert(targets.size()==1 && targets[0].stage==2 && targets[0].slot==0 && targets[0].slope==1.f);
+    if(mode==1 || mode==2)assert(targets.size()==1 && targets[0].stage==4 && targets[0].slot==(mode==2?1:0) && targets[0].slope==0.2f);
+    if(mode==3)assert(targets.empty());
+    // The BatchNorm's own consumer first, then the activation's, each with its slope.
+    if(mode==4)assert(targets.size()==2 && targets[0].stage==2 && targets[0].slope==1.f &&
+                      targets[1].stage==4 && targets[1].slope==0.2f && e.reason.empty());
   }
   // Source/consumer position and activation slope are data, not role tags.
   for(float slope:{0.f,0.125f,1.f}){
     Exec e;e.S={{1,&affine,slope},{3,&opaque},{0,&consumer},{-1,&opaque},{-1,&opaque}};
     e.users[1]={0};e.users[0]={2};
     assert(e.declare_coefficient_relations(1));
-    assert(e.stats[3] && e.coef[1].stage==2 && e.coef[1].slot==0 && e.coef[1].slope==slope);
+    assert(e.stats[3] && e.coef[1].size()==1 && e.coef[1][0].stage==2 && e.coef[1][0].slot==0 && e.coef[1][0].slope==slope);
   }
 }
 '''

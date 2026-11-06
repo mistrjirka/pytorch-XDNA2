@@ -1299,7 +1299,7 @@ struct Exec : ExecBase {
 
   // Streams: per stage its block streams (sk[k]); a BatchNorm's coef runs.
   struct CoefRun {
-    size_t bn;
+    size_t bn, target;  // target: index into coef[bn]
     coefficient_layout::Placement destination;
   };
 
@@ -1350,8 +1350,10 @@ struct Exec : ExecBase {
   bool up0 = false;
   Grid g = Grid(0, 0, 0);
   std::vector<std::vector<int>> users = per_stage<std::vector<int>>();
-  std::vector<CoefTarget> coef = per_stage<CoefTarget>();
-  std::vector<std::optional<CoefficientWindow>> coefficient_plans = per_stage<std::optional<CoefficientWindow>>();
+  // Per BatchNorm, every prologue that applies its coefficients (one coef
+  // write each, in that consumer's layout; the first also saves the stats).
+  std::vector<std::vector<CoefTarget>> coef = per_stage<std::vector<CoefTarget>>();
+  std::vector<std::vector<CoefficientWindow>> coefficient_plans = per_stage<std::vector<CoefficientWindow>>();
   std::vector<bool> stats = per_stage<bool>(false);
   std::vector<float> mean_value = per_stage<float>(0.f);  // a mean stage's result (publish_mean_statistics)
   // Unary stages a conv stage's stream exports (declare_unary_relations), in C
@@ -1520,17 +1522,19 @@ struct Exec : ExecBase {
   }
   void declare_coefficient_layouts() {
     for (size_t k = 0; k < n_st; ++k) {
-      if (coef[k].stage < 0) continue;
-      const size_t consumer = size_t(coef[k].stage);
-      const auto declare = S.at(consumer).handler->coefficient_destination;
-      TORCH_CHECK(declare, "coefficient consumer has no declared prologue layout");
-      auto layout = (this->*declare)(consumer, Grid::blocks(cin[k]), Grid::bw(cin[k]) / 64, coef[k].slot);
-      WindowStream descriptor;
-      descriptor.groups = 1;
-      descriptor.wp = 18;
-      descriptor.chunks = descriptor.coef = Grid::bw(cin[k]) / 64;
-      descriptor.coef_slot = layout.object_stride;
-      coefficient_plans[k] = CoefficientWindow{std::move(layout), std::move(descriptor)};
+      coefficient_plans[k].clear();
+      for (const auto& target : coef[k]) {
+        const size_t consumer = size_t(target.stage);
+        const auto declare = S.at(consumer).handler->coefficient_destination;
+        TORCH_CHECK(declare, "coefficient consumer has no declared prologue layout");
+        auto layout = (this->*declare)(consumer, Grid::blocks(cin[k]), Grid::bw(cin[k]) / 64, target.slot);
+        WindowStream descriptor;
+        descriptor.groups = 1;
+        descriptor.wp = 18;
+        descriptor.chunks = descriptor.coef = Grid::bw(cin[k]) / 64;
+        descriptor.coef_slot = layout.object_stride;
+        coefficient_plans[k].push_back(CoefficientWindow{std::move(layout), std::move(descriptor)});
+      }
     }
   }
 
@@ -1990,11 +1994,14 @@ struct Exec : ExecBase {
   }
 
   void streams_coef(size_t k) {
-    const auto& plan = coefficient_plans[k].value();
-    for (const auto& placement : plan.layout.writes) {
-      coef_runs.push_back({k, placement});
-      coef_stream.push_back(stream.size());
-      add_stream(stream, plan.descriptor);
+    for (size_t d = 0; d < coefficient_plans[k].size(); ++d) {
+      const auto& plan = coefficient_plans[k][d];
+      for (auto placement : plan.layout.writes) {
+        placement.save_statistics = placement.save_statistics && d == 0;  // the stats once per BatchNorm
+        coef_runs.push_back({k, d, placement});
+        coef_stream.push_back(stream.size());
+        add_stream(stream, plan.descriptor);
+      }
     }
   }
 
@@ -2356,24 +2363,29 @@ struct Exec : ExecBase {
       ensure_host_current(t);
       f[size_t(i - 1)] = cpu_alias(t).to(at::kFloat).contiguous();
     }
-    for (int64_t ib = 0; ib < Grid::blocks(cin[k]); ++ib) {
-      auto pp = acquire_packed(kObj);
-      auto* p = static_cast<uint8_t*>(pp->ptr);
-      std::memset(p, 0, kObj);
-      for (size_t i = 0; i < 2; ++i)
-        std::memcpy(p + (i == 0 ? 0 : 1024), f[i].const_data_ptr<float>() + ib * cbw,
-                    static_cast<size_t>(std::clamp<int64_t>(cin_r[k] - ib * cbw, 0, cbw)) * sizeof(float));
-      const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[7].toDouble())};
-      std::memcpy(p + 2048, hdr_f, sizeof hdr_f);
-      std::vector<uint8_t> o(kObj);
-      Src geo;
-      if (coef[k].slope != 1.f) geo.seg = act_segment(coef[k].slope);
-      object(o.data(), geo, 0, cin[k]);
-      std::memcpy(p + 3072, o.data() + 3072, 32);
-      param[k].push_back(pp);
-      sync(pp);
+    // param[k]: per coefficient target its blocks (the prologue header is
+    // the target's); saved[k]: per block, written by the first target's run.
+    const int64_t blocks = Grid::blocks(cin[k]);
+    for (const auto& target : coef[k])
+      for (int64_t ib = 0; ib < blocks; ++ib) {
+        auto pp = acquire_packed(kObj);
+        auto* p = static_cast<uint8_t*>(pp->ptr);
+        std::memset(p, 0, kObj);
+        for (size_t i = 0; i < 2; ++i)
+          std::memcpy(p + (i == 0 ? 0 : 1024), f[i].const_data_ptr<float>() + ib * cbw,
+                      static_cast<size_t>(std::clamp<int64_t>(cin_r[k] - ib * cbw, 0, cbw)) * sizeof(float));
+        const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[7].toDouble())};
+        std::memcpy(p + 2048, hdr_f, sizeof hdr_f);
+        std::vector<uint8_t> o(kObj);
+        Src geo;
+        if (target.slope != 1.f) geo.seg = act_segment(target.slope);
+        object(o.data(), geo, 0, cin[k]);
+        std::memcpy(p + 3072, o.data() + 3072, 32);
+        param[k].push_back(pp);
+        sync(pp);
+      }
+    for (int64_t ib = 0; ib < blocks; ++ib)
       saved[k].push_back(acquire_npu_out(kObj));  // the backward parameter object it saves mean, invstd into
-    }
   }
 
   void results_pool(size_t k) {
@@ -2555,15 +2567,11 @@ struct Exec : ExecBase {
     for (int a : users[b])
       if (const auto activation = S[size_t(a)].handler->coefficient_activation)
         via.emplace_back(a, (this->*activation)(size_t(a)));
-    int n = 0;
+    coef[b].clear();
     for (auto [v, slope] : via)
-      for (int u : users[size_t(v)]) {
-        if (!S[size_t(u)].handler->coefficient_destination) continue;
-        coef[b] = {u, S[size_t(u)].src == v ? 0 : 1, slope};
-        ++n;
-      }
-    // TODO(B2/B3): declare a separate coefficient write per compatible consumer.
-    if (n > 1) return skip("a BatchNorm with several consumers");
+      for (int u : users[size_t(v)])
+        if (S[size_t(u)].handler->coefficient_destination)
+          coef[b].push_back({u, S[size_t(u)].src == v ? 0 : 1, slope});
     return true;
   }
 
@@ -2939,11 +2947,11 @@ struct Exec : ExecBase {
     }
   }
   void declare_coef_program_stages(size_t k) {
-    if (coef[k].stage < 0) return;
-    const auto& plan = coefficient_plans.at(k).value();
-    StreamList entry;
-    add_stream(entry, plan.descriptor);
-    schedule_stream(entry.at(0), plan.layout.writes.size());
+    for (const auto& plan : coefficient_plans.at(k)) {
+      StreamList entry;
+      add_stream(entry, plan.descriptor);
+      schedule_stream(entry.at(0), plan.layout.writes.size());
+    }
   }
   void declare_sum_program_stages(size_t k) {
     program_stages.insert(program_stages.end(), size_t(Grid::blocks(cout[k])), normal_recipes.at(k).value().needs);
@@ -2977,10 +2985,10 @@ struct Exec : ExecBase {
     else if (!parts[k].empty()) streams_cat_conv(k);
     else streams_conv(k);
   }
-  void lower_coef(size_t k) { if (coef[k].stage >= 0) streams_coef(k); }
+  void lower_coef(size_t k) { if (!coef[k].empty()) streams_coef(k); }
   void lower_max(size_t k) { if (mx[k]) streams_max(k); }
   void host_window(size_t k) { if (tc[k]) host_tconv(k); else host_conv(k); }
-  void host_coefficients(size_t k) { if (coef[k].stage >= 0) host_coef(k); }
+  void host_coefficients(size_t k) { if (!coef[k].empty()) host_coef(k); }
   void no_stage_work(size_t) {}
 
   void streams() {
@@ -3280,12 +3288,12 @@ struct Exec : ExecBase {
     }
     for (size_t q = 0; q < coef_runs.size(); ++q) {
       const auto& run = coef_runs[q];
-      const size_t k = run.bn, u = size_t(coef[k].stage);
+      const size_t k = run.bn, u = size_t(coef[k].at(run.target).stage);
       auto& t = targets[coef_stream[q]];
       const auto& destination = run.destination;
       const Target dest{bbuf[u].at(destination.buffer_block)->bo, destination.byte_offset(kObj)};
       t[0] = {{stat[size_t(S[k].src)].at(destination.source_block)->bo, 0}};
-      t[1] = {{param[k].at(destination.source_block)->bo, 0}};
+      t[1] = {{param[k].at(run.target * size_t(Grid::blocks(cin[k])) + destination.source_block)->bo, 0}};
       // Region 1: the dX epilogue's copy of the object (unused: the backward
       // chain writes its own).
       t[2] = {dest, {scratch->bo, 0}};

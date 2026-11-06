@@ -714,9 +714,29 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   std::vector<int> stage_of(static_cast<size_t>(nn), -1);
   // The stage whose node made t whole as its output j (default 0).
   // ... or the in-place activation stage that wrote it last.
+  // A contiguous clone (lab04's `x_in = x.clone()`) is its input's value as
+  // the clone read it: a stage reading it links to that value's stage. Reads
+  // are per node, so a later in-place write of the source (the reason for the
+  // clone) does not change what the clone's read names. The clone node
+  // itself stays a host node, a lazy alias (clone_xdna), for host readers.
+  auto clone_source = [&](int pr, const Tensor* t) -> const Tensor* {
+    const auto& cn = g[size_t(pr)];
+    if (cn.op != "aten::clone." || !T(cn, 0) || cn.args.size() < 2) return nullptr;
+    const auto& format = cn.args[1];  // c10::MemoryFormat: 0 contiguous, 1 preserve
+    if (format.kind != Value::None && (format.kind != Value::Scalar || (num(format) != 0 && num(format) != 1))) return nullptr;
+    auto f = fresh.find(t->sid);
+    return f != fresh.end() && f->second.first == pr && f->second.second == 0 ? T(cn, 0) : nullptr;
+  };
   auto from = [&](int i, const Tensor* t, int j = 0) {
     if (!whole(t)) return -1;
-    const int pr = producer_of(i, t);
+    int pr = producer_of(i, t);
+    while (pr >= 0 && j == 0) {
+      const auto* source = clone_source(pr, t);
+      if (!source || !whole(source)) break;
+      i = pr;
+      t = source;
+      pr = producer_of(i, t);
+    }
     if (pr < 0) return -1;
     auto f = fresh.find(t->sid);
     if (f != fresh.end() && f->second.first == pr && f->second.second == j) return stage_of[size_t(pr)];
@@ -830,9 +850,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     return kind_of(b) == int(Kind::BnB) || kind_of(b) == int(Kind::Sum) ? b : -1;
   };
   std::unordered_set<int> fused_adds;
+  // a + b with alpha 1. Autograd accumulates a gradient in place (add_) when
+  // it owns the buffer (a clone's identity backward hands it its input
+  // gradient): the same sum, written into a (from() follows that write).
+  auto unit_sum = [&](const Node& an) {
+    return (an.op == "aten::add.Tensor" || an.op == "aten::add_.Tensor") && an.args.size() >= 3 && num(an.args[2]) == 1.0;
+  };
   auto skip_add = [&](int a, Stage& st) {
     const auto& an = g[size_t(a)];
-    if (an.op != "aten::add.Tensor" || an.args.size() < 3 || num(an.args[2]) != 1.0) return false;
+    if (!unit_sum(an)) return false;
     for (size_t u : {0, 1}) {
       const auto* tu = T(an, u);
       const auto* tv = T(an, 1 - u);
@@ -941,16 +967,21 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   };
   // Whether add node a is read by a LeakyReLU backward later (that stage then
   // takes the sum as FromSkip).
+  // An in-place sum (add_) is read through its self argument; the chain does
+  // not write self, so its act backward must be self's only later reader.
   auto read_by_act_bwd = [&](int a) {
-    const auto* out = g[size_t(a)].out.empty() || !g[size_t(a)].out[0] ? nullptr : &*g[size_t(a)].out[0];
+    const auto& an = g[size_t(a)];
+    const bool inplace = !an.out_alias.empty() && an.out_alias[0] >= 0;
+    const Tensor* out = inplace ? T(an, size_t(an.out_alias[0])) : an.out.empty() || !an.out[0] ? nullptr : &*an.out[0];
     if (!out) return false;
-    for (int i = a + 1; i < nn; ++i)
-      if ((g[size_t(i)].op == "aten::leaky_relu_backward." || g[size_t(i)].op == "aten::threshold_backward.") &&
-          producer_of(i, T(g[size_t(i)], 0)) == a &&
-          T(g[size_t(i)], 0)->sid == out->sid) {
-        return true;
-      }
-    return false;
+    bool read = false;
+    for (int i = a + 1; i < nn; ++i) {
+      const bool act_bwd = (g[size_t(i)].op == "aten::leaky_relu_backward." || g[size_t(i)].op == "aten::threshold_backward.") &&
+                           producer_of(i, T(g[size_t(i)], 0)) == a && T(g[size_t(i)], 0)->sid == out->sid;
+      if (act_bwd) read = true;
+      else if (inplace && read_of(i, out)) return false;
+    }
+    return read;
   };
 
   // Whether node i's output 0 is read as a channel slice (a cat's backward).
@@ -1437,8 +1468,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             const int a = producer_of(r, t);
             if (a < 0) break;
             const auto& an = g[size_t(a)];
-            if (an.op != "aten::add.Tensor" || an.args.size() < 3 || num(an.args[2]) != 1.0 || !T(an, 0) ||
-                !T(an, 1) || T(an, 0)->sizes != T(an, 1)->sizes) {
+            if (!unit_sum(an) || !T(an, 0) || !T(an, 1) || T(an, 0)->sizes != T(an, 1)->sizes) {
               break;
             }
             for (size_t u : {0, 1}) {
@@ -1543,13 +1573,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // skip sum no act backward takes.
       Stage sk;
       sk.node = i;
+      // TODO: an in-place skip sum as its own stage (its rows written back
+      // into self); revisit when a graph leaves one to the host.
       if (n.op == "aten::add.Tensor" && skip_add(i, sk) && !read_by_act_bwd(i)) {
         sk.kind = Kind::Sum;
         sk.result_recipe.publication = backward_results::Rows{};
         if (place(sk, "bwd", grid_of(*T(n, 0)), {sk.dz, sk.skip}, low->needs) < 0) {
           why = "skip add: operands in another submission";
         }
-      } else if (n.op == "aten::add.Tensor" && skip_add(i, sk)) {
+      } else if (skip_add(i, sk) && read_by_act_bwd(i)) {
         why = "";  // the act backward that reads it takes it (FromSkip)
       } else {
         const auto *a = T(n, 0), *b = T(n, 1);

@@ -47,13 +47,13 @@ struct Exec : Base {
   std::vector<Stage> S{1};
   std::vector<int64_t> cin{128},cout{128};
   std::vector<bool> tc{false},s2{false},mx{false};
-  std::vector<CoefTarget> coef{1};
+  std::vector<std::vector<CoefTarget>> coef{1};
   std::vector<std::optional<SplitRows>> splits{1};
   std::vector<std::optional<std::vector<Geometry>>> declared_parts{1};
   std::vector<std::array<std::optional<forward_row_values::Source>,2>> source_plans{1};
   std::vector<std::optional<Normal>> normal_recipes{1};
   std::vector<std::optional<TapRecipe>> tap_recipes{1};
-  std::vector<std::optional<CoefficientWindow>> coefficient_plans{1};
+  std::vector<std::vector<CoefficientWindow>> coefficient_plans{1};
   std::vector<StreamList> geometry_streams{1};
   std::vector<StreamList> prerequisite_runs{1};
   std::vector<program_stream::ScheduledKernel> program_stages;
@@ -130,12 +130,12 @@ SETUP
     pooled.mx[0]=false;declared(pooled,{});
   }
   // Coefficient runs follow their consumer's declared placements.
-  Exec bn;bn.S[0].handler=&coefs;bn.coef[0].stage=0;
+  Exec bn;bn.S[0].handler=&coefs;bn.coef[0]={{0}};
   WindowStream d;d.groups=1;d.wp=18;d.chunks=d.coef=2;d.coef_slot=1;
-  bn.coefficient_plans[0]=Exec::CoefficientWindow{coefficient_layout::matrix(1,2,2,10),d};
+  bn.coefficient_plans[0]={Exec::CoefficientWindow{coefficient_layout::matrix(1,2,2,10),d}};
   StreamList entry;add_stream(entry,d);
-  declared(bn,StreamList(bn.coefficient_plans[0]->layout.writes.size(),entry[0]));
-  bn.coef[0].stage=-1;declared(bn,{});
+  declared(bn,StreamList(bn.coefficient_plans[0][0].layout.writes.size(),entry[0]));
+  bn.coef[0].clear();bn.coefficient_plans[0].clear();declared(bn,{});
   // Prerequisites are separate submissions, declared before the main stream.
   Exec prerun;prerun.S[0].handler=&max;prerun.mx[0]=true;prerun.geometry_streams[0]={reduce};
   prerun.prerequisite_runs[0]={stream("phase"),stream("pool")};prerun.declare_forward_schedule();
