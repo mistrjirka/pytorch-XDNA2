@@ -118,7 +118,7 @@ for name in ("run_view_safety.py", "run_gemm_safety.py", "run_tensor_semantics.p
              "run_runtime_hygiene.py", "run_conv_epilogue.py", "run_lazy_composite.py", "run_build_wait.py",
              "run_norm_backward.py", "run_loss_warnings.py",
              "run_async_dw.py", "run_regions.py", "run_regions_bn.py",
-             "run_regions_contract.py", "run_lazy_pointwise.py", "run_lazy_graph.py", "run_lazy_chain.py", "run_step_planner.py", "run_unary_planner.py", "run_clone_planner.py", "run_clone_residual_hw.py", "run_conv_prologue.py", "run_conv_multi_source.py", "run_conv1x1.py", "run_complex_views.py", "run_autocast.py", "run_avgpool3d.py", "run_cpu_sparse.py"):
+             "run_regions_contract.py", "run_lazy_pointwise.py", "run_lazy_graph.py", "run_lazy_chain.py", "run_step_planner.py", "run_unary_planner.py", "run_clone_planner.py", "run_clone_residual_hw.py", "run_epilogue_dx_hw.py", "run_conv_prologue.py", "run_conv_multi_source.py", "run_conv1x1.py", "run_complex_views.py", "run_autocast.py", "run_avgpool3d.py", "run_cpu_sparse.py"):
     ok &= script(name)
 print("QUICK CHECK OK" if ok else "QUICK CHECK FAILED")
 sys.exit(0 if ok else 1)

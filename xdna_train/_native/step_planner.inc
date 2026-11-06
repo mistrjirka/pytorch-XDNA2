@@ -849,11 +849,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
 
   // Backward helpers.  The stage that made conv backward c's dY: a
   // BatchNorm backward's dz, or a skip sum (the dY of a conv between blocks
-  // without BatchNorm, e.g. a channel transition).
+  // without BatchNorm, e.g. a channel transition), or an act backward's
+  // epilogue rows (conv-relu nets without BatchNorm: VGG, lab04's perceptual
+  // loss; run_epilogue_dx_hw.py).
   auto dz_of = [&](int c) {
     if (!conv_bwd_ok(g[size_t(c)])) return -1;
     const int b = from(c, T(g[size_t(c)], 0));
-    return kind_of(b) == int(Kind::BnB) || kind_of(b) == int(Kind::Sum) ? b : -1;
+    return kind_of(b) == int(Kind::BnB) || kind_of(b) == int(Kind::Sum) || kind_of(b) == int(Kind::Epi) ? b : -1;
   };
   std::unordered_set<int> fused_adds;
   // a + b with alpha 1. Autograd accumulates a gradient in place (add_) when
