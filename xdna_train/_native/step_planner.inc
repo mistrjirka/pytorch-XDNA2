@@ -1002,6 +1002,23 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   };
 
   // Whether node i's output 0 is read as a channel slice (a cat's backward).
+  // Conv backward i's dX read (whole) by max pool backwards only.
+  auto dx_read_only_by_pool_backward = [&](int i) {
+    const auto& o = g[size_t(i)].out;
+    if (o.empty() || !o[0]) return false;
+    bool any = false;
+    for (int j = i + 1; j < nn; ++j)
+      for (size_t a = 0; a < g[size_t(j)].args.size(); ++a) {
+        bool reads = false;
+        tensors(g[size_t(j)].args[a], [&](const Tensor& t) {
+          reads = reads || (t.sid == o[0]->sid && producer_of(j, &t) == i);
+        });
+        if (!reads) continue;
+        if (!pool_bwd_ok(g[size_t(j)]) || a != 0 || !whole(T(g[size_t(j)], 0))) return false;
+        any = true;
+      }
+    return any;
+  };
   auto read_sliced = [&](int i) {
     const auto& o = g[size_t(i)].out;
     if (o.empty() || !o[0]) return false;
@@ -1379,7 +1396,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             }
             if (source == "dx_outside") {
               if (!(dx_of_pg && gc0 % 128 == 0 && conv_bwd_ok(g[size_t(pg)]) && whole(T(g[size_t(pg)], 0)) &&
-                    dz_of(pg) < 0))
+                    dz_of(pg) < 0 && stage_of[size_t(pg)] < 0))
                 return false;
               // The fusing stage publishes the conv's dX (ConvDx): a dX two act
               // backwards read (a residual head's r + u) stays one host dX.
@@ -1808,6 +1825,19 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         st.dz = b;
         st.gradient_inputs = gradient_source::dense(b, p.stages[size_t(b)].kind == Kind::Sum, gradient_source::dx_operands(i));
         if (place(st, "bwd", grid_of(*T(n, 1)), {b}, low->needs) >= 0) why = "";
+      } else if (conv_bwd_ok(n) && dz_of(i) < 0 && whole(T(n, 0)) && dx_read_only_by_pool_backward(i)) {
+        // A finished dY (a loss gradient part) whose dX only max pool
+        // backwards read (lab04's perceptual VGG): the dX rows as a Dx stage
+        // of the tensor (gradient_source::Dense with no stage); the pool
+        // backward's epilogue reads them as a finished tensor (prepare_pool).
+        // An act backward reading the dX fuses it instead (dx_outside).
+        st.kind = Kind::Dx;
+        st.result_recipe.publication = backward_results::DxRows{};
+        st.result_recipe.sources = {{i, LazyResult::DwOnly}};
+        st.conv = i;
+        st.dz = -1;
+        st.gradient_inputs = gradient_source::dense(-1, false, gradient_source::dx_operands(i));
+        if (place(st, "bwd", grid_of(*T(n, 1)), {}, low->needs) >= 0) why = "";
       }
     } else if (check == "optimizer") {
       // _fused_adam_ / _fused_adamw_: self, grads, exp_avgs, exp_avg_sqs,

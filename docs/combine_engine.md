@@ -138,6 +138,10 @@ operation and a channel broadcast per source.
   unary exports, or a unary of a stage with a mean, stays on the host.
 - Hardware proof of the stream: `build_window_exports_hw.py --prologue-sums`
   adds a statistics variant of the prologue sum (C unchanged, sums exact).
+- `aten::sum` with dtype float32 is the same stage (`Stage::total`): it
+  publishes the channel sums' fp32 total, not divided. A flat perceptual
+  loss's mean is the sum of its parts' fp32 sums (`flat_parts.inc`,
+  `run_flat_parts_hw.py`).
 - TODO: wider sums (several planes: per-plane sums), and a mean finished on
   the NPU when a consumer other than the host reads it (the loss scalar is
   read by the host now).

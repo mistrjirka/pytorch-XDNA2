@@ -100,6 +100,11 @@ check("the 64-channel part's fp32 sum is an NPU stage", sums.get((2, 64, 16, 16)
 conv_dy = [by_seq[seq]["args"][0]["sh"] for seq, op, _ in plan["placement"]
            if op == "aten::convolution_backward_overrideable." and by_seq[seq]["args"][1]["sh"] == [2, 64, 8, 8]]
 check("the conv backward reads its gradient part as a 4-D tensor", conv_dy == [[2, 128, 8, 8]], str(conv_dy))
+# Its dX (dY the finished part gradient) is a Dx stage: only the max pool
+# backward reads it, whose epilogue takes the rows as a finished tensor.
+conv_b = [where for seq, op, where in plan["placement"]
+          if op == "aten::convolution_backward_overrideable." and by_seq[seq]["args"][1]["sh"] == [2, 64, 8, 8]]
+check("conv b's dX of the finished part gradient is a Dx stage", conv_b and conv_b[0].endswith(" dx"), str(conv_b))
 
 # A host read of a flat result (outside the rewritten ops): the assembled parts.
 with torch.no_grad():
