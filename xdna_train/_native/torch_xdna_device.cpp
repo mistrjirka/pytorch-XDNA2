@@ -12187,6 +12187,8 @@ std::vector<at::Tensor> lazy_returns_of(const R& r) {
   }
 }
 
+#include "flat_parts.inc"
+
 // The argument a deferred in-place or out= kernel returns by reference.
 template <class Ret, class... Args>
 Ret lazy_alias_return(int index, Args&... args) {
@@ -12214,13 +12216,52 @@ struct LazyKernel<Name, Fn> {
   static Ret call(Args... args) {
     if (!lazy_graph_enabled() || g_lazy_inside) return Fn(args...);
     static const c10::OperatorHandle op = lazy_find_op(Name.s);
+    static const std::string name = flat_parts::op_name(op);
     auto stack = c10::impl::boxArgs<Args...>(args...);
+    bool substituted = false;
+    {
+      // Plan step 4(e): ops of flat values recorded per part (flat_parts.inc).
+      std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+      const auto& info = lazy_op_info(op);
+      flat_parts::forget_written(info, stack, 0);
+      if constexpr (std::is_reference_v<Ret>) {
+        if (flat_parts::splittable(name) && flat_parts::split_elementwise(op, stack, 0))
+          return lazy_alias_return<Ret>(info.ret_alias.at(0), args...);
+      } else if constexpr (std::is_same_v<Ret, at::Tensor>) {
+        if (name == "aten::mean.")
+          if (auto mean = flat_parts::split_mean(stack[0].toTensor(), stack[1].template toOptional<at::ScalarType>()))
+            return *mean;
+      }
+      substituted = flat_parts::substitute_parts(info, stack, 0);
+    }
+    if (substituted) {
+      // Run on the parts (this kernel again: it records or runs them eagerly).
+      op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), &stack);
+      if constexpr (std::is_reference_v<Ret>) {
+        return lazy_alias_return<Ret>(lazy_op_info(op).ret_alias.at(0), args...);
+      } else {
+        return c10::impl::PopResult<Ret>::call(stack);
+      }
+    }
+    std::vector<at::Tensor> cat_inputs;
+    int64_t cat_dim = 0;
+    if (name == "aten::cat.") {
+      cat_inputs = stack[0].toTensorVector();
+      cat_dim = stack[1].toInt();
+    }
     auto decision = lazy_try_defer(op, &stack);
     if (decision.deferred) {
       if constexpr (std::is_reference_v<Ret>) {
         return lazy_alias_return<Ret>(decision.info->ret_alias.at(0), args...);
       } else {
-        return c10::impl::PopResult<Ret>::call(stack);
+        Ret r = c10::impl::PopResult<Ret>::call(stack);
+        if constexpr (std::is_same_v<Ret, at::Tensor>) {
+          if (!cat_inputs.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+            flat_parts::register_cat(cat_inputs, cat_dim, r);
+          }
+        }
+        return r;
       }
     }
     lazy_prepare_eager(op, stack);
@@ -12291,6 +12332,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("addmm.out", XDNA_LAZY_FN("addmm.out", addmm_out_xdna));
   m.impl("bmm.out", XDNA_LAZY_FN("bmm.out", bmm_out_xdna));
   m.impl("cat", XDNA_LAZY_FN("cat", cat_xdna));
+  m.impl("cat.out", XDNA_LAZY_FN("cat.out", cat_out_xdna));
   m.impl("pow.Tensor_Scalar_out", XDNA_LAZY_FN("pow.Tensor_Scalar_out", pow_scalar_out_xdna));
   m.impl("sum", XDNA_LAZY_FN("sum", sum_xdna));
   m.impl("mean", XDNA_LAZY_FN("mean", mean_xdna));
