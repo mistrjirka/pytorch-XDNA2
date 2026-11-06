@@ -3570,6 +3570,9 @@ struct Exec : ExecBase {
                      cdy_r = per_stage<int64_t>(0), cdx_r = per_stage<int64_t>(0);
   Grid g = Grid(0, 0, 0), gh = Grid(0, 0, 0), gf = Grid(0, 0, 0);
   std::vector<std::shared_ptr<XdnaConvRows>> mask = per_stage<std::shared_ptr<XdnaConvRows>>(), dot = per_stage<std::shared_ptr<XdnaConvRows>>();
+  // A BatchNorm backward's input rows when its z has none (host_source_segment:
+  // the epilogue's host rows of it).
+  std::vector<std::shared_ptr<XdnaConvRows>> bn_input = per_stage<std::shared_ptr<XdnaConvRows>>();
   std::vector<XdnaLazySegment> epi = per_stage<XdnaLazySegment>();
   std::vector<std::vector<std::shared_ptr<XdnaConvRows>>> tensor_rows = per_stage<std::vector<std::shared_ptr<XdnaConvRows>>>();
   std::vector<std::vector<size_t>> sk = per_stage<std::vector<size_t>>();
@@ -4011,6 +4014,18 @@ struct Exec : ExecBase {
     return true;
   }
 
+  // xt as one pending per-channel pointwise (want: its act) of an equally
+  // shaped contiguous bf16 source the host holds (no lazy value, no rows).
+  static std::optional<XdnaLazySegment> host_source_segment(const at::Tensor& xt, XdnaAct want) {
+    const auto value = virtual_value_of(xt);
+    const auto* seg = single_segment(value.get());
+    if (!seg || !seg->source.defined() || seg->act != want || seg->source.sizes() != xt.sizes() ||
+        seg->source.scalar_type() != at::ScalarType::BFloat16 || !seg->source.is_contiguous() ||
+        virtual_value_of(seg->source) || rows_of(seg->source))
+      return std::nullopt;
+    ensure_host_current(seg->source);
+    return *seg;  // a copy: value owns the segment
+  }
   bool prepare_epi_mask(size_t k) {
     // LeakyReLU's backward reads the activation's input, ReLU's its result
     // (threshold_backward): its record ends with the ReLU, and result > 0
@@ -4051,7 +4066,48 @@ struct Exec : ExecBase {
       mask[k] = host_rows(xt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(xt.size(1)));
       flush_for_npu_read(*mask[k]->npu, "conv chain mask");
       host.keep.push_back(mask[k]);
+    } else if (const auto hs = host_source_segment(xt, want)) {
+      // A pending BatchNorm / act over a source the host wrote out (its rows
+      // dropped: unet's upsample and cat read the conv output on the host):
+      // host rows of the source, the segment applied as for NPU rows.
+      // TODO: one host pack; gone once upsample / cat read rows (their
+      // conv output keeps its rows).
+      mask[k] = host_rows(hs->source, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows),
+                          Grid::pad(hs->source.size(1)));
+      flush_for_npu_read(*mask[k]->npu, "conv chain mask source");
+      if (lazy_debug()) std::fprintf(stderr, "lazy mask from a host source: %s\n", c10::str(xt.sizes()).c_str());
+      host.keep.push_back(mask[k]);
+      epi[k] = *hs;
+      epi[k].act = relu ? XdnaAct::Relu : XdnaAct::Leaky;
+      epi[k].slope = declaration.slope();
+      if (S[k].consumer >= 0) {
+        // The BatchNorm's input is that source (z): the mask rows serve it.
+        const auto& zt = *tensor_arg(node(size_t(S[k].consumer)), 1);
+        if (zt.is_alias_of(hs->source)) {
+          bn_input[size_t(S[k].consumer)] = mask[k];
+        } else {
+          auto z = rows_of(zt);
+          if (!z || !g.npu_rows(*z, cw[k])) return skip("a BatchNorm input not in NPU rows");
+          dot[k] = z;
+        }
+      }
+      return true;
     } else {
+      if (lazy_debug()) {
+        const auto v = virtual_value_of(xt);
+        const auto* first = v && !v->segments.empty() ? &v->segments.front() : nullptr;
+        std::fprintf(stderr, "lazy activation input: segments %zu rows %d pending_dx %d composite %d contiguous %d "
+                     "source rows %d sizes %s\n", v ? v->segments.size() : 0, v && v->rows ? 1 : 0,
+                     v && v->pending_dx ? 1 : 0, v ? int(v->composite) : -1, int(xt.is_contiguous()),
+                     first && first->source.defined() && rows_of(first->source) ? 1 : 0, c10::str(xt.sizes()).c_str());
+        // The flush node that returned the segment's source.
+        if (first && first->source.defined())
+          for (const auto& o : order)
+            for (const auto& w : o->outputs)
+              if (auto st = w.lock(); st && st.get() == first->source.storage().unsafeGetStorageImpl())
+                std::fprintf(stderr, "lazy activation input source: #%llu %s done %d\n", (unsigned long long)o->seq,
+                             o->op.operator_name().name.c_str(), int(o->done));
+      }
       return skip("an activation input in another lazy form");
     }
     epi[k] = m && m->seg && !other ? *m->seg : XdnaLazySegment();
@@ -4089,7 +4145,9 @@ struct Exec : ExecBase {
     for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
       const size_t s = sk[k][size_t(ob)];
       const size_t e = size_t(S[k].src);
-      const auto z = rows_block(*rows_of(*tensor_arg(node(k), 1)), cw[k], ob);
+      const auto zr = bn_input[k] ? bn_input[k] : rows_of(*tensor_arg(node(k), 1));
+      if (!zr) return skip("a BatchNorm input without rows");
+      const auto z = rows_block(*zr, cw[k], ob);
       if (!z || z->rs != Grid::bw(cw[k])) return skip("a BatchNorm input of wide rows");  // TODO: a sum source of rs rows
       targets[s][0] = {{sums[e][size_t(ob)]->bo, 0}};
       targets[s][1] = {{param[k][size_t(ob)]->bo, 0}};

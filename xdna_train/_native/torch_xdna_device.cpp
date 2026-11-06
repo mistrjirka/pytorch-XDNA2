@@ -10262,6 +10262,18 @@ convolution_backward_overrideable_xdna(
   }
   async_dw_maybe_kick();
 
+  if (cpu_mask[2] && !cpu_mask[0] && !cpu_mask[1] && grad_output.dim() == 4 && !transposed) {
+    // Only the bias gradient is left (dX and dW on the NPU): the sum of dY
+    // over N, H, W, as convolution_backward computes it, without making the
+    // input and weight host-current (unet: each conv before a BatchNorm).
+    // TODO: dY's channel sums from the stage that wrote it (a BatchNorm
+    // backward's output), no host read of dY.
+    ScopedMappedCpu mapped_phase("aten::convolution_backward.bias");
+    ensure_host_current(grad_output);
+    AdoptHostAllocations adopt;
+    gb = adopt_or_copy(at::sum(cpu_alias(grad_output), {0, 2, 3}));
+    cpu_mask[2] = false;
+  }
   if (cpu_mask[0] || cpu_mask[1] || cpu_mask[2]) {
     ScopedMappedCpu mapped_phase("aten::convolution_backward.cpu_mapped");
     ensure_host_current(grad_output);

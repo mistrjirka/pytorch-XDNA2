@@ -977,8 +977,17 @@ def stream_schedule(*,
     wide_tasks = wide and not srcs and (2 if narrow else 1) * chunks + n_ep_tasks <= 4
     # Narrow wide chains (a BD per core and chunk, 2 groups per iteration)
     # beyond 8 BDs: see gtg below.
-    split_grp = wide and narrow and not wide_tasks and 2 * chunks * ROWS > 8
-    assert not split_grp or chunks * ROWS <= 8, "wide grid: too many chunks per group"
+    # More chunks than A_PART (C 512 + its 1x1 shortcut's dY, 8 sources, 16
+    # chunks: 16 chained BDs + C exhaust a shim tile): the group's chunks go
+    # in parts, each but the last its own task group of B objects and A
+    # chains awaited before the next part reuses their BDs.
+    bpc = ROWS if wide else 1  # BDs per chunk
+    A_PART = 8 // ROWS if wide else 8  # chunks (a wide chunk takes a BD per core)
+    a_parts = [(c, min(c + A_PART, chunks)) for c in range(0, chunks, A_PART)] if srcs and not add else [(0, chunks)]
+    # A group's chained chunks at once: one part's (multi-source), else all.
+    part_chunks = max(c1 - c0 for c0, c1 in a_parts)
+    split_grp = wide and narrow and not wide_tasks and 2 * part_chunks * ROWS > 8
+    assert not split_grp or part_chunks * ROWS <= 8, "wide grid: too many chunks per group"
     if split_grp:
         slots_n = 1
     if wide and not srcs:
@@ -987,19 +996,14 @@ def stream_schedule(*,
         else:
             slots_n = 1
             assert chunks * ROWS <= 8, "wide grid: too many chunks per group"
-    # More chunks than A_PART (C 512 + its 1x1 shortcut's dY, 8 sources, 16
-    # chunks: 16 chained BDs + C exhaust a shim tile): the group's chunks go
-    # in parts, each but the last its own task group of B objects and A
-    # chains awaited before the next part reuses their BDs.
-    bpc = ROWS if wide else 1  # BDs per chunk
-    A_PART = 8 // ROWS if wide else 8  # chunks (a wide chunk takes a BD per core)
-    a_parts = [(c, min(c + A_PART, chunks)) for c in range(0, chunks, A_PART)] if srcs and not add else [(0, chunks)]
     # The core never sees the parts (it reads the same B objects and windows
     # in the same order), so an epilogue only needs its object in the last
     # part's B fill and its x window beside the last part (resnet layer4's
     # dX: 8 dY chunks + 2 skip chunks).
-    # TODO: narrow and stats streams with parts (no network in the census).
-    assert len(a_parts) == 1 or not (narrow or stats), "multi-part input: no narrow or stats streams"
+    # Narrow and stats streams with parts (unet's decoder: a 96-wide cat of
+    # 3 x 64 channels into 64): the statistics geometry object is a fill of
+    # its own before group 0's parts; a narrow iteration's first group leaves
+    # the epilogue / packet object to the second's last part.
     # B objects before chunk c (class order; a chunk's prologue object, then its taps).
     cls_of = [cl for cl, n in enumerate(counts) for _ in range(n)]
     b_before = [0]
@@ -1168,7 +1172,7 @@ def stream_schedule(*,
             # Split groups: the iteration's first group in an awaited task
             # group of its own (its BDs free before the second group's).
             gtg, gw = (rt.task_group(), True) if split_grp and not last else (tg, False)
-            if stats and grp == 0 and not narrow:
+            if stats and grp == 0 and (not narrow or len(a_parts) > 1):
                 rt.fill(("B", 0), b, tap=B_stat_tap, task_group=gtg, wait=gw, tile=Tile(0, 0))
             if (n_b or grp == 0) and len(a_parts) == 1:
                 bt = B_tap
@@ -1198,8 +1202,9 @@ def stream_schedule(*,
                         rt._tasks[-1] = chain_fill(f.fifo, f._rt_data, taps, tp, wait=True)
                     rt.finish_task_group(tp)
                 c0 = a_parts[-1][0]  # its B fill ends with the epilogue object (n_b)
+                n_last = n_b - (k if narrow and (n_ep or n_ex) and not last else 0)
                 rt.fill(("B", 0), b, tap=TensorAccessPattern(
-                    (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (n_b - b_before[c0] * k) * N // 8],
+                    (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (n_last - b_before[c0] * k) * N // 8],
                     [0, 0, 0, 1]), task_group=gtg, wait=gw, tile=Tile(0, 0))
             for col in range(COLS):
                 if srcs:
