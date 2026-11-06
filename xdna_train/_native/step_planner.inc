@@ -830,8 +830,18 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       return true;
     };
     int k = -1;
+    // The submission of its local links when the grid's open one is a later
+    // submission: a pure stage the lazy graph records after the backward
+    // (lab04's L1 sgn of the forward difference) joins its producer's.
+    const int linked = must_local.empty() || must_local[0] < 0 ? -1 : p.stages[size_t(must_local[0])].sub;
+    const bool linked_ok = linked >= 0 && (it == open.end() || it->second != linked) &&
+                           p.subs[size_t(linked)].executor == family && p.subs[size_t(linked)].grid == grid &&
+                           std::all_of(must_local.begin(), must_local.end(),
+                                       [&](int l) { return l >= 0 && p.stages[size_t(l)].sub == linked; });
     if (it != open.end() && can_join(it->second)) {
       k = it->second;
+    } else if (linked_ok && can_join(linked)) {
+      k = linked;
     } else {
       // A new submission at this node; local links cannot cross into it.
       if (!must_local.empty() || program_for(needs).empty()) return -1;

@@ -117,7 +117,8 @@ LOWERINGS = (
                             "aten::pow.Tensor_Scalar", "aten::pow.Tensor_Scalar_out", "aten::neg.", "aten::neg.out"),
      "stages": ("add", "sum"), "executor": "fwd",
      "needs": (), "check": "add",
-     "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool", "unary"), "local": False, "label": "add",
+     "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool", "unary", "dx", "epi"), "local": False,
+              "label": "add",
               "why_producer": "no NPU forward input", "why_place": "inputs not ready"}},
     # Upsample and conv backward stages only when a cat's backward reads
     # their result as channel slices; otherwise an attached epilogue takes them.
