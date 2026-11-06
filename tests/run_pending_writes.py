@@ -169,6 +169,13 @@ def part_data_writes():
               ran and err < 0.03)
 
 
+def link_or_copy(source, target):
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+
+
 def part_lifetime():
     """3: freeing a deferred gradient must not abort the process."""
     stream_dir = dw_stream_dir()
@@ -180,7 +187,10 @@ def part_lifetime():
         copies = []
         for i, scenario in enumerate(("fail_read_then_del", "fail_del_unread", "ok_del_unread")):
             d = os.path.join(scratch, f"dw{i}")
-            shutil.copytree(stream_dir, d)
+            # Hard links (same filesystem): the children only delete dW
+            # streams in their copy, and a copy would read every cached
+            # stream (gates/tools/cache_usage.py would count them as used).
+            shutil.copytree(stream_dir, d, copy_function=link_or_copy)
             copies.append((scenario, d))
         for scenario, d in copies:
             r = run_child(scenario, d)

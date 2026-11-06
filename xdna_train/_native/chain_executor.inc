@@ -4072,7 +4072,12 @@ struct Exec : ExecBase {
     TORCH_CHECK(plan.gradient, "backward stage has no planned gradient read");
     const auto read = plan.tensors.at(*plan.gradient);
     const auto* gt = tensor_arg(*order[size_t(read.reader)], size_t(read.operand));
-    if (!gt) return skip("an outside gradient the stages cannot read");
+    if (!gt) {
+      if (lazy_debug())
+        std::fprintf(stderr, "lazy outside gradient: %s operand %d is not a tensor\n",
+                     order[size_t(read.reader)]->op.operator_name().name.c_str(), read.operand);
+      return skip("an outside gradient the stages cannot read");
+    }
     // A dense (dX) read takes the conv's dY channels, an identity pass its own.
     const auto* dense = plan.dense();
     tensor_rows[k][*plan.gradient] = grad_rows(*gt, dense && dense->tensor ? cdy[k] : cw[k]);

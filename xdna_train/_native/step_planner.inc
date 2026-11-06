@@ -924,10 +924,12 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         const auto& cn = g[size_t(c)];
         auto ft = fresh.find(t->sid);
         const bool out0 = ft != fresh.end() && ft->second == std::make_pair(c, 0);
-        // A sum stage's add is its rows (read, not recomputed).
+        // An add a stage computes is a finished term (a sum stage's rows; a
+        // forward add stage's output, e.g. after a lone backward product):
+        // read, not recomputed or claimed as a lazy add.
         const bool add = (cn.op == "aten::add.Tensor" || cn.op == "aten::add_.Tensor") && cn.args.size() >= 3 &&
                          num(cn.args[2]) == 1.0 && T(cn, 0) && T(cn, 1) && T(cn, 0)->sizes == T(cn, 1)->sizes &&
-                         whole(t) && kind_of(stage_of[size_t(c)]) != int(Kind::Sum);
+                         whole(t) && stage_of[size_t(c)] < 0;
         if (add) {
           out.adds.push_back(c);
           decompose(c, 0, T(cn, 0), out);
@@ -1059,6 +1061,31 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     st.result_recipe.publication = backward_results::NoNode{};
     st.result_recipe.sources = {{i, LazyResult::Add}};
     return true;
+  };
+  // Add i (alpha 1) is a gradient sum a backward stage takes: an act /
+  // BatchNorm / conv backward reads it as its gradient (argument 0),
+  // directly or through more such adds (they fuse it as a skip sum or an
+  // extra; it must not become a forward add stage first). A forward residual
+  // add an act backward reads as its mask (argument 1) is not one.
+  std::function<bool(int)> backward_gradient_sum = [&](int i) {
+    const auto& n = g[size_t(i)];
+    if (!unit_sum(n)) return false;
+    const auto* value = n.op == "aten::add_.Tensor" ? T(n, 0) : (!n.out.empty() && n.out[0] ? &*n.out[0] : nullptr);
+    if (!value) return false;
+    for (int j = i + 1; j < nn; ++j) {
+      const auto& args = g[size_t(j)].args;
+      for (size_t a = 0; a < args.size(); ++a) {
+        bool reads = false;
+        tensors(args[a], [&](const Tensor& t) { reads = reads || (t.sid == value->sid && producer_of(j, &t) == i); });
+        if (!reads) continue;
+        const auto* low = catalogue().find(g[size_t(j)].op);
+        const std::string check = low ? low->check : "";
+        if (a == 0 && (check == "activation_backward" || check == "batch_norm_backward" || check == "convolution_backward"))
+          return true;
+        if (a <= 1 && backward_gradient_sum(j)) return true;
+      }
+    }
+    return false;
   };
   // Conv backward i's dX read (whole) by max pool backwards only.
   auto dx_read_only_by_pool_backward = [&](int i) {
@@ -1745,6 +1772,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         // epilogue of its extras); the add runs on the host only if read.
         if (place(sk, "bwd", grid_of(*T(n, 0)), locals, cat.stage_needs("epi")) < 0)
           why = "gradient sum: terms in another submission";
+      } else if (backward_gradient_sum(i)) {
+        // A gradient sum its backward reader takes (skip sum, extra).
+        why = "add: a gradient sum its backward reader takes";
       } else {
         const auto *a = T(n, 0), *b = T(n, 1);
         st.kind = Kind::Add;
@@ -2010,18 +2040,20 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // A tanh / sigmoid backward computes its derivative on the NPU (an
       // export), unlike an identity epilogue the per-op path runs the same.
       const bool unary = st.mask && st.mask->unary();
-      // A product with a uniform grid the host finished after the forward
-      // submissions (lab04's backward: the mean's gradient times a part):
-      // it cannot join an earlier submission; per op it is a host pass, and
-      // its rows feed the next NPU stage without a pack. Products of stages
-      // join their forward submission instead (a lone one is dropped).
+      // An elementwise stage reading a stage's rows (from an earlier
+      // submission: lab04's backward after the host finished a uniform):
+      // per op the host would unpack those rows first; on the NPU its rows
+      // feed the next stage. One of host tensors only stays on the host
+      // (an NPU pass would only add a pack and an unpack).
       const auto& pn = g[size_t(st.node)];
-      const bool product = kd == Kind::Add && (st.combine >> 8 & 3) == 1 && (st.src < 0 || st.src2 < 0) &&
-                           [&] {
-                             for (size_t a : {size_t(0), size_t(1)})
-                               if (const auto* t = T(pn, a); t && !t->sizes.empty() && uniform(st.node, t, 0)) return true;
-                             return false;
-                           }();
+      const bool product = kd == Kind::Add && [&] {
+        for (size_t a : {size_t(0), size_t(1)}) {
+          const auto* t = a < pn.args.size() ? T(pn, a) : nullptr;
+          const int pr = t ? producer_of(st.node, t) : -1;
+          if (pr >= 0 && stage_of[size_t(pr)] >= 0 && !p.stages[size_t(stage_of[size_t(pr)])].dropped) return true;
+        }
+        return false;
+      }();
       engine = engine || kd == Kind::Conv || kd == Kind::BnB || dx || unary || product;
       lone_ok = lone_ok || dx || cpu_per_op || unary || product;
     }
