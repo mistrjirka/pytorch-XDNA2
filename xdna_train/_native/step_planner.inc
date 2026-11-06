@@ -1100,7 +1100,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       p.placement[size_t(i)] = "host: alone in its submission";
       continue;
     }
-    if (check == "convolution") {
+    // A forward op whose output nobody holds has no recorded output (the
+    // capture keeps outputs weakly): no grid to place it on, so the host.
+    // TODO: drop such dead nodes instead of running them (revisit when a
+    // step profile shows one).
+    const bool output_recorded = !n.out.empty() && n.out[0];
+    if ((check == "convolution" || check == "max_pool") && !output_recorded) {
+      why = check == "convolution" ? "conv: output unused (not recorded)" : "pool: output unused (not recorded)";
+    } else if (check == "convolution") {
       why = conv_reason(n);
       if (why.empty()) {
         st.kind = Kind::Conv;
@@ -1744,10 +1751,16 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           st.subtract = difference;
           why = linked(st, *low, n);
           // The negation folds into source 1's prologue only without a pending
-          // BatchNorm or activation there (-act(z) is no affine of z).
-          if (why.empty() && difference && st.src2 >= 0 &&
-              (p.stages[size_t(st.src2)].kind == Kind::Bn || p.stages[size_t(st.src2)].kind == Kind::Act))
-            why = "sub: subtrahend a pending BatchNorm / activation";
+          // BatchNorm or activation there (-act(z) is no affine of z). With
+          // one, or an outside subtrahend (its lazy value may carry one the
+          // plan cannot see), the combine engine subtracts (operation 2), one
+          // rounding too.
+          if (why.empty() && difference &&
+              (st.src2 < 0 || p.stages[size_t(st.src2)].kind == Kind::Bn ||
+               p.stages[size_t(st.src2)].kind == Kind::Act)) {
+            st.subtract = false;
+            st.combine = int64_t(2) << 8;
+          }
           if (why.empty()) why = place_linked(st, *low, n);
         }
       }

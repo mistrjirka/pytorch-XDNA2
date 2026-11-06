@@ -496,7 +496,8 @@ __attribute__((noinline)) static void broadcast_channel(bfloat16 *__restrict row
 // Combine engine (conv3x3w.py --combine): the sum engine's loop (see
 // materialize_half: n halves from one window, source index acc > 0 combines)
 // with a per-source operation. Byte acc of `ops` (sources 4.. use 0): bits
-// 0-1 the operation (0: add, 1: multiply; source 0 always copies), bits 2-5 a
+// 0-1 the operation (0: add, 1: multiply, 2: subtract, acc - source; source
+// 0 always copies), bits 2-5 a
 // broadcast count b (0 = none): the source is one channel, read as channel 0,
 // into channels 0..b-1 (b <= 8). Both round once to nearest even from the
 // exact fp32 result, as torch does. A separate symbol: programs without a
@@ -509,7 +510,7 @@ void combine_half(const bfloat16 *__restrict win, bfloat16 *__restrict pC, int32
   aie::set_rounding(aie::rounding_mode::conv_even);
   const uint32_t mode = acc < 4 ? (uint32_t(ops) >> (8 * acc)) & 0xffu : 0;
   const uint32_t count = (mode >> 2) & 15u;
-  const bool multiply = acc && (mode & 3u) == 1;
+  const uint32_t op = acc ? mode & 3u : 0;
   if (count) broadcast_channel(const_cast<bfloat16 *>(win) + r0 * 8, n * DIM_M, count);
   for (int32_t i = 0; i < n; ++i) {
     bfloat16 *__restrict c = pC + (h + i) * DIM_M * DIM_N;
@@ -520,7 +521,11 @@ void combine_half(const bfloat16 *__restrict win, bfloat16 *__restrict pC, int32
         aie::vector<bfloat16, 64> w = aie::load_unaligned_v<64>(src + j * WIN_R * 8 + z * 64, 8);
         if (acc) {
           const auto x = aie::load_v<64>(o);
-          w = (multiply ? aie::mul(x, w) : aie::add(aie::accum<accfloat, 64>(x), w))
+          // A subtraction is exact in fp32 like the sum, then one rounding:
+          // torch's a - b also when b's prologue is no affine (a ReLU).
+          w = (op == 1   ? aie::mul(x, w)
+               : op == 2 ? aie::sub(aie::accum<accfloat, 64>(x), w)
+                         : aie::add(aie::accum<accfloat, 64>(x), w))
                   .template to_vector<bfloat16>();
         }
         aie::store_v(o, w);

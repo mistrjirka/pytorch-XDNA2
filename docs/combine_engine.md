@@ -10,7 +10,8 @@ operation and a channel broadcast per source.
   `materialize_half` keeps its exact code (verified by disassembly), so no
   image without a combine changes.
 - Byte j of the `ops` argument is source j's mode (sources 4 and later use 0):
-  - bits 0-1: 0 add, 1 multiply. Source 0 always copies.
+  - bits 0-1: 0 add, 1 multiply, 2 subtract (accumulator minus source).
+    Source 0 always copies.
   - bits 2-5: a broadcast count b (0 = none). The source is one channel. Its
     channel 0 goes to channels 0..b-1 (b <= 8), every other channel 0.
 - Products and sums round once to nearest even from the exact fp32 result, as
@@ -54,9 +55,11 @@ operation and a channel broadcast per source.
 - `aten::sub.Tensor` / `aten::sub.out` (alpha 1, equal shapes) are the same
   stage as a plain sum: `negate_prologue` flips source 1's prologue scale and
   shift, and a + (-b) rounds once like torch (negation is exact). The
-  subtrahend's prologue must be an identity: a BatchNorm or activation
-  subtrahend stays on the host (planner), a pending transform skips the
-  submission (executor).
+  subtrahend's prologue must be an identity for that. A subtrahend with a
+  pending BatchNorm or activation (-act(z) is no affine of z), or an outside
+  one (its lazy value may carry such a transform), uses the combine engine's
+  subtract instead (operation 2): a - b in fp32, one rounding, also bit-equal
+  (`run_combine_hw.py` `w - h`, `blend - target`).
 - `run_combine_hw.py`: the broadcast and equal-shape products and two
   differences (both operands NPU stages; one from outside) are bit-equal to
   torch, with no stage skipped.

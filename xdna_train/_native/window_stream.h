@@ -44,7 +44,7 @@ struct Descriptor {
   bool abs = false, sgn = false;
   int64_t saved = 0;
   // _lW: a sum's per-source operations, byte j for source j (conv3x3w
-  // combine): bits 0-1 the operation (0 add, 1 multiply), bits 2-5 a channel
+  // combine): bits 0-1 the operation (0 add, 1 multiply, 2 subtract), bits 2-5 a channel
   // broadcast count. Selects the combine engine.
   int64_t combine = 0;
 
@@ -355,11 +355,12 @@ struct Sum {
       : groups(groups), wp(wp), channels(channels), combine(combine) {
     if (groups <= 0 || wp <= 0 || channels <= 0 || channels % 64)
       throw std::runtime_error("normal sum needs a positive grid and whole channel chunks");
-    // Two sources: bytes 0 and 1 only, each operation 0 / 1 and a broadcast
-    // count <= 8 (conv3x3w.stream_schedule checks the same).
+    // Two sources: bytes 0 and 1 only, each operation 0 / 1 / 2 (add,
+    // multiply, subtract) and a broadcast count <= 8 (conv3x3w.stream_schedule
+    // checks the same).
     for (int j = 0; j < 2; ++j) {
       const int64_t mode = combine >> (8 * j) & 0xff;
-      if ((mode & 3) > 1 || (mode >> 2) > 8) throw std::runtime_error("invalid sum source operation");
+      if ((mode & 3) > 2 || (mode >> 2) > 8) throw std::runtime_error("invalid sum source operation");
     }
     if (combine < 0 || combine >> 16) throw std::runtime_error("sum operations name only its two sources");
   }

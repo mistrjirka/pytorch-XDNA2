@@ -663,11 +663,11 @@ def stream_schedule(*,
     selection = select_window_program(engines, program)
     assert not exports or selection is not None, "exports need a selected program with their unary fragments"
     # Combine: byte j of `combine` is source j's operation (bits 0-1: 0 add,
-    # 1 multiply; source 0 copies) and broadcast count (bits 2-5, <= 8).
+    # 1 multiply, 2 subtract; source 0 copies) and broadcast count (bits 2-5, <= 8).
     assert not combine or (add >= 2 and selection is not None and 0 < combine < 1 << 32), \
         "combine is a selected sum of at least two sources"
-    assert all((combine >> 8 * j & 3) < 2 and (combine >> 8 * j + 2 & 15) <= 8 and combine >> 8 * j + 6 & 3 == 0
-               for j in range(4)), "combine: operation 0 / 1, broadcast count <= 8 per source"
+    assert all((combine >> 8 * j & 3) < 3 and (combine >> 8 * j + 2 & 15) <= 8 and combine >> 8 * j + 6 & 3 == 0
+               for j in range(4)), "combine: operation 0 / 1 / 2, broadcast count <= 8 per source"
     assert not combine >> 8 * min(add, 4), "combine names only the stream's sources"
     kept = program_keeps(program) if selection is None else selection.bodies
     if selection is not None:

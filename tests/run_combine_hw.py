@@ -5,8 +5,9 @@ A 1x1 head conv exports tanh(o[:, :3]) and sigmoid(o[:, 3:4]) (planner
 "unary" stages); their product broadcasts the 1-channel mask into the 3
 channels, and t * t multiplies two equal-shape tensors. Both run as "add"
 stages with a combine operation in the head's forward submission. Two
-differences (t - blend, blend - target with an outside target) negate their
-second operand's prologue. The blend's clamp is a unary export of
+differences: t - blend negates its second operand's prologue; blend - target
+(an outside target) uses the combine engine's subtract, and so does w - h of a
+second net (h a pending activation: -act(z) is no affine of z). The blend's clamp is a unary export of
 the combine stage. Operations with a constant ((t + 1) / 2, 1 - m,
 t * std + mean with per-channel std and mean) are x's prologue times ones. The oracle
 is torch's bf16 mul on the CPU applied to the t and m the NPU published: one
@@ -185,6 +186,47 @@ for name, (got, want) in checks.items():
         where = (got.view(torch.int16) != want.view(torch.int16)).nonzero()[:4].tolist()
         print(name, [(i, float(got[tuple(i)]), float(want[tuple(i)])) for i in where], flush=True)
 assert not any(mismatches.values()), mismatches
+skipped = [line for line in debug_log.read_text().splitlines() if "not run" in line]
+assert not skipped, skipped
+
+
+# The combine engine's subtract (operation 2): a subtrahend with a pending
+# activation, h = relu(conv) in the same submission. Its own net: the head
+# above leaves no program room for one more prologue source.
+# Bias-free convs: the conv feeding the difference defers its bias to the
+# consumer's prologue (rounding z, then z + bias), while the published second
+# call adds it before rounding, so with a bias the two calls differ by 1 ulp.
+# TODO: a conv bias applied before the conv's own rounding in every reader
+# (torch rounds once); revisit with the prologue kernel change (see the
+# signed-zero TODO above).
+class ActDifference(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.c1 = nn.Conv2d(64, 64, 3, padding=1, bias=False)
+        self.c2 = nn.Conv2d(64, 64, 3, padding=1, bias=False)
+
+    def forward(self, x):
+        h = F.relu(self.c1(x))
+        return self.c2(x) - h, h, self.c2(x)
+
+
+diff_net = ActDifference().to("xdna", torch.bfloat16)
+diff_opt = torch.optim.Adam(diff_net.parameters(), 1e-3)
+for _ in range(3):
+    diff_opt.zero_grad()
+    d, h, w2 = diff_net(x)
+    (d.float().mean() + h.float().mean()).backward()
+    diff_opt.step()
+with xdna_train.lazy_graph_capture() as nodes:
+    d, h, w2 = diff_net(x)
+    d.cpu()
+differences = [w for _, op, w in C.plan_step_graph(nodes)["placement"] if op == "aten::sub.out"]
+print("act difference", differences, flush=True)
+assert differences and all(w.endswith(" add") for w in differences), differences
+got, want = d.cpu(), w2.cpu() - h.cpu()
+wrong = int((got.view(torch.int16) != want.view(torch.int16)).sum())
+print("act difference mismatches", wrong, flush=True)
+assert not wrong, wrong
 skipped = [line for line in debug_log.read_text().splitlines() if "not run" in line]
 assert not skipped, skipped
 print("COMBINE PRODUCTS EXACT", flush=True)
