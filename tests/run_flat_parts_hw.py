@@ -111,6 +111,11 @@ check("the backward's part products are NPU stages", len(products) == 2 and all(
 conv_b = [where for seq, op, where in plan["placement"]
           if op == "aten::convolution_backward_overrideable." and by_seq[seq]["args"][1]["sh"] == [2, 64, 8, 8]]
 check("conv b's dX of the finished part gradient is a Dx stage", conv_b and conv_b[0].endswith(" dx"), str(conv_b))
+# Conv a's dY sums the first part's gradient (the clone) and the relu path's:
+# an identity sum stage (add_ on the host only if read), then conv a's dX of it.
+conv_a = [where for seq, op, where in plan["placement"] if op == "aten::convolution_backward_overrideable."
+          and by_seq[seq]["args"][1]["sh"] == [2, 64, 16, 16] and by_seq[seq]["args"][9][0]]
+check("conv a's dX of the summed gradient is a Dx stage", len(conv_a) == 1 and conv_a[0].endswith(" dx"), str(conv_a))
 
 # A host read of a flat result (outside the rewritten ops): the assembled parts.
 with torch.no_grad():

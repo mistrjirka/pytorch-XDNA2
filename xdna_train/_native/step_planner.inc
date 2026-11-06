@@ -1002,6 +1002,54 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   };
 
   // Whether node i's output 0 is read as a channel slice (a cat's backward).
+  // Add i (alpha 1, in place or not) of two whole finished gradient terms
+  // (an act backward stage's rows, a Dx / Up / Sum stage's rows, or outside
+  // tensors), at least one a stage's, whose result only conv backwards
+  // (conv_bwd_ok) read as their dY: an extras-only Epi stage summing them.
+  auto conv_dy_sum = [&](int i, Stage& st, std::vector<int>& locals) {
+    const auto& n = g[size_t(i)];
+    if (!unit_sum(n) || !grid_ok(T(n, 0)) || !grid_ok(T(n, 1)) || T(n, 0)->sizes != T(n, 1)->sizes) return false;
+    const bool inplace = n.op == "aten::add_.Tensor";
+    const auto* value = inplace ? T(n, 0) : (!n.out.empty() && n.out[0] ? &*n.out[0] : nullptr);
+    if (!value) return false;
+    bool read = false;
+    for (int j = i + 1; j < nn; ++j)
+      for (size_t a = 0; a < g[size_t(j)].args.size(); ++a) {
+        bool reads = false;
+        tensors(g[size_t(j)].args[a], [&](const Tensor& t) { reads = reads || (t.sid == value->sid && producer_of(j, &t) == i); });
+        if (!reads) continue;
+        if (a != 0 || !conv_bwd_ok(g[size_t(j)]) || !whole(T(g[size_t(j)], 0))) return false;
+        read = true;
+      }
+    if (!read) return false;
+    gradient_source::Sum sum;
+    for (int u : {0, 1}) decompose(i, u, T(n, size_t(u)), sum);
+    int local = 0;
+    std::vector<gradient_source::Finished> extras;
+    locals.clear();
+    for (const auto& term : sum.terms) {
+      if (term.kind != "stage" && term.kind != "rows" && term.kind != "outside") return false;
+      const auto* t = T(g[size_t(term.reader)], size_t(term.operand));
+      if (!whole(t)) return false;
+      const int pr = producer_of(term.reader, t);
+      const int ps = term.kind == "outside" || pr < 0 ? -1 : stage_of[size_t(pr)];
+      extras.push_back(gradient_source::finished(term.reader, term.operand, ps, 0));
+      if (ps >= 0) { ++local; locals.push_back(ps); }
+    }
+    if (!local || extras.size() < 2) return false;
+    st = Stage();
+    st.kind = Kind::Epi;
+    st.node = i;
+    st.legacy_gradient = "out";
+    st.gradient_inputs = gradient_source::Window{};
+    st.extras_only = true;
+    st.extras = std::move(extras);
+    st.sum_adds = sum.adds;
+    st.mask = backward_mask::Plan{{i, 1}, backward_mask::Linear{}};
+    st.result_recipe.publication = backward_results::NoNode{};
+    st.result_recipe.sources = {{i, LazyResult::Add}};
+    return true;
+  };
   // Conv backward i's dX read (whole) by max pool backwards only.
   auto dx_read_only_by_pool_backward = [&](int i) {
     const auto& o = g[size_t(i)].out;
@@ -1177,6 +1225,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
                    : n.args.size() < 2 || n.args[1].kind != Value::None) {
         why = st.total ? "sum: not an fp32 sum" : "mean: a dtype argument";
       } else if (!x || x->dtype != "BFloat16" || x->sizes.size() != 4 || x->sizes[1] > 64) {
+        // TODO: wider sums need the sum stream's reduce fragment over several
+        // 64-channel chunks (conv3x3w.py asserts chunks == 1 with stats; a
+        // design change and a full prebuild). Cost: lab04's 128-channel
+        // perceptual part sums on the host (8.4 M values per step). Revisit
+        // with the next conv3x3w kernel change.
         why = "mean: input not a bf16 grid of at most 64 channels";
       } else if (why = linked(st, *low, n); why.empty()) {
         const int src = st.src;
@@ -1675,6 +1728,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         }
       } else if (skip_add(i, sk) && read_by_act_bwd(i)) {
         why = "";  // the act backward that reads it takes it (FromSkip)
+      } else if (std::vector<int> locals; conv_dy_sum(i, sk, locals)) {
+        // A gradient sum of finished terms that only conv backwards read as
+        // their dY (lab04: the first VGG conv's dY, the clone's part
+        // gradient plus the relu path's): an identity sum stage (a linear
+        // epilogue of its extras); the add runs on the host only if read.
+        if (place(sk, "bwd", grid_of(*T(n, 0)), locals, cat.stage_needs("epi")) < 0)
+          why = "gradient sum: terms in another submission";
       } else {
         const auto *a = T(n, 0), *b = T(n, 1);
         st.kind = Kind::Add;
@@ -1824,6 +1884,17 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         st.conv = i;
         st.dz = b;
         st.gradient_inputs = gradient_source::dense(b, p.stages[size_t(b)].kind == Kind::Sum, gradient_source::dx_operands(i));
+        if (place(st, "bwd", grid_of(*T(n, 1)), {b}, low->needs) >= 0) why = "";
+      } else if (int b = conv_bwd_ok(n) && whole(T(n, 0)) ? dz_of(i) : -1;
+                 b >= 0 && p.stages[size_t(b)].extras_only && p.stages[size_t(b)].node > 0 &&
+                 unit_sum(g[size_t(p.stages[size_t(b)].node)])) {
+        // dY an identity sum stage (conv_dy_sum): the dX of its rows.
+        st.kind = Kind::Dx;
+        st.result_recipe.publication = backward_results::DxRows{};
+        st.result_recipe.sources = {{i, LazyResult::DwOnly}};
+        st.conv = i;
+        st.dz = b;
+        st.gradient_inputs = gradient_source::dense(b, false, gradient_source::dx_operands(i));
         if (place(st, "bwd", grid_of(*T(n, 1)), {b}, low->needs) >= 0) why = "";
       } else if (conv_bwd_ok(n) && dz_of(i) < 0 && whole(T(n, 0)) && dx_read_only_by_pool_backward(i)) {
         // A finished dY (a loss gradient part) whose dX only max pool
