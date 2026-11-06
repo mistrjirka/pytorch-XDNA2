@@ -2444,7 +2444,9 @@ struct Exec : ExecBase {
     // per core and lane group in fp32 (another order: about 1 bf16 ulp).
     double total = 0;
     for (int64_t c = 0; c < cout_r[k]; ++c) total += st.sum[size_t(c)];
-    mean_value[source] = float(total / (st.count * double(cout_r[k])));
+    // An fp32 sum (S[source].total) is the total itself: torch sums bf16 in
+    // fp32 too, in another order (fp32 rounding only).
+    mean_value[source] = S[source].total ? float(total) : float(total / (st.count * double(cout_r[k])));
   }
   void results_mean(size_t k) {
     std::vector<at::Tensor> res;
@@ -5180,6 +5182,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.im2col = st.im2col;
     cs.tconv = st.tconv;
     cs.combine = st.combine;
+    cs.total = st.total;
     cs.subtract = st.subtract;
     cs.scalar = st.scalar;
     cs.scalar_tensor = st.scalar_tensor;

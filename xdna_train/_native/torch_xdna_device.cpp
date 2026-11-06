@@ -10988,6 +10988,7 @@ struct ChainStage {
   bool im2col = false;      // Conv: a 1x1 conv of its input's im2col (im2col_operands)
   bool tconv = false;       // Conv: a 4x4 stride-2 transposed conv (step_plan::tconv_node)
   int64_t combine = 0;      // Add: its sources' operations (step_plan::Stage::combine)
+  bool total = false;       // Mean: an fp32 sum's total (step_plan::Stage::total)
   bool subtract = false;    // Add: a - b (step_plan::Stage::subtract)
   std::string scalar;       // Add: x op constant (step_plan::Stage::scalar)
   int scalar_tensor = 0;    // Add: the tensor's argument (step_plan::Stage::scalar_tensor)

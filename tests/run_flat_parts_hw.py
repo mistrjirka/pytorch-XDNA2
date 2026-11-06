@@ -93,6 +93,10 @@ staged = [op for seq, op, where in plan["placement"]
           if op in elementwise and len(by_seq[seq]["args"][0].get("sh", [])) == 4 and not where.startswith("host")]
 # Forward: sub and x * x per part; backward: pow(d, 1) and * 2 per part.
 check("the per-part elementwise ops are NPU stages", len(staged) >= 8, str(staged))
+# The mean: each part's fp32 sum, on the NPU from the part's x * x stream
+# (TODO: the 128-channel part needs per-plane sums).
+sums = {tuple(by_seq[seq]["args"][0]["sh"]): where for seq, op, where in plan["placement"] if op == "aten::sum."}
+check("the 64-channel part's fp32 sum is an NPU stage", sums.get((2, 64, 16, 16), "").endswith(" mean"), str(sums))
 conv_dy = [by_seq[seq]["args"][0]["sh"] for seq, op, _ in plan["placement"]
            if op == "aten::convolution_backward_overrideable." and by_seq[seq]["args"][1]["sh"] == [2, 64, 8, 8]]
 check("the conv backward reads its gradient part as a 4-D tensor", conv_dy == [[2, 128, 8, 8]], str(conv_dy))

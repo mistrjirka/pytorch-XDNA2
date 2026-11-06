@@ -249,6 +249,7 @@ struct Stage {
   int sub = -1;
   // Add: its sources' operations (conv3x3w combine, byte j for argument j:
   // bits 0-1 0 add / 1 multiply, bits 2-5 a channel broadcast count); 0 a sum.
+  bool total = false;  // Mean of aten::sum (fp32): the channel sums' total, not divided
   int64_t combine = 0;
   bool subtract = false;  // Add: a - b, source 1's prologue negated (exact: -b, then one rounding)
   // Add: x op c with a constant c (a scalar, a 0-dim tensor or one value per
@@ -1153,8 +1154,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     } else if (check == "mean") {
       st.kind = Kind::Mean;
       const auto* x = T(n, 0);
-      if (n.args.size() < 2 || n.args[1].kind != Value::None) {
-        why = "mean: a dtype argument";
+      // aten::sum with dtype float32 (ScalarType 6): the fp32 total.
+      st.total = n.op == "aten::sum.";
+      if (st.total ? n.args.size() < 2 || n.args[1].kind != Value::Scalar || num(n.args[1]) != 6
+                   : n.args.size() < 2 || n.args[1].kind != Value::None) {
+        why = st.total ? "sum: not an fp32 sum" : "mean: a dtype argument";
       } else if (!x || x->dtype != "BFloat16" || x->sizes.size() != 4 || x->sizes[1] > 64) {
         why = "mean: input not a bf16 grid of at most 64 channels";
       } else if (why = linked(st, *low, n); why.empty()) {
