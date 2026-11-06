@@ -82,6 +82,7 @@ LOWERINGS = (
      "gradient_forms": (
          {"terms": ("rows",), "source": "slice"},
          {"terms": ("dx",), "source": "dx"},
+         {"terms": ("dx_outside",), "source": "dx_outside"},
          {"terms": ("up",), "source": "up"},
          {"terms": ("dx", "stage"), "source": "skip"},
          {"terms": ("dx2",), "source": "dx2"},

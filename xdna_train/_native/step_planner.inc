@@ -164,7 +164,7 @@ unsigned fragment_bit(const std::string& name) {
 const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation", "unary", "mean",
                                                  "activation_backward", "batch_norm_backward", "add",
                                                  "upsample_backward", "convolution_backward", "optimizer"};
-const std::unordered_set<std::string> kGradientSources = {"slice", "dx", "up", "skip", "dx2", "dxt", "dx2_pair",
+const std::unordered_set<std::string> kGradientSources = {"slice", "dx", "dx_outside", "up", "skip", "dx2", "dxt", "dx2_pair",
                                                           "pool", "add"};
 
 using step_graph::Tensor;
@@ -922,6 +922,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         if (out0 && (k == int(Kind::Dx) || k == int(Kind::Up) || k == int(Kind::Sum))) return out.terms.push_back({"rows", r, operand});
         if (out0 && cn.op == "aten::convolution_backward_overrideable.") {
           if (dz_of(c) >= 0) return out.terms.push_back({"dx", r, operand});
+          // No backward stage behind its dY (a loss gradient): the dX of the
+          // finished tensor (gradient_source::Dense with no stage).
+          if (conv_bwd_ok(cn) && whole(T(cn, 0))) return out.terms.push_back({"dx_outside", r, operand});
           if (conv_bwd_s2_alone_ok(cn)) return out.terms.push_back({"dx2", r, operand});
           if (conv_bwd_s2_ok(cn)) return out.terms.push_back({"dx2_1x1", r, operand});
           if (tconv_bwd_ok(cn)) return out.terms.push_back({"dxt", r, operand});
@@ -1356,6 +1359,27 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
               st.gradient_inputs = gradient_source::dense(
                   b, p.stages[size_t(b)].kind == Kind::Sum, gradient_source::dx_operands(pg, gc0));
               local = {b};
+              return true;
+            }
+            if (source == "dx_outside") {
+              if (!(dx_of_pg && gc0 % 128 == 0 && conv_bwd_ok(g[size_t(pg)]) && whole(T(g[size_t(pg)], 0)) &&
+                    dz_of(pg) < 0))
+                return false;
+              // The fusing stage publishes the conv's dX (ConvDx): a dX two act
+              // backwards read (a residual head's r + u) stays one host dX.
+              // TODO: several readers of distinct channel slices (a cat after
+              // a loss head), as "dx" allows; revisit when a graph has one.
+              const auto& dx_out = g[size_t(pg)].out;
+              if (dx_out.empty() || !dx_out[0]) return false;
+              for (int j = pg + 1; j < nn; ++j)
+                if (j != i && read_of(j, &*dx_out[0])) return false;
+              st.legacy_gradient = "dx";
+              st.result_recipe.sources = {{pg, LazyResult::ConvDx}};
+              st.conv = pg;
+              st.c0 = gc0;
+              st.dz = -1;
+              st.gradient_inputs = gradient_source::dense(-1, false, gradient_source::dx_operands(pg, gc0));
+              local = {};
               return true;
             }
             if (source == "up") {

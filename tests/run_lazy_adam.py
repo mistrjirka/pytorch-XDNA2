@@ -114,7 +114,7 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
         if step == 1:
             first_two_d_reads = xdna_train.allocator_stats()["npu_adam_d_reads"] - d0
             if fresh_layout:
-                check(f"{opt_name}: second backward reads the initial D packs", first_two_d_reads == 3,
+                check(f"{opt_name}: second backward reads the initial D packs", first_two_d_reads == 4,
                       f"{first_two_d_reads} B buffers")
         if (clip or fresh_layout) and step == 0:
             streams = device._C.record_program_streams(False)
@@ -167,9 +167,9 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
     if not clip:
         # Steady training (no host reads but the loss): parameters and
         # moments stay on the NPU, their tensors unfilled; a read fills one.
-        # Except c3's weight: its dX (dY = the loss gradient, from outside
-        # the chains) runs per op and packs the weight from the host: one
-        # fill per step (TODO in the backend). And the 6 BatchNorm parameters:
+        # c3's dX (dY = the loss gradient, a finished tensor) runs in the
+        # backward chain too (a dense dX of an outside dY) and reads its D
+        # pack: no host fill. Except the 6 BatchNorm parameters:
         # the flat arena steps them on the NPU, the CPU BatchNorm reads them
         # (one fill each per step, until BatchNorm runs on the NPU here).
         # (A warm-up step first: the snapshot reads above left the tensors filled.)
@@ -184,8 +184,8 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
         h1 = xdna_train.allocator_stats()["npu_adam_host_fills"]
         w1 = params["c1.weight"].detach().cpu()
         h2 = xdna_train.allocator_stats()["npu_adam_host_fills"]
-        check(f"{opt_name}: steady steps leave the tensors on the NPU", h1 - h0 == 3 * (1 + 6) and h2 == h1 + 1 and
-              bool(torch.isfinite(w1.float()).all()), f"fills {h1 - h0} in 3 steps (c3, 6 BN parameters), {h2 - h1} for one read")
+        check(f"{opt_name}: steady steps leave the tensors on the NPU", h1 - h0 == 3 * 6 and h2 == h1 + 1 and
+              bool(torch.isfinite(w1.float()).all()), f"fills {h1 - h0} in 3 steps (6 BN parameters), {h2 - h1} for one read")
     stepped = xdna_train.allocator_stats()["npu_adam_params"] - n0
     g_state = xdna_train.allocator_stats()["npu_adam_g_state"] - g0
     f_reads = xdna_train.allocator_stats()["npu_adam_f_reads"] - f0
@@ -203,11 +203,11 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
     check(f"{opt_name}: the dW's G used as it lay" + (" (none: clipped)" if clip else ""), g_state == want,
           f"{g_state} of {stepped}")
     # The chains' B buffers are the engine's packed weights: forward (F, 5
-    # output blocks) from step 2, dX (D, 3 input blocks) once the requested
+    # output blocks) from step 2, dX (D, 4 input blocks with c3's) once the requested
     # layout is packed. Fresh planned state must already supply step 2 above.
     # Cold schema learning can split earlier graphs, so check all later steps
     # separately. Clipping also splits the graph (fewer chains).
-    want_f, want_d = 5 * (n_steps - 1), first_two_d_reads + 3 * (n_steps - 2)
+    want_f, want_d = 5 * (n_steps - 1), first_two_d_reads + 4 * (n_steps - 2)
     check(f"{opt_name}: forward weights read from F", f_reads > 0 if clip else f_reads == want_f, f"{f_reads} B buffers")
     check(f"{opt_name}: dX weights read from D", d_reads > 0 if clip else d_reads == want_d, f"{d_reads} B buffers")
     for (n, tag), (u, bad) in sorted(worst.items()):

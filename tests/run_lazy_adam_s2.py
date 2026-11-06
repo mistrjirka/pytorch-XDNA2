@@ -100,9 +100,9 @@ for (n, tag), bad in sorted(worst.items()):
     check(f"{n} {tag} vs torch fused", bad == 0, f"{bad} values off, steps 2-{STEPS}")
 
 # Steady steps: c1's forward and FromDx2 read F and D, so its tensors stay
-# unfilled (c3's dX of the loss gradient runs per op: one fill per step).
-# The flat arena steps the 8 BatchNorm parameters on the NPU and the CPU
-# BatchNorm reads them back: 8 more fills per step.
+# unfilled; c3's dX of the loss gradient runs in the backward chain (a dense
+# dX of an outside dY) and reads its D. The flat arena steps the 8 BatchNorm
+# parameters on the NPU and the CPU BatchNorm reads them back: 8 fills per step.
 for i in range(4):
     if i == 1:
         h0 = xdna_train.allocator_stats()["npu_adam_host_fills"]
@@ -114,8 +114,8 @@ for i in range(4):
     loss.item()
 st = xdna_train.allocator_stats()
 fills, f_reads, d_reads = st["npu_adam_host_fills"] - h0, st["npu_adam_f_reads"] - f0, st["npu_adam_d_reads"] - d0
-# Per step F: c0 1 + c1 2 + c2 2 + c3 1 output blocks; D: c1 1 input block x 4 phases + c2 2.
-check("steady steps read F and D, host fills only c3's and the BatchNorms'", fills == 3 * (1 + 8) and f_reads == 3 * 6 and d_reads == 3 * 6,
-      f"fills {fills} (c3, 8 BN parameters), F reads {f_reads}, D reads {d_reads} in 3 steps")
+# Per step F: c0 1 + c1 2 + c2 2 + c3 1 output blocks; D: c1 1 input block x 4 phases + c2 2 + c3 2.
+check("steady steps read F and D, host fills only the BatchNorms'", fills == 3 * 8 and f_reads == 3 * 6 and d_reads == 3 * 8,
+      f"fills {fills} (8 BN parameters), F reads {f_reads}, D reads {d_reads} in 3 steps")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

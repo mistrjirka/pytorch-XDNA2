@@ -76,6 +76,8 @@ inline void validate_dx_operands(const DxOperands& operands) {
   if (operands.channel < 0 || operands.channel % 128)
     throw std::invalid_argument("backward dX channel is not block aligned");
 }
+// stage < 0: the dX of a finished gradient (operands.gradient read as a
+// tensor: a loss gradient, no backward stage before the conv).
 struct Dense { int stage; bool prologue; DxOperands operands; };
 struct StageRead { StageRows rows; bool producer_width; };
 struct PoolDx {
@@ -140,6 +142,7 @@ struct ExternalReads {
   void operator()(const Dense& dense) {
     validate_dx_operands(dense.operands);
     (*this)(dense.operands.weight);
+    if (dense.stage < 0) (*this)(dense.operands.gradient);
   }
   void operator()(const StageRead&) {}  // Required stage links carry these rows.
   void operator()(const PhaseDx& phase) {
@@ -179,7 +182,9 @@ Selected localize(Selected selected, Index index) {
   };
   if (auto* window = std::get_if<Window>(&selected))
     for (auto& input : window->inputs) {
-      if (auto* dense = std::get_if<Dense>(&input)) dense->stage = stage(dense->stage);
+      if (auto* dense = std::get_if<Dense>(&input)) {
+        if (dense->stage >= 0) dense->stage = stage(dense->stage);
+      }
       else if (auto* rows = std::get_if<StageRead>(&std::get<Identity>(input).source))
         rows->rows.stage = stage(rows->rows.stage);
     }

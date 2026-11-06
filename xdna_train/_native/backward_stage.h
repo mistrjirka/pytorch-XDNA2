@@ -40,7 +40,8 @@ struct Merged { gradient_source::Merged declaration; };
 struct UpsampleSplit { gradient_source::UpsampleSplit declaration; };
 struct Upsample { gradient_source::UpsampleSplit input; };
 using Source = std::variant<Tensor, StageRows, Merged, UpsampleSplit>;
-struct Dense { size_t stage; bool prologue; gradient_source::DxOperands operands; };
+// tensor: the gradient is a finished tensor (stage unused), not a stage's rows.
+struct Dense { size_t stage; bool prologue; gradient_source::DxOperands operands; std::optional<Tensor> tensor; };
 struct Identity { Source source; bool prologue; size_t width_stage; };
 using Input = std::variant<Dense, Identity>;
 using Window = std::vector<Input>;
@@ -217,11 +218,18 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
   auto& inputs = std::get<Window>(plan.recipe);
   for (const auto& input : selected.inputs) {
     if (const auto* dense = std::get_if<gradient_source::Dense>(&input)) {
-      if (dense->stage < 0 || size_t(dense->stage) >= stages.size())
-        throw std::invalid_argument("invalid backward dense producer");
       const auto& operands = dense->operands;
       gradient_source::validate_dx_operands(operands);
-      inputs.push_back(Dense{size_t(dense->stage), dense->prologue, operands});
+      if (dense->stage < 0) {
+        if (plan.gradient) throw std::invalid_argument("multiple primary backward tensor reads");
+        const auto value = tensor(operands.gradient);
+        plan.gradient = value.value;
+        inputs.push_back(Dense{0, dense->prologue, operands, value});
+        continue;
+      }
+      if (size_t(dense->stage) >= stages.size())
+        throw std::invalid_argument("invalid backward dense producer");
+      inputs.push_back(Dense{size_t(dense->stage), dense->prologue, operands, std::nullopt});
       continue;
     }
     const auto& selected_source = std::get<gradient_source::Identity>(input).source;

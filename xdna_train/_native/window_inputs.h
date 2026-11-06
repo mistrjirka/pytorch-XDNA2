@@ -18,7 +18,9 @@ struct StageRows {
   int64_t block;
   bool follows_output_block;
 };
-struct TensorRows { size_t value; };
+// dense_block: a dense (dX) input's fixed dY block of channels; unset, the
+// block follows the output block at the stage's width (an identity pass).
+struct TensorRows { size_t value; std::optional<int64_t> dense_block = std::nullopt; };
 struct BufferRows { size_t value; };
 using Source = std::variant<StageRows, TensorRows, BufferRows>;
 enum class Weights { Dense, Identity };

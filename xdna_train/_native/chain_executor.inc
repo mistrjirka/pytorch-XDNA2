@@ -3847,6 +3847,16 @@ struct Exec : ExecBase {
     const int64_t c = cw[k], cb = Grid::bw(c);
     for (const auto& input : std::get<backward_inputs::Window>(recipe)) {
       if (const auto* dense = std::get_if<backward_inputs::Dense>(&input)) {
+        if (dense->tensor) {  // a finished gradient: its rows, one source per dY block
+          auto& slot = tensor_rows[k].at(dense->tensor->value);
+          TORCH_CHECK(slot, "backward dense tensor input is not prepared");
+          auto source = std::get<window_inputs::TensorRows>(tensor_source(slot));
+          for (int64_t block = 0; block < Grid::blocks(cdy[k]); ++block) {
+            source.dense_block = block;
+            inputs[k].push_back({source, Grid::bw(cdy[k]) / 64, rows_rs(*slot, cdy[k]), Weights::Dense, dense->prologue});
+          }
+          continue;
+        }
         for (int64_t block = 0; block < Grid::blocks(cdy[k]); ++block)
           inputs[k].push_back({StageRows{dense->stage, block, false}, Grid::bw(cdy[k]) / 64,
                                Grid::bw(cdy[k]), Weights::Dense, dense->prologue});
@@ -3876,6 +3886,7 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       if (const auto* window = std::get_if<backward_inputs::Window>(&S[k].input_plan.recipe)) {
         const bool needs_tensor_rows = std::any_of(window->begin(), window->end(), [](const auto& input) {
+          if (const auto* dense = std::get_if<backward_inputs::Dense>(&input)) return dense->tensor.has_value();
           const auto* identity = std::get_if<backward_inputs::Identity>(&input);
           return identity && std::holds_alternative<backward_inputs::Tensor>(identity->source);
         });
@@ -3896,7 +3907,8 @@ struct Exec : ExecBase {
     if (const auto* rows = std::get_if<window_inputs::StageRows>(&source))
       return out_block(out, rows->stage, rows->block + (rows->follows_output_block ? block : 0));
     if (const auto* rows = std::get_if<window_inputs::TensorRows>(&source))
-      return rows_block(*window_inputs::bound_value(tensor_values.at(rows->value)), cw[k], block);
+      return rows->dense_block ? rows_block(*window_inputs::bound_value(tensor_values.at(rows->value)), cdy[k], *rows->dense_block)
+                               : rows_block(*window_inputs::bound_value(tensor_values.at(rows->value)), cw[k], block);
     const auto& value = buffer_values.at(std::get<window_inputs::BufferRows>(source).value);
     const auto& buffer = window_inputs::bound_value(value.slot);
     const auto target = value.block_channels ? g.block(buffer, *value.block_channels, block) : Target{buffer->bo, 0};
@@ -4043,7 +4055,9 @@ struct Exec : ExecBase {
     const auto read = plan.tensors.at(*plan.gradient);
     const auto* gt = tensor_arg(*order[size_t(read.reader)], size_t(read.operand));
     if (!gt) return skip("an outside gradient the stages cannot read");
-    tensor_rows[k][*plan.gradient] = grad_rows(*gt, cw[k]);
+    // A dense (dX) read takes the conv's dY channels, an identity pass its own.
+    const auto* dense = plan.dense();
+    tensor_rows[k][*plan.gradient] = grad_rows(*gt, dense && dense->tensor ? cdy[k] : cw[k]);
     return true;
   }
 

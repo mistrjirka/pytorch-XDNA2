@@ -161,8 +161,23 @@ int main() {
   stage.results.publication = backward_results::EpilogueRows{};
   planned = plan_backward_inputs(stages, 2);
   for (const auto& input : std::get<Window>(planned.recipe)) assert(!std::get<Identity>(input).prologue);
-  for (const auto& invalid : {gradient_source::Selected{gradient_source::dense(-1, false, gradient_source::dx_operands(7))},
-                              gradient_source::Selected{gradient_source::identity({gradient_source::StageRead{{3, 0}, true}})},
+  // No stage: the dX of a finished gradient, read as the conv's dY tensor.
+  stage.gradient_inputs = gradient_source::dense(-1, false, gradient_source::dx_operands(7));
+  stage.extras.clear();
+  planned = plan_backward_inputs(stages, 2);
+  assert(planned.dense() && planned.dense()->tensor && planned.gradient == planned.dense()->tensor->value &&
+         planned.tensors.at(*planned.gradient).reader == 7 && planned.tensors.at(*planned.gradient).operand == 0);
+  // It is the primary tensor read: a second one is ambiguous.
+  auto outside_twice = gradient_source::dense(-1, false, gradient_source::dx_operands(7));
+  outside_twice.inputs.push_back(gradient_source::Identity{gradient_source::Read{14, 0}});
+  stage.gradient_inputs = outside_twice;
+  {
+    bool rejected = false;
+    try { plan_backward_inputs(stages, 2); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+  }
+  for (const auto& invalid : {gradient_source::Selected{gradient_source::identity({gradient_source::StageRead{{3, 0}, true}})},
                               gradient_source::Selected{gradient_source::identity({gradient_source::Read{-1, 0}})},
                               gradient_source::Selected{gradient_source::dense(0, false, gradient_source::dx_operands(-1))},
                               gradient_source::Selected{gradient_source::dense(0, false, gradient_source::dx_operands(7, 1))},
