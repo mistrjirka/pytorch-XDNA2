@@ -23,7 +23,9 @@ class EngineSpec:
 # Each name compiles one unary operation into the shared export kernel. The
 # value is its bit in UNARY_EXPORT_MASK. Copy exports need no operation bit.
 # The backwards (8, 16, 32) also read the stream's saved window.
-UNARY_OUTPUTS = {"tanh": 1, "sigmoid": 2, "clamp": 4, "tanh_backward": 8, "sigmoid_backward": 16, "clamp_backward": 32}
+# abs and sgn are exact bit functions (an L1 loss and its backward).
+UNARY_OUTPUTS = {"tanh": 1, "sigmoid": 2, "clamp": 4, "tanh_backward": 8, "sigmoid_backward": 16, "clamp_backward": 32,
+                 "abs": 64, "sgn": 128}
 OUTPUTS = tuple(UNARY_OUTPUTS)
 
 ENGINES = {

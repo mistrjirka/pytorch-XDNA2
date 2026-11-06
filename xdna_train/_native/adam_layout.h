@@ -99,4 +99,41 @@ inline StateLayout state_layout(int64_t cin, int64_t cout, int64_t f_s2, int64_t
 inline StateLayout initial_state_layout(int64_t cin, int64_t cout, const std::array<int64_t, 4>& taps) {
   return state_layout(cin, cout, 0, kSlot, 0, taps);
 }
+// A flat arena (adam.py with cin = cout = 0): the Adam stage only, chunk c
+// holding values [1024 c, 1024 c + 1024) of its parameters in torch order;
+// no weight objects, so F and D are placeholders (weight_update.py
+// FLAT_PLACEHOLDER bytes) and P holds only the scalars' rows.
+constexpr int64_t kFlatPlaceholder = 64;
+inline int64_t flat_chunks(int64_t values) {
+  if (values <= 0) throw std::invalid_argument("a flat adam arena needs values");
+  return layout_product(layout_sum(layout_sum(values, kChunk - 1) / kChunk, kCores - 1) / kCores, kCores);
+}
+// One flat stream's chunks: the core and memory-tile state rings are one BD
+// chain each, repeated at most 255 times (dma_program.configure), so a stream
+// runs at most 255 rounds of kCores chunks plus the scalars' object.
+constexpr int64_t kFlatMaxChunks = kCores * 255;
+struct FlatWindow {
+  int64_t first, chunks;
+};
+// A whole arena (a multiple of kCores chunks) as consecutive streams.
+inline std::vector<FlatWindow> flat_windows(int64_t chunks) {
+  if (chunks <= 0 || chunks % kCores) throw std::invalid_argument("invalid flat adam arena");
+  std::vector<FlatWindow> out;
+  for (int64_t first = 0; first < chunks; first += kFlatMaxChunks)
+    out.push_back({first, std::min(kFlatMaxChunks, chunks - first)});
+  return out;
+}
+inline StateLayout flat_layout(int64_t chunks) {
+  if (chunks <= 0 || chunks % kCores) throw std::invalid_argument("invalid flat adam arena");
+  StateLayout out{};
+  out.chunks = chunks;
+  out.d_slot = kSlot;
+  out.state_bytes = size_t(layout_product(chunks, kInObj * 2));
+  out.parameter_bytes = size_t(kRows * kInObj * 2);
+  out.forward_bytes = out.dx_bytes = size_t(kFlatPlaceholder);
+  const auto n = [](int64_t value) { return std::to_string(value); };
+  out.key = "n" + n(chunks) + "_i0_o0_f0_d0";
+  out.args = "--chunks " + n(chunks) + " --cin 0 --cout 0 --f-obs 0 --d-obs 0 --d-slot " + n(kSlot) + " --f-s2 0 --d-s2 0";
+  return out;
+}
 }  // namespace adam_layout

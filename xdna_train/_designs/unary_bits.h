@@ -3,6 +3,13 @@
 
 namespace unary_bits {
 inline bool nan(uint32_t bits) { return (bits & 0x7fffffffU) > 0x7f800000U; }
+// torch.sgn of a bf16 value: +-1, and +0 for +-0 and NaN (torch's CPU kernel
+// gives 0 there too). A subnormal is not flushed.
+inline uint16_t sign(uint16_t bits) {
+  const uint16_t magnitude = bits & 0x7fffU;
+  if (magnitude == 0 || magnitude > 0x7f80U) return 0;
+  return bits & 0x8000U ? 0xbf80U : 0x3f80U;
+}
 inline uint32_t ordered(uint32_t bits) {
   if ((bits & 0x7fffffffU) == 0)
     return 0x80000000U;

@@ -58,7 +58,18 @@ class Cache {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto known = kernels_.find(identity);
     if (known != kernels_.end()) return known->second;
-    auto kernel = load_(identity);
+    Lease kernel;
+    try {
+      kernel = load_(identity);
+    } catch (const std::exception&) {
+      // The firmware holds a bounded number of hardware contexts (CREATE_HWCTX
+      // fails with EINVAL past it: a step of many selected programs). Idle
+      // ones reload on their next use, a context switch they cost anyway.
+      // TODO: the partition should count contexts as a resource (plan B5);
+      // revisit when one step needs more programs than the firmware holds.
+      if (!retire_idle_locked()) throw;
+      kernel = load_(identity);
+    }
     if (!kernel) throw std::runtime_error("program kernel loader returned an empty context");
     kernels_.emplace(identity, kernel);
     return kernel;
@@ -66,13 +77,7 @@ class Cache {
 
   size_t retire_idle() {
     std::lock_guard<std::mutex> lock(mutex_);
-    size_t retired = 0;
-    for (auto it = kernels_.begin(); it != kernels_.end();) {
-      if (it->second.use_count() != 1) { ++it; continue; }
-      it = kernels_.erase(it);
-      ++retired;
-    }
-    return retired;
+    return retire_idle_locked();
   }
 
   explicit Cache(Load load) : load_(std::move(load)) {
@@ -82,6 +87,16 @@ class Cache {
   Cache& operator=(const Cache&) = delete;
 
  private:
+  size_t retire_idle_locked() {
+    size_t retired = 0;
+    for (auto it = kernels_.begin(); it != kernels_.end();) {
+      if (it->second.use_count() != 1) { ++it; continue; }
+      it = kernels_.erase(it);
+      ++retired;
+    }
+    return retired;
+  }
+
   Load load_;
   std::mutex mutex_;
   std::map<Identity, Lease> kernels_;

@@ -14,12 +14,12 @@ from unary_fragments import export_kernel_specs
 
 class UnaryExportsTest(unittest.TestCase):
     def test_kernel_contract_validation(self):
-        for mask in range(64):
+        for mask in range(256):
             spec, = export_kernel_specs(mask, core_word=28, window_rows=198)
             self.assertIn(f"-DUNARY_EXPORT_MASK={mask}", spec.flags)
             self.assertEqual(spec.arguments[1], "a")  # the saved window
             self.assertEqual(spec.arguments[4], "rtp")
-        for field, value in (("mask", -1), ("mask", 64), ("mask", True), ("core_word", 63), ("core_word", -1),
+        for field, value in (("mask", -1), ("mask", 256), ("mask", True), ("core_word", 63), ("core_word", -1),
                              ("window_rows", 1)):
             args = dict(mask=7, core_word=28, window_rows=198)
             args[field] = value
@@ -192,6 +192,14 @@ void packets() {
   for (size_t half=0;half<2;++half) assert(object[half*wire::half_words+wire::saved_word]==1);
   rejects([&] { write(object.data(),object.size(),wide,7,{{SigmoidBackward{},0,96}}); });
   rejects([&] { write(object.data(),object.size(),wide,63,{{ClampBackward{Lower{0},4},0,96}}); });
+  // abs and sgn: bits 6 and 7, needed in the compiled set.
+  assert(encode({Abs{},0,1},64,64).mode==wire::Mode::Abs && encode({Sgn{},0,1},64,128).mode==wire::Mode::Sgn);
+  rejects([&] { encode({Sgn{},0,1},64,127); });
+  rejects([&] { encode({Abs{},0,1},64,256); });
+  // They come after the backward modes but read no saved window: a saved
+  // flag without its window stalls the core (an NPU timeout).
+  write(object.data(),object.size(),wide,255,{{Abs{},0,96},{Sgn{},0,96}});
+  for (size_t half=0;half<2;++half) assert(object[half*wire::half_words+wire::saved_word]==0);
   object[wire::header_word]=0;
   rejects([&] { write(object.data(),object.size(),wide,7,exports); });
 }

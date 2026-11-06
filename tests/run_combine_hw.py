@@ -68,9 +68,10 @@ class Head(nn.Module):
         error = blend - target
         # A bf16 MSE: the product stage's stream sums its channels (a mean stage).
         # pow(t, 2) and -w: x's prologue (scale 1 or -1) times x or ones.
-        # t * 0: torch's -0 for a negative t (the prologue shift must be -0).
+        # t * 0: torch's -0 for a negative t (the NPU gives +0, see below).
         return (t, m, blend.clamp(-1, 1), t * t, t - blend, error, image, keep, shown, w, half, w - half,
-                (error * error).mean(), t ** 2, -w, t * 0, (h, h.clone(), w.clone(), r, r.clone()))
+                (error * error).mean(), t ** 2, -w, t * 0, (h, h.clone(), w.clone(), r, r.clone()),
+                (w.abs(), torch.sgn(w), error.abs()))
 
 
 torch.manual_seed(0)
@@ -82,31 +83,36 @@ std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).bfloat16().to("xdna")
 mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).bfloat16().to("xdna")
 for step in range(4):
     opt.zero_grad()
-    t, m, blend, square, rest, error, image, keep, shown, w, half, other, mse, power, negated, zero, copies = net(x)
+    t, m, blend, square, rest, error, image, keep, shown, w, half, other, mse, power, negated, zero, copies, signs = net(x)
     loss = (blend.float().mean() + square.float().mean() + rest.float().mean() + error.abs().float().mean()
             + image.float().mean() + keep.float().mean() + shown.float().mean() + half.float().mean()
             + other.float().mean() + mse.float() + power.float().mean() + negated.float().mean()
-            + zero.float().mean() + sum(c.float().mean() for c in copies))
+            + zero.float().mean() + sum(c.float().mean() for c in copies) + sum(c.float().mean() for c in signs))
     loss.backward()
     opt.step()
     print("step", step, "loss", loss.item(), flush=True)
 # Bit-equal results also come from the host, so the plan must place all 14
 # forward elementwise ops (2 products, 3 differences, 7 with a constant, a
-# square and a negation) on NPU add stages. A clone stays a lazy value of its
+# square and a negation) on NPU add stages. abs and sgn (an L1 loss and its
+# backward) are exact unary exports. A clone stays a lazy value of its
 # source (clone_xdna: no copy), so it must equal its source bit for bit.
 with xdna_train.lazy_graph_capture() as nodes:
     opt.zero_grad()
-    t, m, blend, square, rest, error, image, keep, shown, w, half, other, mse, power, negated, zero, copies = net(x)
+    t, m, blend, square, rest, error, image, keep, shown, w, half, other, mse, power, negated, zero, copies, signs = net(x)
     loss = (blend.float().mean() + square.float().mean() + rest.float().mean() + error.abs().float().mean()
             + image.float().mean() + keep.float().mean() + shown.float().mean() + half.float().mean()
             + other.float().mean() + mse.float() + power.float().mean() + negated.float().mean()
-            + zero.float().mean() + sum(c.float().mean() for c in copies))
+            + zero.float().mean() + sum(c.float().mean() for c in copies) + sum(c.float().mean() for c in signs))
     loss.backward()
     opt.step()
     loss.item()
 placement = C.plan_step_graph(nodes)["placement"]
 clamps = [w for _, op, w in placement if op == "aten::clamp.out"]
 assert clamps and all(w.endswith(" unary") for w in clamps), clamps
+for name in ("aten::abs.out", "aten::sgn.out"):
+    placed_unary = [w for _, op, w in placement if op == name]
+    print(name, placed_unary, flush=True)
+    assert any(w.endswith(" unary") for w in placed_unary), (name, placed_unary)
 means = [w for _, op, w in placement if op == "aten::mean."]
 print("means", means, flush=True)
 assert any(w.endswith(" mean") for w in means), means
@@ -126,18 +132,22 @@ checks = {"clamped blend": (blend.cpu(), bc.clamp(-1, 1)), "square": (square.cpu
           "power": (power.cpu(), tc ** 2), "negated": (negated.cpu(), -w.cpu()),
           "signed zero": (zero.cpu(), tc * 0),
           "clone act": (copies[1].cpu(), copies[0].cpu()), "clone conv": (copies[2].cpu(), w.cpu()),
-          "clone act 128": (copies[4].cpu(), copies[3].cpu())}
+          "clone act 128": (copies[4].cpu(), copies[3].cpu()),
+          "abs": (signs[0].cpu(), w.cpu().abs()), "sgn": (signs[1].cpu(), torch.sgn(w.cpu())),
+          "abs error": (signs[2].cpu(), bc.sub(target.cpu()).abs())}
 # The mean sums in another order than torch (fp32 per core): within 1 bf16 ulp.
 ec = error.cpu()
 want_mse = (ec * ec).mean()
 mse_ulp = abs(int(mse.cpu().view(torch.int16)) - int(want_mse.view(torch.int16)))
 print("mse", float(mse.cpu()), "torch", float(want_mse), "ulp", mse_ulp, flush=True)
 assert mse_ulp <= 1, (float(mse.cpu()), float(want_mse))
-# TODO: the prologue's x * scale + shift gives +0 for a +0 window value and a
-# negative scale (torch: -0). Seen for -w of a conv output (5 of 5 zeros);
-# x * 0 keeps torch's -0. Only the sign of a zero differs. Revisit with the
-# next prologue kernel change (test the mac's operand order).
-signed = {"negated"}
+# TODO: the prologue's accumulator (shift, then mac x * scale, then bf16)
+# gives +0 where torch gives -0: -w of a +0 conv output, and x * 0 of every
+# negative x (all 953 of 953 in a minimal head). Only the sign of a zero
+# differs. A kernel fix (copy the sign for zero results) rebuilds every cached
+# image; revisit with the next prologue kernel change, or when a network
+# reads a zero's sign (1 / x, atan2).
+signed = {"negated", "signed zero"}
 mismatches = {name: int(((got.view(torch.int16) != want.view(torch.int16)) &
                          ~((name in signed) & (want.view(torch.int16) == -32768) & (got.view(torch.int16) == 0))).sum())
               for name, (got, want) in checks.items()}

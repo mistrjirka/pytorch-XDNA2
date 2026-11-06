@@ -42,7 +42,7 @@ inline unary_export_packet::TileShape tile_shape(const window_stream::Descriptor
 
 inline unsigned operation_mask(const window_stream::Descriptor& d) {
   return (d.tanh ? 1u : 0u) | (d.sigmoid ? 2u : 0u) | (d.clamp ? 4u : 0u) | (d.tanh_backward ? 8u : 0u) |
-         (d.sigmoid_backward ? 16u : 0u) | (d.clamp_backward ? 32u : 0u);
+         (d.sigmoid_backward ? 16u : 0u) | (d.clamp_backward ? 32u : 0u) | (d.abs ? 64u : 0u) | (d.sgn ? 128u : 0u);
 }
 
 // channels: the producer's valid output channels in this tile. exports: in

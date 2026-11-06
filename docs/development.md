@@ -332,6 +332,23 @@ Check the streams with `tests/run_conv3x3w_dw_hw.py DIR SHAPES --combined` and
 `tests/run_adam_hw.py DIR ... --combined`. The old `conv3x3w_dw.py` and `adam.py`
 generators remain as layout references and stand-alone programs.
 
+Parameters without a packed 3x3 layout (biases, norms, other kernel shapes) step
+in one flat arena per optimizer call: an Adam stream with `--cin 0 --cout 0`
+(key `n<chunks>_i0_o0_f0_d0`) runs only the Adam stage. Each parameter owns whole
+1024-value chunks in torch order, so one dispatch covers every small parameter.
+F and D are placeholders (`FLAT_PLACEHOLDER` bytes). The host packs G each step
+and repacks P, M and V only when the tensors changed on the host
+(`adam_layout::flat_layout`, the `adam_engine` flat arena in
+`torch_xdna_device.cpp`). One stream runs at most 255 rounds (the state rings'
+BD repeat count), so a larger arena runs as several streams over windows of one
+S buffer (`adam_layout::flat_windows`, `kFlatMaxChunks` = 8160 chunks). The
+step schedule declares one Adam kernel for the arena, after the packed
+parameters' kernels, and every window runs on that chosen program. TODO: a flat parameter whose gradient is a deferred dW
+of the same submission stays on host Adam; revisit when a network has one.
+The eager path applies the same rule at run time (`gradient_in_flight`): the
+submission may claim that dW job, so the arena could not read its gradient
+before the run.
+
 The window port is tested separately before the production switch.
 `conv3x3w.stream_schedule()` records runtime-parameter writes and shim transfers
 without creating workers or FIFOs. The compatibility builder replays that same

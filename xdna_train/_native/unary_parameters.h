@@ -21,12 +21,16 @@ struct Clamp { std::variant<Lower, Upper, Between> bounds; };
 struct TanhBackward {};
 struct SigmoidBackward {};
 struct ClampBackward { std::variant<Lower, Upper, Between> bounds; uint32_t inclusive = 3; };
-using Operation = std::variant<Copy, Tanh, Sigmoid, Clamp, TanhBackward, SigmoidBackward, ClampBackward>;
+struct Abs {};
+struct Sgn {};
+using Operation = std::variant<Copy, Tanh, Sigmoid, Clamp, TanhBackward, SigmoidBackward, ClampBackward, Abs, Sgn>;
+// Compiled operation bits (engine_catalogue.UNARY_OUTPUTS).
+inline constexpr unsigned kAllOperations = 255;
 struct Export { Operation operation; uint32_t first, channels; };
 
 inline unary_export_packet::Record encode(const Export& value, unsigned width, unsigned mask) {
   using namespace unary_export_packet;
-  if ((width != 64 && width != 128) || mask > 63 || !value.channels ||
+  if ((width != 64 && width != 128) || mask > kAllOperations || !value.channels ||
       value.first >= width || value.channels > width - value.first)
     throw std::invalid_argument("invalid unary export columns");
   Record result{Mode::Copy, value.first, value.channels, 0, 0, 0};
@@ -51,9 +55,15 @@ inline unary_export_packet::Record encode(const Export& value, unsigned width, u
     result.mode = Mode::ClampBackward; required = 32;
     bounds(clamp->bounds);
     result.present |= clamp->inclusive << 2;  // the kernel's present >> 2
-  }
+  } else if (std::holds_alternative<Abs>(value.operation)) { result.mode = Mode::Abs; required = 64; }
+  else if (std::holds_alternative<Sgn>(value.operation)) { result.mode = Mode::Sgn; required = 128; }
   if (required & ~mask) throw std::invalid_argument("unary export is absent from the compiled operation set");
   return result;
+}
+
+inline bool reads_saved(unary_export_packet::Mode mode) {
+  using unary_export_packet::Mode;
+  return mode == Mode::TanhBackward || mode == Mode::SigmoidBackward || mode == Mode::ClampBackward;
 }
 
 inline void write(uint32_t* object, size_t words, const unary_export_packet::TileShape& shape, unsigned mask,
@@ -61,7 +71,7 @@ inline void write(uint32_t* object, size_t words, const unary_export_packet::Til
   using namespace unary_export_packet;
   const unsigned width = shape.columns;
   if (!object || words < object_words || exports.empty() || exports.size() > max_records ||
-      (width != 64 && width != 128) || mask > 63 || shape.group_rows < 64 || shape.group_rows % 64 ||
+      (width != 64 && width != 128) || mask > kAllOperations || shape.group_rows < 64 || shape.group_rows % 64 ||
       !shape.core_scale || !shape.tiles_per_group || shape.half_rows % 64 ||
       (width == 64 ? !shape.half_rows : shape.half_rows != 0))
     throw std::invalid_argument("invalid unary export packet");
@@ -78,7 +88,9 @@ inline void write(uint32_t* object, size_t words, const unary_export_packet::Til
   bool saved = false;
   for (const auto& value : exports) {
     records.push_back(encode(value, width, mask));
-    saved |= records.back().mode >= Mode::TanhBackward;
+    // Only the backward modes read a saved window. Not an order test: Abs and
+    // Sgn come after them, and a saved flag without its window stalls the core.
+    saved |= reads_saved(records.back().mode);
     if (value.first >= channels || value.channels > channels - value.first)
       throw std::invalid_argument("unary export exceeds its logical source");
   }

@@ -69,6 +69,7 @@ def placements(heads, norm_out=False, norm_first=False, kernel=3, plan_too=False
     forward = [s.split("#")[0] for s in plan["submissions"][0]["stages"]]
     where = {op: w for _, op, w in plan["placement"]
              if op in ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out", "aten::native_batch_norm.",
+                       "aten::abs.out", "aten::sgn.out",
                        "aten::tanh_backward.grad_input", "aten::sigmoid_backward.grad_input")}
     why = [w for _, op, w in plan["placement"] if op in where and "batch_norm" not in op]
     return (forward, where, why, plan) if plan_too else (forward, where, why)
@@ -134,6 +135,13 @@ check("pow, neg and mean join the forward submission",
       any(op.startswith("aten::pow") and w.endswith(" add") for op, w in loss) and
       any(op.startswith("aten::neg") and w.endswith(" add") for op, w in loss) and
       any(op == "aten::mean." and w.endswith(" mean") for op, w in loss), str(loss))
+# abs and sgn (an L1 loss): torch's abs resizes an empty output, which the
+# lazy graph never records; the backend's abs must hand abs.out a sized one.
+forward, where, _ = placements([lambda o: o.abs(), lambda o: torch.sgn(o)])
+# (abs's backward, grad * sgn(o), adds a third sgn export.)
+check("abs and sgn export from the head conv", forward[-4:] == ["conv", "unary", "unary", "unary"] and
+      where.get("aten::abs.out", "").endswith(" unary") and where.get("aten::sgn.out", "").endswith(" unary"),
+      str((forward, where)))
 forward, where, _ = placements([clamp_all])
 check("a clamp of the whole conv output exports too", forward[-2:] == ["conv", "unary"], str((forward, where)))
 _, _, why = placements([tanh_rgb, sigmoid_mask, clamp_all, lambda o: torch.tanh(o[:, 1:2])])

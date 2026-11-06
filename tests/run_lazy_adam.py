@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Plan step 5, the optimizer engine: Adam / AdamW of eligible 3x3 conv
 weights (cin, cout multiples of 128) runs on the NPU (adam.py), the other
-parameters on the CPU fallback.  Per step, from the step's own inputs
+parameters (here the BatchNorms') in one flat arena per optimizer call (Adam
+stage only, adam_layout::flat_layout).  Per step, from the step's own inputs
 (parameter, gradient, moments, step count copied to the CPU first), every
 parameter and moment after opt.step() equals torch's CPU fused Adam within
 1 bf16 ulp (the engine's sqrt / division are Newton steps), or within
@@ -80,6 +81,7 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
     g0 = xdna_train.allocator_stats()["npu_adam_g_state"]
     f0 = xdna_train.allocator_stats()["npu_adam_f_reads"]
     d0 = xdna_train.allocator_stats()["npu_adam_d_reads"]
+    flat0 = xdna_train.allocator_stats()["npu_adam_flat_params"]
     worst = {}
     # Host reads only after loss.item() (one flush per step, as training
     # runs: a read inside the step splits the graph and changes what the
@@ -167,7 +169,9 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
         # moments stay on the NPU, their tensors unfilled; a read fills one.
         # Except c3's weight: its dX (dY = the loss gradient, from outside
         # the chains) runs per op and packs the weight from the host: one
-        # fill per step (TODO in the backend).
+        # fill per step (TODO in the backend). And the 6 BatchNorm parameters:
+        # the flat arena steps them on the NPU, the CPU BatchNorm reads them
+        # (one fill each per step, until BatchNorm runs on the NPU here).
         # (A warm-up step first: the snapshot reads above left the tensors filled.)
         for i in range(4):
             if i == 1:
@@ -180,13 +184,17 @@ for opt_name, cls, wd, clip in (("Adam", torch.optim.Adam, 0.0, False), ("AdamW"
         h1 = xdna_train.allocator_stats()["npu_adam_host_fills"]
         w1 = params["c1.weight"].detach().cpu()
         h2 = xdna_train.allocator_stats()["npu_adam_host_fills"]
-        check(f"{opt_name}: steady steps leave the tensors on the NPU", h1 - h0 == 3 and h2 == h1 + 1 and
-              bool(torch.isfinite(w1.float()).all()), f"fills {h1 - h0} in 3 steps (c3), {h2 - h1} for one read")
+        check(f"{opt_name}: steady steps leave the tensors on the NPU", h1 - h0 == 3 * (1 + 6) and h2 == h1 + 1 and
+              bool(torch.isfinite(w1.float()).all()), f"fills {h1 - h0} in 3 steps (c3, 6 BN parameters), {h2 - h1} for one read")
     stepped = xdna_train.allocator_stats()["npu_adam_params"] - n0
     g_state = xdna_train.allocator_stats()["npu_adam_g_state"] - g0
     f_reads = xdna_train.allocator_stats()["npu_adam_f_reads"] - f0
     d_reads = xdna_train.allocator_stats()["npu_adam_d_reads"] - d0
+    flat = xdna_train.allocator_stats()["npu_adam_flat_params"] - flat0
     n_steps = STEPS + (0 if clip else 4)
+    # The BatchNorm weights and biases (6) step in one flat arena per call.
+    check(f"{opt_name}: BatchNorm parameters step in the flat arena", flat == 6 * n_steps,
+          f"{flat} parameter steps (6 x {n_steps})")
     check(f"{opt_name}: eligible weights on the NPU", stepped == 4 * n_steps, f"{stepped} parameter steps (4 x {n_steps})")
     # The dW program wrote G into the state; the host read of the gradient
     # filled the tensor from there.  From step 2: the state exists once the

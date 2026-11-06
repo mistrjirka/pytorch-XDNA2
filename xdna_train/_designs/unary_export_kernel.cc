@@ -4,7 +4,8 @@
 
 // Bits 0..2: tanh, sigmoid, clamp. Bits 3..5: their backwards, which read a
 // saved window (the forward output for tanh / sigmoid, the input for clamp).
-static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 63);
+// Bits 6, 7: abs (the sign bit cleared, torch keeps a NaN's payload) and sgn.
+static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 255);
 
 // Invalid lanes went in as zero but leave the math as f(0). A vector select is
 // smaller than a lane loop (the head image is code bound). It is a leaf of its
@@ -75,6 +76,14 @@ extern "C" void unary_export_part(const bfloat16* tile, const bfloat16* saved, c
         for (unsigned lane = 0; lane < 16; ++lane)
           target[index + lane] = unary_bits::interval_gradient(target[index + lane], kept[lane], spec.lower, spec.upper,
                                                                int(spec.present >> 2) & 3, int(spec.present) & 3);
+    if constexpr (UNARY_EXPORT_MASK & 64)
+      if (spec.mode == packet::Mode::Abs)
+        #pragma clang loop unroll(disable)
+        for (unsigned lane = 0; lane < 16; ++lane) target[index + lane] &= 0x7fffU;
+    if constexpr (UNARY_EXPORT_MASK & 128)
+      if (spec.mode == packet::Mode::Sgn)
+        #pragma clang loop unroll(disable)
+        for (unsigned lane = 0; lane < 16; ++lane) target[index + lane] = unary_bits::sign(target[index + lane]);
     zero_invalid(target + index, keep);
   }
   aie::set_rounding(rounding);

@@ -133,13 +133,14 @@ operation and a channel broadcast per source.
   read by the host now).
 
 - Signed zeros: scale-only operations (`x * c`, `x / c`, `-x`, the
-  subtrahend's negation) use the shift -0, the exact additive identity, so
-  `x * 0` gives torch's -0 for a negative x. TODO: the prologue's
-  `x * scale + shift` still gives +0 for a +0 window value and a negative
-  scale (torch: -0; seen for `-w` of a conv output). Only the sign of a zero
-  differs, and `run_combine_hw.py` accepts exactly that case for `-w`.
-  Revisit with the next prologue kernel change (test the mac's operand
-  order): a kernel change rebuilds every cached image.
+  subtrahend's negation) use the shift -0, the exact additive identity.
+  TODO: the prologue's accumulator (shift, mac `x * scale`, bf16) still
+  gives +0 where torch gives -0: `-w` of a +0 conv output, and `x * 0` of
+  every negative x (an earlier pass of `t * 0` ran on the host). Only the
+  sign of a zero differs, and `run_combine_hw.py` accepts exactly that case
+  for `-w` and `t * 0`. Revisit with the next prologue kernel change (copy
+  the sign for zero results), or when a network reads a zero's sign: a
+  kernel change rebuilds every cached image.
 
 - `clone` needs no stage: `clone_xdna` makes the clone another lazy value of
   its source (no copy), and a consumer stage reads the source rows with their

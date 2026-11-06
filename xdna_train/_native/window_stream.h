@@ -34,13 +34,14 @@ struct Descriptor {
   int64_t epi_dot = 0, phase = 0, merge = 0, pool = 0, split = 0, kernel = 0;  // _d _x _y _v _u _f
   bool max = false;                               // _r
   int64_t fold = 0, unfold = 0;                   // _h _j
-  // _zN[t][s][c][T][S][C]: each tile leaves as N tag-7 exports (C regions
-  // 0..N-1), whose packets may request the named unary operations (capitals:
-  // their backwards). _qS: a saved window of S-channel rows per tile (Xe),
+  // _zN[t][s][c][T][S][C][a][g]: each tile leaves as N tag-7 exports (C
+  // regions 0..N-1), whose packets may request the named unary operations
+  // (capitals: their backwards; a abs, g sgn). _qS: a saved window of S-channel rows per tile (Xe),
   // what the backwards read.
   int64_t exports = 0;
   bool tanh = false, sigmoid = false, clamp = false;
   bool tanh_backward = false, sigmoid_backward = false, clamp_backward = false;
+  bool abs = false, sgn = false;
   int64_t saved = 0;
   // _lW: a sum's per-source operations, byte j for source j (conv3x3w
   // combine): bits 0-1 the operation (0 add, 1 multiply), bits 2-5 a channel
@@ -49,7 +50,7 @@ struct Descriptor {
 
   program_stream::WindowSelectors selectors() const {
     return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue, tanh, sigmoid, clamp,
-            tanh_backward, sigmoid_backward, clamp_backward, combine, reduce};
+            tanh_backward, sigmoid_backward, clamp_backward, combine, reduce, abs, sgn};
   }
   void apply_selectors(const program_stream::WindowSelectors& selectors) {
     merge = selectors[program_stream::selector_index("merge")];
@@ -73,6 +74,8 @@ struct Descriptor {
     sigmoid_backward = selectors[program_stream::selector_index("sigmoid_backward")];
     clamp_backward = selectors[program_stream::selector_index("clamp_backward")];
     combine = selectors[program_stream::selector_index("combine")];
+    abs = selectors[program_stream::selector_index("abs")];
+    sgn = selectors[program_stream::selector_index("sgn")];
   }
 
   std::string key() const {
@@ -100,7 +103,7 @@ struct Descriptor {
     if (unfold) k += "_j" + n(unfold);
     if (exports)
       k += "_z" + n(exports) + (tanh ? "t" : "") + (sigmoid ? "s" : "") + (clamp ? "c" : "") + (tanh_backward ? "T" : "") +
-           (sigmoid_backward ? "S" : "") + (clamp_backward ? "C" : "");
+           (sigmoid_backward ? "S" : "") + (clamp_backward ? "C" : "") + (abs ? "a" : "") + (sgn ? "g" : "");
     if (saved) k += "_q" + n(saved);
     if (combine) k += "_l" + n(combine);
     return k;
@@ -135,6 +138,8 @@ struct Descriptor {
     if (tanh_backward) a += " --tanh-backward 1";
     if (sigmoid_backward) a += " --sigmoid-backward 1";
     if (clamp_backward) a += " --clamp-backward 1";
+    if (abs) a += " --abs 1";
+    if (sgn) a += " --sgn 1";
     if (saved) a += " --saved " + n(saved);
     if (combine) a += " --combine " + n(combine);
     return a;
@@ -169,8 +174,9 @@ struct Exports {
   int64_t count = 0;
   bool tanh = false, sigmoid = false, clamp = false;
   bool tanh_backward = false, sigmoid_backward = false, clamp_backward = false;
+  bool abs = false, sgn = false;
   bool backward() const { return tanh_backward || sigmoid_backward || clamp_backward; }
-  bool any() const { return tanh || sigmoid || clamp || backward(); }
+  bool any() const { return tanh || sigmoid || clamp || abs || sgn || backward(); }
   void select(program_stream::WindowSelectors& fields) const {
     fields[program_stream::selector_index("tanh")] = tanh;
     fields[program_stream::selector_index("sigmoid")] = sigmoid;
@@ -178,6 +184,8 @@ struct Exports {
     fields[program_stream::selector_index("tanh_backward")] = tanh_backward;
     fields[program_stream::selector_index("sigmoid_backward")] = sigmoid_backward;
     fields[program_stream::selector_index("clamp_backward")] = clamp_backward;
+    fields[program_stream::selector_index("abs")] = abs;
+    fields[program_stream::selector_index("sgn")] = sgn;
   }
   // Copies the exports onto a stream; saved: the row stride of its saved
   // window (0: none), which exactly the backward operations need.
@@ -191,6 +199,8 @@ struct Exports {
     stream.tanh_backward = tanh_backward;
     stream.sigmoid_backward = sigmoid_backward;
     stream.clamp_backward = clamp_backward;
+    stream.abs = abs;
+    stream.sgn = sgn;
     stream.saved = saved;
   }
 };

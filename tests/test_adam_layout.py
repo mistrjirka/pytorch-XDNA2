@@ -61,6 +61,17 @@ int main() {
   try { state_layout(128,128,0,10,0,{1,2,2,3}); }
   catch (const std::invalid_argument&) { rejected = true; }
   assert(rejected);
+  // A flat arena larger than one stream's 255 rounds (vgg11_128's dense
+  // weights): windows cover it in order, each a whole number of rounds.
+  for (const int64_t chunks : {int64_t(32), kFlatMaxChunks, kFlatMaxChunks + 32, int64_t(117248)}) {
+    int64_t next = 0;
+    for (const auto& w : flat_windows(chunks)) {
+      assert(w.first == next && w.chunks > 0 && w.chunks % kCores == 0 && w.chunks / kCores <= 255);
+      next += w.chunks;
+    }
+    assert(next == chunks);
+  }
+  assert(flat_windows(117248).size() == 15);
 }
 '''.replace("TAP_COUNTS", taps)
         cases = [(cin, cout, f_s2, slot, d_s2)

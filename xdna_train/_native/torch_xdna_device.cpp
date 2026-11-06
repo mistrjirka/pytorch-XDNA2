@@ -20,6 +20,8 @@
 #include <ATen/ops/addcdiv_ops.h>
 #include <ATen/ops/lerp_ops.h>
 #include <ATen/ops/sigmoid_ops.h>
+#include <ATen/ops/abs_ops.h>
+#include <ATen/ops/abs_native.h>
 #include <ATen/ops/sub_ops.h>
 #include <ATen/ops/mse_loss_ops.h>
 #include <ATen/ops/smooth_l1_loss_ops.h>
@@ -5446,20 +5448,21 @@ bool packed_current(const Param& state, const at::Tensor& parameter) {
 // The parameter's stream words once it and the program exist, else null
 // (queues a missing build; until it exists the parameter takes the CPU
 // fallback).
-const std::vector<uint32_t>* stream(XdnaAdamRuntime& rt, const Param& q) {
-  if (!rt.builder.ready(q.key, q.args)) return nullptr;
+const std::vector<uint32_t>* stream_words(XdnaAdamRuntime& rt, const std::string& key, const std::string& args) {
+  if (!rt.builder.ready(key, args)) return nullptr;
   std::lock_guard<std::mutex> lock(rt.mutex);
   if (!rt.program) rt.program = compatibility_program(std::filesystem::path(rt.builder.dir) / rt.builder.xclbin);
-  auto it = rt.words.find(q.key);
+  auto it = rt.words.find(key);
   if (it == rt.words.end()) {
-    auto blob = XdnaGemmRuntime::read_file(rt.builder.path(q.key).string());
-    TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "adam stream is not word aligned: ", q.key);
+    auto blob = XdnaGemmRuntime::read_file(rt.builder.path(key).string());
+    TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "adam stream is not word aligned: ", key);
     std::vector<uint32_t> w(blob.size() / 4);
     std::memcpy(w.data(), blob.data(), blob.size());
-    it = rt.words.emplace(q.key, std::move(w)).first;
+    it = rt.words.emplace(key, std::move(w)).first;
   }
   return &it->second;
 }
+const std::vector<uint32_t>* stream(XdnaAdamRuntime& rt, const Param& q) { return stream_words(rt, q.key, q.args); }
 
 // The gradient tensor [cout][cin][3][3] bf16 from G (round to nearest even,
 // as the dW program's host unpack).
@@ -5666,6 +5669,166 @@ void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const a
   g_npu_adam_params.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The flat arena: every planned parameter the 3x3 state layout cannot hold
+// (biases, BatchNorm parameters, 1x1 / 4x4 / narrow weights), stepped by
+// one Adam stream per optimizer call and step count. Member i owns whole
+// chunks from base: value w at chunk base + w / 1024, lane w % 1024, in torch
+// order (no weight objects). The arena is whole rounds of the 32 cores, so a
+// bias costs no dispatch of its own; tail lanes stay zero (zero G, M, V keep
+// P zero). P, M, V stay in S between steps like a 3x3 state's.
+std::atomic<uint64_t> g_npu_adam_flat_params{0};
+bool flat_eligible(const at::Tensor& p, const at::Tensor& g, const at::Tensor& m, const at::Tensor& v) {
+  auto ok = [&](const at::Tensor& t) {
+    return t.defined() && t.device().type() == kXdnaType && t.scalar_type() == at::ScalarType::BFloat16 &&
+           t.is_contiguous() && t.sizes() == p.sizes() && t.storage_offset() == 0 && !t.is_neg();
+  };
+  return p.numel() > 0 && ok(p) && ok(g) && ok(m) && ok(v);
+}
+// A gradient whose deferred producer (a dW job) has not finished: this
+// submission may claim that job (claim_pending_dws), so flat_prepare could
+// not read it before the run.  Such a parameter takes the host optimizer, as
+// the step planner's DwGradient rule (see its flat TODO).
+bool gradient_in_flight(const at::Tensor& g) {
+  auto* allocation = allocation_from_tensor(g);
+  std::shared_ptr<DeferredHostJob> pending;
+  {
+    std::lock_guard<std::mutex> guard(allocation->pending_mutex);
+    pending = allocation->pending_host_write;
+  }
+  if (!pending) return false;
+  std::lock_guard<std::mutex> lock(pending->m);
+  return pending->state == DeferredHostJob::State::Pending || pending->state == DeferredHostJob::State::Running;
+}
+struct FlatMember {
+  std::array<c10::weak_intrusive_ptr<c10::StorageImpl>, 3> owners{
+      c10::weak_intrusive_ptr<c10::StorageImpl>(c10::intrusive_ptr<c10::StorageImpl>()),
+      c10::weak_intrusive_ptr<c10::StorageImpl>(c10::intrusive_ptr<c10::StorageImpl>()),
+      c10::weak_intrusive_ptr<c10::StorageImpl>(c10::intrusive_ptr<c10::StorageImpl>())};
+  std::array<const c10::StorageImpl*, 3> storages{};
+  int64_t base = 0, values = 0;
+  std::array<std::optional<allocation_version::Stamp>, 3> pmv;  // as Param::pmv
+};
+struct FlatArena {
+  std::vector<FlatMember> members;
+  StateLayout layout;  // the whole buffers
+  // The streams, each over its window of S (adam_layout::kFlatMaxChunks).
+  std::vector<std::pair<adam_layout::FlatWindow, StateLayout>> windows;
+  std::shared_ptr<Conv3x3wPacked> s, p, f, d;
+  bool alive() const {
+    for (const auto& member : members)
+      for (const auto& owner : member.owners)
+        if (owner.expired()) return false;
+    return true;
+  }
+};
+std::vector<std::unique_ptr<FlatArena>>& flat_arenas() {
+  static auto* arenas = new std::vector<std::unique_ptr<FlatArena>>();  // process lifetime
+  return *arenas;
+}
+// The arena of exactly these (parameter, first, second moment) tensors, in
+// order; a new member set makes a new arena (its first step packs from the host).
+FlatArena& flat_arena(const std::vector<std::array<const at::Tensor*, 3>>& tensors) {
+  auto& arenas = flat_arenas();
+  std::erase_if(arenas, [](const auto& arena) { return !arena->alive(); });
+  for (auto& arena : arenas) {
+    if (arena->members.size() != tensors.size()) continue;
+    bool same = true;
+    for (size_t i = 0; same && i < tensors.size(); ++i)
+      for (size_t r = 0; same && r < 3; ++r)
+        same = arena->members[i].storages[r] == tensors[i][r]->storage().unsafeGetStorageImpl() &&
+               arena->members[i].values == tensors[i][0]->numel();
+    if (same) return *arena;
+  }
+  auto arena = std::make_unique<FlatArena>();
+  int64_t chunks = 0;
+  for (const auto& member : tensors) {
+    FlatMember m;
+    for (size_t r = 0; r < 3; ++r) {
+      m.owners[r] = member[r]->storage().getWeakStorageImpl();
+      m.storages[r] = member[r]->storage().unsafeGetStorageImpl();
+    }
+    m.base = chunks;
+    m.values = member[0]->numel();
+    chunks += (m.values + kChunk - 1) / kChunk;
+    arena->members.push_back(std::move(m));
+  }
+  arena->layout = adam_layout::flat_layout(adam_layout::flat_chunks(chunks * kChunk));
+  for (const auto& window : adam_layout::flat_windows(arena->layout.chunks))
+    arena->windows.push_back({window, adam_layout::flat_layout(window.chunks)});
+  arena->s = own_buffer(arena->layout.state_bytes);
+  arena->p = own_buffer(arena->layout.parameter_bytes);
+  arena->f = own_buffer(arena->layout.forward_bytes);
+  arena->d = own_buffer(arena->layout.dx_bytes);
+  arenas.push_back(std::move(arena));
+  return *arenas.back();
+}
+// A member's values: (state offset in uint16 units of lane 0's chunk, lane, value).
+template <class F>
+void for_each_flat_value(const FlatMember& member, F f) {
+#pragma omp parallel for schedule(static)
+  for (int64_t w = 0; w < member.values; ++w) f((member.base + w / kChunk) * kInObj, w % kChunk, w);
+}
+// Before the joined run: G from the gradients (bf16, exact in fp32), P, M, V
+// from the host unless S still holds their values, the scalars, flushed.
+void flat_prepare(FlatArena& arena, const std::vector<std::array<const at::Tensor*, 4>>& tensors, double lr, double b1,
+                  double b2, double wd, double eps, double t, bool adamw) {
+  ScopedMappedCpu phase("npu_adam.flat_prepare");
+  auto* st = static_cast<uint16_t*>(arena.s->ptr);
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    auto& member = arena.members[i];
+    const auto& [param, grad, m, v] = tensors[i];
+    ensure_host_current(*grad);
+    const auto* gp = static_cast<const uint16_t*>(cpu_alias(*grad).data_ptr());
+    std::array<const uint16_t*, 3> hp{};
+    const std::array<const at::Tensor*, 3> pmv{param, m, v};
+    for (size_t r = 0; r < 3; ++r) {
+      auto* a = allocation_from_tensor(*pmv[r]);
+      if (allocation_matches(member.pmv[r], *a)) {
+        release_pending_host_write(a);
+      } else {
+        ensure_host_current(*pmv[r]);
+        hp[r] = static_cast<const uint16_t*>(cpu_alias(*pmv[r]).data_ptr());
+      }
+    }
+    for_each_flat_value(member, [&](int64_t base, int64_t j, int64_t w) {
+      st[base + 2 * j] = 0;  // G fp32 = the bf16 gradient, exact
+      st[base + 2 * j + 1] = gp[w];
+      for (size_t r = 0; r < 3; ++r)
+        if (hp[r]) st[base + (2 + int64_t(r)) * kChunk + j] = hp[r][w];
+    });
+  }
+  const float prm[8] = {float(-lr / (1 - std::pow(b1, t))), float(1 / std::sqrt(1 - std::pow(b2, t))), float(eps),
+                        float(1 - b1), float(b2), float(1 - b2), float(adamw ? 0.0 : wd), float(adamw ? 1 - lr * wd : 1.0)};
+  for (int64_t r = 0; r < kRows; ++r) std::memcpy(static_cast<uint16_t*>(arena.p->ptr) + r * kInObj, prm, sizeof prm);
+  ScopedMappedCpu sync_in("npu_adam.sync_in");
+  TORCH_CHECK(shim_bo_sync_to_device(arena.s->bo) == 0 && shim_bo_sync_to_device(arena.p->bo) == 0,
+              "failed to sync the flat adam arena: ", shim_last_error());
+}
+// After the joined run: each member's P, M, V tensors are pending host
+// writes filled from S if read (step_finish's protocol).
+void flat_finish(FlatArena& arena, const std::vector<std::array<const at::Tensor*, 4>>& tensors) {
+  {
+    ScopedMappedCpu sync_out("npu_adam.sync_out");
+    TORCH_CHECK(shim_bo_sync_from_device(arena.s->bo) == 0, "failed to sync the flat adam arena: ", shim_last_error());
+  }
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    auto& member = arena.members[i];
+    const std::array<const at::Tensor*, 3> pmv{tensors[i][0], tensors[i][2], tensors[i][3]};
+    for (size_t r = 0; r < 3; ++r) {
+      auto* dst = static_cast<uint16_t*>(cpu_alias(*pmv[r]).data_ptr());
+      release_pending_host_write(allocation_from_tensor(*pmv[r]));
+      set_pending_host_write(*pmv[r], std::make_shared<DeferredHostJob>([s = arena.s, member, dst, r]() {
+        ScopedMappedCpu fill("npu_adam.host_fill");
+        const auto* st = static_cast<const uint16_t*>(s->ptr);
+        for_each_flat_value(member, [&](int64_t base, int64_t j, int64_t w) { dst[w] = st[base + (2 + int64_t(r)) * kChunk + j]; });
+        g_npu_adam_host_fills.fetch_add(1, std::memory_order_relaxed);
+      }, deferred_jobs::Known{}));
+      member.pmv[r] = allocation_stamp(*allocation_from_tensor(*pmv[r]));
+    }
+    g_npu_adam_flat_params.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
 // Planned effects must also run when the engine is disabled or unavailable.
 // Validate every original path before resolving opaque inputs or saved readers.
 optimizer_execution::BoundInvocation prepare_optimizer(const c10::OperatorHandle& op, torch::jit::Stack* stack,
@@ -5769,6 +5932,45 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     }
     ++left;
   }
+  // The planned flat parameters: one arena per step count (the scalars are
+  // per dispatch; torch keeps a step tensor per parameter).
+  struct FlatRun {
+    FlatArena* arena;
+    std::vector<const std::vector<uint32_t>*> words;  // per window
+    std::vector<size_t> indices;
+    double t;
+  };
+  std::vector<FlatRun> flat_runs;
+  {
+    std::map<double, std::vector<size_t>> by_step;
+    for (const auto& request : invocation.flat) {
+      const size_t i = request.index;
+      TORCH_CHECK(i < ps.size(), "optimizer flat plan does not match its argument list");
+      if (done[i] || !flat_eligible(ps[i], gs[i], ms[i], vs[i]) || gradient_in_flight(gs[i])) continue;
+      ensure_host_current(ss[i]);
+      by_step[cpu_alias(ss[i]).item<double>()].push_back(i);
+    }
+    for (auto& [t, indices] : by_step) {
+      std::vector<std::array<const at::Tensor*, 3>> members;
+      for (size_t i : indices) members.push_back({&ps[i], &ms[i], &vs[i]});
+      auto& arena = flat_arena(members);
+      std::vector<const std::vector<uint32_t>*> words;
+      for (const auto& [window, layout] : arena.windows)
+        if (const auto* w = stream_words(*slot, layout.key, layout.args)) words.push_back(w);
+      if (words.size() == arena.windows.size()) {
+        for (size_t i : indices) {
+          done[i] = true;
+          --left;
+        }
+        flat_runs.push_back({&arena, std::move(words), std::move(indices), t});
+      }
+    }
+  }
+  auto flat_tensors = [&](const FlatRun& run) {
+    std::vector<std::array<const at::Tensor*, 4>> tensors;
+    for (size_t i : run.indices) tensors.push_back({&ps[i], &gs[i], &ms[i], &vs[i]});
+    return tensors;
+  };
   // The step plan's weight-update submission: every planned dW (a weight's
   // passes into its G, from this step's conv backward) and then every NPU
   // step, joined into one dispatch on the weight_update program.  A dW
@@ -5821,6 +6023,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       const auto position = size_t(request - selected.data());
       run_programs.push_back(position < invocation.programs.size() ? invocation.programs[position] : nullptr);
     }
+    for (const auto& run : flat_runs) flat_prepare(*run.arena, flat_tensors(run), lr, b1, b2, wd, eps, run.t, adamw);
     // One submission on the weight-update program: the host-stepped
     // weights' dW, every planned dW's passes, then each parameter's step
     // (patched to its own S, P, F, D).
@@ -5844,8 +6047,26 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
           stream.push_back({"adam", name, q->args, {}});
           targets.push_back({{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}});
         }
-        if (!stream.empty())
-          submit_weight_update(wu, stream, targets, owners, runs.empty() ? host_dws.c->bo : runs[0].first->s->bo, "npu_adam.run");
+        for (const auto& run : flat_runs) {
+          const auto& arena = *run.arena;
+          for (size_t w = 0; w < arena.windows.size(); ++w) {
+            const auto& [window, layout] = arena.windows[w];
+            const auto name = program_stream::catalogue().submission_key("adam", layout.key);
+            if (!invocation.flat_program) {
+              std::lock_guard<std::mutex> program_lock(wu->mutex);
+              if (!wu->words.count(name)) wu->words.emplace(name, *run.words[w]);
+            }
+            owners.push_back(invocation.flat_program);
+            stream.push_back({"adam", name, layout.args, {}});
+            // Every window reads the one P (the scalars) and the placeholders.
+            const uint64_t off = uint64_t(window.first * kInObj * 2);
+            targets.push_back({{0, {{arena.s->bo, off}}}, {1, {{arena.p->bo, 0}}}, {2, {{arena.s->bo, off}}},
+                               {3, {{arena.f->bo, 0}}}, {4, {{arena.d->bo, 0}}}});
+          }
+        }
+        const auto completion = !runs.empty() ? runs[0].first->s->bo : !flat_runs.empty() ? flat_runs[0].arena->s->bo
+                                                                                          : host_dws.c->bo;
+        if (!stream.empty()) submit_weight_update(wu, stream, targets, owners, completion, "npu_adam.run");
       }
     }
   } catch (...) {
@@ -5858,6 +6079,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     if (!npu[i].first) ensure_host_current(gs[i]);
   for (size_t i = 0; i < ps.size(); ++i)
     if (npu[i].first) step_finish(*npu[i].first, ps[i], ms[i], vs[i]);
+  for (const auto& run : flat_runs) flat_finish(*run.arena, flat_tensors(run));
   if (left == ps.size()) return false;
   if (!left) {
     torch::jit::drop(*stack, n_args);
@@ -7939,6 +8161,17 @@ at::Tensor& lerp_scalar_out_xdna(
   auto out_cpu = cpu_alias(out);
   at::_ops::lerp_Scalar_out::call(self_cpu, end_cpu, weight, out_cpu);
   mark_host_dirty(out);
+  return out;
+}
+
+// torch's abs (not a structured op) hands abs.out an empty output that the
+// kernel resizes, and the lazy graph never records a resizing op: abs (an L1
+// loss) then ran eagerly, off the planner. A same-shape output records it.
+// Complex abs returns a real dtype: torch's composite keeps that case.
+at::Tensor abs_xdna(const at::Tensor& self) {
+  if (self.is_complex()) return at::native::abs(self);
+  auto out = at::empty_like(self, at::MemoryFormat::Preserve);
+  at::_ops::abs_out::call(self, out);
   return out;
 }
 
@@ -10957,8 +11190,12 @@ void select_step_programs(const execution_pipeline::Timeline& timeline, const st
   for (const auto& [node, position] : positions.optimizers) {
     auto& optimizer = order[node]->optimizer;
     const size_t count = schedule.optimizers.at(node).size();
-    TORCH_CHECK(optimizer && optimizer->parameters.size() == count, "optimizer schedule does not match its plan");
-    optimizer->programs.assign(selection.programs.begin() + position, selection.programs.begin() + position + count);
+    // deferred_schedule order: one kernel per packed parameter, then one for the flat arena.
+    TORCH_CHECK(optimizer && optimizer->parameters.size() + !optimizer->flat.empty() == count,
+                "optimizer schedule does not match its plan");
+    const size_t packed = optimizer->parameters.size();
+    optimizer->programs.assign(selection.programs.begin() + position, selection.programs.begin() + position + packed);
+    if (!optimizer->flat.empty()) optimizer->flat_program = selection.programs.at(position + packed);
   }
 }
 
@@ -12045,6 +12282,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("addcdiv.out", XDNA_LAZY_FN("addcdiv.out", addcdiv_out_xdna));
   m.impl("lerp.Scalar_out", XDNA_LAZY_FN("lerp.Scalar_out", lerp_scalar_out_xdna));
   m.impl("sigmoid.out", XDNA_LAZY_FN("sigmoid.out", sigmoid_out_xdna));
+  m.impl("abs", TORCH_FN(abs_xdna));
   m.impl("sub.out", XDNA_LAZY_FN("sub.out", sub_out_xdna));
   m.impl("mse_loss", XDNA_LAZY_FN("mse_loss", mse_loss_xdna));
   m.impl("smooth_l1_loss", XDNA_LAZY_FN("smooth_l1_loss", smooth_l1_loss_xdna));
@@ -12957,6 +13195,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["npu_adam_f_reads"] = pybind11::int_(g_npu_adam_f_reads.load());
     out["npu_adam_d_reads"] = pybind11::int_(g_npu_adam_d_reads.load());
     out["npu_adam_host_fills"] = pybind11::int_(g_npu_adam_host_fills.load());
+    out["npu_adam_flat_params"] = pybind11::int_(adam_engine::g_npu_adam_flat_params.load());
     {
       std::lock_guard<std::mutex> lock(g_switch_mutex);
       for (const auto& [k, n] : g_switches) out[pybind11::str("npu_switch:" + k)] = pybind11::int_(n);

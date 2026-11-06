@@ -293,6 +293,7 @@ struct OptimizerStep {
   std::string handler;
   std::vector<step_graph::Argument> writes;
   std::vector<optimizer_execution::Gradient> gradients;
+  std::vector<optimizer_execution::FlatRequest> flat;
 };
 // Bind graph-local versions once for either captured replay or a one-node
 // plan. Sequence lookup is explicit and never runs tensor/graph input work.
@@ -303,6 +304,10 @@ optimizer_execution::Invocation bind_optimizer(const OptimizerStep& step, const 
   optimizer_execution::Invocation invocation{step.handler, step.parameters, {}, step.writes, step.gradients,
                                              std::move(packing), origin};
   for (auto& parameter : invocation.parameters)
+    for (auto* read : {&parameter.inputs.parameter, &parameter.inputs.first_moment, &parameter.inputs.second_moment})
+      if (read->producer) read->producer = sequence(*read->producer);
+  invocation.flat = step.flat;
+  for (auto& parameter : invocation.flat)
     for (auto* read : {&parameter.inputs.parameter, &parameter.inputs.first_moment, &parameter.inputs.second_moment})
       if (read->producer) read->producer = sequence(*read->producer);
   for (auto& gradient : invocation.gradients) {
@@ -358,6 +363,9 @@ inline step_schedule::Declarations deferred_schedule(const Plan& plan) {
   for (const auto& step : plan.optimizer_steps) {
     auto& kernels = declared.optimizers[size_t(step.node)];
     for (const auto& parameter : step.parameters) add(kernels, parameter.initial.needs);
+    // The flat arena runs the same Adam stage (its windows differ only in
+    // stream arguments).
+    if (!step.flat.empty()) add(kernels, program_stream::catalogue().select("adam", std::nullopt).needs);
   }
   return declared;
 }
@@ -670,6 +678,15 @@ bool optimizer_param_ok(const Tensor& p, const Tensor& g, const Tensor& m, const
   };
   return ok(p) && ok(g) && ok(m) && ok(v) && p.sizes.size() == 4 && p.sizes[2] == 3 && p.sizes[3] == 3 &&
          p.sizes[0] % 128 == 0 && p.sizes[1] % 128 == 0;
+}
+// A parameter of the flat arena: plain bf16 XDNA tensors of one shape.
+bool optimizer_flat_ok(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v) {
+  auto ok = [&](const Tensor& t) {
+    return t.xdna && t.dtype == "BFloat16" && contiguous(t) && t.offset == 0 && t.sizes == p.sizes;
+  };
+  int64_t values = 1;
+  for (int64_t size : p.sizes) values *= size;
+  return values > 0 && ok(p) && ok(g) && ok(m) && ok(v);
 }
 
 Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step_graph::Dataflow& dataflow) {
@@ -1684,6 +1701,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       std::vector<int> dws;
       std::vector<optimizer_execution::ParameterRequest> parameters;
       std::vector<optimizer_execution::Gradient> gradients;
+      std::vector<optimizer_execution::FlatRequest> flat;
       for (size_t k = 0; plain && k < n.args[0].list.size(); ++k) {
         auto at = [&](size_t a) -> const Value& { return n.args[a].list[k]; };
         if (n.args[1].list.size() <= k || n.args[2].list.size() <= k || n.args[3].list.size() <= k) break;
@@ -1700,10 +1718,18 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           return lowering && lowering->deferred_batch == "dw" ? lowering->deferred_output : std::optional<size_t>{};
         });
         if (const auto* dw = std::get_if<optimizer_execution::DwGradient>(&source)) dws.push_back(int(dw->producer));
+        // TODO: a flat parameter whose gradient is a dW of this submission (a
+        // 1x1 / 4x4 weight) needs that dW to write G in flat order; it takes
+        // the host optimizer until then (revisit when a model's such weight
+        // dominates the host step).
+        else if ((parameters.empty() || parameters.back().index != k) && at(0).kind == Value::Tensor_ &&
+                 at(2).kind == Value::Tensor_ && at(3).kind == Value::Tensor_ &&
+                 optimizer_flat_ok(at(0).t, at(1).t, at(2).t, at(3).t))
+          flat.push_back(optimizer_execution::flat_request(k, dataflow, size_t(i), {0, {k}}, {2, {k}}, {3, {k}}));
         gradients.push_back({k, read, std::move(source)});
       }
-      if (plain) p.optimizer_steps.push_back({i, parameters, {}, cat.node_handlers.at(low->executor), dataflow.written_arguments(size_t(i)), std::move(gradients)});
-      const auto stepped = parameters.size();
+      const auto stepped = parameters.size() + flat.size();
+      if (plain) p.optimizer_steps.push_back({i, parameters, {}, cat.node_handlers.at(low->executor), dataflow.written_arguments(size_t(i)), std::move(gradients), std::move(flat)});
       if (!plain) why = "optimizer: amsgrad / maximize / grad scaling";
       else if (!stepped) why = "optimizer: no parameter the engine steps";
       if (plain && (stepped || !dws.empty())) {
@@ -2213,6 +2239,9 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     }
     action["parameters"] = parameters;
     action["initial_states"] = initial_states;
+    py::list flat;
+    for (const auto& parameter : step.flat) flat.append(parameter.index);
+    action["flat"] = flat;
     py::dict batches;
     for (const auto& [engine, producers] : step.batches) {
       py::list nodes;

@@ -70,6 +70,23 @@ int main() {
   assert(invalid);
   lease.reset();
   assert(cache.retire_idle() == 1 && live == 0);
+  // A full firmware (two contexts here): a load past it retires the idle ones
+  // and retries; contexts in dispatch stay, and with none idle it fails.
+  {
+    std::atomic<int> held{0};
+    program_kernel::Cache limited([&](const program_kernel::Identity&) {
+      if (held >= 2) throw std::runtime_error("no free hardware context");
+      return program_kernel::Lease(new ShimKernel(held));
+    });
+    auto busy = limited.acquire(Identity::compiled("a", "s", "r", "x"));
+    limited.acquire(Identity::compiled("b", "s", "r", "x"));  // idle once returned
+    auto third = limited.acquire(Identity::compiled("c", "s", "r", "x"));
+    assert(third && held == 2 && limited.acquire(Identity::compiled("a", "s", "r", "x")) == busy);
+    bool full = false;
+    try { limited.acquire(Identity::compiled("d", "s", "r", "x")); }
+    catch (const std::runtime_error&) { full = true; }
+    assert(full && held == 2);
+  }
   // A dispatch lease owns its context even after the cache itself is gone.
   program_kernel::Lease retained;
   {

@@ -1608,6 +1608,13 @@ struct Exec : ExecBase {
   }
 
   DeferredNode& node(size_t k) const { return *order[S[k].node]; }
+  // A skip that names its stage: a whole submission falls back for one.
+  bool skip_stage(size_t k, const char* why) const {
+    if (lazy_debug())
+      std::fprintf(stderr, "lazy stage %zu (%s #%lu): %s\n", k, node(k).op.schema().name().c_str(),
+                   (unsigned long)node(k).seq, why);
+    return skip(why);
+  }
   float act_slope(size_t k) {
     const auto& n = node(k);
     const auto& name = n.op.schema().name();
@@ -2271,6 +2278,8 @@ struct Exec : ExecBase {
       const auto& name = n.op.schema().name();
       unary_parameters::Operation operation = unary_parameters::Tanh{};
       if (name == "aten::sigmoid") operation = unary_parameters::Sigmoid{};
+      if (name == "aten::abs") operation = unary_parameters::Abs{};
+      if (name == "aten::sgn") operation = unary_parameters::Sgn{};
       if (name == "aten::clamp") {
         using namespace unary_parameters;
         const bool lower = !n.inputs[1].isNone(), upper = !n.inputs[2].isNone();
@@ -2568,13 +2577,19 @@ struct Exec : ExecBase {
     gh = up0 ? 2 * (*x0)[2] : (*x0)[2] / f0;
     gw = up0 ? 2 * (*x0)[3] : (*x0)[3] / f0;
     for (size_t k = 0; k < n_st; ++k) {
-      const auto* t = tensor_arg(node(k), 0);
-      if (!t || t->dim() != 4) return skip("not one grid");
-      const auto dims = (this->*S[k].handler->geometry_input)(k);
+      // The handler's grid input, not argument 0: c - x has its 0-d constant
+      // there (the planner's "rsub"), and the whole submission fell back.
+      if (!tensor_arg(node(k), 0)) return skip_stage(k, "not one grid: no tensor input");
+      conv_input_geometry::Shape dims;
+      try {
+        dims = (this->*S[k].handler->geometry_input)(k);
+      } catch (const c10::Error&) {
+        return skip_stage(k, "not one grid: input not 4d");  // shape() checks the rank
+      }
       const int64_t f = s2[k] || (pool[k] && psh[k].s == 2) ? 2 : 1;
       if (dims[0] != (*x0)[0] ||
           (tc[k] ? 2 * dims[2] != gh || 2 * dims[3] != gw : dims[2] != gh * f || dims[3] != gw * f)) {
-        return skip("not one grid");
+        return skip_stage(k, "not one grid");
       }
       cin_r[k] = dims[1];
       (this->*S[k].handler->declare_channels)(k);
@@ -2728,6 +2743,8 @@ struct Exec : ExecBase {
     recipe.tanh = recipe.tanh || op == "aten::tanh";
     recipe.sigmoid = recipe.sigmoid || op == "aten::sigmoid";
     recipe.clamp = recipe.clamp || op == "aten::clamp";
+    recipe.abs = recipe.abs || op == "aten::abs";
+    recipe.sgn = recipe.sgn || op == "aten::sgn";
     cout[k] = cout[c];  // its rows have the conv's width
     return true;
   }

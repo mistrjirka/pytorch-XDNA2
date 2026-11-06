@@ -51,7 +51,8 @@ LOWERINGS = (
     # a tagged export of that conv's stream (conv3x3w exports), placed beside
     # the conv. The check links it itself (a channel slice is not a whole
     # stage output) and needs a selected image (the export fragments).
-    {"name": "unary", "ops": ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out"), "stages": ("unary",),
+    {"name": "unary", "ops": ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out", "aten::abs.out", "aten::sgn.out"),
+     "stages": ("unary",),
      "executor": "fwd", "needs": (), "check": "unary"},
     # The mean of a whole sum / combine stage output (a loss reduction): that
     # stage's stream sums each channel (the stats fragment), the scalar

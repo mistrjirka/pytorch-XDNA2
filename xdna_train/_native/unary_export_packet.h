@@ -18,8 +18,9 @@ inline constexpr size_t saved_word = header_word + 14;
 
 // The backward modes read the saved value at the tile's position: tanh and
 // sigmoid their forward output, clamp its forward input.
+// Abs and Sgn are exact bit functions (an L1 loss and its backward).
 enum class Mode : uint32_t { Copy = 0, Tanh = 1, Sigmoid = 2, Clamp = 3, TanhBackward = 4, SigmoidBackward = 5,
-                             ClampBackward = 6 };
+                             ClampBackward = 6, Abs = 7, Sgn = 8 };
 struct Record {
   Mode mode;
   uint32_t first, channels, lower, upper, present;

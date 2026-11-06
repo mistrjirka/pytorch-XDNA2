@@ -504,7 +504,9 @@ check("optimizer without declared writes has no write barrier", _C.plan_step_gra
 changed = copy.deepcopy(optimizer)
 changed["args"][1][0]["o"] = 1
 selection = _C.plan_step_graph([changed])["optimizer_steps"]
-check("optimizer plan: explicit empty selection for unsupported reads", selection == [{"node": 71, "handler": "optimizer.adam", "parameters": [], "initial_states": [], "batches": {}, "writes": expected_writes, "gradients": expected_gradients}], str(selection))
+# Parameter 0's gradient read is unsupported (offset): it takes the host
+# optimizer. Parameter 1 still steps in the flat arena.
+check("optimizer plan: unsupported read leaves only that parameter on the host", selection == [{"node": 71, "handler": "optimizer.adam", "parameters": [], "initial_states": [], "flat": [1], "batches": {"dw": []}, "writes": expected_writes, "gradients": expected_gradients}], str(selection))
 changed = copy.deepcopy(optimizer)
 changed["args"][11] = True
 check("optimizer plan: unsupported semantics stay on compatibility path",

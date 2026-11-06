@@ -137,6 +137,12 @@ if len(sys.argv) > 1:
                 planner_catalogue.program_requirement(parsed.to_dict())["capabilities"])
             assert job["family"] == flat[job["seed"]]["family"] and job["arguments"] == flat[job["seed"]]["arguments"]
         if name == "conv_autoencoder":
-            assert result["status"] == "ready" and not result["boundaries"]
+            # Its conv + dW union fits one image. The flat Adam stream's state
+            # engine does not fit with them (core data), so the only split is
+            # before that stream (plus the whole-union attempt at stage 0).
+            adam = next(i for i, stream in enumerate(flat) if stream["key"].startswith("adam:"))
+            assert result["status"] == "ready", result
+            assert sorted(b["stage"] for b in result["boundaries"]) == [0, adam], result["boundaries"]
+            assert all(b["resource"] == "core_data" for b in result["boundaries"]), result["boundaries"]
         print(name, len(flat), result["status"], len(result["builds"]), flush=True)
     print("ACTUAL LOWERED STREAMS -> NATIVE CACHE AND COLD COORDINATION OK", flush=True)

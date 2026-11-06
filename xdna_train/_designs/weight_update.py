@@ -390,8 +390,15 @@ def dw_program(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs=0, d_rs=0, s
     return key, RawProgram(lambda array, dma, x, d, c: dw_sequence(array, dma, x, d, c, **options), types)
 
 
+# A flat arena (cin = cout = 0): the Adam stage only, for parameters without
+# a packed weight layout (biases, norms, other kernel shapes). F and D are
+# never written; XRT still wants real buffers, so they get placeholder bytes
+# (adam_layout.h kFlatPlaceholder).
+FLAT_PLACEHOLDER = 64
+
+
 def adam_program(chunks, cin, cout, f_obs, d_obs, d_slot=adam_layout.SLOT, f_s2=0, d_s2=0):
-    assert chunks % CORES == 0 and cin % 128 == 0 and cout % 128 == 0
+    assert chunks % CORES == 0 and cin % 128 == 0 and cout % 128 == 0 and (cin > 0) == (cout > 0)
     assert d_slot in (9, adam_layout.SLOT) and f_s2 in (0, 1, 3, 5, 7) and d_s2 >= 0
     f_need = adam_layout.s2_fwd_slots(cin // 64, f_s2)[1] if f_s2 else adam_layout.SLOT * cin // 64
     d_need = adam_layout.s2_dx_slots(cout // 64, d_s2 - 1)[1] if d_s2 else d_slot * cout // 64
@@ -401,12 +408,12 @@ def adam_program(chunks, cin, cout, f_obs, d_obs, d_slot=adam_layout.SLOT, f_s2=
     # P keeps the old staging size, which the backend allocates: the scalars,
     # then a padded row's discarded half objects.
     s_elems, p_elems = chunks * IN_OBJ, 4 * IN_OBJ + 8 * steps * 4 * OUT_OBJ
-    assert p_elems >= 4 * IN_OBJ + HALF // 2
+    assert not steps or p_elems >= 4 * IN_OBJ + HALF // 2
     options = dict(chunks=chunks, cin=cin, cout=cout, f_obs=f_obs, d_obs=d_obs, d_slot=d_slot, f_s2=f_s2, d_s2=d_s2,
                    s_elems=s_elems, p_elems=p_elems, scratch=4 * IN_OBJ)
     key = "adam_" + adam_layout.stream_key(chunks, cin, cout, f_obs, d_obs, d_slot, f_s2, d_s2)
     types = (array_type(s_elems, bfloat16), array_type(p_elems, bfloat16), array_type(s_elems, bfloat16),
-             array_type(plan["F"], np.uint8), array_type(plan["D"], np.uint8))
+             array_type(max(plan["F"], FLAT_PLACEHOLDER), np.uint8), array_type(max(plan["D"], FLAT_PLACEHOLDER), np.uint8))
     return key, RawProgram(lambda array, dma, s, p, o, f, d: adam_sequence(array, dma, s, p, o, f, d, **options),
                            types)
 

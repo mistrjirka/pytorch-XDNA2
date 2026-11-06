@@ -44,6 +44,22 @@ inline ParameterRequest state_request(size_t index, program_stream::Required<ada
   return {index, std::move(initial), {*p, *m, *v}};
 }
 
+// A parameter the 3x3 state layout cannot hold (a bias, a BatchNorm
+// parameter, a 1x1 / 4x4 / narrow weight): stepped in the call's flat arena.
+struct FlatRequest {
+  size_t index;
+  StateInputs inputs;
+};
+inline FlatRequest flat_request(size_t index, const step_graph::Dataflow& flow, size_t node,
+                                const step_graph::Argument& parameter, const step_graph::Argument& first,
+                                const step_graph::Argument& second) {
+  const auto* p = flow.read(node, parameter.index, parameter.elements);
+  const auto* m = flow.read(node, first.index, first.elements);
+  const auto* v = flow.read(node, second.index, second.elements);
+  if (!p || !m || !v) throw std::invalid_argument("optimizer state input read is missing");
+  return {index, {*p, *m, *v}};
+}
+
 inline const ParameterRequest* parameter_request(const std::vector<ParameterRequest>& parameters, size_t index) {
   const auto found = std::lower_bound(parameters.begin(), parameters.end(), index,
       [](const ParameterRequest& request, size_t at) { return request.index < at; });
@@ -113,6 +129,10 @@ struct Invocation {
   Origin origin = Origin::Captured;
   // Per parameter request, from the whole-step choice. Empty: compatibility image.
   std::vector<std::shared_ptr<const program_selection::Program>> programs;
+  // Parameters of the flat arena, by index (sorted).
+  std::vector<FlatRequest> flat;
+  // The flat arena's program from the whole-step choice. Null: compatibility image.
+  std::shared_ptr<const program_selection::Program> flat_program;
 
   const deferred_batches::Demand* batch(const std::string& engine) const {
     const auto found = batches.find(engine);
