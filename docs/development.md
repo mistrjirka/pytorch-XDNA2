@@ -319,11 +319,11 @@ both streams.
 the dW engine (columns 0-5), Adam and both weight packs (all 32 cores). Each stream
 enables only its stages through runtime parameters. dW streams keep
 `conv3x3w_dw.py`'s arguments and layouts, Adam streams keep `adam.py`'s state order
-and buffers, so the backend binds them as before. The backend configures both
-families on this program's cache (`XDNA_WEIGHT_UPDATE_DIR`) and loads one hardware
-context for it: a step's dW passes and its Adam submission need no program switch.
-Stream files are `dw_<key>.bin` and `adam_<key>.bin`, built by `weight_update.py
---out DIR dw|adam ...`. `split_transfers.py` holds the shared stage transfers.
+and buffers, so the backend binds them as before. The backend no longer loads
+this program itself (plan step 6): dW and Adam streams run on whole-step images
+that hold the same engines, so a step's dW passes and its Adam submission need no
+program switch when one image covers them. `weight_update.py --out DIR dw|adam
+...` still builds `dw_<key>.bin` and `adam_<key>.bin` for the hardware checks. `split_transfers.py` holds the shared stage transfers.
 Check the streams with `tests/run_conv3x3w_dw_hw.py DIR SHAPES --combined` and
 `tests/run_adam_hw.py DIR ... --combined`. The old `conv3x3w_dw.py` and `adam.py`
 generators remain as layout references and stand-alone programs.
@@ -2178,13 +2178,12 @@ the gate's fingerprints are selected-program runs.
 
 dW jobs and optimizer steps hold the image their schedule position chose. Their
 submission splits where the image changes, so a state dW still completes before
-the optimizer step that reads it. Compatibility streams stay on the fixed
-weight-update image.
+the optimizer step that reads it. A dW or optimizer step without an image choice
+runs on the CPU; no fixed weight-update image exists (plan step 6).
 
-A failed whole-step image choice runs that structure's chains on the host in the
-current process. A compiler failure is not evidence of a hardware resource split.
-dW compatibility streams still use the fixed weight-update image: step 6
-migration work.
+A failed whole-step image choice runs that structure's chains, dW and optimizer
+steps on the host in the current process. A compiler failure is not evidence of a
+hardware resource split.
 
 ### Output storage regions
 

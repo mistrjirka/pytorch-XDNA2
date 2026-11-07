@@ -101,16 +101,15 @@ void submit(ChainProgram&,const StreamList&,std::vector<Targets>&,ShimBo*,const 
 }
 struct XdnaConv3x3wDwRuntime {
   static constexpr size_t kPassBytes=16;
-  std::mutex mutex;std::optional<int> program=1;
-  bool fail_load=false,fail_emit=false;
-  void load_kernel(){if(fail_load)throw std::runtime_error("fixture load failure");}
-  void pass_entries(ChainProgram*,chain_exec::StreamList& stream,std::vector<uint64_t>& targets,
+  std::mutex mutex;
+  bool fail_emit=false;
+  void pass_entries(chain_exec::StreamList& stream,std::vector<uint64_t>& targets,
                     ShimBo*,uint64_t off,const Conv3x3wDwPlan& p,const Conv3x3wDwJob&){
     assert(!other_can_lock(mutex));events.push_back("host"+std::to_string(p.tag));
     if(fail_emit)throw std::runtime_error("fixture emission failure");
     for(size_t i=0;i<p.passes.size();++i){stream.push_back(p.tag);targets.push_back(off+i*kPassBytes);}
   }
-  void state_pass_entries(ChainProgram*,chain_exec::StreamList& stream,std::vector<uint64_t>& targets,
+  void state_pass_entries(chain_exec::StreamList& stream,std::vector<uint64_t>& targets,
                           ShimBo*,const Conv3x3wDwPlan& p,const Conv3x3wDwJob&){
     assert(!other_can_lock(mutex));events.push_back("state"+std::to_string(p.tag));
     if(fail_emit)throw std::runtime_error("fixture emission failure");
@@ -124,7 +123,6 @@ struct XdnaConv3x3wDwRuntime {
   }
   static void stride2_taps(uint16_t* output,const uint16_t* phase,const Conv3x3wDwPlan&){++remaps;output[0]=phase[0]+100;}
 };
-ChainProgram& weight_update_program(int image){static ChainProgram p;assert(image==1);return p;}
 std::vector<std::vector<int>> selected_parts;
 ChainProgram* selected_chain_program(const program_selection::Program& selected,const chain_exec::StreamList& part){
   static ChainProgram p;selected_parts.push_back(part);selected_parts.back().push_back(-selected.image);return &p;
@@ -145,31 +143,32 @@ struct Param {
 ''' + state_claim + r'''
 int main(){
   static_assert(std::is_nothrow_move_constructible_v<DwBatch::Item>);
-  XdnaConv3x3wDwRuntime runtime,foreign;foreign.program=2;
-  ChainProgram program;
+  XdnaConv3x3wDwRuntime runtime,foreign;
+  auto chosen_image=std::make_shared<program_selection::Program>();chosen_image->image=1;
   {  // An image change splits one submission and keeps stream order. Each stream keeps its own image.
     auto image=std::make_shared<program_selection::Program>();image->image=7;
     chain_exec::StreamList streams{1,2,3,4};std::vector<uint64_t> targets{0,0,0,0};
-    WeightUpdateOwners owners{nullptr,image,image,nullptr};
-    ChainProgram compatibility;events.clear();selected_parts.clear();
-    submit_weight_update(&compatibility,streams,targets,owners,nullptr,"fixture");
+    WeightUpdateOwners owners{chosen_image,image,image,chosen_image};
+    events.clear();selected_parts.clear();
+    submit_weight_update(streams,targets,owners,nullptr,"fixture");
     assert((events==std::vector<std::string>{"submit","submit","submit"}));
-    assert((selected_parts==std::vector<std::vector<int>>{{2,3,-7}}));
+    assert((selected_parts==std::vector<std::vector<int>>{{1,-1},{2,3,-7},{4,-1}}));
     owners.pop_back();bool rejected=false;
-    try{submit_weight_update(&compatibility,streams,targets,owners,nullptr,"fixture");}catch(const std::runtime_error&){rejected=true;}
+    try{submit_weight_update(streams,targets,owners,nullptr,"fixture");}catch(const std::runtime_error&){rejected=true;}
     assert(rejected);
-    // No compatibility program exists for a stream without a choice: never a silent skip.
-    owners={nullptr,image,image,nullptr};rejected=false;
-    try{submit_weight_update(nullptr,streams,targets,owners,nullptr,"fixture");}catch(const std::runtime_error&){rejected=true;}
+    // A stream without a choice is a planning bug (its dW or step runs on the
+    // CPU), never a silent skip or a fixed-image fallback.
+    owners={nullptr,image,image,chosen_image};rejected=false;
+    try{submit_weight_update(streams,targets,owners,nullptr,"fixture");}catch(const std::runtime_error&){rejected=true;}
     assert(rejected);
   }
   auto item=[&](int tag,DwOutput output,int passes=1,XdnaConv3x3wDwRuntime* rt=nullptr){
     auto job=std::make_shared<DeferredHostJob>();assert(job->claim());
     Conv3x3wDwPlan plan;plan.tag=tag;plan.passes.resize(passes);
-    auto dw=std::make_shared<Conv3x3wDwJob>();dw->operand=std::make_shared<int>(tag);
+    auto dw=std::make_shared<Conv3x3wDwJob>();dw->operand=std::make_shared<int>(tag);dw->program=chosen_image;
     return DwBatch::Item{job,{job,rt?rt:&runtime,std::move(plan),dw,std::move(output),0}};
   };
-  for(int failure=0;failure<=6;++failure){
+  for(int failure=0;failure<=5;++failure){
     uint16_t first=0,last=0;
     auto state=std::make_shared<Conv3x3wPacked>(8);
     std::weak_ptr<Conv3x3wPacked> weak=state;
@@ -182,11 +181,11 @@ int main(){
     for(auto& i:work.items){jobs.push_back(i.job);operands.push_back(i.e.dw->operand);}
     state.reset();assert(!weak.expired());
     int old_alloc=allocations,old_unpack=unpacks,old_remap=remaps;
-    events.clear();runtime.fail_emit=failure==1;runtime.fail_load=failure==6;
+    events.clear();runtime.fail_emit=failure==1;
     chain_exec::StreamList streams;std::vector<uint64_t> targets;WeightUpdateOwners owners;
     std::exception_ptr error;
     try{
-      add_dw_batch(work,&program,streams,targets,owners);
+      add_dw_batch(work,streams,targets,owners);
       assert((streams==std::vector<int>{10,10,20,30}));
       assert((targets==std::vector<uint64_t>{0,16,0,32}));
       assert((events==std::vector<std::string>{"host10","state20","host30"}));
@@ -201,8 +200,8 @@ int main(){
     for(auto& job:jobs)assert(job->state==DeferredHostJob::State::Done && job->completions==1 && job->err==result);
     for(auto& operand:operands)assert(operand.expired());
     if(!failure)assert(first==10 && last==130 && unpacks-old_unpack==3 && remaps-old_remap==1);
-    if((failure<=3 && failure) || failure==6)assert(unpacks==old_unpack);
-    runtime.fail_emit=false;runtime.fail_load=false;unpack_failure=-1;
+    if(failure<=3 && failure)assert(unpacks==old_unpack);
+    runtime.fail_emit=false;unpack_failure=-1;
     work.items.clear();assert(weak.expired());
   }
   // State-only work allocates no C tile and never synchronizes/unpacks G on the host.
@@ -212,17 +211,17 @@ int main(){
     state_work.items.push_back(item(42,StateDwOutput{state},1,&foreign));
     int old_alloc=allocations,old_unpack=unpacks;events.clear();
     chain_exec::StreamList streams;std::vector<uint64_t> targets;WeightUpdateOwners owners;
-    add_dw_batch(state_work,&program,streams,targets,owners);
-    assert((events==std::vector<std::string>{"state41","separate42"}) && (streams==std::vector<int>{41}));
+    add_dw_batch(state_work,streams,targets,owners);
+    // Every job has a chosen image, so a second runtime's job joins too.
+    assert((events==std::vector<std::string>{"state41","state42"}) && (streams==std::vector<int>{41,42}));
     assert(!state_work.c && allocations==old_alloc && !finish_dw_batch(state_work,nullptr));
     assert(unpacks==old_unpack && state->handle.syncs==0);
-    // A selected job joins this submission whatever its compatibility image, and
-    // every stream records its choice.
+    // Every stream records its job's choice.
     auto image=std::make_shared<program_selection::Program>();
     DwBatch chosen;chosen.items.push_back(item(43,StateDwOutput{state},1,&foreign));
     chosen.items.back().e.dw->program=image;
     chain_exec::StreamList more;std::vector<uint64_t> more_targets;WeightUpdateOwners more_owners;events.clear();
-    add_dw_batch(chosen,&program,more,more_targets,more_owners);
+    add_dw_batch(chosen,more,more_targets,more_owners);
     assert((events==std::vector<std::string>{"state43"}) && (more==std::vector<int>{43}));
     assert(more_owners.size()==1 && more_owners[0]==image && !finish_dw_batch(chosen,nullptr));
   }
@@ -239,7 +238,7 @@ int main(){
     copy_failure=-1;assert(claim_state_dw(work,*q) && !q->g_dw);assert(!claim_state_dw(work,*q));
     q.reset();assert(!weak.expired());
     chain_exec::StreamList streams;std::vector<uint64_t> targets;WeightUpdateOwners owners;
-    add_dw_batch(work,&program,streams,targets,owners);assert(!finish_dw_batch(work,nullptr));
+    add_dw_batch(work,streams,targets,owners);assert(!finish_dw_batch(work,nullptr));
     assert(job->completions==1);work.items.clear();assert(weak.expired());
   }
   // A later allocating plan copy cannot leave earlier claimed host work Running.
@@ -254,22 +253,21 @@ int main(){
     copy_failure=-1;check_registry_unlocked=false;pending_dws().v.clear();
   }
   // An unbound reader owns only itself, on success and on every failure path.
-  for(int failure=0;failure<5;++failure){
+  for(int failure=0;failure<4;++failure){
     uint16_t a=0,b=0;
     auto own=item(81,HostDwOutput{&a}),other=item(82,HostDwOutput{&b});
     other.job->state=DeferredHostJob::State::Pending;
     auto dw=own.e.dw;pending_dws().v={own.e,other.e};
-    runtime.fail_load=failure==1;runtime.fail_emit=failure==2;
-    dispatch_failure=failure==3;unpack_failure=failure==4?81:-1;
+    runtime.fail_emit=failure==1;
+    dispatch_failure=failure==2;unpack_failure=failure==3?81:-1;
     bool failed=false;
     try{run_dw_batch(&runtime,dw.get());}catch(const std::runtime_error&){failed=true;}
     assert(failed==(failure!=0));
     assert(other.job->state==DeferredHostJob::State::Pending && !other.job->completions && other.e.dw->operand);
     assert(own.job->state==DeferredHostJob::State::Running && !own.job->completions);
-    assert(pending_dws().v.size()==(failure==1?2:1));
-    assert(bool(dw->operand)==(failure==1));
+    assert(pending_dws().v.size()==1 && !dw->operand);
     if(!failure)assert(a==81 && b==0);
-    runtime.fail_load=runtime.fail_emit=dispatch_failure=false;unpack_failure=-1;pending_dws().v.clear();
+    runtime.fail_emit=dispatch_failure=false;unpack_failure=-1;pending_dws().v.clear();
   }
   // A dispatch failure finishes the other jobs, but the direct caller owns its completion.
   {

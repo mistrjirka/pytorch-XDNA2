@@ -66,7 +66,7 @@ workloads listed in section 4; "default" means default env, warm conv3x3w stream
 | `XDNA_HOST_THREADS` | follow caller | pin the intra-op width of host compute | cpp:144 | tuning | log: 6 ~ 10, 20 is 2x worse | KEEP-BUT-DOCUMENT | kept |
 | `XDNA_CONV_PACK_THREADS` | 12 | OpenMP width of full-frame pack/unpack (read 4x) | cpp:1669,3093,3151,3652 | tuning | project notes (4 under load) | MERGE/SIMPLIFY (one helper) | merged |
 | `XDNA_IRON_PYTHON` | auto-detect | python of the mlir-aie env; empty disables on-demand builds | device.py:113 | core config | README | KEEP | kept |
-| `XDNA_WEIGHT_UPDATE_DIR` (dW and Adam; name built as `XDNA_{PROGRAM}_DIR`) | cache dir | directory with xclbin + streams | device.py:152 | debug | used when testing other builds | KEEP-BUT-DOCUMENT | kept; `XDNA_CONV3X3W_DIR` REMOVED 2026-11-07 (step 6 D4: conv chains run on whole-step images, no conv stream cache) |
+| `XDNA_WEIGHT_UPDATE_DIR`, `XDNA_CONV3X3W_DIR` (family cache dirs) | cache dir | directory with xclbin + streams | device.py | debug | used when testing other builds | REMOVE | REMOVED 2026-11-07 (step 6: conv chains, dW and Adam run on whole-step images; no family stream caches) |
 | `XDNA_CONV3X3W_MIN_MACS`, `XDNA_CONV3X3W_DW_MIN_MACS` (built as `XDNA_{NAME}_MIN_MACS`) | -- | removed by plan C2 (2026-10-31): placement is not chosen by timing or size; supported ops run on the NPU | -- | -- | -- | REMOVE | removed |
 | `XDNA_CONV3X3W_SYNC_BUILD` | 0 | build streams before the first call | device.py:153 | debug | README, tests | KEEP | kept |
 | `XDNA_WAIT_FOR_BUILDS` | 1 | `0`: do not pause training at an optimizer step while NPU kernel programs compile (CPU fallback meanwhile) | device.py `_BuildWaiter` | core | docs/usage.md | KEEP | new |

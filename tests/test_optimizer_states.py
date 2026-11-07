@@ -22,7 +22,7 @@ class OptimizerStatesTest(unittest.TestCase):
         start = native.index("void follow_parameter_layout(")
         state = native[start:native.index("// Consumers declare packing", start)]
         start = native.index("void apply_layout_demand(")
-        packing = native[start:native.index("// The parameter's stream words", start)]
+        packing = native[start:native.index("// The gradient tensor [cout][cin][3][3] bf16 from G", start)]
         start = native.index("std::shared_ptr<const allocation_version::Identity> allocation_identity(")
         versions = native[start:native.index("// Prerequisite inspection", start)]
         source = r'''

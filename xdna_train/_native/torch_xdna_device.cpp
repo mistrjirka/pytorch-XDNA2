@@ -284,9 +284,6 @@ program_kernel::Cache& program_contexts() {
   });
   return *cache;
 }
-program_kernel::Identity compatibility_program(const std::filesystem::path& image) {
-  return program_kernel::Identity::compatibility(std::filesystem::absolute(image).lexically_normal().string());
-}
 
 // Instruction buffers come from one limited driver pool shared by every
 // program's streams (CREATE_BO fails with EAGAIN when it is full: two zoo
@@ -3226,12 +3223,7 @@ struct XdnaConv3x3wDwRuntime {
   static constexpr int64_t kAcc = 3 * 64 * 32;
   static constexpr int64_t kCols = 6, kRows = 4;
 
-  IronStreamBuilder builder;
-
   std::mutex mutex;
-  std::optional<program_kernel::Identity> program;
-  ShimBo* c = nullptr;
-  void* c_ptr = nullptr;
 
   static int64_t ceil_div(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
@@ -3305,13 +3297,6 @@ struct XdnaConv3x3wDwRuntime {
     return p;
   }
 
-  // True once every pass stream exists (missing ones are queued for build).
-  bool ready(const Conv3x3wDwPlan& p) {
-    bool all = true;
-    for (const auto& [key, args] : p.passes) all &= builder.ready(key, args);
-    return all;
-  }
-
   ShimBo* alloc(size_t bytes, void** ptr) {
     auto* bo = shim_bo_alloc(xdna_device(), nullptr, bytes, 2, 0);
     TORCH_CHECK(bo, "failed to allocate conv3x3w_dw buffer: ", shim_last_error());
@@ -3323,13 +3308,6 @@ struct XdnaConv3x3wDwRuntime {
     TORCH_CHECK(shim_bo_sync_to_device(bo) == 0, "failed to sync conv3x3w_dw buffer: ",
                 shim_last_error());
     return bo;
-  }
-
-  program_kernel::Lease load_kernel() {
-    if (!program) program = compatibility_program(std::filesystem::path(builder.dir) / builder.xclbin);
-    auto context = program_contexts().acquire(*program);
-    if (!c) c = alloc(static_cast<size_t>(kCols * kRows * kAcc * 4), &c_ptr);
-    return context;
   }
 
   // X and dY packed for the kernel, snapshots taken while backward runs: the
@@ -3423,13 +3401,9 @@ struct XdnaConv3x3wDwRuntime {
   // output sync or unpack.
   bool state_ready(const Conv3x3wDwPlan& p) {
     // Stride 2 (_s_g): whole 128-channel blocks of real input chunks.
-    bool ok = p.chunks % (p.stride2 ? 8 : 2) == 0 && p.cochunks % 2 == 0;
-    for (const auto& pass : p.passes) {
-      const auto state = dw_stream::state_pass(pass);
-      ok = ok && builder.ready(state.key, state.args);
-    }
-    return ok;
+    return p.chunks % (p.stride2 ? 8 : 2) == 0 && p.cochunks % 2 == 0;
   }
+
   // The dW passes into s's G, appended to `joined` with their buffer patches
   // moved onto `base` (any-BO patching, as the chains): one submission per
   // weight (compute_state), or every weight's and the optimizer step's
@@ -3438,37 +3412,21 @@ struct XdnaConv3x3wDwRuntime {
   static constexpr size_t kPassBytes = static_cast<size_t>(kCols * kRows * kAcc) * 4;
   // A job's passes into C tiles, pass i at off + i * kPassBytes of c_out, as
   // entries of a weight-update submission on `prog` ("dw:" keys).
-  // `words` receives compatibility stream words. A selected image loads its own.
-  void pass_entries(ChainProgram* words, chain_exec::StreamList& stream, std::vector<chain_exec::Targets>& targets,
+  // The selected image loads their words (selected_chain_program).
+  void pass_entries(chain_exec::StreamList& stream, std::vector<chain_exec::Targets>& targets,
                     ShimBo* c_out, uint64_t off, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
     ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
     for (size_t i = 0; i < p.passes.size(); ++i) {
       const auto& key = p.passes[i].first;
       const auto name = program_stream::catalogue().submission_key("conv3x3w_dw", key);
-      if (words) {
-        std::lock_guard<std::mutex> program_lock(words->mutex);
-        if (!words->words.count(name)) words->words.emplace(name, words_of(key));
-      }
       stream.push_back({"conv3x3w_dw", name, p.passes[i].second, {}});
       targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{c_out, off + i * kPassBytes}}}});
     }
   }
-  // The words of stream `key` (guarded by mutex).
-  const std::vector<uint32_t>& words_of(const std::string& key) {
-    auto it = state_words.find(key);
-    if (it == state_words.end()) {
-      auto blob = XdnaGemmRuntime::read_file(builder.path(key).string());
-      TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "conv3x3w_dw stream is not word aligned: ", key);
-      std::vector<uint32_t> w(blob.size() / 4);
-      std::memcpy(w.data(), blob.data(), blob.size());
-      it = state_words.emplace(key, std::move(w)).first;
-    }
-    return it->second;
-  }
   // A weight's dW passes into its state S, as entries of a weight-update
-  // submission ("dw:" keys; their words copied into `words`, if compatibility).
-  void state_pass_entries(ChainProgram* words, chain_exec::StreamList& stream,
+  // submission ("dw:" keys).
+  void state_pass_entries(chain_exec::StreamList& stream,
                           std::vector<chain_exec::Targets>& targets, ShimBo* s, const Conv3x3wDwPlan& p,
                           const Conv3x3wDwJob& job) {
     ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
@@ -3476,16 +3434,11 @@ struct XdnaConv3x3wDwRuntime {
     for (const auto& pass : p.passes) {
       const auto state = dw_stream::state_pass(pass);
       const auto name = program_stream::catalogue().submission_key("conv3x3w_dw", state.key);
-      if (words) {
-        std::lock_guard<std::mutex> program_lock(words->mutex);
-        if (!words->words.count(name)) words->words.emplace(name, words_of(state.key));
-      }
       stream.push_back({"conv3x3w_dw", name, state.args, {}});
       targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}});
     }
   }
   void compute_state(ShimBo* s, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job);
-  std::map<std::string, std::vector<uint32_t>> state_words;  // the passes' stream words (guarded by mutex)
 
   // w[co][ci][dy][dx] is the phase conv's weight at the one (phase, tap)
   // that reads kernel index (dy, dx).
@@ -3548,29 +3501,12 @@ ChainProgram* selected_chain_program(const program_selection::Program& selected,
   return prog;
 }
 
-ChainProgram& weight_update_program(const program_kernel::Identity& program) {
-  static auto* programs = new std::map<program_kernel::Identity, ChainProgram>();
-  static std::mutex mutex;  // main thread and the async dW helper
-  std::lock_guard<std::mutex> lock(mutex);
-  auto& prog = (*programs)[program];
-  if (!prog.program) {
-    prog.name = "weight_update";
-    prog.program = program;
-    register_chain_program(&prog);
-  }
-  return prog;
-}
-
 // Streams of one weight-update submission, each with the image its schedule
 // position chose. An image change splits it: every stream ends with a full
 // worker barrier, and each submission completes before the next starts.
 using WeightUpdateOwners = std::vector<std::shared_ptr<const program_selection::Program>>;
 std::atomic<uint64_t> g_selected_weight_updates{0};
-// Streams on the fixed weight-update image: a dW or optimizer step without a
-// whole-step image choice (TODO(step 6): give every one a choice, then
-// remove that image).
-std::atomic<uint64_t> g_compatibility_weight_updates{0};
-void submit_weight_update(ChainProgram* compatibility, const chain_exec::StreamList& stream,
+void submit_weight_update(const chain_exec::StreamList& stream,
                           std::vector<chain_exec::Targets>& targets, const WeightUpdateOwners& owners, ShimBo* base,
                           const char* label) {
   TORCH_CHECK(owners.size() == stream.size(), "weight update stream has no image choice");
@@ -3579,9 +3515,10 @@ void submit_weight_update(ChainProgram* compatibility, const chain_exec::StreamL
     while (last < stream.size() && owners[last] == owners[first]) ++last;
     const chain_exec::StreamList part(stream.begin() + first, stream.begin() + last);
     std::vector<chain_exec::Targets> bound(targets.begin() + first, targets.begin() + last);
-    auto* prog = owners[first] ? selected_chain_program(*owners[first], part) : compatibility;
-    (owners[first] ? g_selected_weight_updates : g_compatibility_weight_updates).fetch_add(part.size(), std::memory_order_relaxed);
-    TORCH_CHECK(prog, "weight update stream has no compatibility program");
+    // Every stream has a choice: a dW or step without one ran on the CPU.
+    TORCH_CHECK(owners[first], "weight update stream has no selected image");
+    auto* prog = selected_chain_program(*owners[first], part);
+    g_selected_weight_updates.fetch_add(part.size(), std::memory_order_relaxed);
     chain_exec::submit(*prog, part, bound, base, label);
     first = last;
   }
@@ -3590,19 +3527,14 @@ void submit_weight_update(ChainProgram* compatibility, const chain_exec::StreamL
 void XdnaConv3x3wDwRuntime::compute_state(ShimBo* s, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
   chain_exec::StreamList stream;
   std::vector<chain_exec::Targets> targets;
-  ChainProgram* prog = nullptr;
   {
     std::lock_guard<std::mutex> guard(mutex);
-    if (!job.program) {
-      load_kernel();
-      prog = &weight_update_program(*program);
-    }
-    state_pass_entries(prog, stream, targets, s, p, job);
+    state_pass_entries(stream, targets, s, p, job);
   }
   // The shared service owns the physical lease and instruction storage
   // through completion, including reader-triggered state dWs.
   const WeightUpdateOwners owners(stream.size(), job.program);
-  if (!stream.empty()) submit_weight_update(prog, stream, targets, owners, s, "npu_conv3x3w.dw.run");
+  if (!stream.empty()) submit_weight_update(stream, targets, owners, s, "npu_conv3x3w.dw.run");
 }
 
 // Plan B4: the step's dW of weights without optimizer-engine state (64-channel,
@@ -3718,8 +3650,8 @@ DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own,
   return b;
 }
 
-// The batch's passes as entries of a submission on prog.
-void add_dw_batch(DwBatch& b, ChainProgram* prog, chain_exec::StreamList& stream,
+// The batch's passes as entries of a weight-update submission.
+void add_dw_batch(DwBatch& b, chain_exec::StreamList& stream,
                   std::vector<chain_exec::Targets>& targets, WeightUpdateOwners& owners) {
   using R = XdnaConv3x3wDwRuntime;
   size_t passes = 0;
@@ -3731,16 +3663,10 @@ void add_dw_batch(DwBatch& b, ChainProgram* prog, chain_exec::StreamList& stream
     std::unique_lock<std::mutex> lock(it.e.rt->mutex);
     const auto& selected = it.e.dw->program;
     if (const auto* state = std::get_if<StateDwOutput>(&it.e.output)) {
-      if (!selected) it.e.rt->load_kernel();
-      if (selected || (prog && it.e.rt->program == prog->program)) {
-        it.e.rt->state_pass_entries(selected ? nullptr : prog, stream, targets, state->buffer->bo, it.e.plan, *it.e.dw);
-      } else {  // another compatibility image: execute before the joined submission
-        lock.unlock();
-        it.e.rt->compute_state(state->buffer->bo, it.e.plan, *it.e.dw);
-      }
+      it.e.rt->state_pass_entries(stream, targets, state->buffer->bo, it.e.plan, *it.e.dw);
     } else if (!it.e.plan.passes.empty()) {
       it.off = off;
-      it.e.rt->pass_entries(selected ? nullptr : prog, stream, targets, b.c->bo, off, it.e.plan, *it.e.dw);
+      it.e.rt->pass_entries(stream, targets, b.c->bo, off, it.e.plan, *it.e.dw);
       off += it.e.plan.passes.size() * R::kPassBytes;
     }
     owners.resize(stream.size(), selected);
@@ -3781,19 +3707,14 @@ void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
   DwBatch b;
   std::exception_ptr failure;
   try {
-    {
-      std::lock_guard<std::mutex> lock(rt->mutex);
-      rt->load_kernel();
-    }
     const auto demand = own ? own->batch : nullptr;
     const deferred_batches::Bound reader_only(deferred_batches::Demand({}, {}), {});
     b = claim_pending_dws(rt, own, demand ? *demand : reader_only);
-    auto& prog = weight_update_program(*rt->program);
     chain_exec::StreamList stream;
     std::vector<chain_exec::Targets> targets;
     WeightUpdateOwners owners;
-    add_dw_batch(b, &prog, stream, targets, owners);
-    if (!stream.empty()) submit_weight_update(&prog, stream, targets, owners, b.c->bo, "npu_conv3x3w.dw.run");
+    add_dw_batch(b, stream, targets, owners);
+    if (!stream.empty()) submit_weight_update(stream, targets, owners, b.c->bo, "npu_conv3x3w.dw.run");
   } catch (...) {
     failure = std::current_exception();
   }
@@ -3811,10 +3732,7 @@ void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
 // move initialization/layout mutations and read/accumulation/clipping hazards
 // under the whole-step schedule; other parameter shapes remain coverage work.
 struct XdnaAdamRuntime {
-  IronStreamBuilder builder;
   std::mutex mutex;
-  std::optional<program_kernel::Identity> program;
-  std::map<std::string, std::vector<uint32_t>> words;  // per stream key
 };
 std::unique_ptr<XdnaAdamRuntime>& adam_runtime_slot() {
   static auto* slot = new std::unique_ptr<XdnaAdamRuntime>();
@@ -4111,24 +4029,6 @@ bool packed_current(const Param& state, const at::Tensor& parameter) {
          state.pmv[0]->epoch == state.f_epoch;
 }
 
-// The parameter's stream words once it and the program exist, else null
-// (queues a missing build; until it exists the parameter takes the CPU
-// fallback).
-const std::vector<uint32_t>* stream_words(XdnaAdamRuntime& rt, const std::string& key, const std::string& args) {
-  if (!rt.builder.ready(key, args)) return nullptr;
-  std::lock_guard<std::mutex> lock(rt.mutex);
-  if (!rt.program) rt.program = compatibility_program(std::filesystem::path(rt.builder.dir) / rt.builder.xclbin);
-  auto it = rt.words.find(key);
-  if (it == rt.words.end()) {
-    auto blob = XdnaGemmRuntime::read_file(rt.builder.path(key).string());
-    TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "adam stream is not word aligned: ", key);
-    std::vector<uint32_t> w(blob.size() / 4);
-    std::memcpy(w.data(), blob.data(), blob.size());
-    it = rt.words.emplace(key, std::move(w)).first;
-  }
-  return &it->second;
-}
-const std::vector<uint32_t>* stream(XdnaAdamRuntime& rt, const Param& q) { return stream_words(rt, q.key, q.args); }
 
 // The gradient tensor [cout][cin][3][3] bf16 from G (round to nearest even,
 // as the dW program's host unpack).
@@ -4570,14 +4470,20 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   auto ps = arg(0).toTensorVector(), gs = arg(1).toTensorVector(), ms = arg(2).toTensorVector(),
        vs = arg(3).toTensorVector(), ss = arg(5).toTensorVector();
   std::vector<bool> done(ps.size(), false);
-  std::vector<std::pair<Param*, const std::vector<uint32_t>*>> npu(ps.size(), {nullptr, nullptr});
+  // Per parameter its NPU state when its step runs there: it has a chosen
+  // image (its streams lower there at first use), else the CPU steps it.
+  std::vector<Param*> npu(ps.size(), nullptr);
   size_t left = 0;
   const auto& selected = invocation.parameters;
   TORCH_CHECK(selected.empty() || selected.back().index < ps.size(),
               "optimizer parameter plan does not match its argument list");
+  const auto program_of = [&](const optimizer_execution::ParameterRequest* request) {
+    const auto position = size_t(request - selected.data());
+    return position < invocation.programs.size() ? invocation.programs[position] : nullptr;
+  };
   for (size_t i = 0; i < ps.size(); ++i) {
     const auto* request = optimizer_execution::parameter_request(selected, i);
-    if (request && eligible(ps[i], gs[i], ms[i], vs[i])) {
+    if (request && program_of(request) && eligible(ps[i], gs[i], ms[i], vs[i])) {
       const auto& parameter = optimizer_tensor_at(request->inputs.parameter.argument, *stack, base);
       const auto& first = optimizer_tensor_at(request->inputs.first_moment.argument, *stack, base);
       const auto& second = optimizer_tensor_at(request->inputs.second_moment.argument, *stack, base);
@@ -4590,11 +4496,9 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
         g_planned_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
         if (boundary && !local) g_boundary_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
       }
-      if (const auto* words = stream(*slot, q)) {
-        npu[i] = {&q, words};
-        done[i] = true;
-        continue;
-      }
+      npu[i] = &q;
+      done[i] = true;
+      continue;
     }
     ++left;
   }
@@ -4602,12 +4506,11 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   // per dispatch; torch keeps a step tensor per parameter).
   struct FlatRun {
     FlatArena* arena;
-    std::vector<const std::vector<uint32_t>*> words;  // per window
     std::vector<size_t> indices;
     double t;
   };
   std::vector<FlatRun> flat_runs;
-  {
+  if (invocation.flat_program) {
     std::map<double, std::vector<size_t>> by_step;
     for (const auto& request : invocation.flat) {
       const size_t i = request.index;
@@ -4620,16 +4523,11 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       std::vector<std::array<const at::Tensor*, 3>> members;
       for (size_t i : indices) members.push_back({&ps[i], &ms[i], &vs[i]});
       auto& arena = flat_arena(members);
-      std::vector<const std::vector<uint32_t>*> words;
-      for (const auto& [window, layout] : arena.windows)
-        if (const auto* w = stream_words(*slot, layout.key, layout.args)) words.push_back(w);
-      if (words.size() == arena.windows.size()) {
-        for (size_t i : indices) {
-          done[i] = true;
-          --left;
-        }
-        flat_runs.push_back({&arena, std::move(words), std::move(indices), t});
+      for (size_t i : indices) {
+        done[i] = true;
+        --left;
       }
+      flat_runs.push_back({&arena, std::move(indices), t});
     }
   }
   auto flat_tensors = [&](const FlatRun& run) {
@@ -4650,20 +4548,20 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     for (size_t i = 0; i < ps.size(); ++i) {
       const auto* read = optimizer_execution::gradient_request(invocation.gradients, i);
       TORCH_CHECK(read, "optimizer parameter is missing its gradient read");
-      if (auto* q = npu[i].first) g_in_state[i] = prepare_state_gradient(*q, gs[i], *read);
+      if (auto* q = npu[i]) g_in_state[i] = prepare_state_gradient(*q, gs[i], *read);
     }
   }
   // Separate ordered groups preserve host-first/state-second stream order.
   // Both own the same output/emission/completion protocol, not Param pointers.
   DwBatch host_dws, state_dws;
   state_dws.items.reserve(ps.size());
-  std::vector<std::pair<Param*, const std::vector<uint32_t>*>> runs;
+  std::vector<Param*> runs;
   WeightUpdateOwners run_programs;
   std::exception_ptr failure;
   try {
     for (size_t i = 0; i < ps.size(); ++i) {
       if (!g_in_state[i]) continue;
-      auto& q = *npu[i].first;
+      auto& q = *npu[i];
       // Preparation finished every replaced saved-G read before these claims.
       if (!q.g_read->consumed.exchange(true) && q.g_read->ends_dw_epoch) async_dw_epoch_end();
       if (!claim_state_dw(state_dws, q)) q.g_job->run_or_wait();
@@ -4671,69 +4569,46 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     }
     // Every other pending dW of the step (weights the host steps) joins this
     // submission; their gradients are read after it (no switch back).
-    if (auto& dwrt = conv3x3w_dw_runtime_slot()) {
-      {
-        std::lock_guard<std::mutex> lock(dwrt->mutex);
-        dwrt->load_kernel();
-      }
-      if (dwrt->program == slot->program)
-        host_dws = claim_pending_dws(dwrt.get(), nullptr, *bound_batch);
-    }
+    if (auto& dwrt = conv3x3w_dw_runtime_slot()) host_dws = claim_pending_dws(dwrt.get(), nullptr, *bound_batch);
     for (size_t i = 0; i < ps.size(); ++i) {
-      if (!npu[i].first) continue;
+      if (!npu[i]) continue;
       ensure_host_current(ss[i]);
       const double t = cpu_alias(ss[i]).item<double>();
-      step_prepare(*npu[i].first, ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw, g_in_state[i]);
+      step_prepare(*npu[i], ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw, g_in_state[i]);
       runs.push_back(npu[i]);
-      const auto* request = optimizer_execution::parameter_request(selected, i);
-      const auto position = size_t(request - selected.data());
-      run_programs.push_back(position < invocation.programs.size() ? invocation.programs[position] : nullptr);
+      run_programs.push_back(program_of(optimizer_execution::parameter_request(selected, i)));
     }
     for (const auto& run : flat_runs) flat_prepare(*run.arena, flat_tensors(run), lr, b1, b2, wd, eps, run.t, adamw);
-    // One submission on the weight-update program: the host-stepped
-    // weights' dW, every planned dW's passes, then each parameter's step
-    // (patched to its own S, P, F, D).
-    if (slot->program) {
-      auto* wu = &weight_update_program(*slot->program);
-      chain_exec::StreamList stream;
-      std::vector<chain_exec::Targets> targets;
-      WeightUpdateOwners owners;
-      add_dw_batch(host_dws, wu, stream, targets, owners);
-      add_dw_batch(state_dws, wu, stream, targets, owners);
-      {
-        std::lock_guard<std::mutex> lock(slot->mutex);
-        for (size_t r = 0; r < runs.size(); ++r) {
-          const auto& [q, words] = runs[r];
-          const auto name = program_stream::catalogue().submission_key("adam", q->key);
-          if (!run_programs[r]) {
-            std::lock_guard<std::mutex> program_lock(wu->mutex);
-            if (!wu->words.count(name)) wu->words.emplace(name, *words);
-          }
-          owners.push_back(run_programs[r]);
-          stream.push_back({"adam", name, q->args, {}});
-          targets.push_back({{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}});
-        }
-        for (const auto& run : flat_runs) {
-          const auto& arena = *run.arena;
-          for (size_t w = 0; w < arena.windows.size(); ++w) {
-            const auto& [window, layout] = arena.windows[w];
-            const auto name = program_stream::catalogue().submission_key("adam", layout.key);
-            if (!invocation.flat_program) {
-              std::lock_guard<std::mutex> program_lock(wu->mutex);
-              if (!wu->words.count(name)) wu->words.emplace(name, *run.words[w]);
-            }
-            owners.push_back(invocation.flat_program);
-            stream.push_back({"adam", name, layout.args, {}});
-            // Every window reads the one P (the scalars) and the placeholders.
-            const uint64_t off = uint64_t(window.first * kInObj * 2);
-            targets.push_back({{0, {{arena.s->bo, off}}}, {1, {{arena.p->bo, 0}}}, {2, {{arena.s->bo, off}}},
-                               {3, {{arena.f->bo, 0}}}, {4, {{arena.d->bo, 0}}}});
-          }
-        }
-        const auto completion = !runs.empty() ? runs[0].first->s->bo : !flat_runs.empty() ? flat_runs[0].arena->s->bo
-                                                                                          : host_dws.c->bo;
-        if (!stream.empty()) submit_weight_update(wu, stream, targets, owners, completion, "npu_adam.run");
+    // One weight-update submission: the host-stepped weights' dW, every
+    // planned dW's passes, then each parameter's step (patched to its own S,
+    // P, F, D); it splits where the chosen image changes.
+    chain_exec::StreamList stream;
+    std::vector<chain_exec::Targets> targets;
+    WeightUpdateOwners owners;
+    add_dw_batch(host_dws, stream, targets, owners);
+    add_dw_batch(state_dws, stream, targets, owners);
+    {
+      std::lock_guard<std::mutex> lock(slot->mutex);
+      for (size_t r = 0; r < runs.size(); ++r) {
+        const auto* q = runs[r];
+        owners.push_back(run_programs[r]);
+        stream.push_back({"adam", program_stream::catalogue().submission_key("adam", q->key), q->args, {}});
+        targets.push_back({{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}});
       }
+      for (const auto& run : flat_runs) {
+        const auto& arena = *run.arena;
+        for (const auto& [window, layout] : arena.windows) {
+          owners.push_back(invocation.flat_program);
+          stream.push_back({"adam", program_stream::catalogue().submission_key("adam", layout.key), layout.args, {}});
+          // Every window reads the one P (the scalars) and the placeholders.
+          const uint64_t off = uint64_t(window.first * kInObj * 2);
+          targets.push_back({{0, {{arena.s->bo, off}}}, {1, {{arena.p->bo, 0}}}, {2, {{arena.s->bo, off}}},
+                             {3, {{arena.f->bo, 0}}}, {4, {{arena.d->bo, 0}}}});
+        }
+      }
+      const auto completion = !runs.empty() ? runs[0]->s->bo : !flat_runs.empty() ? flat_runs[0].arena->s->bo
+                                                                                 : host_dws.c ? host_dws.c->bo : nullptr;
+      if (!stream.empty()) submit_weight_update(stream, targets, owners, completion, "npu_adam.run");
     }
   } catch (...) {
     failure = std::current_exception();
@@ -4742,9 +4617,9 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   failure = finish_dw_batch(state_dws, failure);
   if (failure) std::rethrow_exception(failure);
   for (size_t i = 0; i < ps.size(); ++i)
-    if (!npu[i].first) ensure_host_current(gs[i]);
+    if (!npu[i]) ensure_host_current(gs[i]);
   for (size_t i = 0; i < ps.size(); ++i)
-    if (npu[i].first) step_finish(*npu[i].first, ps[i], ms[i], vs[i]);
+    if (npu[i]) step_finish(*npu[i], ps[i], ms[i], vs[i]);
   for (const auto& run : flat_runs) flat_finish(*run.arena, flat_tensors(run));
   if (left == ps.size()) return false;
   if (!left) {
@@ -7601,7 +7476,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
                                  weight.scalar_type());
   const std::vector<c10::SymInt> one = {1, 1}, zero = {0, 0};
   auto plan = dw_slot->plan(x3, dy3, w3, one, one, one, false, zero, 1);
-  if (!plan || !dw_slot->ready(*plan)) return std::nullopt;
+  if (!plan || !planned_dw_program()) return std::nullopt;  // the inner dW runs on the step's chosen image
   auto gw3 = std::get<1>(convolution_backward_overrideable_xdna(dy3, x3, w3, one, one, one, false, zero, 1,
                                                                  {false, true, false}));
   // The weight's dW from the 3x3 one (cpu tensors).
@@ -7682,7 +7557,9 @@ convolution_backward_overrideable_xdna(
     w3_dw_plan = w3_dw_slot->plan(
         input, grad_output, weight, stride, padding, dilation, transposed,
         output_padding, groups);
-    if (w3_dw_plan && !w3_dw_slot->ready(*w3_dw_plan)) w3_dw_plan.reset();
+    // Its streams run on the step's chosen image (lowered at first use); a
+    // dW without a choice runs on the CPU (plan step 6: no fixed image).
+    if (w3_dw_plan && !planned_dw_program()) w3_dw_plan.reset();
   }
 
   auto cpu_mask = output_mask;
@@ -10477,37 +10354,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   });
   m.def("enable_conv_engines", [](bool on) { g_conv_engines.store(on); },
         "Whether planned conv chains run on the NPU (XDNA_CONV3X3W)");
-  m.def(
-      "configure_adam",
-      [](const std::string& dir, const std::string& build_cmd, bool sync_build,
-         const std::string& program, const std::string& prefix) {
-        auto runtime = std::make_unique<XdnaAdamRuntime>();
-        runtime->builder.dir = dir;
-        runtime->builder.cmd = build_cmd;
-        runtime->builder.xclbin = program.empty() ? "adam.xclbin" : program;
-        runtime->builder.prefix = prefix;
-        runtime->builder.sync = sync_build;
-        adam_runtime_slot() = std::move(runtime);
-      },
-      py::arg("dir"), py::arg("build_cmd"), py::arg("sync_build") = false, py::arg("program") = "",
-      py::arg("prefix") = "");
-  m.def(
-      "configure_conv3x3w_dw",
-      [](const std::string& dir,
-         const std::string& build_cmd,
-         bool sync_build,
-         const std::string& program,
-         const std::string& prefix) {
-        auto runtime = std::make_unique<XdnaConv3x3wDwRuntime>();
-        runtime->builder.dir = dir;
-        runtime->builder.cmd = build_cmd;
-        runtime->builder.xclbin = program.empty() ? "conv3x3w_dw.xclbin" : program;
-        runtime->builder.prefix = prefix;
-        runtime->builder.sync = sync_build;
-        conv3x3w_dw_runtime_slot() = std::move(runtime);
-      },
-      py::arg("dir"), py::arg("build_cmd"), py::arg("sync_build") = false, py::arg("program") = "",
-      py::arg("prefix") = "");
+  // The weight-update engines run on whole-step images (plan step 6: no
+  // fixed weight-update image or stream cache); these switch them on.
+  m.def("enable_adam", []() { if (!adam_runtime_slot()) adam_runtime_slot() = std::make_unique<XdnaAdamRuntime>(); });
+  m.def("enable_conv3x3w_dw", []() {
+    if (!conv3x3w_dw_runtime_slot()) conv3x3w_dw_runtime_slot() = std::make_unique<XdnaConv3x3wDwRuntime>();
+  });
   // CPU islands (cpu_islands.py): a CPU view of an XDNA tensor (non-owning:
   // the caller keeps the XDNA tensor alive) and an XDNA tensor holding a
   // CPU result.
@@ -10696,8 +10548,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return std::map<std::string, uint64_t>{{"selected", chain_exec::g_selected_submissions.load()},
                                            {"split", chain_exec::g_split_submissions.load()},
                                            {"failed_choices", chain_exec::g_failed_program_choices.load()},
-                                           {"weight_update", g_selected_weight_updates.load()},
-                                           {"compatibility_weight_update", g_compatibility_weight_updates.load()}};
+                                           {"weight_update", g_selected_weight_updates.load()}};
   });
   // Test hook: the composed whole-step kernel schedule of each recorded flush.
   m.def("take_program_schedules", [] {

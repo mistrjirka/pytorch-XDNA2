@@ -156,25 +156,16 @@ bool other_thread_can_lock(){
   std::thread probe([&]{acquired=runtime_mutex->try_lock();if(acquired)runtime_mutex->unlock();});
   probe.join();return acquired;
 }
-ChainProgram& weight_update_program(int image){
-  assert(image==17 && !other_thread_can_lock());events.push_back(2);
-  static ChainProgram program;return program;
-}
 struct XdnaConv3x3wDwRuntime {
   std::mutex mutex;
-  std::optional<int> program;
   ShimBo* state=nullptr;
   const Conv3x3wDwPlan* expected_plan=nullptr;
   const Conv3x3wDwJob* expected_job=nullptr;
-  void load_kernel(){
-    assert(!other_thread_can_lock());events.push_back(1);
-    if(fail==1)throw std::runtime_error("load failed");program=17;
-  }
-  void state_pass_entries(ChainProgram*,chain_exec::StreamList& streams,std::vector<int>& targets,
+  void state_pass_entries(chain_exec::StreamList& streams,std::vector<int>& targets,
                           ShimBo* s,const Conv3x3wDwPlan& p,const Conv3x3wDwJob& job){
     assert(!other_thread_can_lock() && s==state && &p==expected_plan && &job==expected_job);
     events.push_back(3);
-    if(fail==2)throw std::runtime_error("lower failed");
+    if(fail==1)throw std::runtime_error("lower failed");
     if(emit){streams={4,9};targets={12,13};}
   }
   void compute_state(ShimBo*,const Conv3x3wDwPlan&,const Conv3x3wDwJob&);
@@ -186,13 +177,14 @@ void chain_exec::submit(ChainProgram&,const StreamList& streams,std::vector<Targ
   assert(other_thread_can_lock() && base==expected_state && std::string(phase)=="npu_conv3x3w.dw.run");
   assert((streams==std::vector<int>{4,9}) && (targets==std::vector<int>{12,13}));
   events.push_back(4);
-  if(fail==3)throw std::runtime_error("dispatch failed");
+  if(fail==2)throw std::runtime_error("dispatch failed");
 }
-void submit_weight_update(ChainProgram* compatibility,const chain_exec::StreamList& stream,
+void submit_weight_update(const chain_exec::StreamList& stream,
                           std::vector<chain_exec::Targets>& targets,const WeightUpdateOwners& owners,ShimBo* base,
                           const char* label){
   assert(owners.size()==stream.size());
-  chain_exec::submit(*compatibility,stream,targets,base,label);
+  static ChainProgram program;
+  chain_exec::submit(program,stream,targets,base,label);
 }
 ''' + method + r'''
 int main(){
@@ -202,16 +194,15 @@ int main(){
   Conv3x3wDwJob job;
   runtime_mutex=&runtime.mutex;expected_state=runtime.state=&state;
   runtime.expected_plan=&plan;runtime.expected_job=&job;
-  for(fail=0;fail<=3;++fail){
+  for(fail=0;fail<=2;++fail){
     events.clear();bool caught=false;
     try{runtime.compute_state(&state,plan,job);}catch(const std::runtime_error&){caught=true;}
     assert(caught==(fail!=0) && other_thread_can_lock());
-    if(fail==1)assert((events==std::vector<int>{1}));
-    else if(fail==2)assert((events==std::vector<int>{1,2,3}));
-    else assert((events==std::vector<int>{1,2,3,4}));
+    if(fail==1)assert((events==std::vector<int>{3}));
+    else assert((events==std::vector<int>{3,4}));
   }
   fail=0;emit=false;events.clear();runtime.compute_state(&state,plan,job);
-  assert((events==std::vector<int>{1,2,3}) && other_thread_can_lock());
+  assert((events==std::vector<int>{3}) && other_thread_can_lock());
 }
 '''
         with tempfile.TemporaryDirectory() as folder:

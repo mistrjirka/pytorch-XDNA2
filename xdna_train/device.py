@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import os
@@ -166,49 +165,12 @@ def _configure_program_compiler() -> None:
     from xdna_tools.design_sources import program_source_identity
     from ._build import _cache_root
 
-    python, managed = _iron_compiler(prepare=False)
+    # The only compiler consumer (plan step 6: no per-family stream caches), so
+    # a cold install prepares the managed toolchain here.
+    python, managed = _iron_compiler()
     designs = _ROOT / "_designs"
     _C.configure_program_compiler(str(_cache_root() / "programs"), program_source_identity(designs),
                                   _iron_command(python, managed, designs / "program_streams.py"))
-
-
-def _configure_iron_family(name: str, configure, *, program: str = "", stage: str = "") -> Path | None:
-    """Configure an on-demand IRON family and hash all its source dependencies.
-
-    `program`: the design whose shared program the family's streams run on
-    (its sources, cache and xclbin); `stage` is that design's subcommand and
-    the streams' file prefix.
-    """
-    import shlex
-    from xdna_tools.design_sources import design_sources
-
-    designs = _ROOT / "_designs"
-    design = program or name
-    sources = design_sources(designs, design)
-    if not all(p.is_file() for p in sources):
-        return None
-    h = hashlib.sha256()
-    for p in sources:
-        h.update(p.read_bytes())
-    from xdna_tools import toolchain
-    from ._build import _cache_root
-    env = design.upper()
-    python, managed = _iron_compiler()
-    if managed:
-        # Never mix programs built by a different compiler with these streams.
-        h.update(toolchain.toolchain_id().encode())
-    cache = Path(os.environ.get(f"XDNA_{env}_DIR") or _cache_root() / design / h.hexdigest()[:16])
-    build_cmd = shlex.join(_iron_command(python, managed, sources[0]))
-    if not build_cmd and not (cache / f"{design}.xclbin").is_file():
-        return None
-    shared = {"program": f"{design}.xclbin", "prefix": stage} if program else {}
-    configure(
-        str(cache),
-        build_cmd,
-        os.environ.get("XDNA_CONV3X3W_SYNC_BUILD", "0") == "1",
-        **shared,
-    )
-    return cache
 
 
 def _load_native():
@@ -287,7 +249,7 @@ def register_xdna_device() -> None:
     # General 3x3 conv family (BFP16 weights); XDNA_CONV3X3W=0 disables it.
     # Every shape it supports runs on the NPU (no size floor or cost model).
     # Before any family: the step planner dispatches every flush through it.
-    from .planner_catalogue import catalogue, shared_image
+    from .planner_catalogue import catalogue
     _C.set_planner_catalogue(catalogue())
     if os.environ.get("XDNA_CONV3X3W", "1") == "1":
         # Its chains run on whole-step images (the program compiler below);
@@ -297,13 +259,11 @@ def register_xdna_device() -> None:
         # step's last dX; XDNA_CONV3X3W_DW=0 keeps every dW on the CPU.  The
         # image its streams run on comes from the catalogue's profiles.
         if os.environ.get("XDNA_CONV3X3W_DW", "1") == "1":
-            image, stage = shared_image("conv3x3w_dw")
-            _configure_iron_family("conv3x3w_dw", _C.configure_conv3x3w_dw, program=image, stage=stage)
+            _C.enable_conv3x3w_dw()
         # The optimizer engine (plan step 5): Adam / AdamW of eligible 3x3
-        # conv weights with their state on the NPU.  In the same image as the
-        # dW, so a step's dW passes and Adam need no switch.
-        image, stage = shared_image("adam")
-        _configure_iron_family("adam", _C.configure_adam, program=image, stage=stage)
+        # conv weights with their state on the NPU.  Both run on the step's
+        # whole-step images (the program compiler below).
+        _C.enable_adam()
 
     _configure_program_compiler()
 
