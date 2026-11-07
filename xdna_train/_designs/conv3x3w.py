@@ -837,6 +837,8 @@ def stream_schedule(*,
     def a_taps(grp, col):
         # One BD per input chunk, chained in one task (ChainFill).  A BD
         # per source with its 4th dimension over the chunks hangs.
+        if in_cin:  # wide, one source in chunk parts: a BD per chunk and core
+            return a_chain(grp, col)
         def one(j, c):
             rs = src_list[j][1]
             base = SRC_REGION * j + (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE) * rs + c * k
@@ -983,7 +985,12 @@ def stream_schedule(*,
     # chains awaited before the next part reuses their BDs.
     bpc = ROWS if wide else 1  # BDs per chunk
     A_PART = 8 // ROWS if wide else 8  # chunks (a wide chunk takes a BD per core)
-    a_parts = [(c, min(c + A_PART, chunks)) for c in range(0, chunks, A_PART)] if srcs and not add else [(0, chunks)]
+    # Wide, one source, chained (not wide_tasks): its chain of a BD per core
+    # and chunk takes the same parts beyond A_PART chunks (B4 584x564 195 ->
+    # 64: 4 narrow chunks, 16 BDs; the deleted full-frame conv11's shape).
+    chained_wide = wide and in_cin and not wide_tasks
+    a_parts = ([(c, min(c + A_PART, chunks)) for c in range(0, chunks, A_PART)]
+               if (srcs or chained_wide) and not add else [(0, chunks)])
     # A group's chained chunks at once: one part's (multi-source), else all.
     part_chunks = max(c1 - c0 for c0, c1 in a_parts)
     split_grp = wide and narrow and not wide_tasks and 2 * part_chunks * ROWS > 8
@@ -995,7 +1002,7 @@ def stream_schedule(*,
             slots_n = min(slots_n, 4 // ((2 if narrow else 1) * chunks + n_ep_tasks))
         else:
             slots_n = 1
-            assert chunks * ROWS <= 8, "wide grid: too many chunks per group"
+            assert part_chunks * ROWS <= 8, "wide grid: too many chunks per group"
     # The core never sees the parts (it reads the same B objects and windows
     # in the same order), so an epilogue only needs its object in the last
     # part's B fill and its x window beside the last part (resnet layer4's
@@ -1207,7 +1214,7 @@ def stream_schedule(*,
                     (b_elems,), b_before[c0] * k * N // 8, [1, 1, 1, (n_last - b_before[c0] * k) * N // 8],
                     [0, 0, 0, 1]), task_group=gtg, wait=gw, tile=Tile(0, 0))
             for col in range(COLS):
-                if srcs:
+                if srcs or chained_wide:
                     # Runtime has no chained fill: fill registers the fifo's
                     # shim endpoint, then its task becomes the chain.
                     taps = a_taps(grp, col)[a_parts[-1][0] * bpc:]
@@ -1218,11 +1225,6 @@ def stream_schedule(*,
                 elif wide_tasks:  # a task per chunk
                     for t in a_tap(grp, col):
                         rt.fill(("A", col), x, tap=t, task_group=gtg, wait=gw, tile=Tile(col, 0))
-                elif wide:
-                    taps = a_chain(grp, col)
-                    rt.fill(("A", col), x, tap=taps[0], task_group=gtg, wait=gw, tile=Tile(col, 0))
-                    f = rt._tasks[-1]
-                    rt._tasks[-1] = chain_fill(f.fifo, f._rt_data, taps, gtg, wait=gw)
                 else:
                     rt.fill(("A", col), x, tap=a_tap(grp, col), task_group=gtg,
                             wait=gw, tile=Tile(col, 0))
