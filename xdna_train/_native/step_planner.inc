@@ -1983,6 +1983,18 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         st.dz = -1;
         st.gradient_inputs = gradient_source::dense(-1, false, gradient_source::dx_operands(i));
         if (place(st, "bwd", grid_of(*T(n, 1)), {}, low->needs) >= 0) why = "";
+      } else if (conv_bwd_s2_alone_ok(n) && dz_of(i) < 0 && whole(T(n, 0)) && dx_unfused(i)) {
+        // A stride-2 dX of a finished dY that no reader fuses (a lone
+        // stride-2 conv's input gradient): the FromDx2 epilogue stage at the
+        // conv node itself, its mask linear (the phase convs, the merge,
+        // the identity conv; no activation backward to fold in).
+        st.kind = Kind::Epi;
+        st.conv = i;
+        st.legacy_gradient = "dx2";
+        st.gradient_inputs = phase_inputs(i);
+        st.mask = backward_mask::Plan{{i, 1}, backward_mask::Linear{}};
+        st.result_recipe.sources = {{i, LazyResult::ConvDx}};
+        if (place(st, "bwd", grid_of(*T(n, 1)), {}, low->needs | kEpilogue) >= 0) why = "";
       }
     } else if (check == "optimizer") {
       // _fused_adam_ / _fused_adamw_: self, grads, exp_avgs, exp_avg_sqs,
