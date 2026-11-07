@@ -138,14 +138,10 @@ placement:
 It does not verify data-path (DMA, route) compatibility; the program builders
 check that.
 
-The step planner reads these reports: the runtime passes each conv-family
-program's worst-core code end, data end, worst-case stack and reserved stack to
-the native planner (`set_program_resources`). A built program's numbers are
-exact. An unbuilt fragment set is estimated from the probe programs
-`--program none` (no fragment) and each single fragment, which prebuild builds
-into every cache. An unknown size never counts as zero: without the probes,
-only built programs are used. A set that overflows code, data or stack is a
-program boundary, and the plan reports which resource overflowed.
+The whole-step image partition reads these reports when it chooses images: a
+kernel set that overflows code, data or stack is an image boundary, and the
+partition reports which resource overflowed. The step planner does not split
+submissions by fragments (plan step 6 removed `program_for`).
 
 The catalogue's `PROFILES` and `EXECUTORS` give each executor's data-path
 profile and the image a shared-profile family is built into (`shared_image`).
@@ -2187,8 +2183,7 @@ weight-update image.
 
 A failed whole-step image choice runs that structure's chains on the host in the
 current process. A compiler failure is not evidence of a hardware resource split.
-The planner still groups stages by `program_for` fragment sets, and dW
-compatibility streams still use the fixed weight-update image: both are step 6
+dW compatibility streams still use the fixed weight-update image: step 6
 migration work.
 
 ### Output storage regions

@@ -21,82 +21,19 @@
 // submission's start (made before it, or by an earlier submission, or by a
 // stage of it that it links to) and no node in between writes it; else a new
 // submission starts at the stage.  So a host node between two stages (a
-// crossing) splits them.  Programs: each stage needs some optional code
-// fragments (stats, coef, epilogue); a submission runs on the program of
-// exactly its stages' fragments (program_for), and a stage whose fragments
-// would overflow the program's code, data or stack starts a new submission
-// (design case A).
+// crossing) splits them.  Each stage needs some optional code fragments
+// (stats, coef, epilogue); the whole-step image partition (program_partition)
+// chooses images for the step's kernels and splits a submission where its
+// kernels need two images, so fragments never split a submission here.
 // Channels: every handoff is 64 (narrow rows) or 128 channels wide, each
 // stage reading and writing its tensors' own widths.
 namespace step_plan {
 
-// Optional fragments (conv3x3w.py window_program FRAGMENTS).  A program
-// keeps exactly the fragments its submission needs ("stats+coef"); "base"
-// keeps the epilogue and is the per-op convs' own program (no switch), so a
-// submission it covers runs there.  "" when the fragments do not fit the
-// program memory or their size is unknown (never counted as zero).
+// Optional fragments a stage's streams use (conv3x3w.py window_program
+// FRAGMENTS), as the catalogue's lowerings list them.
 enum Fragment : unsigned { kStats = 1, kCoef = 2, kEpilogue = 4, kPhase = 8, kPool = 16, kMax = 32 };
 constexpr const char* kFragmentNames[] = {"stats", "coef", "epilogue", "phase", "pool", "max"};
 constexpr int kFragments = 6;
-constexpr int64_t kProgramBytes = 16384;
-constexpr int64_t kDataBytes = 65536;
-// Per program name, its worst core's resources from the build reports in the
-// conv cache (set_program_resources): linked code end, data placement end,
-// worst-case stack (static call graph) and the stack the program reserves.
-// Exact for a built program.  An unbuilt set is estimated from the probes:
-// "none" (no fragment) plus each single-fragment program's code and data
-// increment, and the largest fragment stack (each fragment's kernels are their
-// own call chains).  Shared helpers count per fragment, so code errs high;
-// alignment can make it err low by a few bytes, which the program's own build
-// check catches (case A).
-// TODO: a set estimated to fit but failing its build falls back per op;
-// revisit when a verified-partition cache exists (the build would record it).
-struct ProgramResources {
-  int64_t code = 0, data = 0, stack = 0, stack_reserved = 0;
-};
-std::map<std::string, ProgramResources>& program_resources() {
-  static auto* r = new std::map<std::string, ProgramResources>();  // set once at configure time
-  return *r;
-}
-// The first resource a set overflows, "" if it fits.
-std::string overflow_of(const ProgramResources& r) {
-  if (r.code > kProgramBytes) return "code memory: " + std::to_string(r.code) + " > " + std::to_string(kProgramBytes) + " B";
-  if (r.data > kDataBytes) return "data memory: " + std::to_string(r.data) + " > " + std::to_string(kDataBytes) + " B";
-  if (r.stack > r.stack_reserved)
-    return "stack: " + std::to_string(r.stack) + " > " + std::to_string(r.stack_reserved) + " B reserved";
-  return "";
-}
-// The program of exactly these fragments, "" (with *why) when it does not
-// fit or its resources are unknown (never counted as zero).
-std::string program_for(unsigned needs, std::string* why = nullptr) {
-  if ((needs & ~unsigned(kEpilogue)) == 0) return "base";
-  std::string name;
-  for (int f = 0; f < kFragments; ++f)
-    if (needs & (1u << f)) name += (name.empty() ? "" : "+") + std::string(kFragmentNames[f]);
-  auto fail = [&](std::string reason) {
-    if (why) *why = reason + " (" + name + ")";
-    return std::string();
-  };
-  const auto& known = program_resources();
-  ProgramResources r;
-  if (auto it = known.find(name); it != known.end()) {
-    r = it->second;
-  } else {
-    auto core = known.find("none");
-    if (core == known.end()) return fail("resources: unknown");
-    r = core->second;
-    for (int f = 0; f < kFragments; ++f) {
-      if (!(needs & (1u << f))) continue;
-      auto one = known.find(kFragmentNames[f]);
-      if (one == known.end()) return fail("resources: unknown");
-      r.code += one->second.code - core->second.code;
-      r.data += one->second.data - core->second.data;
-      r.stack = std::max(r.stack, one->second.stack);
-    }
-  }
-  if (auto o = overflow_of(r); !o.empty()) return fail(o);
-  return name;
-}
 
 // The engine catalogue (xdna_train/planner_catalogue.py, set by
 // set_planner_catalogue): per graph op its lowering, i.e. the named check
@@ -127,8 +64,8 @@ struct Lowering {
 struct Catalogue {
   std::vector<Lowering> lowerings;
   // Per executor its data-path profile; per profile the one image its engines
-  // are built into, or "" when its program is chosen by fragments
-  // (program_for).  Another profile is a data-path boundary.
+  // are built into, or "" when the whole-step partition chooses it.  Another
+  // profile is a data-path boundary.
   std::map<std::string, std::string> profile_of, image_of;
   std::map<std::string, std::set<std::string>> consumed_batches;
   std::map<std::string, std::string> node_handlers;
@@ -265,9 +202,9 @@ struct Stage {
   bool dropped = false;
 };
 struct Submission {
-  std::string program, grid;
+  std::string grid;
   std::string executor;  // the lowering's: "fwd", "bwd" (chain executors) or "weight_update"
-  std::string boundary;  // why its program differs from the previous submission's ("" if it does not)
+  std::string boundary;  // why its data path differs from the previous submission's ("" if it does not)
   unsigned needs = 0;  // fragments its stages use
   int start = 0;  // node: the submission runs before it
   std::vector<int> stages;
@@ -808,7 +745,6 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     const int start = backward_results::before_node(st.node, st.results);
     auto can_join = [&](int k) {
       const auto& sub = p.subs[size_t(k)];
-      if (program_for(sub.needs | needs).empty()) return false;  // resources: case A
       if (sub.start > start) return false;
       for (int l : must_local)
         if (l < 0 || p.stages[size_t(l)].sub != k) return false;
@@ -852,13 +788,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       k = linked;
     } else {
       // A new submission at this node; local links cannot cross into it.
-      if (!must_local.empty() || program_for(needs).empty()) return -1;
+      if (!must_local.empty()) return -1;
       for (const auto& read : outside_reads(local_to(-1))) {
         const auto* r = dataflow.read(size_t(read.reader), size_t(read.operand));
         if (r && r->writer() < 0 && r->view.pending) return -1;
       }
       k = int(p.subs.size());
-      p.subs.push_back({family, grid, family, "", 0, start, {}});
+      p.subs.push_back({grid, family, "", 0, start, {}});
       open[key] = k;
     }
     st = local_to(k);
@@ -2054,7 +1990,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       else if (!stepped) why = "optimizer: no parameter the engine steps";
       if (plain && (stepped || !dws.empty())) {
         const int k = int(p.subs.size());
-        p.subs.push_back({cat.image_of.at(cat.profile(low->executor)), "", low->executor, "", low->needs, i, {}});
+        p.subs.push_back({"", low->executor, "", low->needs, i, {}});
         for (int c : dws) {
           Stage d;
           d.kind = Kind::Dw;
@@ -2125,43 +2061,21 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     p.dropped.push_back(p.stages[size_t(sub.stages.front())].node);
     sub.stages.clear();
   }
-  // Consecutive submissions share one program while the union of their
-  // fragments fits its resources: another xclbin is a program switch even
-  // when it holds a subset (a pool's max fragment beside stats + coef).
+  // Why the data path changes between submissions (plan rule: every boundary
+  // has a reason): another profile (the window family's static FIFOs vs the
+  // shared weight-update profile, until the window port, plan A1).  The
+  // wrap-around to the next step's first submission counts too.  Image
+  // splits inside one profile are the partition's (resource reasons there).
   std::vector<size_t> run_order;
   for (size_t k = 0; k < p.subs.size(); ++k)
     if (!p.subs[k].stages.empty()) run_order.push_back(k);
   std::stable_sort(run_order.begin(), run_order.end(),
                    [&](size_t a, size_t b) { return p.subs[a].start < p.subs[b].start; });
-  auto window = [&](size_t k) { return cat.by_fragments(p.subs[k].executor); };
-  for (size_t i = 0; i < run_order.size();) {
-    unsigned all = p.subs[run_order[i]].needs;
-    size_t j = i + 1;
-    while (window(run_order[i]) && j < run_order.size() && window(run_order[j]) &&
-           !program_for(all | p.subs[run_order[j]].needs).empty()) {
-      all |= p.subs[run_order[j++]].needs;
-    }
-    for (size_t q = i; q < j; ++q) p.subs[run_order[q]].needs = all;
-    i = j;
-  }
-  for (auto& sub : p.subs)
-    if (cat.by_fragments(sub.executor)) sub.program = program_for(sub.needs);
-  // Why each program switch happens (plan rule: every boundary has a reason).
-  // Another data-path profile (the window family's static FIFOs vs the shared
-  // weight-update profile, until the window port, plan A1), or the union of
-  // the two programs' fragments overflows a resource.  The wrap-around to the
-  // next step's first submission counts too.
   for (size_t q = 0; q < run_order.size(); ++q) {
     auto& cur = p.subs[run_order[q]];
     const auto& prev = p.subs[run_order[(q + run_order.size() - 1) % run_order.size()]];
-    if (run_order.size() < 2 || prev.program == cur.program) continue;
-    if (cat.profile(prev.executor) != cat.profile(cur.executor)) {
-      cur.boundary = "data path: " + cat.profile(prev.executor) + " vs " + cat.profile(cur.executor) + " profile";
-    } else {
-      std::string why = "resources: unknown";
-      program_for(prev.needs | cur.needs, &why);
-      cur.boundary = why;
-    }
+    if (run_order.size() < 2 || cat.profile(prev.executor) == cat.profile(cur.executor)) continue;
+    cur.boundary = "data path: " + cat.profile(prev.executor) + " vs " + cat.profile(cur.executor) + " profile";
   }
   const auto& kinds = kKindNames;
   for (const auto& st : p.stages) {
@@ -2172,7 +2086,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       at += std::string(at.empty() ? "" : "; ") + "dW in weight_update #" + std::to_string(st.sub);
       continue;
     }
-    p.placement[size_t(st.node)] = p.subs[size_t(st.sub)].program + " #" + std::to_string(st.sub) +
+    p.placement[size_t(st.node)] = p.subs[size_t(st.sub)].executor + " #" + std::to_string(st.sub) +
                                    " " + kinds[int(st.kind)];
     for (const auto& effect : st.results.deferred) {
       std::string label, tail = " (lazy)";
@@ -2603,7 +2517,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
       st.append(d);
     }
     py::dict o;
-    o["program"] = s.program;
+    o["executor"] = s.executor;
     o["grid"] = s.grid;
     o["start"] = g[size_t(s.start)].seq;
     o["stages"] = st;

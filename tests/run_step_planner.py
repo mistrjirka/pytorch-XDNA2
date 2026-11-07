@@ -70,17 +70,18 @@ subs = plan["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
 fwd = ["conv"] + ["conv", "bn", "act", "conv", "bn", "add", "act"] * 2
 bwd = ["epi", "bnb", "epi", "bnb", "epi", "bnb", "epi", "bnb", "sum"]
-check("one forward submission", [s["program"] for s in subs] == ["stats+coef", "coef+epilogue", "weight_update"] and
+check("one forward submission", [s["executor"] for s in subs] == ["fwd", "bwd", "weight_update"] and
       kinds[0] == fwd, str(kinds[:1]))
 check("one backward submission", len(kinds) > 1 and kinds[1] == bwd, str(kinds[1:]))
 grads = [s.split("/")[-1] for s in subs[1]["stages"] if s.startswith("epi")] if len(subs) > 1 else []
 check("backward gradient sources", grads == ["out", "dx", "skip", "dx"], str(grads))
 # dW and the optimizer step of every engine parameter (all five 128 x 128
 # 3x3 weights) in one weight-update submission at the optimizer node; each
-# program switch states why (data path: the window family's static FIFOs).
+# data-path change states why (the window family's static FIFOs). Image
+# splits inside a profile are the whole-step partition's, not the planner's.
 check("one weight-update submission", len(kinds) > 2 and kinds[2] == ["dw"] * 5 + ["opt"], str(kinds[2:]))
-check("program switches give their reason",
-      [s["boundary"].split(":")[0] for s in subs] == ["data path", "code memory", "data path"], str(subs))
+check("data-path changes give their reason",
+      [s["boundary"].split(":")[0] for s in subs] == ["data path", "", "data path"], str(subs))
 host = {op for _, op, where in plan["placement"] if where.startswith("host")}
 allowed = {"aten::add_.Tensor", "aten::_fused_adam_.", "aten::mean.", "aten::pow.Tensor_Scalar_out",
            "aten::mul.out", "aten::div.out", "aten::fill_.Scalar", "aten::_copy_from.", "aten::expand.",
@@ -343,7 +344,7 @@ with torch.no_grad():
     with xdna_train.lazy_graph_capture() as nodes:
         plain(x).cpu()
 subs = _C.plan_step_graph(nodes)["submissions"]
-check("no BatchNorm: base program", [(s["program"], len(s["stages"])) for s in subs] == [("base", 3)], str(subs))
+check("no BatchNorm: one forward submission", [(s["executor"], len(s["stages"])) for s in subs] == [("fwd", 3)], str(subs))
 # Read origins must survive catalogue form matching without sorting the
 # execution inputs. Nested adds expose operand loss and order reversals.
 def tensor(sid):
@@ -585,7 +586,7 @@ bias_graph = [view_conv(10, 900, 910, 901), view_conv(20, 901, 911, 902),
 bias_graph[3]["args"][2] = bias_tensor
 bias_plan = _C.plan_step_graph(bias_graph)
 check("host bias producer separates forward submissions", len(bias_plan["submissions"]) == 2, str(bias_plan["submissions"]))
-check("host bias needs no program switch", len({sub["program"] for sub in bias_plan["submissions"]}) == 1)
+check("host bias needs no data-path change", all(not sub["boundary"] for sub in bias_plan["submissions"]))
 check("bias consumer runs after the host producer", len(bias_plan["submissions"]) == 2 and
       bias_plan["submissions"][1]["start"] == 40)
 for bias in (None, {**bias_tensor, "s": 941}):

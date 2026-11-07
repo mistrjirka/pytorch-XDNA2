@@ -231,32 +231,6 @@ def _configure_iron_family(name: str, configure, *, program: str = "", stage: st
     return cache
 
 
-def _program_resources(cache: Path, family: str) -> dict[str, dict[str, int]]:
-    """Per program of a family its worst core's linked code end, data
-    placement end, worst-case stack and reserved stack, from the resource
-    reports its builds wrote. Reports without stack and data placement
-    (schema < 2) come from older builds and are not trusted."""
-    programs = {}
-    for report in cache.glob(f"{family}*.resources.json"):
-        stem = report.name[: -len(".resources.json")]
-        name = "base" if stem == family else stem.removeprefix(f"{family}-")
-        if name.startswith("engines-"):
-            continue  # selected-engine images are not compatibility programs
-        try:
-            data = json.loads(report.read_text())
-            if data.get("schema", 0) >= 2:
-                cores = data["cores"]
-                programs[name] = {
-                    "code": max(core["code_end"] for core in cores),
-                    "data": max(core["data"]["end"] for core in cores),
-                    "stack": max(core["stack"]["worst_case"] for core in cores),
-                    "stack_reserved": min(core["stack"]["reserved"] for core in cores),
-                }
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            raise RuntimeError(f"{report}: unreadable resource report") from error
-    return programs
-
-
 def _load_native():
     global _C
     if _C is not None:
@@ -336,9 +310,7 @@ def register_xdna_device() -> None:
     from .planner_catalogue import catalogue, shared_image
     _C.set_planner_catalogue(catalogue())
     if os.environ.get("XDNA_CONV3X3W", "1") == "1":
-        conv_cache = _configure_iron_family("conv3x3w", _C.configure_conv3x3w)
-        if conv_cache is not None:
-            _C.set_program_resources(_program_resources(conv_cache, "conv3x3w"))
+        _configure_iron_family("conv3x3w", _C.configure_conv3x3w)
         # Its weight gradient (BFP16 operands, fp32 sums), batched after the
         # step's last dX; XDNA_CONV3X3W_DW=0 keeps every dW on the CPU.  The
         # image its streams run on comes from the catalogue's profiles.

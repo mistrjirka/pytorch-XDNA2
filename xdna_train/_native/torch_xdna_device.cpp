@@ -3183,7 +3183,7 @@ constexpr int kDwStride2Cols[6][2] = {{0, 1}, {1, 1}, {2, 0}, {2, 1}, {3, 0}, {3
 bool npu_adam_weight(const at::Tensor& weight);  // adam_engine: its optimizer state is on the NPU already
 
 // A loaded program (xclbin) and the words of the streams its submissions
-// join, keyed by stream name: a window program (step_plan::program_for's
+// join, keyed by stream name: a window program (a fragment set's
 // name, conv3x3w-<program>.xclbin) or the weight-update program (dW and Adam
 // streams, "dw:" / "adam:" keys).
 struct ChainProgram {
@@ -8619,7 +8619,6 @@ struct ChainStage {
 };
 struct ForwardChain {
   std::vector<ChainStage> stages;
-  std::string program;  // the xclbin it runs on (step_plan::program_for)
 };
 
 namespace chain_match {
@@ -8944,7 +8943,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       if (sub.stages.empty()) continue;
       if (chain_dry_run().on) chain_dry_run().found.push_back(step_plan::describe_submission(g, plan, sub));
       if (lazy_debug()) {
-        std::fprintf(stderr, "lazy plan: %s %s\n", sub.program.c_str(), step_plan::describe_submission(g, plan, sub).c_str());
+        std::fprintf(stderr, "lazy plan: %s %s\n", sub.executor.c_str(), step_plan::describe_submission(g, plan, sub).c_str());
       }
       // In-place node handlers execute at the same graph event, under the
       // node's dispatch/error context, not through the per-op fallback hook.
@@ -11185,15 +11184,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "program_partition_bindings.inc"
 #include "program_outcome_bindings.inc"
 #include "program_coordination_bindings.inc"
-  m.def("set_program_resources", [](const std::map<std::string, std::map<std::string, int64_t>>& programs) {
-    std::map<std::string, step_plan::ProgramResources> resources;
-    for (const auto& [name, v] : programs)
-      resources[name] = {v.at("code"), v.at("data"), v.at("stack"), v.at("stack_reserved")};
-    auto& cache = step_plan_cache();
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    step_plan::program_resources() = std::move(resources);
-    cache.invalidate();
-  }, "Per conv-family program its worst core's code, data, stack and reserved stack bytes (build resource reports), for the step planner");
   m.def("plan_step_graph", [](const pybind11::list& nodes) {
     auto g = step_plan::graph_of(nodes);
     return step_plan::describe(g, step_plan::plan_step(g));

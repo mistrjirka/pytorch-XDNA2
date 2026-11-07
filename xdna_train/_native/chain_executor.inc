@@ -11,7 +11,7 @@
 // argument addresses one buffer per 256 MB region), and the streams are
 // joined into one (header op counts and sizes summed), as
 // tests/run_conv3x3w_res_chain_hw.py does.  It runs on the xclbin of the
-// fragments its stages need (step_plan::program_for, conv3x3w.py
+// fragments its stages need (conv3x3w.py
 // program_keeps).
 // Chain nodes get their results in the representation the per-op path
 // gives them (NPU rows, lazy segments, channel sums), so host readers and
@@ -5213,7 +5213,6 @@ int local_index(const Submission& sub, int s) {
 }
 ForwardChain forward_chain(const Plan& p, const Submission& sub) {
   ForwardChain c;
-  c.program = sub.program;
   for (int k : sub.stages) {
     const auto& st = p.stages[size_t(k)];
     ChainStage cs;
@@ -5237,7 +5236,6 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
 }
 BackwardChain backward_chain(const Plan& p, const Submission& sub) {
   BackwardChain c;
-  c.program = sub.program;
   for (int k : sub.stages) {
     const auto& st = p.stages[size_t(k)];
     BackwardStage bs;
