@@ -198,25 +198,6 @@ def _configure_iron_family(name: str, configure, *, program: str = "", stage: st
         # Never mix programs built by a different compiler with these streams.
         h.update(toolchain.toolchain_id().encode())
     cache = Path(os.environ.get(f"XDNA_{env}_DIR") or _cache_root() / design / h.hexdigest()[:16])
-    scratch = {}
-    if name == "conv3x3w":
-        report = cache / "conv3x3w.resources.json"
-        if report.is_file():
-            import json
-
-            try:
-                contract = json.loads(report.read_text()).get("stream_contract", {})
-                if "completion" in contract:
-                    if not contract["completion"]:
-                        raise ValueError("empty completion binding")
-                    scratch["scratch_binding"] = contract["completion"]
-                    # An explicit shared-profile cache must also build new
-                    # keys with its matching builder, never the static FIFOs.
-                    sources = design_sources(designs, "window_shared")
-                    if python and not all(p.is_file() for p in sources):
-                        raise ValueError("shared window builder sources missing")
-            except (OSError, ValueError, TypeError, AttributeError) as error:
-                raise RuntimeError(f"{report}: unreadable stream contract") from error
     build_cmd = shlex.join(_iron_command(python, managed, sources[0]))
     if not build_cmd and not (cache / f"{design}.xclbin").is_file():
         return None
@@ -226,7 +207,6 @@ def _configure_iron_family(name: str, configure, *, program: str = "", stage: st
         build_cmd,
         os.environ.get("XDNA_CONV3X3W_SYNC_BUILD", "0") == "1",
         **shared,
-        **scratch,
     )
     return cache
 
@@ -310,7 +290,9 @@ def register_xdna_device() -> None:
     from .planner_catalogue import catalogue, shared_image
     _C.set_planner_catalogue(catalogue())
     if os.environ.get("XDNA_CONV3X3W", "1") == "1":
-        _configure_iron_family("conv3x3w", _C.configure_conv3x3w)
+        # Its chains run on whole-step images (the program compiler below);
+        # no per-family stream cache (plan step 6).
+        _C.enable_conv_engines(True)
         # Its weight gradient (BFP16 operands, fp32 sums), batched after the
         # step's last dX; XDNA_CONV3X3W_DW=0 keeps every dW on the CPU.  The
         # image its streams run on comes from the catalogue's profiles.

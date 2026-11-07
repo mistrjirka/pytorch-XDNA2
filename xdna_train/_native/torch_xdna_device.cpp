@@ -3109,47 +3109,18 @@ struct StreamScratchBinding {
   }
 };
 
-struct XdnaConv3x3wRuntime;
-thread_local const XdnaConv3x3wRuntime* g_locked_conv_runtime = nullptr;
-
+// The window conv engines' geometry (conv3x3w.py): output channels per
+// block, input channels per K step, output rows per group.
 struct XdnaConv3x3wRuntime {
   static constexpr int64_t kN = 128;
   static constexpr int64_t kKStep = 64;
   static constexpr int64_t kGroupOutRows = 2048;
   static constexpr int64_t kGroupRows = 2182;
   static constexpr int64_t kMaxGroups = 1024;
-
-  IronStreamBuilder builder;
-
-  std::mutex mutex;  // kernel, streams, dispatch
-  struct Guard {
-    std::unique_lock<std::mutex> held;
-    const XdnaConv3x3wRuntime* was = g_locked_conv_runtime;
-    explicit Guard(XdnaConv3x3wRuntime& runtime) : held(runtime.mutex) { g_locked_conv_runtime = &runtime; }
-    ~Guard() { g_locked_conv_runtime = was; }
-  };
-  std::optional<program_kernel::Identity> program;
-  std::optional<StreamScratchBinding> scratch_binding;
-  std::shared_ptr<Conv3x3wPacked> scratch;
-
   static int64_t ceil_div(int64_t a, int64_t b) { return (a + b - 1) / b; }
-
-  std::filesystem::path xclbin_path() const {
-    return std::filesystem::path(builder.dir) / "conv3x3w.xclbin";
-  }
-
-  program_kernel::Lease load_kernel_locked() {
-    if (!program) program = compatibility_program(xclbin_path());
-    return program_contexts().acquire(*program);
-  }
-
 };
-
-std::unique_ptr<XdnaConv3x3wRuntime>& conv3x3w_runtime_slot() {
-  static auto* slot = new std::unique_ptr<XdnaConv3x3wRuntime>();
-  return *slot;
-}
-
+// XDNA_CONV3X3W=0 keeps every conv chain on the host (set at registration).
+std::atomic<bool> g_conv_engines{false};
 
 // conv3x3w_dw: weight gradient of the same convolutions on the NPU
 // (xdna_train/_designs/conv3x3w_dw.py): bfp16 operands in 8-pixel blocks with
@@ -10474,22 +10445,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gemm_family_configured", []() {
     return static_cast<bool>(gemm_runtime_slot());
   });
-  m.def(
-      "configure_conv3x3w",
-      [](const std::string& dir,
-         const std::string& build_cmd,
-         bool sync_build,
-         const std::map<std::string, int64_t>& scratch_binding) {
-        auto runtime = std::make_unique<XdnaConv3x3wRuntime>();
-        runtime->builder.dir = dir;
-        runtime->builder.cmd = build_cmd;
-        runtime->builder.xclbin = "conv3x3w.xclbin";
-        runtime->builder.sync = sync_build;
-        runtime->scratch_binding = StreamScratchBinding::parse(scratch_binding);
-        conv3x3w_runtime_slot() = std::move(runtime);
-      },
-      py::arg("dir"), py::arg("build_cmd"), py::arg("sync_build") = false,
-      py::arg("scratch_binding") = std::map<std::string, int64_t>{});
+  m.def("enable_conv_engines", [](bool on) { g_conv_engines.store(on); },
+        "Whether planned conv chains run on the NPU (XDNA_CONV3X3W)");
   m.def(
       "configure_adam",
       [](const std::string& dir, const std::string& build_cmd, bool sync_build,
@@ -10811,9 +10768,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return iron_build_report().wait(timeout_s);
   });
   m.def("npu_mode", []() { return g_npu_mode.load(); });
-  m.def("conv3x3w_configured", []() {
-    return static_cast<bool>(conv3x3w_runtime_slot());
-  });
+  m.def("conv3x3w_configured", []() { return g_conv_engines.load(); });
   m.def("reset_mapped_cpu_stats", []() {
     std::lock_guard<std::mutex> guard(mapped_cpu_stats_mutex());
     mapped_cpu_stats_map().clear();
