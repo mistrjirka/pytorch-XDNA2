@@ -11474,8 +11474,12 @@ std::vector<std::weak_ptr<DeferredNode>>& lazy_pending() {
 
 // Runs every pending node: at .item() and torch.xdna.synchronize(), where
 // eager mode would have run them already.
+void lazy_flush_pending();
 void lazy_flush_all() {
   if (!lazy_graph_enabled() || g_lazy_inside) return;
+  lazy_flush_pending();
+}
+void lazy_flush_pending() {
   std::vector<std::shared_ptr<DeferredNode>> nodes;
   {
     std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
@@ -12371,7 +12375,14 @@ struct LazyKernel;
 template <OpLiteral Name, class Ret, class... Args, Ret (*Fn)(Args...)>
 struct LazyKernel<Name, Fn> {
   static Ret call(Args... args) {
-    if (!lazy_graph_enabled() || g_lazy_inside) return Fn(args...);
+    if (g_lazy_inside) return Fn(args...);
+    // Eager mode (XDNA_LAZY_GRAPH=0): a conv is a one-node plan, recorded
+    // and run at once (step 6: no per-op conv runtime), so its errors still
+    // surface here. Its inputs are concrete, so the pending graph is it.
+    static const bool one_node = std::string_view(Name.s) == "convolution_overrideable" ||
+                                 std::string_view(Name.s) == "convolution_backward_overrideable";
+    const bool eager = !lazy_graph_enabled();
+    if (eager && !one_node) return Fn(args...);
     static const c10::OperatorHandle op = lazy_find_op(Name.s);
     static const std::string name = flat_parts::op_name(op);
     auto stack = c10::impl::boxArgs<Args...>(args...);
@@ -12407,6 +12418,19 @@ struct LazyKernel<Name, Fn> {
       cat_dim = stack[1].toInt();
     }
     auto decision = lazy_try_defer(op, &stack);
+    if constexpr (!std::is_reference_v<Ret>) {
+      if (decision.deferred && eager) {
+        Ret r = c10::impl::PopResult<Ret>::call(stack);
+        std::shared_ptr<DeferredNode> node;
+        {
+          std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+          if (!lazy_pending().empty()) node = lazy_pending().back().lock();
+        }
+        lazy_flush_pending();
+        if (node && node->error) std::rethrow_exception(node->error);
+        return r;
+      }
+    }
     if (decision.deferred) {
       if constexpr (std::is_reference_v<Ret>) {
         return lazy_alias_return<Ret>(decision.info->ret_alias.at(0), args...);

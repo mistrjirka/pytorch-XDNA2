@@ -7,8 +7,8 @@ finishes backward, so the backend starts the deferred NPU dW passes then
 The result must not depend on that:
 
 1. identical losses and final weights with XDNA_ASYNC_DW=0 and 1;
-2. the helper thread really started jobs (kicks > 0) and the policy learned the
-   step length (3 NPU dX calls: the 2 3x3 convs and the 1x1 head);
+2. the helper thread really started jobs (kicks > 0); each conv backward is
+   a one-node plan, which starts its dW (no step length is learned);
 3. freeing the gradients right after backward, while the helper may still be
    running, neither crashes nor hangs;
 4. a step structure that changes after the policy learned (a third NPU conv)
@@ -143,7 +143,9 @@ def main():
         return eval(ln[-1].split(" ", 1)[1]) if ln else {}
 
     sa = stats(ao, "STATS_A")
-    check("async: step length learned", sa.get("dx_per_step") == 3, str(sa))
+    # Each conv backward is a one-node plan (step 6): the plan starts its dW
+    # (g_dw_start_by_plan), so no step length is learned from per-op dX calls.
+    check("async: no learned step length (the plans start the dWs)", sa.get("dx_per_step") == 0, str(sa))
     check("async: helper thread started jobs", sa.get("kicks", 0) >= 1 and sa.get("started_by_helper", 0) >= 1, str(sa))
     ss = stats(so, "STATS_END")
     check("sync: no early starts", ss.get("kicks") == 0 and ss.get("started_by_helper") == 0, str(ss))

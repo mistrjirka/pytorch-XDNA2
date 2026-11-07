@@ -3830,10 +3830,18 @@ struct Exec : ExecBase {
   // TODO: one host pack per tensor (plain, a lazy pointwise, rows of another
   // layout: the per-op path's strips, W > 64); gone once its producer is a
   // chain stage.
-  std::shared_ptr<XdnaConvRows> grad_rows(const at::Tensor& t, int64_t c) {
+  // A conv's NPU rows hold its border outputs in their padding rows
+  // (XdnaConvRows): only a window input with a prologue (which zeroes them)
+  // reads them directly; any other read takes host rows (zero padding). A
+  // direct read without the prologue gave a 3x3 dX conv those border values
+  // as its neighbours (run_conv_prologue: n0.bias 16 % off fp32 instead of
+  // 6 %). TODO: zero the padding in the plan (the reading input's prologue,
+  // or a producer that publishes zero-padded rows), so these reads need no
+  // host pack.
+  std::shared_ptr<XdnaConvRows> grad_rows(const at::Tensor& t, int64_t c, bool zeroes_padding) {
     auto op = rows_operand(t);
     std::shared_ptr<XdnaConvRows> r;
-    if (op && !op->seg && g.npu_rows(*op->rows, c)) {
+    if (zeroes_padding && op && !op->seg && g.npu_rows(*op->rows, c)) {
       r = op->rows;
     } else {
       const at::Tensor src = t.contiguous();
@@ -3843,6 +3851,22 @@ struct Exec : ExecBase {
     }
     host.keep.push_back(r);
     return r;
+  }
+  // Whether stage k's window input reading tensor value `value` applies a
+  // prologue (zeroes the padding rows); false when no window input reads it.
+  bool tensor_read_zeroes_padding(size_t k, size_t value) const {
+    const auto* window = std::get_if<backward_inputs::Window>(&S[k].input_plan.recipe);
+    if (!window) return false;
+    for (const auto& input : *window) {
+      if (const auto* dense = std::get_if<backward_inputs::Dense>(&input)) {
+        if (dense->tensor && dense->tensor->value == value) return dense->prologue;
+      } else {
+        const auto& identity = std::get<backward_inputs::Identity>(input);
+        const auto* tensor = std::get_if<backward_inputs::Tensor>(&identity.source);
+        if (tensor && tensor->value == value) return identity.prologue;
+      }
+    }
+    return false;
   }
   // Its row stride as a stage reads it (rows_block).
   static int64_t rows_rs(const XdnaConvRows& r, int64_t c) { return r.row_stride >= c ? r.row_stride : int64_t(128); }
@@ -3995,7 +4019,7 @@ struct Exec : ExecBase {
       const auto read = plan.tensors[value];
       const at::Tensor* tensor = tensor_arg(*order[size_t(read.reader)], size_t(read.operand));
       if (!tensor) return skip("a gradient add without an outside operand");
-      tensor_rows[k][value] = grad_rows(*tensor, cw[k]);
+      tensor_rows[k][value] = grad_rows(*tensor, cw[k], tensor_read_zeroes_padding(k, value));
     }
     return true;
   }
@@ -4144,7 +4168,8 @@ struct Exec : ExecBase {
     }
     // A dense (dX) read takes the conv's dY channels, an identity pass its own.
     const auto* dense = plan.dense();
-    tensor_rows[k][*plan.gradient] = grad_rows(*gt, dense && dense->tensor ? cdy[k] : cw[k]);
+    tensor_rows[k][*plan.gradient] =
+        grad_rows(*gt, dense && dense->tensor ? cdy[k] : cw[k], tensor_read_zeroes_padding(k, *plan.gradient));
     return true;
   }
 

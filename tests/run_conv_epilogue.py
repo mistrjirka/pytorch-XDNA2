@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Stage 9 dX epilogue: conv1 -> BN1 -> act -> conv2 -> BN2 -> act -> conv3.
 conv2's dY comes from BN2's rows backward and its dX feeds act's backward
-directly, so it runs on the NPU with the epilogue (g and BN1's backward sums
-on the core).  With a skip path (act's output also added to the result) the
-gradient is a sum first, so the plain dX must run.  Gradients must match the
-same run with the epilogue off (XDNA_CONV_EPILOGUE=0, a child process): the
-only difference is the BatchNorm scale rounded to bf16 for the mask.
+directly, so the planned backward chain computes it with the epilogue (g and
+BN1's backward sums on the core).  With a skip path (act's output also added
+to the result) the gradient is a sum first (a sum stage).  The reference is
+the same run with the epilogue off (XDNA_CONV_EPILOGUE=0, a child process:
+no backward chains, the backward runs per op and on the host); each
+gradient's error vs CPU fp32 must be no worse than the reference's plus one
+bf16 step (the two backwards round differently).
 
 Run with the hardware Python: PYTHONPATH=<repo> python tests/run_conv_epilogue.py
 """
@@ -13,9 +15,6 @@ import os
 import subprocess
 import sys
 
-# The per-op path (the step planner's fallback, and every op of a
-# shape-learning first step): its own counters, not the planned chains'.
-os.environ["XDNA_LAZY_GRAPH"] = "0"
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 
@@ -24,7 +23,7 @@ import torch.nn as nn  # noqa: E402
 import xdna_train  # noqa: E402
 
 xdna_train.register_xdna_device()
-CASES = [("leaky", True), ("relu", True), ("leaky skip", False)]
+CASES = [("leaky", True), ("relu", True), ("leaky skip", True)]
 
 
 class Net(nn.Module):
@@ -46,16 +45,16 @@ class Net(nn.Module):
         return z + y if self.skip else z
 
 
-def grads(name):
+def grads(name, device="xdna", dtype=torch.bfloat16):
     torch.manual_seed(0)
-    net = Net("relu" in name, "skip" in name).bfloat16().to("xdna")
-    x = torch.randn(8, 128, 16, 16).bfloat16().to("xdna").requires_grad_()
-    r = torch.randn(8, 128, 16, 16).bfloat16().to("xdna")
-    e0 = xdna_train.allocator_stats()["conv_epilogue_runs"]
+    net = Net("relu" in name, "skip" in name).bfloat16().to(device, dtype)
+    x = torch.randn(8, 128, 16, 16).bfloat16().to(device, dtype).requires_grad_()
+    r = torch.randn(8, 128, 16, 16).bfloat16().to(device, dtype)
+    e0 = xdna_train.allocator_stats()["lazy_graph_backward_chains"]
     (net(x) * r).sum().backward()
-    out = {"dx": x.grad.cpu()}
-    out.update({n: p.grad.cpu() for n, p in net.named_parameters()})
-    return out, xdna_train.allocator_stats()["conv_epilogue_runs"] - e0
+    out = {"dx": x.grad.float().cpu()}
+    out.update({n: p.grad.float().cpu() for n, p in net.named_parameters()})
+    return out, xdna_train.allocator_stats()["lazy_graph_backward_chains"] - e0
 
 
 if len(sys.argv) > 1:  # child: the reference run, epilogue off
@@ -70,12 +69,15 @@ os.unlink(ref_path)
 failures = []
 for name, want_epi in CASES:
     got, runs = grads(name)
-    errs = {k: ((got[k].float() - refs[name][k].float()).norm() / refs[name][k].float().norm()).item()
-            for k in got}
-    worst = max(errs.values())
-    ok = worst < 0.01 and (runs > 0) == want_epi
-    print(f"{name}: epilogue runs {runs} (want {'>0' if want_epi else '0'}), worst grad rel vs off "
-          f"{worst:.5f} {'OK' if ok else 'FAIL'}", flush=True)
+    fp32, _ = grads(name, "cpu", torch.float32)
+    rel = lambda a, b: ((a - b).norm() / b.norm()).item()
+    # Worst excess of the chain's error over the reference's, vs CPU fp32.
+    excess = {k: rel(got[k], fp32[k]) - rel(refs[name][k], fp32[k]) for k in got}
+    worst = max(excess, key=excess.get)
+    ok = excess[worst] <= 2.0 ** -8 and (runs > 0) == want_epi
+    print(f"{name}: backward chains {runs} (want {'>0' if want_epi else '0'}), worst error excess over off "
+          f"{100 * excess[worst]:.3f}% ({worst}: {100 * rel(got[worst], fp32[worst]):.3f}% vs fp32) "
+          f"{'OK' if ok else 'FAIL'}", flush=True)
     if not ok:
         failures.append(name)
 print("ALL OK" if not failures else f"FAILED: {failures}")

@@ -1107,6 +1107,26 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       }
     return any;
   };
+  // Conv backward i's dX has no reader that takes it as a gradient term (an
+  // activation or BatchNorm backward fuses it, dx_outside; a gradient add
+  // sums it): none (an input's gradient), max pool backwards, slices and
+  // other host readers take the Dx rows.
+  auto dx_unfused = [&](int i) {
+    static const std::unordered_set<std::string> fusing = {
+        "aten::threshold_backward.", "aten::threshold_backward.grad_input", "aten::leaky_relu_backward.",
+        "aten::leaky_relu_backward.grad_input", "aten::sigmoid_backward.", "aten::sigmoid_backward.grad_input",
+        "aten::tanh_backward.", "aten::tanh_backward.grad_input", "aten::native_batch_norm_backward.",
+        "aten::add.Tensor", "aten::add_.Tensor", "aten::add.out"};
+    const auto& o = g[size_t(i)].out;
+    if (o.empty() || !o[0]) return false;
+    for (int j = i + 1; j < nn; ++j) {
+      bool reads = false;
+      for (const auto& arg : g[size_t(j)].args)
+        tensors(arg, [&](const Tensor& t) { reads = reads || (t.sid == o[0]->sid && producer_of(j, &t) == i); });
+      if (reads && fusing.count(g[size_t(j)].op)) return false;
+    }
+    return true;
+  };
   auto read_sliced = [&](int i) {
     const auto& o = g[size_t(i)].out;
     if (o.empty() || !o[0]) return false;
@@ -1943,15 +1963,19 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         st.gradient_inputs = gradient_source::dense(b, false, gradient_source::dx_operands(i));
         if (place(st, "bwd", grid_of(*T(n, 1)), {b}, low->needs) >= 0) why = "";
       } else if (conv_bwd_ok(n) && dz_of(i) < 0 && whole(T(n, 0)) &&
-                 (dx_read_only_by_pool_backward(i) || read_sliced(i))) {
+                 (dx_read_only_by_pool_backward(i) || read_sliced(i) || dx_unfused(i))) {
         // A finished dY (a loss gradient part) whose dX only max pool
-        // backwards read (lab04's perceptual VGG), or that is read in channel
-        // slices (a cat's sources, run_conv_multi_source): the dX rows as a
+        // backwards read (lab04's perceptual VGG), that is read in channel
+        // slices (a cat's sources, run_conv_multi_source) or that no reader
+        // fuses (dx_unfused: a lone conv's input gradient): the dX rows as a
         // Dx stage of the tensor (gradient_source::Dense with no stage), a
         // one-node plan when nothing else joins; the pool backward's epilogue
         // reads them as a finished tensor (prepare_pool), the host the
         // slices. An act backward reading the whole dX fuses it instead
-        // (dx_outside).
+        // (dx_outside). TODO(step 6): a stride-2 dX of a finished dY (a lone
+        // stride-2 conv backward) still runs per op: stride-2 dX exists only
+        // inside an act-backward epilogue (FromDx2); a standalone phase Dx
+        // stage is needed before the per-op conv runtime goes.
         st.kind = Kind::Dx;
         st.result_recipe.publication = backward_results::DxRows{};
         st.result_recipe.sources = {{i, LazyResult::DwOnly}};

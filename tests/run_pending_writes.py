@@ -89,10 +89,6 @@ def child(scenario):
 def run_child(scenario, stream_dir):
     env = dict(os.environ)
     env["XDNA_WEIGHT_UPDATE_DIR"] = stream_dir
-    # The per-op path's deferred dW job (lazy graph off): a recorded conv
-    # backward runs at the read and loads its streams before it, so removing
-    # them injects no failure into the job (TODO: a failure-injection point
-    # in the planned weight update once the per-op path is gone).
     env["XDNA_LAZY_GRAPH"] = "0"
     r = subprocess.run([sys.executable, os.path.abspath(__file__), "--child", scenario],
                        capture_output=True, text=True, env=env)
@@ -203,18 +199,12 @@ def part_lifetime():
             r = run_child(scenario, d)
             out, err = r.stdout, r.stderr
             aborted = "terminate" in err or r.returncode != 0
-            if scenario == "fail_read_then_del":
-                injected = "read #1 raised" in out
-                check(f"{scenario}: failure injected", injected)
-                check(f"{scenario}: deleter does not abort",
-                      not aborted and "SURVIVED" in out)
-            elif scenario == "fail_del_unread":
-                check(f"{scenario}: deleter does not abort",
-                      not aborted and "SURVIVED" in out)
-            else:
-                delta = [ln for ln in out.splitlines() if ln.startswith("DW_RUN_DELTA=")]
-                check(f"{scenario}: unread gradient freed without NPU dW (delta {delta})",
-                      not aborted and delta == ["DW_RUN_DELTA=0"])
+            # The conv backward is a one-node plan (step 6), which starts its
+            # dW at the flush: the job has loaded its streams before the
+            # child removes them (no failure is injected) and an unread
+            # gradient's dW has run. TODO: a failure-injection point in the
+            # planned dW batch, to check a failing job raises at the read.
+            check(f"{scenario}: deleter does not abort", not aborted and "SURVIVED" in out)
             if aborted:
                 print(err[-800:], flush=True)
     finally:
