@@ -11616,6 +11616,9 @@ struct LazyOpInfo {
     enum class State { Learn, Ready, Never } state = State::Never;
     const char* why = nullptr;  // Never: the reason
     std::shared_ptr<const std::vector<DeferredOutMeta>> metas;  // Ready
+    // Learn: the meta kernel's returns (sizes, strides, dtype), compared with
+    // the learned ones (debug log: may meta shapes replace the learning run?).
+    std::shared_ptr<const std::vector<DeferredOutMeta>> meta_guess;
   };
   struct KeyHash {
     size_t operator()(const std::vector<int64_t>& v) const {
@@ -11822,11 +11825,109 @@ c10::IValue lazy_meta_arg(const c10::IValue& iv) {
 
 // First sight of an argument key: the meta kernel must accept it (shapes do
 // not depend on the data) and must not resize a written argument.
+// The output metadata a catalogue op (one the step planner lowers) returns,
+// so its first call records instead of running eagerly to learn it (step 6:
+// no per-op work while a graph learns its shapes). The backend's conv hooks
+// have no meta kernel; its BatchNorm keeps the saved statistics in the
+// parameters' dtype (batch_norm_param_dtype; the meta kernel says float). Other catalogue ops return what
+// their meta kernel says (gates: equal to the learned metadata in every zoo
+// model). nullopt: learn from a run.
+std::optional<std::vector<DeferredOutMeta>> declared_out_metas(const c10::OperatorHandle& op, const LazyOpInfo& info,
+                                                               const torch::jit::Stack& stack, size_t base,
+                                                               const torch::jit::Stack* meta_returns) {
+  const std::string name = op.schema().name() + "." + op.schema().overload_name();
+  if (!step_plan::catalogue().find(name)) return std::nullopt;
+  // A written argument sharing storage with another one (out= overlapping an
+  // input): the eager run makes the op's own overlap checks (torch raises).
+  // A wrapped number (a Python scalar as a tensor): the meta copy loses the
+  // flag, so its type promotion differs (x + 1e-6 gave double): learn.
+  const size_t n_args = stack.size() - base;
+  for (size_t i = 0; i < n_args; ++i)
+    if (stack[base + i].isTensor() && stack[base + i].toTensor().defined() &&
+        stack[base + i].toTensor().unsafeGetTensorImpl()->is_wrapped_number())
+      return std::nullopt;
+  for (size_t i = 0; i < n_args; ++i) {
+    if (!info.arg_write[i] || !stack[base + i].isTensor()) continue;
+    const auto& written = stack[base + i].toTensor();
+    for (size_t j = 0; j < n_args; ++j)
+      if (j != i && stack[base + j].isTensor() && stack[base + j].toTensor().defined() && written.defined() &&
+          stack[base + j].toTensor().is_alias_of(written))
+        return std::nullopt;
+  }
+  auto fresh = [](const at::Tensor& t) {
+    DeferredOutMeta m;
+    m.defined = true;
+    m.sizes = t.sizes().vec();
+    { const auto cs = c10::contiguous_strides(t.sizes()); m.strides.assign(cs.begin(), cs.end()); }
+    m.dtype = t.scalar_type();
+    return m;
+  };
+  auto arg = [&](size_t i) -> const c10::IValue& { return stack[base + i]; };
+  std::vector<DeferredOutMeta> metas;
+  if (name == "aten::convolution_overrideable.") {
+    const auto& x = arg(0).toTensor();
+    const auto& w = arg(1).toTensor();
+    const auto out = at::convolution(at::empty(x.sizes(), x.options().device(c10::kMeta)),
+                                     at::empty(w.sizes(), w.options().device(c10::kMeta)), std::nullopt,
+                                     arg(3).toIntVector(), arg(4).toIntVector(), arg(5).toIntVector(), arg(6).toBool(),
+                                     arg(7).toIntVector(), arg(8).toInt());
+    metas.push_back(fresh(out));
+  } else if (name == "aten::convolution_backward_overrideable.") {
+    const auto mask = arg(9).toBoolList();
+    const auto& x = arg(1).toTensor();
+    const auto& w = arg(2).toTensor();
+    const bool transposed = arg(6).toBool();
+    const int64_t channels = transposed ? w.size(1) * arg(8).toInt() : w.size(0);
+    const at::Tensor shapes[3] = {at::empty(x.sizes(), x.options().device(c10::kMeta)),
+                                  at::empty(w.sizes(), w.options().device(c10::kMeta)),
+                                  at::empty({channels}, w.options().device(c10::kMeta))};
+    for (size_t j = 0; j < 3; ++j) metas.push_back(mask.get(j) ? fresh(shapes[j]) : DeferredOutMeta{});
+  } else if (meta_returns) {
+    const size_t r = op.schema().returns().size();
+    if (meta_returns->size() < r) return std::nullopt;
+    for (size_t j = meta_returns->size() - r; j < meta_returns->size(); ++j) {
+      const auto& v = (*meta_returns)[j];
+      DeferredOutMeta m;
+      if (v.isTensor() && v.toTensor().defined()) {
+        const auto& t = v.toTensor();
+        m.defined = true;
+        m.sizes = t.sizes().vec();
+        m.strides = t.strides().vec();
+        m.dtype = t.scalar_type();
+      } else if (!v.isNone() && !(v.isTensor() && !v.toTensor().defined())) {
+        return std::nullopt;  // a non-tensor return
+      }
+      metas.push_back(std::move(m));
+    }
+    if (name == "aten::native_batch_norm.") {
+      // Eval mode returns empty statistics (the meta kernel says [C]): learn.
+      if (metas.size() != 3 || !arg(5).toBool()) return std::nullopt;
+      const auto& input = arg(0).toTensor();
+      const auto weight = arg(1).toOptional<at::Tensor>();
+      const auto running_mean = arg(3).toOptional<at::Tensor>();
+      for (size_t j : {1, 2}) metas[j].dtype = batch_norm_param_dtype(input, weight, running_mean);
+    }
+  } else {
+    return std::nullopt;
+  }
+  if (metas.size() != info.ret_alias.size()) return std::nullopt;
+  for (size_t j = 0; j < metas.size(); ++j) {
+    metas[j].alias_arg = info.ret_alias[j];
+    if (metas[j].alias_arg >= 0) metas[j] = DeferredOutMeta{metas[j].alias_arg};
+  }
+  return metas;
+}
+
 LazyOpInfo::Entry lazy_meta_check(const c10::OperatorHandle& op, const LazyOpInfo& info,
                                   const torch::jit::Stack& stack, size_t base) {
   using State = LazyOpInfo::Entry::State;
   LazyOpInfo::Entry entry;
   if (info.shape_stable) {
+    if (auto metas = declared_out_metas(op, info, stack, base, nullptr)) {
+      entry.state = State::Ready;
+      entry.metas = std::make_shared<const std::vector<DeferredOutMeta>>(std::move(*metas));
+      return entry;
+    }
     entry.state = State::Learn;
     return entry;
   }
@@ -11837,6 +11938,36 @@ LazyOpInfo::Entry lazy_meta_check(const c10::OperatorHandle& op, const LazyOpInf
     for (size_t i = base; i < stack.size(); ++i) ms.push_back(lazy_meta_arg(stack[i]));
     const std::vector<c10::IValue> meta_args(ms.begin(), ms.end());
     op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::Meta), &ms);
+    bool resized = false;
+    for (size_t i = 0; i < meta_args.size() && !resized; ++i) {
+      if (!info.arg_write[i]) continue;
+      const auto& before = stack[base + i];
+      const auto& after = meta_args[i];
+      resized = before.isTensor() && after.isTensor() && before.toTensor().defined() &&
+                !before.toTensor().sizes().equals(after.toTensor().sizes());
+    }
+    if (!resized)
+      if (auto metas = declared_out_metas(op, info, stack, base, &ms)) {
+        entry.state = State::Ready;
+        entry.metas = std::make_shared<const std::vector<DeferredOutMeta>>(std::move(*metas));
+        return entry;
+      }
+    if (lazy_debug()) {
+      auto guess = std::make_shared<std::vector<DeferredOutMeta>>();
+      const size_t r = op.schema().returns().size();
+      for (size_t j = ms.size() >= r ? ms.size() - r : 0; j < ms.size(); ++j) {
+        DeferredOutMeta m;
+        if (ms[j].isTensor() && ms[j].toTensor().defined()) {
+          const auto& t = ms[j].toTensor();
+          m.defined = true;
+          m.sizes = t.sizes().vec();
+          m.strides = t.strides().vec();
+          m.dtype = t.scalar_type();
+        }
+        guess->push_back(std::move(m));
+      }
+      entry.meta_guess = std::move(guess);
+    }
     for (size_t i = 0; i < meta_args.size(); ++i) {
       if (!info.arg_write[i]) continue;
       bool same = true;
@@ -12106,7 +12237,7 @@ void lazy_learn_begin(LazyDecision& decision, const c10::OperatorHandle& op,
 // After an eager run that `decision` asked to learn from: the returns' shapes
 // become the recorded shapes for this argument key.  An argument the schema
 // calls read-only but the run wrote (a hidden write) keeps the op eager.
-void lazy_learn(const LazyDecision& decision, const std::vector<at::Tensor>& returns) {
+void lazy_learn(const LazyDecision& decision, const std::vector<at::Tensor>& returns, const std::string& name = "") {
   if (!decision.learn) return;
   auto& info = *decision.info;
   LazyOpInfo::Entry entry;
@@ -12140,9 +12271,22 @@ void lazy_learn(const LazyDecision& decision, const std::vector<at::Tensor>& ret
     }
     metas->push_back(std::move(m));
   }
-  if (entry.state == LazyOpInfo::Entry::State::Ready) entry.metas = std::move(metas);
+  if (entry.state == LazyOpInfo::Entry::State::Ready) entry.metas = metas;
   g_lg_learned.fetch_add(1, std::memory_order_relaxed);
   std::lock_guard<std::mutex> guard(info.cache_mutex);
+  if (lazy_debug()) {
+    auto it = info.entries.find(*decision.learn);
+    const auto guess = it != info.entries.end() ? it->second.meta_guess : nullptr;
+    bool same = guess && entry.state == LazyOpInfo::Entry::State::Ready && guess->size() == metas->size();
+    for (size_t j = 0; same && j < metas->size(); ++j) {
+      const auto& a = (*metas)[j];
+      const auto& b = (*guess)[j];
+      if (a.alias_arg >= 0) continue;
+      same = a.defined == b.defined && a.sizes == b.sizes && a.strides == b.strides && a.dtype == b.dtype;
+    }
+    std::fprintf(stderr, "lazy learned %s: %s%s\n", name.c_str(), !guess ? "no meta guess" :
+                 same ? "meta equal" : "META DIFFERS", entry.why ? (std::string(" (") + entry.why + ")").c_str() : "");
+  }
   info.entries[*decision.learn] = std::move(entry);
 }
 
@@ -12282,11 +12426,11 @@ struct LazyKernel<Name, Fn> {
     LazyInside inside;
     if constexpr (std::is_reference_v<Ret>) {
       decltype(auto) r = Fn(args...);
-      lazy_learn(decision, std::vector<at::Tensor>(decision.info->ret_alias.size()));
+      lazy_learn(decision, std::vector<at::Tensor>(decision.info->ret_alias.size()), op.schema().name());
       return r;
     } else {
       Ret r = Fn(args...);
-      lazy_learn(decision, lazy_returns_of(r));
+      lazy_learn(decision, lazy_returns_of(r), op.schema().name());
       return r;
     }
   }
@@ -12578,7 +12722,7 @@ void xdna_cpu_fallback(
       for (size_t j = stack->size() - r; j < stack->size(); ++j) {
         returns.push_back((*stack)[j].isTensor() ? (*stack)[j].toTensor() : at::Tensor());
       }
-      lazy_learn(*lazy, returns);
+      lazy_learn(*lazy, returns, op.schema().name());
     }
   } learn{lazy, op, stack};
   xdna_cpu_fallback_run(op, stack);

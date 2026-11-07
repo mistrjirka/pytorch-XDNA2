@@ -48,8 +48,11 @@ for k, (B, C, H, W, O, bias) in [(1, s) for s in SHAPES] + [(3, s) for s in STEM
     xd.reset_mapped_cpu_stats()
     y = dev(xx)
     y.backward(dy.to("xdna"))
+    xdna_train.synchronize()  # the lazy graph records both convs; run them before counting
     st = xd.mapped_cpu_stats()
-    runs = {k: st.get(f"npu_conv3x3w.{k}.run", {}).get("calls", 0) for k in ("fwd", "dx")}
+    # Per op, or (the forward and backward recorded as one graph) in chains.
+    runs = {k: st.get(f"npu_conv3x3w.{k}.run", {}).get("calls", 0) + st.get(f"npu_chain.{c}", {}).get("calls", 0)
+            for k, c in (("fwd", "fwd"), ("dx", "bwd"))}
     ey, ex = rel(y.cpu(), yr), rel(xx.grad.cpu(), xr.grad)
     ok = runs["fwd"] >= 1 and runs["dx"] >= 1 and ey < 0.02 and ex < 0.02
     print(f"k{k} B{B} {C}->{O} {H}x{W}: npu {runs} y rel {ey:.4f} dx rel {ex:.4f} {'OK' if ok else 'FAIL'}",
@@ -69,8 +72,9 @@ s0 = xdna_train.allocator_stats()
 xd.reset_mapped_cpu_stats()
 with torch.no_grad():
     y = dev(torch.nn.functional.leaky_relu(x.to("xdna") - 0.3, 0.2))
+    xdna_train.synchronize()
 s1 = xdna_train.allocator_stats()
-fwd = xd.mapped_cpu_stats().get("npu_conv3x3w.fwd.run", {}).get("calls", 0)
+fwd = sum(xd.mapped_cpu_stats().get(k, {}).get("calls", 0) for k in ("npu_conv3x3w.fwd.run", "npu_chain.fwd"))
 ey = rel(y.cpu(), yr)
 mat = s1["lazy_materialized"] - s0["lazy_materialized"]
 ok = fwd >= 1 and ey < 0.02 and mat == 0

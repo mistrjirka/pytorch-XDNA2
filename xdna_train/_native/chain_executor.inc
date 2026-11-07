@@ -4026,6 +4026,14 @@ struct Exec : ExecBase {
     ensure_host_current(seg->source);
     return *seg;  // a copy: value owns the segment
   }
+  // TODO: the NPU epilogue's activation mask (conv3x3w_kernel.cc
+  // epilogue_half: g = dz * (z > 0 ? 1 : slope)) sends a NaN z to the slope
+  // branch. That is leaky_relu_backward's rule, but torch's ReLU backward
+  // (threshold_backward) passes a NaN, so a NaN pre-activation loses its
+  // gradient in a chain (region_kernels.cpp does it right). Cost: a NaN-aware
+  // mask there and in the unary kernels (AIE2P NaN compare semantics
+  // unverified), one full design rebuild. Revisit: a run that must step
+  // through NaN activations (tests/run_regions_contract.py reports the gap).
   bool prepare_epi_mask(size_t k) {
     // LeakyReLU's backward reads the activation's input, ReLU's its result
     // (threshold_backward): its record ends with the ReLU, and result > 0

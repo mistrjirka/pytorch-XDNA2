@@ -89,6 +89,11 @@ def child(scenario):
 def run_child(scenario, stream_dir):
     env = dict(os.environ)
     env["XDNA_WEIGHT_UPDATE_DIR"] = stream_dir
+    # The per-op path's deferred dW job (lazy graph off): a recorded conv
+    # backward runs at the read and loads its streams before it, so removing
+    # them injects no failure into the job (TODO: a failure-injection point
+    # in the planned weight update once the per-op path is gone).
+    env["XDNA_LAZY_GRAPH"] = "0"
     r = subprocess.run([sys.executable, os.path.abspath(__file__), "--child", scenario],
                        capture_output=True, text=True, env=env)
     return r
