@@ -3187,6 +3187,27 @@ struct XdnaConv3x3wDwRuntime {
                     bool halo_zero, bool phases) {
       if (buf) return;
       ScopedMappedCpu pack_phase("npu_conv3x3w.dw.pack");
+      if (lazy_debug()) {  // step 7 census: why a dW operand is a host pack
+        const auto value = virtual_value_of(t);
+        const auto rows = conv_direct_input(t);
+        std::string form = "a host tensor";
+        if (rows) form = "per-op rows on another grid";
+        else if (value && value->composite != XdnaVirtualValue::Composite::None) form = "a composite value";
+        else if (value && value->rows) {
+          const auto& r = *value->rows;
+          form = "value rows (npu " + std::to_string(bool(r.npu)) + ", block stride " + std::to_string(r.block_stride) +
+                 ", row stride " + std::to_string(r.row_stride) + ", consumable " + std::to_string(bool(consumable_value_of(t))) + ")";
+        } else if (value) {
+          form = std::to_string(value->segments.size()) + " segment(s)";
+          for (const auto& sg : value->segments)
+            form += std::string(" [") + (sg.scale.empty() ? "" : "affine ") + (sg.act == XdnaAct::None ? "" : "act ") +
+                    (sg.up != 1 ? "up " : "") + (virtual_value_of(sg.source) && virtual_value_of(sg.source)->rows ? "of rows" : "of a tensor") + "]";
+        }
+        const char* why = form.c_str();
+        std::fprintf(stderr, "lazy dW packs %s %s on the host: %s (dW grid wp %lld strips %lld; rows wp %lld strips %lld)\n",
+                     &t == &input ? "X" : "dY", c10::str(t.sizes()).c_str(), why, (long long)p.wp, (long long)p.strips,
+                     (long long)(rows ? rows->wp : 0), (long long)(rows ? rows->strips : 0));
+      }
       // A lazy X is packed from its sources, as the forward pack does.
       auto t_in = conv_pack_input(t);
       std::vector<int64_t> sizes(t.sizes().begin(), t.sizes().end());
@@ -4613,6 +4634,13 @@ std::optional<RowsOperand> rows_operand(const at::Tensor& t, bool allow_slice = 
 std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x) {
   if (!conv_direct_input_enabled() || !conv_rows_enabled()) return nullptr;
   auto op = rows_operand(x);
+  // Per-op rows only (block_stride 128): their padding positions are zero.
+  // Chain outputs write junk at the grid's padding positions (chain readers
+  // zero them in their prologue, tensor_read_zeroes_padding), and the dW has
+  // no prologue: reading them gave wrong weight gradients (run_lazy_kernels
+  // auto c3.weight, 2026-11-07).  TODO(step 7): zero the padding where a
+  // stage writes rows (or a dW prologue that zeroes it); then the dW reads
+  // chain rows in place instead of a host pack (unet: 8 of 22 packs).
   if (!op || op->seg || !op->rows->npu || op->rows->block_stride != 128) return nullptr;
   const auto& r = *op->rows;
   // Whole 64-channel chunks only: a chunk's bfp16 blocks would mix in the
