@@ -9063,31 +9063,15 @@ at::Tensor convolution_overrideable_xdna(
     bool transposed,
     c10::SymIntArrayRef output_padding,
     c10::SymInt groups) {
-  auto npu_forward = [&]() -> std::optional<at::Tensor> {
-  if (auto& w3 = conv3x3w_runtime_slot()) {
-    g_conv_out_use = lazy_output_use("aten::convolution_overrideable", 0);
-    std::optional<at::Tensor> out;
-    bool stem_cpu = false;
-    if (auto cols = stem_im2col(input, weight, stride, padding, dilation, transposed, groups, stem_cpu)) {
-      const std::vector<c10::SymInt> one = {1, 1}, zero = {0, 0};
-      out = w3->try_forward(cols->first, cols->second, bias, one, zero, one, false, zero, 1);
-    } else if (!stem_cpu) {
-      out = w3->try_forward(input, weight, bias, stride, padding, dilation, transposed,
-                            output_padding, groups);
-    }
-    g_conv_out_use = {};  // not taken if the NPU path declined
-    if (out) return *out;
-  }
-  // TODO(coverage): the per-op full-frame engines (B4 256->128 @ 292 / 584,
-  // 128->128 @ 146x141, their dX, 195->64 dX @ 584x564) were deleted in plan
-  // step 6; such convs run here on the CPU unless the window catalogue takes
-  // them as one-node plans. Add catalogue engines for them (plan file: "Open
-  // coverage"); revisit before the speed work or any full-frame run.
-  return std::nullopt;
-  };
-  if (g_npu_mode.load(std::memory_order_relaxed) > 0) {
-    if (auto out = npu_forward()) return *out;
-  }
+  // NPU convs run as plans (the chain executor; eager mode records a
+  // one-node plan, LazyKernel). This backend function is the fallback of a
+  // node the plan leaves to the host (no catalogue engine, a skipped chain):
+  // the CPU (step 6: the per-op conv runtimes are gone).
+  // TODO(coverage): the deleted per-op full-frame engines' shapes (B4 256->128
+  // @ 292 / 584, 128->128 @ 146x141, their dX, 195->64 dX @ 584x564) run here
+  // unless the window catalogue takes them. Add catalogue engines for them
+  // (plan file: "Open coverage"); revisit before the speed work or any
+  // full-frame run.
   return convolution_cpu_xdna(input, weight, bias, stride, padding, dilation, transposed,
                               output_padding, groups);
 }
@@ -9419,17 +9403,10 @@ convolution_backward_overrideable_xdna(
   // Resolve accelerator candidates before executing either branch. dX and dW
   // are independent once X, W and dY exist, so a CPU dW can overlap a resident
   // NPU dX instead of serializing the heterogeneous engines.
-  Conv3x3wStream* w3_dx = nullptr;
-  std::optional<Conv3x3wPlan> w3_dx_plan;
+  // dX runs in plans (Dx / epilogue stages): a dX reaching this fallback is
+  // the CPU's (step 6: the per-op dX runtimes are gone).
   const int npu_mode = g_npu_mode.load(std::memory_order_relaxed);
-  auto& w3_slot = conv3x3w_runtime_slot();
-  if (output_mask[0] && npu_mode > 0 && w3_slot) {
-    w3_dx_plan = w3_slot->plan(
-        grad_output, weight, true, stride, padding, dilation, transposed,
-        output_padding, groups);
-    if (w3_dx_plan) w3_dx = w3_slot->stream(*w3_dx_plan);
-  }
-  const bool have_npu_dx = w3_dx != nullptr;
+  const bool have_npu_dx = false;
 
   // Large 3x3 dWs go to the NPU, deferred (see XdnaConv3x3wDwRuntime); small
   // ones stay on the CPU, overlapped with the NPU dX below.
@@ -9566,42 +9543,6 @@ convolution_backward_overrideable_xdna(
         });
     has_overlapped_dw = true;
     cpu_mask[1] = false;
-  }
-
-  std::optional<at::Tensor> s2;
-  if (!w3_dx && output_mask[0] && npu_mode > 0) {
-    s2 = stride2_input_grad(grad_output, input, weight, stride, padding, dilation, transposed,
-                            output_padding, groups);
-  }
-  if (!w3_dx && output_mask[0] && npu_mode > 0) {
-    if (s2) {
-      gi = *s2;
-      cpu_mask[0] = false;
-      // A dX on the NPU like any other: the async dW batch must start after it
-      // (async_dw_maybe_kick), not queue in front of it.
-      async_dw_count_dx();
-    }
-  }
-  // The CPU dW overlap above makes dY host-current, which can drop the rows
-  // the dX plan reads directly: plan again (packed input), or the CPU takes it.
-  if (w3_dx && w3_dx_plan->in_rs && !conv_direct_input(grad_output)) {
-    w3_dx_plan = w3_slot->plan(grad_output, weight, true, stride, padding, dilation, transposed,
-                               output_padding, groups);
-    w3_dx = w3_dx_plan ? w3_slot->stream(*w3_dx_plan) : nullptr;
-  }
-  if (w3_dx) {
-    gi = defer_dx_for_epilogue(grad_output, input, weight, *w3_dx_plan, w3_dx);
-    if (!gi.defined()) {
-      g_conv_out_use = lazy_output_use("aten::convolution_backward_overrideable", 0);
-      gi = w3_slot->input_grad(grad_output, weight, *w3_dx_plan, *w3_dx,
-                               w3_dw_job ? &w3_dy_packed : nullptr);
-      g_conv_out_use = {};
-    }
-    // The dX packed dY exactly as dW needs it (same chunks: dX's input
-    // channels are dW's output channels).
-    if (w3_dw_job) w3_dw_job->d_buf = std::move(w3_dy_packed);
-    async_dw_count_dx();
-    cpu_mask[0] = false;
   }
 
   if (w3_dw_job) {

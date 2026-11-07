@@ -466,6 +466,15 @@ std::optional<dw_operand_geometry::Choices> transformed_dw_operands(const Node& 
 bool whole(const Tensor* t) {
   return t && t->sizes.size() == 4 && t->dtype == "BFloat16" && t->xdna && t->offset == 0 && contiguous(*t);
 }
+// A channel slice of a contiguous NCHW bf16 XDNA tensor (x[:, c0:c1]): its
+// planes are contiguous, the batch stride is the base's. A conv packs it from
+// the host when no stage made it (conv_reason; HostInputs copies it first).
+bool channel_view(const Tensor* t) {
+  if (!t || t->sizes.size() != 4 || t->dtype != "BFloat16" || !t->xdna || t->strides.size() != 4) return false;
+  const int64_t plane = t->sizes[2] * t->sizes[3];
+  return t->strides[3] == 1 && t->strides[2] == t->sizes[3] && t->strides[1] == plane &&
+         t->strides[0] >= t->sizes[1] * plane && t->strides[0] % plane == 0;
+}
 // Channels a stage handoff can carry: 64 (narrow rows) or 128.
 // TODO(step 5): C > 128 (several 128-channel blocks per stage), C < 64 (the
 // image: a zero-padded chunk); revisit with those networks' census.
@@ -541,7 +550,7 @@ std::string native_conv_reason(const Node& n) {
   if (!width_ok(w->sizes[0])) return "conv: cout " + std::to_string(w->sizes[0]);
   // TODO(step 5): the phase run of a wide input (its windows; conv3x3w `wide`).
   if (s2 && x->sizes[3] > 64) return "conv: stride 2 on width " + std::to_string(x->sizes[3]);
-  if (!whole(x)) return "conv: input not a whole NPU tensor";
+  if (!whole(x) && !channel_view(x)) return "conv: input not a whole NPU tensor";
   return "";
 }
 // Why the stages do not take forward conv n ("" when they do: natively, or
@@ -1248,6 +1257,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         st.tconv = tconv_node(n);
         const bool s2 = stride2(n) && !st.im2col && !st.tconv;
         st.src = s2 || st.tconv ? -1 : from(i, T(n, 0));
+        // A channel view runs from host rows of it: only of a value no stage
+        // made (a stage's rows would need a sliced read).
+        if (!whole(T(n, 0))) {
+          const int pr = producer_of(i, T(n, 0));
+          if (st.im2col || s2 || st.tconv || (pr >= 0 && stage_of[size_t(pr)] >= 0))
+            why = "conv: a channel view of a stage's output";
+        }
         if (st.im2col && st.src >= 0) why = "conv: KxK of a stage's output";  // TODO: an NPU im2col (phase-run style)
         // Every conv runs on its output's grid (stride 2: the half grid,
         // transposed: the double one).

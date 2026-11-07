@@ -8,16 +8,16 @@ import os
 import subprocess
 import sys
 
-# The per-op path (the step planner's fallback, and every op of a
-# shape-learning first step): its own counters, not the planned chains'.
+# Eager mode: each conv is a one-node plan.
 os.environ["XDNA_LAZY_GRAPH"] = "0"
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
 os.environ.setdefault("XDNA_PROFILE_MAPPED_CPU", "1")
 host_rows = len(sys.argv) > 1 and sys.argv[1] == "--host-rows"
-if host_rows:
-    os.environ["XDNA_CONV_DIRECT_INPUT"] = "0"
-else:
+# The child's source is a CPU-written rows result (source + source runs on
+# the host); no feature switch (off, it would turn off the NPU chains: plan
+# step 6).
+if not host_rows:
     # Finish the child before acquiring the parent's NPU hardware context.
     subprocess.run([sys.executable, __file__, "--host-rows"], check=True)
 
@@ -49,17 +49,20 @@ for channels in (192, 256):
         device_weights = [weight.to("xdna") for weight in weights]
         xdna_train.reset_mapped_cpu_stats()
         before = dict(xdna_train.allocator_stats())
-        runs = D._C.conv3x3w_npu_runs()
         outputs = [F.conv2d(source[:, start:start + count], weight, padding=1)
                    for (start, count), weight in zip(views, device_weights)]
         after = xdna_train.allocator_stats()
-        packs = xdna_train.mapped_cpu_stats().get("npu_conv3x3w.pack", {}).get("calls", 0)
+        stats = xdna_train.mapped_cpu_stats()
+        # Each consumer is a one-node plan (a chain); a host-written source is
+        # packed to rows by the chain (src_rows), NPU rows are read in place.
+        chains = stats.get("npu_chain.fwd", {}).get("calls", 0)
+        packs = stats.get("npu_conv3x3w.src_rows", {}).get("calls", 0) + stats.get("npu_conv3x3w.pack", {}).get("calls", 0)
         name = f"{'CPU' if host_rows else 'NPU'} rows C{channels} reuse {step}"
-        check(name + " consumers ran on NPU", D._C.conv3x3w_npu_runs() - runs == len(views))
-        check(name + " prologue reads the correct buffer",
-              after["conv3x3w_prologue_runs"] - before["conv3x3w_prologue_runs"] ==
-              (0 if host_rows else len(views)))
-        check(name + " CPU pack only for CPU-owned rows", (packs > 0) == host_rows)
+        check(name + " consumers ran on NPU", chains == len(views), f"chains {chains}")
+        # A wrong source buffer shows in the values check below.
+        # NPU rows and CPU-written rows are both read in place (the per-op
+        # runtime packed CPU-written rows).
+        check(name + " rows read in place (no pack)", packs == 0, f"packs {packs}")
         if not host_rows:
             check(name + " no NCHW materialization", after["lazy_materialized"] == before["lazy_materialized"])
         source_cpu = source.cpu().float()

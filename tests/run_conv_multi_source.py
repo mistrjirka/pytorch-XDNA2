@@ -8,18 +8,15 @@ and its dX chains read the sources); its dW checks the transformed cat.
 TODO(step 7): the dW packs that cat on the host, as every planned dW input
 is packed today (the per-op path's materialize dispatch is gone with it).
 
-Results differ from the feature off (a child process, XDNA_CONV_PROLOGUE=0:
-everything packed) by the core's bf16 BatchNorm scale.  The check is the
-plan's tolerance: error vs an FP32 CPU run no worse than the feature off plus
-one bf16 step.  A wrong source address, chunk order or prologue object gives
+Results differ from CPU bf16 by the core's bf16 BatchNorm scale and bfp16
+operands.  The check is the NPU tolerance (tests/npu_tolerance.py) vs CPU
+fp32 and bf16 runs.  A wrong source address, chunk order or prologue object gives
 errors of tens of percent.
 
 Run with the hardware Python: PYTHONPATH=<repo> python tests/run_conv_multi_source.py
 """
 import os
-import subprocess
 import sys
-import tempfile
 
 os.environ.setdefault("XDNA_CONV3X3W_SYNC_BUILD", "1")
 os.environ.setdefault("XDNA_NPU_MODE", "2")
@@ -29,6 +26,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import xdna_train
+import npu_tolerance
 
 xdna_train.register_xdna_device()
 
@@ -57,11 +55,11 @@ def model_and_input():
     return net.bfloat16(), torch.randn(24, 64, 32, 32).bfloat16(), torch.randn(24, 3, 32, 32).bfloat16()
 
 
-def fp32_reference():
+def cpu_reference(dtype):
     net, x, img = model_and_input()
-    net = net.float()
-    y = net(x.float(), img.float())
-    loss = y.square().mean()
+    net = net.to(dtype)
+    y = net(x.to(dtype), img.to(dtype))
+    loss = y.float().square().mean()
     loss.backward()
     out = {"loss": loss.detach().reshape(1), "y": y.detach()}
     out.update({n: p.grad for n, p in net.named_parameters()})
@@ -94,23 +92,8 @@ def run():
     return out
 
 
-if os.environ.get("_MULTI_CHILD"):
-    torch.save(run(), os.environ["_MULTI_CHILD"])
-    sys.exit(0)
-
-# The reference child runs first: while this process holds NPU hardware
-# contexts, a second process may not get its own.
-with tempfile.TemporaryDirectory() as tmp:
-    path = os.path.join(tmp, "off.pt")
-    env = dict(os.environ, XDNA_CONV_PROLOGUE="0", _MULTI_CHILD=path)
-    child = subprocess.run([sys.executable, __file__], env=env, capture_output=True, text=True)
-    if child.returncode != 0:
-        print(child.stdout[-3000:], child.stderr[-3000:], sep="\n")
-        sys.exit(1)
-    ref = torch.load(path)
-
 got = run()
-fp32 = fp32_reference()
+fp32, bf16 = cpu_reference(torch.float32), cpu_reference(torch.bfloat16)
 failures = []
 
 
@@ -120,19 +103,11 @@ def check(name, ok, detail=""):
         failures.append(name)
 
 
-def rel(a, b):
-    return ((a - b).square().mean() / b.square().mean()).sqrt().item()
-
-
 check("cat read from its sources (c)", got["src_rows"].item() >= 1, str(got["src_rows"].item()))
 check("no per-op conv forward or dX (one-node plans)", got["per_op"].item() == 0, str(got["per_op"].item()))
-check("off in the reference", ref["src_rows"].item() == 0, str(ref["src_rows"].item()))
-check("fewer host packs", got["packs"].item() < ref["packs"].item(),
-      f"{got['packs'].item()} vs {ref['packs'].item()}")
-BF16_STEP = 2.0 ** -8
+check("no host pack of the cat", got["packs"].item() == 0, str(got["packs"].item()))
 for name in fp32:
-    e_on, e_off = rel(got[name], fp32[name]), rel(ref[name], fp32[name])
-    check(f"{name} vs FP32 within feature off + 1 bf16 step", e_on <= e_off + BF16_STEP,
-          f"{100 * e_on:.3f}% (off {100 * e_off:.3f}%)")
+    ok, error, bound = npu_tolerance.within(got[name], bf16[name], fp32[name])
+    check(f"{name} within the NPU tolerance of fp32", ok, f"{100 * error:.3f}% (bound {100 * bound:.3f}%)")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

@@ -618,11 +618,20 @@ struct HostInputs {
     // One storage can contain several eligible zero-offset tensor views.
     // Their shapes/strides and destination row geometry must not share a pack.
     const Key key{packed_tag_of(t, Grid::pad(t.size(1)) / 64),
-                  {reinterpret_cast<int64_t>(t.storage().unsafeGetStorageImpl()), g.wp, g.m_total, groups,
-                   int64_t(t.scalar_type())}};
+                  {reinterpret_cast<int64_t>(t.storage().unsafeGetStorageImpl()) ^ (t.storage_offset() << 1), g.wp,
+                   g.m_total, groups, int64_t(t.scalar_type())}};
     auto& entry = at[key];
     if (!entry.target.bo || entry.owner.expired()) {
-      auto r = host_rows(t, g.wp, g.m_total, groups, Grid::pad(t.size(1)));
+      // A channel view (step_plan::channel_view) packs from one host copy of
+      // it: host_rows reads contiguous NCHW. TODO: a strided converter would
+      // read the view in place (revisit if src_rows shows the copy).
+      std::shared_ptr<XdnaConvRows> r;
+      if (t.is_contiguous() && t.storage_offset() == 0) {
+        r = host_rows(t, g.wp, g.m_total, groups, Grid::pad(t.size(1)));
+      } else {
+        ensure_host_current(t);
+        r = host_rows(adopt_or_copy(cpu_alias(t).contiguous()), g.wp, g.m_total, groups, Grid::pad(t.size(1)));
+      }
       flush_for_npu_read(*r->npu, "conv chain input");
       entry.owner = t.storage().getWeakStorageImpl();
       entry.target = {r->npu->bo, 0};

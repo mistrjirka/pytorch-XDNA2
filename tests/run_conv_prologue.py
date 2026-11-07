@@ -4,9 +4,9 @@ activation of another conv's output (or that output itself) applies the
 pointwise on the NPU core and reads the producer's rows directly, so the host
 does not pack that input.  The core rounds the BatchNorm scale to bf16 and
 skips the eager path's bf16 rounding between BatchNorm and activation, so
-results differ from the feature off (a child process).  The check is the
-plan's tolerance: error vs an FP32 CPU run of the same weights no worse than
-the feature off plus one bf16 step.
+results differ from CPU bf16 by more than its rounding.  The check is the
+NPU tolerance (tests/npu_tolerance.py) vs CPU fp32 and bf16 runs of the same
+weights.
 
 The chain runs as two pieces (B24 32x32: 14 groups), so it also covers the
 per-piece first row of the prologue objects (a wrong row zeroes the wrong
@@ -21,9 +21,7 @@ already bf16, so with weight 1 it is exact in bf16 and nothing would differ.
 Run with the hardware Python: PYTHONPATH=<repo> python tests/run_conv_prologue.py
 """
 import os
-import subprocess
 import sys
-import tempfile
 
 # Eager mode: every conv is a one-node plan, the other ops run per op.
 os.environ["XDNA_LAZY_GRAPH"] = "0"
@@ -35,6 +33,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import xdna_train
+import npu_tolerance
 
 xdna_train.register_xdna_device()
 
@@ -65,11 +64,11 @@ def model_and_input():
     return net.bfloat16(), torch.randn(24, 64, 32, 32).bfloat16()
 
 
-def fp32_reference():
+def cpu_reference(dtype):
     net, x = model_and_input()
-    net = net.float()
-    y = net(x.float())
-    loss = y.square().mean()
+    net = net.to(dtype)
+    y = net(x.to(dtype))
+    loss = y.float().square().mean()
     loss.backward()
     out = {"loss": loss.detach().reshape(1), "y": y.detach()}
     out.update({n: p.grad for n, p in net.named_parameters()})
@@ -99,23 +98,8 @@ def run():
     return out
 
 
-if os.environ.get("_PROLOGUE_CHILD"):
-    torch.save(run(), os.environ["_PROLOGUE_CHILD"])
-    sys.exit(0)
-
-# The reference child runs first: while this process holds NPU hardware
-# contexts, a second process may not get its own.
-with tempfile.TemporaryDirectory() as tmp:
-    path = os.path.join(tmp, "off.pt")
-    env = dict(os.environ, XDNA_CONV_PROLOGUE="0", _PROLOGUE_CHILD=path)
-    child = subprocess.run([sys.executable, __file__], env=env, capture_output=True, text=True)
-    if child.returncode != 0:
-        print(child.stdout[-3000:], child.stderr[-3000:], sep="\n")
-        sys.exit(1)
-    ref = torch.load(path)
-
 got = run()
-fp32 = fp32_reference()
+fp32, bf16 = cpu_reference(torch.float32), cpu_reference(torch.bfloat16)
 failures = []
 
 
@@ -125,18 +109,12 @@ def check(name, ok, detail=""):
         failures.append(name)
 
 
-def rel(a, b):
-    return ((a - b).square().mean() / b.square().mean()).sqrt().item()
-
-
 check("convs run as one-node plans", got["chains"].item() >= 4, str(got["chains"].item()))
 check("no per-op conv forward or dX", got["per_op"].item() == 0, str(got["per_op"].item()))
-check("fewer host packs", got["packs"].item() < ref["packs"].item(),
-      f"{got['packs'].item()} vs {ref['packs'].item()}")
-BF16_STEP = 2.0 ** -8
+check("no host pack of a conv input (the prologues read the rows)", got["packs"].item() == 0,
+      str(got["packs"].item()))
 for name in fp32:
-    e_on, e_off = rel(got[name], fp32[name]), rel(ref[name], fp32[name])
-    check(f"{name} vs FP32 within prologue off + 1 bf16 step", e_on <= e_off + BF16_STEP,
-          f"{100 * e_on:.3f}% (off {100 * e_off:.3f}%)")
+    ok, error, bound = npu_tolerance.within(got[name], bf16[name], fp32[name])
+    check(f"{name} within the NPU tolerance of fp32", ok, f"{100 * error:.3f}% (bound {100 * bound:.3f}%)")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)
