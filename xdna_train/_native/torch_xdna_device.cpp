@@ -3566,6 +3566,10 @@ ChainProgram& weight_update_program(const program_kernel::Identity& program) {
 // worker barrier, and each submission completes before the next starts.
 using WeightUpdateOwners = std::vector<std::shared_ptr<const program_selection::Program>>;
 std::atomic<uint64_t> g_selected_weight_updates{0};
+// Streams on the fixed weight-update image: a dW or optimizer step without a
+// whole-step image choice (TODO(step 6): give every one a choice, then
+// remove that image).
+std::atomic<uint64_t> g_compatibility_weight_updates{0};
 void submit_weight_update(ChainProgram* compatibility, const chain_exec::StreamList& stream,
                           std::vector<chain_exec::Targets>& targets, const WeightUpdateOwners& owners, ShimBo* base,
                           const char* label) {
@@ -3576,7 +3580,7 @@ void submit_weight_update(ChainProgram* compatibility, const chain_exec::StreamL
     const chain_exec::StreamList part(stream.begin() + first, stream.begin() + last);
     std::vector<chain_exec::Targets> bound(targets.begin() + first, targets.begin() + last);
     auto* prog = owners[first] ? selected_chain_program(*owners[first], part) : compatibility;
-    if (owners[first]) g_selected_weight_updates.fetch_add(part.size(), std::memory_order_relaxed);
+    (owners[first] ? g_selected_weight_updates : g_compatibility_weight_updates).fetch_add(part.size(), std::memory_order_relaxed);
     TORCH_CHECK(prog, "weight update stream has no compatibility program");
     chain_exec::submit(*prog, part, bound, base, label);
     first = last;
@@ -8718,27 +8722,23 @@ void run_lazy_result(DeferredNode& n, LazyResult kind) {
   chain_exec::finish_node(n, std::move(res));
 }
 
-// Chooses this structure's programs from its declared kernels, before any graph
-// effect. A submission spanning two images runs as one submission per image.
-template <class Order>
-void select_step_programs(const execution_pipeline::Timeline& timeline, const step_schedule::Declarations& schedule,
-                          std::multimap<size_t, std::unique_ptr<chain_exec::ExecBase>>& prepared,
-                          chain_exec::StepSelection& selection, Order& order) {
-  step_schedule::Positions positions;
-  const auto kernels = step_schedule::compose(timeline, schedule, &positions);
+// Chooses the images of a step's kernels, once per structure (reused while its
+// kernels' requirements stay the same). False when no verified image set
+// covers them: those kernels then run on the host.
+bool choose_step_images(const step_schedule::Kernels& kernels, chain_exec::StepSelection& selection) {
   std::vector<program_partition::Requirement> requirements;
   for (const auto& kernel : kernels) requirements.push_back(kernel.needs);
   const auto same = [](const program_partition::Requirement& a, const program_partition::Requirement& b) {
     return a.profile == b.profile && a.capabilities == b.capabilities;
   };
-  if (requirements.empty()) return;
+  if (requirements.empty()) return false;
   if (!std::equal(requirements.begin(), requirements.end(), selection.requirements.begin(), selection.requirements.end(), same)) {
     // Decided once per structure. A failed compiler job is missing coverage, not a
     // resource split: this structure's chains run on the host for this process.
     selection.requirements = requirements;
     selection.programs.clear();
     const auto service = program_compiler_service();
-    if (!service) return;
+    if (!service) return false;
     try {
       const auto plan = service->prepare_images(requirements, program_stream::catalogue());
       const auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result);
@@ -8762,7 +8762,28 @@ void select_step_programs(const execution_pipeline::Timeline& timeline, const st
       std::fprintf(stderr, "torch-xdna2: whole-step program choice failed; its chains run on the host. %s\n", error.what());
     }
   }
-  if (selection.programs.empty()) return;
+  return !selection.programs.empty();
+}
+
+// An optimizer step's images at its schedule position: one per packed
+// parameter (deferred_schedule order), then the flat arena's.
+void assign_optimizer_images(optimizer_execution::Invocation& optimizer, size_t position, size_t count,
+                             const chain_exec::StepSelection& selection) {
+  TORCH_CHECK(optimizer.parameters.size() + !optimizer.flat.empty() == count, "optimizer schedule does not match its plan");
+  const size_t packed = optimizer.parameters.size();
+  optimizer.programs.assign(selection.programs.begin() + position, selection.programs.begin() + position + packed);
+  if (!optimizer.flat.empty()) optimizer.flat_program = selection.programs.at(position + packed);
+}
+
+// Chooses this structure's programs from its declared kernels, before any graph
+// effect. A submission spanning two images runs as one submission per image.
+template <class Order>
+void select_step_programs(const execution_pipeline::Timeline& timeline, const step_schedule::Declarations& schedule,
+                          std::multimap<size_t, std::unique_ptr<chain_exec::ExecBase>>& prepared,
+                          chain_exec::StepSelection& selection, Order& order) {
+  step_schedule::Positions positions;
+  const auto kernels = step_schedule::compose(timeline, schedule, &positions);
+  if (!choose_step_images(kernels, selection)) return;
   size_t next = 0;
   for (auto& [start, execution] : prepared) {
     if (!execution) continue;
@@ -8779,13 +8800,8 @@ void select_step_programs(const execution_pipeline::Timeline& timeline, const st
     if (!schedule.producers.at(node).empty()) order[node]->dw_program = selection.programs.at(position);
   for (const auto& [node, position] : positions.optimizers) {
     auto& optimizer = order[node]->optimizer;
-    const size_t count = schedule.optimizers.at(node).size();
-    // deferred_schedule order: one kernel per packed parameter, then one for the flat arena.
-    TORCH_CHECK(optimizer && optimizer->parameters.size() + !optimizer->flat.empty() == count,
-                "optimizer schedule does not match its plan");
-    const size_t packed = optimizer->parameters.size();
-    optimizer->programs.assign(selection.programs.begin() + position, selection.programs.begin() + position + packed);
-    if (!optimizer->flat.empty()) optimizer->flat_program = selection.programs.at(position + packed);
+    TORCH_CHECK(optimizer, "optimizer schedule does not match its plan");
+    assign_optimizer_images(*optimizer, position, schedule.optimizers.at(node).size(), selection);
   }
 }
 
@@ -10296,19 +10312,33 @@ bool execute_single_optimizer(const c10::OperatorHandle& op, torch::jit::Stack* 
   auto node = encoder.node(op);
   for (size_t i = 0; i < n_args; ++i) node.args.push_back(encoder.value((*stack)[base + i]));
   std::shared_ptr<const step_plan::Plan> plan;
+  std::shared_ptr<chain_exec::StepSelection> selection;
   {
     auto& cache = step_plan_cache();
     std::lock_guard<std::mutex> lock(cache.mutex);
-    plan = cache.get({std::move(node)}).plan;
+    auto& entry = cache.get({std::move(node)});
+    plan = entry.plan;
+    selection = entry.selection;
   }
   if (plan->optimizer_steps.empty()) return false;
   TORCH_CHECK(plan->optimizer_steps.size() == 1 && plan->optimizer_steps[0].node == 0 && plan->timeline &&
               plan->timeline->size() == 1, "single-op optimizer has an invalid node schedule");
   const auto* event = std::get_if<execution_pipeline::Node>(&plan->timeline->front());
   TORCH_CHECK(event && event->node == 0, "single-op optimizer has an invalid execution event");
-  const auto invocation = step_plan::bind_optimizer(plan->optimizer_steps[0], plan->deferred_producers,
+  auto invocation = step_plan::bind_optimizer(plan->optimizer_steps[0], plan->deferred_producers,
       [](size_t) -> uint64_t { throw std::logic_error("single-op input has a graph-local writer"); },
       nullptr, optimizer_execution::Origin::SingleOp);
+  {
+    // The same whole-step image choice as a captured flush (one structure: its
+    // own kernels), so the step never needs the fixed weight-update image.
+    std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+    const auto schedule = step_plan::deferred_schedule(*plan);
+    step_schedule::Positions positions;
+    const auto kernels = step_schedule::compose(*plan->timeline, schedule, &positions);
+    if (choose_step_images(kernels, *selection))
+      for (const auto& [node, position] : positions.optimizers)
+        assign_optimizer_images(invocation, position, schedule.optimizers.at(node).size(), *selection);
+  }
   execute_planned_optimizer(op, stack, invocation);
   return true;
 }
@@ -10666,7 +10696,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return std::map<std::string, uint64_t>{{"selected", chain_exec::g_selected_submissions.load()},
                                            {"split", chain_exec::g_split_submissions.load()},
                                            {"failed_choices", chain_exec::g_failed_program_choices.load()},
-                                           {"weight_update", g_selected_weight_updates.load()}};
+                                           {"weight_update", g_selected_weight_updates.load()},
+                                           {"compatibility_weight_update", g_compatibility_weight_updates.load()}};
   });
   // Test hook: the composed whole-step kernel schedule of each recorded flush.
   m.def("take_program_schedules", [] {
