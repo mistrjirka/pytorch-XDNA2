@@ -118,26 +118,6 @@ def _configure_default_allocator_budget() -> None:
     os.environ["XDNA_BO_CACHE_MB"] = str(budget_mb)
 
 
-def _manifest(artifact_dir: Path) -> dict[str, str]:
-    path = artifact_dir / "manifest.txt"
-    if not path.is_file():
-        return {}
-    return dict(
-        line.split("=", 1) for line in path.read_text().splitlines() if "=" in line
-    )
-
-
-def _artifact_dir(env: str, default: str) -> Path:
-    """A bundled artifact directory; `env` overrides it (to try other builds)."""
-    return Path(os.environ.get(env) or _ROOT / "_artifacts" / default)
-
-
-def _tile_m(artifact_dir: Path) -> int:
-    """Tile M the artifact's streams were built with (manifest `tile=MxNxK`);
-    the host pads the schedule to whole tiles."""
-    return int(_manifest(artifact_dir).get("tile", "32x").split("x", 1)[0])
-
-
 def _iron_python() -> str:
     """Python of an mlir-aie (IRON) environment, used to compile conv3x3w
     instruction streams on demand.  XDNA_IRON_PYTHON overrides; an empty
@@ -372,43 +352,6 @@ def register_xdna_device() -> None:
         _configure_iron_family("adam", _C.configure_adam, program=image, stage=stage)
 
     _configure_program_compiler()
-
-    # Full-frame (B4, 584x564) families.  Each has a kill switch for A/B runs and
-    # an artifact-directory override.  Weights stay resident in the "fast" q4
-    # programs (res146 forward, decoder dX); the strix_b4 program supplies the
-    # 292/584 forwards.
-    if os.environ.get("XDNA_ENABLE_EXPERIMENTAL_FULLFRAME_CONV", "1") == "1":
-        full = _artifact_dir("XDNA_FULLFRAME_ARTIFACT_DIR", "fullframe_strix_b4_m96")
-        fwd292, fwd584 = full / "fwd292.bin", full / "fwd584.bin"
-        if (full / "final.xclbin").is_file() and (fwd292.is_file() or fwd584.is_file()):
-            _C.configure_fullframe_conv_family(
-                str(full / "final.xclbin"),
-                str(fwd292) if fwd292.is_file() else "",
-                str(fwd584) if fwd584.is_file() else "",
-                _tile_m(full),
-            )
-
-    if os.environ.get("XDNA_ENABLE_FAST_FULLFRAME", "1") == "1":
-        fast = _artifact_dir("XDNA_FAST_FULLFRAME_ARTIFACT_DIR", "fullframe_q4_resident_k1152_m96")
-        dx292 = fast / "dx292.bin"
-        if all((fast / n).is_file() for n in ("final.xclbin", "res146.bin", "dx584s73.bin")):
-            _C.configure_fast_fullframe_family(
-                str(fast / "final.xclbin"),
-                str(fast / "res146.bin"),
-                str(dx292) if dx292.is_file() else "",
-                str(fast / "dx584s73.bin"),
-                _tile_m(fast),
-            )
-
-    if os.environ.get("XDNA_ENABLE_FAST_CONV11", "1") == "1":
-        conv11 = _artifact_dir("XDNA_FAST_CONV11_ARTIFACT_DIR", "conv11_dx_q4_resident_k576_m96")
-        if all((conv11 / n).is_file() for n in ("final.xclbin", "dx584c64.bin")):
-            _C.configure_fast_conv11_dx(
-                str(conv11 / "final.xclbin"),
-                str(conv11 / "dx584c64.bin"),
-                128,
-                _tile_m(conv11),
-            )
 
     if not hasattr(torch, "xdna"):
         torch._register_device_module("xdna", _XdnaDeviceModule)

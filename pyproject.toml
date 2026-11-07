@@ -45,7 +45,4 @@ xdna_train = [
   "_vendor/xrt_shim/*.cpp",
   "_vendor/xrt_shim/*.h",
   "_artifacts/train_gemm_64x32x96/*",
-  "_artifacts/fullframe_strix_b4_m96/*",
-  "_artifacts/fullframe_q4_resident_k1152_m96/*",
-  "_artifacts/conv11_dx_q4_resident_k576_m96/*",
 ]
