@@ -43,18 +43,45 @@ using StreamList = program_stream::StreamList;
 // streams through this, so a stage's stream follows from its fields alone.
 using WindowStream = window_stream::Descriptor;
 
+// A multi-source stream addresses source j at region j (conv3x3w.py
+// SRC_REGION, 256 MiB): a larger source would overlap the next one's region
+// and the patches would read the wrong tensor.  Lowering refuses it; the chain
+// runs on the host.  TODO(coverage): a larger SRC_REGION (design change, full
+// rebuild) lifts this for full-frame cats (B4 584x564, 128-channel sources).
+struct SourceRegionOverflow : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 void add_stream(StreamList& list, const WindowStream& s) {
+  if (s.srcs.size() > 1) {
+    // Rows a source spans: its groups (a sum's iterations step two groups'
+    // rows) and one window's tail past them.
+    const int64_t rows = s.groups * R::kGroupOutRows * (s.add ? 2 : 1) + 2 * s.wp + 3;
+    for (const auto& [chunks, rs] : s.srcs)
+      if (uint64_t(rows * rs * 2) > kRegion) throw SourceRegionOverflow("a stream source exceeds its 256 MiB region");
+  }
   list.push_back({"conv3x3w", s.key(), s.args(),
                   s.selectors()});
 }
 
 // DDR_PATCH (12 words): opcode 0x81, size 48, argument at +8, 64-bit byte
 // offset at +10.  Patches of the arguments in t move to argument 0 (base):
-// old offset o in region j -> t[arg][j] + o - j * kRegion.
+// old offset o in region j -> t[arg][j] + o - j * kRegion.  An argument with
+// one target is one contiguous buffer: a tensor over 256 MiB (B4 584x564 x
+// 256 channels, the deleted full-frame shapes) reaches past region 0, and its
+// region j is that buffer's next 256 MiB.  Several targets are a stream's
+// sources (region j = source j): each must fit its region, which the
+// executor checks before lowering (TODO(coverage): a larger SRC_REGION in
+// conv3x3w.py lifts that limit; a design change, so a full rebuild).
 void patch_targets(std::vector<uint32_t>& w, const Targets& t, ShimBo* base) {
   instruction_binding::relocate(w, shim_bo_address(base), [&](uint32_t argument, size_t region) -> std::optional<uint64_t> {
     const auto it = t.find(argument);
     if (it == t.end()) return std::nullopt;
+    if (it->second.size() == 1 && region > 0) {
+      const auto& one = it->second.front();
+      TORCH_CHECK(one.off + region * kRegion < shim_bo_size(one.bo),
+                  "XDNA chain: address patch outside the stage's buffer");
+      return shim_bo_address(one.bo) + one.off + region * kRegion;
+    }
     TORCH_CHECK(region < it->second.size(), "XDNA chain: address patch outside the stage's buffers");
     return shim_bo_address(it->second[region].bo) + it->second[region].off;
   });
@@ -1555,7 +1582,11 @@ struct Exec : ExecBase {
   }
 
   bool run() override {
-    return execution_pipeline::run(*this);
+    try {
+      return execution_pipeline::run(*this);
+    } catch (const SourceRegionOverflow& error) {
+      return skip(error.what());
+    }
   }
 
   DeferredNode& node(size_t k) const { return *order[S[k].node]; }
@@ -3737,7 +3768,11 @@ struct Exec : ExecBase {
   bool run_prerequisites() { return true; }
 
   bool run() override {
-    return execution_pipeline::run(*this);
+    try {
+      return execution_pipeline::run(*this);
+    } catch (const SourceRegionOverflow& error) {
+      return skip(error.what());
+    }
   }
 
   DeferredNode& node(size_t k) const { return *order[S[k].node]; }
