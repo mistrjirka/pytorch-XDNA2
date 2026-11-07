@@ -71,9 +71,8 @@ def train(dev=DEV, dtype=torch.bfloat16):
     net, x = model()
     net, x = net.to(dev, dtype), x.to(dev, dtype)
     opt = torch.optim.Adam(net.parameters(), lr=0.0)
-    losses, runs = [], []
+    losses = []
     for _ in range(STEPS):
-        r0 = _C.conv3x3w_npu_runs()  # step 1 runs eagerly (learns the shapes), then recorded
         opt.zero_grad(set_to_none=True)
         y = net(x)
         loss = y.float().square().mean()
@@ -82,9 +81,7 @@ def train(dev=DEV, dtype=torch.bfloat16):
         out.update({n: p.grad.cpu().float() for n, p in net.named_parameters()})
         opt.step()
         losses.append(loss.item())
-        runs.append(_C.conv3x3w_npu_runs() - r0)
     out["losses"] = torch.tensor(losses)
-    out["npu_runs"] = runs
     out.update({n: b.cpu().float() for n, b in net.named_buffers() if "running" in n})
     return out
 
@@ -137,8 +134,8 @@ check("chains ran", chains >= 2 * (STEPS - 1) and bwd >= STEPS - 1 and stages >=
 # the bf16 forward (each flip scales an element by 1 / 0.2).
 # Every conv of the net runs inside the chains: no per-op conv dispatch is
 # left in a steady step (the chain-fused dX are lazy and never read).
-check("no per-op conv dispatch", got["npu_runs"][-1] == 0, f"per step {got['npu_runs']} (graph off {ref['npu_runs']})")
-for k in (k for k in ref if k != "npu_runs"):
+# (No per-op conv path exists: plan step 6.)
+for k in ref:
     if fp32[k].abs().max() < 1e-6:  # a bias before a BatchNorm: its gradient is 0 (the BatchNorm cancels it)
         print(f"{k}: skipped (FP32 gradient 0)")
         continue

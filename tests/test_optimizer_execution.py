@@ -15,7 +15,7 @@ class OptimizerExecutionTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
         begin = native.index("void execute_planned_optimizer(")
-        execute = native[begin:native.index("\nbool conv3x3w_dw_wants", begin)]
+        execute = native[begin:native.index("\nat::Tensor xdna_from_cpu(const at::Tensor& cpu);", begin)]
         source = r'''
 #include "optimizer_execution.h"
 #include <atomic>

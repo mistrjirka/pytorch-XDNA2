@@ -19,7 +19,7 @@ class OptimizerPreparationTest(unittest.TestCase):
         start = native.index("optimizer_execution::BoundInvocation prepare_optimizer(")
         prepare = native[start:native.index("\n// _fused_adam_ /", start)]
         start = native.index("struct OptimizerNodeHandler {")
-        execute = native[start:native.index("\nbool conv3x3w_dw_wants", start)]
+        execute = native[start:native.index("\nat::Tensor xdna_from_cpu(const at::Tensor& cpu);", start)]
         source = r'''
 #include "optimizer_execution.h"
 #include <atomic>

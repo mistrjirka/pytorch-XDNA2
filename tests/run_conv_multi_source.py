@@ -73,7 +73,6 @@ def run():
     for step in range(2):  # the second step runs with every stream built
         net.zero_grad(set_to_none=True)
         xdna_train.reset_mapped_cpu_stats()
-        s0 = dict(xdna_train.allocator_stats())
         y = net(x, img)
         loss = y.float().square().mean()
         loss.backward()
@@ -81,9 +80,6 @@ def run():
         out["y"] = y.detach().float().cpu()
         for n, p in net.named_parameters():
             out[n] = p.grad.float().cpu()
-    s1 = xdna_train.allocator_stats()
-    for k in ("conv3x3w_multi_runs", "conv3x3w_materialize_runs"):
-        out[k] = torch.tensor([s1[k] - s0[k]])
     stats = xdna_train.mapped_cpu_stats()
     calls = lambda key: stats.get(key, {"calls": 0})["calls"]
     out["packs"] = torch.tensor([calls("npu_conv3x3w.pack")])

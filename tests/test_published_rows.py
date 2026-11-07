@@ -72,7 +72,7 @@ struct TypeMeta {
   template<class T>bool Match()const{return value==at::ScalarType::BFloat16;}
 };
 struct XdnaVirtualValue {
-  std::shared_ptr<XdnaConvRows> rows;bool pending_dx=false;
+  std::shared_ptr<XdnaConvRows> rows;
   TypeMeta dtype;
   std::vector<int64_t> sizes{1,128,8,8},strides{8192,64,8,1};int64_t storage_offset=0;
 };
@@ -141,7 +141,6 @@ int main(){
   node.done=false;assert(!capture_published_rows(node));node.done=true;
   allocation.pending_value=true;assert(!capture_published_rows(node));allocation.pending_value=false;
   allocation.pending_host_write=std::make_shared<int>(0);assert(!capture_published_rows(node));allocation.pending_host_write.reset();
-  allocation.virtual_value->pending_dx=true;assert(!capture_published_rows(node));allocation.virtual_value->pending_dx=false;
   allocation.virtual_value->rows->strips=2;assert(!capture_published_rows(node));allocation.virtual_value->rows->strips=1;
   allocation.virtual_value->dtype=at::ScalarType::Float;assert(!capture_published_rows(node));
   allocation.virtual_value.reset();keep.clear();

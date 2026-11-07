@@ -929,7 +929,7 @@ std::optional<PublishedRowSource> capture_published_rows(const DeferredNode& nod
   }
   // TODO(B3/B4): affine values need a device materialization recipe preserving
   // bf16 semantics before they can bypass live admission after a host read.
-  if (!value || value->pending_dx || !value->rows || !value->rows->npu || !value->rows->buffer ||
+  if (!value || !value->rows || !value->rows->npu || !value->rows->buffer ||
       value->rows->strips != 1 || !value->dtype.Match<c10::BFloat16>() || value->sizes.size() != 4)
     return std::nullopt;
   auto version = allocation_stamp(*allocation);
@@ -978,7 +978,7 @@ std::optional<CompositeSource> capture_composite_source(const DeferredNode& node
     std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
     value = allocation->virtual_value;
   }
-  if (!value || value->pending_dx || value->rows || value->composite != XdnaVirtualValue::Composite::None ||
+  if (!value || value->rows || value->composite != XdnaVirtualValue::Composite::None ||
       value->segments.empty()) return std::nullopt;
   CompositeSource saved{value, {}};
   for (const auto& segment : value->segments) {
@@ -992,7 +992,7 @@ std::optional<CompositeSource> capture_composite_source(const DeferredNode& node
       std::lock_guard<std::mutex> lock(owner->virtual_mutex);
       raw = owner->virtual_value;
     }
-    if (!raw || raw->pending_dx || !raw->rows || !raw->rows->npu || !raw->rows->buffer ||
+    if (!raw || !raw->rows || !raw->rows->npu || !raw->rows->buffer ||
         source.sizes() != c10::IntArrayRef(raw->sizes) || source.strides() != c10::IntArrayRef(raw->strides) ||
         source.storage_offset() != raw->storage_offset) return std::nullopt;
     // Only the published rows' buffer owner survives. No Tensor or producer
@@ -1482,7 +1482,7 @@ struct Exec : ExecBase {
       std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
       value = allocation->virtual_value;
     }
-    if (value && (value->pending_dx || tensor.sizes() != c10::IntArrayRef(value->sizes) ||
+    if (value && (tensor.sizes() != c10::IntArrayRef(value->sizes) ||
                   tensor.strides() != c10::IntArrayRef(value->strides) || tensor.storage_offset() != value->storage_offset))
       return std::nullopt;
     value_views::GeometryParts result;
@@ -4137,9 +4137,9 @@ struct Exec : ExecBase {
       if (lazy_debug()) {
         const auto v = virtual_value_of(xt);
         const auto* first = v && !v->segments.empty() ? &v->segments.front() : nullptr;
-        std::fprintf(stderr, "lazy activation input: segments %zu rows %d pending_dx %d composite %d contiguous %d "
+        std::fprintf(stderr, "lazy activation input: segments %zu rows %d composite %d contiguous %d "
                      "source rows %d sizes %s\n", v ? v->segments.size() : 0, v && v->rows ? 1 : 0,
-                     v && v->pending_dx ? 1 : 0, v ? int(v->composite) : -1, int(xt.is_contiguous()),
+                     v ? int(v->composite) : -1, int(xt.is_contiguous()),
                      first && first->source.defined() && rows_of(first->source) ? 1 : 0, c10::str(xt.sizes()).c_str());
         // The flush node that returned the segment's source.
         if (first && first->source.defined())
@@ -5201,8 +5201,8 @@ struct Exec : ExecBase {
         continue;
       }
       if (std::holds_alternative<backward_results::EpilogueRows>(publication)) {
-        // Sums of g and of g times the BatchNorm input, for a per-op
-        // BatchNorm backward (as act_backward_by_epilogue gives them).
+        // Sums of g and of g times the BatchNorm input, for a BatchNorm
+        // backward the host runs (its rows kernel takes them).
         auto st = std::make_shared<XdnaChannelStats>();
         for (const auto& sb : sums[k]) {
           std::vector<double> a, b2;
