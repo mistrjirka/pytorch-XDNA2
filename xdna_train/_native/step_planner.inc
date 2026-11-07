@@ -1087,7 +1087,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     }
     return false;
   };
-  // Conv backward i's dX read (whole) by max pool backwards only.
+  // Conv backward i's dX read (whole) by max pool backwards only (as their gradient).
   auto dx_read_only_by_pool_backward = [&](int i) {
     const auto& o = g[size_t(i)].out;
     if (o.empty() || !o[0]) return false;
@@ -1099,7 +1099,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           reads = reads || (t.sid == o[0]->sid && producer_of(j, &t) == i);
         });
         if (!reads) continue;
-        if (!pool_bwd_ok(g[size_t(j)]) || a != 0 || !whole(T(g[size_t(j)], 0))) return false;
+        // Any max pool backward (one without an NPU engine reads the rows
+        // from the host, as it would the per-op dX).
+        if (g[size_t(j)].op != "aten::max_pool2d_with_indices_backward." || a != 0 || !whole(T(g[size_t(j)], 0)))
+          return false;
         any = true;
       }
     return any;
@@ -1917,7 +1920,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // conv, no BatchNorm after it): its dX conv from outside rows, as
       // FromUp's; not in the benchmark set's census (their cat convs are
       // followed by a BatchNorm).
-      if (int b = read_sliced(i) ? dz_of(i) : -1; b >= 0) {
+      // A dX read in channel slices, or only by max pool backwards (unet's
+      // and vgg's encoder: the pool backward reads the Dx rows; an act
+      // backward reading the dX fuses it instead).
+      if (int b = read_sliced(i) || dx_read_only_by_pool_backward(i) ? dz_of(i) : -1; b >= 0) {
         st.kind = Kind::Dx;
         st.result_recipe.publication = backward_results::DxRows{};
         st.result_recipe.sources = {{i, LazyResult::DwOnly}};
