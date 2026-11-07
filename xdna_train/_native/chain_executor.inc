@@ -57,7 +57,7 @@ void add_stream(StreamList& list, const WindowStream& s) {
     // rows) and one window's tail past them.
     const int64_t rows = s.groups * R::kGroupOutRows * (s.add ? 2 : 1) + 2 * s.wp + 3;
     for (const auto& [chunks, rs] : s.srcs)
-      if (uint64_t(rows * rs * 2) > kRegion) throw SourceRegionOverflow("a stream source exceeds its 256 MiB region");
+      if (uint64_t(rows * rs * 2) > kRegion) throw SourceRegionOverflow("a stream source exceeds its 256 MiB region (" + s.key() + ")");
   }
   list.push_back({"conv3x3w", s.key(), s.args(),
                   s.selectors()});
@@ -1141,7 +1141,12 @@ std::unique_ptr<ExecBase> prepare(const ExecutorContract& contract, Args&&... ar
   if (!execution_enabled(contract)) return nullptr;
   ScopedMappedCpu phase(contract.metadata_label);
   auto execution = std::make_unique<Execution>(std::forward<Args>(args)...);
-  if (!execution->prepare_metadata()) return nullptr;
+  try {
+    if (!execution->prepare_metadata()) return nullptr;
+  } catch (const SourceRegionOverflow& error) {  // geometry declarations lower streams too
+    execution->skip(error.what());
+    return nullptr;
+  }
   execution->bind_parameter_versions();
   return execution;
 }
@@ -1697,6 +1702,20 @@ struct Exec : ExecBase {
     // TODO(step 5): a 1x1 or stride-2 conv of a cat / upsample (not in the
     // benchmark set's census).
     if (k1[k] || s2[k] || tc[k]) return false;
+    // Source j of a parts read sits at stream region j (256 MiB): an eager
+    // cat with a larger part (B4 584x564 128-channel parts) is read as one
+    // materialized tensor instead, as the planner does for a recorded one.
+    // TODO(step 7): the materialization is a host copy of the whole cat.
+    if (!declared_parts[k]) {
+      const bool fits = std::all_of(v->segments.begin(), v->segments.end(), [&](const auto& sg) {
+        const auto& grid = sg.up == 2 ? ghalf : g;
+        return uint64_t((grid.m_total + 2 * grid.wp + 3) * Grid::pad(sg.source.size(1)) * 2) <= kRegion;
+      });
+      if (!fits) {
+        make_source_readable(*tensor_arg(node(k), 0));
+        return true;
+      }
+    }
     keep.push_back(v);
     // TODO(B3/B5): future opaque producers and pending boundary encodings still
     // need recipes. Keep their binder until metadata can describe expansion.

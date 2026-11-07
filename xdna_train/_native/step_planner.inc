@@ -2153,7 +2153,20 @@ Plan plan_step(const Graph& g) {
         const size_t node = size_t(stage.node);
         if (!dataflow.read(node, 0)) continue;
         auto projected = value_views::project(g, dataflow, {node, {0, {}}}, catalogue().value_views, single_values);
-        if (const auto* parts = std::get_if<value_views::Parts>(&projected.value)) stage.forward_parts = *parts;
+        if (const auto* parts = std::get_if<value_views::Parts>(&projected.value)) {
+          // A conv reading parts addresses part j at stream region j (256 MiB,
+          // conv3x3w.py SRC_REGION): a larger part (B4 584x564 cats) would
+          // overlap the next one.  Then the conv reads the materialized cat as
+          // one input instead (still on the NPU; the cat runs on the host).
+          // TODO(step 7): an NPU cat stage would keep that copy off the host.
+          const auto& x = *T(g[node], 0);
+          const int64_t rows = x.sizes[0] * (x.sizes[2] + 2) * (x.sizes[3] + 2) + 2 * (x.sizes[3] + 2) + 3;
+          const auto pad = [](int64_t c) { return c <= 64 ? 64 : c <= 128 ? 128 : (c + 127) / 128 * 128; };
+          const bool fits = std::all_of(parts->inputs.begin(), parts->inputs.end(), [&](const auto& part) {
+            return rows * pad(part.channels) * 2 <= (int64_t(1) << 28);
+          });
+          if (fits) stage.forward_parts = *parts;
+        }
         if (!std::holds_alternative<value_views::Direct>(projected.value)) p.value_parts.push_back(std::move(projected));
       }
       p.dataflow = std::make_shared<const step_graph::Dataflow>(std::move(dataflow));
