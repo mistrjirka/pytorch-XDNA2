@@ -30,5 +30,6 @@ assert torch.tensor(losses).isfinite().all(), losses
 assert losses[-1] < losses[0], losses
 assert stats["failed_choices"] >= 1, "the failing compiler was never asked"
 assert stats["selected"] == 0 and stats["weight_update"] == 0, stats
-assert xdna_train.allocator_stats()["lazy_graph_chains"] > 0, "fixed programs never ran"
+# No fixed programs exist (plan step 6): the chains of a structure without a
+# chosen image run on the host, and training goes on.
 print("WHOLE-STEP CHOICE FAILURE KEPT TRAINING", json.dumps(stats), flush=True)

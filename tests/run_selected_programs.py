@@ -19,7 +19,6 @@ repo = Path(__file__).resolve().parents[1]
 C.configure_program_compiler(root, program_source_identity(repo / "xdna_train/_designs"),
                              [sys.executable, str(repo / "xdna_tools/_run_iron.py"), "--python", python,
                               str(repo / "xdna_train/_designs/program_streams.py")])
-C.set_program_selection(True)
 torch.manual_seed(0)
 model, batch, loss_fn = model_zoo.MODELS[name]()
 model = model.to("xdna", torch.bfloat16)

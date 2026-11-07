@@ -156,11 +156,5 @@ forward, where, _ = placements([tanh_rgb], norm_out=True)
 check("a BatchNorm after an export of its conv stays on the host",
       forward[-2:] == ["conv", "unary"] and
       any(w == "host: BN: its conv has unary exports" for op, w in where.items() if "batch_norm" in op), str((forward, where)))
-_C.set_program_selection(False)
-_, where, _ = placements([tanh_rgb])
-_C.set_program_selection(True)
-check("fixed programs keep unary ops on the host",
-      where.get("aten::tanh.out") == "host: unary: fixed programs have no exports" and
-      where.get("aten::tanh_backward.grad_input") == "host: unary backward: fixed programs have no exports", str(where))
 print("UNARY PLANNER OK" if not failures else f"UNARY PLANNER FAILED {failures}")
 raise SystemExit(1 if failures else 0)

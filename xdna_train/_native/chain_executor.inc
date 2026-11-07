@@ -79,11 +79,6 @@ XdnaLazySegment act_segment(float slope) {
   return seg;
 }
 
-// The program's kernel and its streams' words once every stream and the
-// xclbin exist (queues the missing builds), else null with *why set.
-// TODO(C1): tests turn this off to compare against fixed programs. Remove it with
-// those programs, once per-op paths also run through a plan.
-std::atomic<bool> g_program_selection{true};
 std::atomic<uint64_t> g_selected_submissions{0}, g_split_submissions{0}, g_failed_program_choices{0};
 using SelectedProgram = program_selection::Program;
 // A structure's choice, reused while its declared kernels stay the same.
@@ -91,61 +86,6 @@ struct StepSelection {
   std::vector<program_partition::Requirement> requirements;
   std::vector<std::shared_ptr<const SelectedProgram>> programs;  // per requirement
 };
-ChainProgram* ready_program(R* rt, const std::string& program, StreamList& stream, const char** why) {
-  const auto identity = compatibility_program(program == "base" ? rt->xclbin_path() :
-      std::filesystem::path(rt->builder.dir) / ("conv3x3w-" + program + ".xclbin"));
-  static auto* programs = new std::map<program_kernel::Identity, ChainProgram>();  // process lifetime
-  auto& prog = (*programs)[identity];
-  register_chain_program(&prog);
-  prog.name = program;
-  prog.scratch_binding = rt->scratch_binding;
-  bool ready = true;
-  for (const auto& entry : stream) {
-    if (entry.key.empty()) continue;
-    ready = rt->builder.ready(entry.key, entry.arguments + " --program " + program) && ready;  // queue every missing one
-  }
-  if (!ready) {
-    *why = "streams building";
-    return nullptr;
-  }
-  if (!prog.program && program == "base") {
-    // The per-op convs' program: their hardware context, so running it after
-    // them is no program switch.
-    R::Guard lock(*rt);
-    rt->load_kernel_locked();
-    prog.program = rt->program;
-  }
-  if (!prog.program) {
-    const auto xclbin = std::filesystem::path(rt->builder.dir) / ("conv3x3w-" + program + ".xclbin");
-    if (!std::filesystem::exists(xclbin) && !prog.xclbin_requested && !rt->builder.cmd.empty()) {
-      // Every stream exists, built for another program: one more build of
-      // any of them writes this program's xclbin.
-      prog.xclbin_requested = true;
-      for (const auto& entry : stream)
-        if (!entry.key.empty()) {
-          auto* b = &rt->builder;
-          const auto args = entry.arguments + " --program " + program;
-          if (b->sync) b->build(entry.key, args);
-          else std::thread([b, key = entry.key, args] { b->build(key, args); }).detach();
-          break;
-        }
-    }
-    if (!std::filesystem::exists(xclbin)) {
-      *why = "program building";
-      return nullptr;
-    }
-    prog.program = compatibility_program(xclbin);
-  }
-  for (const auto& entry : stream) {
-    if (entry.key.empty() || prog.words.count(entry.key)) continue;
-    auto blob = XdnaGemmRuntime::read_file(rt->builder.path(entry.key).string());
-    TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "conv3x3w stream is not word aligned: ", entry.key);
-    auto& w = prog.words[entry.key];
-    w.resize(blob.size() / 4);
-    std::memcpy(w.data(), blob.data(), blob.size());
-  }
-  return &prog;
-}
 
 // Address-free fingerprints of the submissions (record_submissions): the
 // executor refactor (plan B3) must give every submission the same program,
@@ -169,14 +109,17 @@ void log_submission(const ChainProgram& prog, const StreamList& stream, const st
                     ShimBo* base, const char* phase) {
   auto& log = submission_log();
   std::lock_guard<std::mutex> lock(log.mutex);
-  if (log.lowered_on) log.lowered.push_back({prog.name, phase, stream});
+  // A selected image's name holds its cache path (it moves with every design
+  // identity); which image runs is the partition's and coordination's check.
+  const std::string name = prog.name.rfind("selected:", 0) == 0 ? "selected" : prog.name;
+  if (log.lowered_on) log.lowered.push_back({name, phase, stream});
   if (!log.on) return;
   std::map<ShimBo*, size_t> ids;
   auto id = [&](ShimBo* bo) {
     auto [it, fresh] = ids.emplace(bo, ids.size());
     return "b" + std::to_string(it->second) + ":" + std::to_string(shim_bo_size(bo));
   };
-  std::string s = std::string(phase) + " " + prog.name + " base=" + id(base);
+  std::string s = std::string(phase) + " " + name + " base=" + id(base);
   for (size_t k = 0; k < stream.size(); ++k) {
     s += "\n  " + (stream[k].key.empty() ? std::string("-") : stream[k].key);
     for (const auto& [arg, ts] : targets[k]) {
@@ -1400,7 +1343,6 @@ struct Exec : ExecBase {
   std::vector<StreamList> prerequisite_runs = per_stage<StreamList>();
   std::vector<ChainProgram*> stage_prerequisite = per_stage<ChainProgram*>(nullptr);
   std::vector<int> pidx = per_stage<int>(-1);
-  ChainProgram* pprog = nullptr;
   std::vector<std::shared_ptr<Conv3x3wPacked>> phased = per_stage<std::shared_ptr<Conv3x3wPacked>>();
 
   Exec(ForwardChain chain, const std::vector<std::shared_ptr<DeferredNode>>& o, R* runtime,
@@ -3080,15 +3022,10 @@ struct Exec : ExecBase {
       }
       return true;
     }
-    if (program_stream::needs_selected_program(stream)) return skip("tagged exports without a selected program");
-    const char* why = nullptr;
-    prog = ready_program(rt, c.program, stream, &why);
-    if (!prog) return skip(why);
-    if (!pstream.empty()) {
-      pprog = ready_program(rt, "phase+pool", pstream, &why);
-      if (!pprog) return skip(why);
-    }
-    return true;
+    // No verified program covers this submission (a failed whole-step choice,
+    // a stream the design cannot build): its nodes run on the host (step 6:
+    // the fixed per-fragment programs are gone).
+    return skip("no selected program");
   }
 
   bool run_prerequisites() {
@@ -3141,7 +3078,7 @@ struct Exec : ExecBase {
         pt[size_t(b)][1] = {{pb->bo, static_cast<uint64_t>(b * (bw / 64)) * kObj}};
         pt[size_t(b)][2] = {{po->bo, static_cast<uint64_t>(b * bw * 2)}};
       }
-      submit(stage_prerequisite[k] ? *stage_prerequisite[k] : *pprog, runs, pt, po->bo, "npu_chain.phase");
+      submit(*stage_prerequisite[k], runs, pt, po->bo, "npu_chain.phase");
       keep.push_back(pb);
       phased[k] = po;
     }
@@ -3167,7 +3104,7 @@ struct Exec : ExecBase {
       pt[0][2] = {{out[k]->bo, 0}};
       const auto& runs = prerequisite_runs.at(k);
       TORCH_CHECK(runs.size() == 1, "pool runs differ from declared metadata");
-      submit(stage_prerequisite[k] ? *stage_prerequisite[k] : *pprog, runs, pt, out[k]->bo, "npu_chain.pool");
+      submit(*stage_prerequisite[k], runs, pt, out[k]->bo, "npu_chain.pool");
       keep.push_back(pb);
     }
     return true;
@@ -5107,11 +5044,7 @@ struct Exec : ExecBase {
   bool load_programs() {
     program_stream::validate_schedule(program_stages, stream, program_stream::catalogue());
     if (load_selected_stream(0)) return true;
-    if (program_stream::needs_selected_program(stream)) return skip("tagged exports without a selected program");
-    const char* why = nullptr;
-    prog = ready_program(rt, c.program, stream, &why);
-    if (!prog) return skip(why);
-    return true;
+    return skip("no selected program");  // as the forward chain's
   }
 
   bool host_objects() {

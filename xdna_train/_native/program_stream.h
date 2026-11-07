@@ -46,17 +46,6 @@ struct Stream {
   std::optional<WindowSelectors> selectors;
 };
 using StreamList = std::vector<Stream>;
-// Tagged unary exports exist only in catalogue-selected images: the fixed
-// programs neither compile their fragments nor parse their stream options.
-inline bool needs_selected_program(const StreamList& streams) {
-  for (const auto& stream : streams) {
-    if (!stream.selectors) continue;
-    for (const char* field : {"tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward", "reduce", "abs", "sgn"})
-      if ((*stream.selectors)[selector_index(field)]) return true;
-  }
-  return false;
-}
-
 struct Mode {
   std::string engine;
   std::vector<std::string> any;

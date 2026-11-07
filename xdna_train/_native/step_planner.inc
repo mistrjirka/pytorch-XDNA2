@@ -28,7 +28,6 @@
 // (design case A).
 // Channels: every handoff is 64 (narrow rows) or 128 channels wide, each
 // stage reading and writing its tensors' own widths.
-namespace chain_exec { extern std::atomic<bool> g_program_selection; }
 namespace step_plan {
 
 // Optional fragments (conv3x3w.py window_program FRAGMENTS).  A program
@@ -1334,9 +1333,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // torch.clamp needs at least one bound; a Tensor bound is another overload.
       const bool bounded = n.op != "aten::clamp.out" ||
           (n.args.size() >= 3 && (n.args[1].kind != Value::None || n.args[2].kind != Value::None));
-      if (!chain_exec::g_program_selection.load(std::memory_order_relaxed)) {
-        why = "unary: fixed programs have no exports";
-      } else if (!x || x->dtype != "BFloat16" || st.c0 < 0) {
+      if (!x || x->dtype != "BFloat16" || st.c0 < 0) {
         why = "unary: input not a bf16 channel range";
       } else if (!conv || (conv->kind == Kind::Add ? x->sizes.size() != 4 || x->sizes[1] > 64
                            : conv->kind != Kind::Conv || conv->im2col || conv->tconv || stride2(cn) ||
@@ -1386,7 +1383,6 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           : backward_results::Publication{backward_results::EpilogueRows{}};
       if (tanh || sigmoid) {
         st.result_recipe.publication = publication;
-        if (!chain_exec::g_program_selection.load(std::memory_order_relaxed)) why = "unary backward: fixed programs have no exports";
       } else if (relu ? num(n.args[2]) != 0 : num(n.args[3]) != 0 || num(n.args[2]) > 1.0) {
         why = "act backward: result form / slope / threshold";
       }

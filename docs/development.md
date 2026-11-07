@@ -2176,21 +2176,20 @@ happens at use. A declared kernel never means the program must split there.
 `select_step_programs` chooses images from this list before any graph effect,
 and reuses the choice while the structure's kernels stay the same. A submission
 loads its image, with streams lowered at that image's final ABI. A submission
-spanning two images runs as one submission per image, in order. Selection is on
-by default. The native test switch `set_program_selection` retains the fixed
-programs as a comparison path. All five benchmark models keep exact losses with
-selection on.
+spanning two images runs as one submission per image, in order. Selection is
+the only path: the fixed per-fragment programs were removed in plan step 6, and
+the gate's fingerprints are selected-program runs.
 
 dW jobs and optimizer steps hold the image their schedule position chose. Their
 submission splits where the image changes, so a state dW still completes before
 the optimizer step that reads it. Compatibility streams stay on the fixed
 weight-update image.
 
-A failed whole-step image choice keeps fixed programs for that structure in the
+A failed whole-step image choice runs that structure's chains on the host in the
 current process. A compiler failure is not evidence of a hardware resource split.
-Legacy readiness checks and contexts still run beside the selected path, and the
-planner still reports `program_for` names. These remain migration work until the
-other single-op paths run through plans and the fixed programs can be removed.
+The planner still groups stages by `program_for` fragment sets, and dW
+compatibility streams still use the fixed weight-update image: both are step 6
+migration work.
 
 ### Output storage regions
 

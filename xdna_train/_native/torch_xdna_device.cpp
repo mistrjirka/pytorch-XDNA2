@@ -8764,7 +8764,7 @@ void select_step_programs(const execution_pipeline::Timeline& timeline, const st
   if (requirements.empty()) return;
   if (!std::equal(requirements.begin(), requirements.end(), selection.requirements.begin(), selection.requirements.end(), same)) {
     // Decided once per structure. A failed compiler job is missing coverage, not a
-    // resource split, so this structure keeps its fixed programs for this process.
+    // resource split: this structure's chains run on the host for this process.
     selection.requirements = requirements;
     selection.programs.clear();
     const auto service = program_compiler_service();
@@ -8789,7 +8789,7 @@ void select_step_programs(const execution_pipeline::Timeline& timeline, const st
     } catch (const std::exception& error) {
       selection.programs.clear();
       chain_exec::g_failed_program_choices.fetch_add(1, std::memory_order_relaxed);
-      std::fprintf(stderr, "torch-xdna2: whole-step program choice failed; using fixed programs. %s\n", error.what());
+      std::fprintf(stderr, "torch-xdna2: whole-step program choice failed; its chains run on the host. %s\n", error.what());
     }
   }
   if (selection.programs.empty()) return;
@@ -9009,7 +9009,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
         std::lock_guard<std::mutex> lock(log.mutex);
         if (log.lowered_on) log.schedules.push_back(step_schedule::compose(*timeline, schedule));
       }
-      if (chain_exec::g_program_selection.load(std::memory_order_relaxed)) select_step_programs(*timeline, schedule, prepared, *selection, order);
+      select_step_programs(*timeline, schedule, prepared, *selection, order);
     }
     size_t consumer = 0;
     for (const auto& [start, execution] : prepared) {
@@ -10706,7 +10706,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     });
   }
   m.def("set_npu_mode", [](int mode) { g_npu_mode.store(mode); });
-  m.def("set_program_selection", [](bool on) { chain_exec::g_program_selection.store(on); });
   m.def("program_selection_stats", [] {
     return std::map<std::string, uint64_t>{{"selected", chain_exec::g_selected_submissions.load()},
                                            {"split", chain_exec::g_split_submissions.load()},

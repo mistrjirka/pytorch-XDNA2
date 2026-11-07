@@ -89,7 +89,6 @@ the packet and the dispatch times out.
   conv. The stage joins the conv's forward submission.
 - The planner keeps the op on the host, with a reason, when no export tile
   exists:
-  - the selection switch is off (fixed programs have no export controller);
   - the producer is not a plain one-block 3x3 or 1x1 conv (a 1x1, pad 0, is
     the same window stream with only its centre tap, lab04's output head);
   - the producer has 3 exports already (Copy plus 3 fill the C queue);
@@ -104,9 +103,7 @@ the packet and the dispatch times out.
     B object.
   - The result keeps the conv's row stride and publishes into the op's `out=`
     allocation.
-- A failed image choice falls back to fixed programs. A stream with exports
-  never reaches them (`program_stream::needs_selected_program`): that chain
-  runs per op.
+- A failed image choice runs that structure's chains on the host.
 
 ### Backwards
 
