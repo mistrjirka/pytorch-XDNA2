@@ -142,7 +142,9 @@ def part_data_writes():
     other = torch.randn(128, 128, 3, 3).bfloat16().to("xdna")
 
     def fwd_runs():
-        return xd.mapped_cpu_stats().get("npu_conv3x3w.fwd.run", {}).get("calls", 0)
+        # Per op, or as a one-node plan (a chain).
+        st = xd.mapped_cpu_stats()
+        return sum(st.get(k, {}).get("calls", 0) for k in ("npu_conv3x3w.fwd.run", "npu_chain.fwd"))
 
     def fused_adam(w):
         grad = torch.full_like(w, 0.5)

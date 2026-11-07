@@ -3,9 +3,10 @@
 BatchNorm + activation) reads each source directly (conv3x3w.py --srcs): the
 cat is never packed.  Sources: an NPU conv's rows, a plain tensor's BatchNorm
 (host-written raw rows, the core applies the BatchNorm) and a 3-channel image
-(host rows of one partial chunk).  The conv has an NPU dW, so a
-materialize dispatch per chunk pair writes the transformed cat as 256-wide
-rows for it; its weight gradient checks those rows.
+(host rows of one partial chunk).  The conv is a one-node plan (its forward
+and its dX chains read the sources); its dW checks the transformed cat.
+TODO(step 7): the dW packs that cat on the host, as every planned dW input
+is packed today (the per-op path's materialize dispatch is gone with it).
 
 Results differ from the feature off (a child process, XDNA_CONV_PROLOGUE=0:
 everything packed) by the core's bf16 BatchNorm scale.  The check is the
@@ -85,7 +86,11 @@ def run():
     s1 = xdna_train.allocator_stats()
     for k in ("conv3x3w_multi_runs", "conv3x3w_materialize_runs"):
         out[k] = torch.tensor([s1[k] - s0[k]])
-    out["packs"] = torch.tensor([xdna_train.mapped_cpu_stats().get("npu_conv3x3w.pack", {"calls": 0})["calls"]])
+    stats = xdna_train.mapped_cpu_stats()
+    calls = lambda key: stats.get(key, {"calls": 0})["calls"]
+    out["packs"] = torch.tensor([calls("npu_conv3x3w.pack")])
+    out["src_rows"] = torch.tensor([calls("npu_conv3x3w.src_rows")])
+    out["per_op"] = torch.tensor([calls("npu_conv3x3w.fwd.run") + calls("npu_conv3x3w.dx.run")])
     return out
 
 
@@ -119,11 +124,9 @@ def rel(a, b):
     return ((a - b).square().mean() / b.square().mean()).sqrt().item()
 
 
-check("cat read from its sources (c)", got["conv3x3w_multi_runs"].item() == 1,
-      str(got["conv3x3w_multi_runs"].item()))
-check("c's dW input materialized", got["conv3x3w_materialize_runs"].item() == 1,
-      str(got["conv3x3w_materialize_runs"].item()))
-check("off in the reference", ref["conv3x3w_multi_runs"].item() == 0, str(ref["conv3x3w_multi_runs"].item()))
+check("cat read from its sources (c)", got["src_rows"].item() >= 1, str(got["src_rows"].item()))
+check("no per-op conv forward or dX (one-node plans)", got["per_op"].item() == 0, str(got["per_op"].item()))
+check("off in the reference", ref["src_rows"].item() == 0, str(ref["src_rows"].item()))
 check("fewer host packs", got["packs"].item() < ref["packs"].item(),
       f"{got['packs'].item()} vs {ref['packs'].item()}")
 BF16_STEP = 2.0 ** -8

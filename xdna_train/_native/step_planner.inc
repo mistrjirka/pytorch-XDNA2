@@ -1942,12 +1942,16 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         st.dz = b;
         st.gradient_inputs = gradient_source::dense(b, false, gradient_source::dx_operands(i));
         if (place(st, "bwd", grid_of(*T(n, 1)), {b}, low->needs) >= 0) why = "";
-      } else if (conv_bwd_ok(n) && dz_of(i) < 0 && whole(T(n, 0)) && dx_read_only_by_pool_backward(i)) {
+      } else if (conv_bwd_ok(n) && dz_of(i) < 0 && whole(T(n, 0)) &&
+                 (dx_read_only_by_pool_backward(i) || read_sliced(i))) {
         // A finished dY (a loss gradient part) whose dX only max pool
-        // backwards read (lab04's perceptual VGG): the dX rows as a Dx stage
-        // of the tensor (gradient_source::Dense with no stage); the pool
-        // backward's epilogue reads them as a finished tensor (prepare_pool).
-        // An act backward reading the dX fuses it instead (dx_outside).
+        // backwards read (lab04's perceptual VGG), or that is read in channel
+        // slices (a cat's sources, run_conv_multi_source): the dX rows as a
+        // Dx stage of the tensor (gradient_source::Dense with no stage), a
+        // one-node plan when nothing else joins; the pool backward's epilogue
+        // reads them as a finished tensor (prepare_pool), the host the
+        // slices. An act backward reading the whole dX fuses it instead
+        // (dx_outside).
         st.kind = Kind::Dx;
         st.result_recipe.publication = backward_results::DxRows{};
         st.result_recipe.sources = {{i, LazyResult::DwOnly}};
@@ -2061,7 +2065,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         return false;
       }();
       engine = engine || kd == Kind::Conv || kd == Kind::BnB || dx || unary || product;
-      lone_ok = lone_ok || dx || cpu_per_op || unary || product;
+      // A lone conv is a one-node plan (step 6: the per-op conv path goes).
+      lone_ok = lone_ok || dx || cpu_per_op || unary || product || kd == Kind::Conv;
     }
     if (engine && (sub.stages.size() >= 2 || lone_ok)) continue;
     // Only the stage that opened the submission is banned: the others joined
