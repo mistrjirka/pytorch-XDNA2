@@ -28,7 +28,7 @@ struct Handler {
   float (Exec::*coefficient_activation)(size_t)=nullptr;
 };
 void destination(){}
-struct Stage {int src=-1;const Handler* handler;float slope=1.f;};
+struct Stage {int src=-1;const Handler* handler;float slope=1.f;std::string scalar{};};
 struct Target {int stage=-1,slot=0;float slope=1.f;};
 struct Exec {
   size_t n_st=5;
@@ -39,6 +39,7 @@ struct Exec {
   std::string reason;
   bool skip(const char* why){reason=why;return false;}
   float activation(size_t k){return S.at(k).slope;}
+  float act_slope(size_t k){return S.at(k).slope;}
 ''' + method + r'''
 };
 int main(){
@@ -70,6 +71,13 @@ int main(){
     e.users[1]={0};e.users[0]={2};
     assert(e.declare_coefficient_relations(1));
     assert(e.stats[3] && e.coef[1].size()==1 && e.coef[1][0].stage==2 && e.coef[1][0].slot==0 && e.coef[1][0].slope==slope);
+  }
+  // An activation copy (scalar "act") applies its own activation, not the BatchNorm's.
+  {
+    Exec e;e.S={{-1,&opaque},{0,&opaque},{1,&consumer,0.3f,"act"},{-1,&opaque},{-1,&opaque}};
+    e.users[1]={2};
+    assert(e.declare_coefficient_relations(1));
+    assert(e.coef[1].size()==1 && e.coef[1][0].stage==2 && e.coef[1][0].slope==0.3f);
   }
 }
 '''

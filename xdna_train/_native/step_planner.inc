@@ -1051,6 +1051,30 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       }
     return any;
   };
+  // Whether a later conv backward reads node i's output as its input X with a
+  // native dW of one strip on the forward grid, which reads stored rows in
+  // place (conv_direct_input) only when they hold zeros at the grid's padding.
+  // TODO(step 7): still packed on the host:
+  //  - dW grids of 2 strips (W > 64, unet 96x96: 3 X packs per step): a strip's
+  //    halo columns are real neighbours, not the forward grid's rows; needs the
+  //    dW to read wide-grid rows (window data path, plan A1).
+  //  - X under 64 channels (the dW reads whole 64-channel chunks of a row).
+  //  - a cat of an upsample and an activation (unet decoders, 2 per step): a
+  //    copy stage over both parts (merge + materialize) is the same mechanism
+  //    on a composite source.
+  auto dw_input = [&](int i) {
+    const auto& o = g[size_t(i)].out;
+    if (o.empty() || !o[0] || o[0]->sizes.size() != 4 || o[0]->sizes[1] % 64 || o[0]->sizes[1] > 128) return false;
+    for (int j = i + 1; j < nn; ++j) {
+      const auto& n = g[size_t(j)];
+      const Lowering* low = catalogue().find(n.op);
+      const auto* x = T(n, 1);
+      if (!low || low->check != "convolution_backward" || !x || x->sid != o[0]->sid || producer_of(j, x) != i) continue;
+      const auto native = native_dw_geometry(n);
+      if (native && native->work.recipe.strips == 1 && !native->work.recipe.stride2) return true;
+    }
+    return false;
+  };
   // Conv backward i's dX has no reader that takes it as a gradient term (an
   // activation or BatchNorm backward fuses it, dx_outside; a gradient add
   // sums it): none (an input's gradient), max pool backwards, slices and
@@ -1297,6 +1321,17 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       st.kind = Kind::Act;
       if (n.op.rfind("aten::leaky_relu", 0) == 0 && num(n.args[1]) > 1.0) why = "act: slope > 1";
       else if (why = linked(st, *low, n); why.empty()) why = place_linked(st, *low, n);
+      // A dW reads it as X: the stage writes it instead (a copy: the sum
+      // engine's act(prologue) times ones), as zero-padded rows the dW reads
+      // in place. Otherwise the act stays its consumers' prologue and the dW
+      // packs act(BN(z)) on the host every step. One more pass and buffer.
+      // place() stored the stage: change the stored one.
+      if (why.empty() && stage_of[size_t(i)] >= 0 && dw_input(i)) {
+        auto& placed = p.stages[size_t(stage_of[size_t(i)])];
+        placed.kind = Kind::Add;
+        placed.scalar = "act";
+        placed.combine = int64_t(1) << 8;
+      }
     } else if (check == "activation_backward") {
       // ReLU's backward is threshold_backward(grad, result, 0).
       const auto *gt = T(n, 0), *x = T(n, 1);

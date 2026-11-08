@@ -68,7 +68,11 @@ def check(name, ok, detail=""):
 
 subs = plan["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
-fwd = ["conv"] + ["conv", "bn", "act", "conv", "bn", "add", "act"] * 2
+# An activation a native stride-1 dW reads as X is a copy stage ("add", scalar
+# "act": zero-padded rows the dW reads in place); the last one feeds the loss.
+block = ["conv", "bn", "add", "conv", "bn", "add", "add"]
+fwd = ["conv"] + block * 2
+fwd[-1] = "act"
 bwd = ["epi", "bnb", "epi", "bnb", "epi", "bnb", "epi", "bnb", "sum"]
 check("one forward submission", [s["executor"] for s in subs] == ["fwd", "bwd", "weight_update"] and
       kinds[0] == fwd, str(kinds[:1]))
@@ -279,7 +283,7 @@ with xdna_train.lazy_graph_capture() as nodes:
     mstep()
 subs = _C.plan_step_graph(nodes)["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
-check("mixed widths: one forward submission", kinds[:1] == [["conv"] + fwd[1:8] + ["conv"] + fwd[1:8]], str(kinds[:1]))
+check("mixed widths: one forward submission", kinds[:1] == [["conv"] + block + ["conv"] + block[:-1] + ["act"]], str(kinds[:1]))
 check("mixed widths: one backward submission", kinds[1:2] == [["epi", "bnb", "epi", "bnb", "sum"] * 2], str(kinds[1:2]))
 # Every conv's dW joins the weight update (the host-stepped 64-channel
 # weights' too); only the 128-channel block's weights are engine parameters.
@@ -307,7 +311,7 @@ with xdna_train.lazy_graph_capture() as nodes:
 plan = _C.plan_step_graph(nodes)
 subs = plan["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
-check("stride 2: forward per grid", kinds[:2] == [["conv"] + fwd[1:8], ["conv"] + fwd[1:8]], str(kinds[:2]))
+check("stride 2: forward per grid", kinds[:2] == [["conv"] + block[:-1] + ["act"]] * 2, str(kinds[:2]))
 grads = [s.split("/")[-1] for sub in subs for s in sub["stages"] if s.startswith("epi")]
 dx = [where for _, op, where in plan["placement"] if op == "aten::convolution_backward_overrideable."]
 check("stride 2: dX inside the backward", grads.count("dx2") == 1 and sum(w.startswith("dX in") for w in dx) == 5,
@@ -332,8 +336,9 @@ with xdna_train.lazy_graph_capture() as nodes:
     w256step()
 subs = _C.plan_step_graph(nodes)["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
+# 256 channels: the dW cannot read two-block rows in place, so no copy stages.
 check("256 channels: one forward, one backward submission",
-      kinds == [["conv"] + fwd[1:8], ["epi", "bnb", "epi", "bnb", "sum"], ["dw"] * 3 + ["opt"]], str(kinds))
+      kinds == [["conv", "conv", "bn", "act", "conv", "bn", "add", "act"], ["epi", "bnb", "epi", "bnb", "sum"], ["dw"] * 3 + ["opt"]], str(kinds))
 
 # Without BatchNorm a forward submission needs no stats / coef fragment: it
 # runs on the base program, the per-op convs' own (no program switch).

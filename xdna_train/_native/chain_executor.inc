@@ -479,7 +479,8 @@ struct Grid {
   // A stage's output buffer (c-channel rows) as the rows of a new tensor.
   // rs: rows of rs channels from padded grid row 0 at offset 0 instead (a
   // pool's: max, then index).
-  at::Tensor rows_tensor(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c, int64_t rs = 0) const {
+  at::Tensor rows_tensor(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c, int64_t rs = 0,
+                        bool zero_padding = false) const {
     TORCH_CHECK(shim_bo_sync_from_device(o->bo) == 0, "failed to sync conv chain output: ", shim_last_error());
     o->host_dirty = false;
     const auto layout = row_storage(c, o->bytes, rs);
@@ -492,6 +493,7 @@ struct Grid {
     rows->wp = layout.wp;
     rows->rows = layout.rows;
     rows->buffer = o;
+    rows->zero_padding = zero_padding;
     auto value = std::make_shared<XdnaVirtualValue>();
     value->rows = std::move(rows);
     auto r = empty_memory_format({c10::SymInt(B), c10::SymInt(c), c10::SymInt(H), c10::SymInt(W)},
@@ -2339,7 +2341,7 @@ struct Exec : ExecBase {
         for (size_t j = 0; j < 2; ++j)
           object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, add_source_channels(k, j));
         if (S[k].subtract) negate_prologue(b + static_cast<size_t>(ch * 2 + 1) * kObj);
-        if (!S[k].scalar.empty()) scalar_prologue(b + static_cast<size_t>(ch * 2) * kObj, *scalar_affine(k), ob * cb + ch);
+        if (!S[k].scalar.empty() && S[k].scalar != "act") scalar_prologue(b + static_cast<size_t>(ch * 2) * kObj, *scalar_affine(k), ob * cb + ch);
       }
       if (!exports[k].empty()) write_export_packet(k, b + static_cast<size_t>(2 * cb) * kObj);
       if (stats[k]) object(b + static_cast<size_t>(2 * cb) * kObj, Src{}, 0, cin[k]);
@@ -2473,7 +2475,9 @@ struct Exec : ExecBase {
   }
 
   void results_rows(size_t k) {
-    auto r = g.rows_tensor(out[k], cout_r[k]);
+    // A sum's prologues zero both sources at the grid's padding positions, so
+    // an activation copy writes zeros there (and its margins are cleared).
+    auto r = g.rows_tensor(out[k], cout_r[k], 0, S[k].scalar == "act");
     std::shared_ptr<XdnaChannelStats> st;
     if (!stat[k].empty()) {
       st = std::make_shared<XdnaChannelStats>();
@@ -2575,7 +2579,8 @@ struct Exec : ExecBase {
     for (auto [v, slope] : via)
       for (int u : users[size_t(v)])
         if (S[size_t(u)].handler->coefficient_destination)
-          coef[b].push_back({u, S[size_t(u)].src == v ? 0 : 1, slope});
+          coef[b].push_back({u, S[size_t(u)].src == v ? 0 : 1,
+                             S[size_t(u)].scalar == "act" ? act_slope(size_t(u)) : slope});  // an activation copy
     return true;
   }
 
@@ -2826,10 +2831,18 @@ struct Exec : ExecBase {
   bool prepare_sum_inputs(size_t k) {
     if (!S[k].scalar.empty()) {
       // x op c: source 0 is x, source 1 ones (x * 1 is exact for every value).
-      if (!scalar_affine(k)) return skip("an operation with a constant that is no exact affine");
       auto x = source(k, 0);
       if (!x) return skip("an outside input the stages cannot read");
-      if (x->seg || x->coef || x->raw) return skip("an operation with a constant on a pending transform");
+      if (S[k].scalar == "act") {
+        // An activation copy (the planner's dW input): source 0's own
+        // prologue applies it, a BatchNorm's through its coefficient target
+        // (declare_coefficient_relations gives it this node's slope).
+        if (x->raw || (x->seg && !x->coef)) return skip("an activation copy of a pending transform");
+        if (!x->coef) x->seg = act_segment(act_slope(k));
+      } else {
+        if (!scalar_affine(k)) return skip("an operation with a constant that is no exact affine");
+        if (x->seg || x->coef || x->raw) return skip("an operation with a constant on a pending transform");
+      }
       src[k][0] = std::move(*x);
       const auto& t = add_operand(k);
       static std::mutex mutex;
@@ -4083,7 +4096,11 @@ struct Exec : ExecBase {
     const bool other = m && !m->seg && !relu && !g.npu_rows(*m->rows, cw[k]);
     if (other) ensure_host_current(xt);
     if (m && !other) {
-      if (!g.npu_rows(*m->rows, cw[k]) || (relu && !m->seg) || (m->seg && (m->seg->up != 1 || m->seg->act != want))) {
+      // A ReLU result as plain rows (an activation copy stage wrote them for
+      // a dW) is its own mask: result > 0 exactly where input > 0.
+      const bool written = relu && !m->seg && m->rows->zero_padding;
+      if (!g.npu_rows(*m->rows, cw[k]) || (relu && !m->seg && !written) ||
+          (m->seg && (m->seg->up != 1 || m->seg->act != want))) {
         return skip("an activation input not in NPU rows");
       }
       mask[k] = m->rows;
@@ -5165,7 +5182,13 @@ struct Exec : ExecBase {
       const auto& publication = S[k].results.publication;
       if (std::holds_alternative<backward_results::NoNode>(publication)) continue;
       auto& n = node(k);
-      auto r = g.rows_tensor(out[k], cw_r[k]);
+      // The BatchNorm backward's sum reads both sources through an enabled
+      // prologue, which zeroes the padding rows (and Grid::out the margins):
+      // a dW may read its rows in place as dY (conv_direct_input).
+      // TODO(step 7): dX epilogue rows hold junk at padding; storing the
+      // masked g (epilogue_half's gv) would zero them with the next kernel change.
+      const bool zero_padding = std::string(stage_handlers[k]->kind) == "bnb";
+      auto r = g.rows_tensor(out[k], cw_r[k], 0, zero_padding);
       if (std::holds_alternative<backward_results::DxRows>(publication)) {
         // The dX now (its slices' readers may run before the node, which then
         // runs for its dW only: LazyResult::DwOnly).

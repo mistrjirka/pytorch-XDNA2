@@ -684,6 +684,9 @@ struct XdnaConvRows {
   int64_t strips = 1, strip_out = 0, wp = 0, rows = 0;
   Conv3x3wPacked* npu = nullptr;  // owned by `buffer`
   int64_t margin = 0;
+  // Every padding position, margin and tail row reads zero (an activation
+  // copy stage's rows): a reader without a prologue (the dW) may read them.
+  bool zero_padding = false;
 };
 
 // A lazy value (XDNA_LAZY_POINTWISE): its segments concatenated along the
@@ -3122,7 +3125,13 @@ struct XdnaConv3x3wDwRuntime {
     // TODO: the dW reading wide-grid rows (window segments, as the forward)
     // removes the pack of those operands; revisit with the dW on the window
     // data path (plan A1).
-    auto on_grid = [&](const XdnaConvRows& r) { return r.strips == p.strips && r.wp == p.wp; };
+    // The dW reads its groups' rows and a window tail from the first margin
+    // row (operand_bo): all inside the buffer.
+    auto on_grid = [&](const XdnaConvRows& r) {
+      const auto row0 = size_t(r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr)) * 2;
+      const auto bytes = size_t((p.groups * kGroupOutRows + kConv3x3wWinRows) * r.row_stride * 2);
+      return r.strips == p.strips && r.wp == p.wp && row0 + bytes <= r.npu->bytes;
+    };
     if (auto r = p.stride2 ? nullptr : conv_direct_input(input); r && on_grid(*r)) {
       p.x_rs = r->row_stride;
     }
@@ -3196,7 +3205,7 @@ struct XdnaConv3x3wDwRuntime {
         else if (value && value->rows) {
           const auto& r = *value->rows;
           form = "value rows (npu " + std::to_string(bool(r.npu)) + ", block stride " + std::to_string(r.block_stride) +
-                 ", row stride " + std::to_string(r.row_stride) + ", consumable " + std::to_string(bool(consumable_value_of(t))) + ")";
+                 ", row stride " + std::to_string(r.row_stride) + ", zero padding " + std::to_string(r.zero_padding) + ", consumable " + std::to_string(bool(consumable_value_of(t))) + ")";
         } else if (value) {
           form = std::to_string(value->segments.size()) + " segment(s)";
           for (const auto& sg : value->segments)
@@ -4634,15 +4643,17 @@ std::optional<RowsOperand> rows_operand(const at::Tensor& t, bool allow_slice = 
 std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x) {
   if (!conv_direct_input_enabled() || !conv_rows_enabled()) return nullptr;
   auto op = rows_operand(x);
-  // Per-op rows only (block_stride 128): their padding positions are zero.
-  // Chain outputs write junk at the grid's padding positions (chain readers
+  // Per-op rows (block_stride 128) and zero-padded chain rows only: other
+  // chain outputs hold junk at the grid's padding positions (chain readers
   // zero them in their prologue, tensor_read_zeroes_padding), and the dW has
   // no prologue: reading them gave wrong weight gradients (run_lazy_kernels
-  // auto c3.weight, 2026-11-07).  TODO(step 7): zero the padding where a
-  // stage writes rows (or a dW prologue that zeroes it); then the dW reads
-  // chain rows in place instead of a host pack (unet: 8 of 22 packs).
-  if (!op || op->seg || !op->rows->npu || op->rows->block_stride != 128) return nullptr;
+  // auto c3.weight, 2026-11-07).  Zero-padded chain rows hold one block of
+  // channels: the dW addresses chunk c at channel 64 c of a row.
+  // TODO(step 7): conv outputs that a dW reads as dY still hold junk padding
+  // (unet: 8 of 22 packs): a zeroing copy or epilogue for them.
+  if (!op || op->seg || !op->rows->npu) return nullptr;
   const auto& r = *op->rows;
+  if (r.block_stride != 128 && !(r.zero_padding && x.size(1) <= r.row_stride)) return nullptr;
   // Whole 64-channel chunks only: a chunk's bfp16 blocks would mix in the
   // channels after a partial one.  The DMA needs 4-byte aligned rows, and the
   // dW pattern a group stride of 2048 rows below 2^20 words.

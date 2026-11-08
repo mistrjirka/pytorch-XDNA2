@@ -61,9 +61,10 @@ LOWERINGS = (
     # flat perceptual loss's per-part sums, flat_parts.inc).
     {"name": "mean", "ops": ("aten::mean.", "aten::sum."), "stages": ("mean",), "executor": "fwd", "needs": ("stats",),
      "check": "mean", "link": {"arg": 0, "producers": ("add",), "local": True, "label": "mean"}},
-    # The consumer's prologue applies it: its input is a stage's output.
+    # The consumer's prologue applies it: its input is a stage's output. When a
+    # dW reads it as X, an add stage (a copy through the activation) writes it.
     {"name": "activation", "ops": ("aten::leaky_relu.", "aten::relu.", "aten::leaky_relu_.", "aten::relu_."),
-     "stages": ("act",), "executor": "fwd", "needs": (), "check": "activation",
+     "stages": ("act", "add"), "executor": "fwd", "needs": (), "check": "activation",
      "link": {"arg": 0, "producers": ("conv", "bn", "add"), "local": True, "label": "act"}},
     # An activation backward is an epilogue of the stage that made its
     # gradient. gradient_forms: per sum of gradient terms (the planner's
