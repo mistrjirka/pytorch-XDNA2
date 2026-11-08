@@ -1272,13 +1272,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       if (st.total ? n.args.size() < 2 || n.args[1].kind != Value::Scalar || num(n.args[1]) != 6
                    : n.args.size() < 2 || n.args[1].kind != Value::None) {
         why = st.total ? "sum: not an fp32 sum" : "mean: a dtype argument";
-      } else if (!x || x->dtype != "BFloat16" || x->sizes.size() != 4 || x->sizes[1] > 64) {
-        // TODO: wider sums need the sum stream's reduce fragment over several
-        // 64-channel chunks (conv3x3w.py asserts chunks == 1 with stats; a
-        // design change and a full prebuild). Cost: lab04's 128-channel
-        // perceptual part sums on the host (8.4 M values per step). Revisit
-        // with the next conv3x3w kernel change.
-        why = "mean: input not a bf16 grid of at most 64 channels";
+      } else if (!x || x->dtype != "BFloat16" || x->sizes.size() != 4) {
+        // Any width: the sum stream sums per 128-channel block (reduce over
+        // one or two planes), the executor adds the blocks' sums.
+        why = "mean: input not a bf16 grid";
       } else if (why = linked(st, *low, n); why.empty()) {
         const int src = st.src;
         if (exports_of(src)) {

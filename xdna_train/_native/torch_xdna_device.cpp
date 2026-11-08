@@ -725,6 +725,8 @@ struct XdnaVirtualValue {
 
 std::atomic<uint64_t> g_lazy_created{0}, g_lazy_consumed{0}, g_lazy_materialized{0};
 std::atomic<uint64_t> g_bn_stats_reused{0};
+// Mean / sum stages whose NPU channel sums gave the node its result (tests).
+std::atomic<uint64_t> g_mean_stages{0};
 
 // Per-channel sum and sum of squares of a tensor's values, computed by the
 // conv3x3w unpack that wrote it.  Valid while the allocation's write epoch and
@@ -4663,9 +4665,9 @@ std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x) {
   // no prologue: reading them gave wrong weight gradients (run_lazy_kernels
   // auto c3.weight, 2026-11-07).  Zero-padded chain rows wider than one row
   // are 128-channel blocks block_stride apart: the dW addresses chunk c at
-  // block 64 c / 128, channel 64 c % 128 (dw_stream::DirectRows).
-  // TODO(step 7): dX epilogue rows a dW reads as dY still hold junk padding
-  // (no-BatchNorm nets): store the masked g in epilogue_half (kernel change).
+  // block 64 c / 128, channel 64 c % 128 (dw_stream::DirectRows).  dX
+  // epilogue rows are zero-padded (epilogue_half stores g masked to the valid
+  // pixels): a dW reads them as dY in place.
   if (!op || op->seg || !op->rows->npu) return nullptr;
   const auto& r = *op->rows;
   const bool blocks = r.zero_padding && x.size(1) > r.row_stride && r.row_stride == 128 && r.block_stride % 2 == 0 &&
@@ -10638,6 +10640,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_consumed"] = pybind11::int_(g_lazy_consumed.load());
     out["lazy_materialized"] = pybind11::int_(g_lazy_materialized.load());
     out["bn_stats_reused"] = pybind11::int_(g_bn_stats_reused.load());
+    out["lazy_graph_mean_stages"] = pybind11::int_(g_mean_stages.load());
     // Lazy graph (XDNA_LAZY_GRAPH=1): ops recorded, run, never needed; runs
     // forced by eager ops; results that kept their buffer vs were copied.
     out["lazy_graph_recorded"] = pybind11::int_(g_lg_recorded.load());

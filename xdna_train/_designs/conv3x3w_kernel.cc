@@ -335,6 +335,15 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
 // byte 3072 = {wp, (H+2)*wp, m_total, slope bits, -, row0, eq}.
 // eq != 0 (the max pool backward's select): g = z == 0 ? dz : 0, x being
 // the pool's index rows and shift -p for phase p (scale 1).
+// The stored g is 0 at padding positions (outside the valid map), so a
+// reader without a prologue (the dW's dY) can take the rows as they are.
+// TODO: torch's ReLU backward (threshold_backward) passes a NaN z's
+// gradient and gives 0 (not dz * 0 = NaN for an infinite dz) off the mask;
+// here a NaN z takes the slope branch (LeakyReLU's rule).  A NaN test on the
+// bits costs 720 B of program memory, |z| > inf as a bf16 compare 176 B (its
+// NaN semantics on AIE2P unverified); the legacy coef+epilogue program has
+// 16 B left.  Revisit when the hardware scripts leave the legacy programs
+// or a run must step through NaN activations.
 // Narrow stream (rtp[RTP_NPASS] == 2): the halves are two consecutive groups
 // of the same 64 channels, so each half has its own valid map, both use the
 // parameters at 0 and sum into channels 0-63.
@@ -416,10 +425,10 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
       const auto ds = aie::mul(dz, slope).template to_vector<bfloat16>();
       // Both masks and a lane mask pick one: a branch here would copy the loop.
       const auto g = aie::select(ds, dz, (aie::eq(z, zeros) & eqm) | (aie::gt(z, zeros) & ~eqm));
-      aie::store_v(pc, g);
       const uint32_t bits = (valid[zb >> 2] >> ((zb & 3) * 8)) & 0xFFu;
       const auto m = aie::mask<64>::from_uint32(kSpread4e[bits & 15], kSpread4e[bits >> 4]);
       const auto gv = aie::select(zeros, g, m);
+      aie::store_v(pc, gv);
       sg = aie::add(sg, gv);
       sgx = aie::mac(sgx, gv, x);
     }
@@ -759,9 +768,10 @@ void zero_kernel_bf16(bfloat16 *__restrict c) {
 // C row r of the core's 64 output rows is padded pixel r + wp + 1.
 // Narrow stream (rtp[RTP_NPASS] == 2): the halves are two consecutive groups
 // of channels 0-63 (own valid maps, sums into channels 0-63).
-// Sum stream (rtp[RTP_MINNER] == 2, one 64-channel plane with its prologue,
-// compiled with -DSUM_STATS by the reduce fragment):
-// the halves are the tile's two adjacent 64-pixel halves of channels 0-63.
+// Sum stream (rtp[RTP_MINNER] == 2, one or two 64-channel planes with their
+// prologues, compiled with -DSUM_STATS by the reduce fragment):
+// the halves are the tile's two adjacent 64-pixel halves of its plane's
+// channels, summed into channels 64 * plane.
 // Tile t of the core starts at padded pixel row0 + t * rtp[RTP_PSTEP] +
 // rtp[RTP_CORE] (both doubled already, as the prologue reads them) + wp + 1.
 extern "C" {
@@ -794,18 +804,25 @@ void stats_group(const bfloat16 *__restrict pC, const int32_t *__restrict rtp,
   // (rtp[RTP_MINNER] is 2 there, 1 elsewhere), one expression for both
   // origins. A conv's rtp[RTP_PSTEP] is GROUP_OUT.
   const int32_t h = rtp[RTP_MINNER] - 1;
+  // A 128-channel sum (two 64-channel planes, rtp[RTP_PWIN] = planes *
+  // sources): a group's tiles are its planes, so tile t is group t >> 1,
+  // plane t & 1, summed into channels 64 * plane.
+  const int32_t two = h & int32_t(rtp[RTP_PWIN] != rtp[RTP_MSRC]);
 #else
   // Conv streams only: images without a mean keep their code (a whole-step
   // image had 48 bytes of program memory left).
-  constexpr int32_t h = 0;
+  constexpr int32_t h = 0, two = 0;
 #endif
   uint32_t valid[2] = {0, 0};
+  int32_t plane = 0;
   float *__restrict sums = reinterpret_cast<float *>(est + 4);
   const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
   for (int hf = 0; hf < 2; ++hf) {
     if (hf == 0 || narrow || h) {  // a new group: est[0] counts the groups (sum: halves) done
 #ifdef SUM_STATS
-      int32_t q = geo[3] + (est[0] >> h) * rtp[RTP_PSTEP] + (est[0] & h) * 64 + rtp[RTP_CORE] + wp + 1;
+      const int32_t tile = est[0] >> h;
+      plane = tile & two;
+      int32_t q = geo[3] + (tile >> two) * rtp[RTP_PSTEP] + (est[0] & h) * 64 + rtp[RTP_CORE] + wp + 1;
 #else
       int32_t q = geo[3] + est[0] * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
 #endif
@@ -821,7 +838,7 @@ void stats_group(const bfloat16 *__restrict pC, const int32_t *__restrict rtp,
       }
       est[0] += 1;
     }
-    const int32_t ph = narrow || h ? 0 : hf;
+    const int32_t ph = narrow ? 0 : h ? plane : hf;
     for (int j = 0; j < 8; ++j) {
       aie::accum<accfloat, 64> s1 = aie::zeros<accfloat, 64>(), s2 = aie::zeros<accfloat, 64>();
       for (int zb = 0; zb < DIM_M / 8; ++zb) {

@@ -34,7 +34,7 @@ ENGINES = {
     "max": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("zero_kernel_bf16", "matmul_window"),
                       ("prologue",), "max"),
     # Sums and combines may carry statistics: the per-channel sums of a loss
-    # reduction (mean) over their one 64-channel plane. Their own fragment
+    # reduction (mean), per 128-channel block (one or two planes). Their own fragment
     # (reduce): an image with sums and conv statistics but no mean keeps its
     # code (a whole-step image had 48 bytes left).
     "sum": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", "reduce", *OUTPUTS)),

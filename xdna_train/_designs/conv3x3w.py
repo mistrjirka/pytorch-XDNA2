@@ -696,10 +696,11 @@ def stream_schedule(*,
     # into channels 0-63, each with its own group's valid pixels.
     # TODO: the epilogue/stats combination; revisit when a dX chain needs stats.
     assert not stats or not (epilogue or (mat and not add))  # a sum sets mat: its tiles are sums
-    # Statistics of a sum (a loss reduction): one 64-channel plane through its
-    # prologue (the kernel's tile origins are the prologue's), not wide.
-    assert not (stats and add) or (prologue and chunks == 1 and wp <= MAX_WIDTH + 2 and selection is not None), \
-        "sum statistics need one prologue plane of a narrow grid and a selected program (reduce)"
+    # Statistics of a sum (a loss reduction): one or two 64-channel planes
+    # (sums into channels 64 * plane) through their prologues (the kernel's
+    # tile origins are the prologue's), not wide.
+    assert not (stats and add) or (prologue and chunks <= 2 and wp <= MAX_WIDTH + 2 and selection is not None), \
+        "sum statistics need at most two prologue planes of a narrow grid and a selected program (reduce)"
     # Coefficient mode (coef = n chunks, 1 or 2: one 128-channel stats block;
     # BatchNorm between a --stats producer and a --prologue consumer, all on
     # the NPU).  X = the producer's S (+ one core region of slack), B = one
@@ -1313,7 +1314,8 @@ def conv3x3w(
         {"DIM_M": M_CORE, "DIM_K": k, "DIM_N": NH, "include": aie_kernels, "WIN_R": WIN_ROWS,
          "GROUP_OUT": GROUP_OUT_ROWS, "RTP_CORE": RTP_CORE, "RTP_PSTEP": RTP_PSTEP, "RTP_PWIN": RTP_PWIN,
          "RTP_SEG": RTP_SEG, "RTP_EPID": RTP_EPID, "RTP_NPASS": RTP_NPASS, "RTP_PU": RTP_PU,
-         "RTP_PNW": RTP_PNW, "RTP_PIT": RTP_PIT, "RTP_QCH": RTP_QCH, "RTP_MINNER": RTP_MINNER},
+         "RTP_PNW": RTP_PNW, "RTP_PIT": RTP_PIT, "RTP_QCH": RTP_QCH, "RTP_MINNER": RTP_MINNER,
+         "RTP_MSRC": RTP_MSRC},
         kept, selection)
 
     data_path = create_window_data_path(

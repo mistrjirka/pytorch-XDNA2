@@ -32,7 +32,8 @@ def window_kernel_specs():
     epi = common + ("-DEPILOGUE_ONLY", "-DWIN_R={WIN_R}", "-DGROUP_OUT={GROUP_OUT}",
                     "-DRTP_CORE={RTP_CORE}", "-DRTP_EPID={RTP_EPID}", "-DRTP_NPASS={RTP_NPASS}")
     stats = common + ("-DSTATS_ONLY", "-DGROUP_OUT={GROUP_OUT}", "-DRTP_CORE={RTP_CORE}",
-                      "-DRTP_NPASS={RTP_NPASS}", "-DRTP_MINNER={RTP_MINNER}", "-DRTP_PSTEP={RTP_PSTEP}")
+                      "-DRTP_NPASS={RTP_NPASS}", "-DRTP_MINNER={RTP_MINNER}", "-DRTP_PSTEP={RTP_PSTEP}",
+                      "-DRTP_PWIN={RTP_PWIN}", "-DRTP_MSRC={RTP_MSRC}")
     # This order preserves the current builder's external-function declaration
     # order. Max shares the tap walker, and stats shares the epilogue emitter.
     return (

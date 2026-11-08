@@ -408,8 +408,9 @@ inline Descriptor describe(const Sum& recipe, const InputLayouts& inputs) {
   stream.srcs = {{stream.chunks, inputs[0].row_stride}, {stream.chunks, inputs[1].row_stride}};
   stream.apply_selectors(selectors(recipe));
   if (recipe.exports.backward()) throw std::runtime_error("forward sum exports have no saved window");
-  if ((recipe.exports.count || recipe.statistics) && stream.chunks != 1)
-    throw std::runtime_error("sum exports and statistics need one 64-channel plane");
+  if (recipe.exports.count && stream.chunks != 1) throw std::runtime_error("sum exports need one 64-channel plane");
+  // Statistics: one stream sums at most two planes (one 128-channel block).
+  if (recipe.statistics && stream.chunks > 2) throw std::runtime_error("sum statistics need at most two 64-channel planes");
   recipe.exports.apply(stream, 0);
   return stream;
 }

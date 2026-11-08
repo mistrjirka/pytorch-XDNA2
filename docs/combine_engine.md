@@ -117,14 +117,17 @@ operation and a channel broadcast per source.
   opener of a dropped submission, so the loss ops join the forward
   submission in the next pass (`run_unary_planner.py`).
 
-- `aten::mean.` (no dtype) of a whole sum or combine stage output of at most
-  64 channels is a `mean` stage (planner_catalogue "mean", handler
-  `window.mean`). The producer's stream option `stats` selects the `reduce`
-  fragment (selector `reduce`, not `stats`): the stream sums each channel
-  (`stats_group`, sum mode `rtp[RTP_MINNER] == 2`: the tile's two 64-pixel
-  halves are separate pixel groups of channels 0..63, origins as the
-  prologue reads them). The B buffer ends with the geometry object (a
-  prologue identity object), S takes the per-core sums.
+- `aten::mean.` (no dtype) of a whole sum or combine stage output is a
+  `mean` stage (planner_catalogue "mean", handler `window.mean`). The
+  producer's stream option `stats` selects the `reduce` fragment (selector
+  `reduce`, not `stats`): the stream sums each channel (`stats_group`, sum
+  mode `rtp[RTP_MINNER] == 2`: the tile's two 64-pixel halves are separate
+  pixel groups, origins as the prologue reads them). A 128-channel block has
+  two planes: a group's tiles alternate them (`rtp[RTP_PWIN] = planes *
+  sources`), plane p sums into channels 64 p. Each block's stream has its own
+  S; the executor adds the blocks (`run_wide_mean_hw.py`: 128 and 256
+  channels). The B buffer ends with the geometry object (a prologue identity
+  object), S takes the per-core sums.
 - `publish_mean_statistics` adds the channel sums and divides by the count
   in double, then rounds to bf16 once. torch adds in another order: the
   result is within 1 bf16 ulp (`run_combine_hw.py` checks a bf16 MSE).
@@ -142,9 +145,8 @@ operation and a channel broadcast per source.
   publishes the channel sums' fp32 total, not divided. A flat perceptual
   loss's mean is the sum of its parts' fp32 sums (`flat_parts.inc`,
   `run_flat_parts_hw.py`).
-- TODO: wider sums (several planes: per-plane sums), and a mean finished on
-  the NPU when a consumer other than the host reads it (the loss scalar is
-  read by the host now).
+- TODO: a mean finished on the NPU when a consumer other than the host
+  reads it (the loss scalar is read by the host now).
 
 - Signed zeros: scale-only operations (`x * c`, `x / c`, `-x`, the
   subtrahend's negation) use the shift -0, the exact additive identity.

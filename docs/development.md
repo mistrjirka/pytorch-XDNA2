@@ -3172,6 +3172,27 @@ older non-arena copy is redundant and freed. `tests/test_instruction_cache.py`
 compiles a small CPU-only check of concurrent ownership, eviction order, stable
 handles and partial uploads. It needs no XRT runtime or NPU.
 
+### dW operands read in place
+
+The dW has no prologue, so it reads only rows that hold 0 at the grid's
+padding positions and margins (`XdnaConvRows::zero_padding`,
+`conv_direct_input`):
+
+- Activation copy stages (`dw_input` in the planner): a sum stage with the
+  scalar operation `act` writes act(BN(z)) for a 1-strip native dW's X.
+  In-place activations (`relu_`) get one too.
+- BatchNorm-backward sum outputs (both sources through an enabled prologue).
+- Act-backward epilogue rows: `epilogue_half` stores g masked to the valid
+  pixels, so no-BatchNorm nets' dY needs no pack
+  (`run_epilogue_semantics.py`).
+- Rows wider than 128 channels are 128-channel blocks `block_stride` apart.
+  The dW stream key carries the block stride (`_xb` / `_db`): chunk c sits in
+  block 64 c / 128.
+
+The masked store costs no program memory. A NaN-aware ReLU mask (torch's
+threshold_backward) does: 720 B as a bit test, 176 B as a bf16 compare whose
+NaN semantics are unverified (TODO in `epilogue_half`).
+
 ## Architecture and reference
 
 - [Runtime behavior](usage.md#runtime-behavior): import effects and user-visible controls.

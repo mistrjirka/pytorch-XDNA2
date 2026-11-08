@@ -2433,7 +2433,6 @@ struct Exec : ExecBase {
     const int p = S[k].src;
     if (p < 0 || size_t(p) >= k || std::string(S[size_t(p)].handler->kind) != "add")
       return skip("a mean without its sum");
-    if (Grid::bw(cout[size_t(p)]) != 64) return skip("a mean of a sum wider than 64 channels");
     stats[size_t(p)] = true;
     return true;
   }
@@ -2446,6 +2445,7 @@ struct Exec : ExecBase {
     // An fp32 sum (S[source].total) is the total itself: torch sums bf16 in
     // fp32 too, in another order (fp32 rounding only).
     mean_value[source] = S[source].total ? float(total) : float(total / (st.count * double(cout_r[k])));
+    g_mean_stages.fetch_add(1, std::memory_order_relaxed);
   }
   void results_mean(size_t k) {
     std::vector<at::Tensor> res;
@@ -4063,14 +4063,11 @@ struct Exec : ExecBase {
     ensure_host_current(seg->source);
     return *seg;  // a copy: value owns the segment
   }
-  // TODO: the NPU epilogue's activation mask (conv3x3w_kernel.cc
-  // epilogue_half: g = dz * (z > 0 ? 1 : slope)) sends a NaN z to the slope
-  // branch. That is leaky_relu_backward's rule, but torch's ReLU backward
-  // (threshold_backward) passes a NaN, so a NaN pre-activation loses its
-  // gradient in a chain (region_kernels.cpp does it right). Cost: a NaN-aware
-  // mask there and in the unary kernels (AIE2P NaN compare semantics
-  // unverified), one full design rebuild. Revisit: a run that must step
-  // through NaN activations (tests/run_regions_contract.py reports the gap).
+  // TODO: the NPU epilogue's activation mask sends a NaN z to the slope
+  // branch (leaky_relu_backward's rule), while torch's ReLU backward
+  // (threshold_backward) passes it: a NaN pre-activation loses its gradient
+  // in a chain (region_kernels.cpp does it right). Cost and revisit trigger:
+  // conv3x3w_kernel.cc epilogue_half.
   bool prepare_epi_mask(size_t k) {
     // LeakyReLU's backward reads the activation's input, ReLU's its result
     // (threshold_backward): its record ends with the ReLU, and result > 0
@@ -5188,11 +5185,11 @@ struct Exec : ExecBase {
       if (std::holds_alternative<backward_results::NoNode>(publication)) continue;
       auto& n = node(k);
       // The BatchNorm backward's sum reads both sources through an enabled
-      // prologue, which zeroes the padding rows (and Grid::out the margins):
-      // a dW may read its rows in place as dY (conv_direct_input).
-      // TODO(step 7): dX epilogue rows hold junk at padding; storing the
-      // masked g (epilogue_half's gv) would zero them with the next kernel change.
-      const bool zero_padding = std::string(stage_handlers[k]->kind) == "bnb";
+      // prologue, which zeroes the padding rows, and the act-backward
+      // epilogue stores g masked to the valid pixels (epilogue_half); Grid::out
+      // clears the margins: a dW may read these rows in place as dY
+      // (conv_direct_input).
+      const bool zero_padding = stage_handlers[k]->epilogue || std::string(stage_handlers[k]->kind) == "bnb";
       auto r = g.rows_tensor(out[k], cw_r[k], 0, zero_padding);
       if (std::holds_alternative<backward_results::DxRows>(publication)) {
         // The dX now (its slices' readers may run before the node, which then
