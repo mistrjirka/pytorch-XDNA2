@@ -2845,17 +2845,22 @@ struct Exec : ExecBase {
       }
       src[k][0] = std::move(*x);
       const auto& t = add_operand(k);
+      // The stream reads block b of each source (bind_sum_inputs): wider
+      // than one block, every block reads the same 128-channel ones rows.
+      const int64_t blocks = Grid::blocks(t.size(1));
+      auto shape = t.sizes().vec();
+      if (blocks > 1) shape[1] = Grid::bw(t.size(1));
       static std::mutex mutex;
       static auto* ones = new std::map<std::vector<int64_t>, at::Tensor>();  // process lifetime, per shape
       at::Tensor one;
       {
         std::lock_guard<std::mutex> guard(mutex);
-        auto& cached = (*ones)[t.sizes().vec()];
+        auto& cached = (*ones)[shape];
         if (!cached.defined()) {
           // An XDNA allocation (host.rows packs those), filled through its
           // host view: no op is recorded inside the executor.
           std::vector<c10::SymInt> sizes;
-          for (const int64_t d : t.sizes()) sizes.emplace_back(d);
+          for (const int64_t d : shape) sizes.emplace_back(d);
           cached = empty_memory_format(sizes, at::ScalarType::BFloat16, at::Layout::Strided, c10::Device(kXdnaType, 0),
                                        false, at::MemoryFormat::Contiguous);
           cpu_alias(cached).fill_(1.0);
@@ -2863,7 +2868,7 @@ struct Exec : ExecBase {
         one = cached;
       }
       Src s;
-      s.at = {host.rows(one, g)};
+      s.at.assign(size_t(blocks), host.rows(one, g));
       s.rs = Grid::pad(one.size(1));
       src[k][1] = std::move(s);
       // A square multiplies x by itself: its prologue on source 0 is an

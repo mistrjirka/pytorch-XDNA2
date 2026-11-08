@@ -83,9 +83,10 @@ RTP_LEN = 4
 S2_COLS = [(0, 1), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)]
 
 
-def stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs=0, d_rs=0, s2=0, g_state=0):
+def stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs=0, d_rs=0, s2=0, g_state=0, x_bs=0, d_bs=0):
     return (f"g{groups}_w{wp}_c{chunks}_d{cochunks}_p{ci_pass}_q{co_pass}"
-            + (f"_xr{x_rs}" if x_rs else "") + (f"_dr{d_rs}" if d_rs else "") + ("_s" if s2 else "")
+            + (f"_xr{x_rs}" if x_rs else "") + (f"_xb{x_bs}" if x_bs else "")
+            + (f"_dr{d_rs}" if d_rs else "") + (f"_db{d_bs}" if d_bs else "") + ("_s" if s2 else "")
             + ("_g" if g_state else ""))
 
 

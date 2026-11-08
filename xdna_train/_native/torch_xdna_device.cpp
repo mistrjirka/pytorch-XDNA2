@@ -3127,20 +3127,32 @@ struct XdnaConv3x3wDwRuntime {
     // data path (plan A1).
     // The dW reads its groups' rows and a window tail from the first margin
     // row (operand_bo): all inside the buffer.
-    auto on_grid = [&](const XdnaConvRows& r) {
-      const auto row0 = size_t(r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr)) * 2;
-      const auto bytes = size_t((p.groups * kGroupOutRows + kConv3x3wWinRows) * r.row_stride * 2);
-      return r.strips == p.strips && r.wp == p.wp && row0 + bytes <= r.npu->bytes;
+    // Rows of more channels than one row hold are 128-channel blocks: the
+    // stream steps block_stride elements per block (conv_direct_input).
+    auto block_stride = [](const XdnaConvRows& r, int64_t channels) {
+      return channels > r.row_stride ? r.block_stride : int64_t(0);
     };
-    if (auto r = p.stride2 ? nullptr : conv_direct_input(input); r && on_grid(*r)) {
+    auto on_grid = [&](const XdnaConvRows& r, int64_t channels) {
+      const auto row0 = size_t(r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr)) * 2;
+      const int64_t rows = (p.groups * kGroupOutRows + kConv3x3wWinRows) * r.row_stride;
+      const int64_t bs = block_stride(r, channels);
+      if (bs && bs < rows) return false;  // blocks must not overlap the read window
+      const int64_t last = bs ? ((channels + 63) / 64 - 1) * 64 / r.row_stride * bs : 0;
+      return r.strips == p.strips && r.wp == p.wp && row0 + size_t(last + rows) * 2 <= r.npu->bytes;
+    };
+    if (auto r = p.stride2 ? nullptr : conv_direct_input(input); r && on_grid(*r, input.size(1))) {
       p.x_rs = r->row_stride;
+      p.x_bs = block_stride(*r, input.size(1));
     }
-    if (auto r = conv_direct_input(grad_output); r && on_grid(*r)) p.d_rs = r->row_stride;
+    if (auto r = conv_direct_input(grad_output); r && on_grid(*r, grad_output.size(1))) {
+      p.d_rs = r->row_stride;
+      p.d_bs = block_stride(*r, grad_output.size(1));
+    }
   }
 
   static void describe_passes(Conv3x3wDwPlan& p) {
     const auto recipe = dw_stream::recipe(p);
-    p.passes = dw_stream::describe(recipe, {dw_stream::input_rows(p.x_rs), dw_stream::input_rows(p.d_rs)});
+    p.passes = dw_stream::describe(recipe, {dw_stream::input_rows(p.x_rs, p.x_bs), dw_stream::input_rows(p.d_rs, p.d_bs)});
   }
 
   std::optional<Conv3x3wDwPlan> plan(
@@ -3234,13 +3246,15 @@ struct XdnaConv3x3wDwRuntime {
   // The device buffer of an operand: packed, or rows from padded row 0
   // (flushed: the host wrote them).
   ShimBo* operand_bo(const Conv3x3wDwPlan& p, const std::shared_ptr<Conv3x3wPacked>& buf,
-                     const std::shared_ptr<XdnaConvRows>& rows) {
+                     const std::shared_ptr<XdnaConvRows>& rows, int64_t chunks, int64_t block_stride) {
     if (!rows) return buf->bo;
     flush_for_npu_read(*rows->npu, "conv3x3w_dw rows");
     const auto rs = rows->row_stride;
     const size_t row0 = static_cast<size_t>(
         rows->base - rows->margin * rs - static_cast<const uint16_t*>(rows->npu->ptr)) * 2;
-    return rows->npu->sub(row0, static_cast<size_t>((p.groups * kGroupOutRows + kConv3x3wWinRows) * rs * 2));
+    // Blocks: the last chunk's block start plus one block's read extent.
+    const int64_t last = block_stride ? (chunks - 1) * 64 / rs * block_stride : 0;
+    return rows->npu->sub(row0, static_cast<size_t>((last + (p.groups * kGroupOutRows + kConv3x3wWinRows) * rs) * 2));
   }
 
   // gw [cout][cin][3][3] bf16 (host memory) = dW of the conv, from the packed
@@ -3299,8 +3313,8 @@ struct XdnaConv3x3wDwRuntime {
   // The selected image loads their words (selected_chain_program).
   void pass_entries(chain_exec::StreamList& stream, std::vector<chain_exec::Targets>& targets,
                     ShimBo* c_out, uint64_t off, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
-    ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
-    ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
+    ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows, p.chunks, p.x_bs);
+    ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows, p.cochunks, p.d_bs);
     for (size_t i = 0; i < p.passes.size(); ++i) {
       const auto& key = p.passes[i].first;
       const auto name = program_stream::catalogue().submission_key("conv3x3w_dw", key);
@@ -3313,8 +3327,8 @@ struct XdnaConv3x3wDwRuntime {
   void state_pass_entries(chain_exec::StreamList& stream,
                           std::vector<chain_exec::Targets>& targets, ShimBo* s, const Conv3x3wDwPlan& p,
                           const Conv3x3wDwJob& job) {
-    ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows);
-    ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows);
+    ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows, p.chunks, p.x_bs);
+    ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows, p.cochunks, p.d_bs);
     for (const auto& pass : p.passes) {
       const auto state = dw_stream::state_pass(pass);
       const auto name = program_stream::catalogue().submission_key("conv3x3w_dw", state.key);
@@ -4647,13 +4661,16 @@ std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x) {
   // chain outputs hold junk at the grid's padding positions (chain readers
   // zero them in their prologue, tensor_read_zeroes_padding), and the dW has
   // no prologue: reading them gave wrong weight gradients (run_lazy_kernels
-  // auto c3.weight, 2026-11-07).  Zero-padded chain rows hold one block of
-  // channels: the dW addresses chunk c at channel 64 c of a row.
-  // TODO(step 7): conv outputs that a dW reads as dY still hold junk padding
-  // (unet: 8 of 22 packs): a zeroing copy or epilogue for them.
+  // auto c3.weight, 2026-11-07).  Zero-padded chain rows wider than one row
+  // are 128-channel blocks block_stride apart: the dW addresses chunk c at
+  // block 64 c / 128, channel 64 c % 128 (dw_stream::DirectRows).
+  // TODO(step 7): dX epilogue rows a dW reads as dY still hold junk padding
+  // (no-BatchNorm nets): store the masked g in epilogue_half (kernel change).
   if (!op || op->seg || !op->rows->npu) return nullptr;
   const auto& r = *op->rows;
-  if (r.block_stride != 128 && !(r.zero_padding && x.size(1) <= r.row_stride)) return nullptr;
+  const bool blocks = r.zero_padding && x.size(1) > r.row_stride && r.row_stride == 128 && r.block_stride % 2 == 0 &&
+      r.block_stride >= r.row_stride;
+  if (r.block_stride != 128 && !(r.zero_padding && (x.size(1) <= r.row_stride || blocks))) return nullptr;
   // Whole 64-channel chunks only: a chunk's bfp16 blocks would mix in the
   // channels after a partial one.  The DMA needs 4-byte aligned rows, and the
   // dW pattern a group stride of 2048 rows below 2^20 words.

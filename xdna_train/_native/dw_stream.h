@@ -22,10 +22,14 @@ struct Recipe {
   }
 };
 struct PackedRows {};
+// Rows the dW reads in place: chunk c at channel 64 c of a row of `stride`
+// channels; block_stride > 0: 128-channel blocks that many elements apart
+// (a stage output wider than one block).
 struct DirectRows {
-  int64_t stride;
-  explicit DirectRows(int64_t stride) : stride(stride) {
-    if (stride <= 0) throw std::invalid_argument("direct dW rows need a positive stride");
+  int64_t stride, block_stride;
+  explicit DirectRows(int64_t stride, int64_t block_stride = 0) : stride(stride), block_stride(block_stride) {
+    if (stride <= 0 || block_stride < 0 || (block_stride && stride != 2 * kKStep))
+      throw std::invalid_argument("direct dW rows need a positive stride (128 with blocks)");
   }
 };
 using Input = std::variant<PackedRows, DirectRows>;
@@ -40,7 +44,7 @@ struct Plan {
   int64_t batch = 0, cin = 0, cout = 0, h = 0, w = 0;
   int64_t strips = 1, strip_out = 0, grid_w = 0;
   int64_t groups = 0, wp = 0, chunks = 0, cochunks = 0;
-  int64_t x_rs = 0, d_rs = 0;
+  int64_t x_rs = 0, d_rs = 0, x_bs = 0, d_bs = 0;
   bool stride2 = false;
   int64_t real_cin = 0;
   // Geometry precedes physical row binding. Empty passes are not absent work.
@@ -96,9 +100,13 @@ inline int64_t row_stride(const Input& input) {
   const auto* direct = std::get_if<DirectRows>(&input);
   return direct ? direct->stride : 0;
 }
-inline Input input_rows(int64_t stride) {
+inline int64_t block_stride(const Input& input) {
+  const auto* direct = std::get_if<DirectRows>(&input);
+  return direct ? direct->block_stride : 0;
+}
+inline Input input_rows(int64_t stride, int64_t block_stride = 0) {
   if (!stride) return PackedRows{};
-  return DirectRows{stride};
+  return DirectRows{stride, block_stride};
 }
 inline std::string base_key(const Recipe& recipe) {
   return "g" + std::to_string(recipe.groups) + "_w" + std::to_string(recipe.wp) +
@@ -107,8 +115,10 @@ inline std::string base_key(const Recipe& recipe) {
 inline std::vector<Pass> describe(const Recipe& recipe, const Inputs& inputs) {
   const auto base = base_key(recipe);
   const int64_t x = row_stride(inputs.input), d = row_stride(inputs.gradient);
-  const std::string direct_key = (x ? "_xr" + std::to_string(x) : "") + (d ? "_dr" + std::to_string(d) : "");
-  const std::string direct_args = (x ? " --x-rs " + std::to_string(x) : "") + (d ? " --d-rs " + std::to_string(d) : "");
+  const int64_t xb = block_stride(inputs.input), db = block_stride(inputs.gradient);
+  auto part = [](const char* tag, int64_t v) { return v ? std::string(tag) + std::to_string(v) : std::string(); };
+  const std::string direct_key = part("_xr", x) + part("_xb", xb) + part("_dr", d) + part("_db", db);
+  const std::string direct_args = part(" --x-rs ", x) + part(" --x-bs ", xb) + part(" --d-rs ", d) + part(" --d-bs ", db);
   const int64_t ci_passes = recipe.stride2 ? recipe.chunks / 4 : recipe.chunks / 2 + recipe.chunks % 2;
   const int64_t co_passes = recipe.cochunks / 2 + recipe.cochunks % 2;
   std::vector<Pass> passes;

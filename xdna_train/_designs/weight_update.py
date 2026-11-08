@@ -128,8 +128,16 @@ def emit_image():
     return array, kernels
 
 
+def chunk_offset(chunk, rs, bs):
+    """Element offset of a 64-channel chunk in direct rows: chunks fill a row of
+    rs channels; with bs > 0 the rows are 128-channel blocks bs elements apart
+    (a stage output wider than one block)."""
+    at = chunk * K_STEP
+    return (at // rs) * bs + at % rs if bs else at
+
+
 def dw_sequence(array, dma, x, d, cc, *, groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs, d_rs, s2, g_state,
-                x_elems, d_elems, c_elems, core_layout=None, memory_layout=None):
+                x_elems, d_elems, c_elems, x_bs=0, d_bs=0, core_layout=None, memory_layout=None):
     from aie.dialects.aie import DMAChannelDir as D
 
     steps = groups * SPG
@@ -154,7 +162,7 @@ def dw_sequence(array, dma, x, d, cc, *, groups, wp, chunks, cochunks, ci_pass, 
             chunk, dy = 2 * ci_pass + column // 3, column % 3
             chunk = chunk if chunk < chunks else 0
         rs = x_rs or K_STEP
-        base = ((g * GROUP_OUT_ROWS + dy * wp) * x_rs + chunk * K_STEP if x_rs else
+        base = ((g * GROUP_OUT_ROWS + dy * wp) * x_rs + chunk_offset(chunk, x_rs, x_bs) if x_rs else
                 (g * chunks + chunk) * GROUP_ROWS * K_STEP + dy * wp * K_STEP)
         return frame(x, SPG * WIN * K_STEP, base, dims=((SPG, STEP * rs), (WIN, rs), (K_STEP, 1)))
 
@@ -163,8 +171,9 @@ def dw_sequence(array, dma, x, d, cc, *, groups, wp, chunks, cochunks, ci_pass, 
         rs = d_rs or K_STEP
         # A missing second chunk is read one row later instead: its rows are
         # discarded, and a zero stride would wrap in the hardware encoding.
-        stride = K_STEP if first + 1 >= cochunks else (K_STEP if d_rs else GROUP_ROWS * K_STEP)
-        base = ((g * GROUP_OUT_ROWS + wp + 1) * d_rs + first * K_STEP if d_rs else
+        stride = K_STEP if first + 1 >= cochunks else (
+            chunk_offset(first + 1, d_rs, d_bs) - chunk_offset(first, d_rs, d_bs) if d_rs else GROUP_ROWS * K_STEP)
+        base = ((g * GROUP_OUT_ROWS + wp + 1) * d_rs + chunk_offset(first, d_rs, d_bs) if d_rs else
                 ((g * cochunks + first) * GROUP_ROWS + wp + 1) * K_STEP)
         return frame(d, 2 * STEP * K_STEP, base, dims=((SPG, STEP * rs), (2, stride), (STEP, rs), (K_STEP, 1)))
 
@@ -375,17 +384,25 @@ class RawProgram:
                             options=self.aiecc_flags)
 
 
-def dw_program(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs=0, d_rs=0, s2=0, g_state=0):
+def dw_program(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs=0, d_rs=0, s2=0, g_state=0, x_bs=0, d_bs=0):
     assert 3 <= wp <= (GROUP_ROWS - GROUP_OUT_ROWS - 2) // 2 and groups >= 1
     assert not g_state or (chunks % (8 if s2 else 2) == 0 and cochunks % 2 == 0)
     tail = GROUP_ROWS - GROUP_OUT_ROWS + STEP  # rows a direct operand keeps after its last group
-    x_elems = (groups * GROUP_OUT_ROWS + tail) * x_rs if x_rs else groups * chunks * GROUP_ROWS * K_STEP
-    d_elems = (groups * GROUP_OUT_ROWS + tail) * d_rs if d_rs else groups * cochunks * GROUP_ROWS * K_STEP
+    assert (not x_bs or (x_rs and x_bs >= (groups * GROUP_OUT_ROWS + tail) * x_rs)) and \
+        (not d_bs or (d_rs and d_bs >= (groups * GROUP_OUT_ROWS + tail) * d_rs))
+    # Direct rows: the last chunk's block start plus one block's read extent.
+    last_block = lambda n, rs, bs: (n - 1) * K_STEP // rs * bs if bs else 0
+    x_elems = (last_block(chunks, x_rs, x_bs) + (groups * GROUP_OUT_ROWS + tail) * x_rs if x_rs else
+               groups * chunks * GROUP_ROWS * K_STEP)
+    d_elems = (last_block(cochunks, d_rs, d_bs) + (groups * GROUP_OUT_ROWS + tail) * d_rs if d_rs else
+               groups * cochunks * GROUP_ROWS * K_STEP)
     nch = chunks // 4 if s2 else chunks
     c_elems = dw_layout.state_chunks(64 * nch, 64 * cochunks) * STATE_CHUNK if g_state else DW_COLS * 4 * ACC
     options = dict(groups=groups, wp=wp, chunks=chunks, cochunks=cochunks, ci_pass=ci_pass, co_pass=co_pass,
-                   x_rs=x_rs, d_rs=d_rs, s2=s2, g_state=g_state, x_elems=x_elems, d_elems=d_elems, c_elems=c_elems)
-    key = "dw_" + dw_layout.stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs, d_rs, s2, g_state)
+                   x_rs=x_rs, d_rs=d_rs, s2=s2, g_state=g_state, x_elems=x_elems, d_elems=d_elems, c_elems=c_elems,
+                   x_bs=x_bs, d_bs=d_bs)
+    key = "dw_" + dw_layout.stream_key(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs, d_rs, s2, g_state,
+                                       x_bs, d_bs)
     types = (array_type(x_elems, bfloat16), array_type(d_elems, bfloat16), array_type(c_elems, np.float32))
     return key, RawProgram(lambda array, dma, x, d, c: dw_sequence(array, dma, x, d, c, **options), types)
 
@@ -435,7 +452,7 @@ def main():
     dw = kinds.add_parser("dw")
     for name in ("groups", "wp", "chunks", "cochunks", "ci-pass", "co-pass"):
         dw.add_argument(f"--{name}", type=int, required=True)
-    for name in ("x-rs", "d-rs", "s2", "g-state"):
+    for name in ("x-rs", "d-rs", "s2", "g-state", "x-bs", "d-bs"):
         dw.add_argument(f"--{name}", type=int, default=0)
     ad = kinds.add_parser("adam")
     for name in ("chunks", "cin", "cout", "f-obs", "d-obs"):

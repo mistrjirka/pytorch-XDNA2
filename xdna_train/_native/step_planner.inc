@@ -1063,8 +1063,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   //    copy stage over both parts (merge + materialize) is the same mechanism
   //    on a composite source.
   auto dw_input = [&](int i) {
+    // An in-place activation (resnet's relu_) writes its argument 0.
     const auto& o = g[size_t(i)].out;
-    if (o.empty() || !o[0] || o[0]->sizes.size() != 4 || o[0]->sizes[1] % 64 || o[0]->sizes[1] > 128) return false;
+    const Tensor* out = !o.empty() && o[0] ? &*o[0]
+        : catalogue().in_place.count(g[size_t(i)].op) ? T(g[size_t(i)], 0) : nullptr;
+    if (!out || out->sizes.size() != 4 || out->sizes[1] % 64) return false;
     for (int j = i + 1; j < nn; ++j) {
       const auto& n = g[size_t(j)];
       const Lowering* low = catalogue().find(n.op);
@@ -1079,7 +1082,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         x = source;
         pr = producer_of(r, x);
       }
-      if (pr != i || x->sid != o[0]->sid) continue;
+      if (pr != i || x->sid != out->sid) continue;
       const auto native = native_dw_geometry(n);
       if (native && native->work.recipe.strips == 1 && !native->work.recipe.stride2) return true;
     }

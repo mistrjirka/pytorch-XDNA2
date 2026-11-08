@@ -336,9 +336,9 @@ with xdna_train.lazy_graph_capture() as nodes:
     w256step()
 subs = _C.plan_step_graph(nodes)["submissions"]
 kinds = [[s.split("#")[0] for s in sub["stages"]] for sub in subs]
-# 256 channels: the dW cannot read two-block rows in place, so no copy stages.
+# 256 channels: copy stages of two 128-channel blocks (the dW reads blocks).
 check("256 channels: one forward, one backward submission",
-      kinds == [["conv", "conv", "bn", "act", "conv", "bn", "add", "act"], ["epi", "bnb", "epi", "bnb", "sum"], ["dw"] * 3 + ["opt"]], str(kinds))
+      kinds == [["conv"] + block[:-1] + ["act"], ["epi", "bnb", "epi", "bnb", "sum"], ["dw"] * 3 + ["opt"]], str(kinds))
 
 # Without BatchNorm a forward submission needs no stats / coef fragment: it
 # runs on the base program, the per-op convs' own (no program switch).
