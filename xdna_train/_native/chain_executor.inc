@@ -479,10 +479,13 @@ struct Grid {
   // A stage's output buffer (c-channel rows) as the rows of a new tensor.
   // rs: rows of rs channels from padded grid row 0 at offset 0 instead (a
   // pool's: max, then index).
+  // sync false: a second tensor over a buffer the caller just synced.
   at::Tensor rows_tensor(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c, int64_t rs = 0,
-                        bool zero_padding = false) const {
-    TORCH_CHECK(shim_bo_sync_from_device(o->bo) == 0, "failed to sync conv chain output: ", shim_last_error());
-    o->host_dirty = false;
+                        bool zero_padding = false, bool sync = true) const {
+    if (sync) {
+      TORCH_CHECK(shim_bo_sync_from_device(o->bo) == 0, "failed to sync conv chain output: ", shim_last_error());
+      o->host_dirty = false;
+    }
     const auto layout = row_storage(c, o->bytes, rs);
     auto rows = std::make_shared<XdnaConvRows>();
     rows->base = static_cast<const uint16_t*>(o->ptr) + layout.base;
@@ -1375,6 +1378,9 @@ struct Exec : ExecBase {
   std::vector<ChainProgram*> stage_prerequisite = per_stage<ChainProgram*>(nullptr);
   std::vector<int> pidx = per_stage<int>(-1);
   std::vector<std::shared_ptr<Conv3x3wPacked>> phased = per_stage<std::shared_ptr<Conv3x3wPacked>>();
+  // A phase run's input, kept while it runs: the node may release its
+  // arguments before results() attaches the rows to it (S[k].phase_rows).
+  std::vector<at::Tensor> phase_input = per_stage<at::Tensor>();
 
   Exec(ForwardChain chain, const std::vector<std::shared_ptr<DeferredNode>>& o,
        std::shared_ptr<const step_graph::Dataflow> provenance)
@@ -1410,7 +1416,9 @@ struct Exec : ExecBase {
         const int64_t rows = gup.conv_groups(cout[k]) * R::kGroupOutRows, cb = Grid::bw(cout[k]);
         auxiliary[k] = TransposedRows{row_bytes(rows, cb), row_bytes(rows * Grid::blocks(cout[k]), cb)};
       } else if ((s2[k] || (pool[k] && mx[k] && psh[k].s == 2)) &&
-                 (g.B * g.H * g.W * Grid::bw(cin[k])) % 256 == 0) {
+                 (g.B * g.H * g.W * Grid::bw(cin[k])) % 256 == 0 && !(s2[k] && S[k].phase_rows)) {
+        // The split (DMA only) leaves the half grid's pads unwritten: a dW
+        // reading the input's phases (S[k].phase_rows) needs the phase run.
         auxiliary[k] = describe_split_rows(k);
       } else if (s2[k]) {
         const auto& x = *tensor_arg(node(k), 0);
@@ -3119,6 +3127,12 @@ struct Exec : ExecBase {
       auto o = outside_source(x, gin, cin[k], host, keep, plan.read_rows);
       if (!o || o->at.size() != size_t(Grid::blocks(cin[k]))) return skip("a stride-2 input the phase run cannot read");
       const size_t written = plan.written, bytes = plan.bytes;
+      // The last step's rows (a pending dW holds its own reference): released
+      // before the acquire, so a replayed flush gets the same buffer back.
+      if (S[k].phase_rows) {
+        attach_phase_rows(x, nullptr);
+        phase_input[k] = x;
+      }
       auto po = acquire_npu_out(bytes);
       if (bytes > written) {
         std::memset(static_cast<uint8_t*>(po->ptr) + written, 0, bytes - written);
@@ -3332,6 +3346,20 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       if (!out[k]) continue;
       (this->*S[k].handler->result)(k);
+    }
+    // The phase run's rows of a stride-2 input whose dW reads them
+    // (S[k].phase_rows), attached to the input once the runs completed.  Every
+    // position is written (pads 0) and the producer's prologue applied, so the
+    // dW reads them as X in place (Conv3x3wDwRuntime::direct_x, dw_by_3x3).
+    for (size_t k = 0; k < n_st; ++k) {
+      const auto* plan = std::get_if<PhaseRows>(&auxiliary[k]);
+      if (!S[k].phase_rows || !plan || plan->producer != k || !phased[k] || !phase_input[k].defined()) continue;
+      const int64_t c = cin[k];
+      auto pr = std::make_shared<XdnaPhaseRows>();
+      pr->phases = g.rows_tensor(phased[k], 4 * c, 4 * c, true);
+      pr->phase00 = g.rows_tensor(phased[k], c, 4 * c, true, false);
+      attach_phase_rows(phase_input[k], std::move(pr));
+      g_phase_rows_attached.fetch_add(1, std::memory_order_relaxed);
     }
     g_chain_runs.fetch_add(1, std::memory_order_relaxed);
     g_chain_stages.fetch_add(n_st, std::memory_order_relaxed);
@@ -3831,7 +3859,7 @@ struct Exec : ExecBase {
     TORCH_CHECK(read.reader >= 0 && size_t(read.reader) < order.size() && read.operand >= 0,
                 "backward operand has an invalid graph read");
     const auto* tensor = tensor_arg(*order[size_t(read.reader)], size_t(read.operand));
-    TORCH_CHECK(tensor, "backward operand has no tensor");
+    TORCH_CHECK(tensor, "backward operand has no tensor: argument ", read.operand, " of ", order[size_t(read.reader)]->op.schema().operator_name());
     return *tensor;
   }
   // A stage's output block b.
@@ -5297,6 +5325,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.src2 = local_index(sub, st.src2);
     cs.im2col = st.im2col;
     cs.tconv = st.tconv;
+    cs.phase_rows = st.phase_rows;
     cs.combine = st.combine;
     cs.total = st.total;
     cs.subtract = st.subtract;

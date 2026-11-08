@@ -11,6 +11,10 @@
 
 namespace dw_stream {
 inline constexpr int64_t kMaxChunks = 32, kMaxGroups = 1024, kKStep = 64, kGroupOutRows = 2048;
+// Direct rows wider than this many bf16 channels (exclusive) are packed: the
+// dW pattern steps one group (kGroupOutRows rows) per task, and that stride
+// must stay below 2^20 32-bit words.
+inline constexpr int64_t kMaxDirectRowStride = 1024;
 struct Recipe {
   int64_t groups, wp, chunks, cochunks;
   bool stride2;

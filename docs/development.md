@@ -1703,6 +1703,21 @@ The report exposes `timeline`. This is event-order authority, not completion of
 all dW job/optimizer scheduling, source/state mutation hazards or active program
 selection. Those execution details still need their planned dependency handoff.
 
+A submission starts before the earliest node whose result it replaces, and
+every value it reads must be written before that start (`ready_at` in
+`place`). Without that check, a stride-2 block written `c2(...) + ds(h)`
+(autograd records the shortcut's conv backward first) placed its input act
+backward before the submission making its dY. The submission then read that
+dY through a nested flush, which ran the dY's stages per op, and the later
+submission found its nodes finished ("backward operand has no tensor").
+Such a stage now runs on the host (TODO in `place`); `run_phase_rows_dw.py`
+covers both block orders.
+
+Known dead work: when a step's gradients are dropped unread
+(`zero_grad(set_to_none=True)` before any read), that step's planned backward
+submissions and their dW-only conv backwards still run. Training reads every
+step's gradients, so only tests that skip reads see it.
+
 ### Declared deferred producers and job origins
 
 The pure plan retains catalogue-declared deferred producers before jobs exist.
@@ -3188,6 +3203,16 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
 - Rows wider than 128 channels are 128-channel blocks `block_stride` apart.
   The dW stream key carries the block stride (`_xb` / `_db`): chunk c sits in
   block 64 c / 128.
+- Stride-2 X: when a planned dW reads a stride-2 conv's input
+  (`dw_phase_input`, `Stage::phase_rows`), the forward makes the input's
+  phases with the phase run instead of the split. The split is DMA only and
+  leaves the half grid's pads unwritten. The phase run writes every position
+  and applies the producer's prologue. The rows (phase 2a + b at channel
+  (2a + b) C) are attached to the input (`XdnaPhaseRows`). The 3x3 stride-2
+  dW reads all of them, the 1x1 stride-2 dW (`Phase00`) reads phase (0, 0).
+  Only rows narrower than `dw_stream::kMaxDirectRowStride` channels, so
+  C <= 192 (TODO: C >= 256 as 128-channel blocks). Test:
+  `run_phase_rows_dw.py`.
 
 The masked store costs no program memory. A NaN-aware ReLU mask (torch's
 threshold_backward) does: 720 B as a bit test, 176 B as a bf16 compare whose

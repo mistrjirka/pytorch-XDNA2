@@ -180,6 +180,10 @@ struct Stage {
   bool extras_only = false;       // FromOutside: no gradient of its own, only the extras
   bool im2col = false;               // Conv: a KxK conv of an outside input as a 1x1 conv of its im2col
   bool tconv = false;                // Conv: a transposed conv (tconv_node)
+  // Conv, stride 2: its input comes from the phase run (zero-padded rows of
+  // the four phases with the producer's prologue), not the split, because a
+  // planned dW reads those rows as X in place (dw_phase_input).
+  bool phase_rows = false;
   int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
   int consumer = -1;                 // Epi: the BnB stage reading it
   int sub = -1;
@@ -743,12 +747,20 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     };
     // Replacing work must run before the original node releases its inputs.
     const int start = backward_results::before_node(st.node, st.results);
-    auto can_join = [&](int k) {
-      const auto& sub = p.subs[size_t(k)];
-      if (sub.start > start) return false;
-      for (int l : must_local)
-        if (l < 0 || p.stages[size_t(l)].sub != k) return false;
-      const Stage e = local_to(k);
+    // Every outside read is written before a submission starting at `at`
+    // (by an earlier node or an earlier submission). A stage replacing an
+    // early node's result starts there: an act backward of a stride-2 block
+    // whose 1x1 shortcut's conv backward is recorded before the main path's
+    // (Down: c2(...) + ds(h): autograd runs the later-created branch first)
+    // starts before the submission making its dY. Placed anyway, it read
+    // that dY through a nested flush that ran the dY's stages per op, and
+    // their own submission then found its nodes finished.
+    // TODO(B4): run such a stage on the NPU too: retain the replaced node's
+    // operands until the later start (the node then runs its dW first).
+    // Cost: the block input's act and BN backward run on the host each step
+    // for blocks written main + shortcut. Revisit: a zoo or lab model with
+    // that order (resnet18 records the main path first).
+    auto ready_at = [&](const Stage& e, int at, int own) {
       for (const auto& read : outside_reads(e)) {
         const auto* r = dataflow.read(size_t(read.reader), size_t(read.operand));
         if (!r) continue;
@@ -757,11 +769,18 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           continue;
         }
         const int ps = stage_of[size_t(r->writer())];
-        if (ps >= 0 && p.stages[size_t(ps)].sub == k) return false;  // an unlinked read of its own submission
-        if (ps >= 0 ? p.subs[size_t(p.stages[size_t(ps)].sub)].start >= sub.start : r->writer() >= sub.start) {
-          return false;
-        }
+        if (ps >= 0 && p.stages[size_t(ps)].sub == own) return false;  // an unlinked read of its own submission
+        if (ps >= 0 ? p.subs[size_t(p.stages[size_t(ps)].sub)].start >= at : r->writer() >= at) return false;
       }
+      return true;
+    };
+    auto can_join = [&](int k) {
+      const auto& sub = p.subs[size_t(k)];
+      if (sub.start > start) return false;
+      for (int l : must_local)
+        if (l < 0 || p.stages[size_t(l)].sub != k) return false;
+      const Stage e = local_to(k);
+      if (!ready_at(e, sub.start, k)) return false;
       // No other node between the start and this stage writes what it reads.
       std::unordered_set<int64_t> rd;
       for (const auto& read : outside_reads(e))
@@ -789,10 +808,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     } else {
       // A new submission at this node; local links cannot cross into it.
       if (!must_local.empty()) return -1;
-      for (const auto& read : outside_reads(local_to(-1))) {
-        const auto* r = dataflow.read(size_t(read.reader), size_t(read.operand));
-        if (r && r->writer() < 0 && r->view.pending) return -1;
-      }
+      if (!ready_at(local_to(-1), start, -1)) return -1;
       k = int(p.subs.size());
       p.subs.push_back({grid, family, "", 0, start, {}});
       open[key] = k;
@@ -1088,6 +1104,33 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     }
     return false;
   };
+  // Whether a later conv backward reads stride-2 conv i's input as its X with
+  // a dW that the phase run's rows serve in place: a 3x3 stride-2 dW (the four
+  // phases as channels) or a 1x1 stride-2 one (phase (0, 0)).  Then the
+  // forward makes the input's phases with the phase run (zero-padded rows,
+  // the producer's prologue applied) instead of the split, and the dW reads
+  // them: no host phase split and pack of X every step.  Rows of 4 C channels
+  // the dW can read directly only (dw_stream::kMaxDirectRowStride).
+  // TODO: C >= 256 (resnet18 layer4: 2 X packs per step) needs the phase
+  // rows as 128-channel blocks the dW steps between.
+  auto dw_phase_input = [&](int i) {
+    const auto* x = T(g[size_t(i)], 0);
+    if (!x || x->sizes.size() != 4 || x->sizes[1] % 64 || 4 * x->sizes[1] >= dw_stream::kMaxDirectRowStride) return false;
+    const int px = producer_of(i, x);
+    for (int j = i + 1; j < nn; ++j) {
+      const auto& n = g[size_t(j)];
+      const Lowering* low = catalogue().find(n.op);
+      const auto* xj = T(n, 1);
+      if (!low || low->check != "convolution_backward" || !xj || !whole(xj) || xj->sid != x->sid ||
+          producer_of(j, xj) != px)
+        continue;
+      if (const auto native = native_dw_geometry(n); native && native->work.recipe.stride2) return true;
+      if (const auto operands = transformed_dw_operands(n);
+          operands && std::holds_alternative<dw_operand_geometry::Phase00>(operands->primary.transform))
+        return true;
+    }
+    return false;
+  };
   // Conv backward i's dX has no reader that takes it as a gradient term (an
   // activation or BatchNorm backward fuses it, dx_outside; a gradient add
   // sums it): none (an input's gradient), max pool backwards, slices and
@@ -1228,6 +1271,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         // input read (by the phase convs) from outside it.
         st.tconv = tconv_node(n);
         const bool s2 = stride2(n) && !st.im2col && !st.tconv;
+        st.phase_rows = s2 && dw_phase_input(i);
         st.src = s2 || st.tconv ? -1 : from(i, T(n, 0));
         // A channel view runs from host rows of it: only of a value no stage
         // made (a stage's rows would need a sliced read).
@@ -2600,6 +2644,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     d["dx_rows"] = x.dx_rows;
     d["im2col"] = x.im2col;
     d["tconv"] = x.tconv;
+    if (x.phase_rows) d["phase_rows"] = true;  // only when set: other plans' reports stay byte-identical
     if (x.kind == Kind::Epi || x.kind == Kind::BnB || x.kind == Kind::Sum || x.kind == Kind::Dx || x.kind == Kind::Up) {
       py::dict result;
       result["publish"] = backward_results::publication_name(x.results.publication);

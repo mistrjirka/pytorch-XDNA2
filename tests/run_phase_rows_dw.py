@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Hardware: a stride-2 input's phases come from the phase run, read by the dW.
+
+A ResNet downsample block (conv-BN-ReLU, then a 3x3 stride-2 conv and a 1x1
+stride-2 shortcut of that ReLU output), for 64 and 128 input channels (phase
+rows of 256 and 512 channels).
+
+1. Shortcut created first (s = ds(h); c2(...) + s): autograd records the
+   main path's backward first, so the block input's act backward runs as one
+   NPU stage (the stride-2 dX and the shortcut's). The forward makes the ReLU
+   output's phases with the phase run (zero-padded rows, the BatchNorm and
+   ReLU applied) instead of the split, attaches them to the input, and both
+   stride-2 dWs read them in place: the 3x3 all four phases, the 1x1 phase
+   (0, 0). Per step no stride-2 X is a host pack: only the first conv's X
+   (the image) and the two dWs of the loss gradient (c2, ds).
+2. Main path first (c2(...) + ds(h)): the shortcut's conv backward is
+   recorded before the main path's, so that act backward cannot run before
+   the submission making its dY (it ran on stale inputs before the planner
+   checked this). It runs on the host now; training must stay correct.
+
+Gradients match CPU fp32 within the NPU bound in both cases.
+
+Run: PYTHONPATH=<repo> python tests/run_phase_rows_dw.py
+"""
+import os
+import sys
+
+os.environ["XDNA_PROFILE_MAPPED_CPU"] = "1"  # counts the dW operand host packs
+
+import torch
+import torch.nn as nn
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import xdna_train
+from npu_tolerance import within
+
+xdna_train.register_xdna_device()
+failures = []
+
+
+def check(name, ok, detail=""):
+    print(f"{name}: {'OK' if ok else 'FAIL'} {detail}", flush=True)
+    if not ok:
+        failures.append(name)
+
+
+class Down(nn.Module):
+    def __init__(self, c, shortcut_first):
+        super().__init__()
+        self.shortcut_first = shortcut_first
+        self.c0 = nn.Conv2d(c, c, 3, padding=1, bias=False)
+        self.b0 = nn.BatchNorm2d(c)
+        self.c1 = nn.Conv2d(c, 2 * c, 3, stride=2, padding=1, bias=False)
+        self.b1 = nn.BatchNorm2d(2 * c)
+        self.c2 = nn.Conv2d(2 * c, 2 * c, 3, padding=1, bias=False)
+        self.ds = nn.Conv2d(c, 2 * c, 1, stride=2, bias=False)
+
+    def forward(self, x):
+        h = torch.relu(self.b0(self.c0(x)))
+        if self.shortcut_first:
+            s = self.ds(h)
+            return self.c2(torch.relu(self.b1(self.c1(h)))) + s
+        return self.c2(torch.relu(self.b1(self.c1(h)))) + self.ds(h)
+
+
+def grads(c, first, x, t, dev, dtype, steps, count=False):
+    torch.manual_seed(0)
+    m = Down(c, first).to(dev, dtype)
+    xd, td = x.to(dev, dtype), t.to(dev, dtype)
+    for step in range(steps):
+        if count and step == steps - 1:
+            xdna_train.device.reset_mapped_cpu_stats()
+            attached = xdna_train.allocator_stats()["lazy_graph_phase_rows"]
+        m.zero_grad(set_to_none=True)
+        (m(xd).float() * td.float()).sum().backward()
+        # Read every step, as an optimizer does: the counters see one step.
+        # (Unread steps' backward submissions still run: dead work, TODO.)
+        g = {n: p.grad.cpu().float() for n, p in m.named_parameters() if p.grad is not None}
+    if count:
+        packs = xdna_train.device.mapped_cpu_stats().get("npu_conv3x3w.dw.pack", {"calls": 0})["calls"]
+        return g, packs, xdna_train.allocator_stats()["lazy_graph_phase_rows"] - attached
+    return g
+
+
+for c in (64, 128):
+    x = torch.randn(8, c, 16, 16, generator=torch.Generator().manual_seed(1))
+    t = torch.randn(8, 2 * c, 8, 8, generator=torch.Generator().manual_seed(2))
+    for first in (True, False):
+        name = f"C {c} {'shortcut first' if first else 'main first'}"
+        g, packs, attached = grads(c, first, x, t, "xdna", torch.bfloat16, 3, count=True)
+        if first:
+            check(f"{name}: the phase run's rows attached once per step (shared by both stride-2 convs)",
+                  attached == 1, str(attached))
+            check(f"{name}: dW host packs per step: c0's X and the loss gradient of c2 and ds only", packs == 3, str(packs))
+        b = grads(c, first, x, t, "cpu", torch.bfloat16, 1)
+        f = grads(c, first, x, t, "cpu", torch.float32, 1)
+        for n in g:
+            ok, err, bound = within(g[n], b[n], f[n])
+            check(f"{name}: {n} gradient within the NPU bound", ok, f"{err:.4f} <= {bound:.4f}")
+print("ALL OK" if not failures else f"FAILED: {failures}")
+sys.exit(1 if failures else 0)

@@ -727,6 +727,8 @@ std::atomic<uint64_t> g_lazy_created{0}, g_lazy_consumed{0}, g_lazy_materialized
 std::atomic<uint64_t> g_bn_stats_reused{0};
 // Mean / sum stages whose NPU channel sums gave the node its result (tests).
 std::atomic<uint64_t> g_mean_stages{0};
+// Stride-2 inputs whose phase run rows were attached for their dW (XdnaPhaseRows).
+std::atomic<uint64_t> g_phase_rows_attached{0};
 
 // Per-channel sum and sum of squares of a tensor's values, computed by the
 // conv3x3w unpack that wrote it.  Valid while the allocation's write epoch and
@@ -819,6 +821,8 @@ struct XdnaAllocation {
   std::shared_ptr<struct XdnaPoolIndex> pool_index;
   // A stem conv's input rows (struct XdnaStemRows), for its dW.
   std::shared_ptr<struct XdnaStemRows> stem_rows;
+  // A stride-2 conv's input phases (struct XdnaPhaseRows), for its dW.
+  std::shared_ptr<struct XdnaPhaseRows> phase_rows;
   std::vector<c10::weak_intrusive_ptr<c10::StorageImpl>> dependents;
 
   // Lazy graph: recorded nodes that read or write this storage.
@@ -1327,6 +1331,41 @@ std::shared_ptr<XdnaStemRows> stem_rows_of(const at::Tensor& t, int64_t k, int64
   auto sr = allocation->stem_rows;
   if (!sr || sr->epoch != allocation->write_epoch.load() || sr->k != k || sr->s != s || sr->p != p) return nullptr;
   return sr;
+}
+
+// A stride-2 conv's input as the phase run wrote it (half-grid rows of 4 C
+// channels, phase 2a + b at channel (2a + b) C, the producer's prologue
+// applied, every padding position 0), attached to the input it was made
+// from.  Its dW reads them in place: the 3x3 stride-2 dW all of them
+// (`phases`, [B, 4 C, H/2, W/2]), a 1x1 stride-2 dW phase (0, 0) (`phase00`,
+// [B, C, H/2, W/2], the same rows), instead of a host phase split and pack.
+struct XdnaPhaseRows {
+  at::Tensor phases, phase00;
+  // The view they were made from: another view of the storage is other data.
+  std::vector<int64_t> sizes, strides;
+  int64_t offset = 0;
+  uint64_t epoch = 0;
+};
+void attach_phase_rows(const at::Tensor& t, std::shared_ptr<XdnaPhaseRows> pr) {  // null: detach
+  auto* allocation = allocation_from_tensor(t);
+  if (pr) {
+    pr->epoch = allocation->write_epoch.load();
+    pr->sizes = t.sizes().vec();
+    pr->strides = t.strides().vec();
+    pr->offset = t.storage_offset();
+  }
+  std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+  allocation->phase_rows = std::move(pr);
+}
+std::shared_ptr<XdnaPhaseRows> phase_rows_of(const at::Tensor& t) {
+  if (!is_xdna(t)) return nullptr;
+  auto* allocation = allocation_from_tensor(t);
+  std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+  auto pr = allocation->phase_rows;
+  if (!pr || pr->epoch != allocation->write_epoch.load() || pr->offset != t.storage_offset() ||
+      pr->sizes != t.sizes().vec() || pr->strides != t.strides().vec())
+    return nullptr;
+  return pr;
 }
 // stem_shift_operands' tap geometry: kernel row s d + a + p meets input row
 // s (i + d) + a; 3x3 tap ty of shift group gy has d = ty - 1 + shift(gy),
@@ -3116,6 +3155,15 @@ struct XdnaConv3x3wDwRuntime {
     return dw_stream::geometry(request.input, request.gradient, request.weight, request.stride == 2, conv3x3w_strips);
   }
 
+  // The tensor whose rows the dW reads as X in place: the input, or for
+  // stride 2 the phase run's rows attached to it (its four phases as channels,
+  // the layout stride2_phases packs); undefined: X is packed on the host.
+  static at::Tensor direct_x(const Conv3x3wDwPlan& p, const at::Tensor& input) {
+    if (!p.stride2) return input;
+    auto pr = phase_rows_of(input);
+    return pr ? pr->phases : at::Tensor();
+  }
+
   // Actual published rows can run pending materialization. This is execution
   // preparation, never a shape/layout query during whole-step lowering.
   static void prepare_row_inputs(Conv3x3wDwPlan& p, const at::Tensor& input, const at::Tensor& grad_output) {
@@ -3142,9 +3190,11 @@ struct XdnaConv3x3wDwRuntime {
       const int64_t last = bs ? ((channels + 63) / 64 - 1) * 64 / r.row_stride * bs : 0;
       return r.strips == p.strips && r.wp == p.wp && row0 + size_t(last + rows) * 2 <= r.npu->bytes;
     };
-    if (auto r = p.stride2 ? nullptr : conv_direct_input(input); r && on_grid(*r, input.size(1))) {
-      p.x_rs = r->row_stride;
-      p.x_bs = block_stride(*r, input.size(1));
+    if (const auto x = direct_x(p, input); x.defined()) {
+      if (auto r = conv_direct_input(x); r && on_grid(*r, x.size(1))) {
+        p.x_rs = r->row_stride;
+        p.x_bs = block_stride(*r, x.size(1));
+      }
     }
     if (auto r = conv_direct_input(grad_output); r && on_grid(*r, grad_output.size(1))) {
       p.d_rs = r->row_stride;
@@ -3197,7 +3247,10 @@ struct XdnaConv3x3wDwRuntime {
     auto& d_buf = job.d_buf;
     // Rows read directly are immutable snapshots already (host rows are never
     // written after their kernel ran).
-    if (p.x_rs) job.x_rows = conv_direct_input(input);
+    if (p.x_rs) {
+      const auto x = direct_x(p, input);
+      if (x.defined()) job.x_rows = conv_direct_input(x);
+    }
     const bool x_phases = p.stride2;
     if (p.d_rs) job.d_rows = conv_direct_input(grad_output);
     TORCH_CHECK(bool(job.x_rows) == bool(p.x_rs) && bool(job.d_rows) == bool(p.d_rs),
@@ -4677,7 +4730,7 @@ std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x) {
   // channels after a partial one.  The DMA needs 4-byte aligned rows, and the
   // dW pattern a group stride of 2048 rows below 2^20 words.
   const auto row0 = r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr);
-  if (x.size(1) % 64 != 0 || r.row_stride % 2 != 0 || r.row_stride >= 1024 || row0 % 2 != 0) {
+  if (x.size(1) % 64 != 0 || r.row_stride % 2 != 0 || r.row_stride >= dw_stream::kMaxDirectRowStride || row0 % 2 != 0) {
     return nullptr;
   }
   return op->rows;
@@ -7385,7 +7438,13 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
   auto selected = choices->primary;
   at::Tensor x3, dy3;
   if (std::holds_alternative<Center>(selected.transform)) { x3 = input; dy3 = grad_output; }
-  else if (std::holds_alternative<Phase00>(selected.transform)) { x3 = phase00(input); dy3 = grad_output; }
+  else if (std::holds_alternative<Phase00>(selected.transform)) {
+    // The forward's phase run rows of the input (phase (0, 0) first), read in
+    // place, else a host phase split.
+    const auto pr = phase_rows_of(input);
+    x3 = pr && shape(pr->phase00) == selected.input ? pr->phase00 : phase00(input);
+    dy3 = grad_output;
+  }
   else if (std::holds_alternative<Columns>(selected.transform)) {
     // The publisher chooses whether reusable stem rows exist. Describing both
     // shapes does not run that publisher or make an absent tag mean no work.
@@ -8393,6 +8452,7 @@ struct ChainStage {
   int src = -1, src2 = -1;  // stages feeding it (-1: a tensor from outside)
   bool im2col = false;      // Conv: a 1x1 conv of its input's im2col (im2col_operands)
   bool tconv = false;       // Conv: a 4x4 stride-2 transposed conv (step_plan::tconv_node)
+  bool phase_rows = false;  // Conv: stride 2 reading the phase run's rows (step_plan::Stage::phase_rows)
   int64_t combine = 0;      // Add: its sources' operations (step_plan::Stage::combine)
   bool total = false;       // Mean: an fp32 sum's total (step_plan::Stage::total)
   bool subtract = false;    // Add: a - b (step_plan::Stage::subtract)
@@ -10662,6 +10722,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_materialized"] = pybind11::int_(g_lazy_materialized.load());
     out["bn_stats_reused"] = pybind11::int_(g_bn_stats_reused.load());
     out["lazy_graph_mean_stages"] = pybind11::int_(g_mean_stages.load());
+    out["lazy_graph_phase_rows"] = pybind11::int_(g_phase_rows_attached.load());
     // Lazy graph (XDNA_LAZY_GRAPH=1): ops recorded, run, never needed; runs
     // forced by eager ops; results that kept their buffer vs were copied.
     out["lazy_graph_recorded"] = pybind11::int_(g_lg_recorded.load());
