@@ -1069,7 +1069,17 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       const auto& n = g[size_t(j)];
       const Lowering* low = catalogue().find(n.op);
       const auto* x = T(n, 1);
-      if (!low || low->check != "convolution_backward" || !x || x->sid != o[0]->sid || producer_of(j, x) != i) continue;
+      if (!low || low->check != "convolution_backward" || !x || !whole(x)) continue;
+      // Through contiguous clones (style_net's ResBlock input), as from().
+      int r = j, pr = producer_of(r, x);
+      while (pr >= 0 && pr != i) {
+        const auto* source = clone_source(pr, x);
+        if (!source || !whole(source)) break;
+        r = pr;
+        x = source;
+        pr = producer_of(r, x);
+      }
+      if (pr != i || x->sid != o[0]->sid) continue;
       const auto native = native_dw_geometry(n);
       if (native && native->work.recipe.strips == 1 && !native->work.recipe.stride2) return true;
     }
