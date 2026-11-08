@@ -5888,6 +5888,26 @@ at::Tensor abs_xdna(const at::Tensor& self) {
   return out;
 }
 
+// Dropout as a recorded product (torch tags native_dropout random, so the lazy
+// graph ran it eagerly: a flush that split the forward from its backward, and
+// a planner without the backward cannot plan the forward's activation copies
+// for the dW, vgg11). The mask is drawn as the CPU fallback drew it: torch's
+// CPU kernel on a zero tensor of the same shape and dtype takes the same random
+// numbers (bernoulli of empty_like(input), checked on torch 2.14.1). Its
+// output is input * (mask.to(dtype) * scale), the scale rounded to the dtype
+// once (bit-equal to the CPU kernel for p 0.1 .. 0.7): one recorded product
+// with an outside operand. Other cases keep the CPU computation.
+std::tuple<at::Tensor, at::Tensor> native_dropout_xdna(const at::Tensor& input, double p, std::optional<bool> train) {
+  if (!train.value_or(true) || input.numel() == 0 || input.scalar_type() != at::kBFloat16) {
+    auto r = at::native_dropout(input.cpu(), p, train);
+    return {std::get<0>(r).to(input.device()), std::get<1>(r).to(input.device())};
+  }
+  const auto mask = std::get<1>(at::native_dropout(at::zeros(input.sizes(), input.options().device(at::kCPU)), p, train));
+  const double scale = 1. - p == 0 ? 0. : 1. / (1. - p);
+  const auto scaled = mask.to(input.scalar_type()).mul(scale).to(input.device());
+  return {at::mul(input, scaled), mask.to(input.device())};
+}
+
 at::Tensor& sigmoid_out_xdna(
     const at::Tensor& self,
     at::Tensor& out) {
@@ -9842,6 +9862,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("lerp.Scalar_out", XDNA_LAZY_FN("lerp.Scalar_out", lerp_scalar_out_xdna));
   m.impl("sigmoid.out", XDNA_LAZY_FN("sigmoid.out", sigmoid_out_xdna));
   m.impl("abs", TORCH_FN(abs_xdna));
+  m.impl("native_dropout", TORCH_FN(native_dropout_xdna));
   m.impl("sub.out", XDNA_LAZY_FN("sub.out", sub_out_xdna));
   m.impl("mse_loss", XDNA_LAZY_FN("mse_loss", mse_loss_xdna));
   m.impl("smooth_l1_loss", XDNA_LAZY_FN("smooth_l1_loss", smooth_l1_loss_xdna));
