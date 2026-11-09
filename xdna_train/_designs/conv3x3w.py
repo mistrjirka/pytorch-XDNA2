@@ -273,7 +273,8 @@ MERGE_COLS = (1, 2, 3, 4)  # column 0's memtile channels are all in use (B)
 def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, epilogue=0,
                mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0, phase=0,
                merge=0, pool=0, split=0, kernel=0, maxp=0, fold=0, unfold=0, exports=0, tanh=0, sigmoid=0,
-               clamp=0, tanh_backward=0, sigmoid_backward=0, clamp_backward=0, saved=0, combine=0, abs=0, sgn=0):
+               clamp=0, tanh_backward=0, sigmoid_backward=0, clamp_backward=0, saved=0, combine=0, abs=0, sgn=0,
+               divide=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
             + ("_s" + srcs.replace(":", "x").replace(",", "-") if srcs else "")
             + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue == 1 else f"_p{prologue}" if prologue else "")
@@ -285,7 +286,7 @@ def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, e
             + (f"_z{exports}" + "t" * bool(tanh) + "s" * bool(sigmoid) + "c" * bool(clamp) + "T" * bool(tanh_backward)
                + "S" * bool(sigmoid_backward) + "C" * bool(clamp_backward) + "a" * bool(abs) + "g" * bool(sgn)
                if exports else "")
-            + (f"_q{saved}" if saved else "") + (f"_l{combine}" if combine else ""))
+            + (f"_q{saved}" if saved else "") + (f"_l{combine}" if combine else "") + ("_D" if divide else ""))
 
 
 def phase_plan(batch, height, wp):
@@ -511,6 +512,7 @@ def stream_schedule(*,
     combine: int = 0,
     abs: int = 0,  # noqa: A002 - the selector's name (no builtin abs below)
     sgn: int = 0,
+    divide: int = 0,
 ):
     """The stream's stage parameters and shim transfers, without IRON objects.
 
@@ -669,6 +671,10 @@ def stream_schedule(*,
     assert all((combine >> 8 * j & 3) < 3 and (combine >> 8 * j + 2 & 15) <= 8 and combine >> 8 * j + 6 & 3 == 0
                for j in range(4)), "combine: operation 0 / 1 / 2, broadcast count <= 8 per source"
     assert not combine >> 8 * min(add, 4), "combine names only the stream's sources"
+    # divide: the stream's prologue objects may request the exact x / c mode
+    # (header flag; the image compiles it). No transfer changes.
+    assert divide in (0, 1) and not (divide and not (prologue and (add or mat))), \
+        "divide is a sum or materialization prologue mode"
     kept = program_keeps(program) if selection is None else selection.bodies
     if selection is not None:
         stage_engine, attachments = window_stream_requirements({
@@ -678,7 +684,7 @@ def stream_schedule(*,
             "reduce": stats if add else 0,
             "combine": combine, "epilogue": epilogue, "tanh": tanh, "sigmoid": sigmoid, "clamp": clamp,
             "tanh_backward": tanh_backward, "sigmoid_backward": sigmoid_backward, "clamp_backward": clamp_backward,
-            "abs": abs, "sgn": sgn})
+            "abs": abs, "sgn": sgn, "divide": divide})
         selection.require(stage_engine, attachments)
     drops = tuple(f for f in FRAGMENTS if f not in kept)
     assert not (phase and "phase" in drops), f"program {program} leaves out the phase fragment"
@@ -1304,7 +1310,7 @@ def conv3x3w(
     C_l1_ty = np.ndarray[(M_CORE, N), np.dtype[bfloat16]]
     rtp_ty = np.ndarray[(RTP_LEN,), np.dtype[np.int32]]
 
-    state_ty = np.ndarray[(4,), np.dtype[np.int32]]
+    state_ty = np.ndarray[(8,), np.dtype[np.int32]]
     est_ty = np.ndarray[(4 + 256,), np.dtype[np.int32]]
     geo_ty = np.ndarray[(4,), np.dtype[np.int32]]
     kernels = declare_window_kernels(
@@ -1315,7 +1321,7 @@ def conv3x3w(
          "GROUP_OUT": GROUP_OUT_ROWS, "RTP_CORE": RTP_CORE, "RTP_PSTEP": RTP_PSTEP, "RTP_PWIN": RTP_PWIN,
          "RTP_SEG": RTP_SEG, "RTP_EPID": RTP_EPID, "RTP_NPASS": RTP_NPASS, "RTP_PU": RTP_PU,
          "RTP_PNW": RTP_PNW, "RTP_PIT": RTP_PIT, "RTP_QCH": RTP_QCH, "RTP_MINNER": RTP_MINNER,
-         "RTP_MSRC": RTP_MSRC},
+         "RTP_MSRC": RTP_MSRC, "RTP_MODE": RTP_MODE},
         kept, selection)
 
     data_path = create_window_data_path(
@@ -1332,7 +1338,7 @@ def conv3x3w(
     barriers = [[WorkerRuntimeBarrier() for _ in range(COLS)] for _ in range(ROWS)]
     ests = [[Buffer(est_ty, name=f"est_{col}_{row}", initial_value=np.zeros(260, np.int32))
              for col in range(COLS)] for row in range(ROWS)]
-    states = [[Buffer(state_ty, name=f"pst_{col}_{row}", initial_value=np.zeros(4, np.int32))
+    states = [[Buffer(state_ty, name=f"pst_{col}_{row}", initial_value=np.zeros(8, np.int32))
                for col in range(COLS)] for row in range(ROWS)]
     geos = [[Buffer(geo_ty, name=f"geo_{col}_{row}", initial_value=np.zeros(4, np.int32))
              for col in range(COLS)] for row in range(ROWS)]

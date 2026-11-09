@@ -31,18 +31,19 @@ OUTPUTS = tuple(UNARY_OUTPUTS)
 ENGINES = {
     "conv": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("zero_kernel_bf16", "matmul_window"),
                        ("prologue", "stats", "epilogue", *OUTPUTS)),
-    "max": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("zero_kernel_bf16", "matmul_window"),
+    # max_mask zeroes the output rows at padding pixels (dW reads them).
+    "max": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("zero_kernel_bf16", "matmul_window", "max_mask"),
                       ("prologue",), "max"),
     # Sums and combines may carry statistics: the per-channel sums of a loss
     # reduction (mean), per 128-channel block (one or two planes). Their own fragment
     # (reduce): an image with sums and conv statistics but no mean keeps its
     # code (a whole-step image had 48 bytes left).
-    "sum": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", "reduce", *OUTPUTS)),
-    "materialize": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", *OUTPUTS)),
+    "sum": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", "reduce", *OUTPUTS, "divide")),
+    "materialize": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", *OUTPUTS, "divide")),
     # The sum loop with a per-source operation (multiply) and channel
     # broadcast. Its kernel also runs plain sums and materializations (zero
     # operations), so an image with it never links materialize_half too.
-    "combine": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("combine_half",), ("prologue", "reduce", *OUTPUTS)),
+    "combine": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("combine_half",), ("prologue", "reduce", *OUTPUTS, "divide")),
     "coef": EngineSpec(ChunkKind.WINDOW, ChunkKind.COEFFICIENTS, ("coef_chunk",), body="coef"),
     # These older fallback engines include affine/activation internally and
     # use the same state initializer as the reusable input prologue.
@@ -56,6 +57,9 @@ FRAGMENT_KERNELS = {
     "reduce": ("epilogue_begin", "epilogue_emit", "stats_group", "stats_begin"),
     "epilogue": ("epilogue_begin", "epilogue_emit", "epilogue_half"),
     **{name: ("window_output_control", "unary_export_part") for name in OUTPUTS},
+    # divide: the prologue's exact x / c mode (an fp32 reciprocal as three bf16
+    # pieces, conv3x3w_kernel.cc PRO_DIV), compiled only where a stage divides.
+    "divide": ("prologue_begin", "prologue_window"),
 }
 
 
@@ -75,7 +79,7 @@ WINDOW_STREAM_MODES = (
 # A unary selector names an operation the stream's tag-7 packets may request
 # (conv3x3w.stream_schedule exports), so the image must compile its fragment.
 WINDOW_STREAM_ATTACHMENTS = {"prologue": "prologue", "stats": "stats", "reduce": "reduce", "epilogue": "epilogue",
-                             **{name: name for name in UNARY_OUTPUTS}}
+                             **{name: name for name in UNARY_OUTPUTS}, "divide": "divide"}
 WINDOW_STREAM_FIELDS = tuple(dict.fromkeys((*[field for mode in WINDOW_STREAM_MODES for field in mode["any"]],
                                           *WINDOW_STREAM_ATTACHMENTS.values())))
 

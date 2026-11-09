@@ -186,6 +186,45 @@ void matmul_window(const bfloat16 *__restrict pWin,
 #endif
 
 
+#ifdef MAX_MASK
+// A max pool's output rows at the grid's padding pixels hold the max of
+// whatever its taps read there. Zeroed (both halves: max and index), the
+// rows are zero-padded, so a conv's dW reads them in place as X (the
+// forward consumer's prologue zeroes them anyway). Mode 3 tiles only;
+// geometry and group from prologue_window (state[3..7], max programs).
+// C row r of the core's 64 rows is padded pixel r + wp + 1 of the window.
+static constexpr uint32_t kSpread4m[16] = {
+    0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu, 0x00FF0000u, 0x00FF00FFu,
+    0x00FFFF00u, 0x00FFFFFFu, 0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FFFFu,
+    0xFFFF0000u, 0xFFFF00FFu, 0xFFFFFF00u, 0xFFFFFFFFu};
+extern "C" void max_mask(bfloat16 *__restrict pC, const int32_t *__restrict rtp,
+                         const int32_t *__restrict state) {
+  const int32_t wp = state[4];
+  if (rtp[RTP_MODE] != 3 || wp == 0) return;
+  const int32_t ip = state[5], m_total = state[6], hp = ip / wp;
+  int32_t q = state[7] + state[3] * rtp[RTP_PSTEP] + rtp[RTP_CORE] + wp + 1;
+  const int32_t t = q % ip;
+  int32_t y = t / wp, x = t - y * wp;
+  uint32_t valid[2] = {0, 0};
+  for (int m = 0; m < 64; ++m, ++q) {
+    if (q < m_total && y > 0 && y < hp - 1 && x > 0 && x < wp - 1) valid[m >> 5] |= 1u << (m & 31);
+    if (++x == wp) {
+      x = 0;
+      if (++y == hp) y = 0;
+    }
+  }
+  const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
+  for (int zb = 0; zb < DIM_M / 8; ++zb) {
+    const uint32_t bits = (valid[zb >> 2] >> ((zb & 3) * 8)) & 0xFFu;
+    const auto m = aie::mask<64>::from_uint32(kSpread4m[bits & 15], kSpread4m[bits >> 4]);
+    for (int hf = 0; hf < 2; ++hf)
+      for (int j = 0; j < DIM_N / 8; ++j) {
+        bfloat16 *__restrict o = pC + hf * DIM_M * DIM_N + (zb * (DIM_N / 8) + j) * 64;
+        aie::store_v(o, aie::select(zeros, aie::load_v<64>(o), m));
+      }
+  }
+}
+#endif
 #ifdef PROLOGUE_ONLY
 #ifndef WIN_R
 #error "WIN_R (window rows) must be defined"
@@ -207,8 +246,8 @@ void matmul_window(const bfloat16 *__restrict pWin,
 // group, state[1] prologue window within the group: rtp[RTP_PWIN] each).
 #ifdef PROLOGUE_BEGIN
 void prologue_begin(int32_t *__restrict state) {
-  state[0] = 0;
-  state[1] = 0;
+  // state[3..7]: the output geometry max_mask reads (wp 0: none yet).
+  for (int i = 0; i < 8; ++i) state[i] = i == 2 ? state[2] : 0;
 }
 #else
 // 4 row bits -> 32 lane bits (8 lanes per row).
@@ -216,6 +255,49 @@ static constexpr uint32_t kSpread4[16] = {
     0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu, 0x00FF0000u, 0x00FF00FFu,
     0x00FFFF00u, 0x00FFFFFFu, 0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FFFFu,
     0xFFFF0000u, 0xFFFF00FFu, 0xFFFFFF00u, 0xFFFFFFFFu};
+
+#ifdef PRO_DIV
+// Divide mode (bit 1 of the slope word; programs with the divide fragment):
+// x / c as torch computes it, round_bf16(fl32(x / c)). The host picks an fp32
+// r near 1 / c with bf16(fl32(x * r)) == that for every finite bf16 x and
+// splits it into three bf16 pieces p1 (scale slot) + p2 + p3 (bf16 at bytes
+// 1024 and 2048, the shift slot: a division has no shift). x * p1 + x * p2
+// holds at most 24 significant bits, so the fp32 accumulator rounds once, at
+// + x * p3: the result is fl32(x * r). Zero and infinite x are handled
+// apart (the accumulator gives +0 for every zero, and inf * a zero piece is
+// NaN).
+// Subnormal inputs and partial products flush to zero, as in all NPU
+// arithmetic (TODO(number model): quotients below 2^-110 differ from torch).
+extern "C++" {  // the kernels below are extern "C"
+template <unsigned N>
+static inline aie::vector<bfloat16, N> divide(const aie::vector<bfloat16, N> &x, const aie::vector<bfloat16, N> &p1,
+                                              const aie::vector<bfloat16, N> &p2, const aie::vector<bfloat16, N> &p3) {
+  const auto bits = aie::vector_cast<int16_t>(x);
+  const auto zero16 = aie::zeros<int16_t, N>();
+  const auto inf = aie::eq(bits, aie::broadcast<int16_t, N>(int16_t(0x7F80))) |
+                   aie::eq(bits, aie::broadcast<int16_t, N>(int16_t(-128)));
+  // inf * a zero piece is NaN: infinite x takes x * p1 only (+-inf).
+  const auto rest = aie::select(x, aie::zeros<bfloat16, N>(), inf);
+  aie::accum<accfloat, N> acc = aie::mul(x, p1);
+  acc = aie::mac(acc, rest, p2);
+  acc = aie::mac(acc, rest, p3);
+  // The accumulator gives +0 for -0 products (measured); torch's zero
+  // quotient of a zero x has the sign of x xor r, so zero x selects +0 or -0
+  // by that sign. -0 (0x8000) is the only bits value below -32767: the SDK's
+  // eq(bits, -32768) adds 0x8000, which LLVM turns into a bf16 vector negate
+  // Peano cannot lower.
+  const auto zero = aie::eq(bits, zero16) | aie::lt(bits, aie::broadcast<int16_t, N>(int16_t(-32767)));
+  const auto x_negative = aie::lt(bits, zero16);
+  const auto r_negative = aie::lt(aie::vector_cast<int16_t>(p1), zero16);
+  const auto negative = (x_negative & ~r_negative) | (r_negative & ~x_negative);
+  const uint16_t minus_zero_bits = 0x8000u;
+  bfloat16 minus_zero;
+  __builtin_memcpy(&minus_zero, &minus_zero_bits, 2);
+  const auto signed_zero = aie::select(aie::zeros<bfloat16, N>(), aie::broadcast<bfloat16, N>(minus_zero), negative);
+  return aie::select(acc.template to_vector<bfloat16>(), signed_zero, zero);
+}
+}
+#endif
 
 void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
                      const int32_t *__restrict rtp, int32_t *__restrict state) {
@@ -228,6 +310,16 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
     state[1] = 0;
     state[0] = group + 1;
   }
+#ifdef PRO_PAD
+  // Max programs: this window's group and grid for max_mask, which zeroes
+  // the group's output rows at padding pixels (before the enable check:
+  // the geometry is always written).
+  state[3] = group;
+  state[4] = hdr[0];
+  state[5] = hdr[1];
+  state[6] = hdr[2];
+  state[7] = hdr[5];
+#endif
   if (hdr[4] == 0) return;
   // Padding rows of this window as a bitmap.  They come in runs (a whole
   // top/bottom image row, or one border column), so jump from run to run.
@@ -287,6 +379,34 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
   // row starts at an even row index. Understating that alignment makes the
   // SDK preserve/write the next 32 bytes, racing DMA into the adjacent B slot.
   static_assert(WIN_R % 2 == 0, "window channel blocks must stay 32-byte aligned");
+#ifdef PRO_DIV
+  if (hdr[3] & 2) {
+    // No activation: only scalar operations divide.
+    const bfloat16 *__restrict p2b = reinterpret_cast<const bfloat16 *>(base + 1024);
+    const bfloat16 *__restrict p3b = reinterpret_cast<const bfloat16 *>(base + 2048);
+    for (int i = 0; i < 8; ++i) {
+      const aie::vector<bfloat16, 64> p1 = aie::load_v<64>(scb + i * 64);
+      const aie::vector<bfloat16, 64> p2 = aie::load_v<64>(p2b + i * 64);
+      const aie::vector<bfloat16, 64> p3 = aie::load_v<64>(p3b + i * 64);
+      bfloat16 *__restrict p = win + i * WIN_R * 8;
+      for (int r = 0; r < full; r += 8) {
+        const auto y = divide<64>(aie::load_unaligned_v<64>(p + r * 8, 8), p1, p2, p3);
+        const uint32_t bits = (pad[r >> 5] >> (r & 31)) & 0xFFu;
+        const auto m = aie::mask<64>::from_uint32(kSpread4[bits & 15], kSpread4[bits >> 4]);
+        aie::store_unaligned_v(p + r * 8, aie::select(y, zeros, m), 16);
+      }
+      for (int r = full; r < WIN_R; r += 2) {
+        const auto y = divide<16>(aie::load_unaligned_v<16>(p + r * 8, 8), p1.template extract<16>(0),
+                                  p2.template extract<16>(0), p3.template extract<16>(0));
+        const uint32_t bits = (pad[r >> 5] >> (r & 31)) & 0x3u;
+        const auto m = aie::mask<16>::from_uint32(kSpread4[bits] & 0xFFFFu);
+        aie::store_unaligned_v(p + r * 8, aie::select(y, zeros.template extract<16>(0), m), 16);
+      }
+    }
+    aie::set_rounding(saved_rounding);
+    return;
+  }
+#endif
   for (int i = 0; i < 8; ++i) {
     const aie::vector<bfloat16, 64> vsc = aie::load_v<64>(scb + i * 64);
     const aie::vector<float, 64> vsh = aie::load_v<64>(shb + i * 64);
@@ -337,13 +457,13 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
 // the pool's index rows and shift -p for phase p (scale 1).
 // The stored g is 0 at padding positions (outside the valid map), so a
 // reader without a prologue (the dW's dY) can take the rows as they are.
-// TODO: torch's ReLU backward (threshold_backward) passes a NaN z's
-// gradient and gives 0 (not dz * 0 = NaN for an infinite dz) off the mask;
-// here a NaN z takes the slope branch (LeakyReLU's rule).  A NaN test on the
-// bits costs 720 B of program memory, |z| > inf as a bf16 compare 176 B (its
-// NaN semantics on AIE2P unverified); the legacy coef+epilogue program has
-// 16 B left.  Revisit when the hardware scripts leave the legacy programs
-// or a run must step through NaN activations.
+// The mask follows torch exactly, also for NaN z: LeakyReLU's backward
+// (leaky_relu_backward) takes dz where z > 0, else dz * slope (a NaN z
+// included); ReLU's (threshold_backward, flag bit 0 of the slope word) takes
+// dz where z > 0 or z is NaN, else exactly 0 (not dz * 0, NaN for an
+// infinite dz).  z is classified by its bf16 bits with signed integer
+// compares, whose NaN behaviour is exact: positive NaNs are above 0x7F80,
+// negative NaNs (0xFF81..0xFFFF) lie in [-127, -1].
 // Narrow stream (rtp[RTP_NPASS] == 2): the halves are two consecutive groups
 // of the same 64 channels, so each half has its own valid map, both use the
 // parameters at 0 and sum into channels 0-63.
@@ -405,6 +525,11 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
   __builtin_memcpy(&slope, &slope16, 2);
   const bool sum_g = phase == 0, sum_gx = phase != 0 || rtp[RTP_EPID] == 0;
   const auto eqm = aie::mask<64>::from_uint32(hdr[6] ? ~0u : 0u, hdr[6] ? ~0u : 0u);
+  const bool relu = !phase && (hdr[3] & 1);
+  const auto relum = aie::mask<64>::from_uint32(relu ? ~0u : 0u, relu ? ~0u : 0u);
+  const aie::vector<int16_t, 64> izero = aie::zeros<int16_t, 64>();
+  const aie::vector<int16_t, 64> pinf = aie::broadcast<int16_t, 64>(int16_t(0x7F80));
+  const aie::vector<int16_t, 64> nnan_low = aie::broadcast<int16_t, 64>(int16_t(-128));
   bfloat16 *__restrict c = pC + hf * DIM_M * DIM_N;
   float *__restrict sums = reinterpret_cast<float *>(est + 4);
   const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
@@ -422,9 +547,14 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
       const auto z = acc.template to_vector<bfloat16>();
       bfloat16 *__restrict pc = c + (zb * (DIM_N / 8) + j) * 64;
       const auto dz = aie::load_v<64>(pc);
-      const auto ds = aie::mul(dz, slope).template to_vector<bfloat16>();
+      const auto ds = aie::select(aie::mul(dz, slope).template to_vector<bfloat16>(), zeros, relum);
+      const auto zi = aie::vector_cast<int16_t>(z);
+      const auto above = aie::gt(zi, izero);  // z > 0 or a positive NaN
+      const auto positive = above & ~aie::gt(zi, pinf);
+      const auto nan_or_positive = above | (aie::gt(zi, nnan_low) & aie::lt(zi, izero));
+      const auto pass = (positive & ~relum) | (nan_or_positive & relum);
       // Both masks and a lane mask pick one: a branch here would copy the loop.
-      const auto g = aie::select(ds, dz, (aie::eq(z, zeros) & eqm) | (aie::gt(z, zeros) & ~eqm));
+      const auto g = aie::select(ds, dz, (aie::eq(z, zeros) & eqm) | (pass & ~eqm));
       const uint32_t bits = (valid[zb >> 2] >> ((zb & 3) * 8)) & 0xFFu;
       const auto m = aie::mask<64>::from_uint32(kSpread4e[bits & 15], kSpread4e[bits >> 4]);
       const auto gv = aie::select(zeros, g, m);

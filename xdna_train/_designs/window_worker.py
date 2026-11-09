@@ -14,7 +14,7 @@ from window_fragments import InputPrologue, OutputStatistics, TileEpilogue, Wind
 WORKER_KERNELS = (
     "zero_kernel_bf16", "matmul_window", "prologue_window", "prologue_begin", "epilogue_half",
     "epilogue_begin", "epilogue_emit", "materialize_half", "stats_group", "stats_begin",
-    "coef_chunk", "phase_unit", "pool_unit", "combine_half",
+    "coef_chunk", "phase_unit", "pool_unit", "combine_half", "max_mask",
 )
 
 
@@ -34,7 +34,7 @@ def emit_coefficients(ports, coefficients):
 
 
 def emit_tap_walk(ports, zero, matmul, groups, tap_classes, prologue=None, epilogue=None,
-                  epilogue_count=None, statistics=None):
+                  epilogue_count=None, statistics=None, finish=None):
     """Convolution (or max) over tap classes, per output tile."""
     from aie.dialects.arith import index_cast
     from aie.iron.controlflow import range_
@@ -58,6 +58,8 @@ def emit_tap_walk(ports, zero, matmul, groups, tap_classes, prologue=None, epilo
         zero(tile)
         for ps in range_(ports.field("NPASS")):
             tap_pass(tile, ports.field("MODE", ps))
+        if finish is not None:
+            finish(tile)
         if epilogue is not None:
             epilogue.apply(tile, epilogue_count)
         if statistics is not None:
@@ -137,7 +139,7 @@ def create_window_worker(indices, window_rows, tap_classes, selection=None):
     phase_pool = engine("phase") or engine("pool")
 
     def core_fn(in_a, in_b, out_c, zero, matmul, pro, pro0, epi, epi0, epi_out, matk, stat, stat0,
-                coefk, phk, poolk, combk, rtp, state, est, geo, barrier, outputs=None):
+                coefk, phk, poolk, combk, maskk, rtp, state, est, geo, barrier, outputs=None):
         # `outputs` (window_output.OutputAttachment) wraps only the producer
         # tile ports. Sum tails, coefficients, dummy objects and phase/pool
         # keep the raw ports, so they never consume an export parameter object.
@@ -164,6 +166,10 @@ def create_window_worker(indices, window_rows, tap_classes, selection=None):
         # epilogue and statistics share one sum buffer.
         if prologue is not None or phase_pool:
             pro0(state)
+        # Max tiles: zero the padding rows (geometry from the prologue).
+        # Selected programs only (compatibility programs keep their code).
+        masked = selection is not None and "max" in selection.engines and prologue is not None
+        finish = (lambda tile: maskk(tile, rtp, state)) if masked else None
         if epilogue is not None or statistics is not None:
             epi0(est)
         if statistics is not None:
@@ -177,9 +183,9 @@ def create_window_worker(indices, window_rows, tap_classes, selection=None):
             # The wrapper applies the legacy epilogue and statistics itself,
             # after it decodes the tile's parameter object.
             tap_outputs = outputs.producer(ports, epilogue, tap_statistics)
-            emit_tap_walk(replace(ports, tiles=tap_outputs), zero, matmul, n_groups, tap_classes, prologue)
+            emit_tap_walk(replace(ports, tiles=tap_outputs), zero, matmul, n_groups, tap_classes, prologue, finish=finish)
         elif tap_walk:
-            emit_tap_walk(ports, zero, matmul, n_groups, tap_classes, prologue, epilogue, n_epi, tap_statistics)
+            emit_tap_walk(ports, zero, matmul, n_groups, tap_classes, prologue, epilogue, n_epi, tap_statistics, finish)
         if epilogue is not None:
             # Exports leave no channel sums. The wrapper drains only after a
             # legacy action, which the host keeps uniform within one stage.

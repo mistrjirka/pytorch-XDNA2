@@ -74,15 +74,29 @@ operation and a channel broadcast per source.
   element only. TODO: the host node that makes it still fills every element;
   and the backward uses of such a constant (gradient times c) wait for
   backward combine stages (lab04's loss backward, plan file census).
-  - Source 0 is x. `scalar_prologue` sets its prologue to `x * scale +
-    shift`, which rounds once like torch's single op (torch computes in float
-    with the constant as float).
+  - Source 0 is x. `write_constant_prologue` sets its prologue to `x * scale
+    + shift`, which rounds once like torch's single op (torch computes in
+    float with the constant as float).
   - Source 1 is a ones tensor (cached per shape, packed through `host.rows`).
     The combine engine multiplies by it, which is exact for every value
     (-0, inf, NaN). A `0 * x + 1` constant from x would turn inf into NaN.
-  - `scalar_affine` reads the constant at run time. It skips the stage when
-    the op is no exact affine: a factor that is not bf16, or a divisor whose
-    reciprocal is not exact (only powers of two divide on the NPU).
+  - `constant_prologue` reads the constant at run time. It skips the stage
+    when the op is no exact affine (a factor that is not bf16).
+  - `x / c` uses the prologue's divide mode (`conv3x3w_kernel.cc` `divide`,
+    fragment `divide`, stream key `_D`). torch computes
+    `round_bf16(fl32(x / c))`. The host searches the fp32 values within 4 ulp
+    of `1 / c` for an r with `bf16(fl32(x * r))` equal to that for every finite
+    bf16 x (`exact_division.h`, cached per divisor), and writes r as three bf16
+    pieces (`p1 + p2 + p3 = r`). The core accumulates `x * p1 + x * p2 + x * p3`
+    in fp32, which rounds once, so it computes `fl32(x * r)`. Zero and
+    infinite x take a separate path (the accumulator gives +0 for zeros, and
+    `inf * 0` pieces are NaN). Every division stage carries the fragment,
+    because the divisor is known only at execution. A divisor without such an
+    r (0, inf, NaN, or none found) stays on the host. The NPU flushes subnormal
+    inputs and partial products, so quotients below about 2^-110 differ from
+    torch (TODO(number model), all NPU arithmetic). Tests:
+    `test_exact_division.py` (pieces against torch for all bf16 x),
+    `run_exact_division.py` (hardware, bit-equal).
   - `c - x`: x is argument 1, so `plan_inputs` swaps the sources and the
     planner places on x's grid.
   - An operand with a pending BatchNorm or activation stays on the host.

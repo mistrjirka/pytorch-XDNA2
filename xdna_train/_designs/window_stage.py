@@ -28,7 +28,9 @@ TILE = cw.M_CORE * cw.N * 2
 PARTS = TILE // 1024
 # Persistent per core: cursors (32 B), parameters, then the fragments' state
 # (AIE2P aligned buffers start on 32 bytes).
-STATE, GEO, SUMS = (4,), (4,), (4 + 256,)
+# state: prologue/phase counters, then the output geometry max_mask reads
+# (8 words fill the 32-byte slot before geo).
+STATE, GEO, SUMS = (8,), (4,), (4 + 256,)
 STATE_AT = 32 + 4 * PARAMETERS
 GEO_AT, SUMS_AT = STATE_AT + 32, STATE_AT + 64
 PERSISTENT = SUMS_AT + 4 * SUMS[0]
@@ -224,7 +226,7 @@ def declare_window_stage(kept, selection, *, sum_elements=SUMS[0]):
          "GROUP_OUT": cw.GROUP_OUT_ROWS, "RTP_CORE": cw.RTP_CORE, "RTP_PSTEP": cw.RTP_PSTEP,
          "RTP_PWIN": cw.RTP_PWIN, "RTP_SEG": cw.RTP_SEG, "RTP_EPID": cw.RTP_EPID, "RTP_NPASS": cw.RTP_NPASS,
          "RTP_PU": cw.RTP_PU, "RTP_PNW": cw.RTP_PNW, "RTP_PIT": cw.RTP_PIT, "RTP_QCH": cw.RTP_QCH,
-         "RTP_MINNER": cw.RTP_MINNER, "RTP_MSRC": cw.RTP_MSRC},
+         "RTP_MINNER": cw.RTP_MINNER, "RTP_MSRC": cw.RTP_MSRC, "RTP_MODE": cw.RTP_MODE},
         kept, selection)
     mask = 0 if selection is None else selection.output_mask
     if mask:

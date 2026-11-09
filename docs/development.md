@@ -3210,6 +3210,14 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   scalar operation `act` writes act(BN(z)) for a 1-strip native dW's X.
   In-place activations (`relu_`) get one too.
 - BatchNorm-backward sum outputs (both sources through an enabled prologue).
+- Max pool outputs: the max engine's output tile holds the max over whatever
+  the taps read at padding pixels. `max_mask` (`conv3x3w_kernel.cc`, selected
+  max programs) zeroes the tile's rows at padding pixels and past the grid in
+  both halves (max and index) before the tile leaves. `prologue_window`
+  stores the window's group and grid geometry into `state[3..7]` for it.
+  `results_pool` then publishes the rows as zero-padded. The `pool_unit`
+  fallback does not mask (TODO when a dW reads its rows). Tests:
+  `run_conv3x3w_max_hw.py` (padding rows are 0), `run_pool_rows_dw.py`.
 - Act-backward epilogue rows: `epilogue_half` stores g masked to the valid
   pixels, so no-BatchNorm nets' dY needs no pack
   (`run_epilogue_semantics.py`).
@@ -3227,9 +3235,12 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   C <= 192 (TODO: C >= 256 as 128-channel blocks). Test:
   `run_phase_rows_dw.py`.
 
-The masked store costs no program memory. A NaN-aware ReLU mask (torch's
-threshold_backward) does: 720 B as a bit test, 176 B as a bf16 compare whose
-NaN semantics are unverified (TODO in `epilogue_half`).
+The masked store costs no program memory. The act-backward mask follows
+torch for NaN and infinite pre-activations: ReLU (`threshold_backward` on the
+result) passes dz where z is NaN and gives exactly 0 where z <= 0; LeakyReLU
+(`leaky_relu_backward`) takes dz * slope for a NaN z. `epilogue_half`
+classifies z by its bf16 bits with signed int16 compares; bit 0 of the
+prologue header's slope word marks ReLU. Test: `run_nan_mask.py`.
 
 ## Architecture and reference
 

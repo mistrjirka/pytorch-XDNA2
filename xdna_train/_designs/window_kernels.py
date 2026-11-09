@@ -12,7 +12,7 @@ def declare_window_kernels(source, types, defines, kept, selection=None):
     extra_flags = {}
     if selection is None:
         # Compatibility programs keep their exact kernel set.
-        specs = tuple(spec for spec in specs if spec.symbol != "combine_half")
+        specs = tuple(spec for spec in specs if spec.symbol not in ("combine_half", "max_mask"))
     else:
         kept = selection.bodies
         specs = tuple(spec for spec in specs if spec.symbol in selection.kernels)
@@ -55,10 +55,14 @@ def window_kernel_specs():
         KernelSpec("coef_chunk", ("a", "b", "c", "rtp"),
                    common + ("-DCOEF_ONLY", "-DWIN_R={WIN_R}", "-DRTP_CORE={RTP_CORE}", "-Os"), "coef"),
         KernelSpec("prologue_window", ("a", "b", "rtp", "state"), pro,
-                   enabled_flags=(("max", "-DPRO_PAD"),)),
+                   enabled_flags=(("max", "-DPRO_PAD"), ("divide", "-DPRO_DIV"))),
         KernelSpec("phase_unit", ("a", "b", "c", "rtp", "state", "i32"),
                    common + ("-DPHASE_ONLY", "-DWIN_R={WIN_R}", "-DRTP_CORE={RTP_CORE}", "-DRTP_PU={RTP_PU}",
                              "-DRTP_PNW={RTP_PNW}", "-DRTP_PIT={RTP_PIT}", "-DRTP_QCH={RTP_QCH}"), "phase"),
+        # Max programs only (state from prologue_window's PRO_PAD build).
+        KernelSpec("max_mask", ("c", "rtp", "state"),
+                   common + ("-DMAX_MASK", "-DRTP_CORE={RTP_CORE}", "-DRTP_PSTEP={RTP_PSTEP}", "-DRTP_MODE={RTP_MODE}"),
+                   "max"),
         KernelSpec("pool_unit", ("a", "b", "c", "rtp", "state", "i32"),
                    common + ("-DPOOL_ONLY", "-DWIN_R={WIN_R}", "-DRTP_CORE={RTP_CORE}", "-DRTP_PNW={RTP_PNW}",
                              "-DRTP_PIT={RTP_PIT}", "-DRTP_QCH={RTP_QCH}"), "pool"),

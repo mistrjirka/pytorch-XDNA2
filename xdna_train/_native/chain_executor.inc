@@ -1207,6 +1207,17 @@ const std::map<std::string, Handler>& handlers();
 using namespace chain_match;
 using namespace chain_exec;
 
+// Source 0's prologue of an x op c stage (Exec::constant_prologue): per
+// channel an affine (bf16 scale, fp32 shift) or a division's reciprocal pieces.
+struct AffinePrologue {
+  std::vector<uint16_t> scale;
+  std::vector<float> shift;
+};
+struct DividePrologue {
+  std::vector<std::array<uint16_t, 3>> pieces;
+};
+using ConstantPrologue = std::variant<AffinePrologue, DividePrologue>;
+
 // A source's rows and the prologue that reads them. Handlers own boundary
 // format adaptation, while the execution owner retains the existing keepers.
 struct Source {
@@ -1348,6 +1359,8 @@ struct Exec : ExecBase {
   // Their operations, as the conv's recipe requires them.
   std::vector<window_stream::Exports> export_recipes = per_stage<window_stream::Exports>();
   std::vector<std::optional<WindowStream>> export_streams = per_stage<std::optional<WindowStream>>();
+  // x op c stages: source 0's prologue (prepare_sum_inputs, written by host_sum).
+  std::vector<std::optional<ConstantPrologue>> constant_prologues = per_stage<std::optional<ConstantPrologue>>();
   std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   std::vector<std::optional<window_inputs::OutputBuffer>> output_plans = per_stage<std::optional<window_inputs::OutputBuffer>>();
@@ -1917,6 +1930,9 @@ struct Exec : ExecBase {
     window_stream::Sum recipe{g.gs, g.wp, Grid::bw(cin[k]), S[k].combine};
     recipe.exports = export_recipes[k];
     recipe.statistics = stats[k];
+    // Every division carries the divide mode: the divisor is known only at
+    // execution (a run-time constant tensor).
+    recipe.divide = S[k].scalar == "div";
     return recipe;
   }
   void declare_normal_recipes() {
@@ -2320,20 +2336,30 @@ struct Exec : ExecBase {
       shift[i] = -shift[i];  // an identity's 0 becomes -0: x + (-0) is x for every x, -0 too
     }
   }
-  // An identity prologue object set to x * scale + shift on chunk `chunk`'s
-  // channels.
-  static void scalar_prologue(uint8_t* o, const std::pair<std::vector<uint16_t>, std::vector<float>>& affine,
-                              int64_t chunk) {
+  // An identity prologue object set to chunk `chunk`'s part of x op c: an
+  // affine x * scale + shift, or the divide mode's reciprocal pieces (p1 in
+  // the scale slot, p2 and p3 as bf16 where the shifts were; bit 1 of the
+  // slope word, conv3x3w_kernel.cc divide).
+  static void write_constant_prologue(uint8_t* o, const ConstantPrologue& plan, int64_t chunk) {
     auto* scale = reinterpret_cast<uint16_t*>(o);
-    auto* shift = reinterpret_cast<float*>(o + 1024);
-    for (int64_t j = 0; j < 64; ++j) {
-      const size_t c = size_t(chunk * 64 + j);
-      if (c >= affine.first.size()) break;
-      for (int64_t r = 0; r < 8; ++r) {
-        scale[prologue_slot(j, r)] = affine.first[c];
-        shift[prologue_slot(j, r)] = affine.second[c];
+    std::visit([&](const auto& p) {
+      using P = std::decay_t<decltype(p)>;
+      for (int64_t j = 0; j < 64; ++j) {
+        const size_t c = size_t(chunk * 64 + j);
+        if constexpr (std::is_same_v<P, AffinePrologue>) {
+          if (c >= p.scale.size()) break;
+          for (int64_t r = 0; r < 8; ++r) {
+            scale[prologue_slot(j, r)] = p.scale[c];
+            reinterpret_cast<float*>(o + 1024)[prologue_slot(j, r)] = p.shift[c];
+          }
+        } else {
+          if (c >= p.pieces.size()) break;
+          for (int64_t r = 0; r < 8; ++r)
+            for (size_t i = 0; i < 3; ++i) reinterpret_cast<uint16_t*>(o + 1024 * i)[prologue_slot(j, r)] = p.pieces[c][i];
+        }
       }
-    }
+      if constexpr (std::is_same_v<P, DividePrologue>) reinterpret_cast<int32_t*>(o + 3072)[3] |= 2;
+    }, plan);
   }
   void host_sum(size_t k) {
     // Per block: chunk c's object of source j at object 2 c + j, then the
@@ -2349,7 +2375,7 @@ struct Exec : ExecBase {
         for (size_t j = 0; j < 2; ++j)
           object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, add_source_channels(k, j));
         if (S[k].subtract) negate_prologue(b + static_cast<size_t>(ch * 2 + 1) * kObj);
-        if (!S[k].scalar.empty() && S[k].scalar != "act") scalar_prologue(b + static_cast<size_t>(ch * 2) * kObj, *scalar_affine(k), ob * cb + ch);
+        if (constant_prologues[k]) write_constant_prologue(b + static_cast<size_t>(ch * 2) * kObj, *constant_prologues[k], ob * cb + ch);
       }
       if (!exports[k].empty()) write_export_packet(k, b + static_cast<size_t>(2 * cb) * kObj);
       if (stats[k]) object(b + static_cast<size_t>(2 * cb) * kObj, Src{}, 0, cin[k]);
@@ -2401,7 +2427,10 @@ struct Exec : ExecBase {
     // converting the index rows (torch's flat input index), and the rows
     // attached for the backward's select.
     const int64_t c = cout[k], cr = cout_r[k];
-    auto y = g.rows_tensor(out[k], cr, 2 * c);
+    // Max mode: max_mask zeroed the rows at padding pixels
+    // (conv3x3w_kernel.cc) and the buffer's head and tail are cleared, so a
+    // dW reads them in place. The pool_unit fallback leaves padding rows.
+    auto y = g.rows_tensor(out[k], cr, 2 * c, mx[k]);
     const auto& x = *tensor_arg(node(k), 0);
     auto gi = empty_memory_format({c10::SymInt(g.B), c10::SymInt(cr), c10::SymInt(g.H), c10::SymInt(g.W)}, at::kLong,
                                   at::Layout::Strided, c10::Device(kXdnaType, 0), false, at::MemoryFormat::Contiguous);
@@ -2787,17 +2816,19 @@ struct Exec : ExecBase {
     }
     return prepare_inputs(k);
   }
-  // x op c: the prologue's per-channel scale (bf16) and shift (fp32) for
-  // source 0, one rounding like torch's single op, or nullopt where that op is
-  // not one exact affine (a non-bf16 factor, a divisor not a power of two).
-  std::optional<std::pair<std::vector<uint16_t>, std::vector<float>>> scalar_affine(size_t k) {
+  // x op c: source 0's prologue, one rounding like torch's single op. An
+  // affine (scale bf16, shift fp32) for mul / add / sub / rsub / square /
+  // copy / neg, nullopt where that is no exact affine (a non-bf16 factor); a
+  // division the divide mode's reciprocal pieces (exact_division.h), nullopt
+  // for a divisor without them.
+  std::optional<ConstantPrologue> constant_prologue(size_t k) {
     const auto& n = node(k);
     const std::string& op = S[k].scalar;
     const int64_t channels = add_operand(k).size(1);
     if (op == "square" || op == "copy" || op == "neg") {
       // No constant operand: x (times x for a square), or -x, both exact.
-      return std::make_pair(std::vector<uint16_t>(size_t(channels), c10::BFloat16(op == "neg" ? -1.f : 1.f).x),
-                            std::vector<float>(size_t(channels), -0.f));
+      return AffinePrologue{std::vector<uint16_t>(size_t(channels), c10::BFloat16(op == "neg" ? -1.f : 1.f).x),
+                            std::vector<float>(size_t(channels), -0.f)};
     }
     const auto& value = n.inputs[size_t(1 - S[k].scalar_tensor)];
     std::vector<double> c(static_cast<size_t>(channels), 0.0);
@@ -2816,6 +2847,17 @@ struct Exec : ExecBase {
       if (host.numel() != 1 && host.numel() != channels) return std::nullopt;
       for (int64_t j = 0; j < channels; ++j) c[size_t(j)] = host[host.numel() == 1 ? 0 : j].item<double>();
     }
+    if (op == "div") {
+      // torch divides in float: the divisor as float, x / c rounded to fp32,
+      // then to bf16.
+      DividePrologue divide;
+      for (const double v : c) {
+        const auto pieces = cached_reciprocal(float(v));
+        if (!pieces) return std::nullopt;
+        divide.pieces.push_back(*pieces);
+      }
+      return divide;
+    }
     std::vector<uint16_t> scale(static_cast<size_t>(channels), 0);
     // -0 is the exact additive identity: x * c + 0 would turn torch's -0
     // (-x of +0, x * 0 of a negative x) into +0.
@@ -2824,17 +2866,33 @@ struct Exec : ExecBase {
       // torch computes in float: the constant as float, then one rounding.
       double factor = 1.0;
       if (op == "mul") factor = c[j];
-      else if (op == "div") factor = 1.0 / c[j];
       else if (op == "rsub") factor = -1.0;
       const float f = float(factor);
       const c10::BFloat16 b(f);
-      // x * f is torch's x * c only if f is c exactly (div: 1/c a power of two).
-      if (float(b) != f || double(f) != factor || (op == "div" && float(c[j]) != c[j])) return std::nullopt;
+      // x * f is torch's x * c only if f is c exactly.
+      if (float(b) != f || double(f) != factor) return std::nullopt;
       scale[j] = b.x;
       if (op == "add" || op == "rsub") shift[j] = float(c[j]);
       else if (op == "sub") shift[j] = -float(c[j]);
     }
-    return std::make_pair(std::move(scale), std::move(shift));
+    return AffinePrologue{std::move(scale), std::move(shift)};
+  }
+  // exact_division::reciprocal per divisor, cached: a divisor usually repeats
+  // every step, and each search checks all bf16 x per candidate. Cleared at
+  // its bound, so a divisor recomputed every step cannot grow it.
+  static std::optional<std::array<uint16_t, 3>> cached_reciprocal(float c) {
+    static std::mutex mutex;
+    static std::unordered_map<uint32_t, std::optional<std::array<uint16_t, 3>>> cache;
+    const uint32_t bits = exact_division::float_bits(c);
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (const auto it = cache.find(bits); it != cache.end()) return it->second;
+    }
+    auto pieces = exact_division::reciprocal(c);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (cache.size() >= 4096) cache.clear();
+    cache.emplace(bits, pieces);
+    return pieces;
   }
   bool prepare_sum_inputs(size_t k) {
     if (!S[k].scalar.empty()) {
@@ -2848,7 +2906,10 @@ struct Exec : ExecBase {
         if (x->raw || (x->seg && !x->coef)) return skip("an activation copy of a pending transform");
         if (!x->coef) x->seg = act_segment(act_slope(k));
       } else {
-        if (!scalar_affine(k)) return skip("an operation with a constant that is no exact affine");
+        constant_prologues[k] = constant_prologue(k);
+        if (!constant_prologues[k])
+          return skip(S[k].scalar == "div" ? "a divisor without an exact fp32 reciprocal"
+                                           : "an operation with a constant that is no exact affine");
         if (x->seg || x->coef || x->raw) return skip("an operation with a constant on a pending transform");
       }
       src[k][0] = std::move(*x);
@@ -4091,11 +4152,6 @@ struct Exec : ExecBase {
     ensure_host_current(seg->source);
     return *seg;  // a copy: value owns the segment
   }
-  // TODO: the NPU epilogue's activation mask sends a NaN z to the slope
-  // branch (leaky_relu_backward's rule), while torch's ReLU backward
-  // (threshold_backward) passes it: a NaN pre-activation loses its gradient
-  // in a chain (region_kernels.cpp does it right). Cost and revisit trigger:
-  // conv3x3w_kernel.cc epilogue_half.
   bool prepare_epi_mask(size_t k) {
     // LeakyReLU's backward reads the activation's input, ReLU's its result
     // (threshold_backward): its record ends with the ReLU, and result > 0

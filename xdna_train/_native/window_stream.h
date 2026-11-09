@@ -47,10 +47,12 @@ struct Descriptor {
   // combine): bits 0-1 the operation (0 add, 1 multiply, 2 subtract), bits 2-5 a channel
   // broadcast count. Selects the combine engine.
   int64_t combine = 0;
+  // _D: the prologue objects may request the exact x / c mode (divide fragment).
+  bool divide = false;
 
   program_stream::WindowSelectors selectors() const {
     return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue, tanh, sigmoid, clamp,
-            tanh_backward, sigmoid_backward, clamp_backward, combine, reduce, abs, sgn};
+            tanh_backward, sigmoid_backward, clamp_backward, combine, reduce, abs, sgn, divide};
   }
   void apply_selectors(const program_stream::WindowSelectors& selectors) {
     merge = selectors[program_stream::selector_index("merge")];
@@ -76,6 +78,7 @@ struct Descriptor {
     combine = selectors[program_stream::selector_index("combine")];
     abs = selectors[program_stream::selector_index("abs")];
     sgn = selectors[program_stream::selector_index("sgn")];
+    divide = selectors[program_stream::selector_index("divide")];
   }
 
   std::string key() const {
@@ -106,6 +109,7 @@ struct Descriptor {
            (sigmoid_backward ? "S" : "") + (clamp_backward ? "C" : "") + (abs ? "a" : "") + (sgn ? "g" : "");
     if (saved) k += "_q" + n(saved);
     if (combine) k += "_l" + n(combine);
+    if (divide) k += "_D";
     return k;
   }
   std::string args() const {
@@ -142,6 +146,7 @@ struct Descriptor {
     if (sgn) a += " --sgn 1";
     if (saved) a += " --saved " + n(saved);
     if (combine) a += " --combine " + n(combine);
+    if (divide) a += " --divide 1";
     return a;
   }
 };
@@ -351,6 +356,7 @@ struct Sum {
   int64_t groups, wp, channels, combine;
   Exports exports{};  // forward unary exports of its one 64-channel plane
   bool statistics = false;  // per-channel sums of its one plane (a mean)
+  bool divide = false;      // its prologue divides by a constant (the divide fragment)
   Sum(int64_t groups, int64_t wp, int64_t channels, int64_t combine = 0)
       : groups(groups), wp(wp), channels(channels), combine(combine) {
     if (groups <= 0 || wp <= 0 || channels <= 0 || channels % 64)
@@ -385,6 +391,7 @@ inline program_stream::WindowSelectors selectors(const Sum& recipe) {
   auto fields = sum_selectors();
   fields[program_stream::selector_index("combine")] = recipe.combine;
   fields[program_stream::selector_index("reduce")] = recipe.statistics;
+  fields[program_stream::selector_index("divide")] = recipe.divide;
   recipe.exports.select(fields);
   return fields;
 }

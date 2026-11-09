@@ -91,6 +91,7 @@
 #include "program_compiler.h"
 #include "program_coordination_bindings.h"
 #include "window_exports.h"
+#include "exact_division.h"
 
 #include <algorithm>
 #include <atomic>
@@ -4902,7 +4903,10 @@ void write_prologue_object(uint8_t* o, const XdnaLazySegment* seg, int64_t c0, i
   const XdnaAct act = seg ? seg->act : XdnaAct::None;
   const float slope = act == XdnaAct::Leaky ? seg->slope : act == XdnaAct::Relu ? 0.f : 1.f;
   const int32_t hdr[8] = {int32_t(wp), int32_t((h + 2) * wp), int32_t(m_total),
-                          int32_t(uint32_t(c10::BFloat16(slope).x) << 16), 1, int32_t(row0), 0, 0};
+                          // Bit 0: ReLU, whose backward mask differs from a zero slope
+                          // for NaN and infinite values (conv3x3w_kernel.cc epilogue_half).
+                          int32_t(uint32_t(c10::BFloat16(slope).x) << 16 | uint32_t(act == XdnaAct::Relu)),
+                          1, int32_t(row0), 0, 0};
   std::memcpy(o + 3072, hdr, sizeof hdr);
 }
 

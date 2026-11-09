@@ -6,6 +6,8 @@ half-grid rows (the split's layout; classes 1-4, the stride-2 conv's taps), a
 3x3 stride-1 pad-1 pool (class 0) and a 2x2 stride-2 pool (--kernel 2).  The
 prologue (act(x * scale + shift), LeakyReLU: negative values) runs first and
 pads with -inf (header word 6); the input's pads hold NaN (never read raw).
+The output rows at padding pixels and past the grid are 0 in both halves
+(max_mask), so a conv's dW reads the pool's rows in place.
 
 Runs with the system Python (pyxrt) on generic program images
 (tests/generic_streams.py, engine max with the prologue: no convolution
@@ -71,13 +73,22 @@ def reference(k, s, p):
 
 def compare(name, stream, xin, objs, k, s, p, height, width):
     wp, m_total, groups = h.geometry(B, height, width)
-    out = hw.bo(prog, nbytes=groups * 2048 * 128 * 2)
+    # Prefilled with 1.0: every row the stream does not write stays nonzero.
+    out = hw.bo(prog, np.full(groups * 2048 * 128, 0x3F80, np.uint16))
     hw.run(stream, {0: [(hw.bo(prog, xin), 0)], 1: [(hw.bo(prog, np.concatenate(objs)), 0)], 2: [(out, 0)]})
-    y = h.unpack_output(hw.get(out, groups * 2048 * 128 * 2), B, height, width, 128)
+    raw = hw.get(out, groups * 2048 * 128 * 2)
+    y = h.unpack_output(raw, B, height, width, 128)
     mx, ix = reference(k, s, p)
     dm, di = int((y[:, :C] != mx).sum()), int((y[:, C:] != ix).sum())
     check(f"{name} max == numpy", dm == 0, f"{dm} of {mx.size} differ")
     check(f"{name} window index == numpy (first max)", di == 0, f"{di} of {ix.size} differ")
+    # Raw row r is padded pixel r + wp + 1: rows at padding pixels or past the
+    # grid are 0 in both halves (max_mask), so a dW reads the rows in place.
+    q = np.arange(groups * 2048) + wp + 1
+    yy, xx = (q % ((height + 2) * wp)) // wp, q % wp
+    pad = (q >= m_total) | (yy < 1) | (yy > height) | (xx < 1) | (xx > width)
+    dp = int((raw.reshape(-1, 128)[pad] != 0).sum())
+    check(f"{name} padding rows are 0", dp == 0, f"{dp} values of {int(pad.sum())} rows nonzero")
 
 
 # Stride 2: the phases of x as half-grid rows of 4 C (phase 2a + b at (2a + b) C),
