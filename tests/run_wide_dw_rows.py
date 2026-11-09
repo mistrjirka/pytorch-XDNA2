@@ -11,6 +11,9 @@ with a skip): the 96-grid conv's dW X is that lazy composite, written as rows
 from its sources. Writing it through the tensor's host bytes instead would
 drop the 48-grid rows the backward still reads (one more host-row pack and a
 lazy write per step, measured on that variant).
+
+32 channels (unet's narrow layers, W 96 and 48): the rows are 64 wide and the
+dW reads one chunk; padded channels only reach dropped gradient columns.
 Gradients match CPU fp32 within the NPU bound.
 
 Run: PYTHONPATH=<repo> python tests/run_wide_dw_rows.py
@@ -81,7 +84,7 @@ def grads(c, x, t, dev, dtype, steps, count=False, net=Net):
     return g
 
 
-for c, w in ((64, 96), (128, 128)):
+for c, w in ((64, 96), (128, 128), (32, 96), (32, 48)):
     x = torch.randn(2, c, w, w, generator=torch.Generator().manual_seed(1))
     t = torch.randn(2, c, w, w, generator=torch.Generator().manual_seed(2))
     name = f"C {c} W {w}"

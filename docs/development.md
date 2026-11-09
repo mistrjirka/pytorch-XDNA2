@@ -3225,6 +3225,13 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   the tensor's host bytes: materializing a unet-style upsample + cat X dropped
   the 48-grid rows the backward still read, which then cost one more host-row
   pack per step. Test: `run_wide_dw_rows.py` (W 96, 128, upsample + cat).
+- Narrow dW operands: rows of a tensor whose channels end inside its last
+  64-channel chunk on an 8-channel boundary (unet's 32-channel layers) are
+  read in place (`conv_direct_input(.., partial_chunks)`, the planner's
+  activation copies too). bfp16 blocks are 8 channels, and in the dW sum over
+  pixels a padded X channel only reaches gradient columns past cin, a padded
+  dY channel only rows past cout, which the unpack drops. Only dW operands:
+  a conv reading such rows would sum the padded channels.
 - Input copies of convs that read cat / upsample parts (`Stage::copy_input`):
   when a 1-strip native dW reads such a conv's input as X and every part spans
   whole 128-channel blocks, the conv stage also writes one sum-engine copy per

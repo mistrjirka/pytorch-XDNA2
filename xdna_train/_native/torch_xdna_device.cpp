@@ -2934,7 +2934,9 @@ std::vector<XdnaPackSegment> stride2_phases(const std::vector<XdnaPackSegment>& 
 
 // Stage 6: the rows of x when the conv can read them as its input directly
 // (a host-written rows tensor in an NPU buffer, XdnaConvRows::npu), else null.
-std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x);
+// partial_chunks: a dW operand (dw_operand_rows), whose padded channels only
+// reach discarded gradient rows or columns.
+std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x, bool partial_chunks = false);
 
 // Stage 7: x as rows in an NPU buffer plus the per-channel pointwise the
 // conv prologue applies to them (seg null: the rows as they are), when a conv
@@ -3193,12 +3195,12 @@ struct XdnaConv3x3wDwRuntime {
       return r.strips == p.strips && r.wp == p.wp && row0 + size_t(last + rows) * 2 <= r.npu->bytes;
     };
     if (const auto x = direct_x(p, input); x.defined()) {
-      if (auto r = conv_direct_input(x); r && on_grid(*r, x.size(1))) {
+      if (auto r = conv_direct_input(x, true); r && on_grid(*r, x.size(1))) {
         p.x_rs = r->row_stride;
         p.x_bs = block_stride(*r, x.size(1));
       }
     }
-    if (auto r = conv_direct_input(grad_output); r && on_grid(*r, grad_output.size(1))) {
+    if (auto r = conv_direct_input(grad_output, true); r && on_grid(*r, grad_output.size(1))) {
       p.d_rs = r->row_stride;
       p.d_bs = block_stride(*r, grad_output.size(1));
     }
@@ -3257,10 +3259,10 @@ struct XdnaConv3x3wDwRuntime {
     // written after their kernel ran).
     if (p.x_rs) {
       const auto x = direct_x(p, input);
-      if (x.defined()) job.x_rows = conv_direct_input(x);
+      if (x.defined()) job.x_rows = conv_direct_input(x, true);
     }
     const bool x_phases = p.stride2;
-    if (p.d_rs) job.d_rows = conv_direct_input(grad_output);
+    if (p.d_rs) job.d_rows = conv_direct_input(grad_output, true);
     TORCH_CHECK(bool(job.x_rows) == (p.x_rs && !p.x_host) && bool(job.d_rows) == (p.d_rs && !p.d_host),
                 "XDNA conv3x3w_dw: direct operands changed after planning");
     xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
@@ -3275,7 +3277,7 @@ struct XdnaConv3x3wDwRuntime {
       ScopedMappedCpu pack_phase("npu_conv3x3w.dw.pack");
       if (lazy_debug()) {  // step 7 census: why a dW operand is a host pack
         const auto value = virtual_value_of(t);
-        const auto rows = conv_direct_input(t);
+        const auto rows = conv_direct_input(t, true);
         std::string form = "a host tensor";
         if (rows) form = "per-op rows on another grid";
         else if (value && value->composite != XdnaVirtualValue::Composite::None) form = "a composite value";
@@ -4808,7 +4810,7 @@ std::optional<RowsOperand> rows_operand(const at::Tensor& t, bool allow_slice = 
   return RowsOperand{std::move(rows), seg, value};
 }
 
-std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x) {
+std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x, bool partial_chunks) {
   if (!conv_direct_input_enabled() || !conv_rows_enabled()) return nullptr;
   auto op = rows_operand(x);
   // Per-op rows (block_stride 128) and zero-padded chain rows only: other
@@ -4825,11 +4827,18 @@ std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x) {
   const bool blocks = r.zero_padding && x.size(1) > r.row_stride && r.row_stride == 128 && r.block_stride % 2 == 0 &&
       r.block_stride >= r.row_stride;
   if (r.block_stride != 128 && !(r.zero_padding && (x.size(1) <= r.row_stride || blocks))) return nullptr;
-  // Whole 64-channel chunks only: a chunk's bfp16 blocks would mix in the
-  // channels after a partial one.  The DMA needs 4-byte aligned rows, and the
-  // dW pattern a group stride of 2048 rows below 2^20 words.
+  // Whole 64-channel chunks: a chunk's bfp16 blocks (8 channels) would mix in
+  // the channels after a partial one.  A dW operand may end inside its last
+  // chunk on an 8-channel boundary (partial_chunks): in the dW sum over
+  // pixels a padded X channel only reaches gradient columns past cin and a
+  // padded dY channel only rows past cout, which the unpack drops, so their
+  // content does not matter (unet's 32-channel rows, 64 or 128 wide).  The
+  // DMA needs 4-byte aligned rows, and the dW pattern a group stride of 2048
+  // rows below 2^20 words.
   const auto row0 = r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr);
-  if (x.size(1) % 64 != 0 || r.row_stride % 2 != 0 || r.row_stride >= dw_stream::kMaxDirectRowStride || row0 % 2 != 0) {
+  const int64_t whole = partial_chunks ? 8 : 64;
+  if (x.size(1) % whole != 0 || (x.size(1) <= r.row_stride && (x.size(1) + 63) / 64 * 64 > r.row_stride) ||
+      r.row_stride % 2 != 0 || r.row_stride >= dw_stream::kMaxDirectRowStride || row0 % 2 != 0) {
     return nullptr;
   }
   return op->rows;

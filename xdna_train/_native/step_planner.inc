@@ -1087,7 +1087,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     const auto& o = g[size_t(i)].out;
     const Tensor* out = !o.empty() && o[0] ? &*o[0]
         : catalogue().in_place.count(g[size_t(i)].op) ? T(g[size_t(i)], 0) : nullptr;
-    if (!out || out->sizes.size() != 4 || out->sizes[1] % 64) return false;
+    // Whole 8-channel groups (bfp16 blocks): the copy writes whole 64-channel
+    // planes, and the dW drops the gradient columns of padded channels
+    // (conv_direct_input partial_chunks).
+    if (!out || out->sizes.size() != 4 || out->sizes[1] % 8) return false;
     for (int j = i + 1; j < nn; ++j) {
       const auto& n = g[size_t(j)];
       const Lowering* low = catalogue().find(n.op);
