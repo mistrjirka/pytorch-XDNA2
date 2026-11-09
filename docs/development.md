@@ -3209,7 +3209,11 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   scalar operation `act` writes act(BN(z)) for a 1-strip native dW's X.
   In-place activations (`relu_`) get one too. A 1x1 stride-1 dW counts as
   native: `dw_by_3x3` runs it as the centre tap of the 3x3 dW of the same X
-  (`Center`), so it reads the same rows (`run_center_dw_rows.py`).
+  (`Center`), so it reads the same rows (`run_center_dw_rows.py`). A
+  transposed 4x4 stride-2 dW is the 3x3 dW with the conv's input as its dY
+  (`TransposedPhases`), so the same rows serve as dY (`run_phase_rows_dw.py`).
+  Its X (the phase split of the gradient) is still a host transform (TODO:
+  the dX split's rows, zero-padded and attached to the gradient).
 - Input copies of convs that read cat / upsample parts (`Stage::copy_input`):
   when a 1-strip native dW reads such a conv's input as X and every part spans
   whole 128-channel blocks, the conv stage also writes one sum-engine copy per

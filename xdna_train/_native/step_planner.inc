@@ -1107,8 +1107,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       if (native && native->work.recipe.strips == 1 && !native->work.recipe.stride2) return true;
       // A 1x1 stride-1 dW (style_net's conv12) is the centre tap of the 3x3
       // dW of the same X (dw_by_3x3 Center passes X unchanged): the same rows.
+      // A transposed 4x4 stride-2 dW is the 3x3 dW with the conv's input as
+      // its dY (dw_by_3x3 TransposedPhases): the same rows, read as dY.
       if (const auto operands = transformed_dw_operands(n);
-          operands && std::holds_alternative<dw_operand_geometry::Center>(operands->primary.transform)) {
+          operands && (std::holds_alternative<dw_operand_geometry::Center>(operands->primary.transform) ||
+                       std::holds_alternative<dw_operand_geometry::TransposedPhases>(operands->primary.transform))) {
         const auto& e = operands->primary;
         const auto inner = dw_execution::declare_native({e.input, e.gradient, e.weight, 1, 1, false}, conv3x3w_strips,
                                                         program_stream::catalogue());

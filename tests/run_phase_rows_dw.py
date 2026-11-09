@@ -146,5 +146,51 @@ for c in (64, 128):
     for n in g:
         ok, err, bound = within(g[n], b[n], f[n])
         check(f"{name}: {n} gradient within the NPU bound", ok, f"{err:.4f} <= {bound:.4f}")
+
+
+class Up4(nn.Module):
+    """conv-BN-ReLU, then a transposed 4x4 stride-2 conv-ReLU (an autoencoder
+    decoder) and a conv: the transposed dW is the 3x3 dW with the ReLU output as its
+    dY (TransposedPhases), so that ReLU gets an activation copy (zero-padded
+    rows) the dW reads in place."""
+
+    def __init__(self, c):
+        super().__init__()
+        self.c0 = nn.Conv2d(c, c, 3, padding=1, bias=False)
+        self.b0 = nn.BatchNorm2d(c)
+        self.t1 = nn.ConvTranspose2d(c, c // 2, 4, stride=2, padding=1)
+        self.c2 = nn.Conv2d(c // 2, c // 2, 3, padding=1, bias=False)
+
+    def forward(self, x):
+        return self.c2(torch.relu(self.t1(torch.relu(self.b0(self.c0(x))))))
+
+
+def grads_up(c, x, t, dev, dtype, steps, count=False):
+    torch.manual_seed(0)
+    m = Up4(c).to(dev, dtype)
+    xd, td = x.to(dev, dtype), t.to(dev, dtype)
+    for step in range(steps):
+        if count and step == steps - 1:
+            xdna_train.device.reset_mapped_cpu_stats()
+        m.zero_grad(set_to_none=True)
+        (m(xd).float() * td.float()).sum().backward()
+        g = {n: p.grad.cpu().float() for n, p in m.named_parameters() if p.grad is not None}
+    if count:
+        return g, xdna_train.device.mapped_cpu_stats().get("npu_conv3x3w.dw.pack", {"calls": 0})["calls"]
+    return g
+
+
+for c in (128, 256):
+    x = torch.randn(8, c, 8, 8, generator=torch.Generator().manual_seed(1))
+    t = torch.randn(8, c // 2, 16, 16, generator=torch.Generator().manual_seed(2))
+    name = f"transposed 4x4 stride 2, C {c}"
+    g, packs = grads_up(c, x, t, "xdna", torch.bfloat16, 3, count=True)
+    # c0's X (the input), t1's X (the phase split of its dY), c2's loss dY.
+    check(f"{name}: dW host packs per step: t1's dY read in place", packs == 3, str(packs))
+    b = grads_up(c, x, t, "cpu", torch.bfloat16, 1)
+    f = grads_up(c, x, t, "cpu", torch.float32, 1)
+    for n in g:
+        ok, err, bound = within(g[n], b[n], f[n])
+        check(f"{name}: {n} gradient within the NPU bound", ok, f"{err:.4f} <= {bound:.4f}")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)
