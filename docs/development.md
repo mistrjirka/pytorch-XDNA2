@@ -3208,7 +3208,9 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
 
 - Activation copy stages (`dw_input` in the planner): a sum stage with the
   scalar operation `act` writes act(BN(z)) for a 1-strip native dW's X.
-  In-place activations (`relu_`) get one too.
+  In-place activations (`relu_`) get one too. A 1x1 stride-1 dW counts as
+  native: `dw_by_3x3` runs it as the centre tap of the 3x3 dW of the same X
+  (`Center`), so it reads the same rows (`run_center_dw_rows.py`).
 - BatchNorm-backward sum outputs (both sources through an enabled prologue).
 - Max pool outputs: the max engine's output tile holds the max over whatever
   the taps read at padding pixels. `max_mask` (`conv3x3w_kernel.cc`, selected

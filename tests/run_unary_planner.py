@@ -108,7 +108,10 @@ check("a broadcast product of two exports joins their forward submission",
 forward, _, _, plan = placements([lambda o: torch.tanh(o[:, :3]) - blend(o)], kernel=1, plan_too=True)
 differences = [w for _, op, w in plan["placement"] if op.startswith("aten::sub")]
 check("a difference of NPU stages joins their forward submission",
-      forward[-1] == "add" and forward.count("add") == 2 and any(w.endswith(" add") for w in differences),
+      # Count only the adds after the head conv's exports: with a 1x1 head the
+      # LeakyReLU before it is also an add (copy stage for the 1x1 dW's X).
+      forward[-1] == "add" and forward[forward.index("unary"):].count("add") == 2
+      and any(w.endswith(" add") for w in differences),
       str((forward, differences)))
 # Operations with a constant: x's prologue times ones, stages of the same
 # submission (lab04's (t + 1) / 2 and 1 - mask).
