@@ -5,7 +5,9 @@ into zero-padded rows its dW reads in place.
 Two 128-channel conv-BN-ReLU branches, cat to 256 channels (style_net's
 decoder: optionally a nearest 2x upsample of the cat), then a conv.  Each
 cat part spans whole 128-channel blocks, so the reading conv's stage writes
-one sum-engine copy per block (step_plan::Stage::copy_input).  Per step the
+one sum-engine copy per block (step_plan::Stage::copy_input).
+Narrow parts (unet's 128 + 64 and 64 + 32): one copy per 64-channel chunk,
+written at its channel offset into the copy's block rows.  Per step the
 only dW host packs are c0's X (the image) and c2's dY (the loss gradient).
 Gradients match CPU fp32 within the NPU bound.
 
@@ -35,13 +37,13 @@ def check(name, ok, detail=""):
 
 
 class Net(nn.Module):
-    def __init__(self, up):
+    def __init__(self, up, ca=128, cb=128):
         super().__init__()
-        self.c0 = nn.Conv2d(64, 128, 3, padding=1, bias=False)
-        self.b0 = nn.BatchNorm2d(128)
-        self.c1 = nn.Conv2d(128, 128, 3, padding=1, bias=False)
-        self.b1 = nn.BatchNorm2d(128)
-        self.c2 = nn.Conv2d(256, 8, 3, padding=1)
+        self.c0 = nn.Conv2d(64, ca, 3, padding=1, bias=False)
+        self.b0 = nn.BatchNorm2d(ca)
+        self.c1 = nn.Conv2d(ca, cb, 3, padding=1, bias=False)
+        self.b1 = nn.BatchNorm2d(cb)
+        self.c2 = nn.Conv2d(ca + cb, 8, 3, padding=1)
         self.up = up
 
     def forward(self, x):
@@ -53,9 +55,9 @@ class Net(nn.Module):
         return self.c2(y)
 
 
-def grads(up, x, t, dev, dtype, steps, count=False):
+def grads(up, x, t, dev, dtype, steps, count=False, ca=128, cb=128):
     torch.manual_seed(0)
-    m = Net(up).to(dev, dtype)
+    m = Net(up, ca, cb).to(dev, dtype)
     xd, td = x.to(dev, dtype), t.to(dev, dtype)
     for step in range(steps):
         if count and step == steps - 1:
@@ -72,16 +74,21 @@ def grads(up, x, t, dev, dtype, steps, count=False):
     return g
 
 
-for up in (False, True):
+# (up, ca, cb, host dW packs per step).  64+32: the 32-channel branch's
+# gradient slice starts at channel 64, not a block boundary, so its BatchNorm
+# backward runs per op and c1's dY arrives as 32-wide rows the dW cannot read.
+# TODO(step 7): backward stages reading slices at 64-channel offsets.
+for up, ca, cb, want in ((False, 128, 128, 2), (True, 128, 128, 2), (False, 128, 64, 2), (True, 128, 32, 2),
+                         (True, 64, 32, 3)):
     s = 32 if up else 16
     x = torch.randn(8, 64, 16, 16, generator=torch.Generator().manual_seed(1))
     t = torch.randn(8, 8, s, s, generator=torch.Generator().manual_seed(2))
-    name = "upsampled cat" if up else "cat"
-    g, packs, copies = grads(up, x, t, "xdna", torch.bfloat16, 3, count=True)
+    name = ("upsampled cat" if up else "cat") + f" {ca}+{cb}"
+    g, packs, copies = grads(up, x, t, "xdna", torch.bfloat16, 3, count=True, ca=ca, cb=cb)
     check(f"{name}: the conv copies its input once per step", copies == 1, str(copies))
-    check(f"{name}: dW host packs per step: c0's X and c2's loss gradient only", packs == 2, str(packs))
-    b = grads(up, x, t, "cpu", torch.bfloat16, 1)
-    f = grads(up, x, t, "cpu", torch.float32, 1)
+    check(f"{name}: dW host packs per step: {want}", packs == want, str(packs))
+    b = grads(up, x, t, "cpu", torch.bfloat16, 1, ca=ca, cb=cb)
+    f = grads(up, x, t, "cpu", torch.float32, 1, ca=ca, cb=cb)
     for n in g:
         ok, err, bound = within(g[n], b[n], f[n])
         check(f"{name}: {n} gradient within the NPU bound", ok, f"{err:.4f} <= {bound:.4f}")

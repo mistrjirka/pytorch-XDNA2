@@ -3238,8 +3238,15 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   input block (the part times ones, its prologue applied, after the merges of
   upsampled parts). The copy becomes the input's value once the submission
   completes. The write epoch stays: the data does not change, only its form
-  (`run_cat_copy_rows.py`). Narrow parts (unet's 192 = 128 + 64) and boundary
-  parts (style_net's image) are still packed on the host.
+  (`run_cat_copy_rows.py`). Narrow parts (unet's 192 = 128 + 64, 96 = 64 +
+  32): one copy per 64-channel chunk, written at its channel offset into
+  block rows (the sum's output row stride, `_o`). Every part but the last must
+  be whole chunks, the last whole 8-channel groups: the dW drops the padded
+  columns. A part whose prologue a coefficient stage writes gets no copy (its
+  objects exist only in the conv's own B buffers). Boundary parts (style_net's
+  image) are still packed on the host. TODO(step 7): a backward stage reading
+  a gradient slice at a 64-channel offset (64 + 32: c1's dY arrives as 32-wide
+  per-op rows).
 - BatchNorm-backward sum outputs (both sources through an enabled prologue).
 - Max pool outputs: the max engine's output tile holds the max over whatever
   the taps read at padding pixels. `max_mask` (`conv3x3w_kernel.cc`, selected

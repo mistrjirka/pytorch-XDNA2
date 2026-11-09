@@ -793,7 +793,11 @@ def stream_schedule(*,
     c_rs = out_rs or N
     c_elems = groups * GROUP_OUT_ROWS * (out_rs or out_w)
     if add:  # rows of the sources' width, 4096 per group
-        c_rs = NH * chunks
+        # out_rs: wider output rows, so a one-plane copy lands at its channel
+        # offset (the host points C there) in rows of a whole block: a narrow
+        # cat part's dW copy (chain_executor InputCopy).
+        assert not out_rs or out_rs >= NH * chunks, "sum output rows hold every plane"
+        c_rs = out_rs or NH * chunks
         c_elems = groups * 2 * GROUP_OUT_ROWS * c_rs
     OBJ = k * N // 8 * 9 // 2               # one B object in bf16 elements (9216 B)
     C_REGION = 1 << 27   # forward coef / exports: C region j's patches go to its own buffer (host)

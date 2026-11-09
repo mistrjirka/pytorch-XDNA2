@@ -357,6 +357,9 @@ struct Sum {
   Exports exports{};  // forward unary exports of its one 64-channel plane
   bool statistics = false;  // per-channel sums of its one plane (a mean)
   bool divide = false;      // its prologue divides by a constant (the divide fragment)
+  // Output rows wider than its planes (_o): a one-plane copy written at a
+  // channel offset of whole-block rows (a narrow cat part's dW copy).
+  int64_t output_stride = 0;
   Sum(int64_t groups, int64_t wp, int64_t channels, int64_t combine = 0)
       : groups(groups), wp(wp), channels(channels), combine(combine) {
     if (groups <= 0 || wp <= 0 || channels <= 0 || channels % 64)
@@ -418,6 +421,9 @@ inline Descriptor describe(const Sum& recipe, const InputLayouts& inputs) {
   if (recipe.exports.count && stream.chunks != 1) throw std::runtime_error("sum exports need one 64-channel plane");
   // Statistics: one stream sums at most two planes (one 128-channel block).
   if (recipe.statistics && stream.chunks > 2) throw std::runtime_error("sum statistics need at most two 64-channel planes");
+  if (recipe.output_stride && (recipe.output_stride < 64 * stream.chunks || recipe.output_stride % 128))
+    throw std::runtime_error("sum output rows hold every plane, whole blocks");
+  stream.out_rs = recipe.output_stride;
   recipe.exports.apply(stream, 0);
   return stream;
 }

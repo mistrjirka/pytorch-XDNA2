@@ -1380,7 +1380,12 @@ struct Exec : ExecBase {
     std::optional<NormalRecipe> recipe;  // declared with the schedule
     std::shared_ptr<Conv3x3wPacked> out;
     std::vector<size_t> streams;         // per copy: its stream
-    std::vector<std::pair<const Part*, int64_t>> blocks;  // per copy: the part, its block
+    // Per copy: the part and its block, or (planes) the part's 64-channel chunk.
+    std::vector<std::pair<const Part*, int64_t>> blocks;
+    // Narrow parts (a part not whole 128-channel blocks, unet's 128 + 64):
+    // one copy per 64-channel chunk, written at its channel offset into the
+    // output's block rows (the sum's out_rs).
+    bool planes = false;
     std::vector<std::shared_ptr<Conv3x3wPacked>> b;
     Target ones{};
     at::Tensor input;  // the conv's input (results finish the node, releasing its arguments)
@@ -1913,30 +1918,51 @@ struct Exec : ExecBase {
   void streams_input_copy(size_t k) {
     auto& copy = input_copy[k];
     if (!copy.recipe) return;
-    for (const auto& pt : parts[k])
-      if (pt.c % 128 || pt.src.rs != 128 || pt.ch0 % 2) return;  // TODO(step 7): narrow parts
+    // A part whose prologue the coefficient stage writes (src.coef) has its
+    // objects only in the conv's own B buffers, never in a copy's.
+    bool whole = true, planes = cin[k] > 64;
+    for (size_t i = 0; i < parts[k].size(); ++i) {
+      const auto& pt = parts[k][i];
+      if (pt.src.coef || pt.src.raw) return;
+      whole = whole && pt.c % 128 == 0 && pt.src.rs == 128 && pt.ch0 % 2 == 0;
+      // Planes: every part from a chunk start, whole chunks but the last
+      // (8-channel groups: the dW drops padded columns), rows of whole chunks.
+      planes = planes && pt.src.rs % 64 == 0 && (i + 1 == parts[k].size() ? pt.c % 8 == 0 : pt.c % 64 == 0);
+    }
+    if (!whole && !planes) return;
+    copy.planes = !whole;
     copy.out = g.out(g.output_plan(g.gs * kSumGroupRows, cin[k]));
     copy.ones = ones_source(Grid::bw(cin[k])).at[0];
     copy.input = *tensor_arg(node(k), 0);
-    window_stream::InputLayouts layouts{};
-    layouts[0] = {128, 1};
-    layouts[1] = {128, 1};
-    const auto descriptor = window_stream::describe(copy.recipe->recipe, layouts);
-    for (const auto& pt : parts[k])
-      for (size_t b = 0; b < pt.src.at.size(); ++b) {
+    for (const auto& pt : parts[k]) {
+      window_stream::InputLayouts layouts{};
+      layouts[0] = {copy.planes ? pt.src.rs : 128, 1};
+      layouts[1] = {128, 1};
+      auto recipe = copy.recipe->recipe;
+      if (copy.planes) {
+        auto& sum = std::get<window_stream::Sum>(recipe);
+        sum.channels = 64;
+        sum.output_stride = Grid::bw(cin[k]);
+      }
+      const auto descriptor = window_stream::describe(recipe, layouts);
+      const int64_t n = copy.planes ? (pt.c + 63) / 64 : int64_t(pt.src.at.size());
+      for (int64_t b = 0; b < n; ++b) {
         copy.streams.push_back(stream.size());
-        copy.blocks.push_back({&pt, int64_t(b)});
+        copy.blocks.push_back({&pt, b});
         add_stream(stream, descriptor);
       }
+    }
   }
   void host_input_copy(size_t k) {
     auto& copy = input_copy[k];
     for (const auto& [pt, b] : copy.blocks) {
-      auto bb = acquire_packed(4 * kObj);
+      const int64_t planes = copy.planes ? 1 : 2;
+      auto bb = acquire_packed(static_cast<size_t>(2 * planes) * kObj);
       auto* o = static_cast<uint8_t*>(bb->ptr);
-      for (int64_t ch = 0; ch < 2; ++ch) {
-        object(o + static_cast<size_t>(ch * 2) * kObj, pt->src, b * 2 + ch, pt->c);
-        object(o + static_cast<size_t>(ch * 2 + 1) * kObj, Src{}, b * 2 + ch, pt->c);
+      for (int64_t ch = 0; ch < planes; ++ch) {
+        const int64_t chunk = copy.planes ? b : b * 2 + ch;
+        object(o + static_cast<size_t>(ch * 2) * kObj, pt->src, chunk, pt->c);
+        object(o + static_cast<size_t>(ch * 2 + 1) * kObj, Src{}, chunk, pt->c);
       }
       copy.b.push_back(bb);
       sync(bb);
@@ -1947,8 +1973,19 @@ struct Exec : ExecBase {
     for (size_t i = 0; i < copy.streams.size(); ++i) {
       const auto& [pt, b] = copy.blocks[i];
       auto& t = targets[copy.streams[i]];
-      t[0] = {pt->src.at[size_t(b)], copy.ones};
       t[1] = {{copy.b[i]->bo, 0}};
+      if (copy.planes) {
+        // Chunk b of the part (64 channels of its rows, block by block) into
+        // chunk ch0 + b of the output: block q / 2, channels 64 (q % 2).
+        const int64_t per = pt->src.rs / 64, q = pt->ch0 + b;
+        Target in = pt->src.at[size_t(b / per)], out = g.block(copy.out, cin[k], q / 2, true);
+        in.off += static_cast<uint64_t>(b % per) * 128;
+        out.off += static_cast<uint64_t>(q % 2) * 128;
+        t[0] = {in, copy.ones};
+        t[2] = {out};
+        continue;
+      }
+      t[0] = {pt->src.at[size_t(b)], copy.ones};
       t[2] = {g.block(copy.out, cin[k], pt->ch0 / 2 + b, true)};
     }
   }
