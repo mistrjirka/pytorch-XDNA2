@@ -689,6 +689,11 @@ struct XdnaConvRows {
   // Every padding position, margin and tail row reads zero (an activation
   // copy stage's rows): a reader without a prologue (the dW) may read them.
   bool zero_padding = false;
+  // The channels past the tensor's, up to the row's chunk end, read zero (an
+  // input copy whose last part is host rows): a dW may read a channel count
+  // that ends inside a bfp16 group (195 = 128 + 64 + 3), since zeros do not
+  // move the group's shared exponent.
+  bool zero_channels = false;
 };
 
 // A lazy value (XDNA_LAZY_POINTWISE): its segments concatenated along the
@@ -4838,7 +4843,7 @@ std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& x, bool partia
   // rows below 2^20 words.
   const auto row0 = r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr);
   const int64_t whole = partial_chunks ? 8 : 64;
-  if (x.size(1) % whole != 0 || (x.size(1) <= r.row_stride && (x.size(1) + 63) / 64 * 64 > r.row_stride) ||
+  if ((x.size(1) % whole != 0 && !(partial_chunks && r.zero_channels)) || (x.size(1) <= r.row_stride && (x.size(1) + 63) / 64 * 64 > r.row_stride) ||
       r.row_stride % 2 != 0 || r.row_stride >= dw_stream::kMaxDirectRowStride || row0 % 2 != 0) {
     return nullptr;
   }

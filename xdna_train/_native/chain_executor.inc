@@ -653,6 +653,7 @@ struct OutsideSource {
   std::vector<Target> at;
   int64_t rs = 0;
   std::optional<XdnaLazySegment> seg;
+  bool zero_channels = false;  // host rows of a plain tensor: padded channels 0 (host_rows)
 };
 bool same_row_publication(const XdnaConvRows& a, const XdnaConvRows& b) {
   return a.buffer == b.buffer && a.npu == b.npu && a.base == b.base && a.block_stride == b.block_stride &&
@@ -720,6 +721,7 @@ std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, 
     keep.push_back(v);
   }
   s.rs = Grid::pad(t.size(1));  // host_rows
+  s.zero_channels = !s.seg;
   if (!rows) {
     s.at = {host.rows(*plain, g)};
   } else {
@@ -1226,6 +1228,7 @@ struct Source {
   std::optional<XdnaLazySegment> seg;
   bool coef = false;
   bool raw = false;  // no prologue: the pad rows carry stem-shift data
+  bool zero_channels = false;  // OutsideSource::zero_channels
 };
 
 // Plan B3: the forward chain executor as phases (geometry, buffers, sources,
@@ -1783,6 +1786,7 @@ struct Exec : ExecBase {
       if (!sg.scale.empty() || sg.act != XdnaAct::None) pt.src.seg = sg;
       pt.src.rs = o->rs;
       if (sg.up == 1) {
+        pt.src.zero_channels = o->zero_channels && !pt.src.seg;
         pt.src.at = o->at;
       } else {
         if ((o->rs != 64 && o->rs != 128) || g.B * ghalf.H * ghalf.W * o->rs % 256) return false;  // conv3x3w MERGE_OBJ
@@ -1927,7 +1931,11 @@ struct Exec : ExecBase {
       whole = whole && pt.c % 128 == 0 && pt.src.rs == 128 && pt.ch0 % 2 == 0;
       // Planes: every part from a chunk start, whole chunks but the last
       // (8-channel groups: the dW drops padded columns), rows of whole chunks.
-      planes = planes && pt.src.rs % 64 == 0 && (i + 1 == parts[k].size() ? pt.c % 8 == 0 : pt.c % 64 == 0);
+      // A last part of host rows (an image) may end anywhere: its padded
+      // channels are 0 (XdnaConvRows::zero_channels).
+      const bool last = i + 1 == parts[k].size();
+      planes = planes && pt.src.rs % 64 == 0 &&
+               (last ? pt.c % 8 == 0 || pt.src.zero_channels : pt.c % 64 == 0);
     }
     if (!whole && !planes) return;
     copy.planes = !whole;
@@ -1995,6 +2003,7 @@ struct Exec : ExecBase {
     auto& copy = input_copy[k];
     if (copy.streams.empty()) return;
     auto r = g.rows_tensor(copy.out, cin_r[k], 0, true);
+    virtual_value_of(r)->rows->zero_channels = parts[k].back().src.zero_channels;
     auto* allocation = allocation_from_tensor(copy.input);
     {
       std::lock_guard<std::mutex> guard(allocation->virtual_mutex);

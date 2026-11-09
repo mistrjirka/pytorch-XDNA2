@@ -2285,10 +2285,15 @@ Plan plan_step(const Graph& g) {
           // per 64-channel chunk (the executor's planes): every part but the
           // last whole chunks, the last whole 8-channel groups (the dW drops
           // padded columns), unet's 128 + 64 and 64 + 32.
-          // TODO(step 7): boundary parts (style_net's 3-channel image).
-          bool chunks = parts->fixed();
-          for (size_t i = 0; chunks && i < parts->inputs.size(); ++i)
-            chunks = parts->inputs[i].channels % (i + 1 == parts->inputs.size() ? 8 : 64) == 0;
+          // A boundary last part (style_net's and the lab models' 3-channel
+          // image) may end anywhere: the executor copies it only from host
+          // rows, whose padded channels are 0, else the dW packs X as before.
+          bool chunks = true;
+          for (size_t i = 0; chunks && i < parts->inputs.size(); ++i) {
+            const auto& part = parts->inputs[i];
+            const bool boundary = std::holds_alternative<value_views::BoundaryValue>(part.source);
+            chunks = i + 1 == parts->inputs.size() ? part.channels % 8 == 0 || boundary : part.channels % 64 == 0;
+          }
           for (int j = int(node) + 1; fits && chunks && !stage.copy_input && j < int(g.size()); ++j) {
             const auto& n = g[size_t(j)];
             const Lowering* low = catalogue().find(n.op);

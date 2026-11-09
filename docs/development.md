@@ -3243,8 +3243,12 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   block rows (the sum's output row stride, `_o`). Every part but the last must
   be whole chunks, the last whole 8-channel groups: the dW drops the padded
   columns. A part whose prologue a coefficient stage writes gets no copy (its
-  objects exist only in the conv's own B buffers). Boundary parts (style_net's
-  image) are still packed on the host. TODO(step 7): a backward stage reading
+  objects exist only in the conv's own B buffers). A last part that is a host
+  tensor (style_net's and the lab models' 3-channel image: 195 = 128 + 64 + 3)
+  is copied from its host rows, whose padded channels are 0, so the copy's
+  rows carry `XdnaConvRows::zero_channels` and the dW reads a channel count
+  that ends inside a bfp16 group (zeros do not move the group's exponent).
+  Other boundary parts keep the host pack. TODO(step 7): a backward stage reading
   a gradient slice at a 64-channel offset (64 + 32: c1's dY arrives as 32-wide
   per-op rows).
 - All of this needs the forward and its backward in one graph: the planner
