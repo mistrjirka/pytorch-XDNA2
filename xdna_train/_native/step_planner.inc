@@ -1124,8 +1124,6 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   // the producer's prologue applied) instead of the split, and the dW reads
   // them: no host phase split and pack of X every step.  Rows of 4 C channels
   // the dW can read directly only (dw_stream::kMaxDirectRowStride).
-  // TODO: C >= 256 (resnet18 layer4: 2 X packs per step) needs the phase
-  // rows as 128-channel blocks the dW steps between.
   auto dw_phase_input = [&](int i) {
     const auto* x = T(g[size_t(i)], 0);
     if (!x || x->sizes.size() != 4 || x->sizes[1] % 64 || 4 * x->sizes[1] >= dw_stream::kMaxDirectRowStride) return false;

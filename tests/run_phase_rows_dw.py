@@ -2,8 +2,8 @@
 """Hardware: a stride-2 input's phases come from the phase run, read by the dW.
 
 A ResNet downsample block (conv-BN-ReLU, then a 3x3 stride-2 conv and a 1x1
-stride-2 shortcut of that ReLU output), for 64 and 128 input channels (phase
-rows of 256 and 512 channels).
+stride-2 shortcut of that ReLU output), for 64, 128 and 256 input channels (phase
+rows of 256, 512 and 1024 channels).
 
 1. Shortcut created first (s = ds(h); c2(...) + s): autograd records the
    main path's backward first, so the block input's act backward runs as one
@@ -82,7 +82,8 @@ def grads(c, first, x, t, dev, dtype, steps, count=False):
     return g
 
 
-for c in (64, 128):
+# C 256: phase rows of 1024 channels (resnet18 layer4's downsample).
+for c in (64, 128, 256):
     x = torch.randn(8, c, 16, 16, generator=torch.Generator().manual_seed(1))
     t = torch.randn(8, 2 * c, 8, 8, generator=torch.Generator().manual_seed(2))
     for first in (True, False):
