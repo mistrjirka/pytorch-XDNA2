@@ -624,6 +624,7 @@ struct HostInputs {
     auto buf = acquire_packed(per * static_cast<size_t>(nb));
     {
       ScopedMappedCpu phase("npu_conv3x3w.src_rows");
+      if (lazy_debug()) std::fprintf(stderr, "lazy host rows %s (128-channel blocks)\n", c10::str(t.sizes()).c_str());
       std::memset(buf->ptr, 0, buf->bytes);
       ensure_host_current(t);
       const auto src = cpu_alias_unchecked(t);
@@ -3048,9 +3049,34 @@ struct Exec : ExecBase {
       one = cached;
     }
     Src s;
-    s.at.assign(size_t(blocks), host.rows(one, g));
+    s.at.assign(size_t(blocks), ones_host_rows(one, g));
     s.rs = Grid::pad(one.size(1));
     return s;
+  }
+  // The ones tensor's host rows, packed once per shape and row geometry and
+  // kept for the process: a constant needs no pack per submission (lab04 packed
+  // it for every act copy and x op c stage).  Taken outside the replay arena,
+  // as ones_rows: no flush owns it, and the NPU only reads it.
+  Target ones_host_rows(const at::Tensor& one, const Grid& g) const {
+    const int64_t groups = R::ceil_div(g.read_rows, R::kGroupOutRows), rs = Grid::pad(one.size(1));
+    static std::mutex mutex;
+    static auto* packs = new std::map<std::array<int64_t, 7>, std::shared_ptr<Conv3x3wPacked>>();  // process lifetime
+    const std::array<int64_t, 7> key{one.size(0), one.size(1), one.size(2), one.size(3), g.wp, g.m_total, groups};
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& buf = (*packs)[key];
+    if (!buf) {
+      TORCH_CHECK(g.wp == one.size(3) + 2, "XDNA chain: ones rows need an untiled grid");
+      const size_t bytes = static_cast<size_t>(groups * 2048 + conv_win_span(g.wp)) * size_t(rs) * 2;
+      auto fresh = acquire_packed_fresh(bytes);
+      std::memset(fresh->ptr, 0, fresh->bytes);
+      xdna_nchw_to_rows_bf16(static_cast<const uint16_t*>(cpu_alias_unchecked(one).const_data_ptr()),
+                             static_cast<uint16_t*>(fresh->ptr), int(one.size(0)), int(one.size(1)),
+                             int(one.size(2)), int(one.size(3)), int(rs));
+      TORCH_CHECK(shim_bo_sync_to_device(fresh->bo) == 0, "failed to sync chain ones rows: ", shim_last_error());
+      fresh->host_dirty = false;
+      buf = std::move(fresh);
+    }
+    return {buf->bo, 0};
   }
   bool prepare_sum_inputs(size_t k) {
     if (!S[k].scalar.empty()) {
@@ -3093,8 +3119,10 @@ struct Exec : ExecBase {
 
   bool sources() {
     phase.emplace("npu_chain.fwd_inputs");
-    for (size_t k = 0; k < n_st; ++k)
+    for (size_t k = 0; k < n_st; ++k) {
+      if (lazy_debug()) std::fprintf(stderr, "lazy sources of #%lu %s\n", (unsigned long)node(k).seq, node(k).op.schema().name().c_str());  // census: names the reader of the host rows that follow
       if (!(this->*S[k].handler->prepare_inputs)(k)) return false;
+    }
 
     for (size_t k = 0; k < n_st; ++k) {
       if (!tc[k]) continue;
@@ -5072,6 +5100,7 @@ struct Exec : ExecBase {
     // Each Epi stage's mask (the activation input's rows and BatchNorm affine)
     // and the rows its dot phase reads (its consumer's input, if another).
     for (size_t k = 0; k < n_st; ++k) {
+      if (lazy_debug()) std::fprintf(stderr, "lazy sources of #%lu %s\n", (unsigned long)node(k).seq, node(k).op.schema().name().c_str());  // census: names the reader of the host rows that follow
       if (!(this->*stage_handlers[k]->prepare_mask)(k)) return false;
     }
 
@@ -5079,6 +5108,7 @@ struct Exec : ExecBase {
     // one is the extra source below).
     for (size_t k = 0; k < n_st; ++k) {
       if (!S[k].input_plan.gradient) continue;
+      if (lazy_debug()) std::fprintf(stderr, "lazy sources of #%lu %s\n", (unsigned long)node(k).seq, node(k).op.schema().name().c_str());  // census: names the reader of the host rows that follow
       if (!prepare_outside(k)) return false;
     }
 
@@ -5087,6 +5117,7 @@ struct Exec : ExecBase {
     // stage's output; FromOutside: the outside gradient; FromDx2: the merge's).
     // Epi stage k block ob's mask / dot rows.
     for (size_t k = 0; k < n_st; ++k) {
+      if (lazy_debug()) std::fprintf(stderr, "lazy sources of #%lu %s\n", (unsigned long)node(k).seq, node(k).op.schema().name().c_str());  // census: names the reader of the host rows that follow
       if (!(this->*stage_handlers[k]->prepare_rows)(k)) return false;
     }
     // FromDx2: dY's grid and the first of its 5 streams (4 phases, the merge);
@@ -5101,6 +5132,7 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       const auto* up = S[k].input_plan.upsample();
       if (!up) continue;
+      if (lazy_debug()) std::fprintf(stderr, "lazy sources of #%lu %s\n", (unsigned long)node(k).seq, node(k).op.schema().name().c_str());  // census: names the reader of the host rows that follow
       if (const auto* read = std::get_if<gradient_source::Read>(&up->source)) {
         // The original tensor read already includes its channel slice.
         const auto& u = planned_tensor(*read);

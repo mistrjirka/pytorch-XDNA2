@@ -3251,6 +3251,12 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   Other boundary parts keep the host pack. TODO(step 7): a backward stage reading
   a gradient slice at a 64-channel offset (64 + 32: c1's dY arrives as 32-wide
   per-op rows).
+- The ones source of an act copy or an x op c stage (x * 1, then x's
+  prologue) is one constant buffer per shape and row geometry, packed once per
+  process outside the replay arena (`ones_host_rows`). Packed per submission
+  it was half of lab04's host row packs (30 -> 14 per step). The debug log
+  (`XDNA_LAZY_GRAPH_DEBUG`) names the stage that reads each remaining host
+  rows pack ("lazy sources of #N", then "lazy host rows").
 - All of this needs the forward and its backward in one graph: the planner
   only places a copy when it sees the dW that reads it. A mid-step `.item()`
   ran everything pending, so torchvision's `Normalize` (it checks

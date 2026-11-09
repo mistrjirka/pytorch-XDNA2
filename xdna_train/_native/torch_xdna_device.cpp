@@ -4878,6 +4878,9 @@ std::optional<ConvPrologueInput> conv_prologue_input(const at::Tensor& x) {
 std::shared_ptr<XdnaConvRows> host_rows(const at::Tensor& t, int64_t wp, int64_t m_total,
                                         int64_t groups, int64_t rs = 0) {
   ScopedMappedCpu phase("npu_conv3x3w.src_rows");
+  if (lazy_debug())  // step 7 census: which chain inputs cross from the host
+    std::fprintf(stderr, "lazy host rows %s (%s)\n", c10::str(t.sizes()).c_str(),
+                 virtual_value_of(t) ? "a lazy value's source" : "a host tensor");
   const int64_t B = t.size(0), C = t.size(1), H = t.size(2), W = t.size(3);
   const int64_t kRs = rs ? rs : (C + 63) / 64 * 64;
   const size_t bytes = static_cast<size_t>(groups * 2048 + conv_win_span(wp)) * kRs * 2;
@@ -5612,6 +5615,11 @@ at::Tensor clone_xdna(const at::Tensor& self, std::optional<at::MemoryFormat> me
         return out;
       }
     }
+  }
+  if (lazy_debug() && is_xdna(self)) {  // step 7 census: a clone through the host
+    const auto v = virtual_value_of(self);
+    std::fprintf(stderr, "lazy clone %s on the host: %s\n", c10::str(self.sizes()).c_str(),
+                 !self.is_contiguous() ? "not contiguous" : !v ? "no lazy value" : "not the value's view");
   }
   return at::native::clone(self, memory_format);
 }
