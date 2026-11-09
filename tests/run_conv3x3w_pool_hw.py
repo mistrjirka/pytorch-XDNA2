@@ -9,90 +9,28 @@ numpy bit for bit, on inputs with many ties (ReLU zeros, few levels).
 Backward: per phase p, dY * (index == p): exactly 0 off the mask, dY within
 the identity conv's bfp16 rounding of its input on it.
 
-Runs with the system Python (pyxrt). Add --selected to build the pool
-and convolution consumers from independent selected-engine programs.
-usage: run_conv3x3w_pool_hw.py ARTIFACT_DIR
-ARTIFACT_DIR holds conv3x3w-phase+pool.xclbin, conv3x3w.xclbin and the
-streams g8_w18_c1_i64_v16, g8_w18_c2_i128_v16 (--groups 8 --wp 18 --chunks
-C/64 --in-cin C --pool 16 --program phase+pool) and g2_w10_c1_i64_t0-1-0-0-0_n_e128
-(--groups 2 --wp 10 --chunks 1 --in-cin 64 --classes 0,1,0,0,0 --narrow 1
---epilogue 128).
+Runs with the system Python (pyxrt) on generic program images
+(tests/generic_streams.py): --prepare-only compiles them, without the NPU.
+usage: run_conv3x3w_pool_hw.py [--root PROGRAMS] [--prepare-only]
 """
 import sys
-from pathlib import Path
 import numpy as np
-import pyxrt
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"))
-import conv3x3w_host as h  # noqa: E402
-from engine_catalogue import select_window_program
+import generic_streams as gs
+import conv3x3w_host as h  # noqa: E402  (generic_streams puts the designs on the path)
 
-selected = "--selected" in sys.argv[2:]
-selections = {"phase+pool": select_window_program("pool", "none"),
-              "base": select_window_program("conv", "epilogue")}
-
-art = Path(sys.argv[1])
 B, H, W = 8, 16, 16
 wp, m_total, _ = h.geometry(B, H, W)
 Hh, Wh = H // 2, W // 2
 wph, m_half, _ = h.geometry(B, Hh, Wh)
 per = (Hh + 2) * wph
 units = -(-(-(-B * per // 64)) // 32) * 32  # conv3x3w.pool_plan
-REGION = 1 << 28
-dev = pyxrt.device(0)
-progs = {}
-
-
-def kernel(program):
-    if program not in progs:
-        image = (f"conv3x3w-{selections[program].identity}.xclbin" if selected else
-                 "conv3x3w.xclbin" if program == "base" else f"conv3x3w-{program}.xclbin")
-        xb = pyxrt.xclbin(str(art / image))
-        dev.register_xclbin(xb)
-        ctx = pyxrt.hw_context(dev, xb.get_uuid())
-        progs[program] = (ctx, pyxrt.kernel(ctx, "MLIR_AIE"))
-    return progs[program][1]
-
-
-def bo(k, gid, data=None, nbytes=0, instr=False):
-    if data is not None:
-        nbytes = max(nbytes, np.ascontiguousarray(data).nbytes)
-    b = pyxrt.bo(dev, max(nbytes, 4096), pyxrt.bo.cacheable if instr else pyxrt.bo.host_only, k.group_id(gid))
-    if data is not None:
-        b.write(np.ascontiguousarray(data).view(np.uint8).tobytes(), 0)
-        b.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
-    return b
-
-
-def get(b, nbytes):
-    b.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
-    return np.frombuffer(b.read(nbytes, 0), np.uint16).copy()
-
-
-def patched(words, targets, base):
-    w = words.copy()
-    i = 4
-    while i + 11 < len(w):
-        if (w[i] & 0xFF) == 0x81 and w[i + 1] == 48:
-            arg = int(w[i + 8])
-            if arg in targets:
-                old = int(w[i + 10]) | (int(w[i + 11]) << 32)
-                j, off = divmod(old, REGION)
-                t, extra = targets[arg][j]
-                v = (t.address() + extra - base.address() + off) & ((1 << 64) - 1)
-                w[i + 8], w[i + 10], w[i + 11] = 0, v & 0xffffffff, v >> 32
-            i += 12
-        else:
-            i += 1
-    return w
-
-
-def run(key, program, targets):
-    k = kernel(program)
-    base = targets[0][0][0]
-    suffix = "__" + selections[program].identity if selected else ""
-    ins = patched(np.fromfile(art / f"{key}{suffix}.bin", np.uint32), targets, base)
-    k(3, bo(k, 1, ins, instr=True), len(ins), base, base, base, base, base).wait(20000)
+IMAGES = {
+    "pool": {f"pool{C}": dict(groups=8, wp=wp, chunks=C // 64, in_cin=C, pool=H) for C in (64, 128)},
+    "select": {"select": dict(groups=2, wp=wph, chunks=1, in_cin=64, classes="0,1,0,0,0", narrow=1, epilogue=128)},
+}
+hw = gs.session(IMAGES, gs.arguments())
+bo, get, run, program = hw.bo, hw.get, hw.run, hw.program
 
 
 bf = lambda x: h.bf16_value(h.bf16_bits(x))
@@ -123,7 +61,7 @@ def half_rows(t):
     return g.reshape(m_half, t.shape[1])
 
 
-kp = kernel("phase+pool")
+kp = program("pool64")
 for C, slope in ((64, 0.0), (128, 0.2)):
     # Few levels: many ties, before and after the activation.
     x = bf(np.round(rng.standard_normal((B, C, H, W)) * 2).astype(np.float32) / 2)
@@ -138,9 +76,8 @@ for C, slope in ((64, 0.0), (128, 0.2)):
     pro = np.concatenate([h.prologue_object(sc[c * 64:(c + 1) * 64], sh[c * 64:(c + 1) * 64], slope, B, H, W)
                           for c in range(C // 64)])
     out_rows = units * 64
-    ob = bo(kp, 5, np.full(out_rows * 2 * C, 0x7fc0, np.uint16))
-    run(f"g{B}_w{wp}_c{C // 64}_i{C}_v{H}", "phase+pool", {0: [(bo(kp, 3, rows), 0)], 1: [(bo(kp, 4, pro), 0)],
-                                                          2: [(ob, 0)]})
+    ob = bo(kp, np.full(out_rows * 2 * C, 0x7fc0, np.uint16))
+    run(f"pool{C}", {0: [(bo(kp, rows), 0)], 1: [(bo(kp, pro), 0)], 2: [(ob, 0)]})
     got = get(ob, out_rows * 2 * C * 2).reshape(out_rows, 2 * C)[:m_half]
     z = bf(x * sc[None, :, None, None] + sh[None, :, None, None])
     z = np.maximum(z, bf(z * bf(np.float32(slope))))
@@ -156,7 +93,7 @@ for C, slope in ((64, 0.0), (128, 0.2)):
 # Backward select for phase p: identity conv of dY with the eq epilogue on
 # the index rows (C = 64, the index at channel 64 of the 128-channel rows).
 C = 64
-kb = kernel("base")
+kb = program("select")
 dy = bf(rng.standard_normal((B, C, Hh, Wh), dtype=np.float32))
 gh = 2
 rows_h = gh * h.GROUP_OUT_ROWS + h.WIN_ROWS + wph + 1
@@ -183,11 +120,10 @@ for p in range(4):
     hdr[6] = 1  # eq mode
     o[3072:3104] = hdr.view(np.uint8)
     epi[:3104] = o[:3104]
-    gb = bo(kb, 5, np.zeros(nbytes // 2, np.uint16))
-    sb = bo(kb, 5, np.zeros(h.GROUP_OUT_ROWS * 128, np.uint16))
-    run(f"g{gh}_w{wph}_c1_i64_t0-1-0-0-0_n_e128", "base",
-        {0: [(bo(kb, 3, din), 0)], 1: [(bo(kb, 4, np.concatenate([wcen, epi])), 0)], 2: [(gb, margin)],
-         3: [(bo(kb, 6, xrows), C * 2)], 4: [(sb, 0)]})
+    gb = bo(kb, np.zeros(nbytes // 2, np.uint16))
+    sb = bo(kb, np.zeros(h.GROUP_OUT_ROWS * 128, np.uint16))
+    run("select", {0: [(bo(kb, din), 0)], 1: [(bo(kb, np.concatenate([wcen, epi])), 0)], 2: [(gb, margin)],
+                    3: [(bo(kb, xrows), C * 2)], 4: [(sb, 0)]})
     gg = h.bf16_value(get(gb, nbytes).reshape(-1, C)[:m_half])
     m = (idx_c == p)[valid]
     gv_, dv_ = gg[valid], dyv[valid]

@@ -55,6 +55,19 @@ PYTHONPATH=. python tests/run_conv3x3w_torch.py
 Other [test scripts](../tests/) cover hardware kernels, weight-gradient dispatch,
 output layouts and cost policy. Some force specific paths and compile new programs.
 
+The `tests/run_conv3x3w_*_hw.py` scripts and `tests/run_window_dw_hw.py` run on
+generic program images, the same compiler and five-pointer ABI as training.
+Each script names its streams by `conv3x3w.stream_schedule` options;
+`tests/generic_streams.py` compiles one image per group of streams that must
+share a submission. Compile first in performance mode, then run in power-saver:
+
+```bash
+python3 tests/run_conv3x3w_pool_hw.py --prepare-only   # builds, no NPU
+python3 tests/run_conv3x3w_pool_hw.py
+```
+
+Outputs are checked against numpy references, not against another image.
+
 With pytest installed (pytest is not installed with the package; run `pip install pytest`):
 
 ```bash

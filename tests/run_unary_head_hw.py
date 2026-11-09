@@ -64,8 +64,9 @@ def ordered(bits):
 def identity_input(x):
     """The identity pass's bfp16 A operand: per pixel, blocks of 8 channels
     share the block maximum's exponent with 7 bits below its leading bit,
-    rounded to nearest. A maximum that rounds to 128 takes the next exponent
-    (measured: the chip does not clamp to 127). Only the last step is
+    rounded to nearest even onto a two's-complement mantissa (-128..127): only
+    a value rounding above +127 takes the next exponent (measured: the chip
+    does not clamp to 127, and -127.5 stays as -128). Only the last step is
     compared: step 0 learns shapes and runs the backwards on the host, without
     this rounding. TODO: step 4's two-input elementwise engine reads the
     gradient raw; then drop this rounding from the oracle."""
@@ -75,7 +76,7 @@ def identity_input(x):
     p = p.view(n, -1, 8, h, w)
     top = p.abs().amax(dim=2, keepdim=True)
     e = torch.frexp(top).exponent - 7
-    e = e + (torch.round(torch.ldexp(top, -e)) > 127).to(e.dtype)
+    e = e + (torch.round(torch.ldexp(p, -e)) > 127).any(dim=2, keepdim=True).to(e.dtype)
     lsb = torch.ldexp(torch.ones_like(top), e)
     return (torch.round(p / lsb) * lsb).view(n, -1, h, w)[:, :c].bfloat16()
 

@@ -6,82 +6,28 @@ without --epi-dot (activation backward mask + gradient sums).  Each against
 numpy on the same bf16 inputs; the conv outputs bit-equal to the plain narrow
 stream.
 
-Runs with the system Python (pyxrt).
-usage: run_conv3x3w_narrow_hw.py ARTIFACT_DIR
-ARTIFACT_DIR holds conv3x3w.xclbin, conv3x3w-stats+coef.xclbin,
-conv3x3w-coef+epilogue.xclbin and, for B8 16x16 (groups 2, wp 18):
-  g2_w18_c1_i64_n, g2_w18_c1_i64_n_b, g2_w18_c1_i64_n_e64, g2_w18_c1_i64_n_e64_d64,
-  g2_w18_c2_i128_n, g2_w18_c2_i128_n_e64_d64 (128-channel input: a 64 -> 128
-  conv's dX)
+Runs with the system Python (pyxrt) on generic program images
+(tests/generic_streams.py): --prepare-only compiles them, without the NPU.
+usage: run_conv3x3w_narrow_hw.py [--root PROGRAMS] [--prepare-only]   (B8 16x16: groups 2, wp 18)
 """
 import sys
-from pathlib import Path
 import numpy as np
-import pyxrt
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"))
-import conv3x3w_host as h  # noqa: E402
+import generic_streams as gs
+import conv3x3w_host as h  # noqa: E402  (generic_streams puts the designs on the path)
 
-art = Path(sys.argv[1])
 B, H, W, C, SLOPE = 8, 16, 16, 64, 0.2
 wp, m_total, groups = h.geometry(B, H, W)
 assert groups == 2
-G = f"g{groups}_w{wp}_c1_i64_n"
 OBJ = h.PROLOGUE_OBJ
-REGION = 1 << 28
-dev = pyxrt.device(0)
-progs = {}
-
-
-def kernel(program):
-    if program not in progs:
-        xb = pyxrt.xclbin(str(art / ("conv3x3w.xclbin" if program == "base" else f"conv3x3w-{program}.xclbin")))
-        dev.register_xclbin(xb)
-        ctx = pyxrt.hw_context(dev, xb.get_uuid())
-        progs[program] = (ctx, pyxrt.kernel(ctx, "MLIR_AIE"))
-    return progs[program][1]
-
-
-def bo(k, gid, data=None, nbytes=0, instr=False):
-    if data is not None:
-        nbytes = max(nbytes, np.ascontiguousarray(data).nbytes)
-    b = pyxrt.bo(dev, max(nbytes, 4096), pyxrt.bo.cacheable if instr else pyxrt.bo.host_only, k.group_id(gid))
-    if data is not None:
-        b.write(np.ascontiguousarray(data).view(np.uint8).tobytes(), 0)
-        b.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
-    return b
-
-
-def get(b, nbytes, dtype=np.uint16):
-    b.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
-    return np.frombuffer(b.read(nbytes, 0), dtype).copy()
-
-
-def patched(words, targets, base):
-    """Every DDR_PATCH to argument 0 at targets[arg][256 MB region] = (BO, byte offset)."""
-    w = words.copy()
-    i = 4
-    while i + 11 < len(w):
-        if (w[i] & 0xFF) == 0x81 and w[i + 1] == 48:
-            arg = int(w[i + 8])
-            if arg in targets:
-                old = int(w[i + 10]) | (int(w[i + 11]) << 32)
-                j, off = divmod(old, REGION)
-                t, extra = targets[arg][j]
-                v = (t.address() + extra - base.address() + off) & ((1 << 64) - 1)
-                w[i + 8], w[i + 10], w[i + 11] = 0, v & 0xffffffff, v >> 32
-            i += 12
-        else:
-            i += 1
-    return w
-
-
-def run(key, program, targets):
-    k = kernel(program)
-    base = targets[0][0][0]
-    ins = patched(np.fromfile(art / f"{key}.bin", np.uint32), targets, base)
-    ib = bo(k, 1, ins, instr=True)
-    k(3, ib, len(ins), base, base, base, base, base).wait(20000)
+NARROW = dict(groups=groups, wp=wp, chunks=1, in_cin=64, narrow=1)
+NARROW128 = dict(NARROW, chunks=2, in_cin=128)
+IMAGES = {"plain": {"plain": NARROW, "plain128": NARROW128},
+          "stats": {"stats": dict(NARROW, stats=1)},
+          "epilogue": {"epi": dict(NARROW, epilogue=64), "epi_dot": dict(NARROW, epilogue=64, epi_dot=64),
+                       "epi_dot128": dict(NARROW128, epilogue=64, epi_dot=64)}}
+hw = gs.session(IMAGES, gs.arguments())
+bo, get, run, program = hw.bo, hw.get, hw.run, hw.program
 
 
 bf = lambda x: h.bf16_value(h.bf16_bits(x))
@@ -147,21 +93,21 @@ def check(name, ok, detail=""):
 x = rnd(B, C, H, W)
 w = bf(rng.standard_normal((C, C, 3, 3), dtype=np.float32) * np.sqrt(2.0 / (9 * C)))
 wpk = h.pack_weights(w, 1)
-kb = kernel("base")
-xb = bo(kb, 3, direct_rows(x))
+kb = program("plain")
+xb = bo(kb, direct_rows(x))
 nbytes = rows * C * 2
-plain = bo(kb, 5, np.zeros(nbytes // 2, np.uint16))
-run(G, "base", {0: [(xb, 0)], 1: [(bo(kb, 4, wpk), 0)], 2: [(plain, margin)]})
+plain = bo(kb, np.zeros(nbytes // 2, np.uint16))
+run("plain", {0: [(xb, 0)], 1: [(bo(kb, wpk), 0)], 2: [(plain, margin)]})
 z = grid_rows(plain, nbytes)
 check("plain narrow conv vs numpy", rel(z[valid], conv_rows(x, w)[valid]) < 0.02,
       f"{100 * rel(z[valid], conv_rows(x, w)[valid]):.2f} %")
 
 # Stats: B = weights + the geometry object.
 GEO = h.prologue_object(np.ones(64, np.float32), np.zeros(64, np.float32), 0.0, B, H, W)
-ks = kernel("stats+coef")
-zs, sb = bo(ks, 5, np.zeros(nbytes // 2, np.uint16)), bo(ks, 5, np.zeros(s_bytes // 2, np.uint16))
-xs = bo(ks, 3, direct_rows(x))
-run(f"{G}_b", "stats+coef", {0: [(xs, 0)], 1: [(bo(ks, 4, np.concatenate([wpk, GEO])), 0)],
+ks = program("stats")
+zs, sb = bo(ks, np.zeros(nbytes // 2, np.uint16)), bo(ks, np.zeros(s_bytes // 2, np.uint16))
+xs = bo(ks, direct_rows(x))
+run("stats", {0: [(xs, 0)], 1: [(bo(ks, np.concatenate([wpk, GEO])), 0)],
                              2: [(zs, margin)], 4: [(sb, 0)]})
 z2 = grid_rows(zs, nbytes)
 check("stats stream output == plain", np.array_equal(z2, z))
@@ -181,27 +127,27 @@ epi = np.zeros(OBJ, np.uint8)  # half 1 left zero: a narrow stream must read hal
 epi[:3104] = h.prologue_object(sc, sh, SLOPE, B, H, W)[:3104]
 x2 = rnd(B, C, H, W)
 # The reference gradient is the plain stream's dX (so only the epilogue differs).
-dxb = bo(kb, 5, np.zeros(nbytes // 2, np.uint16))
-run(G, "base", {0: [(bo(kb, 3, direct_rows(dz)), 0)], 1: [(bo(kb, 4, wpk), 0)], 2: [(dxb, margin)]})
+dxb = bo(kb, np.zeros(nbytes // 2, np.uint16))
+run("plain", {0: [(bo(kb, direct_rows(dz)), 0)], 1: [(bo(kb, wpk), 0)], 2: [(dxb, margin)]})
 dxc = grid_rows(dxb, nbytes)
-ke = kernel("coef+epilogue")
+ke = program("epi")
 xg = direct_rows(x)[:m_total].astype(np.uint16)
 xv = h.bf16_value(xg).astype(np.float64)
 x2v = h.bf16_value(direct_rows(x2)[:m_total]).astype(np.float64)
 zz = bf(xv * bf(sc) + sh)  # the core: bf16 scale, fp32 multiply-add, rounded
 for cin, dot in ((64, 0), (64, 1), (128, 1)):
-    Gk = G if cin == 64 else f"g{groups}_w{wp}_c2_i128_n"
+    Gk = "plain" if cin == 64 else "plain128"
     dzin = dz if cin == 64 else rnd(B, 128, H, W)
     wk = w if cin == 64 else bf(rng.standard_normal((C, 128, 3, 3), dtype=np.float32) * np.sqrt(2.0 / (9 * 128)))
     wpk_k = wpk if cin == 64 else h.pack_weights(wk, 2)
     if cin != 64:
-        dxb = bo(kb, 5, np.zeros(nbytes // 2, np.uint16))
-        run(Gk, "base", {0: [(bo(kb, 3, direct_rows(dzin)), 0)], 1: [(bo(kb, 4, wpk_k), 0)], 2: [(dxb, margin)]})
+        dxb = bo(kb, np.zeros(nbytes // 2, np.uint16))
+        run(Gk, {0: [(bo(kb, direct_rows(dzin)), 0)], 1: [(bo(kb, wpk_k), 0)], 2: [(dxb, margin)]})
         dxc = grid_rows(dxb, nbytes)
-    key = f"{Gk}_e64" + ("_d64" if dot else "")
-    gb, sb = bo(ke, 5, np.zeros(nbytes // 2, np.uint16)), bo(ke, 5, np.zeros(s_bytes // 2, np.uint16))
-    xe = [(bo(ke, 6, direct_rows(x)), 0)] + ([(bo(ke, 6, direct_rows(x2)), 0)] if dot else [])
-    run(key, "coef+epilogue", {0: [(bo(ke, 3, direct_rows(dzin)), 0)], 1: [(bo(ke, 4, np.concatenate([wpk_k, epi])), 0)],
+    key = ("epi_dot" if dot else "epi") + ("" if cin == 64 else "128")
+    gb, sb = bo(ke, np.zeros(nbytes // 2, np.uint16)), bo(ke, np.zeros(s_bytes // 2, np.uint16))
+    xe = [(bo(ke, direct_rows(x)), 0)] + ([(bo(ke, direct_rows(x2)), 0)] if dot else [])
+    run(key, {0: [(bo(ke, direct_rows(dzin)), 0)], 1: [(bo(ke, np.concatenate([wpk_k, epi])), 0)],
                                2: [(gb, margin)], 3: xe, 4: [(sb, 0)]})
     g = grid_rows(gb, nbytes)
     ref = np.where(zz > 0, dxc, bf(bf(np.float32(SLOPE)) * dxc))

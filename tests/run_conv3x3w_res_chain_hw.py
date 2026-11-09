@@ -18,98 +18,44 @@ skip) with the epilogue (mask lrelu'(s_{k-1}), dot vs z2_{k-1}) = t_{k-1}.
 Checks: joined == separate dispatches (bit-equal), s_k, y, t_k, dz, dgamma,
 dbeta vs an FP64 reference.
 
-Runs with the system Python (pyxrt).
-usage: run_conv3x3w_res_chain_hw.py ARTIFACT_DIR [B H W]   (default 8 16 16)
-ARTIFACT_DIR holds conv3x3w-stats+coef.xclbin, conv3x3w-coef+epilogue.xclbin
-(conv3x3w.py --program stats+coef|coef+epilogue) and these streams (G = groups, W = padded width, GS =
-4096-row sum groups; geometry-free coef streams use --groups 1 --wp 18):
-  fwd: --in-cin 128 --prologue 1 --stats 1; --in-cin 128 --prologue 1;
-       --coef 2; --coef 2 --coef-slot 2; --groups GS --add 2
-       --srcs 2:128,2:128 --prologue 1
-  bwd: --in-cin 128 --epilogue 128 [--epi-dot 128]; --coef 2 --coef-bwd 1;
-       the sum above; --chunks 4 --srcs 2:128,2:128 --classes 2,2,0,0,0
-       --epilogue 128 --epi-dot 128
-Add --selected to use conv+sum+coef programs with prologue+stats forward
-and prologue+epilogue backward, omitting all other worker loops.
+Runs with the system Python (pyxrt) on generic program images
+(tests/generic_streams.py: conv+sum+coef with prologue+stats forward and
+prologue+epilogue backward): --prepare-only compiles them, without the NPU.
+usage: run_conv3x3w_res_chain_hw.py [--root PROGRAMS] [--prepare-only] [B H W]   (default 8 16 16)
 """
 import sys, time
-from pathlib import Path
 import numpy as np
-import pyxrt
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"))
-import conv3x3w_host as h  # noqa: E402
-from engine_catalogue import select_window_program
+import generic_streams
+import conv3x3w_host as h  # noqa: E402  (generic_streams puts the designs on the path)
 
-selected = "--selected" in sys.argv[2:]
-selections = {name: select_window_program("conv+sum+coef", fragments) if selected else None
-              for name, fragments in (("f", "prologue+stats"), ("b", "prologue+epilogue"))}
-
-art = Path(sys.argv[1])
-B, H, W = (int(v) for v in sys.argv[2:5]) if len(sys.argv) > 4 else (8, 16, 16)
+args = generic_streams.arguments(lambda p: p.add_argument("shape", nargs="*", type=int, default=[8, 16, 16]))
+B, H, W = args.shape
 C, chunks, SLOPE, EPS, NB = 128, 2, 0.2, 1e-5, 2
 wp, m_total, groups = h.geometry(B, H, W)
 gs = -(-m_total // 4096)
-G = f"g{groups}_w{wp}"
 OBJ = h.PROLOGUE_OBJ
-REGION = 1 << 28
-dev = pyxrt.device(0)
-progs = {}
-for name in ("f", "b"):
-    program = selections[name].identity if selected else "stats+coef" if name == "f" else "coef+epilogue"
-    xb = pyxrt.xclbin(str(art / f"conv3x3w-{program}.xclbin"))
-    dev.register_xclbin(xb)
-    ctx = pyxrt.hw_context(dev, xb.get_uuid())
-    progs[name] = (ctx, pyxrt.kernel(ctx, "MLIR_AIE"))
-kern = progs["f"][1]
+CONV = dict(groups=groups, wp=wp, chunks=2, in_cin=128)
+COEF = dict(groups=1, wp=18, chunks=2, coef=2)  # geometry-free coef streams
+SUM = dict(groups=gs, wp=wp, chunks=2, srcs="2:128,2:128", prologue=1, add=2)
+IMAGES = {
+    "forward": {"conv_stats": dict(CONV, prologue=1, stats=1), "conv": dict(CONV, prologue=1), "coef": COEF,
+                "coef_slot2": dict(COEF, coef_slot=2), "sum": SUM},
+    "backward": {"dx_dot": dict(CONV, epilogue=128, epi_dot=128), "dx": dict(CONV, epilogue=128),
+                 "coef_bwd": dict(COEF, coef_bwd=1), "sum_bwd": SUM,
+                 "dx_skip": dict(groups=groups, wp=wp, chunks=4, srcs="2:128,2:128", classes="2,2,0,0,0",
+                                 epilogue=128, epi_dot=128)}}
+hw = generic_streams.session(IMAGES, args)
+fprog = hw.program("conv")
+get = hw.get
 
 
-def bo(gid, data=None, nbytes=0, instr=False, k=kern):
-    if data is not None:
-        nbytes = max(nbytes, np.ascontiguousarray(data).nbytes)
-    b = pyxrt.bo(dev, max(nbytes, 4096), pyxrt.bo.cacheable if instr else pyxrt.bo.host_only, k.group_id(gid))
-    if data is not None:
-        put(b, data)
-    return b
+def bo(data=None, nbytes=0):
+    return hw.bo(fprog, data, nbytes)
 
 
 def put(b, data):
-    b.write(np.ascontiguousarray(data).view(np.uint8).tobytes(), 0)
-    b.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
-
-
-def get(b, nbytes, dtype=np.uint16):
-    b.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
-    return np.frombuffer(b.read(nbytes, 0), dtype).copy()
-
-
-def patched(words, targets, base):
-    """Every DDR_PATCH to argument 0 at targets[arg][256 MB region] = (BO, byte offset)."""
-    w = words.copy()
-    i = 4
-    while i + 11 < len(w):
-        if (w[i] & 0xFF) == 0x81 and w[i + 1] == 48:
-            arg = int(w[i + 8])
-            if arg in targets:
-                old = int(w[i + 10]) | (int(w[i + 11]) << 32)
-                j, off = divmod(old, REGION)
-                t, extra = targets[arg][j]
-                v = (t.address() + extra - base.address() + off) & ((1 << 64) - 1)
-                w[i + 8], w[i + 10], w[i + 11] = 0, v & 0xffffffff, v >> 32
-            i += 12
-        else:
-            i += 1
-    return w
-
-
-def join(ss):
-    out = ss[0]
-    for b in ss[1:]:
-        hdr = out[:4].copy()
-        hdr[2] = out[2] + b[2]
-        hdr[3] = out[3] + b[3] - 16
-        out = np.concatenate([hdr, out[4:], b[4:]]).astype(np.uint32)
-    return out
+    fprog.put(b, data)
 
 
 def bf(x):
@@ -186,72 +132,77 @@ idp = h.pack_weights(wid, chunks).reshape(chunks * 9, OBJ)
 ID_OBJS = np.concatenate([idp[c * 9 + 4] for c in range(chunks)])
 wpk = h.pack_weights(w1[0], chunks).nbytes
 Bf = {}  # buffers
-Bf["s0"] = bo(3, direct_rows(s0))
-Bf["dy"] = bo(3, direct_rows(dy))
-Bf["scr"] = bo(5, nbytes=4 * 64 * 128 * 2 * 2)
-Bf["y"] = bo(5, nbytes=out_rows * C * 2)
-Bf["sdummy"] = bo(5, np.zeros(s_bytes // 2, np.uint16))
-Bf["bw3"] = bo(4, h.with_prologue(h.pack_weights(w3, chunks), chunks, [LRELU] * chunks))
-Bf["wx3"] = bo(4, np.concatenate([h.pack_weights(flip(w3), chunks), epi_obj(SLOPE)]))
+Bf["s0"] = bo(direct_rows(s0))
+Bf["dy"] = bo(direct_rows(dy))
+Bf["scr"] = bo(nbytes=4 * 64 * 128 * 2 * 2)
+Bf["y"] = bo(nbytes=out_rows * C * 2)
+Bf["sdummy"] = bo(np.zeros(s_bytes // 2, np.uint16))
+Bf["bw3"] = bo(h.with_prologue(h.pack_weights(w3, chunks), chunks, [LRELU] * chunks))
+Bf["wx3"] = bo(np.concatenate([h.pack_weights(flip(w3), chunks), epi_obj(SLOPE)]))
 for k in range(1, NB + 1):
     i1, i2 = 2 * (k - 1), 2 * (k - 1) + 1
     for n in ("z1", "z2", "s", "g1", "dz2", "dz1"):
-        Bf[f"{n}{k}"] = bo(5, np.zeros(dbytes // 2, np.uint16))
+        Bf[f"{n}{k}"] = bo(np.zeros(dbytes // 2, np.uint16))
     for n in ("sf1", "sf2", "sb1", "sb2"):
-        Bf[f"{n}{k}"] = bo(5, np.zeros(s_bytes // 2, np.uint16))
-    Bf[f"bw1{k}"] = bo(4, np.concatenate([h.with_prologue(h.pack_weights(w1[k - 1], chunks), chunks, [LRELU] * chunks), GEO]))
-    Bf[f"bw2{k}"] = bo(4, np.concatenate([h.with_prologue(h.pack_weights(w2[k - 1], chunks), chunks,
+        Bf[f"{n}{k}"] = bo(np.zeros(s_bytes // 2, np.uint16))
+    Bf[f"bw1{k}"] = bo(np.concatenate([h.with_prologue(h.pack_weights(w1[k - 1], chunks), chunks, [LRELU] * chunks), GEO]))
+    Bf[f"bw2{k}"] = bo(np.concatenate([h.with_prologue(h.pack_weights(w2[k - 1], chunks), chunks,
                                                          [np.zeros(OBJ, np.uint8)] * chunks), GEO]))
-    Bf[f"bsf{k}"] = bo(4, np.concatenate([np.zeros(OBJ, np.uint8), LRELU] * chunks))
-    Bf[f"pf1{k}"] = bo(4, param(gam[i1], bet[i1], SLOPE, 0))
-    Bf[f"pf2{k}"] = bo(4, param(gam[i2], bet[i2], 1.0, 0))
-    Bf[f"pb1{k}"] = bo(4, param(gam[i1], None, 1.0, 1))
-    Bf[f"pb2{k}"] = bo(4, param(gam[i2], None, 1.0, 1))
-    Bf[f"wx2{k}"] = bo(4, np.concatenate([h.pack_weights(flip(w2[k - 1]), chunks), np.zeros(OBJ, np.uint8)]))
-    Bf[f"wx1{k}"] = bo(4, np.concatenate([h.pack_weights(flip(w1[k - 1]), chunks), ID_OBJS, epi_obj(SLOPE)]))
-    Bf[f"bsb1{k}"] = bo(4, np.zeros(chunks * 2 * OBJ, np.uint8))
-    Bf[f"bsb2{k}"] = bo(4, np.zeros(chunks * 2 * OBJ, np.uint8))
+    Bf[f"bsf{k}"] = bo(np.concatenate([np.zeros(OBJ, np.uint8), LRELU] * chunks))
+    Bf[f"pf1{k}"] = bo(param(gam[i1], bet[i1], SLOPE, 0))
+    Bf[f"pf2{k}"] = bo(param(gam[i2], bet[i2], 1.0, 0))
+    Bf[f"pb1{k}"] = bo(param(gam[i1], None, 1.0, 1))
+    Bf[f"pb2{k}"] = bo(param(gam[i2], None, 1.0, 1))
+    Bf[f"wx2{k}"] = bo(np.concatenate([h.pack_weights(flip(w2[k - 1]), chunks), np.zeros(OBJ, np.uint8)]))
+    Bf[f"wx1{k}"] = bo(np.concatenate([h.pack_weights(flip(w1[k - 1]), chunks), ID_OBJS, epi_obj(SLOPE)]))
+    Bf[f"bsb1{k}"] = bo(np.zeros(chunks * 2 * OBJ, np.uint8))
+    Bf[f"bsb2{k}"] = bo(np.zeros(chunks * 2 * OBJ, np.uint8))
 for k in range(NB + 1):
-    Bf[f"t{k}"] = bo(5, np.zeros(dbytes // 2, np.uint16))
+    Bf[f"t{k}"] = bo(np.zeros(dbytes // 2, np.uint16))
 Bf["s" + "0"] = Bf["s0"]
 u = lambda n, off=0: [(Bf[n], off)]
-SUM = f"g{gs}_w{wp}_c2_s2x128-2x128_p_a2"
 fwd, bwd = [], []
 for k in range(1, NB + 1):
     sp = f"s{k - 1}"
-    fwd += [(f"{G}_c2_i128_p_b", {0: u(sp), 1: u(f"bw1{k}"), 2: u(f"z1{k}", margin), 4: u(f"sf1{k}")}),
-            ("g1_w18_c2_k2", {0: u(f"sf1{k}"), 1: u(f"pf1{k}"), 2: u(f"bw2{k}") + u(f"wx2{k}", wpk),
+    fwd += [("conv_stats", {0: u(sp), 1: u(f"bw1{k}"), 2: u(f"z1{k}", margin), 4: u(f"sf1{k}")}),
+            ("coef", {0: u(f"sf1{k}"), 1: u(f"pf1{k}"), 2: u(f"bw2{k}") + u(f"wx2{k}", wpk),
                               3: u("scr"), 4: u(f"pb1{k}")}),
-            (f"{G}_c2_i128_p_b", {0: u(f"z1{k}"), 1: u(f"bw2{k}"), 2: u(f"z2{k}", margin), 4: u(f"sf2{k}")}),
-            ("g1_w18_c2_k2s2", {0: u(f"sf2{k}"), 1: u(f"pf2{k}"), 2: u(f"bsf{k}") + u("scr"),
+            ("conv_stats", {0: u(f"z1{k}"), 1: u(f"bw2{k}"), 2: u(f"z2{k}", margin), 4: u(f"sf2{k}")}),
+            ("coef_slot2", {0: u(f"sf2{k}"), 1: u(f"pf2{k}"), 2: u(f"bsf{k}") + u("scr"),
                                 3: u("scr"), 4: u(f"pb2{k}")}),
-            (SUM, {0: u(f"z2{k}") + u(sp), 1: u(f"bsf{k}"), 2: u(f"s{k}", margin)})]
-fwd.append((f"{G}_c2_i128_p", {0: u(f"s{NB}"), 1: u("bw3"), 2: u("y")}))
-bwd.append((f"{G}_c2_i128_e128_d128", {0: u("dy"), 1: u("wx3"), 2: u(f"t{NB}", margin),
+            ("sum", {0: u(f"z2{k}") + u(sp), 1: u(f"bsf{k}"), 2: u(f"s{k}", margin)})]
+fwd.append(("conv", {0: u(f"s{NB}"), 1: u("bw3"), 2: u("y")}))
+bwd.append(("dx_dot", {0: u("dy"), 1: u("wx3"), 2: u(f"t{NB}", margin),
                                          3: u(f"s{NB}") + u(f"z2{NB}"), 4: u(f"sb2{NB}")}))
 for k in range(NB, 0, -1):
     sp = f"s{k - 1}"
-    bwd += [("g1_w18_c2_kb2", {0: u(f"sb2{k}"), 1: u(f"pb2{k}"), 2: u(f"bsb2{k}"), 3: u("scr")}),
-            (SUM, {0: u(f"t{k}") + u(f"z2{k}"), 1: u(f"bsb2{k}"), 2: u(f"dz2{k}", margin)}),
-            (f"{G}_c2_i128_e128", {0: u(f"dz2{k}"), 1: u(f"wx2{k}"), 2: u(f"g1{k}", margin),
+    bwd += [("coef_bwd", {0: u(f"sb2{k}"), 1: u(f"pb2{k}"), 2: u(f"bsb2{k}"), 3: u("scr")}),
+            ("sum_bwd", {0: u(f"t{k}") + u(f"z2{k}"), 1: u(f"bsb2{k}"), 2: u(f"dz2{k}", margin)}),
+            ("dx", {0: u(f"dz2{k}"), 1: u(f"wx2{k}"), 2: u(f"g1{k}", margin),
                                    3: u(f"z1{k}"), 4: u(f"sb1{k}")}),
-            ("g1_w18_c2_kb2", {0: u(f"sb1{k}"), 1: u(f"pb1{k}"), 2: u(f"bsb1{k}"), 3: u("scr")}),
-            (SUM, {0: u(f"g1{k}") + u(f"z1{k}"), 1: u(f"bsb1{k}"), 2: u(f"dz1{k}", margin)}),
-            (f"{G}_c4_s2x128-2x128_t2-2-0-0-0_e128_d128",
+            ("coef_bwd", {0: u(f"sb1{k}"), 1: u(f"pb1{k}"), 2: u(f"bsb1{k}"), 3: u("scr")}),
+            ("sum_bwd", {0: u(f"g1{k}") + u(f"z1{k}"), 1: u(f"bsb1{k}"), 2: u(f"dz1{k}", margin)}),
+            ("dx_skip",
              {0: u(f"dz1{k}") + u(f"t{k}"), 1: u(f"wx1{k}"), 2: u(f"t{k - 1}", margin),
               3: u(sp) + (u(f"z2{k - 1}") if k > 1 else u("s0")), 4: u(f"sb2{k - 1}") if k > 1 else u("sdummy")})]
 base = Bf["s0"]
 
 
-def streams(name, stages):
-    suffix = "__" + selections[name].identity if selected else ""
-    P = [patched(np.fromfile(art / f"{key}{suffix}.bin", np.uint32), t, base) for key, t in stages]
-    k = progs[name][1]
-    return k, [(bo(1, p, instr=True, k=k), len(p)) for p in P], (bo(1, join(P), instr=True, k=k), len(join(P)))
+def streams(stages):
+    """Every stage on one image: separate instruction buffers and one joined."""
+    prog = hw.program(stages[0][0])
+    words = [prog.words(hw.streams[name], targets, base) for name, targets in stages]
+
+    def upload(w):
+        b = prog.bo(w.nbytes, instruction=True)
+        prog.put(b, w)
+        return b, len(w)
+
+    return prog.kernel, [upload(w) for w in words], upload(generic_streams.join(words))
 
 
-kf, sep_f, join_f = streams("f", fwd)
-kb, sep_b, join_b = streams("b", bwd)
+kf, sep_f, join_f = streams(fwd)
+kb, sep_b, join_b = streams(bwd)
 
 
 def go(k, ins):
@@ -289,7 +240,7 @@ for rep in range(3):
     states += [go(kb, join_b)]
     t_join.append((1e3 * (t1 - t0), 1e3 * (time.perf_counter() - t1)))
     joined = snap()
-ok_state = all(s == pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED for s in states)
+ok_state = all(s == hw.pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED for s in states)
 diff = [n for n in outs if not (sep[n] == joined[n]).all()]
 
 # FP64 reference (independent of the NPU's intermediates).

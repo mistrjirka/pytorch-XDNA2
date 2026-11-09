@@ -1,8 +1,11 @@
 """Check window -> dW and dW -> window on one image and direct DDR rows.
 
-Run with system Python/pyxrt after build_window_dw_hw.py. Window output is
-bit-equal to the compatibility image. dW is checked against FP32 on the
-producer's actual bf16 rows, not against a separately rounded network.
+Run with system Python/pyxrt after build_window_dw_hw.py. The window is an
+identity convolution scaled by s (exact in bfp16), so its output is checked
+bit for bit against window_reference: the A operand's bfp16 rounding times s,
+rounded to bf16. dW is checked against FP32 on the producer's actual bf16
+rows, not against a separately rounded network.
+usage: run_window_dw_hw.py ARTIFACT
 """
 import argparse
 import json
@@ -41,6 +44,31 @@ def join(streams):
     return np.concatenate((header, *(s[4:] for s in streams)))
 
 
+def bfp16_rows(x):
+    """The window's bfp16 A operand of direct rows: per pixel, blocks of 8
+    channels share one exponent; each value rounds to nearest even onto a
+    two's-complement 8-bit mantissa (-128..127) with 7 bits below the block
+    maximum's leading bit. Only a value rounding above +127 moves the block to
+    the next exponent: -127.5 stays as -128 (measured on the chip, 2026-11-09).
+    """
+    blocks = x.astype(np.float64).reshape(x.shape[0], -1, 8)
+    exponent = np.frexp(np.abs(blocks).max(axis=2, keepdims=True))[1] - 7
+    exponent = exponent + (np.rint(np.ldexp(blocks, -exponent)) > 127).any(axis=2, keepdims=True)
+    lsb = np.ldexp(1.0, exponent)
+    return (np.rint(blocks / lsb) * lsb).reshape(x.shape)
+
+
+def window_reference(x_values, scale, margin, pixels):
+    """Output rows margin.. of an identity conv scaled by `scale`: the centre
+    tap reads input row margin + r for output row r. The product is exact in
+    float32, the store rounds it to bf16 (nearest even). A zero product has no
+    sign: the mantissa integer 0 is +0."""
+    rows = bfp16_rows(x_values[margin:margin + pixels]) * scale
+    bits = h.bf16_bits(rows.astype(np.float32))
+    bits[bits == 0x8000] = 0
+    return bits
+
+
 def reference_gradient(x, dy, pixels, wp):
     result = np.empty((128, 128, 3, 3), np.float32)
     gradient_rows = dy[wp + 1:wp + 1 + pixels]
@@ -53,7 +81,6 @@ def reference_gradient(x, dy, pixels, wp):
 
 ap = argparse.ArgumentParser()
 ap.add_argument("artifact", type=Path)
-ap.add_argument("compat", type=Path)
 args = ap.parse_args()
 layout = json.loads((args.artifact / "layout.json").read_text())
 window = layout["window"]
@@ -72,7 +99,6 @@ def load(path):
 
 
 kernel = load(args.artifact / "program.xclbin")
-compat = load(args.compat / window["compat_image"])
 
 
 def allocate(size, instruction=False, owner=kernel):
@@ -90,11 +116,11 @@ def get(bo, count, dtype):
     return np.frombuffer(bo.read(count * np.dtype(dtype).itemsize, 0), dtype).copy()
 
 
-x, b, y, y_ref = allocate(x_elements * 2), allocate(sizes[1]), allocate(y_elements * 2), allocate(y_elements * 2)
+x, b, y = allocate(x_elements * 2), allocate(sizes[1]), allocate(y_elements * 2)
 gradient = allocate(layout["dw_elements"][2] * 4)
-unused, stats, markers = allocate(max(sizes[3], 4096)), allocate(sizes[4]), allocate(128)
-for bo, size in ((x, x_elements * 2), (b, sizes[1]), (y, y_elements * 2), (y_ref, y_elements * 2),
-                 (gradient, layout["dw_elements"][2] * 4), (unused, max(sizes[3], 4096)), (stats, sizes[4]), (markers, 128)):
+stats, markers = allocate(sizes[4]), allocate(128)
+for bo, size in ((x, x_elements * 2), (b, sizes[1]), (y, y_elements * 2),
+                 (gradient, layout["dw_elements"][2] * 4), (stats, sizes[4]), (markers, 128)):
     put(bo, np.zeros(size, np.uint8))
 base = x
 window_targets = {0: [(x, 0)], 1: [(b, 0)], 2: [(y, 0)], 3: [(gradient, 0)],
@@ -103,8 +129,6 @@ reference_targets = {**window_targets, 2: [(y, margin * rs * 2)]}
 window_words = bind_stream(np.fromfile(args.artifact / "window-reference.bin", np.uint32), reference_targets, base)
 prefix = bind_stream(np.fromfile(args.artifact / "window-prefix.bin", np.uint32), window_targets, base)
 dw_words = bind_stream(np.fromfile(args.artifact / "dw.bin", np.uint32), window_targets, base)
-old_targets = {**window_targets, 2: [(y_ref, margin * rs * 2)], 3: [(unused, 0)]}
-old_words = bind_stream(np.fromfile(args.compat / f"{window['key']}.bin", np.uint32), old_targets, base)
 
 
 def dispatch(owner, words):
@@ -124,7 +148,8 @@ for step in range(3):
     bits = h.bf16_bits(values)
     x_values = h.bf16_value(bits)
     weights = np.zeros((128, 128, 3, 3), np.float32)
-    weights[np.arange(128), np.arange(128), 1, 1] = 1 + step * 0.125
+    scale = 1 + step * 0.125
+    weights[np.arange(128), np.arange(128), 1, 1] = scale
     put(x, bits)
     put(b, h.pack_weights(weights, 2))
     forward_first = step % 2 == 0
@@ -140,9 +165,8 @@ for step in range(3):
     unpack_pass(raw, actual, 0, 0, 128, 128)
     expected = reference_gradient(x_values, y_values if forward_first else previous_y, pixels, wp)
     error = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
-    dispatch(compat, old_words)
-    expected_y = get(y_ref, y_elements, np.uint16).reshape(-1, rs)
-    equal = np.array_equal(y_bits[margin:margin + pixels], expected_y[margin:margin + pixels])
+    expected_y = window_reference(x_values, scale, margin, pixels)
+    equal = np.array_equal(y_bits[margin:margin + pixels], expected_y)
     if not equal or not np.isfinite(error) or error > 0.02:
         raise AssertionError((step, "window bit-equal", equal, "dW relative RMS", float(error)))
     print(step, "window->dW" if forward_first else "dW->window", "window bit-equal", equal,

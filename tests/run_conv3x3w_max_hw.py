@@ -7,63 +7,26 @@ half-grid rows (the split's layout; classes 1-4, the stride-2 conv's taps), a
 prologue (act(x * scale + shift), LeakyReLU: negative values) runs first and
 pads with -inf (header word 6); the input's pads hold NaN (never read raw).
 
-Runs with the system Python (pyxrt).
-usage: run_conv3x3w_max_hw.py ARTIFACT_DIR   (B8 16x16 C64; holds
-conv3x3w-stats+coef+max.xclbin and the streams
-g1_w10_c4_i256_t0-1-1-1-1_p30_r (--groups 1 --wp 10 --chunks 4 --in-cin 256
---classes 0,1,1,1,1 --prologue 30 --max 1), g2_w18_c1_i64_p_r (--groups 2
---wp 18 --chunks 1 --in-cin 64 --prologue 1 --max 1) and
-g1_w10_c4_i256_t0-1-1-1-1_p30_f2_r (the first with --kernel 2), each built
-with --program stats+coef+max). Add --selected to check the same streams
-built with --engines max --program prologue (no convolution code).
+Runs with the system Python (pyxrt) on generic program images
+(tests/generic_streams.py, engine max with the prologue: no convolution
+code): --prepare-only compiles them, without the NPU.
+usage: run_conv3x3w_max_hw.py [--root PROGRAMS] [--prepare-only]   (B8 16x16 C64)
 """
 import sys
-from pathlib import Path
 import numpy as np
-import pyxrt
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train" / "_designs"))
-import conv3x3w_host as h  # noqa: E402
-from engine_catalogue import select_window_program
+import generic_streams as gs
+import conv3x3w_host as h  # noqa: E402  (generic_streams puts the designs on the path)
 
-art = Path(sys.argv[1])
-selection = select_window_program("max", "prologue") if "--selected" in sys.argv[2:] else None
-program_suffix = "__" + selection.identity if selection else ""
 B, H, W, C, SLOPE = 8, 16, 16, 64, 0.2
 NEG_INF = 0xFF80
-REGION = 1 << 28
-dev = pyxrt.device(0)
-xb = pyxrt.xclbin(str(art / (f"conv3x3w-{selection.identity}.xclbin" if selection else "conv3x3w-stats+coef+max.xclbin")))
-dev.register_xclbin(xb)
-ctx = pyxrt.hw_context(dev, xb.get_uuid())
-kern = pyxrt.kernel(ctx, "MLIR_AIE")
-
-
-def bo(gid, data=None, nbytes=0, instr=False):
-    if data is not None:
-        nbytes = max(nbytes, np.ascontiguousarray(data).nbytes)
-    b = pyxrt.bo(dev, max(nbytes, 4096), pyxrt.bo.cacheable if instr else pyxrt.bo.host_only, kern.group_id(gid))
-    if data is not None:
-        b.write(np.ascontiguousarray(data).view(np.uint8).tobytes(), 0)
-        b.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
-    return b
-
-
-def run(key, targets):
-    w = np.fromfile(art / f"{key}{program_suffix}.bin", np.uint32).copy()
-    base = targets[0]
-    i = 4
-    while i + 11 < len(w):  # every DDR patch onto argument 0 (any-BO patching)
-        if (w[i] & 0xFF) == 0x81 and w[i + 1] == 48:
-            arg = int(w[i + 8])
-            if arg in targets:
-                off = (int(w[i + 10]) | (int(w[i + 11]) << 32)) % REGION
-                v = (targets[arg].address() - base.address() + off) & ((1 << 64) - 1)
-                w[i + 8], w[i + 10], w[i + 11] = 0, v & 0xffffffff, v >> 32
-            i += 12
-        else:
-            i += 1
-    kern(3, bo(1, w, instr=True), len(w), base, base, base, base, base).wait(20000)
+_, _, GROUPS = h.geometry(B, H, W)
+WPH = h.geometry(B, H // 2, W // 2)[0]
+STRIDE2 = dict(groups=1, wp=WPH, chunks=4, in_cin=4 * C, classes="0,1,1,1,1", prologue=30, maxp=1)
+IMAGES = {"max": {"stride2_k3": STRIDE2, "stride2_k2": dict(STRIDE2, kernel=2),
+                  "stride1": dict(groups=GROUPS, wp=h.geometry(B, H, W)[0], chunks=1, in_cin=C, prologue=1, maxp=1)}}
+hw = gs.session(IMAGES, gs.arguments())
+prog = hw.program("stride1")
 
 
 bf = lambda x: h.bf16_value(h.bf16_bits(x))
@@ -106,12 +69,11 @@ def reference(k, s, p):
     return win.max(0), win.argmax(0).astype(np.float32)  # argmax: the first max (torch's order)
 
 
-def compare(name, key, xin, objs, k, s, p, height, width):
+def compare(name, stream, xin, objs, k, s, p, height, width):
     wp, m_total, groups = h.geometry(B, height, width)
-    out = bo(5, nbytes=groups * 2048 * 128 * 2)
-    run(key, {0: bo(3, xin), 1: bo(4, np.concatenate(objs)), 2: out})
-    out.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
-    y = h.unpack_output(np.frombuffer(out.read(groups * 2048 * 128 * 2, 0), np.uint16).copy(), B, height, width, 128)
+    out = hw.bo(prog, nbytes=groups * 2048 * 128 * 2)
+    hw.run(stream, {0: [(hw.bo(prog, xin), 0)], 1: [(hw.bo(prog, np.concatenate(objs)), 0)], 2: [(out, 0)]})
+    y = h.unpack_output(hw.get(out, groups * 2048 * 128 * 2), B, height, width, 128)
     mx, ix = reference(k, s, p)
     dm, di = int((y[:, :C] != mx).sum()), int((y[:, C:] != ix).sum())
     check(f"{name} max == numpy", dm == 0, f"{dm} of {mx.size} differ")
@@ -129,7 +91,7 @@ for a in range(2):
 xin = np.full((2048 + h.WIN_ROWS + 64, 4 * C), 0x7fc0, np.uint16)
 xin[:m_half] = ph_rows.reshape(m_half, 4 * C)
 HALF = [[(1, 1)], [(1, 0), (1, 1)], [(0, 1), (1, 1)], [(0, 0), (0, 1), (1, 0), (1, 1)]]
-for name, kk, taps, suffix in (("3x3 stride 2", 3, HALF, ""), ("2x2 stride 2", 2, [[(1, 1)]] * 4, "_f2")):
+for name, kk, taps, stream in (("3x3 stride 2", 3, HALF, "stride2_k3"), ("2x2 stride 2", 2, [[(1, 1)]] * 4, "stride2_k2")):
     objs, first = [], True
     for ph, (a, b) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
         objs.append(pro_object(Hh, Wh))
@@ -137,7 +99,7 @@ for name, kk, taps, suffix in (("3x3 stride 2", 3, HALF, ""), ("2x2 stride 2", 2
             ky, kx = (2 * ty - 1 + a, 2 * tx - 1 + b) if kk == 3 else (a, b)
             objs.append(tap_object(first, ky * kk + kx))
             first = False
-    compare(name, f"g1_w{wph}_c4_i{4 * C}_t0-1-1-1-1_p30{suffix}_r", xin, objs, kk, 2, 1 if kk == 3 else 0, Hh, Wh)
+    compare(name, stream, xin, objs, kk, 2, 1 if kk == 3 else 0, Hh, Wh)
 
 # Stride 1: the full grid's rows (pads NaN), class 0's 9 taps (dy, dx) = window index 3 dy + dx.
 wp, m_total, groups = h.geometry(B, H, W)
@@ -146,6 +108,6 @@ g[:, 1:H + 1, 1:W + 1] = h.bf16_bits(x.transpose(0, 2, 3, 1))
 xin = np.full((groups * 2048 + h.WIN_ROWS + 64, C), 0x7fc0, np.uint16)
 xin[:m_total] = g.reshape(m_total, C)
 objs = [pro_object(H, W)] + [tap_object(t == 0, t) for t in range(9)]
-compare("3x3 stride 1", f"g{groups}_w{wp}_c1_i{C}_p_r", xin, objs, 3, 1, 1, H, W)
+compare("3x3 stride 1", "stride1", xin, objs, 3, 1, 1, H, W)
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)
