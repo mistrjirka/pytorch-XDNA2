@@ -7537,7 +7537,13 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
       x3 = sr->rows;
     } else x3 = im2col_operands(input, weight, stride, padding).first;
     dy3 = grad_output;
-  } else if (std::holds_alternative<Phases>(selected.transform)) { x3 = phase_channels(input); dy3 = grad_output; }
+  } else if (std::holds_alternative<Phases>(selected.transform)) {
+    // The forward's phase run rows of the input (its four phases as channels,
+    // phase_channels' order), read in place, else a host phase split.
+    const auto pr = phase_rows_of(input);
+    x3 = pr && shape(pr->phases) == selected.input ? pr->phases : phase_channels(input);
+    dy3 = grad_output;
+  }
   else {
     x3 = phase_channels(grad_output);
     dy3 = input;

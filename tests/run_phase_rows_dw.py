@@ -97,5 +97,53 @@ for c in (64, 128):
         for n in g:
             ok, err, bound = within(g[n], b[n], f[n])
             check(f"{name}: {n} gradient within the NPU bound", ok, f"{err:.4f} <= {bound:.4f}")
+
+
+class Down4(nn.Module):
+    """conv-BN-ReLU, then a 4x4 stride-2 pad-1 conv-BN-ReLU (conv_autoencoder's
+    encoder) and a conv: the 4x4 conv's dW is the 3x3 dW of the input's four phases as channels
+    (dw_operand_geometry::Phases), the phase run's rows."""
+
+    def __init__(self, c):
+        super().__init__()
+        self.c0 = nn.Conv2d(c, c, 3, padding=1, bias=False)
+        self.b0 = nn.BatchNorm2d(c)
+        self.c1 = nn.Conv2d(c, 2 * c, 4, stride=2, padding=1)
+        self.b1 = nn.BatchNorm2d(2 * c)
+        self.c2 = nn.Conv2d(2 * c, 2 * c, 3, padding=1, bias=False)
+
+    def forward(self, x):
+        return self.c2(torch.relu(self.b1(self.c1(torch.relu(self.b0(self.c0(x)))))))
+
+
+def grads4(c, x, t, dev, dtype, steps, count=False):
+    torch.manual_seed(0)
+    m = Down4(c).to(dev, dtype)
+    xd, td = x.to(dev, dtype), t.to(dev, dtype)
+    for step in range(steps):
+        if count and step == steps - 1:
+            xdna_train.device.reset_mapped_cpu_stats()
+            attached = xdna_train.allocator_stats()["lazy_graph_phase_rows"]
+        m.zero_grad(set_to_none=True)
+        (m(xd).float() * td.float()).sum().backward()
+        g = {n: p.grad.cpu().float() for n, p in m.named_parameters() if p.grad is not None}
+    if count:
+        packs = xdna_train.device.mapped_cpu_stats().get("npu_conv3x3w.dw.pack", {"calls": 0})["calls"]
+        return g, packs, xdna_train.allocator_stats()["lazy_graph_phase_rows"] - attached
+    return g
+
+
+for c in (64, 128):
+    x = torch.randn(8, c, 16, 16, generator=torch.Generator().manual_seed(1))
+    t = torch.randn(8, 2 * c, 8, 8, generator=torch.Generator().manual_seed(2))
+    name = f"4x4 stride 2, C {c}"
+    g, packs, attached = grads4(c, x, t, "xdna", torch.bfloat16, 3, count=True)
+    check(f"{name}: the phase run's rows attached once per step", attached == 1, str(attached))
+    check(f"{name}: dW host packs per step: c0's X and c2's loss gradient only", packs == 2, str(packs))
+    b = grads4(c, x, t, "cpu", torch.bfloat16, 1)
+    f = grads4(c, x, t, "cpu", torch.float32, 1)
+    for n in g:
+        ok, err, bound = within(g[n], b[n], f[n])
+        check(f"{name}: {n} gradient within the NPU bound", ok, f"{err:.4f} <= {bound:.4f}")
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

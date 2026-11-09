@@ -3240,9 +3240,13 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   leaves the half grid's pads unwritten. The phase run writes every position
   and applies the producer's prologue. The rows (phase 2a + b at channel
   (2a + b) C) are attached to the input (`XdnaPhaseRows`). The 3x3 stride-2
-  dW reads all of them, the 1x1 stride-2 dW (`Phase00`) reads phase (0, 0).
-  Only rows narrower than `dw_stream::kMaxDirectRowStride` channels, so
-  C <= 192 (TODO: C >= 256 as 128-channel blocks). Test:
+  dW reads all of them, the 1x1 stride-2 dW (`Phase00`) reads phase (0, 0),
+  and the 4x4 stride-2 dW (`Phases`: the 3x3 dW of the four phases as
+  channels, `phase_channels`' order) reads all of them. The conv must share a
+  submission with its output grid (a lone one runs as a one-node plan, which
+  has no later dW). Only rows narrower than `dw_stream::kMaxDirectRowStride`
+  channels, so C <= 192 (TODO: C >= 256 as 128-channel blocks), and C a
+  multiple of 64 (TODO: conv_autoencoder's first 4x4 conv, C 32). Test:
   `run_phase_rows_dw.py`.
 
 The masked store costs no program memory. The act-backward mask follows

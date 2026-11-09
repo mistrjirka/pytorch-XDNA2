@@ -1138,8 +1138,12 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           producer_of(j, xj) != px)
         continue;
       if (const auto native = native_dw_geometry(n); native && native->work.recipe.stride2) return true;
+      // Phase00: a 1x1 stride-2 dW reads phase (0, 0); Phases: a 4x4 stride-2
+      // dW is the 3x3 dW of all four phases as channels (phase_channels, the
+      // phase run's channel order).
       if (const auto operands = transformed_dw_operands(n);
-          operands && std::holds_alternative<dw_operand_geometry::Phase00>(operands->primary.transform))
+          operands && (std::holds_alternative<dw_operand_geometry::Phase00>(operands->primary.transform) ||
+                       std::holds_alternative<dw_operand_geometry::Phases>(operands->primary.transform)))
         return true;
     }
     return false;
