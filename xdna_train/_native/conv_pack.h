@@ -147,6 +147,10 @@ void xdna_rows_depth_to_space_phase_bf16(const XdnaRowsGeom* g, const XdnaRowsRe
 // else 0.
 double xdna_ew_eval_bf16(const XdnaEwInstr* code, int ncode, const XdnaEwLeaf* leaves, int B, int C,
                          int H, int W, uint16_t* dst, long dst_sample_stride, const XdnaEwLeaf* rows_out);
+// Zero-padded direct rows (wp per image row, rs channels per row) of the
+// value the segments describe; dst zeroed by the caller.
+void xdna_rows_pack_segments_bf16(
+    const XdnaPackSegment* segs, int nsegs, uint16_t* dst, int B, int C, int H, int W, int wp, int rs);
 // dst (contiguous NCHW [B][C][H][W] bf16) = the value the segments describe.
 void xdna_lazy_segments_write_bf16(
     const XdnaPackSegment* segs, int nsegs, uint16_t* dst, int B, int C, int H, int W);

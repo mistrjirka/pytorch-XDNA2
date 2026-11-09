@@ -3214,6 +3214,17 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   (`TransposedPhases`), so the same rows serve as dY (`run_phase_rows_dw.py`).
   Its X (the phase split of the gradient) is still a host transform (TODO:
   the dX split's rows, zero-padded and attached to the gradient).
+- Wide grids: a stride-1 dW on a grid wider than one packed window (W > 64)
+  runs as one wide strip (`dw_stream::geometry`, `kMaxPackedWp`), not as
+  strips. The kernel reads its windows at dy * wp, so only the rows past the
+  last group grow with wp (`dw_stream::direct_tail`,
+  `weight_update.direct_tail`); the packed format still needs wp <= 66, so an
+  operand not in NPU rows is written by the host as zero-padded rows of all
+  its chunks (`x_host` / `d_host`, `xdna_rows_pack_segments_bf16`). A lazy
+  operand is written from its sources, as the strip pack does, never through
+  the tensor's host bytes: materializing a unet-style upsample + cat X dropped
+  the 48-grid rows the backward still read, which then cost one more host-row
+  pack per step. Test: `run_wide_dw_rows.py` (W 96, 128, upsample + cat).
 - Input copies of convs that read cat / upsample parts (`Stage::copy_input`):
   when a 1-strip native dW reads such a conv's input as X and every part spans
   whole 128-channel blocks, the conv stage also writes one sum-engine copy per

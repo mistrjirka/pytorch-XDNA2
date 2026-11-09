@@ -1,6 +1,7 @@
 #pragma once
 
 #include "program_stream.h"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -50,11 +51,19 @@ struct Plan {
   int64_t strips = 1, strip_out = 0, grid_w = 0;
   int64_t groups = 0, wp = 0, chunks = 0, cochunks = 0;
   int64_t x_rs = 0, d_rs = 0, x_bs = 0, d_bs = 0;
+  // Host-written direct rows (a wide grid has no packed format).
+  bool x_host = false, d_host = false;
   bool stride2 = false;
   int64_t real_cin = 0;
   // Geometry precedes physical row binding. Empty passes are not absent work.
   std::vector<Pass> passes;
 };
+
+// The packed operand format holds windows of at most this padded width.
+inline constexpr int64_t kMaxPackedWp = 66;
+// Rows a direct operand keeps after its last group (weight_update.direct_tail):
+// the last step's windows start 2 wp rows in and span 64 + 2 rows.
+inline int64_t direct_tail(int64_t wp) { return std::max<int64_t>(2182 - kGroupOutRows, 2 * wp + 2) + kKStep; }
 
 template <class Strips>
 inline std::optional<Plan> geometry(const Shape& input, const Shape& gradient, const Shape& weight,
@@ -81,11 +90,18 @@ inline std::optional<Plan> geometry(const Shape& input, const Shape& gradient, c
       plan.cout > kMaxChunks * kKStep) return std::nullopt;
   constexpr int64_t limit = kMaxGroups * kGroupOutRows;
   if (plan.batch > limit || plan.h > limit - 2 || plan.w > limit) return std::nullopt;
-  // The existing caller owns strip policy. Do not duplicate it in dW planning.
-  const auto tiles = describe_strips(plan.w);
-  plan.strips = tiles.s;
-  plan.strip_out = tiles.so;
-  plan.grid_w = tiles.wg;
+  // A stride-1 grid wider than one packed window is read as one wide strip:
+  // the forward's wide-grid rows in place, else host-written rows (no packed
+  // format at that width). Other grids use the caller's strip policy.
+  if (!stride2 && plan.w + 2 > kMaxPackedWp) {
+    plan.strips = 1;
+    plan.strip_out = plan.grid_w = plan.w;
+  } else {
+    const auto tiles = describe_strips(plan.w);
+    plan.strips = tiles.s;
+    plan.strip_out = tiles.so;
+    plan.grid_w = tiles.wg;
+  }
   if (plan.grid_w <= 0 || plan.grid_w > limit - 2) return std::nullopt;
   plan.wp = plan.grid_w + 2;
   int64_t rows = 1;

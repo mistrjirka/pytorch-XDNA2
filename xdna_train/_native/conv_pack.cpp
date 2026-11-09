@@ -1087,6 +1087,36 @@ void xdna_conv3x3w_pack_input_strips_range_bf16(
   xdna_conv3x3w_pack_segments_bf16(&seg, 1, dst, B, C, H, W, S, So, halo_zero, chunks, g0, ng);
 }
 
+// Zero-padded direct rows of the value the segments describe, with the same
+// math as the pack above: pixel (b, y, x) at row (b * (H + 2) + y + 1) * wp +
+// x + 1, channels [0, C) of a row of rs.  The caller zeroes dst (padding
+// positions and channels past C stay zero).  A wide grid's dW operand
+// (wp > 66) has no packed format and reads these rows.
+void xdna_rows_pack_segments_bf16(
+    const XdnaPackSegment* segs, int nsegs, uint16_t* dst, int B, int C, int H, int W, int wp, int rs) {
+  const int chunks = (C + kKStep - 1) / kKStep;
+#pragma omp parallel for num_threads(g_pack_threads) collapse(3) schedule(static)
+  for (int b = 0; b < B; ++b)
+    for (int chunk = 0; chunk < chunks; ++chunk)
+      for (int y = 0; y < H; ++y) {
+        const int cbase = chunk * kKStep;
+        const int cc = C - cbase < kKStep ? C - cbase : kKStep;
+        uint16_t* row0 = dst + ((std::size_t(b) * (H + 2) + y + 1) * wp + 1) * rs + cbase;
+        for (int xb = 0; xb < W; xb += 8) {
+          const int nx = W - xb < 8 ? W - xb : 8;
+          uint16_t tile[8][kKStep];
+          for (int si = 0; si < nsegs; ++si) {
+            const XdnaPackSegment& sg = segs[si];
+            const int lo = sg.c0 > cbase ? sg.c0 : cbase;
+            const int hi = sg.c0 + sg.channels < cbase + cc ? sg.c0 + sg.channels : cbase + cc;
+            if (lo < hi) gather_segment(sg, b, y, xb, nx, lo - sg.c0, hi - lo, H, W, tile, lo - cbase);
+          }
+          for (int xi = 0; xi < nx; ++xi)
+            std::memcpy(row0 + std::size_t(xb + xi) * rs, tile[xi], std::size_t(cc) * sizeof(uint16_t));
+        }
+      }
+}
+
 // With the same math as the pack above, so every reader sees the same bytes.
 void xdna_lazy_segments_write_bf16(
     const XdnaPackSegment* segs, int nsegs, uint16_t* dst, int B, int C, int H, int W) {

@@ -67,7 +67,9 @@ SETUP
                                            {256,input,3,3},stride2,tiling);assert(geometry);
     assert(geometry->batch==2 && geometry->cin==(stride2?4*input:input) && geometry->real_cin==input);
     assert(geometry->h==16 && geometry->w==width && geometry->cout==256 && geometry->x_rs==0 && geometry->d_rs==0 && geometry->passes.empty());
-    const auto expected=conv3x3w_strips(width);
+    // A stride-1 grid wider than a packed window is one wide strip.
+    auto expected=conv3x3w_strips(width);
+    if(!stride2 && width+2>dw_stream::kMaxPackedWp) expected={1,width,width};
     assert(geometry->strips==expected.s && geometry->strip_out==expected.so && geometry->grid_w==expected.wg && geometry->wp==expected.wg+2);
     const int64_t count=2*expected.s*18*(expected.wg+2);
     assert(geometry->groups==(count+2047)/2048 && geometry->chunks==(stride2?4*input:input)/64 && geometry->cochunks==4);

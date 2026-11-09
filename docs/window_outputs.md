@@ -212,6 +212,11 @@ TODO: each producer loop emits its own copy of the controller, so a
 materialize loop adds about 2.7 KB of code. One shared release routine would
 leave more room for attachments. Revisit when a needed request is rejected for
 code. The scalar per-lane gather and rounding paths are a second candidate.
+Trigger met (2026-11-09): since the act-copy stages (combine loop, about
+3.8 KB per image), conv_autoencoder needs 3 images per step instead of 2:
+the conv + combine + copy union with prologue, epilogue and sigmoid backward
+needs 18,592 B of code (20,352 with dW). Scheduled with step 8 (one more
+program switch, no missing coverage).
 Resource limits stay at 16,384 code
 bytes and 65,536 data bytes. Retain each actual compiler conflict instead of
 turning this fixture's operation set into a permanent forward/backward or

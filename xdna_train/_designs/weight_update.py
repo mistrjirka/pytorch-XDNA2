@@ -384,10 +384,21 @@ class RawProgram:
                             options=self.aiecc_flags)
 
 
+def direct_tail(wp):
+    """Rows a direct dW operand keeps after its last 2048-row group: the last
+    step's windows start 2 wp rows in and span STEP + 2 rows (dw_stream.h
+    direct_tail)."""
+    return max(GROUP_ROWS - GROUP_OUT_ROWS, 2 * wp + 2) + STEP
+
+
 def dw_program(groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs=0, d_rs=0, s2=0, g_state=0, x_bs=0, d_bs=0):
-    assert 3 <= wp <= (GROUP_ROWS - GROUP_OUT_ROWS - 2) // 2 and groups >= 1
+    # A packed operand holds GROUP_ROWS rows per group (3 window rows of at
+    # most 66). Direct rows have no such bound: the kernel reads windows at
+    # dy * wp, so only the tail past the last group grows with wp.
+    assert wp >= 3 and groups >= 1
+    assert (x_rs and d_rs) or wp <= (GROUP_ROWS - GROUP_OUT_ROWS - 2) // 2, "packed dW operands: wp <= 66"
     assert not g_state or (chunks % (8 if s2 else 2) == 0 and cochunks % 2 == 0)
-    tail = GROUP_ROWS - GROUP_OUT_ROWS + STEP  # rows a direct operand keeps after its last group
+    tail = direct_tail(wp)  # rows a direct operand keeps after its last group
     assert (not x_bs or (x_rs and x_bs >= (groups * GROUP_OUT_ROWS + tail) * x_rs)) and \
         (not d_bs or (d_rs and d_bs >= (groups * GROUP_OUT_ROWS + tail) * d_rs))
     # Direct rows: the last chunk's block start plus one block's read extent.

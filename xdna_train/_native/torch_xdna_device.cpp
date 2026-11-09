@@ -3174,12 +3174,9 @@ struct XdnaConv3x3wDwRuntime {
   static void prepare_row_inputs(Conv3x3wDwPlan& p, const at::Tensor& input, const at::Tensor& grad_output) {
     // Stage 6: operands still in directly readable rows are read there (the
     // forward or dX conv read them the same way and packed nothing).  Only
-    // rows on this plan's grid: a wide-grid forward (W 128: one strip of 130)
-    // writes other rows than the dW's strips (two of 66), and reading them as
-    // strips runs past the buffer.
-    // TODO: the dW reading wide-grid rows (window segments, as the forward)
-    // removes the pack of those operands; revisit with the dW on the window
-    // data path (plan A1).
+    // rows on this plan's grid (wp, strips). A stride-1 grid wider than one
+    // packed window is one wide strip (dw_stream::geometry), the forward's
+    // wide-grid rows: the kernel's windows sit at dy * wp, any wp.
     // The dW reads its groups' rows and a window tail from the first margin
     // row (operand_bo): all inside the buffer.
     // Rows of more channels than one row hold are 128-channel blocks: the
@@ -3189,7 +3186,7 @@ struct XdnaConv3x3wDwRuntime {
     };
     auto on_grid = [&](const XdnaConvRows& r, int64_t channels) {
       const auto row0 = size_t(r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr)) * 2;
-      const int64_t rows = (p.groups * kGroupOutRows + kConv3x3wWinRows) * r.row_stride;
+      const int64_t rows = (p.groups * kGroupOutRows + dw_stream::direct_tail(p.wp)) * r.row_stride;
       const int64_t bs = block_stride(r, channels);
       if (bs && bs < rows) return false;  // blocks must not overlap the read window
       const int64_t last = bs ? ((channels + 63) / 64 - 1) * 64 / r.row_stride * bs : 0;
@@ -3204,6 +3201,12 @@ struct XdnaConv3x3wDwRuntime {
     if (auto r = conv_direct_input(grad_output); r && on_grid(*r, grad_output.size(1))) {
       p.d_rs = r->row_stride;
       p.d_bs = block_stride(*r, grad_output.size(1));
+    }
+    // A wide grid has no packed format: the host writes direct rows instead
+    // (pack_operands), all chunks in one row.
+    if (p.wp > dw_stream::kMaxPackedWp) {
+      if (!p.x_rs) { p.x_rs = p.chunks * kKStep; p.x_host = true; }
+      if (!p.d_rs) { p.d_rs = p.cochunks * kKStep; p.d_host = true; }
     }
   }
 
@@ -3258,14 +3261,16 @@ struct XdnaConv3x3wDwRuntime {
     }
     const bool x_phases = p.stride2;
     if (p.d_rs) job.d_rows = conv_direct_input(grad_output);
-    TORCH_CHECK(bool(job.x_rows) == bool(p.x_rs) && bool(job.d_rows) == bool(p.d_rs),
+    TORCH_CHECK(bool(job.x_rows) == (p.x_rs && !p.x_host) && bool(job.d_rows) == (p.d_rs && !p.d_host),
                 "XDNA conv3x3w_dw: direct operands changed after planning");
     xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
     // Tiled dY needs zero halo columns, which the dX run's packed copy (real
     // neighbours) does not have: repack it.
     if (p.strips > 1) d_buf.reset();
+    // rows_stride > 0: host-written direct rows of that stride (a wide grid).
     auto pack = [&](std::shared_ptr<Conv3x3wPacked>& buf, const at::Tensor& t, int64_t chunks,
-                    bool halo_zero, bool phases) {
+                    bool halo_zero, bool phases, int64_t rows_stride) {
+      if (rows_stride) buf.reset();  // a packed copy has the other format
       if (buf) return;
       ScopedMappedCpu pack_phase("npu_conv3x3w.dw.pack");
       if (lazy_debug()) {  // step 7 census: why a dW operand is a host pack
@@ -3289,8 +3294,23 @@ struct XdnaConv3x3wDwRuntime {
                      &t == &input ? "X" : "dY", c10::str(t.sizes()).c_str(), why, (long long)p.wp, (long long)p.strips,
                      (long long)(rows ? rows->wp : 0), (long long)(rows ? rows->strips : 0));
       }
-      // A lazy X is packed from its sources, as the forward pack does.
+      // A lazy X is packed from its sources, as the forward pack does: never
+      // through the tensor's host bytes, whose materialization would drop
+      // rows that later stages still read (they would then repack them).
       auto t_in = conv_pack_input(t);
+      if (rows_stride) {
+        // Zero-padded rows on the dW's grid: padding positions and channels
+        // past the tensor's stay zero (both operands need that).
+        const size_t bytes = static_cast<size_t>((p.groups * kGroupOutRows + dw_stream::direct_tail(p.wp)) * rows_stride * 2);
+        buf = acquire_packed(bytes);
+        std::memset(buf->ptr, 0, bytes);
+        // Not a packed copy: a later pack of this pooled buffer must zero it.
+        buf->shape = {-1, 0, 0, 0, 0};
+        xdna_rows_pack_segments_bf16(t_in.segs.data(), int(t_in.segs.size()), static_cast<uint16_t*>(buf->ptr),
+                                     int(t.size(0)), int(t.size(1)), int(p.h), int(p.w), int(p.wp), int(rows_stride));
+        TORCH_CHECK(shim_bo_sync_to_device(buf->bo) == 0, "failed to sync conv3x3w_dw rows: ", shim_last_error());
+        return;
+      }
       std::vector<int64_t> sizes(t.sizes().begin(), t.sizes().end());
       if (phases) {
         t_in.segs = stride2_phases(t_in.segs, p.real_cin);
@@ -3299,8 +3319,8 @@ struct XdnaConv3x3wDwRuntime {
       buf = acquire_packed(static_cast<size_t>(p.groups * chunks * kGroupRows * kKStep * 2));
       pack_conv3x3w_input(*buf, t_in, sizes, chunks, halo_zero);
     };
-    if (!p.x_rs) pack(x_buf, input, p.chunks, false, x_phases);
-    if (!p.d_rs) pack(d_buf, grad_output, p.cochunks, true, false);
+    if (!p.x_rs || p.x_host) pack(x_buf, input, p.chunks, false, x_phases, p.x_host ? p.x_rs : 0);
+    if (!p.d_rs || p.d_host) pack(d_buf, grad_output, p.cochunks, true, false, p.d_host ? p.d_rs : 0);
   }
 
   // The device buffer of an operand: packed, or rows from padded row 0
@@ -3314,7 +3334,7 @@ struct XdnaConv3x3wDwRuntime {
         rows->base - rows->margin * rs - static_cast<const uint16_t*>(rows->npu->ptr)) * 2;
     // Blocks: the last chunk's block start plus one block's read extent.
     const int64_t last = block_stride ? (chunks - 1) * 64 / rs * block_stride : 0;
-    return rows->npu->sub(row0, static_cast<size_t>((last + (p.groups * kGroupOutRows + kConv3x3wWinRows) * rs) * 2));
+    return rows->npu->sub(row0, static_cast<size_t>((last + (p.groups * kGroupOutRows + dw_stream::direct_tail(p.wp)) * rs) * 2));
   }
 
   // gw [cout][cin][3][3] bf16 (host memory) = dW of the conv, from the packed
