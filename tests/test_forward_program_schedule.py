@@ -59,6 +59,7 @@ struct Exec : Base {
   std::vector<program_stream::ScheduledKernel> program_stages;
   const SplitRows* split_rows(size_t k)const{return splits[k]?&*splits[k]:nullptr;}
   void no_stage_work(size_t){}
+  void schedule_input_copy(size_t){}  // optional copies: run_cat_copy_rows.py
 ''' + methods + r'''
 };
 program_stream::Stream stream(const std::string& mode,bool stats=false){

@@ -731,6 +731,8 @@ std::atomic<uint64_t> g_bn_stats_reused{0};
 std::atomic<uint64_t> g_mean_stages{0};
 // Stride-2 inputs whose phase run rows were attached for their dW (XdnaPhaseRows).
 std::atomic<uint64_t> g_phase_rows_attached{0};
+// Conv inputs (cat / upsample parts) copied into zero-padded rows for their dW (Stage::copy_input).
+std::atomic<uint64_t> g_input_copies{0};
 
 // Per-channel sum and sum of squares of a tensor's values, computed by the
 // conv3x3w unpack that wrote it.  Valid while the allocation's write epoch and
@@ -8533,6 +8535,7 @@ struct ChainStage {
   bool im2col = false;      // Conv: a 1x1 conv of its input's im2col (im2col_operands)
   bool tconv = false;       // Conv: a 4x4 stride-2 transposed conv (step_plan::tconv_node)
   bool phase_rows = false;  // Conv: stride 2 reading the phase run's rows (step_plan::Stage::phase_rows)
+  bool copy_input = false;  // Conv reading parts: also copies its input into zero-padded rows (Stage::copy_input)
   int64_t combine = 0;      // Add: its sources' operations (step_plan::Stage::combine)
   bool total = false;       // Mean: an fp32 sum's total (step_plan::Stage::total)
   bool subtract = false;    // Add: a - b (step_plan::Stage::subtract)
@@ -10803,6 +10806,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["bn_stats_reused"] = pybind11::int_(g_bn_stats_reused.load());
     out["lazy_graph_mean_stages"] = pybind11::int_(g_mean_stages.load());
     out["lazy_graph_phase_rows"] = pybind11::int_(g_phase_rows_attached.load());
+    out["lazy_graph_input_copies"] = pybind11::int_(g_input_copies.load());
     // Lazy graph (XDNA_LAZY_GRAPH=1): ops recorded, run, never needed; runs
     // forced by eager ops; results that kept their buffer vs were copied.
     out["lazy_graph_recorded"] = pybind11::int_(g_lg_recorded.load());

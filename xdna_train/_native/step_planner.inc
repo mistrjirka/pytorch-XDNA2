@@ -184,6 +184,10 @@ struct Stage {
   // the four phases with the producer's prologue), not the split, because a
   // planned dW reads those rows as X in place (dw_phase_input).
   bool phase_rows = false;
+  // Conv reading parts (a cat / upsample): a planned dW reads its input as X
+  // on one strip, so the stage also copies the parts (sum engine, x * 1) into
+  // zero-padded rows the dW reads in place (no host pack of the cat).
+  bool copy_input = false;
   int dz = -1, skip = -1;            // Epi, Sum: the BnB stage of the dY, the skip's Epi stage
   int consumer = -1;                 // Epi: the BnB stage reading it
   int sub = -1;
@@ -1075,9 +1079,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   //    halo columns are real neighbours, not the forward grid's rows; needs the
   //    dW to read wide-grid rows (window data path, plan A1).
   //  - X under 64 channels (the dW reads whole 64-channel chunks of a row).
-  //  - a cat of an upsample and an activation (unet decoders, 2 per step): a
-  //    copy stage over both parts (merge + materialize) is the same mechanism
-  //    on a composite source.
+  //  - a cat with a part narrower than a 128-channel block (unet decoders,
+  //    192 = 128 + 64) or a boundary part (style_net's image): cats of whole
+  //    blocks are copied by their reading conv (Stage::copy_input).
   auto dw_input = [&](int i) {
     // An in-place activation (resnet's relu_) writes its argument 0.
     const auto& o = g[size_t(i)].out;
@@ -2264,6 +2268,20 @@ Plan plan_step(const Graph& g) {
             return rows * pad(part.channels) * 2 <= (int64_t(1) << 28);
           });
           if (fits) stage.forward_parts = *parts;
+          // Whole 128-channel parts only: a copy stream reads one part per
+          // input block at its row stride (a 64-channel part's rows are
+          // narrower). TODO(step 7): narrow parts (unet 192 = 128 + 64) and
+          // boundary parts (style_net's image).
+          const bool whole_blocks = parts->fixed() && std::all_of(parts->inputs.begin(), parts->inputs.end(),
+              [](const auto& part) { return part.channels % 128 == 0; });
+          for (int j = int(node) + 1; fits && whole_blocks && !stage.copy_input && j < int(g.size()); ++j) {
+            const auto& n = g[size_t(j)];
+            const Lowering* low = catalogue().find(n.op);
+            const auto* xj = T(n, 1);
+            if (!low || low->check != "convolution_backward" || !xj || !whole(xj) || xj->sid != x.sid) continue;
+            const auto native = native_dw_geometry(n);
+            stage.copy_input = native && native->work.recipe.strips == 1 && !native->work.recipe.stride2;
+          }
         }
         if (!std::holds_alternative<value_views::Direct>(projected.value)) p.value_parts.push_back(std::move(projected));
       }
@@ -2654,6 +2672,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     d["im2col"] = x.im2col;
     d["tconv"] = x.tconv;
     if (x.phase_rows) d["phase_rows"] = true;  // only when set: other plans' reports stay byte-identical
+    if (x.copy_input) d["copy_input"] = true;
     if (x.kind == Kind::Epi || x.kind == Kind::BnB || x.kind == Kind::Sum || x.kind == Kind::Dx || x.kind == Kind::Up) {
       py::dict result;
       result["publish"] = backward_results::publication_name(x.results.publication);

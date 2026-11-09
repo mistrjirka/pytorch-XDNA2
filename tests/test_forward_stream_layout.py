@@ -75,6 +75,7 @@ struct Exec {
   std::vector<window_stream::Exports> export_recipes{1};
   std::shared_ptr<const step_graph::Dataflow> provenance;
   size_t source_count(size_t)const{return count;}
+  void streams_input_copy(size_t){}  // a copy needs runtime buffers (run_cat_copy_rows.py)
 ''' + methods + composite + r'''
 };
 int main(){

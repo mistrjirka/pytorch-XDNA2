@@ -3211,6 +3211,14 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   In-place activations (`relu_`) get one too. A 1x1 stride-1 dW counts as
   native: `dw_by_3x3` runs it as the centre tap of the 3x3 dW of the same X
   (`Center`), so it reads the same rows (`run_center_dw_rows.py`).
+- Input copies of convs that read cat / upsample parts (`Stage::copy_input`):
+  when a 1-strip native dW reads such a conv's input as X and every part spans
+  whole 128-channel blocks, the conv stage also writes one sum-engine copy per
+  input block (the part times ones, its prologue applied, after the merges of
+  upsampled parts). The copy becomes the input's value once the submission
+  completes. The write epoch stays: the data does not change, only its form
+  (`run_cat_copy_rows.py`). Narrow parts (unet's 192 = 128 + 64) and boundary
+  parts (style_net's image) are still packed on the host.
 - BatchNorm-backward sum outputs (both sources through an enabled prologue).
 - Max pool outputs: the max engine's output tile holds the max over whatever
   the taps read at padding pixels. `max_mask` (`conv3x3w_kernel.cc`, selected

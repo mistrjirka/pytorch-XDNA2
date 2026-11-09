@@ -1372,6 +1372,20 @@ struct Exec : ExecBase {
     saved = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>();
   std::vector<std::vector<Part>> parts = per_stage<std::vector<Part>>();
   std::vector<int64_t> part_chunks = per_stage<int64_t>(0);
+  // A conv reading parts whose input a planned dW reads (S[k].copy_input):
+  // per input block one sum-engine copy (its part times ones, the part's
+  // prologue applied, padding zeroed) into copy_out, the input's value once
+  // the submission completed (results), so the dW reads it in place.
+  struct InputCopy {
+    std::optional<NormalRecipe> recipe;  // declared with the schedule
+    std::shared_ptr<Conv3x3wPacked> out;
+    std::vector<size_t> streams;         // per copy: its stream
+    std::vector<std::pair<const Part*, int64_t>> blocks;  // per copy: the part, its block
+    std::vector<std::shared_ptr<Conv3x3wPacked>> b;
+    Target ones{};
+    at::Tensor input;  // the conv's input (results finish the node, releasing its arguments)
+  };
+  std::vector<InputCopy> input_copy = per_stage<InputCopy>();
   Grid ghalf = Grid(0, 0, 0), gup = Grid(0, 0, 0), gfull = Grid(0, 0, 0);  // gup: a transposed conv's input grid; gfull: a stride-2 conv's
   std::vector<std::array<Src, 2>> src = per_stage<std::array<Src, 2>>();
   std::vector<std::optional<NormalRecipe>> normal_recipes = per_stage<std::optional<NormalRecipe>>();
@@ -1894,6 +1908,75 @@ struct Exec : ExecBase {
     for (int64_t ch = 0; ch < cin[k] / 64; ++ch) stream.push_back(geometry_streams[k].at(0));
   }
 
+  // After the merges (they write the upsampled parts' full-grid rows), before
+  // the conv's own streams (the schedule's optional entry precedes them).
+  void streams_input_copy(size_t k) {
+    auto& copy = input_copy[k];
+    if (!copy.recipe) return;
+    for (const auto& pt : parts[k])
+      if (pt.c % 128 || pt.src.rs != 128 || pt.ch0 % 2) return;  // TODO(step 7): narrow parts
+    copy.out = g.out(g.output_plan(g.gs * kSumGroupRows, cin[k]));
+    copy.ones = ones_source(Grid::bw(cin[k])).at[0];
+    copy.input = *tensor_arg(node(k), 0);
+    window_stream::InputLayouts layouts{};
+    layouts[0] = {128, 1};
+    layouts[1] = {128, 1};
+    const auto descriptor = window_stream::describe(copy.recipe->recipe, layouts);
+    for (const auto& pt : parts[k])
+      for (size_t b = 0; b < pt.src.at.size(); ++b) {
+        copy.streams.push_back(stream.size());
+        copy.blocks.push_back({&pt, int64_t(b)});
+        add_stream(stream, descriptor);
+      }
+  }
+  void host_input_copy(size_t k) {
+    auto& copy = input_copy[k];
+    for (const auto& [pt, b] : copy.blocks) {
+      auto bb = acquire_packed(4 * kObj);
+      auto* o = static_cast<uint8_t*>(bb->ptr);
+      for (int64_t ch = 0; ch < 2; ++ch) {
+        object(o + static_cast<size_t>(ch * 2) * kObj, pt->src, b * 2 + ch, pt->c);
+        object(o + static_cast<size_t>(ch * 2 + 1) * kObj, Src{}, b * 2 + ch, pt->c);
+      }
+      copy.b.push_back(bb);
+      sync(bb);
+    }
+  }
+  void bind_input_copy(size_t k) {
+    auto& copy = input_copy[k];
+    for (size_t i = 0; i < copy.streams.size(); ++i) {
+      const auto& [pt, b] = copy.blocks[i];
+      auto& t = targets[copy.streams[i]];
+      t[0] = {pt->src.at[size_t(b)], copy.ones};
+      t[1] = {{copy.b[i]->bo, 0}};
+      t[2] = {g.block(copy.out, cin[k], pt->ch0 / 2 + b, true)};
+    }
+  }
+  // The copy as the input's value: the same data, now zero-padded rows a
+  // dW reads in place (conv_direct_input). The write epoch stays: no write.
+  void publish_input_copy(size_t k) {
+    auto& copy = input_copy[k];
+    if (copy.streams.empty()) return;
+    auto r = g.rows_tensor(copy.out, cin_r[k], 0, true);
+    auto* allocation = allocation_from_tensor(copy.input);
+    {
+      std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+      allocation->virtual_value = virtual_value_of(r);
+    }
+    copy.input = at::Tensor();
+    g_input_copies.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // The copies' sum kernel, declared with the schedule: zero or more runs
+  // (none when the parts fall back to one materialized input).
+  void schedule_input_copy(size_t k) {
+    if (!S[k].copy_input || !S[k].parts) return;
+    auto& copy = input_copy[k];
+    copy.recipe = window_stream::require_program(
+        window_stream::Normal{window_stream::Sum{g.gs, g.wp, Grid::bw(cin[k]), int64_t(1) << 8}},
+        program_stream::catalogue());
+    program_stages.emplace_back(copy.recipe->needs, true);
+  }
   void streams_cat_conv(size_t k) {
     const auto& recipe = std::get<window_stream::Convolution>(normal_recipes.at(k).value().recipe);
     // Parts are padded separately. Their real chunk total can differ from
@@ -1908,6 +1991,7 @@ struct Exec : ExecBase {
         add_stream(stream, g.merge(pt.src.rs / 64));
       }
     }
+    streams_input_copy(k);
     if (bias[k]) sources.emplace_back(1, 64);
     // Keep the composite ABI's explicit list even for one source buffer.
     window_stream::MatrixOperands operands{part_chunks[k] + int64_t(bool(bias[k])),
@@ -2291,6 +2375,7 @@ struct Exec : ExecBase {
       bbuf[k].push_back(bb);
       sync(bb);
     }
+    host_input_copy(k);
   }
 
   // The tag-7 packet of conv k's exports: its own rows (Copy), then each
@@ -2894,6 +2979,33 @@ struct Exec : ExecBase {
     cache.emplace(bits, pieces);
     return pieces;
   }
+  // Ones rows for source 1 of a sum (x * 1 is exact for every value): one
+  // block of c channels' block width, every block of the stream reading it.
+  Src ones_source(int64_t c) {
+    const int64_t blocks = Grid::blocks(c);
+    auto shape = std::vector<int64_t>{g.B, blocks > 1 ? Grid::bw(c) : c, g.H, g.W};
+    static std::mutex mutex;
+    static auto* ones = new std::map<std::vector<int64_t>, at::Tensor>();  // process lifetime, per shape
+    at::Tensor one;
+    {
+      std::lock_guard<std::mutex> guard(mutex);
+      auto& cached = (*ones)[shape];
+      if (!cached.defined()) {
+        // An XDNA allocation (host.rows packs those), filled through its
+        // host view: no op is recorded inside the executor.
+        std::vector<c10::SymInt> sizes;
+        for (const int64_t d : shape) sizes.emplace_back(d);
+        cached = empty_memory_format(sizes, at::ScalarType::BFloat16, at::Layout::Strided, c10::Device(kXdnaType, 0),
+                                     false, at::MemoryFormat::Contiguous);
+        cpu_alias(cached).fill_(1.0);
+      }
+      one = cached;
+    }
+    Src s;
+    s.at.assign(size_t(blocks), host.rows(one, g));
+    s.rs = Grid::pad(one.size(1));
+    return s;
+  }
   bool prepare_sum_inputs(size_t k) {
     if (!S[k].scalar.empty()) {
       // x op c: source 0 is x, source 1 ones (x * 1 is exact for every value).
@@ -2916,30 +3028,7 @@ struct Exec : ExecBase {
       const auto& t = add_operand(k);
       // The stream reads block b of each source (bind_sum_inputs): wider
       // than one block, every block reads the same 128-channel ones rows.
-      const int64_t blocks = Grid::blocks(t.size(1));
-      auto shape = t.sizes().vec();
-      if (blocks > 1) shape[1] = Grid::bw(t.size(1));
-      static std::mutex mutex;
-      static auto* ones = new std::map<std::vector<int64_t>, at::Tensor>();  // process lifetime, per shape
-      at::Tensor one;
-      {
-        std::lock_guard<std::mutex> guard(mutex);
-        auto& cached = (*ones)[shape];
-        if (!cached.defined()) {
-          // An XDNA allocation (host.rows packs those), filled through its
-          // host view: no op is recorded inside the executor.
-          std::vector<c10::SymInt> sizes;
-          for (const int64_t d : shape) sizes.emplace_back(d);
-          cached = empty_memory_format(sizes, at::ScalarType::BFloat16, at::Layout::Strided, c10::Device(kXdnaType, 0),
-                                       false, at::MemoryFormat::Contiguous);
-          cpu_alias(cached).fill_(1.0);
-        }
-        one = cached;
-      }
-      Src s;
-      s.at.assign(size_t(blocks), host.rows(one, g));
-      s.rs = Grid::pad(one.size(1));
-      src[k][1] = std::move(s);
+      src[k][1] = ones_source(t.size(1));
       // A square multiplies x by itself: its prologue on source 0 is an
       // identity, so source 1 reads the same rows.
       if (S[k].scalar == "square") src[k][1] = src[k][0];
@@ -3040,6 +3129,7 @@ struct Exec : ExecBase {
       schedule_stream(geometry_streams.at(k).at(0), outputs);
     } else {
       schedule_composite_merges(k);
+      schedule_input_copy(k);
       program_stages.insert(program_stages.end(), outputs, normal_recipes.at(k).value().needs);
     }
   }
@@ -3273,6 +3363,7 @@ struct Exec : ExecBase {
       for (size_t u : exports[k]) t[2].push_back(g.block(out[u], cout[k], 0, true));  // C region j: export j
       if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
     }
+    bind_input_copy(k);
   }
   void bind_sum_inputs(size_t k) {
     for (size_t ob = 0; ob < sk[k].size(); ++ob) {
@@ -3404,6 +3495,7 @@ struct Exec : ExecBase {
 
   void results() {
     phase.emplace("npu_chain.fwd_results");
+    for (size_t k = 0; k < n_st; ++k) publish_input_copy(k);
     for (size_t k = 0; k < n_st; ++k) {
       if (!out[k]) continue;
       (this->*S[k].handler->result)(k);
@@ -5382,6 +5474,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.im2col = st.im2col;
     cs.tconv = st.tconv;
     cs.phase_rows = st.phase_rows;
+    cs.copy_input = st.copy_input;
     cs.combine = st.combine;
     cs.total = st.total;
     cs.subtract = st.subtract;
