@@ -361,14 +361,13 @@ before the run.
 The window port is tested separately before the production switch.
 `conv3x3w.stream_schedule()` records runtime-parameter writes and shim transfers
 without creating workers or FIFOs. The compatibility builder replays that same
-schedule through IRON. `tests/build_window_shared_hw.py OUTPUT` replays it on the
-shared profile, using the unchanged window worker and kernels. Pass the stream
-arguments (`--groups`, `--wp`, `--chunks`, fragments and modes) to the test builder.
-`python3 tests/run_window_shared_hw.py COMPAT_CACHE OUTPUT...` checks three
-replays against the matching compatibility streams. Coefficient streams use
-`Xe` only as scratch, so its contents are not an output contract.
+schedule through IRON. The shared-versus-compatibility replay tests were
+retired once training stopped running compatibility programs: the hardware
+tests now run every mode on generic program images (`tests/generic_streams.py`)
+against numpy oracles. Coefficient streams use `Xe` only as scratch, so its
+contents are not an output contract.
 
-The shared test covers plain/direct and multi-source conv, prologue, epilogue
+The retired shared test covered plain/direct and multi-source conv, prologue, epilogue
 and dot sums, statistics, coefficients forward/backward, narrow and wide grids,
 materialize/sum, phase, pool, selected max and the DMA-only merge/split/fold/unfold
 movers. Standing rings keep descriptors stable across long stages. Terminal

@@ -22,7 +22,7 @@ Evidence column: file in `benchmarks/results/`, test in `tests/`, or a debug fla
 
 | Change | Why it works | Proof |
 |---|---|---|
-| Whole-array implicit-GEMM window conv (conv3x3w), bf16 x bfp16 weights | Reads each activation once, no im2col; ~1.2 % rel. error vs FP32 | `tests/run_conv3x3w_hw.py`, `tests/run_conv3x3w_torch.py` |
+| Whole-array implicit-GEMM window conv (conv3x3w), bf16 x bfp16 weights | Reads each activation once, no im2col; ~1.2 % rel. error vs FP32 | `tests/run_conv3x3w_plain_hw.py`, `tests/run_conv3x3w_torch.py` |
 | NPU dW with bfp16 operands (exact bf16 was 63 ms, bfp16 5.6 ms per pass) | AIE2P has no native exact-bf16 matmul (emulated ~16 MAC/cycle) | `tests/run_conv3x3w_dw_hw.py`; 300-step training gate `benchmarks/results/bfp16_gate*.log`: window gaps within ±0.5 % (one 1.4 % outlier) |
 | Deferred dW: all NPU dWs run back to back at optimizer time | Avoids a fwd<->dW context switch per layer (~2.6 ms each) | measured with `ctxswitch.py` (scratch); research note `docs/research/xdna2_coherency_ctxswitch_dma.md` |
 | Small dWs (< 1 GMAC) on CPU, overlapped with NPU dX | NPU dW dispatch overhead exceeds CPU time | per-pass trace (`XDNA_CONV3X3W_TRACE=1`) |
