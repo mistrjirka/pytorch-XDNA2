@@ -17,7 +17,7 @@ class DeferredBatchesTest(unittest.TestCase):
         complete_begin = native.index("void complete_dw_batch(")
         complete = native[complete_begin:native.index("\n// Planned consumers", complete_begin)]
         begin = native.index("DwBatch claim_pending_dws(")
-        end = native.index("\n// The batch's passes", begin)
+        end = native.index("\n// TODO(npu-dma): the first dW", begin)
         source = r'''
 #include "deferred_batches.h"
 #include <atomic>

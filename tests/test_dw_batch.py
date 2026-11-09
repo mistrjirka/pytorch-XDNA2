@@ -21,7 +21,7 @@ class DwBatchTest(unittest.TestCase):
 
         outputs = section("struct HostDwOutput {", "struct PendingDws {")
         batch = section("struct DwBatch {", "// Planned consumers")
-        claims = section("DwBatch claim_pending_dws(", "// The batch's passes")
+        claims = section("DwBatch claim_pending_dws(", "// TODO(npu-dma): the first dW")
         emission = section("void add_dw_batch(", "// A reader needs one registered dW.")
         submission = section("using WeightUpdateOwners =", "void XdnaConv3x3wDwRuntime::compute_state(")
         reader = section("void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {",
@@ -132,7 +132,13 @@ ChainProgram* selected_chain_program(const program_selection::Program& selected,
 struct PendingDws {std::mutex m;std::vector<PendingDw> v;};
 PendingDws& pending_dws(){static PendingDws p;return p;}
 std::atomic<uint64_t> g_planned_dw_claims{0};
-''' + batch + claims + emission + reader + r'''
+''' + batch + claims + r'''
+// Drain-start markers need real NPU memory: the hardware gate covers them.
+std::atomic<uint64_t> g_dw_drain_reissues{0};
+void mark_drain_starts(const DwBatch&){}
+bool drain_start_lost(const DwBatch&){return false;}
+template<class... A> void host_pass_entries(A&&...){}
+''' + emission + reader + r'''
 struct Param {
   XdnaConv3x3wDwRuntime* g_rt=nullptr;
   Conv3x3wDwPlan g_plan;

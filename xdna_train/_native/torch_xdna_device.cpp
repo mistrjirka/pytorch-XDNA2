@@ -38,6 +38,7 @@
 #include <ATen/ops/native_batch_norm_backward.h>
 #include <ATen/ops/relu_ops.h>
 #include <ATen/ops/threshold_backward_ops.h>
+#include <immintrin.h>
 #include <ATen/ops/add_ops.h>
 #include <ATen/ops/clone_native.h>
 #include <ATen/CPUGeneratorImpl.h>
@@ -768,6 +769,7 @@ std::optional<uint64_t> planned_deferred_producer(const char* engine);
 std::shared_ptr<const program_selection::Program> planned_dw_program();
 std::atomic<uint64_t> g_planned_dw_job_origins{0};
 std::atomic<uint64_t> g_planned_dw_claims{0};
+std::atomic<uint64_t> g_dw_drain_reissues{0};
 std::atomic<uint64_t> g_declared_forward_windows{0};
 std::atomic<uint64_t> g_declared_forward_boundary_windows{0};
 std::atomic<uint64_t> g_published_row_bindings{0};
@@ -3603,6 +3605,68 @@ DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own,
   return b;
 }
 
+// TODO(npu-dma): the first dW command of a process sometimes leaves the first
+// 64-byte burst of its first drain unwritten while the command completes
+// (vgg11_128 one-step runs, 2026-11-08/09): 0.7-1.2 % of processes, 6-8 % when
+// the drains are armed before the fills. Whole-buffer sentinels over 2000
+// batches found no other unwritten byte; every loss was batch 0, offset 0.
+// Submitting that same batch again into the same buffer lost nothing in 200
+// runs (12 losses on its first submission). Ruled out: a late write, CPU cache
+// write-back (the marker is flushed before the run), address reuse, two
+// hardware contexts at once, the mlir-aie load-order race of PR 3877 (no load
+// time DMA), huge pages or migration (the buffers are driver PFN mappings), and
+// the first write on the drain's channel (a 64-byte write on the same path
+// before the drain did not help). Same class as
+// https://github.com/1bit-MONSTER/engine/issues/666 (cause open there too).
+// So drain starts carry a marker and a surviving marker re-runs the host
+// passes once (they only write this buffer). The first dW command is always a
+// host-path batch: optimizer state exists only after the first optimizer step.
+// Cost: 6 cache lines per pass and a check. State-path drains (joined with
+// Adam) cannot re-run and are not covered. Revisit with an XRT, amdxdna or NPU
+// firmware update: remove when 600 one-step vgg11_128 runs count no
+// dw_drain_reissues.
+constexpr uint32_t kDrainMarker = 0x7fa5a5a5u;  // a NaN payload no dW sum has
+
+template <class F>
+void for_each_drain_start(const DwBatch& b, F&& f) {
+  using R = XdnaConv3x3wDwRuntime;
+  const size_t drain = size_t(R::kRows * R::kAcc) * 4;  // one column's tiles
+  for (size_t pass = 0; pass + R::kPassBytes <= b.c->bytes; pass += R::kPassBytes)
+    for (int64_t col = 0; col < R::kCols; ++col) f(static_cast<uint8_t*>(b.c->ptr) + pass + col * drain);
+}
+
+// Before the submission: the marker in, and out of the CPU cache, so neither
+// a cached line hides the NPU's write nor a dirty line overwrites it later.
+void mark_drain_starts(const DwBatch& b) {
+  for_each_drain_start(b, [](uint8_t* line) {
+    auto* w = reinterpret_cast<uint32_t*>(line);
+    for (int j = 0; j < 16; ++j) w[j] = kDrainMarker;
+    _mm_clflush(line);
+  });
+  _mm_mfence();
+}
+
+// After sync_from_device: a drain start still holding the marker.
+bool drain_start_lost(const DwBatch& b) {
+  bool lost = false;
+  for_each_drain_start(b, [&](uint8_t* line) {
+    const auto* w = reinterpret_cast<const uint32_t*>(line);
+    lost |= std::all_of(w, w + 16, [](uint32_t v) { return v == kDrainMarker; });
+  });
+  return lost;
+}
+
+// The host passes' entries into the existing C buffer.
+void host_pass_entries(DwBatch& b, chain_exec::StreamList& stream, std::vector<chain_exec::Targets>& targets,
+                       WeightUpdateOwners& owners) {
+  for (auto& it : b.items) {
+    if (!std::holds_alternative<HostDwOutput>(it.e.output) || it.e.plan.passes.empty()) continue;
+    std::unique_lock<std::mutex> lock(it.e.rt->mutex);
+    it.e.rt->pass_entries(stream, targets, b.c->bo, it.off, it.e.plan, *it.e.dw);
+    owners.resize(stream.size(), it.e.dw->program);
+  }
+}
+
 // The batch's passes as entries of a weight-update submission.
 void add_dw_batch(DwBatch& b, chain_exec::StreamList& stream,
                   std::vector<chain_exec::Targets>& targets, WeightUpdateOwners& owners) {
@@ -3624,6 +3688,7 @@ void add_dw_batch(DwBatch& b, chain_exec::StreamList& stream,
     }
     owners.resize(stream.size(), selected);
   }
+  if (b.c) mark_drain_starts(b);
 }
 
 // After the submission: every gradient from its C tiles, the claimed jobs
@@ -3634,6 +3699,17 @@ std::exception_ptr finish_dw_batch(DwBatch& b, std::exception_ptr failure) {
     try {
       ScopedMappedCpu unpack_phase("npu_conv3x3w.dw.unpack");
       TORCH_CHECK(shim_bo_sync_from_device(b.c->bo) == 0, "failed to sync conv3x3w_dw output: ", shim_last_error());
+      if (drain_start_lost(b)) {
+        g_dw_drain_reissues.fetch_add(1, std::memory_order_relaxed);
+        chain_exec::StreamList stream;
+        std::vector<chain_exec::Targets> targets;
+        WeightUpdateOwners owners;
+        host_pass_entries(b, stream, targets, owners);
+        mark_drain_starts(b);
+        submit_weight_update(stream, targets, owners, b.c->bo, "npu_conv3x3w.dw.reissue");
+        TORCH_CHECK(shim_bo_sync_from_device(b.c->bo) == 0, "failed to sync conv3x3w_dw output: ", shim_last_error());
+        TORCH_CHECK(!drain_start_lost(b), "conv3x3w_dw: the NPU left a drain unwritten twice");
+      }
       const auto* cf = static_cast<const uint8_t*>(b.c->ptr);
       for (const auto& it : b.items) {
         const auto* host = std::get_if<HostDwOutput>(&it.e.output);
@@ -10749,6 +10825,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_declared_epilogue_windows"] = pybind11::int_(g_declared_epilogue_windows.load());
     out["lazy_graph_dw_job_origins"] = pybind11::int_(g_planned_dw_job_origins.load());
     out["lazy_graph_planned_dw_claims"] = pybind11::int_(g_planned_dw_claims.load());
+    out["dw_drain_reissues"] = pybind11::int_(g_dw_drain_reissues.load());
     out["lazy_graph_merge_plans_used"] = pybind11::int_(g_merge_plans_used.load());
     out["lazy_graph_saved_source_bindings"] = pybind11::int_(g_saved_source_bindings.load());
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());
