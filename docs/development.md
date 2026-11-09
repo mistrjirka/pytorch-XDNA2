@@ -3247,6 +3247,22 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   image) are still packed on the host. TODO(step 7): a backward stage reading
   a gradient slice at a 64-channel offset (64 + 32: c1's dY arrives as 32-wide
   per-op rows).
+- All of this needs the forward and its backward in one graph: the planner
+  only places a copy when it sees the dW that reads it. A mid-step `.item()`
+  ran everything pending, so torchvision's `Normalize` (it checks
+  `(std == 0).any()` in the forward) split the lab models' steps and left
+  every activation X on the host (lab02: 18 dW host packs per step, now 3).
+  `scalar_read_isolated` lets such a read run only its own dependency
+  closure when that closure was recorded after every other pending node (a
+  value just computed while the step is still being recorded) and no other
+  pending node depends on it. A step-end `loss.item()` after the backward and
+  the optimizer still runs everything (`run_isolated_scalar_read.py`). The
+  bigger graph also exposed a join that published an out= result before the
+  host node that makes the target storage (Normalize's `sub_` into a clone):
+  `can_join` now also checks the stage's write targets.
+  TODO(step 7): a read that does need pending forward work (logging an
+  intermediate value) still splits the step. Needs cross-flush planning (the
+  previous step's later flushes as the readers). Revisit: a model doing so.
 - BatchNorm-backward sum outputs (both sources through an enabled prologue).
 - Max pool outputs: the max engine's output tile holds the max over whatever
   the taps read at padding pixels. `max_mask` (`conv3x3w_kernel.cc`, selected

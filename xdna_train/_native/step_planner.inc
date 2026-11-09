@@ -785,10 +785,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         if (l < 0 || p.stages[size_t(l)].sub != k) return false;
       const Stage e = local_to(k);
       if (!ready_at(e, sub.start, k)) return false;
-      // No other node between the start and this stage writes what it reads.
+      // No other node between the start and this stage writes what it reads,
+      // or what it writes: an out= target (Normalize's sub_ into the clone
+      // recorded just before it) publishes at the submission's results, so a
+      // host node making that storage later would overwrite the result, or
+      // find the storage not yet allocated.
       std::unordered_set<int64_t> rd;
       for (const auto& read : outside_reads(e))
         if (const auto* r = dataflow.read(size_t(read.reader), size_t(read.operand))) rd.insert(r->view.sid);
+      for (const auto& write : writes[size_t(st.node)]) rd.insert(write.view.sid);
       for (int i = sub.start; i < st.node; ++i) {
         if (stage_of[size_t(i)] >= 0) continue;
         for (const auto& write : writes[size_t(i)])

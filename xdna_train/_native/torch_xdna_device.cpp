@@ -733,6 +733,7 @@ std::atomic<uint64_t> g_mean_stages{0};
 std::atomic<uint64_t> g_phase_rows_attached{0};
 // Conv inputs (cat / upsample parts) copied into zero-padded rows for their dW (Stage::copy_input).
 std::atomic<uint64_t> g_input_copies{0};
+std::atomic<uint64_t> g_isolated_scalar_reads{0};
 
 // Per-channel sum and sum of squares of a tensor's values, computed by the
 // conv3x3w unpack that wrote it.  Valid while the allocation's write epoch and
@@ -9057,6 +9058,101 @@ void lazy_flush_all() {
   if (!lazy_graph_enabled() || g_lazy_inside) return;
   lazy_flush_pending();
 }
+
+// Whether a host read of `storage` (.item()) can run only the pending nodes
+// it depends on.  A scalar read flushes the whole pending graph: it ends the
+// step (loss.item() after opt.step()), and the step is planned as one graph.
+// A read whose dependency closure no other pending node depends on (no
+// ordering edge, no input it produced, no recorded read of a storage it
+// writes) cuts no edge of that graph, so flushing the rest gains nothing and
+// splits the step: torchvision's Normalize checks (std == 0).any() mid
+// forward, which put the forward in a flush without its backward (no
+// activation copies for the dW, step 7.4).  Only a read at the recording
+// frontier qualifies: its closure is nonempty and recorded after every other
+// pending node, a value the program just computed while still building the
+// step.  Pending work recorded after it (a step-end loss.item() after
+// backward and the optimizer, or a shape-learning step whose forward ran
+// eagerly) keeps the full flush and the step boundary.  The closure is
+// gathered as run_deferred_all gathers it.
+bool scalar_read_isolated(c10::StorageImpl* storage) {
+  std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+  std::vector<std::shared_ptr<DeferredNode>> todo;
+  std::unordered_set<DeferredNode*> closure;
+  auto need = [&](const std::shared_ptr<DeferredNode>& d) {
+    if (d && !d->done && closure.insert(d.get()).second) todo.push_back(d);
+  };
+  if (auto* marker = marker_of(storage)) need(marker->node);
+  if (auto* access = lazy_access_of(storage)) {
+    for (const auto& w : access->writers) need(w);
+  }
+  // A value already computed (the shape-learning steps run eagerly) needs
+  // nothing: the read keeps its step boundary and runs everything pending.
+  if (closure.empty()) return false;
+  std::vector<c10::StorageImpl*> written;
+  auto writes_of = [&](const DeferredNode& n) {
+    for (const auto& o : n.outputs) {
+      if (auto s = o.lock()) written.push_back(s.get());
+    }
+    for (const auto& ww : n.weak_writes) {
+      for (const auto& v : ww.views) {
+        if (auto s = v.storage.lock()) written.push_back(s.get());
+      }
+    }
+  };
+  while (!todo.empty()) {
+    auto n = std::move(todo.back());
+    todo.pop_back();
+    writes_of(*n);
+    for (const auto& d : n->after) need(d);
+    for (const auto& iv : n->inputs) {
+      for_each_tensor(iv, [&](const at::Tensor& t) {
+        if (!is_xdna(t)) return;
+        if (auto* marker = marker_of(t.storage().unsafeGetStorageImpl())) need(marker->node);
+      });
+    }
+    for (const auto& ww : n->weak_writes) {
+      for (const auto& v : ww.views) {
+        if (auto s = v.storage.lock()) {
+          if (auto* marker = marker_of(s.get())) need(marker->node);
+        }
+      }
+    }
+  }
+  auto inside = [&](const DeferredNode* d) { return d && closure.count(const_cast<DeferredNode*>(d)) != 0; };
+  // A recorded read (or write) of a storage the closure writes, by a node
+  // outside it.
+  for (auto* s : written) {
+    if (auto* access = lazy_access_of(s)) {
+      for (const auto& r : access->readers) {
+        if (auto rn = r.lock(); rn && !rn->done && !inside(rn.get())) return false;
+      }
+      for (const auto& w : access->writers) {
+        if (w && !w->done && !inside(w.get())) return false;
+      }
+    }
+  }
+  uint64_t first = UINT64_MAX;
+  for (auto* d : closure) first = std::min(first, d->seq);
+  for (const auto& wp : lazy_pending()) {
+    auto n = wp.lock();
+    if (!n || n->done || inside(n.get())) continue;
+    // Work recorded after the value: the program has moved past it (a
+    // step-end loss.item() after backward and the optimizer).
+    if (n->seq > first) return false;
+    for (const auto& d : n->after) {
+      if (inside(d.get())) return false;
+    }
+    bool reads = false;
+    for (const auto& iv : n->inputs) {
+      for_each_tensor(iv, [&](const at::Tensor& t) {
+        if (reads || !is_xdna(t)) return;
+        if (auto* marker = marker_of(t.storage().unsafeGetStorageImpl()); marker && inside(marker->node.get())) reads = true;
+      });
+    }
+    if (reads) return false;
+  }
+  return true;
+}
 void lazy_flush_pending() {
   std::vector<std::shared_ptr<DeferredNode>> nodes;
   {
@@ -9832,7 +9928,13 @@ void lazy_learn(const LazyDecision& decision, const std::vector<at::Tensor>& ret
 // are left alone.
 void lazy_prepare_eager(const c10::OperatorHandle& op, const torch::jit::Stack& stack) {
   auto& info = lazy_op_info(op);
-  if (op.schema().name() == "aten::_local_scalar_dense") lazy_flush_all();
+  if (op.schema().name() == "aten::_local_scalar_dense") {
+    const auto& self = stack[stack.size() - op.schema().arguments().size()];
+    const bool isolated = lazy_graph_enabled() && !g_lazy_inside && self.isTensor() && is_xdna(self.toTensor()) &&
+                          scalar_read_isolated(self.toTensor().storage().unsafeGetStorageImpl());
+    if (isolated) g_isolated_scalar_reads.fetch_add(1, std::memory_order_relaxed);
+    else lazy_flush_all();
+  }
   const size_t n = op.schema().arguments().size();
   const size_t base = stack.size() - n;
   for (size_t i = 0; i < n; ++i) {
@@ -10842,6 +10944,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_mean_stages"] = pybind11::int_(g_mean_stages.load());
     out["lazy_graph_phase_rows"] = pybind11::int_(g_phase_rows_attached.load());
     out["lazy_graph_input_copies"] = pybind11::int_(g_input_copies.load());
+    out["lazy_graph_isolated_scalar_reads"] = pybind11::int_(g_isolated_scalar_reads.load());
     // Lazy graph (XDNA_LAZY_GRAPH=1): ops recorded, run, never needed; runs
     // forced by eager ops; results that kept their buffer vs were copied.
     out["lazy_graph_recorded"] = pybind11::int_(g_lg_recorded.load());

@@ -330,6 +330,10 @@ every op at its call instead (no planner).
 - An op output that nothing reads is never computed.
 - A program with no sync point keeps recorded ops and their inputs alive: past `XDNA_LAZY_GRAPH_MAX_PENDING`
   pending ops (default 8192) everything runs. A training loop that logs its loss (`.item()`) syncs every step.
+- `.item()` runs everything pending, so the step is planned as one graph. One exception: when the read's
+  value was just recorded (nothing recorded after it) and no other pending op depends on it
+  (torchvision's `Normalize` checks `(std == 0).any()` inside the forward), only those ops run. Otherwise the forward would run without its backward, and the planner could
+  not see what the backward reads.
 - Not recorded (run at once): random ops, ops that change tensor metadata in place (`unsqueeze_`, `resize_`,
   `set_`), copies to or from the CPU, ops whose output shape depends on the data, and the first call of an op
   with new argument shapes (it learns the output shapes and dtypes).
