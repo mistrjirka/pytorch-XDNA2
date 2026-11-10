@@ -134,7 +134,9 @@ def grads4(c, x, t, dev, dtype, steps, count=False):
     return g
 
 
-for c in (64, 128):
+# C 32: the phase run pads each phase to 64 channels (rows of 256); the dW
+# reads them as 256 channels and its remap takes 32 per phase (PaddedPhases).
+for c in (32, 64, 128):
     x = torch.randn(8, c, 16, 16, generator=torch.Generator().manual_seed(1))
     t = torch.randn(8, 2 * c, 8, 8, generator=torch.Generator().manual_seed(2))
     name = f"4x4 stride 2, C {c}"

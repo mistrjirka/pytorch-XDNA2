@@ -3583,8 +3583,10 @@ struct Exec : ExecBase {
       if (!S[k].phase_rows || !plan || plan->producer != k || !phased[k] || !phase_input[k].defined()) continue;
       const int64_t c = cin[k];
       auto pr = std::make_shared<XdnaPhaseRows>();
+      // c is the padded width: a narrow input's phases carry 4 c channels
+      // (PaddedPhases), its phase (0, 0) the real ones.
       pr->phases = g.rows_tensor(phased[k], 4 * c, 4 * c, true);
-      pr->phase00 = g.rows_tensor(phased[k], c, 4 * c, true, false);
+      pr->phase00 = g.rows_tensor(phased[k], cin_r[k], 4 * c, true, false);
       attach_phase_rows(phase_input[k], std::move(pr));
       g_phase_rows_attached.fetch_add(1, std::memory_order_relaxed);
     }

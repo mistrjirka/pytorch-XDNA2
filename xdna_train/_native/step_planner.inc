@@ -321,6 +321,7 @@ inline step_schedule::Declarations deferred_schedule(const Plan& plan) {
       const auto& transformed = std::get<dw_execution::Transformed>(dw.recipe);
       geometry(kernels, transformed.primary);
       if (transformed.stem) geometry(kernels, *transformed.stem);
+      if (transformed.padded) geometry(kernels, *transformed.padded);
     }
   }
   for (const auto& step : plan.optimizer_steps) {
@@ -1149,7 +1150,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   // the dW can read directly only (dw_stream::kMaxDirectRowStride).
   auto dw_phase_input = [&](int i) {
     const auto* x = T(g[size_t(i)], 0);
-    if (!x || x->sizes.size() != 4 || x->sizes[1] % 64 || 4 * x->sizes[1] >= dw_stream::kMaxDirectRowStride) return false;
+    if (!x || x->sizes.size() != 4 || 4 * dw_operand_geometry::padded_width(x->sizes[1]) >= dw_stream::kMaxDirectRowStride)
+      return false;
+    // Whole 64-channel chunks: every reader below; else only a 4x4 dW, which
+    // reads the padded phases (dw_operand_geometry::PaddedPhases).
+    const bool whole_chunks = x->sizes[1] % 64 == 0;
     const int px = producer_of(i, x);
     for (int j = i + 1; j < nn; ++j) {
       const auto& n = g[size_t(j)];
@@ -1158,13 +1163,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       if (!low || low->check != "convolution_backward" || !xj || !whole(xj) || xj->sid != x->sid ||
           producer_of(j, xj) != px)
         continue;
-      if (const auto native = native_dw_geometry(n); native && native->work.recipe.stride2) return true;
+      if (const auto native = native_dw_geometry(n); whole_chunks && native && native->work.recipe.stride2) return true;
       // Phase00: a 1x1 stride-2 dW reads phase (0, 0); Phases: a 4x4 stride-2
       // dW is the 3x3 dW of all four phases as channels (phase_channels, the
       // phase run's channel order).
       if (const auto operands = transformed_dw_operands(n);
-          operands && (std::holds_alternative<dw_operand_geometry::Phase00>(operands->primary.transform) ||
-                       std::holds_alternative<dw_operand_geometry::Phases>(operands->primary.transform)))
+          operands && ((whole_chunks && std::holds_alternative<dw_operand_geometry::Phase00>(operands->primary.transform)) ||
+                       (std::holds_alternative<dw_operand_geometry::Phases>(operands->primary.transform) &&
+                        (whole_chunks || operands->padded))))
         return true;
     }
     return false;
@@ -2835,10 +2841,13 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     if (transformed) {
       value["primary"] = operand_plan(transformed->primary);
       value["stem"] = transformed->stem ? py::object(operand_plan(*transformed->stem)) : py::none();
+      if (transformed->padded) value["padded"] = operand_plan(*transformed->padded);
       py::dict candidates_report;
       candidates_report["node"] = g[size_t(dw.node)].seq;
       candidates_report["primary"] = candidate_geometry(candidates->primary);
       candidates_report["stem"] = candidates->stem ? py::object(candidate_geometry(*candidates->stem)) : py::none();
+      // Only when present: other plans' reports stay byte-identical.
+      if (candidates->padded) candidates_report["padded"] = candidate_geometry(*candidates->padded);
       transformed_geometries.append(candidates_report);
     } else {
       const auto scalar = scalar_geometry(*native);

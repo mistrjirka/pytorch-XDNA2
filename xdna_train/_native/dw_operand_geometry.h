@@ -11,7 +11,11 @@ struct Columns {};
 struct Phases {};
 struct TransposedPhases {};
 struct StemRows {};
-using Transform = std::variant<Center, Phase00, Columns, Phases, TransposedPhases, StemRows>;
+// The forward phase run's rows of a narrow input: phase 2a + b at channel
+// (2a + b) P, P = the input's padded width (64 for 32 channels), the channels
+// past C zero.  The dW reads all 4 P channels; its remap takes C per phase.
+struct PaddedPhases { int64_t stride; };
+using Transform = std::variant<Center, Phase00, Columns, Phases, TransposedPhases, StemRows, PaddedPhases>;
 struct Plan {
   Transform transform;
   Shape input, gradient, weight;
@@ -26,7 +30,7 @@ inline bool same_request(const Request& a, const Request& b) {
          a.stride == b.stride && a.padding == b.padding && a.transposed == b.transposed;
 }
 inline const char* transform_name(const Transform& transform) {
-  static const char* names[] = {"center", "phase00", "columns", "phases", "transposed_phases", "stem"};
+  static const char* names[] = {"center", "phase00", "columns", "phases", "transposed_phases", "stem", "padded_phases"};
   static_assert(sizeof(names) / sizeof(*names) == std::variant_size<Transform>::value);
   return names[transform.index()];
 }
@@ -35,7 +39,12 @@ struct Choices {
   Plan primary;
   // Availability belongs to the forward publisher, not a guessed future tag.
   std::optional<Plan> stem;
+  // Phases of an input whose width is not whole 64-channel chunks, as the
+  // phase run writes them (PaddedPhases); available only when it ran.
+  std::optional<Plan> padded;
 };
+// The phase run's per-phase width (the executor's Grid::pad).
+inline int64_t padded_width(int64_t c) { return c <= 64 ? 64 : c <= 128 ? 128 : (c + 127) / 128 * 128; }
 inline bool valid_shape(const Shape& shape) {
   int64_t count = 1;
   for (int64_t size : shape) {
@@ -78,6 +87,14 @@ inline std::optional<Choices> plan(const Shape& input, const Shape& gradient, co
   } else return std::nullopt;
   if (!valid_shape(result.input) || !valid_shape(result.weight)) return std::nullopt;
   Choices choices{{input, gradient, weight, stride, padding, transposed}, result, std::nullopt};
+  if (std::holds_alternative<Phases>(result.transform)) {
+    const int64_t width = padded_width(input[1]);
+    if (width != input[1] && width <= std::numeric_limits<int64_t>::max() / 4) {
+      Plan padded{PaddedPhases{width}, {input[0], 4 * width, result.input[2], result.input[3]}, result.gradient,
+                  {result.gradient[1], 4 * width, 3, 3}};
+      if (valid_shape(padded.input) && valid_shape(padded.weight)) choices.padded = padded;
+    }
+  }
   if (std::holds_alternative<Columns>(result.transform) && stride <= (64 / input[1]) / stride) {
     const auto shift = conv_input_geometry::stem_shift(kernel, stride, padding, input[1]);
     if (shift.channels <= 64) {

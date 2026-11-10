@@ -15,6 +15,7 @@ struct Transformed {
   dw_operand_geometry::Choices operands;
   Geometry primary;
   std::optional<Geometry> stem;
+  std::optional<Geometry> padded;  // dw_operand_geometry::Choices::padded
 };
 using Recipe = std::variant<Native, Transformed>;
 struct Declaration {
@@ -46,7 +47,9 @@ inline Transformed declare_transformed(dw_operand_geometry::Choices operands, St
   auto primary = geometry(operands.primary);
   std::optional<Geometry> stem;
   if (operands.stem) stem = geometry(*operands.stem);
-  return {std::move(operands), std::move(primary), std::move(stem)};
+  std::optional<Geometry> padded;
+  if (operands.padded) padded = geometry(*operands.padded);
+  return {std::move(operands), std::move(primary), std::move(stem), std::move(padded)};
 }
 inline const dw_stream::Plan* native_geometry(const std::optional<Recipe>& recipe,
                                              const dw_operand_geometry::Request& request) {
@@ -62,7 +65,8 @@ inline const dw_stream::Plan* transformed_geometry(const std::optional<Recipe>& 
                                                   const dw_operand_geometry::Request& request) {
   const auto* transformed = recipe ? std::get_if<Transformed>(&*recipe) : nullptr;
   if (!transformed) return nullptr;
-  for (const Geometry* candidate : {&transformed->primary, transformed->stem ? &*transformed->stem : nullptr}) {
+  for (const Geometry* candidate : {&transformed->primary, transformed->stem ? &*transformed->stem : nullptr,
+                                    transformed->padded ? &*transformed->padded : nullptr}) {
     const auto* native = candidate ? std::get_if<Native>(candidate) : nullptr;
     if (native && dw_operand_geometry::same_request(native->request, request)) return &native->work.recipe;
   }

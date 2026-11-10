@@ -3306,9 +3306,12 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   submission with its output grid (a lone one runs as a one-node plan, which
   has no later dW). Rows narrower than `dw_stream::kMaxDirectRowStride`
   channels (one core step of rows below 2^20 words: each dW group is its own
-  task at its own base offset), and C a multiple of 64 (TODO:
-  conv_autoencoder's first 4x4 conv, C 32). Test:
-  `run_phase_rows_dw.py`.
+  task at its own base offset). A narrower C (conv_autoencoder's 32-channel
+  4x4 conv) is padded per phase to 64 channels by the phase run (rows of 256,
+  the extra channels 0): only the 4x4 dW reads them, as 256 channels
+  (`PaddedPhases`, the declared alternative `Choices::padded`), and its remap
+  takes C per phase at a stride of 64. The other readers still need C a
+  multiple of 64. Test: `run_phase_rows_dw.py`.
 
 The masked store costs no program memory. The act-backward mask follows
 torch for NaN and infinite pre-activations: ReLU (`threshold_backward` on the

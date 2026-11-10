@@ -7584,7 +7584,14 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     // The forward's phase run rows of the input (its four phases as channels,
     // phase_channels' order), read in place, else a host phase split.
     const auto pr = phase_rows_of(input);
-    x3 = pr && shape(pr->phases) == selected.input ? pr->phases : phase_channels(input);
+    if (pr && shape(pr->phases) == selected.input) {
+      x3 = pr->phases;
+    } else if (pr && choices->padded && shape(pr->phases) == choices->padded->input) {
+      selected = *choices->padded;
+      x3 = pr->phases;
+    } else {
+      x3 = phase_channels(input);
+    }
     dy3 = grad_output;
   }
   else {
@@ -7620,9 +7627,11 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
       // (co, ph C + c, ty, tx) -> (co, c, 2 ty - 1 + a, 2 tx - 1 + b), the
       // taps of R4 = {{1, 2}, {0, 1}} (conv3x3w.TAPS4).
       static constexpr int R4[2][2] = {{1, 2}, {0, 1}};
+      const auto* padded = std::get_if<PaddedPhases>(&transform);
+      const int64_t stride = padded ? padded->stride : C;
       for (int a = 0; a < 2; ++a)
         for (int b = 0; b < 2; ++b) {
-          const auto ph = src.narrow(1, (2 * a + b) * C, C);
+          const auto ph = src.narrow(1, (2 * a + b) * stride, C);
           for (int ty : R4[a])
             for (int tx : R4[b]) dst.select(3, 2 * tx - 1 + b).select(2, 2 * ty - 1 + a).copy_(ph.select(3, tx).select(2, ty));
         }
