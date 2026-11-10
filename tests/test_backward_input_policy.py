@@ -1,4 +1,9 @@
-"""The planner declares identity prologues before local source projection."""
+"""The planner declares identity prologues before local source projection.
+
+An epilogue stage zeroes the padding rows of every finished tensor it reads
+(its primary Read or a non-local extra): NPU rows of an earlier stage hold
+junk there, and a prologue lets the stage read them in place.  A local extra
+needs it only from a non-epilogue producer."""
 import os
 from pathlib import Path
 import shutil
@@ -49,12 +54,13 @@ int main() {
                                              :backward_results::Publication{backward_results::EpilogueRows{}};
               const Submission sub{local};
               const bool local_extra=extra>=0 && std::find(local.begin(),local.end(),extra)!=local.end();
-              const bool expected=declared || (consumer==Kind::Epi && local_extra && producer!=Kind::Epi);
+              // The primary is a finished tensor Read: an epilogue always zeroes it.
+              const bool expected=declared || consumer==Kind::Epi;
               auto selected=backward_input_recipe(stages,sub,2);
               assert(std::get<gradient_source::Window>(selected).prologue==expected);
               // Finalizing one submission never mutates the original cache recipe.
               assert(std::get<gradient_source::Window>(s.gradient_inputs).prologue==declared);
-              assert(std::get<gradient_source::Window>(backward_input_recipe(stages,{{2}},2)).prologue==declared);
+              assert(std::get<gradient_source::Window>(backward_input_recipe(stages,{{2}},2)).prologue==expected);
               // The real generic projection applies the bit to both primary/extra.
               std::vector<BackwardStage> projected(local.size());
               size_t at=0;
@@ -71,10 +77,17 @@ int main() {
             }
   std::vector<Stage> stages(3);stages[2].kind=Kind::Epi;
   stages[2].extras={gradient_source::finished(17,1,0)};
-  // Empty extras and mask presence do not invent a prologue.
-  stages[2].gradient_inputs=gradient_source::identity({gradient_source::Read{14,0}});
+  // Stage rows only (no finished tensor), no extras: no prologue invented.
+  stages[2].gradient_inputs=gradient_source::identity({gradient_source::StageRead{{0,0},false}});
   stages[2].extras.clear();
   assert(!std::get<gradient_source::Window>(backward_input_recipe(stages,{{0,2}},2)).prologue);
+  // A finished-tensor extra (not stage rows) takes the prologue.
+  stages[2].extras={gradient_source::finished(17,1)};
+  assert(std::get<gradient_source::Window>(backward_input_recipe(stages,{{0,2}},2)).prologue);
+  // Outside an epilogue stage the finished reads keep the declared bit.
+  stages[2].kind=Kind::Sum;
+  assert(!std::get<gradient_source::Window>(backward_input_recipe(stages,{{0,2}},2)).prologue);
+  stages[2].kind=Kind::Epi;
   // Dense padding is independent of the identity padding shared with extras.
   stages[2].gradient_inputs=gradient_source::dense(0,false,gradient_source::dx_operands(23));
   stages[2].extras={gradient_source::finished(17,1,0)};

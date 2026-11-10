@@ -224,11 +224,23 @@ struct Submission {
 gradient_source::Selected backward_input_recipe(const std::vector<Stage>& stages, const Submission& sub, size_t k) {
   const auto& stage = stages.at(k);
   auto selected = stage.gradient_inputs;
-  if (auto* window = std::get_if<gradient_source::Window>(&selected); window && stage.kind == Kind::Epi)
-    for (const auto& term : stage.extras)
-      if (const auto* rows = std::get_if<gradient_source::StageRows>(&term.source))
+  if (auto* window = std::get_if<gradient_source::Window>(&selected); window && stage.kind == Kind::Epi) {
+    for (const auto& term : stage.extras) {
+      if (const auto* rows = std::get_if<gradient_source::StageRows>(&term.source)) {
         if (std::find(sub.stages.begin(), sub.stages.end(), rows->stage) != sub.stages.end())
           window->prologue = window->prologue || stages.at(size_t(rows->stage)).kind != Kind::Epi;
+      } else {
+        // A finished tensor: NPU rows of an earlier stage hold junk at the
+        // padding rows; the prologue zeroes them, so they are read in place
+        // instead of through a host copy (grad_rows).  Host rows are already
+        // zero there: the identity prologue keeps them exact.
+        window->prologue = true;
+      }
+    }
+    for (const auto& input : window->inputs)
+      if (const auto* identity = std::get_if<gradient_source::Identity>(&input))
+        if (std::holds_alternative<gradient_source::Read>(identity->source)) window->prologue = true;
+  }
   return selected;
 }
 
@@ -1587,7 +1599,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
               st.conv = pg;
               st.c0 = gc0;
               st.dz = -1;
-              st.gradient_inputs = gradient_source::dense(-1, false, gradient_source::dx_operands(pg, gc0));
+              // An identity prologue zeroes the finished dY's padding rows, so
+              // NPU rows of an earlier stage (junk at padding) are read in
+              // place instead of through a host copy (grad_rows).
+              st.gradient_inputs = gradient_source::dense(-1, true, gradient_source::dx_operands(pg, gc0));
               local = {};
               return true;
             }
@@ -2044,7 +2059,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         st.result_recipe.sources = {{i, LazyResult::DwOnly}};
         st.conv = i;
         st.dz = -1;
-        st.gradient_inputs = gradient_source::dense(-1, false, gradient_source::dx_operands(i));
+        // Prologue: the finished dY's padding rows zeroed (as dx_outside).
+        st.gradient_inputs = gradient_source::dense(-1, true, gradient_source::dx_operands(i));
         if (place(st, "bwd", grid_of(*T(n, 1)), {}, low->needs) >= 0) why = "";
       } else if (conv_bwd_s2_alone_ok(n) && dz_of(i) < 0 && whole(T(n, 0)) && dx_unfused(i)) {
         // A stride-2 dX of a finished dY that no reader fuses (a lone

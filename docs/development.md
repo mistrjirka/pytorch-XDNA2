@@ -3251,6 +3251,12 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   Other boundary parts keep the host pack. TODO(step 7): a backward stage reading
   a gradient slice at a 64-channel offset (64 + 32: c1's dY arrives as 32-wide
   per-op rows).
+- A dX of a finished dY, and an epilogue stage reading a finished tensor
+  (its primary gradient or an extra term), apply an identity prologue: NPU
+  rows of an earlier stage hold junk at the padding rows, and the prologue
+  zeroes them, so the stage reads those rows in place instead of copying the
+  tensor to the host and packing it (`grad_rows`). lab04's perceptual-loss
+  gradients into VGG take this path.
 - The ones source of an act copy or an x op c stage (x * 1, then x's
   prologue) is one constant buffer per shape and row geometry, packed once per
   process outside the replay arena (`ones_host_rows`). Packed per submission
