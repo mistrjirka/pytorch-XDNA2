@@ -25,9 +25,15 @@ struct Abs {};
 struct Sgn {};
 // Export one channel, summing the declared source range in FP32.
 struct ChannelSum {};
-using Operation = std::variant<Copy, Tanh, Sigmoid, Clamp, TanhBackward, SigmoidBackward, ClampBackward, Abs, Sgn, ChannelSum>;
-// Compiled operation bits (engine_catalogue.UNARY_OUTPUTS).
-inline constexpr unsigned kAllOperations = 511;
+struct LogSigmoid {};
+struct LogSigmoidBuffer {};
+enum class Outputs { Value, ValueAndBuffer };
+inline size_t output_count(Outputs outputs) { return outputs == Outputs::ValueAndBuffer ? 2 : 1; }
+using Operation = std::variant<Copy, Tanh, Sigmoid, Clamp, TanhBackward, SigmoidBackward, ClampBackward, Abs, Sgn, ChannelSum,
+                               LogSigmoid, LogSigmoidBuffer>;
+// Compiled operation bits (engine_catalogue.UNARY_OUTPUTS). Both log-sigmoid
+// forward outputs share their arithmetic and compiled fragment.
+inline constexpr unsigned kAllOperations = 1023;
 struct Export { Operation operation; uint32_t first, channels; };
 
 inline unary_export_packet::Record encode(const Export& value, unsigned width, unsigned mask) {
@@ -60,6 +66,8 @@ inline unary_export_packet::Record encode(const Export& value, unsigned width, u
   } else if (std::holds_alternative<Abs>(value.operation)) { result.mode = Mode::Abs; required = 64; }
   else if (std::holds_alternative<Sgn>(value.operation)) { result.mode = Mode::Sgn; required = 128; }
   else if (std::holds_alternative<ChannelSum>(value.operation)) { result.mode = Mode::ChannelSum; required = 256; }
+  else if (std::holds_alternative<LogSigmoid>(value.operation)) { result.mode = Mode::LogSigmoid; required = 512; }
+  else if (std::holds_alternative<LogSigmoidBuffer>(value.operation)) { result.mode = Mode::LogSigmoidBuffer; required = 512; }
   if (required & ~mask) throw std::invalid_argument("unary export is absent from the compiled operation set");
   return result;
 }

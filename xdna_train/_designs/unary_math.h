@@ -17,6 +17,18 @@ using I = aie::vector<int32_t, 16>;
 // operations are compiled; single-operation programs are unchanged.
 __attribute__((always_inline)) static inline F constant(float x) { return aie::broadcast<float, 16>(x); }
 __attribute__((always_inline)) static inline F multiply(F a, F b) { return aie::mul(a, b).to_vector<float>(); }
+// FP32 vector multiplication expands into several BF16 operations on AIE2P.
+// Keep one Horner step in a loop instead of duplicating that expansion for
+// every coefficient. The coefficient and arithmetic order stay unchanged.
+template <unsigned Count>
+__attribute__((always_inline)) static inline F polynomial(F x, const float (&coefficients)[Count]) {
+  static_assert(Count > 0);
+  F value = constant(coefficients[0]);
+  #pragma clang loop unroll(disable)
+  for (unsigned i = 1; i < Count; ++i)
+    value = aie::add(constant(coefficients[i]), multiply(x, value));
+  return value;
+}
 static inline float from_bits(uint32_t bits) {
   float value;
   __builtin_memcpy(&value, &bits, 4);
@@ -27,8 +39,14 @@ static inline uint32_t bits(float value) {
   __builtin_memcpy(&result, &value, 4);
   return result;
 }
+// Postprocessing has no live vectors across this scalar call. Sharing the
+// scaled BF16 rounding code avoids one inlined copy in every unary body.
+__attribute__((noinline)) static uint16_t round_result(uint32_t value, int scale = 0) {
+  return unary_bits::round(value, scale);
+}
 __attribute__((always_inline)) static inline F reciprocal(F x) {
   F result = aie::inv(x);
+  #pragma clang loop unroll(disable)
   for (int i = 0; i < 2; ++i)
     result = multiply(result, aie::sub(constant(2.0f), multiply(x, result)));
   return result;
@@ -44,13 +62,9 @@ __attribute__((always_inline)) static inline Exponential negative_exp(F x) {
       aie::to_fixed<int32_t>(multiply(x, constant(1.4426950408889634f)));
   const F r =
       aie::sub(multiply(aie::to_float(n), constant(0.6931471805599453f)), x);
-  F p = constant(1.0f / 720.0f);
-  p = aie::add(constant(1.0f / 120.0f), multiply(r, p));
-  p = aie::add(constant(1.0f / 24.0f), multiply(r, p));
-  p = aie::add(constant(1.0f / 6.0f), multiply(r, p));
-  p = aie::add(constant(0.5f), multiply(r, p));
-  p = aie::add(constant(1.0f), multiply(r, p));
-  return {aie::add(constant(1.0f), multiply(r, p)), n};
+  static constexpr float coefficients[] = {1.0f / 720.0f, 1.0f / 120.0f, 1.0f / 24.0f,
+                                            1.0f / 6.0f, 0.5f, 1.0f, 1.0f};
+  return {polynomial(r, coefficients), n};
 }
 __attribute__((always_inline)) static inline F bounded_exp(const Exponential &x) {
   const I n = aie::min(x.exponent, int32_t(24));
@@ -71,23 +85,26 @@ static inline F magnitudes(const uint16_t *input, uint16_t maximum) {
   }
   return aie::load_v<16>(absolute);
 }
-// The logistic core both forward operations share: for x = scale * |input|
-// (zero above maximum), recips = 1 / (1 + e) and tails = mantissa(e) / (1 + e)
-// with e = exp(-x) = mantissa * 2^-exponents. With both operations compiled it
-// is out of line and carries only pointers across the call: tanh beside
-// sigmoid with a prologue conv needed 17.6 KB of code when each inlined its
-// own exp and reciprocal. Alone, an operation inlines it (1.3 KB smaller).
+// Shared logistic core: e = exp(-scale*|input|), clamped above maximum.
+// recips = 1/(denominator+e), tails = mantissa(e)/(denominator+e).
+// Tanh/sigmoid use denominator 1. Log-sigmoid uses 2 and also exports the
+// raw exponential mantissa. Pointer-only calls avoid keeping vectors live
+// across the shared exponential and reciprocal work. Single-operation
+// tanh/sigmoid programs still inline this body.
 __attribute__((always_inline)) static inline void logistic_body(const uint16_t *input, uint16_t maximum, float scale,
-                                                                float *recips, float *tails, int32_t *exponents) {
+                                                                float *recips, float *tails, int32_t *exponents,
+                                                                float denominator = 1.0f, float *mantissas = nullptr) {
   const auto exp = negative_exp(multiply(magnitudes(input, maximum), constant(scale)));
-  const F inv = reciprocal(aie::add(constant(1.0f), bounded_exp(exp)));
+  if (mantissas) aie::store_v(mantissas, exp.mantissa);
+  const F inv = reciprocal(aie::add(constant(denominator), bounded_exp(exp)));
   aie::store_v(recips, inv);
   aie::store_v(tails, multiply(exp.mantissa, inv));
   aie::store_v(exponents, exp.exponent);
 }
 __attribute__((noinline)) static void logistic_shared(const uint16_t *input, uint16_t maximum, float scale,
-                                                      float *recips, float *tails, int32_t *exponents) {
-  logistic_body(input, maximum, scale, recips, tails, exponents);
+                                                      float *recips, float *tails, int32_t *exponents,
+                                                      float denominator = 1.0f, float *mantissas = nullptr) {
+  logistic_body(input, maximum, scale, recips, tails, exponents, denominator, mantissas);
 }
 template <bool Shared>
 __attribute__((always_inline)) static inline void logistic(const uint16_t *input, uint16_t maximum, float scale,
@@ -104,11 +121,9 @@ __attribute__((noinline)) static void forward_tanh(const uint16_t *input, uint16
   // The polynomial first: no vector is live across the logistic call.
   const F x = magnitudes(input, 0x4080U); // 4
   const F square = multiply(x, x);
-  F p = constant(-1382.0f / 155925.0f);
-  p = aie::add(constant(62.0f / 2835.0f), multiply(square, p));
-  p = aie::add(constant(-17.0f / 315.0f), multiply(square, p));
-  p = aie::add(constant(2.0f / 15.0f), multiply(square, p));
-  p = aie::add(constant(-1.0f / 3.0f), multiply(square, p));
+  static constexpr float coefficients[] = {-1382.0f / 155925.0f, 62.0f / 2835.0f,
+                                            -17.0f / 315.0f, 2.0f / 15.0f, -1.0f / 3.0f};
+  const F p = polynomial(square, coefficients);
   aie::store_v(values, multiply(x, aie::add(constant(1.0f), multiply(square, p))));
   logistic<Shared>(input, 0x4080U, 2.0f, recips, tails, exponents);
   const I scale = aie::upshift(aie::sub(aie::broadcast<int32_t, 16>(127), aie::load_v<16>(exponents)), 23);
@@ -124,7 +139,7 @@ __attribute__((noinline)) static void forward_tanh(const uint16_t *input, uint16
       output[lane] = sign | 0x3f80U;
     else
       output[lane] =
-          sign | unary_bits::round(bits(
+          sign | round_result(bits(
                      magnitude <= 0x3f00U ? values[lane] : recips[lane]));
   }
 }
@@ -141,9 +156,9 @@ __attribute__((noinline)) static void forward_sigmoid(const uint16_t *input, uin
     else if (magnitude > 0x42b1U)
       output[lane] = raw & 0x8000U ? 0 : 0x3f80U;
     else
-      output[lane] = raw & 0x8000U ? unary_bits::round(bits(tails[lane]),
+      output[lane] = raw & 0x8000U ? round_result(bits(tails[lane]),
                                                        -exponents[lane])
-                                   : unary_bits::round(bits(values[lane]));
+                                   : round_result(bits(values[lane]));
   }
 }
 // The stage's validated operation must belong to Operations. A program that
@@ -201,7 +216,7 @@ __attribute__((noinline)) static void backward(Backward operation, const uint16_
     else if (gm == 0 || zero_derivative)
       output[lane] = sign;
     else
-      output[lane] = unary_bits::round(bits(result[lane]), scales[lane]);
+      output[lane] = round_result(bits(result[lane]), scales[lane]);
   }
 }
 } // namespace unary_math

@@ -1359,7 +1359,16 @@ struct Exec : ExecBase {
   std::vector<float> mean_value = per_stage<float>(0.f);  // a mean stage's result (publish_mean_statistics)
   // Unary stages a conv stage's stream exports (declare_unary_relations), in C
   // region order from 1: region 0 keeps the conv's own rows (a Copy export).
-  std::vector<std::vector<size_t>> exports = per_stage<std::vector<size_t>>();
+  struct UnaryExport { size_t stage, output; };
+  std::vector<std::vector<UnaryExport>> exports = per_stage<std::vector<UnaryExport>>();
+  struct SeparateUnary {
+    program_stream::Required<WindowStream> stream;
+    unary_fusion::Rejection reason;
+  };
+  // A rejected attachment becomes an NPU materialize stage over the same
+  // producer rows. Its value and saved buffer remain one logical node.
+  std::vector<std::optional<SeparateUnary>> unary_passes = per_stage<std::optional<SeparateUnary>>();
+  std::vector<std::shared_ptr<Conv3x3wPacked>> unary_buffer = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   // Their operations, as the conv's recipe requires them.
   std::vector<window_stream::Exports> export_recipes = per_stage<window_stream::Exports>();
   std::vector<std::optional<WindowStream>> export_streams = per_stage<std::optional<WindowStream>>();
@@ -1566,6 +1575,7 @@ struct Exec : ExecBase {
 
   bool prepare_metadata() override {
     if (!geometry()) return false;
+    resolve_unary_passes();
     declare_coefficient_layouts();
     ghalf = Grid(g.B, g.H / 2, g.W / 2);
     gup = Grid(g.B, g.H / 2, g.W / 2);
@@ -2425,35 +2435,71 @@ struct Exec : ExecBase {
     host_input_copy(k);
   }
 
-  // The tag-7 packet of conv k's exports: its own rows (Copy), then each
-  // unary stage's operation over its channel range.
-  void write_export_packet(size_t k, uint8_t* object) {
+  unary_parameters::Export unary_record(const UnaryExport& output) {
+    const size_t u = output.stage;
+    const auto& n = node(u);
+    const auto& name = n.op.schema().name();
     const auto float_bits = [](const c10::IValue& v) {
       const float value = float(v.toScalar().toDouble());
       uint32_t bits;
       std::memcpy(&bits, &value, sizeof bits);
       return bits;
     };
-    std::vector<unary_parameters::Export> list{{unary_parameters::Copy{}, 0, uint32_t(cout_r[k])}};
-    for (size_t u : exports[k]) {
-      const auto& n = node(u);
-      const auto& name = n.op.schema().name();
-      unary_parameters::Operation operation = unary_parameters::Tanh{};
-      if (name == "aten::sigmoid") operation = unary_parameters::Sigmoid{};
-      if (name == "aten::abs") operation = unary_parameters::Abs{};
-      if (name == "aten::sgn") operation = unary_parameters::Sgn{};
-      if (name == "aten::sum") operation = unary_parameters::ChannelSum{};
-      if (name == "aten::clamp") {
-        using namespace unary_parameters;
-        const bool lower = !n.inputs[1].isNone(), upper = !n.inputs[2].isNone();
-        operation = Clamp{lower && upper ? std::variant<Lower, Upper, Between>{Between{float_bits(n.inputs[1]), float_bits(n.inputs[2])}}
-                          : lower        ? std::variant<Lower, Upper, Between>{Lower{float_bits(n.inputs[1])}}
-                                         : std::variant<Lower, Upper, Between>{Upper{float_bits(n.inputs[2])}}};
-      }
-      list.push_back({operation, uint32_t(unary_first_channel(u)), uint32_t(cin_r[u])});
+    unary_parameters::Operation operation = unary_parameters::Tanh{};
+    if (name == "aten::sigmoid") operation = unary_parameters::Sigmoid{};
+    if (name == "aten::abs") operation = unary_parameters::Abs{};
+    if (name == "aten::sgn") operation = unary_parameters::Sgn{};
+    if (name == "aten::sum") operation = unary_parameters::ChannelSum{};
+    if (name == "aten::log_sigmoid_forward") {
+      operation = output.output == 0 ? unary_parameters::Operation{unary_parameters::LogSigmoid{}}
+                                     : unary_parameters::Operation{unary_parameters::LogSigmoidBuffer{}};
+    } else {
+      TORCH_CHECK(output.output == 0, "unary output has no saved buffer");
     }
+    if (name == "aten::clamp") {
+      using namespace unary_parameters;
+      const bool lower = !n.inputs[1].isNone(), upper = !n.inputs[2].isNone();
+      operation = Clamp{lower && upper ? std::variant<Lower, Upper, Between>{Between{float_bits(n.inputs[1]), float_bits(n.inputs[2])}}
+                        : lower        ? std::variant<Lower, Upper, Between>{Lower{float_bits(n.inputs[1])}}
+                                       : std::variant<Lower, Upper, Between>{Upper{float_bits(n.inputs[2])}}};
+    }
+    return {operation, uint32_t(unary_first_channel(u)), uint32_t(cin_r[u])};
+  }
+  // Fused exports keep raw rows in region 0. A separate materialize pass
+  // needs only the node's value and optional saved buffer.
+  void write_export_packet(size_t k, uint8_t* object) {
+    std::vector<unary_parameters::Export> list{{unary_parameters::Copy{}, 0, uint32_t(cout_r[k])}};
+    for (const auto& output : exports[k]) list.push_back(unary_record(output));
     window_exports::write_packet(reinterpret_cast<uint32_t*>(object), export_streams[k].value(), {g.wp, g.H, g.m_total},
                                  uint32_t(cout_r[k]), list);
+  }
+  void streams_unary(size_t k) {
+    if (!unary_passes[k]) return;
+    sk[k].push_back(stream.size());
+    add_stream(stream, unary_passes[k]->stream.recipe);
+  }
+  void host_unary(size_t k) {
+    if (!unary_passes[k]) return;
+    auto packet = acquire_packed(kObj);
+    std::vector<unary_parameters::Export> outputs;
+    for (size_t output = 0; output < unary_parameters::output_count(S[k].unary_outputs); ++output)
+      outputs.push_back(unary_record({k, output}));
+    window_exports::write_packet(static_cast<uint32_t*>(packet->ptr), unary_passes[k]->stream.recipe,
+                                 {g.wp, g.H, g.m_total}, uint32_t(cout_r[size_t(S[k].src)]), outputs);
+    sync(packet);
+    bbuf[k].push_back(std::move(packet));
+  }
+  void bind_unary(size_t k) {
+    if (!unary_passes[k]) return;
+    const size_t producer = size_t(S[k].src);
+    auto& target = targets[sk[k].at(0)];
+    target[0] = {g.block(out[producer], cout[producer], 0)};
+    target[1] = {{bbuf[k].at(0)->bo, 0}};
+    for (size_t output = 0; output < unary_parameters::output_count(S[k].unary_outputs); ++output)
+      target[2].push_back(g.block(unary_output({k, output}), cout[k], 0, true));
+  }
+  void declare_unary_program_stages(size_t k) {
+    if (unary_passes[k]) program_stages.emplace_back(unary_passes[k]->stream.needs);
   }
 
   // A prologue object holds per 8-channel block 8 copies of the block's
@@ -2858,7 +2904,7 @@ struct Exec : ExecBase {
   }
   // A unary stage's rows keep its conv's tile layout (row stride, margins).
   void declare_unary_output(size_t k) {
-    const size_t c = size_t(S[k].src);
+    const size_t c = unary_passes[k] ? k : size_t(S[k].src);
     declare_rows(k, g.output_plan(g.conv_groups(cout[c]) * R::kGroupOutRows, cout[c]));
   }
   void declare_activation_output(size_t k) {
@@ -2868,6 +2914,17 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->declare_output)(k);
   }
   void allocate_rows(size_t k) { out[k] = g.out(*output_plans[k]); }
+  void allocate_unary(size_t k) {
+    const auto& primary = output_plans[k].value();
+    const std::vector<window_inputs::OutputBuffer> additional = S[k].unary_outputs == unary_parameters::Outputs::ValueAndBuffer
+        ? std::vector<window_inputs::OutputBuffer>{primary} : std::vector<window_inputs::OutputBuffer>{};
+    auto allocation = g.allocate_outputs(output_storage::Plan(primary, additional));
+    out[k] = std::move(allocation.first);
+    if (!allocation.additional.empty()) unary_buffer[k] = std::move(allocation.additional.at(0));
+  }
+  const std::shared_ptr<Conv3x3wPacked>& unary_output(const UnaryExport& output) const {
+    return output.output == 0 ? out.at(output.stage) : unary_buffer.at(output.stage);
+  }
   void allocate_pool(size_t k) {
     const auto& plan = *output_plans[k];
     out[k] = acquire_npu_out(plan.rows.bytes);
@@ -2931,20 +2988,90 @@ struct Exec : ExecBase {
     if (s2[c] || tc[c] || k4[c] || S[c].im2col || Grid::blocks(cout[c]) != 1 || x.storage_offset() % hw ||
         unary_first_channel(k) + cin_r[k] > cout_r[c])
       return skip("a unary export without its conv's export tile");
-    exports[c].push_back(k);
-    if (exports[c].size() > 3) return skip("more than 3 unary exports of one conv");
-    // The planner admits only the .out overloads (planner_catalogue "unary").
-    const auto& op = node(k).op.schema().name();
-    auto& recipe = export_recipes[c];
-    recipe.count = int64_t(exports[c].size()) + 1;  // export 0: the conv's own rows
-    recipe.tanh = recipe.tanh || op == "aten::tanh";
-    recipe.sigmoid = recipe.sigmoid || op == "aten::sigmoid";
-    recipe.clamp = recipe.clamp || op == "aten::clamp";
-    recipe.abs = recipe.abs || op == "aten::abs";
-    recipe.sgn = recipe.sgn || op == "aten::sgn";
-    recipe.channel_sum = recipe.channel_sum || op == "aten::sum";
+    const auto operation = unary_exports(k);
+    for (size_t output = 0; output < size_t(operation.count); ++output) exports[c].push_back({k, output});
+    if (!export_recipes[c].count) export_recipes[c].count = 1;  // raw producer rows
+    export_recipes[c].include_outputs(operation);
     cout[k] = cout[c];  // its rows have the conv's width
     return true;
+  }
+  window_stream::Exports unary_exports(size_t k) const {
+    const auto& op = node(k).op.schema().name();
+    window_stream::Exports recipe;
+    recipe.count = int64_t(unary_parameters::output_count(S[k].unary_outputs));
+    recipe.tanh = op == "aten::tanh";
+    recipe.sigmoid = op == "aten::sigmoid";
+    recipe.clamp = op == "aten::clamp";
+    recipe.abs = op == "aten::abs";
+    recipe.sgn = op == "aten::sgn";
+    recipe.channel_sum = op == "aten::sum";
+    recipe.log_sigmoid = op == "aten::log_sigmoid_forward";
+    TORCH_CHECK(recipe.any() && (recipe.count == 1 || recipe.log_sigmoid), "invalid unary output declaration");
+    return recipe;
+  }
+  void set_export_groups(size_t producer, const std::vector<unary_fusion::Group>& groups) {
+    exports[producer].clear();
+    export_recipes[producer] = {};
+    for (const auto& group : groups) {
+      const auto operation = unary_exports(group.stage);
+      TORCH_CHECK(size_t(operation.count) == group.outputs, "unary output group changed after declaration");
+      export_recipes[producer].include_outputs(operation);
+      for (size_t output = 0; output < group.outputs; ++output) exports[producer].push_back({group.stage, output});
+    }
+    if (!groups.empty()) ++export_recipes[producer].count;  // raw producer rows
+  }
+  void resolve_unary_passes() {
+    const auto compiler = program_compiler_service();
+    const auto& catalogue = program_stream::catalogue();
+    for (size_t producer = 0; producer < n_st; ++producer) {
+      if (exports[producer].empty()) continue;
+      std::vector<unary_fusion::Group> groups;
+      for (const auto& output : exports[producer])
+        if (output.output == 0) groups.push_back({output.stage, unary_parameters::output_count(S[output.stage].unary_outputs)});
+      unary_fusion::Partition partition;
+      try {
+        partition = unary_fusion::partition(groups, [&](const auto& fused) -> std::optional<unary_fusion::Rejection> {
+          set_export_groups(producer, fused);
+          if (!compiler) return std::nullopt;  // normal whole-step selection reports the missing service
+          const auto describe = S[producer].handler->describe_normal_recipe;
+          TORCH_CHECK(describe, "unary producer has no declared window recipe");
+          const auto recipe = (this->*describe)(producer);
+          const auto needs = catalogue.select_features("conv3x3w", window_stream::features(recipe)).needs;
+          const auto plan = compiler->prepare_images({needs}, catalogue);
+          return unary_fusion::resource_rejection(plan, catalogue, needs);
+        });
+      } catch (const std::runtime_error&) {
+        // An ordinary compiler failure is not a split reason. Retain only
+        // the known drain-capacity cuts, then let whole-step selection fail
+        // through its existing warning and CPU fallback.
+        partition = unary_fusion::partition(groups, [](const auto&) -> std::optional<unary_fusion::Rejection> {
+          return std::nullopt;
+        });
+      }
+      set_export_groups(producer, partition.fused);
+      for (auto& detached : partition.separate) {
+        const size_t k = detached.group.stage;
+        WindowStream stream;
+        stream.groups = g.conv_groups(128);
+        stream.wp = g.wp;
+        stream.chunks = cout[producer] / 64;
+        stream.in_cin = cout[producer];
+        stream.mat = true;
+        unary_exports(k).apply(stream, 0);
+        unary_passes[k] = SeparateUnary{{stream, catalogue.select("conv3x3w", stream.selectors()).needs}, detached.reason};
+        cout[k] = 128;
+        if (lazy_debug()) std::visit([&](const auto& reason) {
+          using R = std::decay_t<decltype(reason)>;
+          if constexpr (std::is_same_v<R, unary_fusion::QueueOverflow>)
+            std::fprintf(stderr, "lazy unary #%lu: NPU materialize, output queue %zu > %zu\n",
+                         (unsigned long)node(k).seq, reason.required, reason.capacity);
+          else
+            std::fprintf(stderr, "lazy unary #%lu: NPU materialize, %s %ld > %ld\n",
+                         (unsigned long)node(k).seq, program_partition::resource_name(reason.resource),
+                         (long)reason.required, (long)reason.capacity);
+        }, detached.reason);
+      }
+    }
   }
   bool prepare_unary_inputs(size_t k) {
     const size_t c = size_t(S[k].src);
@@ -2956,7 +3083,15 @@ struct Exec : ExecBase {
     const bool reduced = node(k).op.schema().name() == "aten::sum";
     auto rows = g.rows_tensor(out[k], cout_r[k], cout[k], reduced);
     if (reduced) virtual_value_of(rows)->rows->zero_channels = true;
-    publish_out_rows(node(k), std::move(rows));
+    if (node(k).out_meta.at(0).alias_arg >= 0) {
+      publish_out_rows(node(k), std::move(rows));
+      return;
+    }
+    std::vector<at::Tensor> results;
+    results.push_back(std::move(rows));
+    if (S[k].unary_outputs == unary_parameters::Outputs::ValueAndBuffer)
+      results.push_back(g.rows_tensor(unary_buffer[k], cout_r[k], cout[k]));
+    finish_node(node(k), std::move(results));
   }
   bool prepare_conv_inputs(size_t k) {
     if (S[k].src < 0) {
@@ -3451,7 +3586,7 @@ struct Exec : ExecBase {
       }
       t[1] = {{bbuf[k][ob]->bo, 0}};
       t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
-      for (size_t u : exports[k]) t[2].push_back(g.block(out[u], cout[k], 0, true));  // C region j: export j
+      for (const auto& output : exports[k]) t[2].push_back(g.block(unary_output(output), cout[k], 0, true));  // C region j: export j
       if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
     }
     bind_input_copy(k);
@@ -3462,7 +3597,7 @@ struct Exec : ExecBase {
       t[0] = {src[k][0].at[ob], src[k][1].at[ob]};
       t[1] = {{bbuf[k][ob]->bo, 0}};
       t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
-      for (size_t u : exports[k]) t[2].push_back(g.block(out[u], cout[k], 0, true));  // C region j: export j
+      for (const auto& output : exports[k]) t[2].push_back(g.block(unary_output(output), cout[k], 0, true));  // C region j: export j
       if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
     }
   }
@@ -3643,13 +3778,14 @@ const std::map<std::string, Handler>& handlers() {
                     &Exec::prepare_sum_inputs, &Exec::bind_sum_inputs, 2, size_t(0), nullptr, &Exec::identity_coefficients,
                     nullptr, nullptr, nullptr, &Exec::prepare_sum_boundary, nullptr, &Exec::describe_sum_recipe,
                     &Exec::declare_sum_program_stages}},
-    // Its conv's stream does the work, so it declares no kernel of its own.
+    // Attached exports declare no kernel. A verified resource or queue split
+    // instead declares a materialize pass through the same handler protocol.
     {"window.unary", {"unary", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_unary_channels,
-                      &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_unary,
-                      &Exec::declare_unary_output, &Exec::allocate_rows,
-                      &Exec::prepare_unary_inputs, &Exec::no_stage_work, 0, std::nullopt,
+                      &Exec::streams_unary, &Exec::host_unary, &Exec::results_unary,
+                      &Exec::declare_unary_output, &Exec::allocate_unary,
+                      &Exec::prepare_unary_inputs, &Exec::bind_unary, 0, std::nullopt,
                       nullptr, nullptr, &Exec::declare_unary_relations, nullptr, nullptr, nullptr, nullptr, nullptr,
-                      &Exec::no_stage_work}},
+                      &Exec::declare_unary_program_stages}},
     // Its sum's stream does the work (statistics), so it declares no kernel.
     {"window.mean", {"mean", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_mean,
@@ -5650,6 +5786,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.copy_input = st.copy_input;
     cs.combine = st.combine;
     cs.total = st.total;
+    cs.unary_outputs = st.unary_outputs;
     cs.subtract = st.subtract;
     cs.scalar = st.scalar;
     cs.scalar_tensor = st.scalar_tensor;

@@ -14,12 +14,12 @@ from unary_fragments import export_kernel_specs
 
 class UnaryExportsTest(unittest.TestCase):
     def test_kernel_contract_validation(self):
-        for mask in range(512):
+        for mask in range(1024):
             spec, = export_kernel_specs(mask, core_word=28, window_rows=198)
             self.assertIn(f"-DUNARY_EXPORT_MASK={mask}", spec.flags)
             self.assertEqual(spec.arguments[1], "a")  # the saved window
             self.assertEqual(spec.arguments[4], "rtp")
-        for field, value in (("mask", -1), ("mask", 512), ("mask", True), ("core_word", 63), ("core_word", -1),
+        for field, value in (("mask", -1), ("mask", 1024), ("mask", True), ("core_word", 63), ("core_word", -1),
                              ("window_rows", 1)):
             args = dict(mask=7, core_word=28, window_rows=198)
             args[field] = value
@@ -204,6 +204,15 @@ void packets() {
   // They come after the backward modes but read no saved window: a saved
   // flag without its window stalls the core (an NPU timeout).
   write(object.data(),object.size(),wide,255,{{Abs{},0,96},{Sgn{},0,96}});
+  for (size_t half=0;half<2;++half) assert(object[half*wire::half_words+wire::saved_word]==0);
+  // Both log-sigmoid forward outputs use the same fragment, but neither
+  // reads a saved window. Confusing the buffer with backward stalls DMA.
+  rejects([&] { encode({LogSigmoid{},0,1},64,511); });
+  rejects([&] { encode({LogSigmoidBuffer{},0,1},64,511); });
+  write(object.data(),object.size(),wide,512,{{LogSigmoid{},61,35},{LogSigmoidBuffer{},61,35}});
+  assert(wire::read(object.data(),0).mode==wire::Mode::LogSigmoid);
+  assert(wire::read(object.data(),1).mode==wire::Mode::LogSigmoidBuffer);
+  assert(wire::read(object.data(),1).first==61 && wire::read(object.data(),1).channels==35);
   for (size_t half=0;half<2;++half) assert(object[half*wire::half_words+wire::saved_word]==0);
   object[wire::header_word]=0;
   rejects([&] { write(object.data(),object.size(),wide,7,exports); });

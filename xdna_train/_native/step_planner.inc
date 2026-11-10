@@ -194,6 +194,7 @@ struct Stage {
   // Add: its sources' operations (conv3x3w combine, byte j for argument j:
   // bits 0-1 0 add / 1 multiply, bits 2-5 a channel broadcast count); 0 a sum.
   bool total = false;  // Mean of aten::sum (fp32): the channel sums' total, not divided
+  unary_parameters::Outputs unary_outputs = unary_parameters::Outputs::Value;
   int64_t combine = 0;
   bool subtract = false;  // Add: a - b, source 1's prologue negated (exact: -b, then one rounding)
   // Add: x op c with a constant c (a scalar, a 0-dim tensor or one value per
@@ -1406,6 +1407,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // torch.clamp needs at least one bound; a Tensor bound is another overload.
       const bool bounded = n.op != "aten::clamp.out" ||
           (n.args.size() >= 3 && (n.args[1].kind != Value::None || n.args[2].kind != Value::None));
+      const bool log_sigmoid = n.op == "aten::log_sigmoid_forward.";
+      const auto valid_log_output = [&](size_t output) {
+        return x && output < n.out.size() && n.out[output] && whole(&*n.out[output]) &&
+            n.out[output]->dtype == "BFloat16" && n.out[output]->sizes == x->sizes;
+      };
+      const bool log_outputs = !log_sigmoid || (n.out.size() == 2 && valid_log_output(0) &&
+          (!n.out[1] || valid_log_output(1)));
+      if (log_sigmoid && n.out.size() == 2 && n.out[1])
+        st.unary_outputs = unary_parameters::Outputs::ValueAndBuffer;
       const bool channel_sum = check == "channel_sum";
       const bool channel_axis = n.args.size() >= 4 && n.args[1].kind == Value::Ints &&
           n.args[1].ints.size() == 1 && (n.args[1].ints[0] == 1 || n.args[1].ints[0] == -3) &&
@@ -1414,7 +1424,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       const bool sum_shape = x && x->sizes.size() == 4 && sum_output && whole(sum_output) &&
           sum_output->dtype == "BFloat16" &&
           sum_output->sizes == std::vector<int64_t>{x->sizes[0], 1, x->sizes[2], x->sizes[3]};
-      if (channel_sum && (!channel_axis || !sum_shape)) {
+      if (!log_outputs) {
+        why = "unary: invalid log-sigmoid outputs";
+      } else if (channel_sum && (!channel_axis || !sum_shape)) {
         // TODO: other axes, dropped dimensions and explicit output dtypes need
         // their own layout/reduction recipe, not this per-pixel tile export.
         why = "channel sum: needs channel axis, keepdim and input dtype";
@@ -1433,8 +1445,6 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
                    return (s.kind == Kind::Bn || s.kind == Kind::Mean) && s.src == st.src;
                  })) {
         why = "unary: its conv feeds a BatchNorm";
-      } else if (exports_of(st.src) >= 3) {
-        why = "unary: its conv has 3 exports";  // the Copy export and 3 unary: the C queue depth
       } else if (!bounded) {
         why = "unary: clamp without bounds";
       } else if (place(st, "fwd", grid_of(*x), {st.src}, low->needs) < 0) {

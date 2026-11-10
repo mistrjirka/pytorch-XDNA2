@@ -124,7 +124,7 @@ check("operations with a constant join the forward submission", len(scalars) >= 
     [(op, w) for _, op, w in plan["placement"] if op.split(".")[0] in ("aten::add", "aten::div", "aten::sub", "aten::rsub")]))
 # pow 2 (x times x), pow 1 and neg (x's prologue times ones), and a mean of a
 # sum stage (its stream sums the channels): lab04's loss pieces.
-# One tanh and one sigmoid: a conv has at most three exports.
+# Keep this loss's two unary outputs within the producer packet.
 def loss_pieces(o):
     t, m = torch.tanh(o[:, :3]), torch.sigmoid(o[:, 3:4])
     return (t ** 2).float().mean() + (-m).float().mean() + (t * t).mean().float()
@@ -148,8 +148,9 @@ check("abs and sgn export from the head conv", forward[-4:] == ["conv", "unary",
 forward, where, _ = placements([clamp_all])
 check("a clamp of the whole conv output exports too", forward[-2:] == ["conv", "unary"], str((forward, where)))
 _, _, why = placements([tanh_rgb, sigmoid_mask, clamp_all, lambda o: torch.tanh(o[:, 1:2])])
-check("at most three unary exports per conv", sum(w.endswith(" unary") for w in why) == 3 and
-      "host: unary: its conv has 3 exports" in why, str(why))
+check("extra logical unary outputs remain NPU work for resource-aware materialization",
+      sum(w.endswith(" unary") for w in why) == 4 and
+      not any("its conv has 3 exports" in w for w in why), str(why))
 # Statistics and exports are exclusive per stream: the first reader in graph
 # order keeps the conv, the other runs on the host with its reason.
 _, where, _ = placements([tanh_rgb], norm_out=True, norm_first=True)

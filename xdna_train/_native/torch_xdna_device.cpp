@@ -91,6 +91,7 @@
 #include "program_compiler.h"
 #include "program_coordination_bindings.h"
 #include "window_exports.h"
+#include "unary_fusion.h"
 #include "exact_division.h"
 
 #include <algorithm>
@@ -8609,6 +8610,7 @@ struct ChainStage {
   bool copy_input = false;  // Conv reading parts: also copies its input into zero-padded rows (Stage::copy_input)
   int64_t combine = 0;      // Add: its sources' operations (step_plan::Stage::combine)
   bool total = false;       // Mean: an fp32 sum's total (step_plan::Stage::total)
+  unary_parameters::Outputs unary_outputs = unary_parameters::Outputs::Value;
   bool subtract = false;    // Add: a - b (step_plan::Stage::subtract)
   std::string scalar;       // Add: x op constant (step_plan::Stage::scalar)
   int scalar_tensor = 0;    // Add: the tensor's argument (step_plan::Stage::scalar_tensor)

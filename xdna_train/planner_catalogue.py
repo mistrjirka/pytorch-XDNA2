@@ -51,7 +51,8 @@ LOWERINGS = (
     # a tagged export of that conv's stream (conv3x3w exports), placed beside
     # the conv. The check links it itself (a channel slice is not a whole
     # stage output) and needs a selected image (the export fragments).
-    {"name": "unary", "ops": ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out", "aten::abs.out", "aten::sgn.out"),
+    {"name": "unary", "ops": ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out", "aten::abs.out", "aten::sgn.out",
+                                "aten::log_sigmoid_forward."),
      "stages": ("unary",),
      "executor": "fwd", "needs": (), "check": "unary"},
     # Per-pixel channel reduction is a tile export, not spatial statistics.

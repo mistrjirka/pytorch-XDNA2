@@ -25,7 +25,7 @@ _PROGRAM_SOURCES = {
                       "split_transfers.py", "stage_storage.py", "window_stage.py", "stage_barriers.py", "window_stream.py",
                       # Tagged output exports, loaded when a selection requests them.
                       "window_output.py", "window_output_control.cc", "unary_fragments.py", "unary_export_kernel.cc",
-                      "unary_math.h", "unary_bits.h", "unary_tile_geometry.h", "channel_reduction.h", "channel_reduction_bits.h", "../_native/unary_export_packet.h"),
+                      "unary_math.h", "unary_bits.h", "unary_tile_geometry.h", "channel_reduction.h", "channel_reduction_bits.h", "log_sigmoid.h", "../_native/unary_export_packet.h"),
     "weight_update": ("adam.py", "adam_engine.py", "adam_kernel.cc", "arena_port.py", "broadcast_split_dataflow.py",
                       "conv3x3w_dw.py", "conv3x3w_dw_kernel.cc", "core_stages.py", "dma_program.py",
                       "dma_resources.py", "dw_engine.py", "kernel_declarations.py", "program_build.py",

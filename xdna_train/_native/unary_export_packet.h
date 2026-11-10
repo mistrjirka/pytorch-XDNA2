@@ -20,7 +20,7 @@ inline constexpr size_t saved_word = header_word + 14;
 // sigmoid their forward output, clamp its forward input.
 // Abs and Sgn are exact bit functions (an L1 loss and its backward).
 enum class Mode : uint32_t { Copy = 0, Tanh = 1, Sigmoid = 2, Clamp = 3, TanhBackward = 4, SigmoidBackward = 5,
-                             ClampBackward = 6, Abs = 7, Sgn = 8, ChannelSum = 9 };
+                             ClampBackward = 6, Abs = 7, Sgn = 8, ChannelSum = 9, LogSigmoid = 10, LogSigmoidBuffer = 11 };
 struct Record {
   Mode mode;
   uint32_t first, channels, lower, upper, present;

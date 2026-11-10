@@ -3245,6 +3245,24 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   final BF16 round. Other axes/output dtypes/dropped dimensions need their
   own layout recipe. Revisit when such a reduction reaches a stage, not by
   interpreting its missing attachment as a permanent CPU placement.
+- `log_sigmoid_forward` exports its value and the BF16 `exp(-abs(x))` buffer
+  used by `log_sigmoid_backward`. Keep their output roles together. Publish
+  fresh tuple results through `finish_node`, not the out= alias publisher.
+  The value uses the stable `min(x, 0) - log1p(exp(-abs(x)))` form, with
+  exponent-preserving BF16 tails and a degree-eleven logarithm series.
+  Both results share the `log_sigmoid` fragment. Scalar BF16 rounding and
+  exponential/reciprocal work are shared with the existing unary math.
+- Unary output placement first respects the four-drain queue limit. It then
+  asks the native compiler service about the complete producer request.
+  A compatible verified image keeps the exports attached. An exact verified
+  resource conflict moves the last logical output group to a materialize
+  stage over the producer's NPU rows. Value and saved buffer never split.
+  The normal whole-step chooser selects its program. No host row pack or
+  independent unary scheduler is added. Ordinary compiler failures retain
+  the existing whole-step fallback, never become resource-split evidence.
+  TODO: lower `log_sigmoid_backward` and secondary-output row handoffs through
+  the catalogue. Until then, general log-sigmoid backward reads the exported
+  saved buffer on the host. BCE uses its existing sigmoid-based backward.
 - Wide grids: a stride-1 dW on a grid wider than one packed window (W > 64)
   runs as one wide strip (`dw_stream::geometry`, `kMaxPackedWp`), not as
   strips. The kernel reads its windows at dy * wp, so only the rows past the
