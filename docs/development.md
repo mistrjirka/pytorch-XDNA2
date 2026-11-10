@@ -3224,6 +3224,13 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   gradient grid (W <= 64: the phase mode reads packed windows). TODO: a wide
   gradient (conv_autoencoder's last decoder conv, 128 x 128) keeps the split
   and its dW the host phase split; needs a wide phase mode in the design.
+- Sum stage outputs (adds, products, differences, an activation copy, a loss
+  gradient) are zero-padded rows with zero padded channels: each source's
+  prologue zeroes the padding positions and the channels past its own
+  (`results_rows`). So a narrow head's dW reads a 1- or 3-channel loss
+  gradient as dY in place (`run_loss_dy_rows.py`). An `aten::mse_loss` node is
+  one host op, so its backward still packs (TODO: a catalogue lowering of
+  `mse_loss` / `mse_loss_backward` into sum stages).
 - Wide grids: a stride-1 dW on a grid wider than one packed window (W > 64)
   runs as one wide strip (`dw_stream::geometry`, `kMaxPackedWp`), not as
   strips. The kernel reads its windows at dy * wp, so only the rows past the

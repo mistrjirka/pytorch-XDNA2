@@ -2644,9 +2644,16 @@ struct Exec : ExecBase {
   }
 
   void results_rows(size_t k) {
-    // A sum's prologues zero both sources at the grid's padding positions, so
-    // an activation copy writes zeros there (and its margins are cleared).
-    auto r = g.rows_tensor(out[k], cout_r[k], 0, S[k].scalar == "act");
+    // A sum stream enables the prologue of both sources, which zeroes them at
+    // the grid's padding positions, so every sum output (an activation copy,
+    // an elementwise result such as a loss gradient) holds zeros there and its
+    // margins are cleared: a dW may read it in place (conv_direct_input).
+    // Each source's prologue also zeroes the channels past its own (host_sum,
+    // a constant prologue writes only real channels), so the row's channels
+    // past cout_r read 0: a 1- or 3-channel loss gradient is a dW's dY too.
+    const bool sum = std::string(S[k].handler->kind) == "add";
+    auto r = g.rows_tensor(out[k], cout_r[k], 0, sum);
+    if (sum) virtual_value_of(r)->rows->zero_channels = true;
     std::shared_ptr<XdnaChannelStats> st;
     if (!stat[k].empty()) {
       st = std::make_shared<XdnaChannelStats>();
