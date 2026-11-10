@@ -32,6 +32,7 @@ class BackwardProgramScheduleTest(unittest.TestCase):
 using StreamList=program_stream::StreamList;
 using Need=program_partition::Requirement;
 struct Grid {static int64_t blocks(int64_t c){return (c+127)/128;}};
+using WindowStream=window_stream::Descriptor;
 struct Exec;
 struct Handler {void(Exec::*declare_program_stages)(size_t)=nullptr;};
 struct Exec {
@@ -84,6 +85,15 @@ SETUP
     }
     e.upsample_recipes[0].reset();
     e.transposed_splits[0]=split();StreamList transposed{split_stream};transposed.insert(transposed.end(),blocks,main);check(e,transposed);e.transposed_splits[0].reset();
+    {  // the dY's phases for the dW: the phase run in the split's place
+      WindowStream d;d.groups=1;d.wp=18;d.chunks=2;d.in_cin=128;d.phase=16;
+      e.transposed_phases[0]=program_stream::Required<WindowStream>{d,c.select("conv3x3w",d.selectors()).needs};
+      StreamList run{{"conv3x3w",d.key(),d.args(),d.selectors()}};run.insert(run.end(),blocks,main);
+      check(e,run);
+      StreamList lost{split_stream};lost.insert(lost.end(),blocks,main);
+      bool rejected=false;try{program_stream::validate_schedule(e.program_stages,lost,c);}catch(const std::invalid_argument&){rejected=true;}assert(rejected);
+      e.transposed_phases[0].reset();
+    }
     auto phase=tap(sum);e.phase_recipes[0]=Exec::PhaseRecipe{{phase,phase,phase,phase},merge,blocks};
     StreamList phased;for(int b=0;b<blocks;++b){phased.insert(phased.end(),4,sum);phased.push_back(merge);}phased.insert(phased.end(),blocks,main);check(e,phased);e.phase_recipes[0].reset();
     for(int selections:{4,9}){

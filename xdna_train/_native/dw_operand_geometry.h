@@ -11,9 +11,10 @@ struct Columns {};
 struct Phases {};
 struct TransposedPhases {};
 struct StemRows {};
-// The forward phase run's rows of a narrow input: phase 2a + b at channel
-// (2a + b) P, P = the input's padded width (64 for 32 channels), the channels
-// past C zero.  The dW reads all 4 P channels; its remap takes C per phase.
+// A phase run's rows of a narrow tensor (a stride-2 conv's input, or a
+// transposed conv's dY): phase 2a + b at channel (2a + b) P, P = the tensor's
+// padded width (64 for 32 channels), the channels past C zero.  The dW reads
+// all 4 P channels; its remap takes C per phase.
 struct PaddedPhases { int64_t stride; };
 using Transform = std::variant<Center, Phase00, Columns, Phases, TransposedPhases, StemRows, PaddedPhases>;
 struct Plan {
@@ -87,10 +88,11 @@ inline std::optional<Choices> plan(const Shape& input, const Shape& gradient, co
   } else return std::nullopt;
   if (!valid_shape(result.input) || !valid_shape(result.weight)) return std::nullopt;
   Choices choices{{input, gradient, weight, stride, padding, transposed}, result, std::nullopt};
-  if (std::holds_alternative<Phases>(result.transform)) {
-    const int64_t width = padded_width(input[1]);
-    if (width != input[1] && width <= std::numeric_limits<int64_t>::max() / 4) {
-      Plan padded{PaddedPhases{width}, {input[0], 4 * width, result.input[2], result.input[3]}, result.gradient,
+  if (std::holds_alternative<Phases>(result.transform) || std::holds_alternative<TransposedPhases>(result.transform)) {
+    const auto& source = transposed ? gradient : input;
+    const int64_t width = padded_width(source[1]);
+    if (width != source[1] && width <= std::numeric_limits<int64_t>::max() / 4) {
+      Plan padded{PaddedPhases{width}, {source[0], 4 * width, result.input[2], result.input[3]}, result.gradient,
                   {result.gradient[1], 4 * width, 3, 3}};
       if (valid_shape(padded.input) && valid_shape(padded.weight)) choices.padded = padded;
     }

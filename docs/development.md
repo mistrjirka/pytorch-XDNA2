@@ -3212,8 +3212,18 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   (`Center`), so it reads the same rows (`run_center_dw_rows.py`). A
   transposed 4x4 stride-2 dW is the 3x3 dW with the conv's input as its dY
   (`TransposedPhases`), so the same rows serve as dY (`run_phase_rows_dw.py`).
-  Its X (the phase split of the gradient) is still a host transform (TODO:
-  the dX split's rows, zero-padded and attached to the gradient).
+  Its X (the gradient's phases) comes from the transposed dX stage: when
+  the planner sees that dW (`transposed_dw_phases`), that stage writes the
+  gradient's phases with the phase run instead of the split
+  (`TransposedSplit::phases`). The split is DMA only and leaves the half
+  grid's padding unwritten; the phase run writes every position, the padding
+  0 (identity prologue). The rows are attached to the gradient
+  (`XdnaPhaseRows`) and the dW reads them in place, as `PaddedPhases` when the
+  gradient is not whole 64-channel chunks (a decoder's 32 or 3 channels). One
+  gradient block only (C <= 128), as the transposed dX stage, and no wide
+  gradient grid (W <= 64: the phase mode reads packed windows). TODO: a wide
+  gradient (conv_autoencoder's last decoder conv, 128 x 128) keeps the split
+  and its dW the host phase split; needs a wide phase mode in the design.
 - Wide grids: a stride-1 dW on a grid wider than one packed window (W > 64)
   runs as one wide strip (`dw_stream::geometry`, `kMaxPackedWp`), not as
   strips. The kernel reads its windows at dy * wp, so only the rows past the

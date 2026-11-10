@@ -521,6 +521,19 @@ bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2)
 // A 4x4 stride-2 pad-1 transposed conv backward whose dX the chain computes
 // (FromDxT), one block of dY and of dX; the split moves each phase in
 // MERGE_OBJ (256) element objects.
+// The transposed conv's planned dW reads the phases of its dY (TransposedPhases,
+// or PaddedPhases for a dY that is not whole 64-channel chunks): its dX stage
+// writes them with the phase run instead of the split (TransposedSplit::phases).
+// One dY block only, as the transposed dX stage.
+bool transposed_dw_phases(const Node& n) {
+  const auto operands = transformed_dw_operands(n);
+  if (!operands || !std::holds_alternative<dw_operand_geometry::TransposedPhases>(operands->primary.transform)) return false;
+  const int64_t c = operands->request.gradient[1];
+  // The phase mode reads packed windows: no wide grid (conv3x3w.py: wide grids
+  // are direct-input convs only), so a dY wider than 64 keeps the split.
+  return c <= 128 && operands->request.gradient[3] + 2 <= dw_stream::kMaxPackedWp && (c % 64 == 0 || operands->padded) &&
+         4 * dw_operand_geometry::padded_width(c) < dw_stream::kMaxDirectRowStride;
+}
 bool tconv_bwd_ok(const Node& n) {
   if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
   const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
@@ -1152,6 +1165,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     const auto* x = T(g[size_t(i)], 0);
     if (!x || x->sizes.size() != 4 || 4 * dw_operand_geometry::padded_width(x->sizes[1]) >= dw_stream::kMaxDirectRowStride)
       return false;
+    // The phase run reads packed windows: no wide grid (conv3x3w.py).
+    if (x->sizes[3] + 2 > dw_stream::kMaxPackedWp) return false;
     // Whole 64-channel chunks: every reader below; else only a 4x4 dW, which
     // reads the padded phases (dw_operand_geometry::PaddedPhases).
     const bool whole_chunks = x->sizes[1] % 64 == 0;
@@ -1642,7 +1657,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
               if (!(dx_of_pg && tconv_bwd_ok(g[size_t(pg)]))) return false;
               st.legacy_gradient = "dxt";
               st.result_recipe.sources = {{pg, LazyResult::ConvDx}};
-              st.gradient_inputs = gradient_source::TransposedSplit{gradient_source::dx_operands(pg)};
+              st.gradient_inputs = gradient_source::TransposedSplit{gradient_source::dx_operands(pg),
+                                                                    transposed_dw_phases(g[size_t(pg)])};
               st.conv = pg;
               return true;
             }
@@ -2713,7 +2729,10 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     d["dx_rows"] = x.dx_rows;
     d["im2col"] = x.im2col;
     d["tconv"] = x.tconv;
-    if (x.phase_rows) d["phase_rows"] = true;  // only when set: other plans' reports stay byte-identical
+    // Only when set: other plans' reports stay byte-identical.  An Epi stage's
+    // transposed dY phases for the dW (TransposedSplit::phases) report the same.
+    const auto* tsplit = std::get_if<gradient_source::TransposedSplit>(&x.gradient_inputs);
+    if (x.phase_rows || (tsplit && tsplit->phases)) d["phase_rows"] = true;
     if (x.copy_input) d["copy_input"] = true;
     if (x.kind == Kind::Epi || x.kind == Kind::BnB || x.kind == Kind::Sum || x.kind == Kind::Dx || x.kind == Kind::Up) {
       py::dict result;

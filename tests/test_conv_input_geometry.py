@@ -97,6 +97,21 @@ int main() {
   assert((transposed->primary.input == Shape{2, 256, 6, 5}));
   assert((transposed->primary.gradient == Shape{2, 128, 6, 5}));
   assert((transposed->primary.weight == Shape{128, 256, 3, 3}));
+  // Whole 64-channel phases need no padded alternative; narrow ones read the
+  // phase run's rows of 64 channels per phase (PaddedPhases, stride 64).
+  assert(!four->padded && !transposed->padded);
+  auto narrow4 = plan({2, 32, 12, 10}, {2, 64, 6, 5}, {64, 32, 4, 4}, 2, 1, false);
+  assert(narrow4 && narrow4->padded && std::get<PaddedPhases>(narrow4->padded->transform).stride == 64);
+  assert((narrow4->padded->input == Shape{2, 256, 6, 5}) && (narrow4->padded->gradient == Shape{2, 64, 6, 5}));
+  assert((narrow4->padded->weight == Shape{64, 256, 3, 3}));
+  for (int64_t c : {3, 32}) {
+    auto decoder = plan({2, 64, 6, 5}, {2, c, 12, 10}, {64, c, 4, 4}, 2, 1, true);
+    assert(decoder && std::holds_alternative<TransposedPhases>(decoder->primary.transform));
+    assert((decoder->primary.input == Shape{2, 4 * c, 6, 5}));
+    assert(decoder->padded && std::get<PaddedPhases>(decoder->padded->transform).stride == 64);
+    assert((decoder->padded->input == Shape{2, 256, 6, 5}) && (decoder->padded->gradient == Shape{2, 64, 6, 5}));
+    assert((decoder->padded->weight == Shape{64, 256, 3, 3}));
+  }
   auto resnet = plan({16, 3, 224, 224}, {16, 64, 112, 112}, {64, 3, 7, 7}, 2, 3, false);
   assert(resnet && std::holds_alternative<Columns>(resnet->primary.transform));
   assert((resnet->primary.input == Shape{16, 147, 112, 112}));

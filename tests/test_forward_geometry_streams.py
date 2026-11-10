@@ -93,6 +93,7 @@ struct Exec {
   struct UpsampleRecipe {std::optional<program_stream::Required<window_stream::TapRows>> window;program_stream::Required<window_stream::Split> split;int64_t blocks;};
   std::vector<std::optional<UpsampleRecipe>> upsample_recipes{5};
   std::vector<std::optional<program_stream::Required<window_stream::Split>>> transposed_splits{5};
+  std::vector<std::optional<program_stream::Required<WindowStream>>> transposed_phases{5};
   std::vector<Source> up_dy{5};
   std::vector<int64_t> xbw=std::vector<int64_t>(5,128),up_xrs=std::vector<int64_t>(5,0);
   std::vector<std::vector<size_t>> up_pre{5},sk{5};
@@ -275,6 +276,18 @@ SETUP
     q.cdy[0]=512;q.gf.wp=38;q.gf.H=32;
     q.emit_split(*q.transposed_splits[0],Grid::bw(input));const auto& split=q.stream.at(0).descriptor;
     assert(split.wp==18 && split.split==16 && split.chunks==Grid::bw(input)/64 && split.in_cin==Grid::bw(input));
+  }
+  // A dW reading the dY's phases: the phase run over dY's full grid instead of
+  // the split; rerunning metadata on a split recipe drops it again.
+  for(int64_t input:{64,128}){
+    Exec q;q.cdy[0]=input;q.S[0].input_plan.recipe=backward_inputs::TransposedSplit{gradient_source::dx_operands(0),true};
+    q.declare_source_prerequisites(0);
+    assert(!q.transposed_splits[0] && q.transposed_phases[0] && q.stream.empty());
+    const auto& d=q.transposed_phases[0]->recipe;
+    assert(d.phase==q.gf.H && d.wp==q.gf.wp && d.groups==q.gf.B && d.chunks==Grid::bw(input)/64 &&
+           d.in_cin==Grid::bw(input) && d.out_rs==0 && d.split==0);
+    q.S[0].input_plan.recipe=backward_inputs::TransposedSplit{gradient_source::dx_operands(0)};
+    q.declare_source_prerequisites(0);assert(q.transposed_splits[0] && !q.transposed_phases[0]);
   }
   for(int64_t width:{64,128,256})for(int kernel:{2,3}) {
     Exec q;q.cw[0]=width;

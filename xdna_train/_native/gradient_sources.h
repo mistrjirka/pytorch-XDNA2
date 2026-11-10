@@ -106,7 +106,10 @@ struct Window {
   std::vector<std::variant<Dense, Identity>> inputs;
   bool prologue = false;
 };
-struct TransposedSplit { DxOperands operands; };
+// phases: the phase run writes dY's phases (every position, the padding 0)
+// instead of the split, and the rows are attached to dY, where the transposed
+// conv's dW reads them in place (dw_operand_geometry::TransposedPhases).
+struct TransposedSplit { DxOperands operands; bool phases = false; };
 using Selected = std::variant<Window, TransposedSplit, Upsample>;
 
 inline Window identity(Identity source, bool prologue = false) {

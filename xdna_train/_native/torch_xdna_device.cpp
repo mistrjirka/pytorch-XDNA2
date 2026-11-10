@@ -1344,12 +1344,14 @@ std::shared_ptr<XdnaStemRows> stem_rows_of(const at::Tensor& t, int64_t k, int64
   return sr;
 }
 
-// A stride-2 conv's input as the phase run wrote it (half-grid rows of 4 C
+// A tensor's phases as a phase run wrote them (half-grid rows of 4 C
 // channels, phase 2a + b at channel (2a + b) C, the producer's prologue
-// applied, every padding position 0), attached to the input it was made
-// from.  Its dW reads them in place: the 3x3 stride-2 dW all of them
-// (`phases`, [B, 4 C, H/2, W/2]), a 1x1 stride-2 dW phase (0, 0) (`phase00`,
-// [B, C, H/2, W/2], the same rows), instead of a host phase split and pack.
+// applied, every padding position 0), attached to the tensor they were made
+// from: a stride-2 conv's input (forward) or a transposed conv's gradient (its
+// dX stage, TransposedSplit::phases).  The dW reads them in place: the 3x3
+// stride-2 and 4x4 dWs all of them (`phases`, [B, 4 C, H/2, W/2]), a 1x1
+// stride-2 dW phase (0, 0) (`phase00`, [B, C, H/2, W/2], the same rows; forward
+// only, else undefined), instead of a host phase split and pack.
 struct XdnaPhaseRows {
   at::Tensor phases, phase00;
   // The view they were made from: another view of the storage is other data.
@@ -7567,7 +7569,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     // The forward's phase run rows of the input (phase (0, 0) first), read in
     // place, else a host phase split.
     const auto pr = phase_rows_of(input);
-    x3 = pr && shape(pr->phase00) == selected.input ? pr->phase00 : phase00(input);
+    x3 = pr && pr->phase00.defined() && shape(pr->phase00) == selected.input ? pr->phase00 : phase00(input);
     dy3 = grad_output;
   }
   else if (std::holds_alternative<Columns>(selected.transform)) {
@@ -7584,9 +7586,9 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     // The forward's phase run rows of the input (its four phases as channels,
     // phase_channels' order), read in place, else a host phase split.
     const auto pr = phase_rows_of(input);
-    if (pr && shape(pr->phases) == selected.input) {
+    if (pr && pr->phases.defined() && shape(pr->phases) == selected.input) {
       x3 = pr->phases;
-    } else if (pr && choices->padded && shape(pr->phases) == choices->padded->input) {
+    } else if (pr && pr->phases.defined() && choices->padded && shape(pr->phases) == choices->padded->input) {
       selected = *choices->padded;
       x3 = pr->phases;
     } else {
@@ -7595,7 +7597,18 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     dy3 = grad_output;
   }
   else {
-    x3 = phase_channels(grad_output);
+    // TransposedPhases: the dY's phases as the transposed dX's stage wrote
+    // them (the backward phase run, attached to dY), read in place, else a
+    // host phase split.
+    const auto pr = phase_rows_of(grad_output);
+    if (pr && pr->phases.defined() && shape(pr->phases) == selected.input) {
+      x3 = pr->phases;
+    } else if (pr && pr->phases.defined() && choices->padded && shape(pr->phases) == choices->padded->input) {
+      selected = *choices->padded;
+      x3 = pr->phases;
+    } else {
+      x3 = phase_channels(grad_output);
+    }
     dy3 = input;
   }
   TORCH_CHECK(shape(x3) == selected.input && shape(dy3) == selected.gradient,

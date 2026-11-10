@@ -154,7 +154,10 @@ class Up4(nn.Module):
     """conv-BN-ReLU, then a transposed 4x4 stride-2 conv-ReLU (an autoencoder
     decoder) and a conv: the transposed dW is the 3x3 dW with the ReLU output as its
     dY (TransposedPhases), so that ReLU gets an activation copy (zero-padded
-    rows) the dW reads in place."""
+    rows) the dW reads in place. Its X, the phases of the transposed conv's
+    gradient, comes from the transposed dX stage's phase run (attached to the
+    gradient), also read in place; for C 64 the gradient has 32 channels
+    (PaddedPhases)."""
 
     def __init__(self, c):
         super().__init__()
@@ -174,21 +177,28 @@ def grads_up(c, x, t, dev, dtype, steps, count=False):
     for step in range(steps):
         if count and step == steps - 1:
             xdna_train.device.reset_mapped_cpu_stats()
+            attached = xdna_train.allocator_stats()["lazy_graph_phase_rows"]
         m.zero_grad(set_to_none=True)
         (m(xd).float() * td.float()).sum().backward()
         g = {n: p.grad.cpu().float() for n, p in m.named_parameters() if p.grad is not None}
     if count:
-        return g, xdna_train.device.mapped_cpu_stats().get("npu_conv3x3w.dw.pack", {"calls": 0})["calls"]
+        packs = xdna_train.device.mapped_cpu_stats().get("npu_conv3x3w.dw.pack", {"calls": 0})["calls"]
+        return g, packs, xdna_train.allocator_stats()["lazy_graph_phase_rows"] - attached
     return g
 
 
-for c in (128, 256):
+for c in (64, 128, 256):
     x = torch.randn(8, c, 8, 8, generator=torch.Generator().manual_seed(1))
     t = torch.randn(8, c // 2, 16, 16, generator=torch.Generator().manual_seed(2))
     name = f"transposed 4x4 stride 2, C {c}"
-    g, packs = grads_up(c, x, t, "xdna", torch.bfloat16, 3, count=True)
-    # c0's X (the input), t1's X (the phase split of its dY), c2's loss dY.
-    check(f"{name}: dW host packs per step: t1's dY read in place", packs == 3, str(packs))
+    g, packs, attached = grads_up(c, x, t, "xdna", torch.bfloat16, 3, count=True)
+    # TODO: a transposed conv of more than 128 input channels has no dX stage
+    # (tconv_bwd_ok: one block), so C 256 keeps its host split; trigger: a net
+    # with such a decoder conv.
+    staged = c <= 128
+    check(f"{name}: t1's gradient phases attached once per step", attached == int(staged), str(attached))
+    # c0's X (the input) and c2's loss dY only: t1's X and dY read in place.
+    check(f"{name}: dW host packs per step", packs == (2 if staged else 3), str(packs))
     b = grads_up(c, x, t, "cpu", torch.bfloat16, 1)
     f = grads_up(c, x, t, "cpu", torch.float32, 1)
     for n in g:

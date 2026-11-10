@@ -45,7 +45,7 @@ struct Dense { size_t stage; bool prologue; gradient_source::DxOperands operands
 struct Identity { Source source; bool prologue; size_t width_stage; };
 using Input = std::variant<Dense, Identity>;
 using Window = std::vector<Input>;
-struct TransposedSplit { gradient_source::DxOperands operands; };
+struct TransposedSplit { gradient_source::DxOperands operands; bool phases = false; };  // gradient_source::TransposedSplit
 struct Plan {
   std::variant<Window, TransposedSplit, Upsample> recipe;
   std::vector<gradient_source::Read> tensors;
@@ -199,7 +199,7 @@ inline backward_inputs::Plan plan_backward_inputs(const std::vector<BackwardStag
   if (const auto* split = std::get_if<gradient_source::TransposedSplit>(&stage.gradient_inputs)) {
     gradient_source::validate_dx_operands(split->operands);
     if (split->operands.channel) throw std::invalid_argument("unsupported transposed backward channel slice");
-    plan.recipe = TransposedSplit{split->operands};
+    plan.recipe = TransposedSplit{split->operands, split->phases};
     return plan;
   }
   if (const auto* up = std::get_if<gradient_source::Upsample>(&stage.gradient_inputs)) {

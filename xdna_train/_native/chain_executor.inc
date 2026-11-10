@@ -3779,7 +3779,9 @@ struct Exec : ExecBase {
     size_t block_bytes, total_bytes;
     window_inputs::OutputBuffer merged;
   };
-  struct TransposedRows { size_t split_bytes; };
+  // The dY's phases (the split, or the phase run: TransposedSplit::phases):
+  // the buffer's bytes; the phase run writes [0, written), the tail is cleared.
+  struct TransposedRows { size_t bytes, written; };
   struct UpsampleRows {
     size_t split_bytes;
     std::optional<window_inputs::OutputBuffer> dx;
@@ -3818,6 +3820,8 @@ struct Exec : ExecBase {
   std::vector<std::optional<UpsampleRecipe>> upsample_recipes = per_stage<std::optional<UpsampleRecipe>>();
   std::vector<std::optional<program_stream::Required<window_stream::Split>>> transposed_splits =
       per_stage<std::optional<program_stream::Required<window_stream::Split>>>();
+  std::vector<std::optional<program_stream::Required<WindowStream>>> transposed_phases =
+      per_stage<std::optional<program_stream::Required<WindowStream>>>();
   std::vector<window_inputs::Inputs> inputs = per_stage<window_inputs::Inputs>();
   std::vector<bool> internal_inputs_declared = per_stage<bool>(false);
   std::vector<std::optional<window_inputs::Source>> prerequisite_input = per_stage<std::optional<window_inputs::Source>>();
@@ -3847,6 +3851,8 @@ struct Exec : ExecBase {
   std::vector<window_inputs::OutputBuffer> output_plans = per_stage<window_inputs::OutputBuffer>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> merged = per_stage<std::shared_ptr<Conv3x3wPacked>>(), up_rows = per_stage<std::shared_ptr<Conv3x3wPacked>>();  // up_rows: FromUp's split output
   std::vector<std::shared_ptr<Conv3x3wPacked>> dxt_rows = per_stage<std::shared_ptr<Conv3x3wPacked>>();  // FromDxT: the split's rows
+  // FromDxT with phases: the phase run's identity prologue objects per chunk.
+  std::vector<std::shared_ptr<Conv3x3wPacked>> dxt_objects = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   std::vector<std::vector<Rows>> mrows = per_stage<std::vector<Rows>>(), drows = per_stage<std::vector<Rows>>();
   std::vector<size_t> pre_stream = per_stage<size_t>();
   std::vector<PhaseDx> pdx = per_stage<PhaseDx>();
@@ -3897,9 +3903,15 @@ struct Exec : ExecBase {
       const int64_t rows = gh.conv_groups(c) * R::kGroupOutRows;
       auxiliary[k] = PhaseRows{row_bytes(rows, cb), row_bytes(rows * Grid::blocks(c), cb),
                                 g.output_plan(g.conv_groups(c) * R::kGroupOutRows, c)};
-    } else if (S[k].input_plan.transposed()) {
+    } else if (const auto* split = S[k].input_plan.transposed()) {
       if (gf.groups > R::kMaxGroups) return skip("grid too large");
-      auxiliary[k] = TransposedRows{row_bytes(g.read_rows, 4 * Grid::bw(cdy[k]))};
+      const size_t bytes = row_bytes(g.read_rows, 4 * Grid::bw(cdy[k]));
+      if (split->phases) {
+        const size_t written = row_bytes(phase_plan(gf.B, gf.H, gf.wp).units * 64, 4 * Grid::bw(cdy[k]));
+        auxiliary[k] = TransposedRows{std::max(bytes, written), written};
+      } else {
+        auxiliary[k] = TransposedRows{bytes, bytes};
+      }
     } else if (S[k].input_plan.upsample()) {
       if (g.B * g.H * g.W * cb % 256) return skip("an upsample's phase size");
       if (gf.groups > R::kMaxGroups) return skip("grid too large");
@@ -4018,9 +4030,25 @@ struct Exec : ExecBase {
           window_stream::Split{gf.B, gf.wp, Grid::bw(cw[k]) / 64, gf.H}, program_stream::catalogue());
       upsample_recipes[k] = UpsampleRecipe{std::move(window), std::move(split), Grid::blocks(cw[k])};
     }
-    if (S[k].input_plan.transposed())
-      transposed_splits[k] = window_stream::require_program(
-          window_stream::Split{gf.B, gf.wp, Grid::bw(cdy[k]) / 64, gf.H}, program_stream::catalogue());
+    transposed_splits[k].reset();
+    transposed_phases[k].reset();
+    if (const auto* split = S[k].input_plan.transposed()) {
+      if (split->phases) {
+        // The phase run (conv3x3w --phase) over dY's full grid: every position
+        // of the half-grid rows written, the padding 0 (identity prologue).
+        WindowStream s;
+        s.groups = gf.B;
+        s.wp = gf.wp;
+        s.chunks = Grid::bw(cdy[k]) / 64;
+        s.in_cin = Grid::bw(cdy[k]);
+        s.phase = gf.H;
+        transposed_phases[k] = program_stream::Required<WindowStream>{
+            s, program_stream::catalogue().select("conv3x3w", s.selectors()).needs};
+      } else {
+        transposed_splits[k] = window_stream::require_program(
+            window_stream::Split{gf.B, gf.wp, Grid::bw(cdy[k]) / 64, gf.H}, program_stream::catalogue());
+      }
+    }
   }
 
   const row_declarations::Declaration* declared_rows(const row_declarations::Table& values, gradient_source::Read input) const {
@@ -4847,6 +4875,15 @@ struct Exec : ExecBase {
 
   // --- dxt ---
   bool bind_dxt(size_t k) {
+    if (S[k].input_plan.transposed()->phases) {
+      // The phase run reads dY from padded pixel 0 and writes the half grid
+      // from padded pixel 0 (the split: from conv output row 0).
+      const uint64_t lead = uint64_t((gf.wp + 1) * Grid::bw(cdy[k]) * 2);
+      targets[pre_stream[k]][0] = {{dxt_x[k].bo, dxt_x[k].off - lead}};
+      targets[pre_stream[k]][1] = {{dxt_objects[k]->bo, 0}};
+      targets[pre_stream[k]][2] = {{dxt_rows[k]->bo, 0}};
+      return true;
+    }
     targets[pre_stream[k]][0] = {dxt_x[k]};
     targets[pre_stream[k]][2] = {{dxt_rows[k]->bo, static_cast<uint64_t>((g.wp + 1) * 4 * Grid::bw(cdy[k]) * 2)}};
     return true;
@@ -4875,7 +4912,31 @@ struct Exec : ExecBase {
     dxt_rs[k] = r->row_stride;
     if (dxt_rs[k] != cyb) return skip("a transposed conv's dY of other rows");
     dxt_x[k] = {r->npu->bo, static_cast<uint64_t>((r->base - static_cast<const uint16_t*>(r->npu->ptr)) * 2)};
-    dxt_rows[k] = acquire_npu_out(std::get<TransposedRows>(auxiliary[k]).split_bytes);
+    const auto& rows = std::get<TransposedRows>(auxiliary[k]);
+    if (split->phases) {
+      // The phase run reads dY from padded pixel 0, wp + 1 rows before conv
+      // output row 0, up to its plan's read rows.
+      const int64_t lead = (gf.wp + 1) * cyb, read = phase_plan(gf.B, gf.H, gf.wp).read_rows * cyb;
+      const int64_t first = (r->base - static_cast<const uint16_t*>(r->npu->ptr)) - lead;
+      if (first < 0 || size_t(first + read) * 2 > r->npu->bytes)
+        return skip("a transposed conv's dY the phase run cannot read");
+    }
+    dxt_rows[k] = acquire_npu_out(rows.bytes);
+    if (rows.bytes > rows.written) {
+      std::memset(static_cast<uint8_t*>(dxt_rows[k]->ptr) + rows.written, 0, rows.bytes - rows.written);
+      TORCH_CHECK(shim_bo_sync_to_device(dxt_rows[k]->sub(rows.written, rows.bytes - rows.written)) == 0,
+                  "failed to sync phase rows: ", shim_last_error());
+    }
+    if (split->phases) {
+      // Identity prologue per chunk: the padding of dY's rows and its channels
+      // past cdy_r read 0.
+      auto pb = acquire_packed(size_t(cyb / 64) * kObj);
+      for (int64_t ch = 0; ch < cyb / 64; ++ch)
+        write_prologue_object(static_cast<uint8_t*>(pb->ptr) + size_t(ch) * kObj, nullptr, ch * R::kKStep, cdy_r[k],
+                              gf.wp, gf.H, gf.m_total, 0);
+      TORCH_CHECK(shim_bo_sync_to_device(pb->bo) == 0, "failed to sync phase parameters: ", shim_last_error());
+      dxt_objects[k] = pb;
+    }
     return true;
   }
 
@@ -5223,6 +5284,7 @@ struct Exec : ExecBase {
           program_stages.push_back(catalogue.select(pool->merge).needs);
         }
         if (const auto& split = transposed_splits.at(k)) program_stages.push_back(split->needs);
+        if (const auto& phases = transposed_phases.at(k)) program_stages.push_back(phases->needs);
         if (const auto& phase = phase_recipes.at(k)) {
           for (int64_t block = 0; block < phase->blocks; ++block) {
             for (const auto& window : phase->windows) program_stages.push_back(window.needs);
@@ -5358,7 +5420,8 @@ struct Exec : ExecBase {
       if (S[k].input_plan.pool()) emit_pool_windows(k);
       if (S[k].input_plan.transposed()) {
         pre_stream[k] = stream.size();
-        emit_split(transposed_splits.at(k).value(), dxt_rs[k]);
+        if (const auto& phases = transposed_phases.at(k)) add_stream(stream, phases->recipe);
+        else emit_split(transposed_splits.at(k).value(), dxt_rs[k]);
       }
       if (S[k].input_plan.phase()) emit_phase_windows(k);
       (this->*stage_handlers[k]->lower)(k);
@@ -5433,6 +5496,19 @@ struct Exec : ExecBase {
   void results() {
     g_chain_bwd_runs.fetch_add(1, std::memory_order_relaxed);
     phase.emplace("npu_chain.bwd_results");
+    // A transposed dX's dY phases (TransposedSplit::phases): attached to dY
+    // before any node finishes (finish_node releases arguments), so the conv
+    // backward node, which runs after this submission for its dW, reads them
+    // in place (dw_by_3x3, TransposedPhases).
+    for (size_t k = 0; k < n_st; ++k) {
+      const auto* split = S[k].input_plan.transposed();
+      if (!split || !split->phases) continue;
+      const int64_t c = 4 * Grid::bw(cdy[k]);
+      auto pr = std::make_shared<XdnaPhaseRows>();
+      pr->phases = g.rows_tensor(dxt_rows[k], c, c, true);
+      attach_phase_rows(planned_tensor(split->operands.gradient), std::move(pr));
+      g_phase_rows_attached.fetch_add(1, std::memory_order_relaxed);
+    }
     for (const auto& st : S)
       for (const auto& effect : st.results.deferred) lazy[size_t(effect.node)] = effect.kind;
 
