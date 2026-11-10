@@ -58,13 +58,13 @@ LOWERINGS = (
     # Per-pixel channel reduction is a tile export, not spatial statistics.
     {"name": "channel_sum", "ops": ("aten::sum.IntList_out",), "stages": ("unary",),
      "executor": "fwd", "needs": (), "check": "channel_sum"},
-    # The mean of a whole sum / combine stage output (a loss reduction): that
-    # stage's stream sums each channel (the stats fragment), the scalar
-    # finishes from those sums. In the producer's submission.
+    # A sum/combine producer collects the mean's statistics in its own tile.
+    # Unary exports need a following reduction pass over their published rows,
+    # because exports and statistics cannot share that producer's output tile.
     # sum(x, dtype=float32): the same sums, published as the fp32 total (a
     # flat perceptual loss's per-part sums, flat_parts.inc).
     {"name": "mean", "ops": ("aten::mean.", "aten::sum."), "stages": ("mean",), "executor": "fwd", "needs": ("stats",),
-     "check": "mean", "link": {"arg": 0, "producers": ("add",), "local": True, "label": "mean"}},
+     "check": "mean", "link": {"arg": 0, "producers": ("add", "unary"), "local": True, "label": "mean"}},
     # The consumer's prologue applies it: its input is a stage's output. When a
     # dW reads it as X, an add stage (a copy through the activation) writes it.
     {"name": "activation", "ops": ("aten::leaky_relu.", "aten::relu.", "aten::leaky_relu_.", "aten::relu_."),

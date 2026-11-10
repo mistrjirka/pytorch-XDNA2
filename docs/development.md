@@ -3263,6 +3263,13 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   TODO: lower `log_sigmoid_backward` and secondary-output row handoffs through
   the catalogue. Until then, general log-sigmoid backward reads the exported
   saved buffer on the host. BCE uses its existing sigmoid-based backward.
+- A mean or FP32 sum of unary output rows uses the existing sum/combine
+  engine with a masked identity source and constant ones. The pass owns its
+  scratch rows and per-channel statistics. Read back only those statistics,
+  not the unary tensor. Sum/combine producers still collect statistics in
+  their own stream. Keep the real source row stride when a narrow unary
+  export occupies a wider producer layout. This covers L1's `abs -> mean`
+  without making exports and statistics share an incompatible tile drain.
 - Wide grids: a stride-1 dW on a grid wider than one packed window (W > 64)
   runs as one wide strip (`dw_stream::geometry`, `kMaxPackedWp`), not as
   strips. The kernel reads its windows at dy * wp, so only the rows past the

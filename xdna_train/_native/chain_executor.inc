@@ -1357,6 +1357,10 @@ struct Exec : ExecBase {
   std::vector<std::vector<CoefficientWindow>> coefficient_plans = per_stage<std::vector<CoefficientWindow>>();
   std::vector<bool> stats = per_stage<bool>(false);
   std::vector<float> mean_value = per_stage<float>(0.f);  // a mean stage's result (publish_mean_statistics)
+  // A unary tile has already used the export drains. Its reduction reads
+  // those rows in a separate sum/combine pass, never through a host tensor.
+  std::vector<std::optional<program_stream::Required<WindowStream>>> mean_passes =
+      per_stage<std::optional<program_stream::Required<WindowStream>>>();
   // Unary stages a conv stage's stream exports (declare_unary_relations), in C
   // region order from 1: region 0 keeps the conv's own rows (a Copy export).
   struct UnaryExport { size_t stage, output; };
@@ -1701,19 +1705,21 @@ struct Exec : ExecBase {
     }
     return true;
   }
+  Src row_source(const forward_row_values::Value& value) {
+    TORCH_CHECK(out[value.producer], "forward producer rows are not allocated");
+    Src s;
+    for (size_t b = 0; b < value.blocks; ++b)
+      s.at.push_back({out[value.producer]->bo, uint64_t(b) * uint64_t(value.rows.block_stride) * 2});
+    s.rs = value.rows.row_stride;
+    s.coef = forward_row_values::coefficient_stage(value).has_value();
+    if (const auto* act = std::get_if<forward_row_values::Activation>(&value.transform)) s.seg = act_segment(act->slope);
+    return s;
+  }
   std::optional<Src> source(size_t k, int i) {
     const auto& declaration = source_plans[k][size_t(i)];
     TORCH_CHECK(declaration, "forward input has no logical source declaration");
+    if (const auto* value = std::get_if<forward_row_values::Value>(&*declaration)) return row_source(*value);
     Src s;
-    if (const auto* value = std::get_if<forward_row_values::Value>(&*declaration)) {
-      TORCH_CHECK(out[value->producer], "forward producer rows are not allocated");
-      for (size_t b = 0; b < value->blocks; ++b)
-        s.at.push_back({out[value->producer]->bo, uint64_t(b) * uint64_t(value->rows.block_stride) * 2});
-      s.rs = value->rows.row_stride;
-      s.coef = forward_row_values::coefficient_stage(*value).has_value();
-      if (const auto* act = std::get_if<forward_row_values::Activation>(&value->transform)) s.seg = act_segment(act->slope);
-      return s;
-    }
     const at::Tensor* input = nullptr;
     if (const auto* argument = std::get_if<forward_row_values::Argument>(&*declaration)) {
       input = tensor_arg(*order[argument->node], argument->operand);
@@ -2540,7 +2546,7 @@ struct Exec : ExecBase {
       if constexpr (std::is_same_v<P, DividePrologue>) reinterpret_cast<int32_t*>(o + 3072)[3] |= 2;
     }, plan);
   }
-  void host_sum(size_t k) {
+  void host_sum_sources(size_t k, const std::array<int64_t, 2>& channels) {
     // Per block: chunk c's object of source j at object 2 c + j, then the
     // exports' packet (one 64-channel plane: declare_unary_relations).
     const int64_t cb = Grid::bw(cin[k]) / 64;
@@ -2552,7 +2558,7 @@ struct Exec : ExecBase {
         // Each source's own channels: its prologue zeroes channels past them,
         // and a product's broadcast source has one.
         for (size_t j = 0; j < 2; ++j)
-          object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, add_source_channels(k, j));
+          object(b + static_cast<size_t>(ch * 2 + j) * kObj, src[k][j], ob * cb + ch, channels[j]);
         if (S[k].subtract) negate_prologue(b + static_cast<size_t>(ch * 2 + 1) * kObj);
         if (constant_prologues[k]) write_constant_prologue(b + static_cast<size_t>(ch * 2) * kObj, *constant_prologues[k], ob * cb + ch);
       }
@@ -2562,6 +2568,8 @@ struct Exec : ExecBase {
       sync(bb);
     }
   }
+
+  void host_sum(size_t k) { host_sum_sources(k, {add_source_channels(k, 0), add_source_channels(k, 1)}); }
 
   void host_coef(size_t k) {
     auto& n = node(k);
@@ -2647,28 +2655,68 @@ struct Exec : ExecBase {
   // mean of a sum stage's whole output: that stream's per-channel sums.
   bool declare_mean_relations(size_t k) {
     const int p = S[k].src;
-    if (p < 0 || size_t(p) >= k || std::string(S[size_t(p)].handler->kind) != "add")
-      return skip("a mean without its sum");
-    stats[size_t(p)] = true;
+    if (p < 0 || size_t(p) >= k) return skip("a mean without its producer");
+    const std::string kind = S[size_t(p)].handler->kind;
+    if (kind != "add" && kind != "unary") return skip("a mean without supported producer rows");
+    stats[kind == "add" ? size_t(p) : k] = true;
     return true;
+  }
+  void declare_mean_output(size_t k) {
+    if (stats[k]) output_plans[k] = g.output_plan(g.gs * kSumGroupRows, cout[k]);
+  }
+  void allocate_mean(size_t k) { if (stats[k]) allocate_rows(k); }
+  void declare_mean_stream(size_t k) {
+    if (!stats[k]) return;
+    const auto& value = row_values.at(size_t(S[k].src));
+    TORCH_CHECK(value && std::holds_alternative<forward_row_values::Identity>(value->transform),
+                "a reduction needs declared materialized rows");
+    window_stream::Sum recipe{g.gs, g.wp, Grid::bw(cin[k]), int64_t(1) << 8};
+    recipe.statistics = true;
+    const auto required = window_stream::require_program(window_stream::Normal{recipe}, program_stream::catalogue());
+    const window_stream::InputLayouts inputs{{{value->rows.row_stride, value->blocks},
+                                             {Grid::bw(cin[k]), size_t(Grid::blocks(cin[k]))}}};
+    mean_passes[k] = program_stream::Required<WindowStream>{window_stream::describe(required.recipe, inputs), required.needs};
+  }
+  void streams_mean(size_t k) {
+    if (!stats[k]) return;
+    const auto& descriptor = mean_passes.at(k).value().recipe;
+    for (int64_t block = 0; block < Grid::blocks(cout[k]); ++block) {
+      sk[k].push_back(stream.size());
+      add_stream(stream, descriptor);
+    }
+  }
+  void host_mean(size_t k) { if (stats[k]) host_sum_sources(k, {cin_r[k], cin_r[k]}); }
+  void bind_mean(size_t k) { if (stats[k]) bind_sum_inputs(k); }
+  void declare_mean_program_stages(size_t k) {
+    if (stats[k]) program_stages.insert(program_stages.end(), size_t(Grid::blocks(cout[k])), mean_passes.at(k).value().needs);
+  }
+  void mean_from_statistics(size_t k, const XdnaChannelStats& st) {
+    // Accumulate the existing per-channel FP32 results and round only once.
+    double total = 0;
+    for (int64_t c = 0; c < cin_r[k]; ++c) total += st.sum[size_t(c)];
+    mean_value[k] = S[k].total ? float(total) : float(total / (st.count * double(cin_r[k])));
+    g_mean_stages.fetch_add(1, std::memory_order_relaxed);
   }
   void publish_mean_statistics(size_t k, size_t source, XdnaChannelStats& st) {
     if (S[source].handler->publish_statistics != &Exec::publish_mean_statistics || size_t(S[source].src) != k) return;
-    // torch accumulates a bf16 mean in float and rounds once; the NPU sums
-    // per core and lane group in fp32 (another order: about 1 bf16 ulp).
-    double total = 0;
-    for (int64_t c = 0; c < cout_r[k]; ++c) total += st.sum[size_t(c)];
-    // An fp32 sum (S[source].total) is the total itself: torch sums bf16 in
-    // fp32 too, in another order (fp32 rounding only).
-    mean_value[source] = S[source].total ? float(total) : float(total / (st.count * double(cout_r[k])));
-    g_mean_stages.fetch_add(1, std::memory_order_relaxed);
+    mean_from_statistics(source, st);
   }
   void results_mean(size_t k) {
+    if (stats[k]) {
+      const auto sums = read_statistics(k);
+      TORCH_CHECK(sums, "a reduction pass has no statistics buffer");
+      mean_from_statistics(k, *sums);
+    }
     std::vector<at::Tensor> res;
     res.push_back(host_result(node(k).out_meta[0], &mean_value[k]));
     finish_node(node(k), std::move(res));
   }
-  bool prepare_mean_inputs(size_t) { return true; }
+  bool prepare_mean_inputs(size_t k) {
+    if (!stats[k]) return true;
+    src[k][0] = row_source(row_values.at(size_t(S[k].src)).value());
+    src[k][1] = ones_source(cin_r[k]);
+    return true;
+  }
 
   void publish_coefficient_statistics(size_t k, size_t source, XdnaChannelStats& st) {
     if (size_t(S[source].src) != k || saved[source].empty()) return;
@@ -2690,6 +2738,22 @@ struct Exec : ExecBase {
     st.coef_invstd.resize(size_t(cout_r[k]));
   }
 
+  std::shared_ptr<XdnaChannelStats> read_statistics(size_t k) {
+    if (stat[k].empty()) return {};
+    auto st = std::make_shared<XdnaChannelStats>();
+    const int64_t cbw = Grid::bw(cout[k]);
+    for (size_t ob = 0; ob < stat[k].size(); ++ob) {
+      std::vector<double> a, b2;
+      read_sums(*stat[k][ob], cbw, a, b2);
+      st->sum.insert(st->sum.end(), a.begin(), a.end());
+      st->sumsq.insert(st->sumsq.end(), b2.begin(), b2.end());
+    }
+    st->sum.resize(size_t(cout_r[k]));
+    st->sumsq.resize(size_t(cout_r[k]));
+    st->count = double(g.B * g.H * g.W);
+    return st;
+  }
+
   void results_rows(size_t k) {
     // A sum stream enables the prologue of both sources, which zeroes them at
     // the grid's padding positions, so every sum output (an activation copy,
@@ -2701,19 +2765,8 @@ struct Exec : ExecBase {
     const bool sum = std::string(S[k].handler->kind) == "add";
     auto r = g.rows_tensor(out[k], cout_r[k], 0, sum);
     if (sum) virtual_value_of(r)->rows->zero_channels = true;
-    std::shared_ptr<XdnaChannelStats> st;
-    if (!stat[k].empty()) {
-      st = std::make_shared<XdnaChannelStats>();
-      const int64_t cbw = Grid::bw(cout[k]);
-      for (size_t ob = 0; ob < stat[k].size(); ++ob) {
-        std::vector<double> a, b2;
-        read_sums(*stat[k][ob], cbw, a, b2);
-        st->sum.insert(st->sum.end(), a.begin(), a.end());
-        st->sumsq.insert(st->sumsq.end(), b2.begin(), b2.end());
-      }
-      st->sum.resize(size_t(cout_r[k]));
-      st->sumsq.resize(size_t(cout_r[k]));
-      st->count = double(g.B * g.H * g.W);
+    auto st = read_statistics(k);
+    if (st) {
       for (size_t source = 0; source < n_st; ++source)
         if (const auto publish = S[source].handler->publish_statistics) (this->*publish)(k, source, *st);
     }
@@ -3786,13 +3839,14 @@ const std::map<std::string, Handler>& handlers() {
                       &Exec::prepare_unary_inputs, &Exec::bind_unary, 0, std::nullopt,
                       nullptr, nullptr, &Exec::declare_unary_relations, nullptr, nullptr, nullptr, nullptr, nullptr,
                       &Exec::declare_unary_program_stages}},
-    // Its sum's stream does the work (statistics), so it declares no kernel.
+    // Sum producers attach statistics. Unary results use their own declared
+    // row-reduction stream because the export drain cannot also emit stats.
     {"window.mean", {"mean", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
-                     &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_mean,
-                     &Exec::no_stage_work, &Exec::no_stage_work,
-                     &Exec::prepare_mean_inputs, &Exec::no_stage_work, 0, std::nullopt,
+                     &Exec::streams_mean, &Exec::host_mean, &Exec::results_mean,
+                     &Exec::declare_mean_output, &Exec::allocate_mean,
+                     &Exec::prepare_mean_inputs, &Exec::bind_mean, 0, std::nullopt,
                      nullptr, nullptr, &Exec::declare_mean_relations, nullptr, &Exec::publish_mean_statistics,
-                     nullptr, nullptr, nullptr, &Exec::no_stage_work}},
+                     nullptr, &Exec::declare_mean_stream, nullptr, &Exec::declare_mean_program_stages}},
     {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
                      &Exec::declare_pool_output, &Exec::allocate_pool,
