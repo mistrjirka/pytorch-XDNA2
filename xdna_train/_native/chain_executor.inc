@@ -2442,6 +2442,7 @@ struct Exec : ExecBase {
       if (name == "aten::sigmoid") operation = unary_parameters::Sigmoid{};
       if (name == "aten::abs") operation = unary_parameters::Abs{};
       if (name == "aten::sgn") operation = unary_parameters::Sgn{};
+      if (name == "aten::sum") operation = unary_parameters::ChannelSum{};
       if (name == "aten::clamp") {
         using namespace unary_parameters;
         const bool lower = !n.inputs[1].isNone(), upper = !n.inputs[2].isNone();
@@ -2449,7 +2450,7 @@ struct Exec : ExecBase {
                           : lower        ? std::variant<Lower, Upper, Between>{Lower{float_bits(n.inputs[1])}}
                                          : std::variant<Lower, Upper, Between>{Upper{float_bits(n.inputs[2])}}};
       }
-      list.push_back({operation, uint32_t(unary_first_channel(u)), uint32_t(cout_r[u])});
+      list.push_back({operation, uint32_t(unary_first_channel(u)), uint32_t(cin_r[u])});
     }
     window_exports::write_packet(reinterpret_cast<uint32_t*>(object), export_streams[k].value(), {g.wp, g.H, g.m_total},
                                  uint32_t(cout_r[k]), list);
@@ -2725,6 +2726,9 @@ struct Exec : ExecBase {
     if (!x0) { x0 = add_shape(k); k0 = k; }
   }
   void declare_same_channels(size_t k) { cout_r[k] = cin_r[k]; }
+  void declare_unary_channels(size_t k) {
+    cout_r[k] = node(k).op.schema().name() == "aten::sum" ? 1 : cin_r[k];
+  }
   // A product's 1-channel operand (either argument) broadcasts into the
   // other's channels (step_plan::Stage::combine).
   void declare_add_channels(size_t k) {
@@ -2938,6 +2942,7 @@ struct Exec : ExecBase {
     recipe.clamp = recipe.clamp || op == "aten::clamp";
     recipe.abs = recipe.abs || op == "aten::abs";
     recipe.sgn = recipe.sgn || op == "aten::sgn";
+    recipe.channel_sum = recipe.channel_sum || op == "aten::sum";
     cout[k] = cout[c];  // its rows have the conv's width
     return true;
   }
@@ -2947,7 +2952,12 @@ struct Exec : ExecBase {
     if (stats[c] || !parts[c].empty()) return skip("a unary export of a conv with statistics or cat inputs");
     return true;
   }
-  void results_unary(size_t k) { publish_out_rows(node(k), g.rows_tensor(out[k], cout_r[k], cout[k])); }
+  void results_unary(size_t k) {
+    const bool reduced = node(k).op.schema().name() == "aten::sum";
+    auto rows = g.rows_tensor(out[k], cout_r[k], cout[k], reduced);
+    if (reduced) virtual_value_of(rows)->rows->zero_channels = true;
+    publish_out_rows(node(k), std::move(rows));
+  }
   bool prepare_conv_inputs(size_t k) {
     if (S[k].src < 0) {
       if (!cat_parts(k)) return skip("a cat / upsample input the parts cannot read");
@@ -3634,7 +3644,7 @@ const std::map<std::string, Handler>& handlers() {
                     nullptr, nullptr, nullptr, &Exec::prepare_sum_boundary, nullptr, &Exec::describe_sum_recipe,
                     &Exec::declare_sum_program_stages}},
     // Its conv's stream does the work, so it declares no kernel of its own.
-    {"window.unary", {"unary", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_same_channels,
+    {"window.unary", {"unary", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_unary_channels,
                       &Exec::no_stage_work, &Exec::no_stage_work, &Exec::results_unary,
                       &Exec::declare_unary_output, &Exec::allocate_rows,
                       &Exec::prepare_unary_inputs, &Exec::no_stage_work, 0, std::nullopt,

@@ -25,7 +25,7 @@ class EngineSpec:
 # The backwards (8, 16, 32) also read the stream's saved window.
 # abs and sgn are exact bit functions (an L1 loss and its backward).
 UNARY_OUTPUTS = {"tanh": 1, "sigmoid": 2, "clamp": 4, "tanh_backward": 8, "sigmoid_backward": 16, "clamp_backward": 32,
-                 "abs": 64, "sgn": 128}
+                 "abs": 64, "sgn": 128, "channel_sum": 256}
 OUTPUTS = tuple(UNARY_OUTPUTS)
 
 ENGINES = {

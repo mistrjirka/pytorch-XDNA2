@@ -41,7 +41,7 @@ struct Descriptor {
   int64_t exports = 0;
   bool tanh = false, sigmoid = false, clamp = false;
   bool tanh_backward = false, sigmoid_backward = false, clamp_backward = false;
-  bool abs = false, sgn = false;
+  bool abs = false, sgn = false, channel_sum = false;
   int64_t saved = 0;
   // _lW: a sum's per-source operations, byte j for source j (conv3x3w
   // combine): bits 0-1 the operation (0 add, 1 multiply, 2 subtract), bits 2-5 a channel
@@ -52,7 +52,7 @@ struct Descriptor {
 
   program_stream::WindowSelectors selectors() const {
     return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue, tanh, sigmoid, clamp,
-            tanh_backward, sigmoid_backward, clamp_backward, combine, reduce, abs, sgn, divide};
+            tanh_backward, sigmoid_backward, clamp_backward, combine, reduce, abs, sgn, divide, channel_sum};
   }
   void apply_selectors(const program_stream::WindowSelectors& selectors) {
     merge = selectors[program_stream::selector_index("merge")];
@@ -79,6 +79,7 @@ struct Descriptor {
     abs = selectors[program_stream::selector_index("abs")];
     sgn = selectors[program_stream::selector_index("sgn")];
     divide = selectors[program_stream::selector_index("divide")];
+    channel_sum = selectors[program_stream::selector_index("channel_sum")];
   }
 
   std::string key() const {
@@ -106,7 +107,7 @@ struct Descriptor {
     if (unfold) k += "_j" + n(unfold);
     if (exports)
       k += "_z" + n(exports) + (tanh ? "t" : "") + (sigmoid ? "s" : "") + (clamp ? "c" : "") + (tanh_backward ? "T" : "") +
-           (sigmoid_backward ? "S" : "") + (clamp_backward ? "C" : "") + (abs ? "a" : "") + (sgn ? "g" : "");
+           (sigmoid_backward ? "S" : "") + (clamp_backward ? "C" : "") + (abs ? "a" : "") + (sgn ? "g" : "") + (channel_sum ? "R" : "");
     if (saved) k += "_q" + n(saved);
     if (combine) k += "_l" + n(combine);
     if (divide) k += "_D";
@@ -144,6 +145,7 @@ struct Descriptor {
     if (clamp_backward) a += " --clamp-backward 1";
     if (abs) a += " --abs 1";
     if (sgn) a += " --sgn 1";
+    if (channel_sum) a += " --channel-sum 1";
     if (saved) a += " --saved " + n(saved);
     if (combine) a += " --combine " + n(combine);
     if (divide) a += " --divide 1";
@@ -179,9 +181,9 @@ struct Exports {
   int64_t count = 0;
   bool tanh = false, sigmoid = false, clamp = false;
   bool tanh_backward = false, sigmoid_backward = false, clamp_backward = false;
-  bool abs = false, sgn = false;
+  bool abs = false, sgn = false, channel_sum = false;
   bool backward() const { return tanh_backward || sigmoid_backward || clamp_backward; }
-  bool any() const { return tanh || sigmoid || clamp || abs || sgn || backward(); }
+  bool any() const { return tanh || sigmoid || clamp || abs || sgn || channel_sum || backward(); }
   void select(program_stream::WindowSelectors& fields) const {
     fields[program_stream::selector_index("tanh")] = tanh;
     fields[program_stream::selector_index("sigmoid")] = sigmoid;
@@ -191,6 +193,7 @@ struct Exports {
     fields[program_stream::selector_index("clamp_backward")] = clamp_backward;
     fields[program_stream::selector_index("abs")] = abs;
     fields[program_stream::selector_index("sgn")] = sgn;
+    fields[program_stream::selector_index("channel_sum")] = channel_sum;
   }
   // Copies the exports onto a stream; saved: the row stride of its saved
   // window (0: none), which exactly the backward operations need.
@@ -206,6 +209,7 @@ struct Exports {
     stream.clamp_backward = clamp_backward;
     stream.abs = abs;
     stream.sgn = sgn;
+    stream.channel_sum = channel_sum;
     stream.saved = saved;
   }
 };

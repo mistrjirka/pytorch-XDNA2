@@ -97,7 +97,7 @@ unsigned fragment_bit(const std::string& name) {
   TORCH_CHECK(false, "XDNA planner catalogue: unknown fragment ", name);
 }
 // Checks and gradient sources the planner implements (the catalogue names them).
-const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation", "unary", "mean",
+const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation", "unary", "channel_sum", "mean",
                                                  "activation_backward", "batch_norm_backward", "add",
                                                  "upsample_backward", "convolution_backward", "optimizer"};
 const std::unordered_set<std::string> kGradientSources = {"slice", "dx", "dx_outside", "up", "skip", "dx2", "dxt", "dx2_pair",
@@ -1391,7 +1391,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           why = place_linked(st, *low, n);
         }
       }
-    } else if (check == "unary") {
+    } else if (check == "unary" || check == "channel_sum") {
       st.kind = Kind::Unary;
       const auto* x = T(n, 0);
       const int pr = x ? producer_of(i, x) : -1;
@@ -1406,7 +1406,19 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // torch.clamp needs at least one bound; a Tensor bound is another overload.
       const bool bounded = n.op != "aten::clamp.out" ||
           (n.args.size() >= 3 && (n.args[1].kind != Value::None || n.args[2].kind != Value::None));
-      if (!x || x->dtype != "BFloat16" || st.c0 < 0) {
+      const bool channel_sum = check == "channel_sum";
+      const bool channel_axis = n.args.size() >= 4 && n.args[1].kind == Value::Ints &&
+          n.args[1].ints.size() == 1 && (n.args[1].ints[0] == 1 || n.args[1].ints[0] == -3) &&
+          n.args[2].kind == Value::Bool && n.args[2].b && n.args[3].kind == Value::None;
+      const auto* sum_output = channel_sum ? T(n, 4) : nullptr;
+      const bool sum_shape = x && x->sizes.size() == 4 && sum_output && whole(sum_output) &&
+          sum_output->dtype == "BFloat16" &&
+          sum_output->sizes == std::vector<int64_t>{x->sizes[0], 1, x->sizes[2], x->sizes[3]};
+      if (channel_sum && (!channel_axis || !sum_shape)) {
+        // TODO: other axes, dropped dimensions and explicit output dtypes need
+        // their own layout/reduction recipe, not this per-pixel tile export.
+        why = "channel sum: needs channel axis, keepdim and input dtype";
+      } else if (!x || x->dtype != "BFloat16" || st.c0 < 0) {
         why = "unary: input not a bf16 channel range";
       } else if (!conv || (conv->kind == Kind::Add ? x->sizes.size() != 4 || x->sizes[1] > 64
                            : conv->kind != Kind::Conv || conv->im2col || conv->tconv || stride2(cn) ||

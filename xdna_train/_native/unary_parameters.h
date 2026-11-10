@@ -23,9 +23,11 @@ struct SigmoidBackward {};
 struct ClampBackward { std::variant<Lower, Upper, Between> bounds; uint32_t inclusive = 3; };
 struct Abs {};
 struct Sgn {};
-using Operation = std::variant<Copy, Tanh, Sigmoid, Clamp, TanhBackward, SigmoidBackward, ClampBackward, Abs, Sgn>;
+// Export one channel, summing the declared source range in FP32.
+struct ChannelSum {};
+using Operation = std::variant<Copy, Tanh, Sigmoid, Clamp, TanhBackward, SigmoidBackward, ClampBackward, Abs, Sgn, ChannelSum>;
 // Compiled operation bits (engine_catalogue.UNARY_OUTPUTS).
-inline constexpr unsigned kAllOperations = 255;
+inline constexpr unsigned kAllOperations = 511;
 struct Export { Operation operation; uint32_t first, channels; };
 
 inline unary_export_packet::Record encode(const Export& value, unsigned width, unsigned mask) {
@@ -57,6 +59,7 @@ inline unary_export_packet::Record encode(const Export& value, unsigned width, u
     result.present |= clamp->inclusive << 2;  // the kernel's present >> 2
   } else if (std::holds_alternative<Abs>(value.operation)) { result.mode = Mode::Abs; required = 64; }
   else if (std::holds_alternative<Sgn>(value.operation)) { result.mode = Mode::Sgn; required = 128; }
+  else if (std::holds_alternative<ChannelSum>(value.operation)) { result.mode = Mode::ChannelSum; required = 256; }
   if (required & ~mask) throw std::invalid_argument("unary export is absent from the compiled operation set");
   return result;
 }

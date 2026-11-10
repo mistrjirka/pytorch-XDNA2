@@ -14,12 +14,12 @@ from unary_fragments import export_kernel_specs
 
 class UnaryExportsTest(unittest.TestCase):
     def test_kernel_contract_validation(self):
-        for mask in range(256):
+        for mask in range(512):
             spec, = export_kernel_specs(mask, core_word=28, window_rows=198)
             self.assertIn(f"-DUNARY_EXPORT_MASK={mask}", spec.flags)
             self.assertEqual(spec.arguments[1], "a")  # the saved window
             self.assertEqual(spec.arguments[4], "rtp")
-        for field, value in (("mask", -1), ("mask", 256), ("mask", True), ("core_word", 63), ("core_word", -1),
+        for field, value in (("mask", -1), ("mask", 512), ("mask", True), ("core_word", 63), ("core_word", -1),
                              ("window_rows", 1)):
             args = dict(mask=7, core_word=28, window_rows=198)
             args[field] = value
@@ -196,6 +196,11 @@ void packets() {
   assert(encode({Abs{},0,1},64,64).mode==wire::Mode::Abs && encode({Sgn{},0,1},64,128).mode==wire::Mode::Sgn);
   rejects([&] { encode({Sgn{},0,1},64,127); });
   rejects([&] { encode({Abs{},0,1},64,256); });
+  assert(encode({ChannelSum{},3,61},64,256).mode==wire::Mode::ChannelSum);
+  rejects([&] { encode({ChannelSum{},0,3},64,255); });
+  write(object.data(),object.size(),wide,256,{{ChannelSum{},0,96}});
+  assert(wire::read(object.data(),0).channels==96);
+  for (size_t half=0;half<2;++half) assert(object[half*wire::half_words+wire::saved_word]==0);
   // They come after the backward modes but read no saved window: a saved
   // flag without its window stalls the core (an NPU timeout).
   write(object.data(),object.size(),wide,255,{{Abs{},0,96},{Sgn{},0,96}});

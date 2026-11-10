@@ -1,11 +1,14 @@
 #include "unary_math.h"
 #include "unary_tile_geometry.h"
 #include "unary_export_packet.h"
+#if UNARY_EXPORT_MASK & 256
+#include "channel_reduction.h"
+#endif
 
 // Bits 0..2: tanh, sigmoid, clamp. Bits 3..5: their backwards, which read a
 // saved window (the forward output for tanh / sigmoid, the input for clamp).
 // Bits 6, 7: abs (the sign bit cleared, torch keeps a NaN's payload) and sgn.
-static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 255);
+static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 511);
 
 // Invalid lanes went in as zero but leave the math as f(0). A vector select is
 // smaller than a lane loop (the head image is code bound). It is a leaf of its
@@ -39,6 +42,19 @@ extern "C" void unary_export_part(const bfloat16* tile, const bfloat16* saved, c
   const bool backward = spec.mode == packet::Mode::TanhBackward || spec.mode == packet::Mode::SigmoidBackward ||
                         spec.mode == packet::Mode::ClampBackward;
   alignas(64) uint16_t kept[16];
+#if UNARY_EXPORT_MASK & 256
+  if (spec.mode == packet::Mode::ChannelSum) {
+    #pragma clang loop unroll(disable)
+    for (unsigned index = 0; index < 512; index += 16)
+      aie::store_v(target + index, aie::zeros<uint16_t, 16>());
+    if (narrow || half == 0) {
+      channel_reduction::sum_pixels(source, kept, narrow, half, first_row, spec.first, spec.channels, valid);
+      for (unsigned row = 0; row < 8; ++row) target[row * 64] = kept[row];
+    }
+    aie::set_rounding(rounding);
+    return;
+  }
+#endif
   #pragma clang loop unroll(disable)
   for (unsigned index = 0; index < 512; index += 16) {
     unsigned keep = 0;

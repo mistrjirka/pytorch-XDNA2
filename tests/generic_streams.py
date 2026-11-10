@@ -41,7 +41,7 @@ def stream_needs(options):
     them: statistics of a sum are the reduce fragment, of a conv the stats one."""
     selectors = {name: int(options.get(name, 0)) for name in (
         "merge", "split", "fold", "unfold", "coef", "phase", "pool", "combine", "add", "mat", "maxp", "prologue",
-        "epilogue", "tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward", "abs", "sgn", "divide")}
+        "epilogue", "tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward", "abs", "sgn", "divide", "channel_sum")}
     stats = int(options.get("stats", 0))
     selectors["stats"] = stats if not selectors["add"] else 0
     selectors["reduce"] = stats if selectors["add"] else 0

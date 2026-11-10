@@ -3231,6 +3231,20 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   gradient as dY in place (`run_loss_dy_rows.py`). An `aten::mse_loss` node is
   one host op, so its backward still packs (TODO: a catalogue lowering of
   `mse_loss` / `mse_loss_backward` into sum stages).
+- Channel sums (`aten::sum.IntList_out`, axis 1 or -3, `keepdim=True`,
+  BF16 input/output) use the `channel_sum` tile-output attachment. It reduces
+  the source channel range in FP32, rounds once to BF16, and exports channel
+  0 with zero padding/channels. Raw producer rows stay unchanged. The sum
+  shares its conv or one-plane elementwise producer's pass and publication
+  lifecycle, including out= writes. No host reduction or extra tensor pass.
+  Integer power-of-two scaling follows each addition, not the whole row:
+  fixed row scaling discarded tiny terms after large cancellation in the
+  private arithmetic proof. Tests cover arbitrary narrow/odd/wide channels
+  up to 128, both tile halves, padding, cancellation and non-finite values.
+  TODO: multi-block producers need FP32 partials across tiles before the
+  final BF16 round. Other axes/output dtypes/dropped dimensions need their
+  own layout recipe. Revisit when such a reduction reaches a stage, not by
+  interpreting its missing attachment as a permanent CPU placement.
 - Wide grids: a stride-1 dW on a grid wider than one packed window (W > 64)
   runs as one wide strip (`dw_stream::geometry`, `kMaxPackedWp`), not as
   strips. The kernel reads its windows at dy * wp, so only the rows past the

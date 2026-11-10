@@ -54,6 +54,9 @@ LOWERINGS = (
     {"name": "unary", "ops": ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out", "aten::abs.out", "aten::sgn.out"),
      "stages": ("unary",),
      "executor": "fwd", "needs": (), "check": "unary"},
+    # Per-pixel channel reduction is a tile export, not spatial statistics.
+    {"name": "channel_sum", "ops": ("aten::sum.IntList_out",), "stages": ("unary",),
+     "executor": "fwd", "needs": (), "check": "channel_sum"},
     # The mean of a whole sum / combine stage output (a loss reduction): that
     # stage's stream sums each channel (the stats fragment), the scalar
     # finishes from those sums. In the producer's submission.
