@@ -58,6 +58,8 @@ LOWERINGS = (
     # Per-pixel channel reduction is a tile export, not spatial statistics.
     {"name": "channel_sum", "ops": ("aten::sum.IntList_out",), "stages": ("unary",),
      "executor": "fwd", "needs": (), "check": "channel_sum"},
+    {"name": "channel_init", "ops": ("aten::_copy_from.",), "stages": ("layout",),
+     "executor": "fwd", "needs": (), "check": "channel_init"},
     # A sum/combine producer collects the mean's statistics in its own tile.
     # Unary exports need a following reduction pass over their published rows,
     # because exports and statistics cannot share that producer's output tile.
@@ -122,7 +124,7 @@ LOWERINGS = (
                             "aten::pow.Tensor_Scalar", "aten::pow.Tensor_Scalar_out", "aten::neg.", "aten::neg.out"),
      "stages": ("add", "sum"), "executor": "fwd",
      "needs": (), "check": "add",
-     "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool", "unary", "dx", "epi"), "local": False,
+     "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool", "unary", "dx", "epi", "layout"), "local": False,
               "label": "add",
               "why_producer": "no NPU forward input", "why_place": "inputs not ready"}},
     # Upsample and conv backward stages only when a cat's backward reads
@@ -138,7 +140,7 @@ LOWERINGS = (
      "executor": "weight_update", "needs": (), "check": "optimizer"},
 )
 
-STAGE_KINDS = ("conv", "bn", "act", "add", "pool", "unary", "mean", "epi", "bnb", "sum", "dx", "up", "dw", "opt")
+STAGE_KINDS = ("conv", "bn", "act", "add", "pool", "unary", "mean", "layout", "epi", "bnb", "sum", "dx", "up", "dw", "opt")
 
 # Data-path profiles. A program's static configuration (FIFOs, routes, DMA
 # channels) belongs to one profile; submissions of two profiles cannot share a
@@ -165,7 +167,7 @@ EXECUTORS = {
 # and family-specific state adapters still need the unified stage protocol.
 STAGE_HANDLERS = {"fwd": {"conv": "window.conv", "bn": "window.coef", "act": "window.affine",
                           "add": "window.sum", "pool": "window.max", "unary": "window.unary",
-                          "mean": "window.mean"},
+                          "mean": "window.mean", "layout": "window.channel_layout"},
                   "bwd": {"epi": "window.epilogue", "bnb": "window.backward_coef", "sum": "window.gradient_sum",
                           "dx": "window.dx", "up": "window.upsample"}}
 
@@ -179,6 +181,7 @@ STAGE_READS = {
     "pool": ({"argument": 0},),
     "unary": ({"argument": 0, "link": 0},),
     "mean": ({"argument": 0, "link": 0},),
+    "layout": (),  # exact source and zero-target reads come from the retained initialization
     "epi": (), "bnb": tuple({"argument": a} for a in (1, 2, 5, 6)),
     "sum": (), "dx": (), "up": (),
 }
@@ -187,6 +190,13 @@ STAGE_READS = {
 VALUE_VIEWS = {
     "aten::cat.": {"kind": "concat", "input": 0, "dimension": 1},
     "aten::upsample_nearest2d.": {"kind": "nearest2x", "input": 0, "size": 1, "scales": [2, 3]},
+}
+
+# Mutation semantics describe logical values. They do not authorize placement
+# or removal of the original write events.
+VALUE_WRITES = {
+    "aten::zero_.": {"kind": "zero", "target": 0},
+    "aten::_copy_from.": {"kind": "copy", "source": 0, "target": 1},
 }
 
 # In-place ops whose written self a later reader takes as the stage's output.
@@ -289,7 +299,24 @@ def catalogue() -> dict:
         if "scales" in view:
             value_views[op]["scales"] = list(view["scales"])
 
-    return {"schema": 2, "value_views": value_views, "programs": program_data, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
+    value_writes = {}
+    if not isinstance(VALUE_WRITES, dict):
+        raise ValueError("value writes must be an operation table")
+    for op, rule in VALUE_WRITES.items():
+        if not isinstance(op, str) or not op or not isinstance(rule, dict):
+            raise ValueError("value write needs an op and rule")
+        if rule.get("kind") == "zero" and set(rule) == {"kind", "target"}:
+            arguments = [rule["target"]]
+        elif rule.get("kind") == "copy" and set(rule) == {"kind", "source", "target"}:
+            arguments = [rule["source"], rule["target"]]
+        else:
+            raise ValueError("unknown or malformed value write")
+        if (any(type(argument) is not int or not 0 <= argument <= 2**31 - 1 for argument in arguments) or
+                len(set(arguments)) != len(arguments)):
+            raise ValueError("value write needs distinct nonnegative integer arguments")
+        value_writes[op] = dict(rule)
+
+    return {"schema": 2, "value_views": value_views, "value_writes": value_writes, "programs": program_data, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
             "in_place_outputs": list(IN_PLACE_OUTPUTS), "profiles": {k: dict(v) for k, v in PROFILES.items()},
             "executors": {k: dict(v) for k, v in EXECUTORS.items()},
             "stage_handlers": {k: dict(v) for k, v in STAGE_HANDLERS.items()}, "stage_reads": stage_reads}

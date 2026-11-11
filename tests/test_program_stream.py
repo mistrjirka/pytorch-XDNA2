@@ -5,8 +5,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
 
-from xdna_train._designs.program_catalogue import catalogue
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train/_designs"))
+from program_catalogue import catalogue
 from cpp_program_catalogue import catalogue_setup
 
 

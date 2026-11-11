@@ -23,7 +23,7 @@ from stage_storage import FrameStorage,StorageType
 REPO=Path(__file__).resolve().parents[1]
 
 def engine(second_depth,mask,producers):
-    assert second_depth in (1,2) and mask in (3,7)
+    assert second_depth in (1,2) and mask in (3,7,1024)
     assert producers and producers<=frozenset(('conv','materialize'))
     core,memory,persistent=window_storage(sum_elements=4)
     def depths(stage):
@@ -33,6 +33,7 @@ def engine(second_depth,mask,producers):
     files=[Path(__file__),KERNEL_SOURCE,REPO/'xdna_train/_designs/unary_fragments.py',
         *[REPO/'xdna_train/_designs'/n for n in ('unary_math.h','unary_bits.h','unary_tile_geometry.h')],
         REPO/'xdna_train/_native/unary_export_packet.h',REPO/'tests/unary_exports_hw.cc']
+    if mask & 1024:files.append(REPO/'xdna_train/_designs/channel_placement.h')
     digest=hashlib.sha256(b''.join(p.read_bytes() for p in files)).hexdigest()[:16]
     variant=f'exports-m{mask}-b{second_depth}-'+('-'.join(sorted(producers)))+'-'+digest
     part_locks={}

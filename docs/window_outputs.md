@@ -223,6 +223,21 @@ turning this fixture's operation set into a permanent forward/backward or
 engine boundary. This proof does not establish new graph coverage or a
 performance result.
 
+## Channel placement records
+
+The `channel_layout` attachment selects bit 1024 and stream suffix `P`.
+`ChannelPlace` uses mode 12: the normal source range plus a destination channel
+in record word 3. It copies BF16 bits and zeroes every unmapped or invalid lane.
+`ChannelZero` uses mode 13 and emits a separate all-zero value. Neither mode
+reads a saved window. Ordinary mode-0 Copy encoding and behavior stay unchanged.
+
+The renderer uses the same 512-value output slot and declared producer geometry.
+Source and destination ranges must fit that 64- or 128-channel tile. A logical
+parent view does not prove allocation extent or permit a partial-storage
+sidecar replacement. Event-time write proofs and written-value references are
+described in `channel_writes.md`. These records are not yet called by a graph
+lowerer.
+
 ## Logical publication
 
 A physical export can finish before its graph node. `stage_node_results` keeps

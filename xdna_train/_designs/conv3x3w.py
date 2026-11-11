@@ -274,7 +274,7 @@ def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, e
                mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0, phase=0,
                merge=0, pool=0, split=0, kernel=0, maxp=0, fold=0, unfold=0, exports=0, tanh=0, sigmoid=0,
                clamp=0, tanh_backward=0, sigmoid_backward=0, clamp_backward=0, saved=0, combine=0, abs=0, sgn=0,
-               divide=0, channel_sum=0, log_sigmoid=0):
+               divide=0, channel_sum=0, log_sigmoid=0, channel_layout=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
             + ("_s" + srcs.replace(":", "x").replace(",", "-") if srcs else "")
             + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue == 1 else f"_p{prologue}" if prologue else "")
@@ -285,7 +285,7 @@ def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, e
             + (f"_h{fold}" if fold else "") + (f"_j{unfold}" if unfold else "")
             + (f"_z{exports}" + "t" * bool(tanh) + "s" * bool(sigmoid) + "c" * bool(clamp) + "T" * bool(tanh_backward)
                + "S" * bool(sigmoid_backward) + "C" * bool(clamp_backward) + "a" * bool(abs) + "g" * bool(sgn) + "R" * bool(channel_sum)
-               + "L" * bool(log_sigmoid)
+               + "L" * bool(log_sigmoid) + "P" * bool(channel_layout)
                if exports else "")
             + (f"_q{saved}" if saved else "") + (f"_l{combine}" if combine else "") + ("_D" if divide else ""))
 
@@ -515,6 +515,7 @@ def stream_schedule(*,
     sgn: int = 0,
     channel_sum: int = 0,
     log_sigmoid: int = 0,
+    channel_layout: int = 0,
     divide: int = 0,
 ):
     """The stream's stage parameters and shim transfers, without IRON objects.
@@ -653,9 +654,9 @@ def stream_schedule(*,
     # which the controller acquires after the packet.
     n_ex = 1 if exports else 0
     backward = tanh_backward or sigmoid_backward or clamp_backward
-    assert 0 <= exports <= 4 and all(v in (0, 1) for v in (tanh, sigmoid, clamp, abs, sgn, channel_sum, log_sigmoid, *(
+    assert 0 <= exports <= 4 and all(v in (0, 1) for v in (tanh, sigmoid, clamp, abs, sgn, channel_sum, log_sigmoid, channel_layout, *(
         tanh_backward, sigmoid_backward, clamp_backward))) and \
-        bool(exports) == bool(tanh or sigmoid or clamp or abs or sgn or channel_sum or log_sigmoid or backward), "exports name at least one unary operation"
+        bool(exports) == bool(tanh or sigmoid or clamp or abs or sgn or channel_sum or log_sigmoid or channel_layout or backward), "exports name at least one unary operation"
     assert saved >= 0 and bool(saved) == bool(backward), "a saved window exactly for backward exports"
     assert not saved or saved % 8 == 0, "saved rows hold whole 8-channel blocks"
     assert not exports or not (stats or coef or epilogue or phase or pool or merge or split or fold or unfold
@@ -687,7 +688,8 @@ def stream_schedule(*,
             "reduce": stats if add else 0,
             "combine": combine, "epilogue": epilogue, "tanh": tanh, "sigmoid": sigmoid, "clamp": clamp,
             "tanh_backward": tanh_backward, "sigmoid_backward": sigmoid_backward, "clamp_backward": clamp_backward,
-            "abs": abs, "sgn": sgn, "divide": divide, "channel_sum": channel_sum, "log_sigmoid": log_sigmoid})
+            "abs": abs, "sgn": sgn, "divide": divide, "channel_sum": channel_sum, "log_sigmoid": log_sigmoid,
+            "channel_layout": channel_layout})
         selection.require(stage_engine, attachments)
     drops = tuple(f for f in FRAGMENTS if f not in kept)
     assert not (phase and "phase" in drops), f"program {program} leaves out the phase fragment"

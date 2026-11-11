@@ -7,7 +7,8 @@ repo=Path(__file__).resolve().parents[1];sys.path.insert(0,str(repo/'tests'))
 from unary_exports_support import load_host,relocate
 root=Path(sys.argv[1]);host=load_host(root.parent/'host.so')
 cases=json.loads((root/'references/cases.json').read_text());data=np.load(root/'references/references.npz')
-expected_kinds={kind for kind in ('conv_narrow','conv_wide','copy','sum') if ('conv' if kind.startswith('conv') else 'materialize') in cases[0]['producers']}
+expected_kinds={kind for kind in ('conv_narrow','conv_wide','copy','copy_wide','sum')
+ if (kind!='copy_wide' or cases[0]['mask']==1024) and ('conv' if kind.startswith('conv') else 'materialize') in cases[0]['producers']}
 assert {c['kind'] for c in cases}==expected_kinds
 dev=pyxrt.device(0);image=pyxrt.xclbin(str(root/'program.xclbin'));dev.register_xclbin(image)
 context=pyxrt.hw_context(dev,image.get_uuid());kernel=pyxrt.kernel(context,'MLIR_AIE')
@@ -41,7 +42,7 @@ for case in cases:
   want_nan=((expected&0x7f80)==0x7f80)&((expected&127)!=0);got_nan=((got&0x7f80)==0x7f80)&((got&127)!=0)
   want_inf=(expected&0x7fff)==0x7f80;got_inf=(got&0x7fff)==0x7f80
   limit=np.ones(len(expected),np.int32);limit[:32*8192]=0
-  bad=(want_nan!=got_nan)|(~want_nan&((want_inf!=got_inf)|(distance>limit)))|((expected==0)&(got!=0))
+  bad=(got!=expected) if case['mask']==1024 else (want_nan!=got_nan)|(~want_nan&((want_inf!=got_inf)|(distance>limit)))|((expected==0)&(got!=0))
   finite=~(want_nan|got_nan|want_inf|got_inf);current=int(distance[finite].max()) if finite.any() else 0
   maximum=max(maximum,current);untouched=np.array_equal(result[~footprint],before[~footprint])
   if bad.any() or not untouched:

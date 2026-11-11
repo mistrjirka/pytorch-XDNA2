@@ -14,7 +14,7 @@ class OptimizerPreparationTest(unittest.TestCase):
             self.skipTest("C++ compiler unavailable")
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
-        start = native.index("const at::Tensor& optimizer_tensor_at(")
+        start = native.index("const at::Tensor& tensor_argument_at(")
         paths = native[start:native.index("\n// G is also a saved tensor value", start)]
         start = native.index("optimizer_execution::BoundInvocation prepare_optimizer(")
         prepare = native[start:native.index("\n// _fused_adam_ /", start)]

@@ -542,7 +542,8 @@ at::Tensor host_result(const DeferredOutMeta& meta, const float* v) {
 // marks it run.  The results must be the only references to them, so the
 // buffers (and their rows, sums) move into the outputs (adopt_result).
 void finish_node(DeferredNode& n, std::vector<at::Tensor> results) {
-  TORCH_INTERNAL_ASSERT(!n.done, "XDNA chain: a chain node ran during the chain's preparation");
+  TORCH_INTERNAL_ASSERT(!n.done && !n.prepared_results,
+                        "XDNA chain: a completed or staged node cannot be finished before its event");
   if (lazy_capture().on) capture_node(n);
   for (size_t j = 0; j < results.size() && j < n.outputs.size(); ++j) {
     if (!results[j].defined() || n.out_meta[j].alias_arg >= 0) continue;
@@ -671,7 +672,11 @@ std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, 
     // channels short of a 64-chunk): conv_prologue_input takes only rows
     // with whole chunks and every channel in one row.
     auto op = rows_operand(t);
-    if (op && op->rows->npu && op->rows->strips == 1 && op->rows->row_stride == Grid::bw(t.size(1)) &&
+    // Zero-filled raw exports may hold a narrow logical value in 128-wide
+    // canonical rows. The consumer still masks its logical channel count.
+    if (op && op->rows->npu && op->rows->strips == 1 &&
+        (op->rows->row_stride == Grid::bw(t.size(1)) ||
+         (!op->seg && op->rows->zero_channels && op->rows->row_stride == 128 && Grid::bw(t.size(1)) == 64)) &&
         (!op->seg || (op->seg->up == 1 && !(op->seg->act == XdnaAct::Leaky && op->seg->slope > 1.f)))) {
       pro = ConvPrologueInput{op->rows, op->seg, op->keep};
     }
@@ -1373,6 +1378,11 @@ struct Exec : ExecBase {
   // producer rows. Its value and saved buffer remain one logical node.
   std::vector<std::optional<SeparateUnary>> unary_passes = per_stage<std::optional<SeparateUnary>>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> unary_buffer = per_stage<std::shared_ptr<Conv3x3wPacked>>();
+  struct LayoutAttachment { size_t producer; };
+  using LayoutInput = std::variant<LayoutAttachment, program_stream::Required<window_stream::Materialize>>;
+  std::vector<std::optional<LayoutInput>> layout_inputs = per_stage<std::optional<LayoutInput>>();
+  std::vector<std::optional<WindowStream>> layout_streams = per_stage<std::optional<WindowStream>>();
+  std::vector<std::shared_ptr<Conv3x3wPacked>> layout_zero = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   // Their operations, as the conv's recipe requires them.
   std::vector<window_stream::Exports> export_recipes = per_stage<window_stream::Exports>();
   std::vector<std::optional<WindowStream>> export_streams = per_stage<std::optional<WindowStream>>();
@@ -1613,8 +1623,13 @@ struct Exec : ExecBase {
     for (const auto& stage : S) nodes.push_back(stage.node);
     for (size_t k = 0; k < n_st; ++k) {
       if (!row_values[k]) continue;
-      const auto view = primary_view(S[k].node, S[k].handler->same_view_argument);
       const auto value = row_declarations::globalize(*row_values[k], nodes);
+      if (S[k].channel_init) {
+        TORCH_CHECK(value, "written row value has no global producer");
+        values.declare_written(*provenance, S[k].node, {S[k].channel_init->value.view, *value});
+        continue;
+      }
+      const auto view = primary_view(S[k].node, S[k].handler->same_view_argument);
       if (view && value) values.declare({S[k].node, 0}, {*view, *value});
     }
   }
@@ -2060,7 +2075,10 @@ struct Exec : ExecBase {
     window_stream::MatrixOperands operands{part_chunks[k] + int64_t(bool(bias[k])),
         window_stream::SourceRows{std::move(sources)}, std::nullopt, 1, 0};
     if (bias[k]) operands.classes = std::array<int64_t, 5>{part_chunks[k], 1, 0, 0, 0};
-    const auto s = window_stream::describe(recipe.taps.matrix, std::move(operands));
+    auto matrix = recipe.taps.matrix;
+    matrix.exports = recipe.exports;
+    const auto s = window_stream::describe(matrix, std::move(operands));
+    if (!exports[k].empty()) export_streams[k] = s;
     for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
       sk[k].push_back(stream.size());
       add_stream(stream, s);
@@ -2130,11 +2148,16 @@ struct Exec : ExecBase {
         const auto* argument = source ? std::get_if<forward_row_values::Argument>(&*source) : nullptr;
         const auto* read = argument ? provenance->read(argument->node, argument->operand) : nullptr;
         const auto* value = read ? row_declarations::primary_rows(values, *provenance, *read) : nullptr;
+        const bool primary = value != nullptr;
+        if (!value && read) value = row_declarations::written_rows(values, *provenance, *read);
         const auto rows = value ? row_declarations::merge_source(*value, {g.wp, g.m_total, cin[k], g.read_rows, 0})
                                 : std::nullopt;
         if (!rows) { complete = false; break; }
         inputs[i] = {rows->row_stride, rows->blocks};
-        if (std::holds_alternative<forward_row_values::Identity>(value->value.transform))
+        // TODO(B4): requested written snapshots need their own bounded store
+        // key/capture path. Never alias them to output zero. Live validated
+        // rows remain available, but an intervening host read may repack.
+        if (primary && std::holds_alternative<forward_row_values::Identity>(value->value.transform))
           publications[i] = row_declarations::Output{*read->producer, 0};
       }
       if (complete) normal_windows[k] = NormalWindow{inputs, describe_normal_window(k, inputs), LayoutContract::Conditional, publications};
@@ -2443,6 +2466,13 @@ struct Exec : ExecBase {
 
   unary_parameters::Export unary_record(const UnaryExport& output) {
     const size_t u = output.stage;
+    if (S[u].channel_init) {
+      const auto& copy = S[u].channel_init->value.assignments.at(0);
+      TORCH_CHECK(output.output < 2, "channel initialization has only placed and zero outputs");
+      return {output.output == 0 ? unary_parameters::Operation{unary_parameters::ChannelPlace{uint32_t(copy.first)}}
+                                 : unary_parameters::Operation{unary_parameters::ChannelZero{}},
+              0, uint32_t(copy.channels)};
+    }
     const auto& n = node(u);
     const auto& name = n.op.schema().name();
     const auto float_bits = [](const c10::IValue& v) {
@@ -2488,7 +2518,7 @@ struct Exec : ExecBase {
     if (!unary_passes[k]) return;
     auto packet = acquire_packed(kObj);
     std::vector<unary_parameters::Export> outputs;
-    for (size_t output = 0; output < unary_parameters::output_count(S[k].unary_outputs); ++output)
+    for (size_t output = 0; output < size_t(unary_exports(k).count); ++output)
       outputs.push_back(unary_record({k, output}));
     window_exports::write_packet(static_cast<uint32_t*>(packet->ptr), unary_passes[k]->stream.recipe,
                                  {g.wp, g.H, g.m_total}, uint32_t(cout_r[size_t(S[k].src)]), outputs);
@@ -2501,7 +2531,7 @@ struct Exec : ExecBase {
     auto& target = targets[sk[k].at(0)];
     target[0] = {g.block(out[producer], cout[producer], 0)};
     target[1] = {{bbuf[k].at(0)->bo, 0}};
-    for (size_t output = 0; output < unary_parameters::output_count(S[k].unary_outputs); ++output)
+    for (size_t output = 0; output < size_t(unary_exports(k).count); ++output)
       target[2].push_back(g.block(unary_output({k, output}), cout[k], 0, true));
   }
   void declare_unary_program_stages(size_t k) {
@@ -2976,6 +3006,7 @@ struct Exec : ExecBase {
     if (!allocation.additional.empty()) unary_buffer[k] = std::move(allocation.additional.at(0));
   }
   const std::shared_ptr<Conv3x3wPacked>& unary_output(const UnaryExport& output) const {
+    if (S[output.stage].channel_init && output.output == 1) return layout_zero.at(output.stage);
     return output.output == 0 ? out.at(output.stage) : unary_buffer.at(output.stage);
   }
   void allocate_pool(size_t k) {
@@ -3051,6 +3082,7 @@ struct Exec : ExecBase {
   window_stream::Exports unary_exports(size_t k) const {
     const auto& op = node(k).op.schema().name();
     window_stream::Exports recipe;
+    if (S[k].channel_init) { recipe.count = 2; recipe.channel_layout = true; return recipe; }
     recipe.count = int64_t(unary_parameters::output_count(S[k].unary_outputs));
     recipe.tanh = op == "aten::tanh";
     recipe.sigmoid = op == "aten::sigmoid";
@@ -3074,13 +3106,14 @@ struct Exec : ExecBase {
     if (!groups.empty()) ++export_recipes[producer].count;  // raw producer rows
   }
   void resolve_unary_passes() {
+    resolve_layout_inputs();
     const auto compiler = program_compiler_service();
     const auto& catalogue = program_stream::catalogue();
     for (size_t producer = 0; producer < n_st; ++producer) {
       if (exports[producer].empty()) continue;
       std::vector<unary_fusion::Group> groups;
       for (const auto& output : exports[producer])
-        if (output.output == 0) groups.push_back({output.stage, unary_parameters::output_count(S[output.stage].unary_outputs)});
+        if (output.output == 0) groups.push_back({output.stage, size_t(unary_exports(output.stage).count)});
       unary_fusion::Partition partition;
       try {
         partition = unary_fusion::partition(groups, [&](const auto& fused) -> std::optional<unary_fusion::Rejection> {
@@ -3126,6 +3159,145 @@ struct Exec : ExecBase {
       }
     }
   }
+  void declare_layout_geometry(size_t k) {
+    if (!x0) { x0 = stage_shape(k); k0 = k; }
+  }
+  void declare_layout_channels(size_t k) {
+    TORCH_CHECK(S[k].channel_init, "channel initialization has no retained semantics");
+    cout_r[k] = S[k].channel_init->value.view.sizes[1];
+  }
+  void resolve_layout_inputs() {
+    for (size_t k = 0; k < n_st; ++k) {
+      if (!S[k].channel_init) continue;
+      const int parent = S[k].src;
+      std::optional<int64_t> columns;
+      if (parent >= 0 && size_t(parent) < k)
+        if (const auto describe = S[size_t(parent)].handler->describe_normal_recipe)
+          columns = std::visit([](const auto& recipe) -> std::optional<int64_t> {
+            using Recipe = std::decay_t<decltype(recipe)>;
+            if constexpr (std::is_same_v<Recipe, window_stream::Convolution>) return recipe.taps.matrix.narrow ? 64 : 128;
+            // A sum exposes one plane, and its prologue export geometry is
+            // defined only up to wp=66 (window_exports::tile_shape).
+            else return recipe.channels == 64 && recipe.wp <= 66 ? std::optional<int64_t>{64} : std::nullopt;
+          }, (this->*describe)(size_t(parent)));
+      // Only a finished raw producer tile is attachable. A backward unary's
+      // derivative exists in export parts, not in its engine's raw gradient
+      // tile. Materialize those finished rows instead of reusing raw gradients.
+      const bool attach = parent >= 0 && size_t(parent) < k && S[size_t(parent)].handler->describe_normal_recipe &&
+          !stats[size_t(parent)] &&
+          (!S[size_t(parent)].parts || (S[size_t(parent)].parts->inputs.size() == 1 && S[size_t(parent)].parts->inputs[0].up == 1)) &&
+          !s2[size_t(parent)] && !tc[size_t(parent)] &&
+          !k4[size_t(parent)] && Grid::blocks(cout[size_t(parent)]) == 1 &&
+          cin_r[k] == cout_r[size_t(parent)] && columns && cout_r[k] <= *columns &&
+          (!S[size_t(parent)].handler->coefficient_activation);
+      if (attach) {
+        const size_t producer = size_t(parent);
+        layout_inputs[k] = LayoutAttachment{producer};
+        cout[k] = *columns;
+        for (size_t output = 0; output < 2; ++output) exports[producer].push_back({k, output});
+        if (!export_recipes[producer].count) export_recipes[producer].count = 1;
+        export_recipes[producer].include_outputs(unary_exports(k));
+      } else {
+        cout[k] = 128;
+        auto recipe = window_stream::Materialize{g.conv_groups(128), g.wp, Grid::pad(cin_r[k]) / 64, unary_exports(k)};
+        layout_inputs[k] = window_stream::require_program(std::move(recipe), program_stream::catalogue());
+      }
+    }
+  }
+  void declare_layout_output(size_t k) {
+    TORCH_CHECK(layout_inputs[k], "channel initialization has no input interface declaration");
+    declare_rows(k, g.output_plan(g.conv_groups(cout[k]) * R::kGroupOutRows, cout[k]));
+  }
+  void allocate_layout(size_t k) {
+    const auto& plan = output_plans[k].value();
+    auto buffers = g.allocate_outputs(output_storage::Plan(plan, {plan}));
+    out[k] = std::move(buffers.first);
+    layout_zero[k] = std::move(buffers.additional.at(0));
+  }
+  bool prepare_layout_inputs(size_t k) {
+    TORCH_CHECK(layout_inputs[k], "channel initialization has no input interface");
+    const auto& init = S[k].channel_init.value();
+    auto& zero_node = *order.at(init.value.zero);
+    torch::jit::Stack zero_args, copy_args;
+    if (zero_node.done || node(k).done || !node_arguments(zero_node, zero_args) || !node_arguments(node(k), copy_args))
+      return skip_stage(k, "channel initialization target is no longer live");
+    const auto& zero = adam_engine::tensor_argument_at(init.zero.target, zero_args, 0);
+    const auto& target = adam_engine::tensor_argument_at(init.copy.target, copy_args, 0);
+    const auto& source_tensor = adam_engine::tensor_argument_at(init.copy.source, copy_args, 0);
+    auto* allocation = is_xdna(zero) ? xdna_allocation_of(zero.storage().unsafeGetStorageImpl()) : nullptr;
+    if (!allocation || zero.is_neg() || zero.is_conj() || target.is_neg() || target.is_conj() ||
+        source_tensor.is_neg() || source_tensor.is_conj() || !is_xdna(target) ||
+        target.storage().unsafeGetStorageImpl() != zero.storage().unsafeGetStorageImpl() ||
+        !tensor_view_matches(zero, init.value.view) || !tensor_view_matches(target, init.value.assignments[0].target) ||
+        !tensor_view_matches(source_tensor, init.value.assignments[0].source.view) ||
+        !prepared_results::whole_alias(init.value.view, prepared_output_view(zero), zero.storage().nbytes(), allocation->bytes))
+      return skip_stage(k, "channel initialization lacks an exact whole-storage target");
+    if (std::holds_alternative<LayoutAttachment>(*layout_inputs[k])) return true;
+    if (!prepare_inputs(k)) return false;
+    const auto& input = src[k][0];
+    // TODO: declared affine/composite materialization must preserve copy bits.
+    // Do not insert an identity float prologue: it can change NaN payloads.
+    if (input.at.size() != 1 || input.coef || input.seg || (input.rs != 64 && input.rs != 128))
+      return skip_stage(k, "channel initialization needs one raw row source");
+    return true;
+  }
+  void lower_layout(size_t k) {
+    const auto& input = layout_inputs[k].value();
+    if (const auto* materialize = std::get_if<program_stream::Required<window_stream::Materialize>>(&input)) {
+      layout_streams[k] = window_stream::describe(materialize->recipe, {src[k][0].rs, 1});
+      sk[k].push_back(stream.size());
+      add_stream(stream, *layout_streams[k]);
+    } else {
+      streams_unary(k);  // a verified resource/queue defusion, or an attached export
+    }
+  }
+  void host_layout(size_t k) {
+    if (!std::holds_alternative<program_stream::Required<window_stream::Materialize>>(layout_inputs[k].value())) {
+      host_unary(k);
+      return;
+    }
+    auto packet = acquire_packed(kObj);
+    window_exports::write_packet(static_cast<uint32_t*>(packet->ptr), layout_streams[k].value(),
+        {g.wp, g.H, g.m_total}, uint32_t(cin_r[k]), {unary_record({k, 0}), unary_record({k, 1})});
+    sync(packet);
+    bbuf[k].push_back(std::move(packet));
+  }
+  void bind_layout(size_t k) {
+    if (!std::holds_alternative<program_stream::Required<window_stream::Materialize>>(layout_inputs[k].value())) {
+      bind_unary(k);
+      return;
+    }
+    auto& target = targets[sk[k].at(0)];
+    target[0] = src[k][0].at;
+    target[1] = {{bbuf[k].at(0)->bo, 0}};
+    target[2] = {g.block(out[k], cout[k], 0, true), g.block(layout_zero[k], cout[k], 0, true)};
+  }
+  void declare_layout_program_stages(size_t k) {
+    if (const auto* materialize = std::get_if<program_stream::Required<window_stream::Materialize>>(&layout_inputs[k].value()))
+      program_stages.emplace_back(materialize->needs);
+    else declare_unary_program_stages(k);
+  }
+  void results_layout(size_t k) {
+    const auto& init = S[k].channel_init.value();
+    auto& zero_node = *order.at(init.value.zero);
+    auto zero = g.rows_tensor(layout_zero[k], cout_r[k], cout[k], true);
+    auto placed = g.rows_tensor(out[k], cout_r[k], cout[k], true);
+    virtual_value_of(zero)->rows->zero_channels = true;
+    virtual_value_of(placed)->rows->zero_channels = true;
+    auto version = declare_zero_write_version(zero_node, init.value.zero, init.zero, init.value.view);
+    try {
+      std::vector<at::Tensor> zeros;
+      zeros.push_back(std::move(zero));
+      stage_node_results(zero_node, std::move(zeros));
+      stage_zero_based_copy(node(k), S[k].node, std::move(placed), init.value, std::move(version));
+    } catch (...) {
+      zero_node.prepared_results.reset();
+      discard_zero_write_version(zero_node);
+      node(k).prepared_results.reset();
+      throw;
+    }
+  }
+
   bool prepare_unary_inputs(size_t k) {
     const size_t c = size_t(S[k].src);
     // Statistics and cat parts have no export tile (window_exports::tile_shape).
@@ -3833,6 +4005,12 @@ const std::map<std::string, Handler>& handlers() {
                     &Exec::declare_sum_program_stages}},
     // Attached exports declare no kernel. A verified resource or queue split
     // instead declares a materialize pass through the same handler protocol.
+    {"window.channel_layout", {"layout", &Exec::declare_layout_geometry, &Exec::stage_shape, &Exec::declare_layout_channels,
+                      &Exec::lower_layout, &Exec::host_layout, &Exec::results_layout,
+                      &Exec::declare_layout_output, &Exec::allocate_layout,
+                      &Exec::prepare_layout_inputs, &Exec::bind_layout, 1, std::nullopt,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      &Exec::declare_layout_program_stages}},
     {"window.unary", {"unary", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_unary_channels,
                       &Exec::streams_unary, &Exec::host_unary, &Exec::results_unary,
                       &Exec::declare_unary_output, &Exec::allocate_unary,
@@ -5840,6 +6018,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.copy_input = st.copy_input;
     cs.combine = st.combine;
     cs.total = st.total;
+    cs.channel_init = st.channel_init;
     cs.unary_outputs = st.unary_outputs;
     cs.subtract = st.subtract;
     cs.scalar = st.scalar;

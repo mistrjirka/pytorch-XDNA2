@@ -21,10 +21,10 @@ namespace program_stream {
 // reduce: a sum's statistics (its own fragment, so images without a mean keep
 // their code). The stream option stays stats; stats selects only a conv's.
 // divide: a sum's prologue divides by constants (an exact fp32 reciprocal).
-inline constexpr std::array<const char*, 26> kWindowFields = {
+inline constexpr std::array<const char*, 27> kWindowFields = {
     "merge", "split", "fold", "unfold", "coef", "phase", "pool", "add", "mat", "maxp", "prologue", "stats", "epilogue",
     "tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward", "combine", "reduce", "abs", "sgn",
-    "divide", "channel_sum", "log_sigmoid"};
+    "divide", "channel_sum", "log_sigmoid", "channel_layout"};
 using WindowSelectors = std::array<int64_t, kWindowFields.size()>;
 using WindowFeatures = std::bitset<kWindowFields.size()>;
 inline WindowFeatures window_features(const WindowSelectors& selectors) {

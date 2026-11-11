@@ -28,6 +28,12 @@ extern "C" int unary_export_encode(uint32_t* object, size_t words, const uint32_
           else if (r[5] == 3) operation = Clamp{Between{r[3], r[4]}};
           else throw std::invalid_argument("invalid clamp bound presence");
           break;
+        case 12:
+          if (r[4] || r[5]) throw std::invalid_argument("invalid channel placement fields");
+          operation = ChannelPlace{r[3]}; break;
+        case 13:
+          if (r[3] || r[4] || r[5]) throw std::invalid_argument("invalid channel zero fields");
+          operation = ChannelZero{}; break;
         default: throw std::invalid_argument("unknown fixture export operation");
       }
       exports.push_back({std::move(operation), r[1], r[2]});

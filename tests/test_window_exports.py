@@ -49,6 +49,28 @@ int main() {
   assert(rejects([&] { tile_shape(wide_sum); }));
   window_stream::Descriptor plain = conv; plain.exports = 0;
   assert(rejects([&] { tile_shape(plain); }));
+  window_stream::Exports placed; placed.count = 2; placed.channel_layout = true;
+  for (int64_t stride : {64,128}) {
+    window_stream::Materialize materialize{2,18,1,placed};
+    auto stream = window_stream::describe(materialize,{stride,1});
+    assert(stream.mat && !stream.narrow && stream.chunks == 1 && stream.in_cin == stride);
+    assert(stream.channel_layout && stream.exports == 2 && !stream.saved);
+    assert(program_stream::window_features(stream.selectors()) == window_stream::features(materialize));
+    write_packet(o.data(),stream,grid,3,{{unary_parameters::ChannelPlace{3},0,3},{unary_parameters::ChannelZero{},0,3}});
+    assert(o[768+9] == 128 && o[1024+768+4] == 0);
+    assert(unary_export_packet::read(o.data(),0).mode == unary_export_packet::Mode::ChannelPlace);
+    assert(unary_export_packet::read(o.data(),1).mode == unary_export_packet::Mode::ChannelZero);
+  }
+  const auto invalid_materialize = [](auto f) {
+    bool caught = false; try { f(); } catch (const std::runtime_error&) { caught = true; } assert(caught);
+  };
+  invalid_materialize([&] { window_stream::Materialize bad{0,18,1,placed}; });
+  invalid_materialize([&] { window_stream::Materialize bad{2,18,0,placed}; });
+  invalid_materialize([&] { window_stream::Materialize bad{2,18,3,placed}; });
+  invalid_materialize([&] { window_stream::Materialize bad{2,18,1,{}}; });
+  invalid_materialize([&] { auto bad = placed; bad.count = 5; window_stream::Materialize value{2,18,1,bad}; });
+  invalid_materialize([&] { window_stream::Materialize value{2,18,2,placed}; window_stream::describe(value,{64,1}); });
+  invalid_materialize([&] { window_stream::Materialize value{2,18,1,placed}; window_stream::describe(value,{128,2}); });
   return 0;
 }
 '''

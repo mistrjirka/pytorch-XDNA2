@@ -41,7 +41,7 @@ struct Descriptor {
   int64_t exports = 0;
   bool tanh = false, sigmoid = false, clamp = false;
   bool tanh_backward = false, sigmoid_backward = false, clamp_backward = false;
-  bool abs = false, sgn = false, channel_sum = false, log_sigmoid = false;
+  bool abs = false, sgn = false, channel_sum = false, log_sigmoid = false, channel_layout = false;
   int64_t saved = 0;
   // _lW: a sum's per-source operations, byte j for source j (conv3x3w
   // combine): bits 0-1 the operation (0 add, 1 multiply, 2 subtract), bits 2-5 a channel
@@ -52,7 +52,7 @@ struct Descriptor {
 
   program_stream::WindowSelectors selectors() const {
     return {merge, split, fold, unfold, coef, phase, pool, add, mat, max, prologue, stats, epilogue, tanh, sigmoid, clamp,
-            tanh_backward, sigmoid_backward, clamp_backward, combine, reduce, abs, sgn, divide, channel_sum, log_sigmoid};
+            tanh_backward, sigmoid_backward, clamp_backward, combine, reduce, abs, sgn, divide, channel_sum, log_sigmoid, channel_layout};
   }
   void apply_selectors(const program_stream::WindowSelectors& selectors) {
     merge = selectors[program_stream::selector_index("merge")];
@@ -81,6 +81,7 @@ struct Descriptor {
     divide = selectors[program_stream::selector_index("divide")];
     channel_sum = selectors[program_stream::selector_index("channel_sum")];
     log_sigmoid = selectors[program_stream::selector_index("log_sigmoid")];
+    channel_layout = selectors[program_stream::selector_index("channel_layout")];
   }
 
   std::string key() const {
@@ -108,7 +109,7 @@ struct Descriptor {
     if (unfold) k += "_j" + n(unfold);
     if (exports)
       k += "_z" + n(exports) + (tanh ? "t" : "") + (sigmoid ? "s" : "") + (clamp ? "c" : "") + (tanh_backward ? "T" : "") +
-           (sigmoid_backward ? "S" : "") + (clamp_backward ? "C" : "") + (abs ? "a" : "") + (sgn ? "g" : "") + (channel_sum ? "R" : "") + (log_sigmoid ? "L" : "");
+           (sigmoid_backward ? "S" : "") + (clamp_backward ? "C" : "") + (abs ? "a" : "") + (sgn ? "g" : "") + (channel_sum ? "R" : "") + (log_sigmoid ? "L" : "") + (channel_layout ? "P" : "");
     if (saved) k += "_q" + n(saved);
     if (combine) k += "_l" + n(combine);
     if (divide) k += "_D";
@@ -148,6 +149,7 @@ struct Descriptor {
     if (sgn) a += " --sgn 1";
     if (channel_sum) a += " --channel-sum 1";
     if (log_sigmoid) a += " --log-sigmoid 1";
+    if (channel_layout) a += " --channel-layout 1";
     if (saved) a += " --saved " + n(saved);
     if (combine) a += " --combine " + n(combine);
     if (divide) a += " --divide 1";
@@ -183,14 +185,15 @@ struct Exports {
   int64_t count = 0;
   bool tanh = false, sigmoid = false, clamp = false;
   bool tanh_backward = false, sigmoid_backward = false, clamp_backward = false;
-  bool abs = false, sgn = false, channel_sum = false, log_sigmoid = false;
+  bool abs = false, sgn = false, channel_sum = false, log_sigmoid = false, channel_layout = false;
   bool backward() const { return tanh_backward || sigmoid_backward || clamp_backward; }
-  bool any() const { return tanh || sigmoid || clamp || abs || sgn || channel_sum || log_sigmoid || backward(); }
+  bool any() const { return tanh || sigmoid || clamp || abs || sgn || channel_sum || log_sigmoid || channel_layout || backward(); }
   void include_outputs(const Exports& other) {
     count += other.count;
     tanh |= other.tanh; sigmoid |= other.sigmoid; clamp |= other.clamp;
     tanh_backward |= other.tanh_backward; sigmoid_backward |= other.sigmoid_backward; clamp_backward |= other.clamp_backward;
     abs |= other.abs; sgn |= other.sgn; channel_sum |= other.channel_sum; log_sigmoid |= other.log_sigmoid;
+    channel_layout |= other.channel_layout;
   }
   void select(program_stream::WindowSelectors& fields) const {
     fields[program_stream::selector_index("tanh")] = tanh;
@@ -203,6 +206,7 @@ struct Exports {
     fields[program_stream::selector_index("sgn")] = sgn;
     fields[program_stream::selector_index("channel_sum")] = channel_sum;
     fields[program_stream::selector_index("log_sigmoid")] = log_sigmoid;
+    fields[program_stream::selector_index("channel_layout")] = channel_layout;
   }
   // Copies the exports onto a stream; saved: the row stride of its saved
   // window (0: none), which exactly the backward operations need.
@@ -220,9 +224,41 @@ struct Exports {
     stream.sgn = sgn;
     stream.channel_sum = channel_sum;
     stream.log_sigmoid = log_sigmoid;
+    stream.channel_layout = channel_layout;
     stream.saved = saved;
   }
 };
+// A materialize tile has two 64-channel bands. One input chunk fills only
+// its first band. Export ranges must not read the uninitialized second band.
+struct Materialize {
+  int64_t groups, wp, chunks;
+  Exports exports;
+  Materialize(int64_t groups, int64_t wp, int64_t chunks, Exports outputs)
+      : groups(groups), wp(wp), chunks(chunks), exports(outputs) {
+    if (groups <= 0 || wp <= 0 || chunks < 1 || chunks > 2 || outputs.count < 1 || outputs.count > 4 ||
+        !outputs.any() || outputs.backward())
+      throw std::runtime_error("materialize exports need a grid, one/two source chunks and forward outputs");
+  }
+};
+inline program_stream::WindowSelectors selectors(const Materialize& recipe) {
+  program_stream::WindowSelectors fields{};
+  fields[program_stream::selector_index("mat")] = 1;
+  recipe.exports.select(fields);
+  return fields;
+}
+inline program_stream::WindowFeatures features(const Materialize& recipe) {
+  return program_stream::window_features(selectors(recipe));
+}
+inline Descriptor describe(const Materialize& recipe, forward_row_values::InputLayout input) {
+  if (input.blocks != 1 || (input.row_stride != 64 && input.row_stride != 128) || recipe.chunks > input.row_stride / 64)
+    throw std::runtime_error("materialize input rows do not cover its source chunks");
+  Descriptor stream;
+  stream.groups = recipe.groups; stream.wp = recipe.wp; stream.chunks = recipe.chunks;
+  stream.in_cin = input.row_stride;
+  stream.apply_selectors(selectors(recipe));
+  recipe.exports.apply(stream, 0);
+  return stream;
+}
 struct MatrixRows {
   int64_t groups, wp;
   bool narrow;

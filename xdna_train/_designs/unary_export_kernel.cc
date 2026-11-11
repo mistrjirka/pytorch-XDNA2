@@ -7,11 +7,14 @@
 #if UNARY_EXPORT_MASK & 512
 #include "log_sigmoid.h"
 #endif
+#if UNARY_EXPORT_MASK & 1024
+#include "channel_placement.h"
+#endif
 
 // Bits 0..2: tanh, sigmoid, clamp. Bits 3..5: their backwards, which read a
 // saved window (the forward output for tanh / sigmoid, the input for clamp).
 // Bits 6, 7: abs (the sign bit cleared, torch keeps a NaN's payload) and sgn.
-static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 1023);
+static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 2047);
 
 // Invalid lanes went in as zero but leave the math as f(0). A vector select is
 // smaller than a lane loop (the head image is code bound). It is a leaf of its
@@ -42,6 +45,21 @@ extern "C" void unary_export_part(const bfloat16* tile, const bfloat16* saved, c
   const auto* source = reinterpret_cast<const uint16_t*>(tile);
   const auto* stored = reinterpret_cast<const uint16_t*>(saved);
   auto* target = reinterpret_cast<uint16_t*>(part);
+#if UNARY_EXPORT_MASK & 1024
+  if (spec.mode == packet::Mode::ChannelPlace) {
+    channel_placement::copy_part(source, target, {spec.first, spec.lower, spec.channels}, shape.columns,
+                                 unsigned(ordinal), valid);
+    aie::set_rounding(rounding);
+    return;
+  }
+  if (spec.mode == packet::Mode::ChannelZero) {
+    #pragma clang loop unroll(disable)
+    for (unsigned index = 0; index < 512; index += 16)
+      aie::store_v(target + index, aie::zeros<uint16_t, 16>());
+    aie::set_rounding(rounding);
+    return;
+  }
+#endif
   const bool backward = spec.mode == packet::Mode::TanhBackward || spec.mode == packet::Mode::SigmoidBackward ||
                         spec.mode == packet::Mode::ClampBackward;
   alignas(64) uint16_t kept[16];

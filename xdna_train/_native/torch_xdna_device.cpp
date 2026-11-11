@@ -76,6 +76,8 @@
 #include "gradient_sources.h"
 #include "backward_stage.h"
 #include "step_graph.h"
+#include "channel_writes.h"
+#include "prepared_results.h"
 #include "stage_reads.h"
 #include "value_views.h"
 #include "row_declarations.h"
@@ -4186,16 +4188,16 @@ Param* dw_target(const at::Tensor& weight, const Conv3x3wDwPlan& plan, XdnaConv3
 
 // One step of parameter i on the NPU (torch's fused Adam semantics, adam.py).
 
-const at::Tensor& optimizer_tensor_at(const step_graph::Argument& argument,
+const at::Tensor& tensor_argument_at(const step_graph::Argument& argument,
                                      const torch::jit::Stack& stack, size_t base) {
   TORCH_CHECK(base <= stack.size() && argument.index < stack.size() - base,
-              "optimizer argument is outside its stack");
+              "tensor argument is outside its stack");
   const c10::IValue* value = &stack[base + argument.index];
   for (size_t element : argument.elements) {
-    TORCH_CHECK(value->isList() && element < value->toListRef().size(), "optimizer argument has an invalid list path");
+    TORCH_CHECK(value->isList() && element < value->toListRef().size(), "tensor argument has an invalid list path");
     value = &value->toListRef()[element];
   }
-  TORCH_CHECK(value->isTensor(), "optimizer argument does not name a tensor");
+  TORCH_CHECK(value->isTensor(), "tensor argument does not name a tensor");
   return value->toTensor();
 }
 
@@ -4203,7 +4205,7 @@ void preserve_optimizer_writes(const std::vector<step_graph::Argument>& writes,
                                const torch::jit::Stack& stack, size_t base) {
   TORCH_CHECK(base <= stack.size(), "optimizer write barrier has an invalid stack base");
   for (const auto& write : writes) {
-    const auto& tensor = optimizer_tensor_at(write, stack, base);
+    const auto& tensor = tensor_argument_at(write, stack, base);
     if (tensor.defined() && tensor.device().type() == kXdnaType)
       materialize_dependents(allocation_from_tensor(tensor));
   }
@@ -4476,7 +4478,7 @@ optimizer_execution::BoundInvocation prepare_optimizer(const c10::OperatorHandle
   for (size_t i = 0; i < gs.size(); ++i) {
     const auto& read = invocation.gradients[i];
     TORCH_CHECK(read.parameter == i, "optimizer gradient plan has duplicate or unordered parameters");
-    TORCH_CHECK(optimizer_tensor_at(read.argument, *stack, base).is_same(gs[i]),
+    TORCH_CHECK(tensor_argument_at(read.argument, *stack, base).is_same(gs[i]),
                 "optimizer gradient plan does not match its argument");
   }
   for (size_t i = 0; i < invocation.parameters.size(); ++i) {
@@ -4484,12 +4486,12 @@ optimizer_execution::BoundInvocation prepare_optimizer(const c10::OperatorHandle
     const size_t index = request.index;
     TORCH_CHECK(index < ps.size() && (!i || invocation.parameters[i - 1].index < index),
                 "optimizer parameter plan does not match its argument list");
-    TORCH_CHECK(optimizer_tensor_at(request.inputs.parameter.argument, *stack, base).is_same(ps[index]) &&
-                optimizer_tensor_at(request.inputs.first_moment.argument, *stack, base).is_same(ms[index]) &&
-                optimizer_tensor_at(request.inputs.second_moment.argument, *stack, base).is_same(vs[index]),
+    TORCH_CHECK(tensor_argument_at(request.inputs.parameter.argument, *stack, base).is_same(ps[index]) &&
+                tensor_argument_at(request.inputs.first_moment.argument, *stack, base).is_same(ms[index]) &&
+                tensor_argument_at(request.inputs.second_moment.argument, *stack, base).is_same(vs[index]),
                 "optimizer state context does not match its parameter/moment arguments");
   }
-  for (const auto& write : invocation.writes) (void)optimizer_tensor_at(write, *stack, base);
+  for (const auto& write : invocation.writes) (void)tensor_argument_at(write, *stack, base);
   std::vector<deferred_jobs::Inputs> inputs;
   for (const auto& gradient : gs) {
     auto input = pending_dw_inputs(gradient);
@@ -4547,9 +4549,9 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   for (size_t i = 0; i < ps.size(); ++i) {
     const auto* request = optimizer_execution::parameter_request(selected, i);
     if (request && program_of(request) && eligible(ps[i], gs[i], ms[i], vs[i])) {
-      const auto& parameter = optimizer_tensor_at(request->inputs.parameter.argument, *stack, base);
-      const auto& first = optimizer_tensor_at(request->inputs.first_moment.argument, *stack, base);
-      const auto& second = optimizer_tensor_at(request->inputs.second_moment.argument, *stack, base);
+      const auto& parameter = tensor_argument_at(request->inputs.parameter.argument, *stack, base);
+      const auto& first = tensor_argument_at(request->inputs.first_moment.argument, *stack, base);
+      const auto& second = tensor_argument_at(request->inputs.second_moment.argument, *stack, base);
       const auto* local = invocation.packing ? invocation.packing->find(request->inputs.parameter) : nullptr;
       const auto boundary = boundary_layout(parameter, request->inputs.parameter.view);
       const auto* demand = boundary ? &*boundary : local;
@@ -8163,6 +8165,35 @@ struct DeferredOutMeta {
 };
 
 
+struct ZeroWriteVersion {
+  struct Completed {
+    c10::weak_intrusive_ptr<c10::StorageImpl> storage;
+    allocation_version::Stamp allocation;
+  };
+  size_t node;
+  uint64_t sequence;
+  step_graph::Argument argument;
+  step_graph::Tensor view;
+  std::optional<Completed> completed;
+};
+
+struct PreparedNodeResults {
+  struct Whole {};
+  struct ZeroBased {
+    std::shared_ptr<const ZeroWriteVersion> zero;
+    step_graph::Tensor part;
+  };
+  using Scope = std::variant<Whole, ZeroBased>;
+  struct Rows {
+    std::shared_ptr<XdnaVirtualValue> value;
+    step_graph::Tensor view;
+    Scope scope = Whole{};
+  };
+  // Alias payloads own only completed row buffers, never the destination tensor
+  // whose pending-writer list owns this node.
+  std::vector<std::variant<at::Tensor, Rows>> values;
+};
+
 struct DeferredNode {
   explicit DeferredNode(c10::OperatorHandle h) : op(std::move(h)) {}
   ~DeferredNode() {
@@ -8170,6 +8201,8 @@ struct DeferredNode {
   }
   c10::OperatorHandle op;
   std::vector<c10::IValue> inputs;                    // dropped once the node ran
+  std::optional<PreparedNodeResults> prepared_results;
+  std::shared_ptr<ZeroWriteVersion> zero_write_version;
   // Empty selections are authoritative. No recipe means no registered optimizer entry.
   std::optional<optimizer_execution::Invocation> optimizer;
   std::optional<dw_execution::Recipe> dw_recipe;
@@ -8531,22 +8564,26 @@ void capture_node(const DeferredNode& n) {
   c.json += (c.nodes++ ? ",\n" : "") + o;
 }
 
+#include "prepared_node_outputs.inc"
+
 void execute_node(DeferredNode& n) {
-  if (!n.done && lazy_capture().on) capture_node(n);
   if (!n.done && lazy_debug()) std::fprintf(stderr, "lazy run #%lu %s\n", (unsigned long)n.seq, n.op.schema().name().c_str());
   if (n.done) {
     if (n.error) std::rethrow_exception(n.error);
     return;
   }
   torch::jit::Stack stack;
-  if (!node_arguments(n, stack)) {
-    n.done = true;  // writes only into storages that died: dropped
-    n.inputs.clear();
-    n.after.clear();
-    g_lg_dropped.fetch_add(1, std::memory_order_relaxed);
-    return;
-  }
   try {
+    if (lazy_capture().on) capture_node(n);
+    if (!node_arguments(n, stack)) {
+      n.done = true;  // writes only into storages that died: dropped
+      n.prepared_results.reset();
+      discard_zero_write_version(n);
+      n.inputs.clear();
+      n.after.clear();
+      g_lg_dropped.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     LazyInside inside;
     struct Running {
       const DeferredNode* prev = g_lazy_running;
@@ -8560,7 +8597,9 @@ void execute_node(DeferredNode& n) {
       ~RestoreSettings() { g_current_device = device; }
     } restore;
     g_current_device = n.device;
+    const auto zero_target = prepare_zero_write_version(n, stack);
     if (n.optimizer) execute_planned_optimizer(n.op, &stack, *n.optimizer);
+    else if (n.prepared_results) publish_prepared_node_results(n, stack);
     else n.op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), &stack);
     TORCH_INTERNAL_ASSERT(stack.size() == n.out_meta.size(), "XDNA lazy graph: return count");
     for (size_t j = 0; j < stack.size(); ++j) {
@@ -8571,8 +8610,11 @@ void execute_node(DeferredNode& n) {
       stack[j] = c10::IValue();
       adopt_result(so, n.out_meta[j], std::move(r), n.op);
     }
+    complete_zero_write_version(n, zero_target);
   } catch (const std::exception& e) {
     n.done = true;
+    n.prepared_results.reset();
+    discard_zero_write_version(n);
     n.inputs.clear();
     n.after.clear();
     try {
@@ -8610,6 +8652,7 @@ struct ChainStage {
   bool copy_input = false;  // Conv reading parts: also copies its input into zero-padded rows (Stage::copy_input)
   int64_t combine = 0;      // Add: its sources' operations (step_plan::Stage::combine)
   bool total = false;       // Mean: an fp32 sum's total (step_plan::Stage::total)
+  std::optional<channel_writes::Initialization> channel_init;
   unary_parameters::Outputs unary_outputs = unary_parameters::Outputs::Value;
   bool subtract = false;    // Add: a - b (step_plan::Stage::subtract)
   std::string scalar;       // Add: x op constant (step_plan::Stage::scalar)
@@ -8702,6 +8745,10 @@ StepPlanCache& step_plan_cache() {
 // (a pending host write, dropped unstarted when the tensor dies unread).  A
 // conv backward still runs now for its dW / dB.
 void run_lazy_result(DeferredNode& n, LazyResult kind) {
+  if (n.prepared_results) {
+    execute_node(n);
+    return;
+  }
   if (kind == LazyResult::DwOnly) {
     const auto mask = n.inputs[9].toBoolList();
     if (!mask.get(1) && !mask.get(2)) return chain_exec::finish_node(n, {});
@@ -11152,6 +11199,35 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         TORCH_CHECK((std::set<size_t>{input, size, scale[0], scale[1]}.size() == 4), "XDNA value view: duplicate argument");
         c.value_views.emplace(name, value_views::Nearest2x{input, size, scale});
       } else TORCH_CHECK(false, "XDNA value view: unknown kind ", kind);
+    }
+    if (d.contains("value_writes")) {
+      TORCH_CHECK(py::isinstance<py::dict>(d["value_writes"]), "XDNA value writes: expected operation table");
+      for (const auto& [op, value] : d["value_writes"].cast<py::dict>()) {
+        TORCH_CHECK(py::isinstance<py::str>(op) && py::isinstance<py::dict>(value), "XDNA value writes: expected op and rule");
+        const auto name = op.cast<std::string>();
+        const auto rule = value.cast<py::dict>();
+        TORCH_CHECK(!name.empty() && rule.contains("kind") && py::isinstance<py::str>(rule["kind"]),
+                    "XDNA value writes: missing op or kind");
+        std::set<std::string> fields;
+        for (const auto& [key, unused] : rule) fields.insert(key.cast<std::string>());
+        const auto argument = [&](const char* field) {
+          TORCH_CHECK(rule.contains(field) && py::isinstance<py::int_>(rule[field]) && !py::isinstance<py::bool_>(rule[field]),
+                      "XDNA value writes: expected integer argument");
+          const int64_t index = rule[field].cast<int64_t>();
+          TORCH_CHECK(index >= 0 && index <= std::numeric_limits<int>::max(), "XDNA value writes: argument outside range");
+          return step_graph::Argument{size_t(index), {}};
+        };
+        const auto kind = rule["kind"].cast<std::string>();
+        if (kind == "zero") {
+          TORCH_CHECK((fields == std::set<std::string>{"kind", "target"}), "XDNA value writes: zero fields");
+          c.value_writes.emplace(name, channel_writes::Zero{argument("target")});
+        } else if (kind == "copy") {
+          TORCH_CHECK((fields == std::set<std::string>{"kind", "source", "target"}), "XDNA value writes: copy fields");
+          const auto source = argument("source"), target = argument("target");
+          TORCH_CHECK(source.index != target.index, "XDNA value writes: duplicate arguments");
+          c.value_writes.emplace(name, channel_writes::Copy{source, target});
+        } else TORCH_CHECK(false, "XDNA value writes: unknown kind ", kind);
+      }
     }
     for (const auto& e : d["lowerings"]) {
       step_plan::Lowering l;

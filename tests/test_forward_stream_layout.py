@@ -5,9 +5,11 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'xdna_train/_designs'))
 from cpp_program_catalogue import catalogue_setup
-from xdna_train._designs.program_catalogue import catalogue
+from program_catalogue import catalogue
 
 
 class ForwardStreamLayoutTest(unittest.TestCase):
@@ -73,6 +75,8 @@ struct Exec {
   std::vector<std::optional<NormalRecipe>> normal_recipes{1};
   std::vector<std::optional<NormalWindow>> normal_windows{1};
   std::vector<window_stream::Exports> export_recipes{1};
+  std::vector<std::vector<int>> exports{1};
+  std::vector<std::optional<WindowStream>> export_streams{1};
   std::shared_ptr<const step_graph::Dataflow> provenance;
   size_t source_count(size_t)const{return count;}
   void streams_input_copy(size_t){}  // a copy needs runtime buffers (run_cat_copy_rows.py)
@@ -125,6 +129,19 @@ SETUP
     }
   }
 
+  for(int64_t output:{64,128})for(bool bias:{false,true}){
+    Exec composite;composite.S[0].handler=&conv;composite.cout[0]=output;composite.bias[0]=bias;
+    composite.parts[0]={{32,{{1},64},false},{32,{{2},64},false}};
+    composite.part_chunks[0]=2;composite.cin[0]=64;
+    composite.export_recipes[0].count=3;composite.export_recipes[0].channel_layout=true;
+    composite.exports[0]={0,1};
+    composite.declare_normal_recipes();composite.streams_cat_conv(0);
+    assert(composite.export_streams[0]);
+    const auto& tagged=composite.stream[0];
+    assert(tagged.exports==3 && tagged.channel_layout && tagged.chunks==2+int(bias));
+    assert(tagged.key()==composite.export_streams[0]->key());
+    assert(composite.normal_recipes[0]->needs.capabilities.count("window/fragment/channel_layout"));
+  }
   const auto rows=window_inputs::output_rows(18,324,128,51200,204800);assert(rows);
   for(int64_t channels:{64,128,256})for(bool bias:{false,true})for(bool k1:{false,true})for(bool stats:{false,true}){
     Exec e;e.S[0].handler=&conv;e.cin[0]=channels;e.cout[0]=channels;
@@ -213,6 +230,18 @@ SETUP
   global.normal_windows[0].reset();flow.writes[0][0].origin=step_graph::Output{1};
   global.provenance=std::make_shared<const step_graph::Dataflow>(flow);
   global.declare_global_windows(table);assert(!global.normal_windows[0]);
+  // A mutation's full value is not output zero. Its format can still feed a
+  // later normal window, without inventing a saved-output publication key.
+  auto written_view=view;written_view.xdna=true;
+  flow.writes[0][0]={written_view,step_graph::Argument{0,{}}};flow.reads[1][0].view=written_view;
+  global.provenance=std::make_shared<const step_graph::Dataflow>(flow);
+  row_declarations::Table written;
+  written.declare_written(flow,0,{written_view,{0,*rows,2,forward_row_values::Identity{}}});
+  global.declare_global_windows(written);assert(global.normal_windows[0]);
+  assert(!global.normal_windows[0]->publications[0]);
+  global.normal_windows[0].reset();flow.reads[1][0].producer=1;
+  global.provenance=std::make_shared<const step_graph::Dataflow>(flow);
+  global.declare_global_windows(written);assert(!global.normal_windows[0]);
   Exec missing;missing.S[0].handler=&opaque;
   bool missing_recipe=false;try{missing.describe_normal_window(0,InputLayouts{});}catch(const std::bad_optional_access&){missing_recipe=true;}assert(missing_recipe);
   program_stream::WindowSelectors prologue{};prologue[program_stream::selector_index("prologue")]=16;

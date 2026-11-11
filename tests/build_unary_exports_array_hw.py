@@ -22,7 +22,7 @@ parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('directory',type=Path)
 parser.add_argument('depth',type=int,choices=(1,2))
 parser.add_argument('host_library',type=Path)
-parser.add_argument('mask',type=int,choices=(1,3,4,7))
+parser.add_argument('mask',type=int,choices=(1,3,4,7,1024))
 parser.add_argument('producers',choices=('conv','materialize','conv+materialize'))
 parser.add_argument('--reuse-image',type=Path)
 parser.add_argument('--tagged-controller',action='store_true')
@@ -30,7 +30,7 @@ args=parser.parse_args()
 if args.tagged_controller:
  if args.depth!=2 or args.mask not in (1,4) or args.producers!='conv+materialize':
   parser.error('tagged fixture requires the production B depth 2, mask 1/4 and conv+materialize')
-elif args.mask not in (3,7):parser.error('export fixture requires mask 3/7')
+elif args.mask not in (3,7,1024):parser.error('export fixture requires mask 3/7/1024')
 root=args.directory;depth=args.depth;mask=args.mask;producers=frozenset(args.producers.split('+'));root.mkdir()
 if args.reuse_image is not None:
  reference=args.reuse_image
@@ -39,12 +39,13 @@ if args.reuse_image is not None:
 host=ctypes.CDLL(str(args.host_library));host.unary_export_region_bytes.restype=ctypes.c_uint64
 region=host.unary_export_region_bytes()//2
 win=cw.WIN_ROWS
-kind_names=tuple(kind for kind in ('conv_narrow','conv_wide','copy','sum') if ('conv' if kind.startswith('conv') else 'materialize') in producers)
+kind_names=tuple(kind for kind in ('conv_narrow','conv_wide','copy','copy_wide','sum')
+    if (kind!='copy_wide' or mask==1024) and ('conv' if kind.startswith('conv') else 'materialize') in producers)
 cases=[]
 for kind in kind_names:
  for exports in ((2,) if args.tagged_controller else (3,4) if mask==7 else (3,)):
-  channels=4 if kind=='conv_narrow' else 96 if kind=='conv_wide' else 35 if kind=='copy' else 64
-  width=128 if kind=='conv_wide' else 64
+  channels=4 if kind=='conv_narrow' else 96 if kind=='conv_wide' else 35 if kind.startswith('copy') else 64
+  width=128 if kind in ('conv_wide','copy_wide') else 64
   half_rows=0 if width==128 else 2048 if kind=='conv_narrow' else 64
   core_scale=2 if kind in ('copy','sum') else 1
   group_rows=2048 if width==128 else 4096
@@ -52,7 +53,7 @@ for kind in kind_names:
   inputs=2 if kind=='conv_narrow' or kind=='sum' else 1
   objects=3 if kind=='conv_narrow' else 2 if kind=='conv_wide' else 1
   cases.append({'name':f'{kind}_o{exports}','kind':kind,'exports':exports,'channels':channels,'shape':[width,group_rows,half_rows,core_scale,1],
-      'sources':sources,'inputs':inputs,'objects':objects,'batch':2,'height':16,'width':16,'window_rows':win,'mask':mask,'producers':sorted(producers)})
+      'sources':sources,'inputs':inputs,'objects':objects,'batch':16 if mask==1024 else 2,'height':16,'width':16,'window_rows':win,'mask':mask,'producers':sorted(producers)})
 
 type_of=lambda shape,dtype:np.ndarray[shape,np.dtype[dtype]]
 arguments=(type_of((8*2*4*win*64,),bfloat16),type_of((3*1024,),v8bfp16ebs8),
@@ -80,7 +81,7 @@ def sequence(case):
    params[cw.RTP_TBASE+1]=cw.RTP_OFFS[1];params[cw.RTP_OFFS[1]]=wp+1
   else:
    params[cw.RTP_MAT]=1;params[cw.RTP_MAT2]=1;params[cw.RTP_MATR]=wp+1
-   params[cw.RTP_MSRC]=case['sources'];params[cw.RTP_MINNER]=2
+   params[cw.RTP_MSRC]=case['sources'];params[cw.RTP_MINNER]=1 if case['kind']=='copy_wide' else 2
   for col in range(8):
    npu_write32(address=lock_value_address(col,1,10),value=mc.frame('second').frame.depth*4)
    for row,binding in enumerate(array.cores[col]):

@@ -116,6 +116,25 @@ class PlannerCatalogueTest(unittest.TestCase):
         exported["value_views"]["aten::upsample_nearest2d."]["scales"].append(99)
         self.assertEqual(pc.VALUE_VIEWS["aten::upsample_nearest2d."]["scales"], [2, 3])
 
+    def test_value_writes_validate_arguments_and_own_exported_rules(self):
+        malformed = (None, [], {"": {"kind": "zero", "target": 0}},
+                     {"test::write": {"kind": "missing", "target": 0}},
+                     {"test::write": {"kind": "zero", "target": True}},
+                     {"test::write": {"kind": "zero", "target": -1}},
+                     {"test::write": {"kind": "zero", "target": 2**31}},
+                     {"test::write": {"kind": "copy", "source": 0, "target": 0}},
+                     {"test::write": {"kind": "copy", "source": 0}},
+                     {"test::write": {"kind": "zero", "target": 0, "extra": 1}})
+        for rules in malformed:
+            with self.subTest(rules=rules), unittest.mock.patch.object(pc, "VALUE_WRITES", rules), \
+                    self.assertRaisesRegex(ValueError, "value write"):
+                pc.catalogue()
+        exported = pc.catalogue()["value_writes"]
+        exported["aten::zero_."]["target"] = 7
+        self.assertEqual(pc.VALUE_WRITES["aten::zero_."]["target"], 0)
+        with unittest.mock.patch.object(pc, "VALUE_WRITES", {"test::new-copy": {"kind": "copy", "source": 2, "target": 4}}):
+            self.assertEqual(pc.catalogue()["value_writes"]["test::new-copy"]["target"], 4)
+
     def test_deferred_output_needs_a_batch_and_valid_index(self):
         for output in (None, True, -1, 2**31, "1"):
             lowerings = copy.deepcopy(pc.LOWERINGS)

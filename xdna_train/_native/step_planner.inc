@@ -71,6 +71,7 @@ struct Catalogue {
   std::map<std::string, std::string> node_handlers;
   std::map<std::string, std::map<std::string, std::string>> stage_handlers;
   value_views::Catalogue value_views;
+  channel_writes::Catalogue value_writes;
   std::map<std::string, std::vector<stage_reads::Rule>> read_rules;
   const std::string& profile(const std::string& executor) const { return profile_of.at(executor); }
   bool by_fragments(const std::string& executor) const { return image_of.at(profile(executor)).empty(); }
@@ -97,7 +98,7 @@ unsigned fragment_bit(const std::string& name) {
   TORCH_CHECK(false, "XDNA planner catalogue: unknown fragment ", name);
 }
 // Checks and gradient sources the planner implements (the catalogue names them).
-const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation", "unary", "channel_sum", "mean",
+const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation", "unary", "channel_sum", "channel_init", "mean",
                                                  "activation_backward", "batch_norm_backward", "add",
                                                  "upsample_backward", "convolution_backward", "optimizer"};
 const std::unordered_set<std::string> kGradientSources = {"slice", "dx", "dx_outside", "up", "skip", "dx2", "dxt", "dx2_pair",
@@ -124,8 +125,8 @@ using step_graph::contiguous;
 // after every dX of the step.
 // Unary: tanh / sigmoid / clamp as an export of the conv stage that makes its
 // input (src; c0: its first channel of that conv's output).
-enum class Kind { Conv, Bn, Act, Add, Pool, Unary, Mean, Epi, BnB, Sum, Dx, Up, Dw, Opt };
-constexpr const char* kKindNames[] = {"conv", "bn", "act", "add", "pool", "unary", "mean", "epi", "bnb", "sum", "dx", "up",
+enum class Kind { Conv, Bn, Act, Add, Pool, Unary, Mean, Layout, Epi, BnB, Sum, Dx, Up, Dw, Opt };
+constexpr const char* kKindNames[] = {"conv", "bn", "act", "add", "pool", "unary", "mean", "layout", "epi", "bnb", "sum", "dx", "up",
                                       "dw", "opt"};
 // FromEpi: a second BatchNorm backward of an Epi stage's gradient (resnet's
 // downsample: bn2 and the shortcut's BatchNorm read the same g): an identity
@@ -194,6 +195,7 @@ struct Stage {
   // Add: its sources' operations (conv3x3w combine, byte j for argument j:
   // bits 0-1 0 add / 1 multiply, bits 2-5 a channel broadcast count); 0 a sum.
   bool total = false;  // Mean of aten::sum (fp32): the channel sums' total, not divided
+  std::optional<channel_writes::Initialization> channel_init;
   unary_parameters::Outputs unary_outputs = unary_parameters::Outputs::Value;
   int64_t combine = 0;
   bool subtract = false;  // Add: a - b, source 1's prologue negated (exact: -b, then one rounding)
@@ -294,6 +296,7 @@ struct Plan {
   // Prepared metadata can outlive its cache entry during a nested flush.
   std::shared_ptr<const step_graph::Dataflow> dataflow;
   std::vector<value_views::Projection> value_parts;
+  std::vector<channel_writes::Projection> channel_reads;
   std::vector<Stage> stages;
   std::vector<Submission> subs;
   std::vector<BatchStart> batch_starts;
@@ -755,6 +758,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     for (int argument : stage_reads::external_arguments(catalogue().read_rules.at(kKindNames[int(st.kind)]), {st.src, st.src2}))
       r.push_back({st.node, argument});
     if (st.mask) r.push_back(st.mask->read());
+    if (st.channel_init) {
+      const auto& init = *st.channel_init;
+      if (st.src < 0) r.push_back({st.node, int(init.copy.source.index)});
+      r.push_back({int(init.value.zero), int(init.zero.target.index)});
+    }
     for (const auto& read : gradient_source::external_reads(st.gradient_inputs, st.extras))
       r.push_back(read);
     return r;
@@ -823,6 +831,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       for (const auto& write : writes[size_t(st.node)]) rd.insert(write.view.sid);
       for (int i = sub.start; i < st.node; ++i) {
         if (stage_of[size_t(i)] >= 0) continue;
+        // This stage computes separate immutable zero/copy values and stages
+        // BOTH writes at their original events. The owned zero is not a
+        // premature mutation of the buffer this GPU submission reads.
+        if (st.channel_init && size_t(i) == st.channel_init->value.zero) continue;
         for (const auto& write : writes[size_t(i)])
           if (rd.count(write.view.sid)) return false;
       }
@@ -1392,6 +1404,47 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           why = place_linked(st, *low, n);
         }
       }
+    } else if (check == "channel_init") {
+      auto described = channel_writes::initialize_copy(g, dataflow, cat.value_writes, size_t(i));
+      if (const auto* unsupported = std::get_if<channel_writes::Unsupported>(&described)) {
+        why = "channel initialization: " + unsupported->reason;
+      } else {
+        auto init = std::get<channel_writes::Initialization>(std::move(described));
+        const auto& source = init.value.assignments[0].source;
+        const auto& zero_node = g[init.value.zero];
+        bool source_changes = false;
+        for (size_t later = size_t(i) + 1; later < g.size(); ++later)
+          for (const auto& write : dataflow.writes[later]) source_changes |= write.view.sid == source.view.sid;
+        const auto alias = [](const Node& node, size_t argument) {
+          return node.out_alias.size() == 1 && node.out_alias[0] >= 0 && size_t(node.out_alias[0]) == argument;
+        };
+        if (init.copy.source.index != 0 || !init.copy.source.elements.empty() || !init.copy.target.elements.empty() ||
+            !init.zero.target.elements.empty() || !alias(n, init.copy.target.index) || !alias(zero_node, init.zero.target.index)) {
+          // TODO: nested/list return roles need an event sink with exact paths.
+          why = "channel initialization: unsupported tensor argument or return roles";
+        } else if (!whole(&source.view) || init.value.view.offset != 0 || init.value.view.sizes[1] > 128 ||
+                   source.view.sizes[1] > 128 ||
+                   init.value.view.strides[0] != init.value.view.sizes[1] * init.value.view.strides[1]) {
+          // Private result tensors use canonical logical strides, including
+          // singleton batches. TODO: support their other strides and add a
+          // multiple-block replace/layout mover when those inputs are needed.
+          why = "channel initialization: needs canonical whole parent rows and one output tile";
+        } else if (source_changes) {
+          // Compatibility source lookup can resolve pending writers. Until
+          // device snapshots bind the exact read, never request newer bytes.
+          why = "channel initialization: source changes and needs a saved device version";
+        } else if ((source.producer && *source.producer >= init.value.zero) || (!source.producer && source.view.pending)) {
+          // A later source needs its own zero producer before the copy pass.
+          why = "channel initialization: source is not available before zero";
+        } else {
+          st.kind = Kind::Layout;
+          st.src = from(i, T(n, init.copy.source.index));
+          st.result_recipe.before_inputs.push_back({int(init.value.zero), LazyResult::Op});
+          st.channel_init = std::move(init);
+          if (place(st, low->executor, grid_of(st.channel_init->value.view), {}, low->needs) < 0)
+            why = "channel initialization: operands are not ready";
+        }
+      }
     } else if (check == "unary" || check == "channel_sum") {
       st.kind = Kind::Unary;
       const auto* x = T(n, 0);
@@ -1900,24 +1953,32 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // skip sum no act backward takes.
       Stage sk;
       sk.node = i;
+      // Written snapshots are finished values. Keep their ordinary BF16 add:
+      // an identity-gradient sum would requantize them through BFP16.
+      bool written_sum = false;
+      if (unit_sum(n))
+        for (size_t argument : {size_t(0), size_t(1)}) {
+          const int producer = from(i, T(n, argument));
+          written_sum = written_sum || (producer >= 0 && p.stages[size_t(producer)].channel_init.has_value());
+        }
       // TODO: an in-place skip sum as its own stage (its rows written back
       // into self); revisit when a graph leaves one to the host.
-      if (n.op == "aten::add.Tensor" && skip_add(i, sk) && !read_by_act_bwd(i)) {
+      if (!written_sum && n.op == "aten::add.Tensor" && skip_add(i, sk) && !read_by_act_bwd(i)) {
         sk.kind = Kind::Sum;
         sk.result_recipe.publication = backward_results::Rows{};
         if (place(sk, "bwd", grid_of(*T(n, 0)), {sk.dz, sk.skip}, low->needs) < 0) {
           why = "skip add: operands in another submission";
         }
-      } else if (skip_add(i, sk) && read_by_act_bwd(i)) {
+      } else if (!written_sum && skip_add(i, sk) && read_by_act_bwd(i)) {
         why = "";  // the act backward that reads it takes it (FromSkip)
-      } else if (std::vector<int> locals; conv_dy_sum(i, sk, locals)) {
+      } else if (std::vector<int> locals; !written_sum && conv_dy_sum(i, sk, locals)) {
         // A gradient sum of finished terms that only conv backwards read as
         // their dY (lab04: the first VGG conv's dY, the clone's part
         // gradient plus the relu path's): an identity sum stage (a linear
         // epilogue of its extras); the add runs on the host only if read.
         if (place(sk, "bwd", grid_of(*T(n, 0)), locals, cat.stage_needs("epi")) < 0)
           why = "gradient sum: terms in another submission";
-      } else if (backward_gradient_sum(i)) {
+      } else if (!written_sum && backward_gradient_sum(i)) {
         // A gradient sum its backward reader takes (skip sum, extra).
         why = "add: a gradient sum its backward reader takes";
       } else {
@@ -2223,9 +2284,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         }
         return false;
       }();
-      engine = engine || kd == Kind::Conv || kd == Kind::BnB || dx || unary || product;
+      engine = engine || kd == Kind::Conv || kd == Kind::BnB || kd == Kind::Layout || dx || unary || product;
       // A lone conv is a one-node plan (step 6: the per-op conv path goes).
-      lone_ok = lone_ok || dx || cpu_per_op || unary || product || kd == Kind::Conv;
+      lone_ok = lone_ok || dx || cpu_per_op || unary || product || kd == Kind::Conv || kd == Kind::Layout;
     }
     if (engine && (sub.stages.size() >= 2 || lone_ok)) continue;
     // Only the stage that opened the submission is banned: the others joined
@@ -2365,6 +2426,7 @@ Plan plan_step(const Graph& g) {
         }
         if (!std::holds_alternative<value_views::Direct>(projected.value)) p.value_parts.push_back(std::move(projected));
       }
+      p.channel_reads = channel_writes::project(g, dataflow, catalogue().value_writes);
       p.dataflow = std::make_shared<const step_graph::Dataflow>(std::move(dataflow));
       return p;
     }
@@ -2786,22 +2848,45 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     if (!x.extras.empty()) d["extras"] = int64_t(x.extras.size());
     stages.append(d);
   }
+  const auto describe_read = [&](size_t reader, const step_graph::Read& read) {
+    py::dict value;
+    value["reader"] = g[reader].seq;
+    value["argument"] = read.argument.index;
+    value["elements"] = read.argument.elements;
+    value["producer"] = seq(read.writer());
+    value["storage"] = read.view.sid;
+    value["shape"] = read.view.sizes;
+    value["stride"] = read.view.strides;
+    value["offset"] = read.view.offset;
+    value["dtype"] = read.view.dtype;
+    return value;
+  };
   py::list value_reads;
   for (size_t i = 0; i < p.dataflow->reads.size(); ++i)
-    for (const auto& read : p.dataflow->reads[i]) {
-      py::dict value;
-      value["reader"] = g[i].seq;
-      value["argument"] = read.argument.index;
-      value["elements"] = read.argument.elements;
-      value["producer"] = seq(read.writer());
-      value["storage"] = read.view.sid;
-      value["shape"] = read.view.sizes;
-      value["stride"] = read.view.strides;
-      value["offset"] = read.view.offset;
-      value["dtype"] = read.view.dtype;
-      value_reads.append(value);
-    }
+    for (const auto& read : p.dataflow->reads[i]) value_reads.append(describe_read(i, read));
+  py::list channel_reads;
+  for (const auto& projected : p.channel_reads) {
+    py::dict value = describe_read(projected.consumer, projected.read);
+    if (const auto* description = std::get_if<channel_writes::Value>(&projected.description)) {
+      value["zero"] = g[description->zero].seq;
+      py::list assignments, observers;
+      for (const auto& assignment : description->assignments) {
+        py::dict write = describe_read(assignment.node, assignment.source);
+        write["first"] = assignment.first;
+        write["channels"] = assignment.channels;
+        write["target_shape"] = assignment.target.sizes;
+        write["target_stride"] = assignment.target.strides;
+        write["target_offset"] = assignment.target.offset;
+        assignments.append(write);
+      }
+      for (const auto& observer : description->observers) observers.append(describe_read(observer.node, observer.read));
+      value["assignments"] = assignments;
+      value["observers"] = observers;
+    } else value["unsupported"] = std::get<channel_writes::Unsupported>(projected.description).reason;
+    channel_reads.append(value);
+  }
   py::dict out;
+  out["channel_reads"] = channel_reads;
   py::list value_parts;
   auto read_ref = [&](const value_views::Read& read) {
     py::dict source;

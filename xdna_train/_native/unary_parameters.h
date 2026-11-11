@@ -27,13 +27,17 @@ struct Sgn {};
 struct ChannelSum {};
 struct LogSigmoid {};
 struct LogSigmoidBuffer {};
+// Placement copies source bits into a destination range and zeroes all other
+// lanes. Zero exports a separate initialization value without reading bits.
+struct ChannelPlace { uint32_t destination; };
+struct ChannelZero {};
 enum class Outputs { Value, ValueAndBuffer };
 inline size_t output_count(Outputs outputs) { return outputs == Outputs::ValueAndBuffer ? 2 : 1; }
 using Operation = std::variant<Copy, Tanh, Sigmoid, Clamp, TanhBackward, SigmoidBackward, ClampBackward, Abs, Sgn, ChannelSum,
-                               LogSigmoid, LogSigmoidBuffer>;
+                               LogSigmoid, LogSigmoidBuffer, ChannelPlace, ChannelZero>;
 // Compiled operation bits (engine_catalogue.UNARY_OUTPUTS). Both log-sigmoid
 // forward outputs share their arithmetic and compiled fragment.
-inline constexpr unsigned kAllOperations = 1023;
+inline constexpr unsigned kAllOperations = 2047;
 struct Export { Operation operation; uint32_t first, channels; };
 
 inline unary_export_packet::Record encode(const Export& value, unsigned width, unsigned mask) {
@@ -68,6 +72,11 @@ inline unary_export_packet::Record encode(const Export& value, unsigned width, u
   else if (std::holds_alternative<ChannelSum>(value.operation)) { result.mode = Mode::ChannelSum; required = 256; }
   else if (std::holds_alternative<LogSigmoid>(value.operation)) { result.mode = Mode::LogSigmoid; required = 512; }
   else if (std::holds_alternative<LogSigmoidBuffer>(value.operation)) { result.mode = Mode::LogSigmoidBuffer; required = 512; }
+  else if (const auto* place = std::get_if<ChannelPlace>(&value.operation)) {
+    if (place->destination >= width || value.channels > width - place->destination)
+      throw std::invalid_argument("channel placement exceeds its destination tile");
+    result.mode = Mode::ChannelPlace; result.lower = place->destination; required = 1024;
+  } else if (std::holds_alternative<ChannelZero>(value.operation)) { result.mode = Mode::ChannelZero; required = 1024; }
   if (required & ~mask) throw std::invalid_argument("unary export is absent from the compiled operation set");
   return result;
 }

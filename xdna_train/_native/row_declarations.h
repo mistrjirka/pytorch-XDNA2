@@ -10,6 +10,14 @@ struct Output {
   size_t node, index;
   bool operator<(const Output& other) const { return std::tie(node, index) < std::tie(other.node, other.index); }
 };
+// A mutation can publish a whole-storage value without returning that view.
+// Its identity must not masquerade as one of the operation's tensor outputs.
+struct Written {
+  size_t node;
+  int64_t sid;
+  bool operator<(const Written& other) const { return std::tie(node, sid) < std::tie(other.node, other.sid); }
+};
+using Reference = std::variant<Output, Written>;
 struct Declaration {
   step_graph::Tensor view;
   // Producer and coefficient IDs are graph-global here, not local buffer slots.
@@ -20,16 +28,40 @@ inline bool same_view(const step_graph::Tensor& a, const step_graph::Tensor& b) 
   return a.sizes == b.sizes && a.strides == b.strides && a.offset == b.offset && a.dtype == b.dtype && a.xdna == b.xdna;
 }
 class Table {
-  std::map<Output, std::variant<Declaration, Ambiguous>> values;
-public:
-  void declare(Output output, Declaration value) {
-    const auto [entry, inserted] = values.emplace(output, std::move(value));
+  using Entry = std::variant<Declaration, Ambiguous>;
+  std::map<Reference, Entry> values;
+  void insert(Reference reference, Declaration value) {
+    const auto [entry, inserted] = values.emplace(std::move(reference), std::move(value));
     if (!inserted) entry->second = Ambiguous{};
   }
+public:
+  void declare(Output output, Declaration value) { insert(output, std::move(value)); }
+  // The handler supplies a whole-value recipe. A partial graph write proves
+  // only mutation identity, not allocation extent or physical row readiness.
+  void declare_written(const step_graph::Dataflow& flow, size_t node, Declaration value) {
+    const auto& view = value.view;
+    if (node >= flow.writes.size() || value.value.producer != node || view.sid < 0 || !view.xdna ||
+        view.dtype != "BFloat16" || view.sizes.size() != 4 || view.offset != 0 || !step_graph::contiguous(view) ||
+        std::any_of(view.sizes.begin(), view.sizes.end(), [](int64_t size) { return size <= 0; }))
+      throw std::invalid_argument("invalid whole written-row declaration");
+    bool mutation = false;
+    for (const auto& write : flow.writes[node]) {
+      if (write.view.sid != view.sid) continue;
+      if (std::holds_alternative<step_graph::Output>(write.origin))
+        throw std::invalid_argument("written rows cannot replace a fresh output role");
+      mutation = true;
+    }
+    if (!mutation) throw std::invalid_argument("written rows have no matching mutation");
+    const Written reference{node, view.sid};
+    insert(reference, std::move(value));
+  }
+  const Entry* entry(Reference reference) const {
+    const auto found = values.find(reference);
+    return found == values.end() ? nullptr : &found->second;
+  }
   const Declaration* read(Output output, const step_graph::Tensor& view) const {
-    const auto entry = values.find(output);
-    if (entry == values.end()) return nullptr;
-    const auto* value = std::get_if<Declaration>(&entry->second);
+    const auto* found = entry(output);
+    const auto* value = found ? std::get_if<Declaration>(found) : nullptr;
     return value && same_view(value->view, view) ? value : nullptr;
   }
 };
@@ -65,24 +97,53 @@ inline const Declaration* primary_rows(const Table& table, const step_graph::Dat
   const auto output = flow.output(read);
   return read.producer && output == std::optional<size_t>(0) ? table.read({*read.producer, *output}, read.view) : nullptr;
 }
+struct WriterRows {
+  Reference source;
+  const Declaration* declaration;
+};
+inline std::optional<WriterRows> writer_rows(const Table& table, const step_graph::Dataflow& flow,
+                                             const step_graph::Read& read) {
+  if (!read.producer || *read.producer >= flow.writes.size()) return std::nullopt;
+  const Written written{*read.producer, read.view.sid};
+  if (const auto* entry = table.entry(written)) {
+    const auto* declaration = std::get_if<Declaration>(entry);
+    if (!declaration) return std::nullopt;  // conflicting declarations never fall back to an output
+    return WriterRows{written, declaration};
+  }
+  const auto* write = flow.output_write(read);
+  const auto output = flow.output(read);
+  if (!write || !output) return std::nullopt;
+  const Output reference{*read.producer, *output};
+  const auto* declaration = table.read(reference, write->view);
+  if (!declaration) return std::nullopt;
+  return WriterRows{reference, declaration};
+}
+// Existing primary-output consumers keep their explicit output-role contract.
+// Written snapshots require an explicit read, not an inferred output-zero key.
+inline const Declaration* written_rows(const Table& table, const step_graph::Dataflow& flow,
+                                       const step_graph::Read& read) {
+  const auto value = writer_rows(table, flow, read);
+  return value && std::holds_alternative<Written>(value->source) && same_view(value->declaration->view, read.view)
+      ? value->declaration : nullptr;
+}
 struct ChannelProjection {
-  Output source;
+  Reference source;
   Declaration parent;
   step_graph::Read read;
   int64_t first, channels;
 };
 
 // A scoped projection never relaxes Table::read's whole-view identity. First
-// match the writer's complete output, then describe its exact channel slice.
-// This declares a future read, not physical availability or fragment admission.
+// resolve an explicit whole writer value, then describe its exact channel slice.
+// An alias return does not infer its parent. This is not physical availability
+// or fragment admission.
 inline std::optional<ChannelProjection> projected_channels(const Table& table, const step_graph::Dataflow& flow,
                                                            const step_graph::Read& read) {
-  const auto* write = flow.output_write(read);
-  const auto output = flow.output(read);
-  if (!write || !output || !read.producer) return std::nullopt;
-  const auto* parent = table.read({*read.producer, *output}, write->view);
-  if (!parent || !std::holds_alternative<forward_row_values::Identity>(parent->value.transform)) return std::nullopt;
-  const auto& a = write->view;
+  const auto writer = writer_rows(table, flow, read);
+  if (!writer) return std::nullopt;
+  const auto* parent = writer->declaration;
+  if (!std::holds_alternative<forward_row_values::Identity>(parent->value.transform)) return std::nullopt;
+  const auto& a = parent->view;
   const auto& b = read.view;
   if (!a.xdna || !b.xdna || a.dtype != "BFloat16" || b.dtype != a.dtype || a.sizes.size() != 4 ||
       b.sizes.size() != 4 || !step_graph::contiguous(a) || b.strides.size() != 4 ||
@@ -110,7 +171,7 @@ inline std::optional<ChannelProjection> projected_channels(const Table& table, c
       (rows.row_stride == 64 && blocks != 1)) return std::nullopt;
   const int64_t physical_channels = int64_t(blocks) * rows.row_stride;
   if (!merge_source(*parent, {rows.wp, rows.rows, physical_channels, rows.rows, 0})) return std::nullopt;
-  return ChannelProjection{{*read.producer, *output}, *parent, read, first, channels};
+  return ChannelProjection{writer->source, *parent, read, first, channels};
 }
 
 // These are conditional format declarations. Materialization can change the

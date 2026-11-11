@@ -14,7 +14,7 @@ class OptimizerReadsTest(unittest.TestCase):
             self.skipTest("C++ compiler unavailable")
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
-        begin = native.index("const at::Tensor& optimizer_tensor_at(")
+        begin = native.index("const at::Tensor& tensor_argument_at(")
         preserve = native[begin:native.index("\n// G is also a saved tensor value", begin)]
         source = r'''
 #include "optimizer_execution.h"

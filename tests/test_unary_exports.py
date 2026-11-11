@@ -14,12 +14,12 @@ from unary_fragments import export_kernel_specs
 
 class UnaryExportsTest(unittest.TestCase):
     def test_kernel_contract_validation(self):
-        for mask in range(1024):
+        for mask in range(2048):
             spec, = export_kernel_specs(mask, core_word=28, window_rows=198)
             self.assertIn(f"-DUNARY_EXPORT_MASK={mask}", spec.flags)
             self.assertEqual(spec.arguments[1], "a")  # the saved window
             self.assertEqual(spec.arguments[4], "rtp")
-        for field, value in (("mask", -1), ("mask", 1024), ("mask", True), ("core_word", 63), ("core_word", -1),
+        for field, value in (("mask", -1), ("mask", 2048), ("mask", True), ("core_word", 63), ("core_word", -1),
                              ("window_rows", 1)):
             args = dict(mask=7, core_word=28, window_rows=198)
             args[field] = value
@@ -65,7 +65,7 @@ void projections() {
   auto a=row_declarations::projected_channels(table,flow,*flow.read(1,0));
   auto b=row_declarations::projected_channels(table,flow,*flow.read(2,0));
   assert(a && b && a->first==0 && a->channels==3 && b->first==3 && b->channels==1);
-  assert(a->source.node==0 && a->source.index==0 && a->parent.view.sizes[1]==4);
+  assert(std::get<row_declarations::Output>(a->source).node==0 && std::get<row_declarations::Output>(a->source).index==0 && a->parent.view.sizes[1]==4);
   assert(a->read.view.strides[0]==16384 && a->parent.value.rows.row_stride==64);
   assert(b->read.view.offset==12288 && b->read.producer==std::optional<size_t>(0));
   auto bad=*flow.read(2,0); bad.view.offset=1;
@@ -88,12 +88,12 @@ void projections() {
   graph[0].out={std::nullopt,parent}; flow=step_graph::trace(graph);
   row_declarations::Table secondary; secondary.declare({0,1},rows(parent,64));
   a=row_declarations::projected_channels(secondary,flow,*flow.read(1,0));
-  assert(a && a->source.index==1);
+  assert(a && std::get<row_declarations::Output>(a->source).index==1);
   assert(!row_declarations::projected_channels(table,flow,*flow.read(1,0)));
   graph[0].out={std::nullopt}; graph[0].args={argument(parent)};
   graph[0].out_alias={0}; graph[0].writes={0}; flow=step_graph::trace(graph);
   a=row_declarations::projected_channels(table,flow,*flow.read(1,0));
-  assert(a && a->source.index==0);  // duplicate argument write is not a second output
+  assert(a && std::get<row_declarations::Output>(a->source).index==0);  // duplicate argument write is not a second output
   for (int64_t channels : {96,128,257,512}) {
     parent=tensor(223,channels); auto view=parent;
     view.offset=61*4096; view.sizes[1]=35;
@@ -124,6 +124,67 @@ void projections() {
     }
   }
   assert(b->first==3 && b->parent.view.sizes[1]==4 && b->read.view.offset==12288);
+}
+
+void written_values() {
+  auto parent=tensor(223,4), part=parent, mask=parent;
+  part.sizes[1]=3; mask.sizes[1]=1; mask.offset=3*4096;
+  const auto source=tensor(10,3);
+  step_graph::Graph graph(6); graph[0].out={source};
+  graph[1].args={argument(parent)}; graph[1].writes={0}; graph[1].out_alias={0};
+  graph[2].args={argument(source),argument(part)}; graph[2].writes={1}; graph[2].out_alias={1};
+  graph[3].args={argument(parent),argument(mask)};
+  graph[4].args={argument(parent)}; graph[4].writes={0};
+  graph[5].args={argument(parent)};
+  const auto flow=step_graph::trace(graph);
+  row_declarations::Table table;
+  auto returned=rows(part,64); returned.value.producer=2;
+  table.declare({2,0},returned);
+  const auto& full=*flow.read(3,0);
+  assert(!row_declarations::primary_rows(table,flow,full));
+  assert(!row_declarations::written_rows(table,flow,full));
+  assert(!row_declarations::projected_channels(table,flow,full));
+  auto snapshot=rows(parent,64); snapshot.value.producer=2;
+  table.declare_written(flow,2,snapshot);
+  const auto* written=row_declarations::written_rows(table,flow,full);
+  assert(written && written->view.sizes[1]==4 && written->value.producer==2);
+  // The returned slice and the whole written value remain distinct roles.
+  assert(!row_declarations::primary_rows(table,flow,full));
+  assert(table.read({2,0},part) && !table.read({2,0},parent));
+  const auto projected=row_declarations::projected_channels(table,flow,*flow.read(3,1));
+  assert(projected && projected->first==3 && projected->channels==1);
+  const auto& reference=std::get<row_declarations::Written>(projected->source);
+  assert(reference.node==2 && reference.sid==223);
+  assert(!row_declarations::written_rows(table,flow,*flow.read(3,1))); // not a whole-view read
+  assert(!row_declarations::written_rows(table,flow,*flow.read(5,0))); // a later mutation owns this version
+  auto bad=full; bad.view.sid=999;
+  assert(!row_declarations::writer_rows(table,flow,bad));
+  bad=full; bad.view.strides[0]--;
+  assert(!row_declarations::written_rows(table,flow,bad));
+  assert(!row_declarations::projected_channels(table,flow,bad));
+  bad=full; bad.producer=99;
+  assert(!row_declarations::writer_rows(table,flow,bad));
+  auto rejects=[](auto fn) { bool caught=false; try { fn(); } catch(const std::invalid_argument&) { caught=true; } assert(caught); };
+  auto invalid=snapshot; invalid.value.producer=0;
+  rejects([&] { table.declare_written(flow,2,invalid); });
+  invalid=snapshot; invalid.view.sid=999;
+  rejects([&] { table.declare_written(flow,2,invalid); });
+  invalid=rows(source,64);
+  rejects([&] { table.declare_written(flow,0,invalid); }); // fresh output is not a mutation snapshot
+  rejects([&] { table.declare_written(flow,99,snapshot); });
+  // Rejected declarations do not spoil the valid one.
+  assert(row_declarations::written_rows(table,flow,full));
+  table.declare_written(flow,2,snapshot);
+  assert(!row_declarations::written_rows(table,flow,full));
+  assert(!row_declarations::projected_channels(table,flow,*flow.read(3,1)));
+  assert(!row_declarations::projected_channels(table,flow,*flow.read(2,1))); // no pre-write value from the future
+  auto whole_graph=graph; whole_graph[2].args[1]=argument(parent);
+  const auto whole_flow=step_graph::trace(whole_graph);
+  row_declarations::Table conflict; conflict.declare({2,0},snapshot);
+  conflict.declare_written(whole_flow,2,snapshot); conflict.declare_written(whole_flow,2,snapshot);
+  assert(row_declarations::primary_rows(conflict,whole_flow,*whole_flow.read(3,0)));
+  assert(!row_declarations::writer_rows(conflict,whole_flow,*whole_flow.read(3,0)));
+  assert(!row_declarations::projected_channels(conflict,whole_flow,*whole_flow.read(3,0)));
 }
 
 void packets() {
@@ -214,6 +275,18 @@ void packets() {
   assert(wire::read(object.data(),1).mode==wire::Mode::LogSigmoidBuffer);
   assert(wire::read(object.data(),1).first==61 && wire::read(object.data(),1).channels==35);
   for (size_t half=0;half<2;++half) assert(object[half*wire::half_words+wire::saved_word]==0);
+  write(object.data(),object.size(),wide,1024,{{ChannelPlace{67},61,35},{ChannelZero{},0,96},{Copy{},61,35}});
+  assert(wire::read(object.data(),0).mode==wire::Mode::ChannelPlace && wire::read(object.data(),0).lower==67);
+  assert(wire::read(object.data(),0).first==61 && wire::read(object.data(),0).channels==35);
+  assert(wire::read(object.data(),1).mode==wire::Mode::ChannelZero);
+  assert(wire::read(object.data(),2).mode==wire::Mode::Copy && wire::read(object.data(),2).lower==0);
+  for (size_t half=0;half<2;++half) assert(object[half*wire::half_words+wire::saved_word]==0);
+  rejects([&] { write(object.data(),object.size(),wide,1023,{{ChannelPlace{3},0,1}}); });
+  rejects([&] { write(object.data(),object.size(),wide,1023,{{ChannelZero{},0,96}}); });
+  rejects([&] { write(object.data(),object.size(),wide,1024,{{ChannelPlace{UINT32_MAX},0,1}}); });
+  rejects([&] { write(object.data(),object.size(),wide,1024,{{ChannelPlace{127},0,2}}); });
+  rejects([&] { write(object.data(),object.size(),narrow,1024,{{ChannelPlace{63},0,2}}); });
+  rejects([&] { write(object.data(),object.size(),wide,2048,{{ChannelZero{},0,96}}); });
   object[wire::header_word]=0;
   rejects([&] { write(object.data(),object.size(),wide,7,exports); });
 }
@@ -231,7 +304,7 @@ void relocation() {
   assert(unary_export_relocate(words.data(),words.size(),0x100000,0x200000,0x300000,0,destinations,2)==4);
   assert(words[4+24+10]==0x300000 && words[4+36+10]==0x400000);
 }
-int main() { projections(); packets(); relocation(); std::cout<<"UNARY EXPORT PACKETS AND PROJECTIONS OK\n"; }
+int main() { projections(); written_values(); packets(); relocation(); std::cout<<"UNARY EXPORT PACKETS AND PROJECTIONS OK\n"; }
 '''
         with tempfile.TemporaryDirectory() as folder:
             cpp, exe = Path(folder) / "exports.cpp", Path(folder) / "exports"
