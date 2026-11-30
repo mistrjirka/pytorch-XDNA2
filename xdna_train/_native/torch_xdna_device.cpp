@@ -158,7 +158,6 @@
 #include <fstream>
 #include <map>
 #include <set>
-#include <future>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -290,7 +289,7 @@ struct LazyInside {
 // Intra-op width for host (CPU) compute issued from XDNA kernels.
 //
 // Autograd runs backward for non-CPU devices on its own worker thread, and the
-// CPU dW overlap uses std::async/queue threads.  Fresh threads take their
+// Deferred dW and other executor workers use queue threads. Fresh threads take their
 // OpenMP width from ATen's process-wide value, which other code lowers:
 // DataLoader(pin_memory=True) calls torch.set_num_threads(1) in its pin
 // thread.  Every XDNA backward op then ran single-threaded (4x slower style-transfer
@@ -11602,16 +11601,11 @@ convolution_backward_overrideable_xdna(
   at::Tensor gw;
   at::Tensor gb;
 
-  // Resolve accelerator candidates before executing either branch. dX and dW
-  // are independent once X, W and dY exist, so a CPU dW can overlap a resident
-  // NPU dX instead of serializing the heterogeneous engines.
-  // dX runs in plans (Dx / epilogue stages): a dX reaching this fallback is
-  // the CPU's (step 6: the per-op dX runtimes are gone).
+  // dX runs in the plan's Dx/epilogue stages. Any dX still requested here
+  // takes the mapped CPU path; there is no separate eager NPU dX to overlap.
   const int npu_mode = g_npu_mode.load(std::memory_order_relaxed);
-  const bool have_npu_dx = false;
 
-  // Large 3x3 dWs go to the NPU, deferred (see XdnaConv3x3wDwRuntime); small
-  // ones stay on the CPU, overlapped with the NPU dX below.
+  // Keep the selected deferred NPU dW, even if the plan left dX to this call.
   std::optional<Conv3x3wDwPlan> w3_dw_plan;
   std::shared_ptr<Conv3x3wPacked> w3_dy_packed;
   std::shared_ptr<Conv3x3wDwJob> w3_dw_job;
@@ -11632,127 +11626,15 @@ convolution_backward_overrideable_xdna(
   }
 
   auto cpu_mask = output_mask;
-  std::future<at::Tensor> overlapped_dw;
-  bool has_overlapped_dw = false;
-  const bool overlap_cpu_dw = []() {
-    const char* raw = std::getenv("XDNA_DISABLE_CPU_DW_OVERLAP");
-    return !(raw != nullptr && raw[0] != 0 && std::strcmp(raw, "0") != 0);
-  }();
-
-  // General heterogeneous scheduling path: while NPU computes the
-  // dependency-critical dX, let oneDNN compute the independent dW on CPU from
-  // zero-copy aliases of the same host-visible XRT BOs. The weight gradient is
-  // tiny compared with activations, so copying the finished CPU dW into XDNA
-  // storage after joining is negligible and keeps the implementation simple.
   if (w3_dw_plan) {
     gw = xdna_empty_like_shape(weight.sym_sizes(), weight.scalar_type());
     // The job must not hold gw itself (gw's allocation owns the dW future queued
-    // below: a cycle); gw's deleter also waits on it.  d_buf is filled in by the
-    // dX run.
+    // below: a cycle); gw's deleter also waits on it.
     w3_dw_job=make_dw_job(*w3_dw_plan,{input,grad_output},std::move(w3_dw_inputs));
     if (output_mask[2]) {
       gb = attach_dw_bias(*w3_dw_job, grad_output.size(1));
       cpu_mask[2] = false;
     }
-    cpu_mask[1] = false;
-  } else if (overlap_cpu_dw && have_npu_dx && output_mask[1]) {
-    record_host_placement("convolution_backward: overlap_cpu_dw");
-    ensure_host_current(grad_output);
-    ensure_host_current(weight);
-    auto go_cpu = cpu_alias(grad_output);
-    ensure_host_current(input);
-    auto input_cpu = cpu_alias(input);
-    if (input.dim() == 4) {
-      const bool input_cl =
-          input.is_contiguous(at::MemoryFormat::ChannelsLast);
-      const bool grad_cl =
-          grad_output.is_contiguous(at::MemoryFormat::ChannelsLast);
-      if (input_cl && !grad_cl) {
-        go_cpu = go_cpu.contiguous(at::MemoryFormat::ChannelsLast);
-      } else if (!input_cl && grad_cl && input.is_contiguous()) {
-        go_cpu = go_cpu.contiguous(at::MemoryFormat::Contiguous);
-      }
-    }
-
-    auto input_cpu_keep = input_cpu;
-    auto go_cpu_keep = go_cpu;
-    auto weight_cpu_keep = cpu_alias(weight);
-    std::vector<c10::SymInt> stride_v(stride.begin(), stride.end());
-    std::vector<c10::SymInt> padding_v(padding.begin(), padding.end());
-    std::vector<c10::SymInt> dilation_v(dilation.begin(), dilation.end());
-    std::vector<c10::SymInt> output_padding_v(
-        output_padding.begin(), output_padding.end());
-    const c10::SymInt groups_v = groups;
-
-    overlapped_dw = std::async(
-        std::launch::async,
-        [go_cpu_keep,
-         input_cpu_keep,
-         weight_cpu_keep,
-         stride_v = std::move(stride_v),
-         padding_v = std::move(padding_v),
-         dilation_v = std::move(dilation_v),
-         transposed,
-         output_padding_v = std::move(output_padding_v),
-         groups_v]() mutable {
-          sync_host_threads();
-          const std::array<bool, 3> dw_mask = {false, true, false};
-
-          // The CPU and NPU share the same LPDDR/fabric while dW and dX
-          // overlap. For the validated batch-4 training path, reducing dW
-          // one sample at a time gives oneDNN a smaller working set and
-          // lowers instantaneous memory pressure enough to improve both the
-          // CPU dW and the concurrent NPU dX critical region. Keep this
-          // tunable: 0 disables, positive values select a batch chunk.
-          int64_t batch_chunk =
-              input_cpu_keep.dim() == 4 && input_cpu_keep.size(0) == 4 ? 1 : 0;
-          if (const char* raw = std::getenv("XDNA_CPU_DW_BATCH_CHUNK")) {
-            const long parsed = std::strtol(raw, nullptr, 10);
-            batch_chunk = parsed > 0 ? parsed : 0;
-          }
-          if (batch_chunk > 0 &&
-              input_cpu_keep.dim() == 4 &&
-              go_cpu_keep.dim() == 4 &&
-              input_cpu_keep.size(0) == go_cpu_keep.size(0) &&
-              input_cpu_keep.size(0) > batch_chunk) {
-            auto accum = at::zeros(
-                weight_cpu_keep.sizes(),
-                weight_cpu_keep.options().dtype(at::ScalarType::Float));
-            const int64_t batch = input_cpu_keep.size(0);
-            for (int64_t b0 = 0; b0 < batch; b0 += batch_chunk) {
-              const int64_t b1 = std::min<int64_t>(batch, b0 + batch_chunk);
-              auto grads = at::_ops::convolution_backward::call(
-                  go_cpu_keep.slice(0, b0, b1),
-                  input_cpu_keep.slice(0, b0, b1),
-                  weight_cpu_keep,
-                  std::nullopt,
-                  c10::SymIntArrayRef(stride_v),
-                  c10::SymIntArrayRef(padding_v),
-                  c10::SymIntArrayRef(dilation_v),
-                  transposed,
-                  c10::SymIntArrayRef(output_padding_v),
-                  groups_v,
-                  dw_mask);
-              accum.add_(std::get<1>(grads).to(at::ScalarType::Float));
-            }
-            return accum.to(weight_cpu_keep.scalar_type());
-          }
-
-          auto grads = at::_ops::convolution_backward::call(
-              go_cpu_keep,
-              input_cpu_keep,
-              weight_cpu_keep,
-              std::nullopt,
-              c10::SymIntArrayRef(stride_v),
-              c10::SymIntArrayRef(padding_v),
-              c10::SymIntArrayRef(dilation_v),
-              transposed,
-              c10::SymIntArrayRef(output_padding_v),
-              groups_v,
-              dw_mask);
-          return std::get<1>(grads);
-        });
-    has_overlapped_dw = true;
     cpu_mask[1] = false;
   }
 
@@ -11860,10 +11742,6 @@ convolution_backward_overrideable_xdna(
     if (cpu_mask[0]) gi = adopt_or_copy(std::get<0>(grads));
     if (cpu_mask[1]) gw = adopt_or_copy(std::get<1>(grads));
     if (cpu_mask[2]) gb = adopt_or_copy(std::get<2>(grads));
-  }
-
-  if (has_overlapped_dw) {
-    gw = xdna_from_cpu(overlapped_dw.get());
   }
 
   return {gi, gw, gb};

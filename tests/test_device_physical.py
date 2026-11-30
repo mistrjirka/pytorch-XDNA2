@@ -56,35 +56,23 @@ def test_allocator_reuses_storage() -> None:
     assert second["reuses"] >= first["reuses"] + 1
 
 
-def test_batch4_cpu_dw_chunking_matches_unsplit_reference(monkeypatch) -> None:
-    torch.manual_seed(20261004)
-    batch, cin, cout, height, width = 4, 128, 128, 146, 141
-    x_cpu = (
-        torch.randn(batch, cin, height, width) * 0.01
-    ).bfloat16().contiguous(memory_format=torch.channels_last)
-    go_cpu = (
-        torch.randn(batch, cout, height, width) * 0.01
-    ).bfloat16().contiguous(memory_format=torch.channels_last)
-    w_cpu = (torch.randn(cout, cin, 3, 3) * 0.02).bfloat16()
+@pytest.mark.parametrize('size', (16, 32))
+def test_batch4_conv_backward_matches_cpu(size: int) -> None:
+    from npu_tolerance import within
 
-    x = x_cpu.to('xdna')
-    go = go_cpu.to('xdna')
-    w = w_cpu.to('xdna')
-
-    def backward_dw() -> torch.Tensor:
-        _, dw, _ = torch.ops.aten.convolution_backward_overrideable(
-            go, x, w, [1, 1], [1, 1], [1, 1], False, [0, 0], 1,
-            [True, True, False],
-        )
-        torch.xdna.synchronize()
-        return dw.cpu()
-
-    monkeypatch.setenv('XDNA_CPU_DW_BATCH_CHUNK', '0')
-    unsplit = backward_dw()
-    monkeypatch.setenv('XDNA_CPU_DW_BATCH_CHUNK', '1')
-    split = backward_dw()
-
-    torch.testing.assert_close(split, unsplit, rtol=0.02, atol=0.002)
+    rng = torch.Generator().manual_seed(20261004 + size)
+    x = (torch.randn(4, 64, size, size, generator=rng) / 16).contiguous(memory_format=torch.channels_last)
+    w = torch.randn(64, 64, 3, 3, generator=rng) / 32
+    dy = (torch.randn(x.shape, generator=rng) / 16).contiguous(memory_format=torch.channels_last)
+    params = ([1, 1], [1, 1], [1, 1], False, [0, 0], 1, [True, True, False])
+    cpu_bf16 = torch.ops.aten.convolution_backward(dy.bfloat16(), x.bfloat16(), w.bfloat16(), None, *params)
+    cpu_fp32 = torch.ops.aten.convolution_backward(dy, x, w, None, *params)
+    actual = torch.ops.aten.convolution_backward_overrideable(
+        dy.to('xdna', torch.bfloat16), x.to('xdna', torch.bfloat16), w.to('xdna', torch.bfloat16), *params)
+    torch.xdna.synchronize()
+    for name, got, bf, fp in zip(('dX', 'dW'), actual[:2], cpu_bf16[:2], cpu_fp32[:2], strict=True):
+        ok, error, bound = within(got.cpu(), bf, fp)
+        assert ok, f'{name}: {error} exceeds {bound}'
 
 
 def test_add_out_matches_cpu() -> None:
