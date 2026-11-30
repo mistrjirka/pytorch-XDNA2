@@ -112,6 +112,9 @@ SETUP
     }
     e.upsample_recipes[0].reset();
     e.transposed_splits[0]=split();StreamList transposed{split_stream,main};check(e,transposed);e.transposed_splits[0].reset();
+    const program_stream::Stream dual{"compact_phase_split","compact_phase_split:b8_h128_w128",
+        "--batch 8 --height 128 --width 128",std::nullopt};
+    e.compact_splits[0]=dual;check(e,{dual,main});e.compact_splits[0].reset();
     {  // the dY's phases for the dW: the phase run in the split's place
       WindowStream d;d.groups=1;d.wp=18;d.chunks=2;d.in_cin=128;d.phase=16;
       e.transposed_phases[0]=program_stream::Required<WindowStream>{d,c.select("conv3x3w",d.selectors()).needs};

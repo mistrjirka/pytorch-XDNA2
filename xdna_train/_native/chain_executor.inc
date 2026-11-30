@@ -7914,6 +7914,7 @@ struct Exec : ExecBase {
   std::vector<std::optional<UpsampleRecipe>> upsample_recipes = per_stage<std::optional<UpsampleRecipe>>();
   std::vector<std::optional<program_stream::Required<window_stream::Split>>> transposed_splits =
       per_stage<std::optional<program_stream::Required<window_stream::Split>>>();
+  std::vector<std::optional<program_stream::Stream>> compact_splits = per_stage<std::optional<program_stream::Stream>>();
   std::vector<std::optional<program_stream::Required<WindowStream>>> transposed_phases =
       per_stage<std::optional<program_stream::Required<WindowStream>>>();
   std::vector<window_inputs::Inputs> inputs = per_stage<window_inputs::Inputs>();
@@ -8000,6 +8001,8 @@ struct Exec : ExecBase {
   std::vector<window_inputs::OutputBuffer> output_plans = per_stage<window_inputs::OutputBuffer>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> merged = per_stage<std::shared_ptr<Conv3x3wPacked>>(), up_rows = per_stage<std::shared_ptr<Conv3x3wPacked>>();  // up_rows: FromUp's split output
   std::vector<std::shared_ptr<Conv3x3wPacked>> dxt_rows = per_stage<std::shared_ptr<Conv3x3wPacked>>();  // FromDxT: the split's rows
+  std::vector<std::shared_ptr<Conv3x3wPacked>> dxt_compact = per_stage<std::shared_ptr<Conv3x3wPacked>>();
+  std::vector<std::optional<allocation_version::Stamp>> dxt_source = per_stage<std::optional<allocation_version::Stamp>>();
   // FromDxT with phases: the phase run's identity prologue objects per chunk.
   std::vector<std::shared_ptr<Conv3x3wPacked>> dxt_objects = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   std::vector<std::vector<Rows>> mrows = per_stage<std::vector<Rows>>(), drows = per_stage<std::vector<Rows>>();
@@ -8213,6 +8216,7 @@ struct Exec : ExecBase {
     }
     transposed_splits[k].reset();
     transposed_phases[k].reset();
+    compact_splits[k].reset();
     if (const auto* split = S[k].input_plan.transposed()) {
       if (split->phases) {
         // The phase run (conv3x3w --phase) over dY's full grid: every position
@@ -8226,8 +8230,21 @@ struct Exec : ExecBase {
         transposed_phases[k] = program_stream::Required<WindowStream>{
             s, program_stream::catalogue().select("conv3x3w", s.selectors()).needs};
       } else {
-        transposed_splits[k] = window_stream::require_program(
-            window_stream::Split{gf.B, gf.wp, Grid::bw(cdy[k]) / 64, gf.H}, program_stream::catalogue());
+        const auto& outputs = order.at(size_t(split->operands.weight.reader))->out_meta;
+        const auto fits = [batch=gf.B](int64_t height, int64_t width, int64_t stride) {
+          const int64_t row_bytes = width * stride * 2;
+          return height <= (int64_t(1) << 22) / row_bytes &&
+                 row_bytes * height <= int64_t(kRegion) / batch;
+        };
+        if (cdy_r[k] == 3 && Grid::bw(cdy[k]) == 64 && outputs.size() > 1 && outputs[1].defined &&
+            gf.B % 8 == 0 && gf.B <= 512 && gf.H % 8 == 0 && gf.W <= 128 && gf.W % 2 == 0 &&
+            gf.B / 8 * (gf.H / 8) <= 1024 && fits(gf.H + 2, gf.wp, 64) && fits(g.H + 2, g.wp, 256)) {
+          compact_splits[k].emplace("compact_phase_split", c10::str("compact_phase_split:b",gf.B,"_h",gf.H,"_w",gf.W),
+                                    c10::str("--batch ",gf.B," --height ",gf.H," --width ",gf.W), std::nullopt);
+        } else {
+          transposed_splits[k] = window_stream::require_program(
+              window_stream::Split{gf.B, gf.wp, Grid::bw(cdy[k]) / 64, gf.H}, program_stream::catalogue());
+        }
       }
     }
   }
@@ -9690,6 +9707,8 @@ struct Exec : ExecBase {
     }
     targets[pre_stream[k]][0] = {dxt_x[k]};
     targets[pre_stream[k]][2] = {{dxt_rows[k]->bo, static_cast<uint64_t>((g.wp + 1) * 4 * Grid::bw(cdy[k]) * 2)}};
+    if (compact_splits[k])
+      targets[pre_stream[k]][3] = {{dxt_compact[k]->bo, static_cast<uint64_t>((g.wp + 1) * 64 * 2)}};
     return true;
   }
 
@@ -9725,7 +9744,20 @@ struct Exec : ExecBase {
       if (first < 0 || size_t(first + read) * 2 > r->npu->bytes)
         return skip("a transposed conv's dY the phase run cannot read");
     }
-    dxt_rows[k] = acquire_npu_out(rows.bytes);
+    if (compact_splits[k]) {
+      TORCH_CHECK(t.scalar_type() == at::kBFloat16 && t.is_contiguous() && !t.storage_offset() &&
+                      !t.is_neg() && !t.is_conj() && t.sizes().equals({gf.B,cdy_r[k],gf.H,gf.W}),
+                  "compact split: source is not the declared BF16 dY");
+      const uint64_t last_prefix = (uint64_t(gf.m_total - 2 * gf.wp - 3) * cyb + 4) * 2;
+      TORCH_CHECK(dxt_x[k].off <= r->npu->bytes && last_prefix <= r->npu->bytes - dxt_x[k].off,
+                  "compact split: declared dY raster is shorter than its last live C3 word");
+      dxt_source[k] = allocation_stamp(*allocation_from_tensor(t));
+      dxt_rows[k] = acquire_split_raster(rows.bytes,{g.B,g.H,g.W,256,0});
+      const auto read = row_bytes(g.groups * dw_stream::kGroupOutRows + dw_stream::direct_tail(g.wp),64);
+      dxt_compact[k] = acquire_split_raster(std::max(g.dbytes(64),read),{g.B,g.H,g.W,64,0});
+    } else {
+      dxt_rows[k] = acquire_npu_out(rows.bytes);
+    }
     if (rows.bytes > rows.written) {
       std::memset(static_cast<uint8_t*>(dxt_rows[k]->ptr) + rows.written, 0, rows.bytes - rows.written);
       TORCH_CHECK(shim_bo_sync_to_device(dxt_rows[k]->sub(rows.written, rows.bytes - rows.written)) == 0,
@@ -10211,6 +10243,7 @@ struct Exec : ExecBase {
           program_stages.push_back(catalogue.select(pool->merge).needs);
         }
         if (const auto& split = transposed_splits.at(k)) program_stages.push_back(split->needs);
+        if (const auto& compact = compact_splits.at(k)) program_stages.push_back(catalogue.select(*compact).needs);
         if (const auto& phases = transposed_phases.at(k)) program_stages.push_back(phases->needs);
         if (const auto& phase = phase_recipes.at(k)) {
           // Four phase windows and one merge per op; the block walk lives
@@ -10537,6 +10570,7 @@ struct Exec : ExecBase {
       if (S[k].input_plan.transposed()) {
         pre_stream[k] = stream.size();
         if (const auto& phases = transposed_phases.at(k)) add_stream(stream, phases->recipe);
+        else if (const auto& compact = compact_splits.at(k)) stream.push_back(*compact);
         else emit_split(transposed_splits.at(k).value(), dxt_rs[k]);
       }
       if (S[k].input_plan.phase()) emit_phase_windows(k);
@@ -10651,11 +10685,19 @@ struct Exec : ExecBase {
     // in place (dw_by_3x3, TransposedPhases).
     for (size_t k = 0; k < n_st; ++k) {
       const auto* split = S[k].input_plan.transposed();
-      if (!split || !split->phases) continue;
-      const int64_t c = 4 * Grid::bw(cdy[k]);
+      if (!split || (!split->phases && !compact_splits[k])) continue;
+      const auto& source = planned_tensor(split->operands.gradient);
       auto pr = std::make_shared<XdnaPhaseRows>();
-      pr->phases = g.rows_tensor(dxt_rows[k], c, c, true);
-      attach_phase_rows(planned_tensor(split->operands.gradient), std::move(pr));
+      if (compact_splits[k]) {
+        TORCH_CHECK(allocation_matches(dxt_source[k],*allocation_from_tensor(source)),
+                    "compact split: source changed before dW publication");
+        pr->dw_compact = g.row_value(dxt_compact[k],12,64,true);
+        pr->dw_compact->zero_channels = true;
+      } else {
+        const int64_t c = 4 * Grid::bw(cdy[k]);
+        pr->phases = g.rows_tensor(dxt_rows[k], c, c, true);
+      }
+      attach_phase_rows(source, std::move(pr));
       g_phase_rows_attached.fetch_add(1, std::memory_order_relaxed);
     }
     for (const auto& st : S)

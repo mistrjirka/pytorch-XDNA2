@@ -40,6 +40,7 @@ _PROGRAM_SOURCES["shared_program"] = tuple(dict.fromkeys((
     "halfword_copy.py", "halfword_copy_kernel.cc", "halfword_bits.h", "affine_word_copy.py",
     "adaptive_pool_stream_bits.h", "adaptive_pool_sweep.h", "adaptive_pool_sweep.py", "copy_engine.py", "dma_zero.py", "halfword_copy_rows.py", "halfword_raster_rows.py",
     "dw_logical_words.h", "dw_logical_project.py", "dw_logical_project_kernel.cc",
+    "compact_phase_split.py", "compact_phase_split_kernel.cc", "dw_pointwise_bits.h", "dw_pointwise_kernel.cc",
     "dense_sample_order.py", "dense_sample_fold.py", "dense_sample_fold_kernel.cc", "dense_sample_stream.py",
     "dense_sample_stream_kernel.cc", "dense_weight_pack.py", "dense_adam_fused.py", "conv_adam_fused.py", "conv4_adam_fused.py", "dense_window_layout.py",
     "dense_window_stream.py", "dense_window_worker.py", "float_bn.py",

@@ -421,6 +421,17 @@ def create_program_stream(request, family, options):
             complete(program,dma,marker)
         return ProgramStream(spec.key,types,emit)
 
+    if engine.name == 'compact_phase_split':
+        from compact_phase_split import CompactPhaseSplit, emit_compact_phase_split
+        spec = CompactPhaseSplit(**bind_stream_options(CompactPhaseSplit, options))
+        def byte_array(n): return np.ndarray[(n,), np.dtype[np.int8]]
+        types = (byte_array(spec.batch * spec.source_image_bytes), byte_array(4),
+                 byte_array(spec.batch * spec.padded_image_bytes),
+                 byte_array(spec.batch * spec.compact_image_bytes), marker_type)
+        def emit(program,dma,source,unused,padded,compact,marker):
+            emit_compact_phase_split(program,dma,source,padded,compact,marker,spec)
+        return ProgramStream(spec.key,types,emit)
+
     if engine.name == 'halfword_copy':
         from halfword_copy import (HalfwordCopy, HalfwordRaster, HalfwordRasterReplay, PairAssembly,
                                    emit_halfword_copy, emit_halfword_raster, emit_halfword_raster_replay,
@@ -1099,6 +1110,9 @@ def main():
     for field in ('stem_stride', 'stem_padding'):
         conv4_adam.add_argument('--'+field.replace('_','-'), type=int, required=False, default=None)
     kinds.add_parser('copy').add_argument('--row-copy', required=True)
+    compact_split = kinds.add_parser('compact_phase_split')
+    for field in ('batch', 'height', 'width'):
+        compact_split.add_argument('--'+field, type=int, required=True)
     halfword_copy = kinds.add_parser('halfword_copy')
     halfword_copy.add_argument('--halfword-copy', required=True)
     halfword_copy.add_argument('--raster-replay', default=argparse.SUPPRESS)

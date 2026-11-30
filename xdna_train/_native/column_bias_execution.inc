@@ -60,6 +60,22 @@ struct Exec final : ExecBase {
     if (read.producer && saved_sources) if (auto index = provenance->output(read))
       if (const auto* saved = saved_sources->find(row_declarations::Output{*read.producer, *index}))
         if (const auto* rows = std::get_if<PublishedRowSource>(saved)) source = *rows;
+    if (ordered_dw && recipe->compact()) {
+      const auto phase = phase_rows_of(*t);
+      if (phase && phase->dw_compact) {
+        // The old host phase pack implicitly materialized the original dY.
+        // Compact split publication does not: bind the original raster, not
+        // either of its phase rasters. Both descriptors use the same already
+        // selected column-bias fragment; no re-selection or transfer.
+        if (!source) source = capture_row_storage(t->storage().unsafeGetStorageImpl());
+        layout = source ? describe_row_storage(source->rows) : std::nullopt;
+        TORCH_CHECK(layout && row_declarations::same_view(source->view,read.view) &&
+                        published_rows_current(*t,*source),
+                    "compact split: ordered bias lacks the current original dY raster");
+        const auto& s = read.view.sizes;
+        recipe.emplace(s.at(0),s.at(1),s.at(2),s.at(3),*layout);
+      }
+    }
     if (recipe->compact()) {
       auto* allocation = xdna_allocation_of(t->storage().unsafeGetStorageImpl());
       if (!allocation || !allocation->bo || recipe->source_bytes() > allocation->bytes ||

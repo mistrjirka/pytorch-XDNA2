@@ -58,6 +58,26 @@ class ProgramRequestTest(unittest.TestCase):
                 self.assertEqual(emit.call_args.args[-1].tasks, tasks)
                 self.assertEqual(program.complete_stage.call_args.args[0], name)
 
+    def test_compact_phase_split_has_its_own_bounded_stream(self):
+        from compact_phase_split import CompactPhaseSplit
+        from program_catalogue import CompactPhaseSplitRequest
+        from program_streams import create_program_stream
+        from xdna_tools.design_sources import design_sources
+
+        request = ProgramRequest((CompactPhaseSplitRequest(),))
+        self.assertEqual(ProgramRequest.from_dict(request.to_dict()), request)
+        for batch in (8, 16, 64):
+            shape = CompactPhaseSplit(batch, 128, 128)
+            stream = create_program_stream(request, 'compact_phase_split', vars(shape))
+            self.assertEqual(stream.key, f'compact_phase_split_b{batch}_h128_w128')
+            self.assertEqual(shape.visits, 2 * batch)
+        for shape in ((128,128,128), (7,128,128), (8,127,128), (8,128,129)):
+            with self.subTest(shape=shape), self.assertRaises(ValueError):
+                CompactPhaseSplit(*shape)
+        names = {p.name for p in design_sources(Path(__file__).resolve().parents[1] / 'xdna_train/_designs',
+                                                'shared_program')}
+        self.assertTrue({'compact_phase_split.py', 'compact_phase_split_kernel.cc'} <= names)
+
     def test_compact_zero_accepts_only_aligned_bounded_dma_extents(self):
         from program_catalogue import HalfwordCopyRequest
         from program_streams import create_program_stream

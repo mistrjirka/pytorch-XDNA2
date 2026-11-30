@@ -33,6 +33,8 @@ IMAGE_ENGINES = {
     "conv4_adam": ImageEngineSpec("conv4_adam", "conv4_optimizer_engine", "conv4_adam_", "conv4_adam:"),
     "parameter_pack": ImageEngineSpec("parameter_pack", "parameter_pack_engine", "parameter_pack_", "parameter_pack:"),
     "copy": ImageEngineSpec("copy", "copy_engine", "copy_", "copy:"),
+    "compact_phase_split": ImageEngineSpec("compact_phase_split", "compact_phase_split_engine",
+                                           "compact_phase_split_", "compact_phase_split:"),
     "halfword_copy": ImageEngineSpec("halfword_copy", "halfword_copy_engine", "halfword_copy_", "halfword_copy:"),
     "adaptive_pool": ImageEngineSpec("adaptive_pool", "adaptive_pool_engine", "adaptive_pool_", "adaptive_pool:"),
     "adaptive_sweep": ImageEngineSpec("adaptive_sweep", "adaptive_sweep_engine", "adaptive_sweep_", "adaptive_sweep:"),
@@ -175,6 +177,11 @@ class HalfwordCopyRequest(CopyRequest):
 
 
 @dataclass(frozen=True)
+class CompactPhaseSplitRequest(CopyRequest):
+    name = "compact_phase_split"
+
+
+@dataclass(frozen=True)
 class FloatReduceRequest:
     name = "float_reduce"
     fragment_order = ('bf16','bf16_map','blocked','blocked_map','edge','float','map','norm','stats','relu','cast')
@@ -281,6 +288,8 @@ def parse_engine(value):
         return CopyRequest()
     if name == "halfword_copy":
         return HalfwordCopyRequest()
+    if name == "compact_phase_split":
+        return CompactPhaseSplitRequest()
     if name == "adaptive_sweep":
         return AdaptiveSweepRequest()
     if name == "max_pool_stripe":

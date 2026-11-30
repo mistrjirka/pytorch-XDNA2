@@ -310,6 +310,11 @@ def copy_engine():
     return create()
 
 
+def compact_phase_split_engine():
+    from compact_phase_split import compact_phase_split_engine as create
+    return create()
+
+
 def max_pool_stripe_engine():
     from max_pool_stripe import max_pool_stripe_engine as create
     return create()

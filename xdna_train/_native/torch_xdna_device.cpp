@@ -1887,6 +1887,9 @@ std::shared_ptr<XdnaStemRows> stem_rows_of(const at::Tensor& t, int64_t k, int64
 // only, else undefined), instead of a host phase split and pack.
 struct XdnaPhaseRows {
   at::Tensor phases, phase00;
+  // The dual split publishes the primary, unexpanded dW operand. It is not
+  // a CPU-readable tensor and never selects the padded-phase dW recipe.
+  std::shared_ptr<XdnaConvRows> dw_compact;
   // The view they were made from: another view of the storage is other data.
   std::vector<int64_t> sizes, strides;
   int64_t offset = 0;
@@ -3162,10 +3165,10 @@ void flush_for_npu_read(Conv3x3wPacked& b, const char* what) {
   b.host_dirty = false;
 }
 
-// Keep the three coherency classes separate but charge their idle BOs to
+// Keep the coherency classes separate but charge their idle BOs to
 // one byte budget. Live owners (including replay and published views) never
 // enter this pool and cannot be evicted.
-enum class PackedPoolKind : size_t { Input, Output, Rows };
+enum class PackedPoolKind : size_t { Input, Output, Rows, SplitRaster };
 void destroy_pooled_packed(Conv3x3wPacked* p) noexcept {
   auto* bo = p->bo;
   delete p; // release sub-BO handles before the parent handle
@@ -3186,6 +3189,7 @@ class PackedPool {
     if (tag) {
       const auto matching = std::find_if(first, end, [&](const auto& entry) { return entry.second->shape == *tag; });
       if (matching != end) first = matching;
+      else if (kind == PackedPoolKind::SplitRaster) return {nullptr, destroy_pooled_packed};
     }
     UnpooledPacked result(first->second, destroy_pooled_packed);
     pool.erase(first);
@@ -3213,7 +3217,7 @@ class PackedPool {
   const size_t limit_;
   const bool one_per_size_;
   mutable std::mutex mutex_;
-  std::array<std::multimap<size_t, Conv3x3wPacked*>, 3> bins_;
+  std::array<std::multimap<size_t, Conv3x3wPacked*>, 4> bins_;
   size_t bytes_ = 0;
 };
 PackedPool& packed_buffers() {
@@ -3353,6 +3357,28 @@ std::shared_ptr<Conv3x3wPacked> acquire_npu_out_fresh(size_t bytes, PackedPool& 
   }
   buf->host_dirty = false;  // the CPU only reads it
   return share_pooled_packed(std::move(buf), PackedPoolKind::Output, pool);
+}
+
+// The dual split writes just the aligned prefixes of live pixels. Every
+// other word must remain zero across exact-grid reuse. Neither host-written
+// rows nor general NPU outputs can supply that guarantee.
+std::shared_ptr<Conv3x3wPacked> acquire_split_raster(size_t bytes, const std::array<int64_t,5>& grid) {
+  constexpr auto kind = PackedPoolKind::SplitRaster;
+  auto buffer = packed_buffers().take(kind, bytes, &grid);
+  if (!buffer) {
+    ScopedNativeSpan cold("dw.compact_split_zero_halo");
+    buffer.reset(new Conv3x3wPacked());
+    buffer->bo = shim_bo_alloc(xdna_device(), nullptr, bytes, 2, 0);
+    TORCH_CHECK(buffer->bo, "compact split: cannot allocate its zero-halo raster: ", shim_last_error());
+    buffer->ptr = shim_bo_map(buffer->bo);
+    TORCH_CHECK(buffer->ptr, "compact split: cannot map its zero-halo raster: ", shim_last_error());
+    buffer->bytes = bytes;
+    buffer->shape = grid;
+    std::memset(buffer->ptr, 0, bytes);
+    TORCH_CHECK(shim_bo_sync_to_device(buffer->bo) == 0, "compact split: cannot initialize its zero halo: ", shim_last_error());
+  }
+  buffer->host_dirty = false;
+  return share_pooled_packed(std::move(buffer), kind);
 }
 
 // XDNA_CONV_DIRECT_INPUT=0 turns stage 6 off (convs pack every input).
@@ -11493,7 +11519,13 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     // them (the backward phase run, attached to dY), read in place, else a
     // host phase split.
     const auto pr = phase_rows_of(grad_output);
-    if (pr && pr->phases.defined() && shape(pr->phases) == selected.input) {
+    if (pr && pr->dw_compact) {
+      const auto& rows = *pr->dw_compact;
+      TORCH_CHECK(rows.row_stride == 64 && selected.input[1] == 12 && rows.wp == selected.input[3] + 2 &&
+                      rows.zero_padding && rows.zero_channels,
+                  "compact split: published rows do not cover the primary transposed dW input");
+      published.input = pr->dw_compact;
+    } else if (pr && pr->phases.defined() && shape(pr->phases) == selected.input) {
       x3 = pr->phases;
     } else if (pr && pr->phases.defined() && choices->padded && shape(pr->phases) == choices->padded->input) {
       selected = *choices->padded;
