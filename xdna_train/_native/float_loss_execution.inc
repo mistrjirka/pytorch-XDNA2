@@ -94,6 +94,17 @@ struct Exec final:ExecBase {
   bool direct_div_out() const {
     return operation.mode==float_loss_plan::Mode::DivCount && operation.scalar_inputs.at(0) && !fresh_output();
   }
+  void declare_input_formats(row_declarations::Table& table) const override {
+    if(operation.mode!=float_loss_plan::Mode::Widen || !operation.flat)return;
+    const auto& input=reads.at(0);
+    if(input.view.sizes.size()!=2 || !float_device_layout::compact_bytes(input.view))return;
+    const auto* write=provenance->output_write(input);
+    // Ask a matrix producer for compact egress, not a padded 1x1 raster.
+    // A matrix view of an image producer still uses the original row route.
+    if(write && std::holds_alternative<step_graph::Output>(write->origin) &&
+       row_declarations::same_view(write->view,input.view))
+      table.accept_input(node,input.argument,row_declarations::Formats::Planar);
+  }
   void declare_values(row_declarations::Table& table)const override {
     if(row_output)if(auto view=output_view(node,0,fresh_output()?std::nullopt:std::optional<size_t>{1}))
       table.declare({node,0},{*view,{node,row_output->rows,row_output->blocks,forward_row_values::Identity{}}});

@@ -6,6 +6,53 @@ import unittest
 
 
 class FloatLossPrepareRoute(unittest.TestCase):
+    def test_matrix_widen_requests_compact_egress_only_for_exact_fresh_writer(self):
+        native = Path(__file__).resolve().parents[1] / 'xdna_train/_native'
+        source = (native / 'float_loss_execution.inc').read_text()
+        method = source[source.index('  void declare_input_formats('):source.index('  void declare_values(')]
+        cpp = r'''
+#include <cassert>
+#include <memory>
+#include "float_loss_plan.h"
+#include "float_device_layout.h"
+#include "row_declarations.h"
+struct Base { virtual void declare_input_formats(row_declarations::Table&) const=0; };
+struct Exec: Base {
+  float_loss_plan::Operation operation{float_loss_plan::Mode::Widen, float_loss_plan::Reduction::None,
+      800, {}, std::nullopt, true};
+  const step_graph::Dataflow* provenance;
+  std::vector<step_graph::Read> reads;
+  size_t node=1;
+METHOD
+};
+int main() {
+  using namespace step_graph;
+  using row_declarations::Formats;
+  Tensor matrix;
+  matrix.sid=1;matrix.dtype="BFloat16";matrix.xdna=true;matrix.sizes={8,100};matrix.strides={100,1};
+  Dataflow flow;
+  flow.writes={{Write{matrix, Output{0}}},{}};
+  flow.reads={{},{Read{matrix, {0,{}}, 0}}};
+  const auto requested=[&]() {
+    Exec exec;exec.provenance=&flow;exec.reads=flow.reads[1];
+    row_declarations::Table table;
+    exec.declare_input_formats(table);table.resolve_consumers(flow);
+    return table.accepted_output({0,0});
+  };
+  assert(requested()==Formats::Planar);
+  flow.writes[0][0].view.sizes={8,100,1,1};
+  flow.writes[0][0].view.strides={100,1,1,1};
+  assert(requested()==Formats::Raster);
+  flow.writes[0][0]={matrix,AliasedOutput{0,{0,{}}}};
+  assert(requested()==Formats::Raster);
+}
+'''.replace('METHOD', method)
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / 'matrix_widen'
+            subprocess.run(['c++', '-std=c++20', '-I', str(native), '-x', 'c++', '-', '-o', str(binary)],
+                           input=cpp, text=True, check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_direct_stream_skips_frames_and_folded_snapshot_keeps_batches(self):
         native = Path(__file__).resolve().parents[1] / 'xdna_train/_native'
         source = (native / 'float_loss_execution.inc').read_text()
