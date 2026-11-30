@@ -25,19 +25,43 @@ class DwRowInputsTest(unittest.TestCase):
         source=r'''
 #include "dw_stream.h"
 #include "adam_layout.h"
+#include "allocation_version.h"
 #include <cassert>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <atomic>
 #define TORCH_CHECK(value,...) do{if(!(value))throw std::runtime_error("rejected captured rows");}while(false)
 struct Packed {void* ptr;size_t bytes;};
+using Conv3x3wPacked=Packed;
+struct DwBiasBo;
 struct XdnaConvRows {const uint16_t* base;Packed* npu;int64_t row_stride,margin,block_stride,strips,wp;};
-namespace at {struct Tensor {std::shared_ptr<XdnaConvRows> rows,phases;bool valid=true;bool defined()const{return valid;}};}
+namespace at {
+struct Tensor {
+  std::shared_ptr<XdnaConvRows> rows,phases;
+  bool valid=true;
+  bool defined()const{return valid;}
+  bool is_contiguous()const{return true;}
+  int storage_offset()const{return 0;}
+  bool is_neg()const{return false;}
+  bool is_conj()const{return false;}
+  struct Sizes {bool equals(const std::vector<int64_t>&)const{return true;}};
+  Sizes sizes()const{return {};}
+};
+}
+struct Allocation {
+  std::mutex packed_mutex;
+  std::shared_ptr<XdnaConvRows> imported_raster;
+  std::vector<int64_t> imported_raster_shape;
+  std::optional<allocation_version::Stamp> imported_raster_stamp;
+};
+bool is_xdna(const at::Tensor&){return false;}
+Allocation* allocation_from_tensor(const at::Tensor&){return nullptr;}
+bool allocation_matches(const std::optional<allocation_version::Stamp>&,Allocation&){return false;}
 '''+operands+r'''
 int lookups=0,phase_queries=0;
 std::shared_ptr<XdnaConvRows> conv_direct_input(const at::Tensor& tensor,bool){++lookups;return tensor.rows;}
 using Conv3x3wDwPlan=dw_stream::Plan;
-using Conv3x3wPacked=Packed;
 namespace program_selection {struct Program {};}
 namespace deferred_batches {struct Bound {};}
 '''+job_type+r'''
@@ -86,6 +110,13 @@ int main(){
     assert(rejected);lookups=phase_queries=0;
     auto captured=Runtime::prepare_row_inputs(p,{at::Tensor{x},at::Tensor{y}});
     assert(!captured.input && captured.gradient==y && !p.x_rs && lookups==2);--x->wp;
+  }
+  {
+    // Four padded phases share one physical split row, not four blocks.
+    auto p=plan();
+    auto split=std::make_shared<XdnaConvRows>(XdnaConvRows{data.data()+5*256,&storage,256,5,0,1,4});
+    auto captured=Runtime::prepare_row_inputs(p,{CapturedDwRows{split},CapturedDwRows{y}});
+    assert(captured.input==split && p.x_rs==256 && p.x_bs==0 && !p.x_host);
   }
   {
     auto p=plan();p.wp=100;
