@@ -53,6 +53,22 @@ inline bool ready_image(const step_graph::Read& read) {
 inline bool ready_mask(const step_graph::Read& read) {
   return ready_image(read) || (!read.producer && !read.view.pending && read.view.ready_relu_mask);
 }
+// An original bare ReLU of a plain linear result can use its producer's
+// signs. Bind the actual mask at execution; do not strip a BN affine.
+inline bool declared_relu_mask(const step_graph::Graph& graph, const step_graph::Dataflow& flow,
+                               const step_graph::Read& mask) {
+  if (ready_mask(mask)) return true;
+  if (!mask.producer || graph.at(*mask.producer).op != "aten::relu_.") return false;
+  const auto* source = flow.read(*mask.producer, 0);
+  if (!source || !source->producer || source->view.sid != mask.view.sid) return false;
+  const auto& op = graph.at(*source->producer).op;
+  return op == "aten::convolution_overrideable." || op == "xdna::_dense_linear.";
+}
+inline bool direct_dense_gradient(const step_graph::Dataflow& flow, const step_graph::Read& grad) {
+  const auto* write = flow.output_write(grad);
+  const auto* output = write ? std::get_if<step_graph::Output>(&write->origin) : nullptr;
+  return output && output->index == 0 && channel_writes::whole_reshape(write->view, grad.view);
+}
 inline bool same_image(const step_graph::Tensor& view,const step_graph::Tensor& rows) {
   return view.xdna && rows.xdna && view.dtype=="BFloat16" && view.dtype==rows.dtype &&
       view.offset==0 && rows.offset==0 && view.sizes.size()==4 && view.sizes==rows.sizes &&

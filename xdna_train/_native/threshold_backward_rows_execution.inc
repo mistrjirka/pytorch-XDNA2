@@ -44,9 +44,13 @@ struct Exec final : ExecBase {
   }
 
   at::Tensor owner(size_t i,const at::Tensor& tensor) const {
-    if (i!=1 || !reads[i].view.ready_relu_mask) return tensor;
-    return threshold_relu_mask_source(tensor.storage().unsafeGetStorageImpl(),tensor.sizes(),tensor.strides(),
-                                      tensor.storage_offset());
+    if (i != 1) return tensor;
+    auto source = threshold_relu_mask_source(tensor.storage().unsafeGetStorageImpl(),tensor.sizes(),tensor.strides(),
+                                            tensor.storage_offset());
+    // An original ReLU may already have published real result rows. Both
+    // sources are valid for the mask; a pending affine is neither one.
+    if (source.defined() || reads[i].view.ready_relu_mask) return source;
+    return tensor;
   }
 
   bool prepare_data() {
@@ -67,7 +71,8 @@ struct Exec final : ExecBase {
       if (!source[i] || !published_rows_current(row_owners[i],*source[i])) return skip("threshold read is not resident");
       if (i==0 && reads[0].producer) {
         const auto& name=order.at(*reads[0].producer)->op.schema().name();
-        if ((name=="xdna::_broadcast_pixels" || name=="aten::max_pool2d_with_indices_backward") &&
+        if ((name=="xdna::_broadcast_pixels" || name=="aten::max_pool2d_with_indices_backward" ||
+             name=="xdna::_dense_linear") &&
             (!source[i]->rows.zero_padding ||
              (channels%Grid::bw(channels)!=0 && !source[i]->rows.zero_channels)))
           return skip("threshold producer did not publish zero-padded dY");

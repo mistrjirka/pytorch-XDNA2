@@ -1623,7 +1623,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       const auto* saved=dataflow.read(size_t(i),1);
       if (grad && saved && grid_ok(&grad->view) && whole(&saved->view) && whole(&*n.out[0]) &&
           grad->view.sizes==saved->view.sizes && grad->view.sizes==n.out[0]->sizes &&
-          threshold_backward_rows::ready_mask(*saved)) {
+          threshold_backward_rows::declared_relu_mask(g,dataflow,*saved)) {
         bool direct=false;
         if (grad->producer) {
           const auto writer=*grad->producer;
@@ -1634,6 +1634,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           else if (p.tiled_pool_backwards.count(writer) ||
                    (p.stripe_pools.count(writer) && p.stripe_pools.at(writer).backward))
             direct=threshold_backward_rows::direct_gradient(dataflow,*grad,std::nullopt);
+          else if (p.dense_linears.count(writer))
+            direct=threshold_backward_rows::direct_dense_gradient(dataflow,*grad);
         }
         const bool finished=direct || threshold_backward_rows::finished_gradient(g,dataflow,*grad,
             [&](size_t writer)->const Tensor* {

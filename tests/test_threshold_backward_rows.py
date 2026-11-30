@@ -155,6 +155,23 @@ int main() {
   graph[1].args[1]=Value::integer(2);
   assert(!admits());
 
+  // A dense singleton result and in-place bare ReLU keep the exact writer
+  // identities; a same-shaped affine producer is not a bare mask.
+  auto dense_grad=matrix; dense_grad.sid=grad.sid;
+  Graph direct={{"xdna::_dense_linear.",1,{},{},{matrix},{-1}},
+                {"aten::relu_.",2,{t(matrix)},{0},{},{0}},
+                {"xdna::_dense_linear.",3,{},{},{dense_grad},{-1}},
+                {"aten::threshold_backward.",4,{t(grad),t(image),Value::integer(0)},{},{result},{-1}}};
+  auto step=trace(direct);
+  assert(declared_relu_mask(direct,step,*step.read(3,1)));
+  assert(direct_dense_gradient(step,*step.read(3,0)));
+  direct[0].op="aten::native_batch_norm.";
+  step=trace(direct);
+  assert(!declared_relu_mask(direct,step,*step.read(3,1)));
+  direct[3].args[0].t.strides[0]=4097;
+  step=trace(direct);
+  assert(!direct_dense_gradient(step,*step.read(3,0)));
+
   // Spatial-head's out= broadcast is the exact aliased output event, not
   // the previous contents of the destination or a later mutation.
   auto spatial=grad;
