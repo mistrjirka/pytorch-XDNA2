@@ -1,0 +1,13 @@
+{
+  "B": {
+    "design": "552b58f72a58ecfd",
+    "native": "~/.cache/torch-xdna2/native/_torch_xdna2_f8f10d2b82b7caf4/_torch_xdna2_f8f10d2b82b7caf4.so"
+  },
+  "models": {
+    "conv_autoencoder": {"directory": "~/.cache/torch-xdna2/gates/bn-prenarrow-bias/refs-conv_autoencoder", "check_step": 4},
+    "resnet18": {"directory": "~/.cache/torch-xdna2/gates/bn-prenarrow-bias/refs-resnet18", "check_step": 4},
+    "style_net": {"directory": "~/.cache/torch-xdna2/gates/style-direct/refs", "check_step": 5},
+    "unet": {"directory": "~/.cache/torch-xdna2/gates/bn-prenarrow-bias/fold-layout-integration/tensors", "check_step": 4},
+    "vgg11_128": {"directory": "~/programy/torch-xdna2-evidence/gates/vgg-zoo-lr.QS83d9/refs", "check_step": 4}
+  }
+}

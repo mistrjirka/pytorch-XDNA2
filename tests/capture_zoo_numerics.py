@@ -206,8 +206,7 @@ def capture(model_name, directory, steps, backend, total_steps):
     output = directory / backend
     output.mkdir(parents=True, exist_ok=True)
     (output / 'identity.json').write_text(json.dumps(identity) + '\n')
-    if model_name == 'vgg11_128':
-        (output / 'fixture.json').write_text(json.dumps(vgg_fixture_identity()) + '\n')
+    vgg_losses = {} if model_name == 'vgg11_128' else None
     for step in range(1, total_steps + 1):
         print(f'NUMERICS_BEGIN step {step}', flush=True)
         start = time.perf_counter()
@@ -240,8 +239,14 @@ def capture(model_name, directory, steps, backend, total_steps):
             del recorder
         optimizer.step()
         synchronize()
-        print(backend, 'step', step, 'loss', loss.item(), flush=True)
+        value = loss.item()
+        if vgg_losses is not None:
+            vgg_losses[step] = value
+        print(backend, 'step', step, 'loss', value, flush=True)
         print(f'NUMERICS_END step {step} wall_s {time.perf_counter()-start:.9f}', flush=True)
+    if vgg_losses is not None:
+        (output / 'losses.json').write_text(json.dumps(vgg_losses) + '\n')
+        (output / 'fixture.json').write_text(json.dumps(vgg_fixture_identity()) + '\n')
 
 
 def main():

@@ -14,6 +14,7 @@ import torch
 from capture_zoo_numerics import capture_unet_step, model_zoo
 from npu_tolerance import within
 from zoo_fixture import vgg_fixture_identity, zoo_adam_lr
+from zoo_observations import tensor_hash, write_vgg_observation
 
 
 def reference(root, platform, step):
@@ -36,12 +37,20 @@ def main():
     total=args.steps or args.check_step
     if total<args.check_step: parser.error('steps must include the check step')
     args.output.mkdir(parents=True, exist_ok=True)
+    vgg_losses = None
     if args.model == 'vgg11_128':
         fixture = vgg_fixture_identity()
+        loss_refs = []
         for backend in ('cpu_bf16', 'cpu_fp32'):
-            receipt = args.references / backend / 'fixture.json'
+            root = args.references / backend
+            receipt = root / 'fixture.json'
             if not receipt.is_file() or json.loads(receipt.read_text()) != fixture:
                 parser.error(f'VGG reference fixture mismatch: {receipt}; expected {fixture}')
+            losses = json.loads((root / 'losses.json').read_text())
+            if not all(str(s) in losses for s in range(1, total+1)):
+                parser.error(f'VGG reference lacks a loss through step {total}: {root}')
+            loss_refs.append(losses)
+        vgg_losses = {}
         (args.output / 'fixture.json').write_text(json.dumps(fixture) + '\n')
     torch.set_num_threads(4)
     torch.manual_seed(0)
@@ -118,6 +127,11 @@ def main():
         if args.pinned_design and receipt.exists():
             raise RuntimeError(f'pinned design {design} requested a missing program asset')
         print(f'STYLE_END {step} {elapsed:.9f} {value:.9f} {cpu_elapsed:.9f}', flush=True)
+        if vgg_losses is not None:
+            sampled = torch.tensor(value, dtype=torch.float32)
+            refs = [torch.tensor(r[str(step)], dtype=torch.float32) for r in loss_refs]
+            vgg_losses[step] = dict(value=value, sha256=tensor_hash(sampled), parity=within(sampled, *refs), checked=checked)
+            (args.output / 'loss-observations.json').write_text(json.dumps(vgg_losses) + '\n')
         if not checked:
             continue
         if capture_bn:
@@ -130,8 +144,9 @@ def main():
                 hook.remove()
             tensors = {name: p.grad.detach().cpu() for name, p in model.named_parameters() if p.grad is not None}
             tensors['loss'] = loss.detach().cpu()
-            torch.save(dict(values=tensors, module={name: t.detach().cpu() for name, t in observed.items()}, streams=stream),
-                       args.output / f'step-{step}.pt')
+            modules = {name: t.detach().cpu() for name, t in observed.items()}
+            if args.model != 'vgg11_128':
+                torch.save(dict(values=tensors, module=modules, streams=stream), args.output / f'step-{step}.pt')
         expected_key = 'float_elementwise:div_out_155520'
         present = any(s['key'] == expected_key for job in stream for s in job['streams'])
         if args.model == 'style_net':
@@ -141,6 +156,8 @@ def main():
         checks = {key: within(tensors[key], bf16[key], fp32[key]) for key in tensors}
         (args.output / f'checks-{step}.json').write_text(json.dumps(checks) + '\n')
         bad = {key: value for key, value in checks.items() if not value[0]}
+        if args.model == 'vgg11_128':
+            write_vgg_observation(args.output, args.references, step, tensors, modules, model, stream, checks)
         any_failed |= bool(bad)
         print('STYLE_CHECK', step, len(checks)-len(bad), '/', len(checks), bad, flush=True)
     raise SystemExit(int(any_failed))

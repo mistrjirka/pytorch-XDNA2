@@ -43,7 +43,7 @@ def main():
         for model,reference in config['models'].items():
             if model in unmatched and arm!='B1': continue
             out=args.output/arm/model
-            library=Path(build['native']).resolve(strict=True)
+            library=Path(build['native']).expanduser().resolve(strict=True)
             identity=dict(native=library.stem,design=build['design'])
             if (out/'timings.json').is_file():
                 assert json.loads((out/'identity.json').read_text())==identity
@@ -67,7 +67,7 @@ def main():
             step=reference['check_step']
             if model=='vgg11_128': env['XDNA_STREAMING_LINEAR']='1'
             command=[py,str(tests/'_main7_cached_native.py'),str(tests/'run_style_direct_abba.py'),
-                     str(out),reference['directory'],'--model',model,'--check-step',str(step),
+                     str(out),str(Path(reference['directory']).expanduser()),'--model',model,'--check-step',str(step),
                      '--steps','8','--direct']
             if arm.startswith('A'):
                 command+=['--pinned-design',build['design']]
