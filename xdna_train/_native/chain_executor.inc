@@ -10628,9 +10628,23 @@ struct Exec : ExecBase {
   }
 
   void results() {
-    for(const auto& stage:canonical_rows_sources)for(const auto& source:stage)if(source.rows)
+    for(const auto& stage:canonical_rows_sources)for(const auto& source:stage)if(source.rows) {
       TORCH_CHECK(source.tensor && source.stamp && allocation_matches(source.stamp,*allocation_from_tensor(*source.tensor)),
           "backward canonical source changed during dispatch");
+      const auto& tensor=*source.tensor;
+      // dX already paid for the canonical dY import. Publish only the
+      // completed, whole 1x1 raster; the dW rechecks its grid and extent.
+      if(tensor.dim()==4 && tensor.size(1)<=128 && tensor.size(2)==1 && tensor.size(3)==1) {
+        auto rows=g.row_value(source.rows,tensor.size(1),0,true);
+        rows->zero_channels=true;
+        auto* allocation=allocation_from_tensor(tensor);
+        std::lock_guard<std::mutex> lock(allocation->packed_mutex);
+        TORCH_CHECK(allocation_matches(source.stamp,*allocation),"backward dY raster changed before publication");
+        allocation->imported_raster=std::move(rows);
+        allocation->imported_raster_shape=tensor.sizes().vec();
+        allocation->imported_raster_stamp=source.stamp;
+      }
+    }
     g_chain_bwd_runs.fetch_add(1, std::memory_order_relaxed);
     phase.emplace("npu_chain.bwd_results");
     for (const auto& exact : bn_exact_copies)

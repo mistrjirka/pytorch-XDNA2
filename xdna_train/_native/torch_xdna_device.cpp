@@ -3902,7 +3902,7 @@ struct XdnaConv3x3wDwRuntime {
         const auto source=input ? direct_x(p,tensor) : tensor;
         if (source.defined()) {
           rows=conv_direct_input(source,true);
-          if(!rows && input && !p.stride2 && is_xdna(tensor) && tensor.is_contiguous() &&
+          if(!rows && (!input || !p.stride2) && is_xdna(tensor) && tensor.is_contiguous() &&
              !tensor.storage_offset() && !tensor.is_neg() && !tensor.is_conj()) {
             if(auto* allocation=allocation_from_tensor(tensor)) {
               std::lock_guard<std::mutex> lock(allocation->packed_mutex);
