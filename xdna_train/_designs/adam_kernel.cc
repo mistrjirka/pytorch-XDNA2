@@ -24,110 +24,12 @@
 
 #include <stdint.h>
 #include <aie_api/aie.hpp>
+#include "weight_quantize16.h"
 
 enum { PRM_NSTEP, PRM_IBC2, PRM_EPS, PRM_C1, PRM_B2, PRM_C2, PRM_WD, PRM_DECAY };
 constexpr int kChunk = 1024;
 
-using vf = aie::vector<float, 16>;
-using vi = aie::vector<int32_t, 16>;
-
-static inline vf mulf(vf a, vf b) { return aie::mul(a, b).template to_vector<float>(); }
-static inline vf bcast(float v) { return aie::broadcast<float, 16>(v); }
-static inline vi ibcast(int32_t v) { return aie::broadcast<int32_t, 16>(v); }
-
-// bf16 bits -> fp32 (exact).
-static inline vf load_bf16(const bfloat16 *p) {
-  aie::accum<accfloat, 16> a;
-  a.from_vector(aie::load_v<16>(p));
-  return a.template to_vector<float>();
-}
-// fp32 rounded to bf16, nearest even, kept in the upper 16 bits (integer ops:
-// no rounding-mode dependence).  A NaN stays NaN (a signalling NaN with only
-// low mantissa bits could round to inf: torch gives NaN there; not seen from
-// these inputs).
-// Shifts only: Peano cannot lower a 16-lane integer bit_and (G_AND <8 x s64>).
-static inline vi round_bits(vf x) {
-  const vi b = aie::vector_cast<int32_t>(x);
-  const vi h = aie::downshift(b, 16);
-  const vi lsb = aie::sub(h, aie::upshift(aie::downshift(h, 1), 1));  // h & 1 (arithmetic shift)
-  return aie::add(aie::add(b, ibcast(0x7fff)), lsb);
-}
-static inline vf round_bf16(vf x) {
-  return aie::vector_cast<float>(aie::upshift(aie::downshift(round_bits(x), 16), 16));
-}
-static inline void store_bf16(bfloat16 *p, vf x) {
-  // The upper 16 bits after an arithmetic shift are an int16 (no saturation).
-  aie::accum<acc32, 16> a;
-  a.from_vector(aie::downshift(round_bits(x), 16));
-  aie::store_v(reinterpret_cast<int16_t *>(p), a.template to_vector<int16_t>(0));
-}
-// 1 / sqrt(x), x > 0 normal: bit-trick guess (0.2 %), 3 Newton steps.
-static inline vf rsqrt(vf x) {
-  vf y = aie::vector_cast<float>(aie::sub(ibcast(0x5f3759df), aie::downshift(aie::vector_cast<int32_t>(x), 1)));
-  const vf hx = mulf(x, bcast(0.5f));
-  for (int it = 0; it < 3; ++it) y = mulf(y, aie::sub(bcast(1.5f), mulf(hx, mulf(y, y))));
-  return y;
-}
-// 1 / x, x > 0 normal: bit-trick guess (12 %), 4 Newton steps.
-static inline vf recip(vf x) {
-  vf y = aie::vector_cast<float>(aie::sub(ibcast(0x7ef311c3), aie::vector_cast<int32_t>(x)));
-  for (int it = 0; it < 4; ++it) y = mulf(y, aie::sub(bcast(2.f), mulf(x, y)));
-  return y;
-}
-
-// bfp16ebs8 groups of 8 bf16 values: one exponent byte (the largest
-// biased exponent e_max), then 8 int8 mantissas RNE(f 2^(133 - e_max))
-// clamped to [-128, 127], as conv_pack.cpp's
-// xdna_conv3x3w_pack_weights_plan_bfp16.  With M the significand with its
-// hidden bit (value M 2^(max(e, 1) - 134)), that is M >> (e_max + 1 -
-// max(e, 1)) rounded to nearest even: integer ops only (no rounding-mode
-// dependence, bf16 subnormals as the host packer).  16 groups at once, one
-// per lane: rows[l] holds value l of each group.  AIE2P has no per-lane
-// variable shift: the shift is 4 selects of constant shifts (8, 4, 2, 1).
-static inline vi widen(aie::vector<int16_t, 16> x) { return aie::unpack(x); }
-static inline aie::vector<int16_t, 16> narrow(vi x) {
-  aie::accum<acc32, 16> a;
-  a.from_vector(x);
-  return a.template to_vector<int16_t>(0);
-}
-// x >> s per lane, s in [0, 15].
-static inline vi shift_right_lanes(vi x, vi s) {
-  for (int k = 8; k > 0; k >>= 1) {
-    const auto take = aie::ge(s, ibcast(k));
-    x = aie::select(x, aie::downshift(x, k), take);
-    s = aie::select(s, aie::sub(s, ibcast(k)), take);
-  }
-  return x;
-}
-// The 15 magnitude bits of a sign-extended bf16 pattern (b & 0x7FFF).
-static inline vi magnitude(vi b) { return aie::sub(b, aie::upshift(aie::downshift(b, 15), 15)); }
-
-// q[0] = the exponent bytes, q[1 + l] = the mantissas of value l (int16 lanes).
-// Shared by native-state, flat and bias packing. Only pointers cross the
-// call; the vector temporaries stay within the quantizer.
-static inline __attribute__((noinline)) void quantize16(const aie::vector<int16_t, 16> *rows, int16_t (*q)[16]) {
-  vi emax = ibcast(0);
-  #pragma clang loop unroll(disable)
-  for (int l = 0; l < 8; ++l) emax = aie::max(emax, aie::downshift(magnitude(widen(rows[l])), 7));
-  aie::store_v(q[0], narrow(emax));
-  const vi emax1 = aie::add(emax, ibcast(1));
-  #pragma clang loop unroll(disable)
-  for (int l = 0; l < 8; ++l) {
-    const vi b = widen(rows[l]);
-    const vi a = magnitude(b);
-    const vi e = aie::downshift(a, 7);
-    const auto normal = aie::gt(e, ibcast(0));
-    const vi m = aie::add(aie::sub(a, aie::upshift(e, 7)), aie::select(ibcast(0), ibcast(0x80), normal));
-    const vi sh = aie::min(aie::sub(emax1, aie::max(e, ibcast(1))), ibcast(15));
-    // M with 16 fraction bits, shifted, then rounded as round_bits.
-    const vi x = shift_right_lanes(aie::upshift(m, 16), sh);
-    const vi h = aie::downshift(x, 16);
-    const vi lsb = aie::sub(h, aie::upshift(aie::downshift(h, 1), 1));
-    vi r = aie::downshift(aie::add(aie::add(x, ibcast(0x7fff)), lsb), 16);
-    r = aie::select(r, aie::sub(ibcast(0), r), aie::lt(b, ibcast(0)));
-    aie::store_v(q[1 + l], narrow(aie::max(aie::min(r, ibcast(127)), ibcast(-128))));
-  }
-}
+using xdna_pack::quantize16;
 
 extern "C" {
 
@@ -228,7 +130,10 @@ void adam_params(const bfloat16 *__restrict in, float *__restrict prm) {
 
 #endif
 
+}  // extern "C"
+
 #if defined(ADAM_ONLY) || defined(DENSE_ADAM_ONLY) || defined(CONV_ADAM_ONLY)
+namespace xdna_adam {
 // 32 lanes match the fp32 multiply emulation, which always works on 32 lanes
 // (aie_api muls_per_mul): a 16-lane loop wasted half of every multiply.
 // No in-loop branches: on 32-lane vectors they make wide PHIs, and Peano's
@@ -236,49 +141,53 @@ void adam_params(const bfloat16 *__restrict in, float *__restrict prm) {
 // cost about 15 KB of code.
 using vf32 = aie::vector<float, 32>;
 using vi32 = aie::vector<int32_t, 32>;
-static inline vf32 mul32(vf32 a, vf32 b) { return aie::mul(a, b).template to_vector<float>(); }
-static inline vf32 bc32(float v) { return aie::broadcast<float, 32>(v); }
-static inline vi32 ibc32(int32_t v) { return aie::broadcast<int32_t, 32>(v); }
-static inline vf32 load32(const bfloat16 *p) {
+inline vf32 mul32(vf32 a, vf32 b) { return aie::mul(a, b).template to_vector<float>(); }
+inline vf32 bc32(float v) { return aie::broadcast<float, 32>(v); }
+inline vi32 ibc32(int32_t v) { return aie::broadcast<int32_t, 32>(v); }
+inline vf32 load32(const bfloat16 *p) {
   aie::accum<accfloat, 32> a;
   a.from_vector(aie::load_v<32>(p));
   return a.template to_vector<float>();
 }
-static inline vi32 round_bits32(vf32 x) {
+// Keep the leaf transforms in their phase; at -Oz, external linkage
+// otherwise outlines them and adds wide-vector argument spills.
+inline __attribute__((always_inline)) vi32 round_bits32(vf32 x) {
   const vi32 b = aie::vector_cast<int32_t>(x);
   const vi32 h = aie::downshift(b, 16);
   const vi32 lsb = aie::sub(h, aie::upshift(aie::downshift(h, 1), 1));
   return aie::add(aie::add(b, ibc32(0x7fff)), lsb);
 }
-static inline vf32 round32(vf32 x) {
+inline __attribute__((always_inline)) vf32 round32(vf32 x) {
   return aie::vector_cast<float>(aie::upshift(aie::downshift(round_bits32(x), 16), 16));
 }
-static inline void store32(bfloat16 *p, vf32 x) {
+inline void store32(bfloat16 *p, vf32 x) {
   aie::accum<acc32, 32> a;
   a.from_vector(aie::downshift(round_bits32(x), 16));
   aie::store_v(reinterpret_cast<int16_t *>(p), a.template to_vector<int16_t>(0));
 }
-static inline vf32 rsqrt32(vf32 x) {
+inline __attribute__((always_inline)) vf32 rsqrt32(vf32 x) {
   vf32 y = aie::vector_cast<float>(aie::sub(ibc32(0x5f3759df), aie::downshift(aie::vector_cast<int32_t>(x), 1)));
   const vf32 hx = mul32(x, bc32(0.5f));
   for (int it = 0; it < 3; ++it) y = mul32(y, aie::sub(bc32(1.5f), mul32(hx, mul32(y, y))));
   return y;
 }
-static inline vf32 recip32(vf32 x) {
+inline __attribute__((always_inline)) vf32 recip32(vf32 x) {
   vf32 y = aie::vector_cast<float>(aie::sub(ibc32(0x7ef311c3), aie::vector_cast<int32_t>(x)));
   for (int it = 0; it < 4; ++it) y = mul32(y, aie::sub(bc32(2.f), mul32(x, y)));
   return y;
 }
 // Store the unrounded FP32 intermediates at the call boundary. The two
-// phases never keep live vector registers in the caller.
+// phases never keep live vector registers in the caller. Legacy and fused
+// convolution use the same FP32-gradient ABI and co-link one copy. Keep the
+// compact BF16-gradient dense path inlined, as before.
 #ifdef DENSE_ADAM_ONLY
-#define ADAM_PHASE inline __attribute__((always_inline))
+#define ADAM_PHASE static inline __attribute__((always_inline))
 using gradient_lane = bfloat16;
 #else
-#define ADAM_PHASE __attribute__((noinline))
+#define ADAM_PHASE inline __attribute__((noinline))
 using gradient_lane = float;
 #endif
-static ADAM_PHASE void adam_moments(const gradient_lane *g, const bfloat16 *s,
+ADAM_PHASE void adam_moments(const gradient_lane *g, const bfloat16 *s,
                                    bfloat16 *out, const float *prm, float *tile) {
   const vf32 c1 = bc32(prm[PRM_C1]), b2 = bc32(prm[PRM_B2]), c2 = bc32(prm[PRM_C2]);
   const vf32 wd = bc32(prm[PRM_WD]), decay = bc32(prm[PRM_DECAY]);
@@ -303,13 +212,19 @@ static ADAM_PHASE void adam_moments(const gradient_lane *g, const bfloat16 *s,
   store32(out + 2 * kChunk, v);
 }
 
-static ADAM_PHASE void adam_parameter(bfloat16 *out, const float *prm, const float *tile) {
+ADAM_PHASE void adam_parameter(bfloat16 *out, const float *prm, const float *tile) {
   const auto v = aie::load_v<32>(tile + 64);
   const auto den = aie::add(mul32(mul32(v, rsqrt32(aie::max(v, bc32(1e-30f)))),
                                   bc32(prm[PRM_IBC2])), bc32(prm[PRM_EPS]));
   const auto update = mul32(mul32(bc32(prm[PRM_NSTEP]), aie::load_v<32>(tile + 32)), recip32(den));
   store32(out, aie::add(aie::load_v<32>(tile), update));
 }
+#undef ADAM_PHASE
+}  // namespace xdna_adam
+
+using xdna_adam::adam_moments;
+using xdna_adam::adam_parameter;
+extern "C" {
 
 #ifdef DENSE_ADAM_ONLY
 // One writable quad holds four [P | M | V | compact G] records. As each
@@ -358,7 +273,5 @@ void adam_chunk(const bfloat16 *__restrict in, bfloat16 *__restrict out, const f
   }
 }
 #endif
-#undef ADAM_PHASE
-
-#endif
 }  // extern "C"
+#endif

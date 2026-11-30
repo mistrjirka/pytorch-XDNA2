@@ -1,9 +1,9 @@
-// Reuse the exact integer quantizer of native-state packing. No *_ONLY
-// entry-point macro is set here, so this does not add Adam or pack_half bodies.
-#include "adam_kernel.cc"
+#include "weight_quantize16.h"
 #include "fp32_bf16_bits.h"
 #include "adaptive_pool_bits.h"
 #include "gradient_norm_leaf.h"
+
+using xdna_pack::quantize16;
 
 // Norm folds are unsigned magnitudes. Use the same exact FP32 adder as
 // bias gathering, clearing signs as the norm's positive-only adder does.
