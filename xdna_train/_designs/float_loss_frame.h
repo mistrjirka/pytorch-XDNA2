@@ -91,55 +91,44 @@ static inline void evaluate(const uint32_t* input,uint32_t* output) {
 #endif
   uint32_t acc=input[6]?0:input[5];
 #if defined(__AIE_ARCH__) && defined(FLOAT_SIGMOID_VECTOR)
-  // Vectorize the per-element transcendental of the sigmoid/log-sigmoid
-  // map. Only images whose streams use sigmoid/log-sigmoid modes define
-  // FLOAT_SIGMOID_VECTOR; other images keep the exact scalar loop below
-  // so unrelated image sizes (and whole-step selection) do not move.
-  // Cheap selects, adds and the final narrowing stay scalar; only
-  // exp, log1p and the sigmoid divide take the vector path.
+  // Only the sigmoid engine has the vector math fragment. Pad its final
+  // lanes and keep the same exp/log approximation for all live elements.
   if(mode==sigmoid_element || mode==log_sigmoid_element) {
-    alignas(64) uint32_t aval[16], eval[16], num[16], den[16], outv[16];
-    const uint32_t ascalar=input[8]?input[64]:0;
-    unsigned i=0;
-    for(;i+16<=count;i+=16) {
-      #pragma clang loop unroll(disable)
-          for(unsigned j=0;j<16;++j) {
-        const uint32_t a=input[8]?ascalar:input[64+i+j];
-        aval[j]=a;
-        num[j]=a&0x7fffffffu;
-      }
-      for(unsigned j=0;j<16;++j)eval[j]=num[j]|0x80000000u;
+    alignas(64) uint32_t tail[16]{}, eval[16], num[16], den[16], outv[16];
+    const auto ascalar=aie::broadcast<uint32_t,16>(input[8]?input[64]:0);
+    for (unsigned i=0;i<count;i+=16) {
+      const unsigned live=count-i<16?count-i:16;
+      if (!input[8] && live<16) __builtin_memcpy(tail,input+64+i,live*sizeof(uint32_t));
+      const auto a=input[8]?ascalar:aie::load_v<16>(live==16?input+64+i:tail);
+      const auto magnitude=aie::bit_and(0x7fffffffu,a);
+      const auto negative=aie::ge(a,0x80000000u);
+      aie::store_v(eval,aie::bit_or(0x80000000u,magnitude));
       vector_float_bits::exp_nonpositive16(eval,eval);
+      const auto exponential=aie::load_v<16>(eval);
       if(mode==sigmoid_element) {
-        #pragma clang loop unroll(disable)
-          for(unsigned j=0;j<16;++j) {
-          den[j]=add(one,eval[j]);
-          num[j]=(aval[j]&0x80000000u)?eval[j]:one;
-        }
+        aie::store_v(num,aie::select(aie::broadcast<uint32_t,16>(one),exponential,negative));
+        const auto rounding=aie::swap_rounding(aie::rounding_mode::floor);
+        const auto saturation=aie::swap_saturation(aie::saturation_mode::none);
+        aie::store_v(den,vector_float_bits::add_softplus_magnitudes(aie::broadcast<uint32_t,16>(one),exponential));
+        aie::set_saturation(saturation);
+        aie::set_rounding(rounding);
         vector_float_bits::vector_div_arrays16(num,den,outv);
-        #pragma clang loop unroll(disable)
-          for(unsigned j=0;j<16;++j)output[i+j]=outv[j];
       } else {
+        // ATen's auxiliary output is exp(-abs(x)), not log(1+exp(-abs(x))).
+        __builtin_memcpy(output+values+i,eval,live*sizeof(uint32_t));
         vector_float_bits::log1p16(eval,eval);
-        #pragma clang loop unroll(disable)
-          for(unsigned j=0;j<16;++j) {
-          output[i+j]=sub((aval[j]&0x80000000u)?aval[j]:0,eval[j]);
-          output[values+i+j]=eval[j];
-        }
+        const auto zero=aie::zeros<uint32_t,16>();
+        const auto rounding=aie::swap_rounding(aie::rounding_mode::floor);
+        const auto saturation=aie::swap_saturation(aie::saturation_mode::none);
+        const auto abs_result=vector_float_bits::add_softplus_magnitudes(aie::select(zero,magnitude,negative),
+                                                                        aie::load_v<16>(eval));
+        aie::set_saturation(saturation);
+        aie::set_rounding(rounding);
+        // +0 and canonical NaN retain their signs; other results are negative.
+        const auto live_sign=aie::gt(abs_result,0u)&aie::le(abs_result,0x7f800000u);
+        aie::store_v(outv,aie::select(abs_result,aie::bit_or(0x80000000u,abs_result),live_sign));
       }
-    }
-    for(;i<count;++i) {
-      const uint32_t x=input[64+i];
-      const uint32_t a=input[8]?input[64]:x;
-      const uint32_t magnitude=a&0x7fffffffu;
-      const uint32_t exponential=exp_nonpositive(magnitude|0x80000000u);
-      if(mode==sigmoid_element) {
-        const uint32_t denominator=add(one,exponential);
-        output[i]=divide((a&0x80000000u)?exponential:one,denominator);
-      } else {
-        output[i]=sub((a&0x80000000u)?a:0,log_positive(add(one,exponential)));
-        output[values+i]=exponential;
-      }
+      __builtin_memcpy(output+i,outv,live*sizeof(uint32_t));
     }
     return;
   }

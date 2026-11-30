@@ -5,55 +5,39 @@
 #include "fp32_bf16_bits.h"
 
 #if defined(__AIE_ARCH__)
-#include <aie_api/aie.hpp>
+#include "halfword_leaky_vector.h"
 #endif
 
 extern "C" void halfword_leaky(const uint16_t *source, uint16_t *target,
     unsigned live, unsigned src_lane, unsigned dst_lane, uint32_t slope) {
 #if defined(__AIE_ARCH__)
-  // Vector lanes are exact: widening BF16 to FP32 is exact, the IEEE
-  // multiply matches the scalar software multiply bit for bit on finite
-  // inputs, and the positive test and narrowing below replicate the scalar
-  // integer arithmetic. Subnormal inputs may differ if the core flushes
-  // them; NaN payloads canonicalize to 0x7fc0 exactly like the scalar.
-  // Only scalar-first-operand bit_and and shifts on signed vectors are
-  // used (Peano cannot lower 16-lane 32-bit vector-vector bit_and).
-  const auto vslope = aie::broadcast<float, 16>(*reinterpret_cast<const float*>(&slope));
-  const auto zero = aie::broadcast<int32_t, 16>(0);
-  const auto one = aie::broadcast<int32_t, 16>(1);
+  using namespace halfword_leaky_vector;
+  const auto rounding = aie::swap_rounding(aie::rounding_mode::floor);
+  const auto saturation = aie::swap_saturation(aie::saturation_mode::none);
+  const auto coefficient = decode(slope);
+  const auto apply = [&](const uint32_t* src, uint32_t* dst) {
+    const auto source_pair = aie::load_v<16>(src);
+    const auto target_pair = aie::load_v<16>(dst);
+    const auto selected = src_lane ? hi(source_pair, 16) : band(source_pair, 0xffff);
+    const auto value = leaky(selected, coefficient);
+    const auto merged = dst_lane ? aie::add(lo(value, 16), band(target_pair, 0xffff))
+                                 : aie::add(value, band(target_pair, 0xffff0000));
+    aie::store_v(dst, merged);
+  };
   unsigned i = 0;
   for (; i + 16 <= live; i += 16) {
-    // 16 consecutive pairs; the kernel reads src_lane and writes dst_lane.
-    aie::vector<int32_t, 16> pair = aie::load_v<16>(reinterpret_cast<const int32_t*>(source) + i);
-    aie::vector<int32_t, 16> keep = aie::load_v<16>(reinterpret_cast<const int32_t*>(target) + i);
-    aie::vector<int32_t, 16> half = (src_lane == 0) ? aie::bit_and(0xffff, pair)
-                                                      : aie::downshift(pair, 16);
-    // Lane value in FP32 position; arithmetic shifts cancel for lane 1.
-    aie::vector<int32_t, 16> bits = aie::upshift(half, 16);
-    // Unsigned (bits-1) < 0x7f800000 via a signed borrow test.
-    const auto positive = aie::lt(aie::sub(aie::sub(bits, one),
-        aie::broadcast<int32_t, 16>(0x7f800000)), zero);
-    aie::vector<float, 16> value = aie::select(aie::vector_cast<float>(bits),
-        aie::mul(aie::vector_cast<float>(bits), vslope).to_vector<float>(), positive);
-    aie::vector<int32_t, 16> raw = aie::vector_cast<int32_t>(value);
-    const auto nan = aie::gt(aie::bit_and(0x7fffffff, bits), aie::broadcast<int32_t, 16>(0x7f800000));
-    raw = aie::select(raw, aie::broadcast<int32_t, 16>(0x7fc00000), nan);
-    // Round to nearest even, matching fp32_bf16_bits::narrow.
-    aie::vector<int32_t, 16> shifted = aie::downshift(raw, 16);
-    aie::vector<int32_t, 16> narrow = aie::downshift(aie::add(raw, aie::add(
-        aie::broadcast<int32_t, 16>(0x7fff), aie::bit_and(1, shifted))), 16);
-    aie::vector<int32_t, 16> merged = (dst_lane == 0)
-        ? aie::add(narrow, aie::upshift(aie::downshift(keep, 16), 16))
-        : aie::add(aie::upshift(narrow, 16), aie::bit_and(0xffff, keep));
-    aie::store_v(reinterpret_cast<int32_t*>(target) + i, merged);
+    apply(reinterpret_cast<const uint32_t*>(source) + i, reinterpret_cast<uint32_t*>(target) + i);
   }
-  for (; i < live; ++i) {
-    const uint32_t bits=uint32_t(source[2*i+src_lane])<<16;
-    const bool positive=(bits-1)<0x7f800000U;
-    target[2*i+dst_lane]=fp32_bf16_bits::narrow(
-        positive?bits:exact_float_bits::multiply(bits,slope));
+  if (i < live) {
+    alignas(64) uint32_t src[16]{}, dst[16]{};
+    const unsigned bytes = (live - i) * sizeof(uint32_t);
+    __builtin_memcpy(src, source + 2*i, bytes);
+    __builtin_memcpy(dst, target + 2*i, bytes);
+    apply(src, dst);
+    __builtin_memcpy(target + 2*i, dst, bytes);
   }
-  return;
+  aie::set_saturation(saturation);
+  aie::set_rounding(rounding);
 #else
   for(unsigned i=0;i<live;++i) {
     const uint32_t bits=uint32_t(source[2*i+src_lane])<<16;

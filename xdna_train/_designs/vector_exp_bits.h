@@ -81,7 +81,42 @@ __attribute__((noinline)) static void log1p16(const uint32_t in[16], uint32_t ou
   aie::store_v(reinterpret_cast<int32_t*>(out), bits);
 }
 
-// out[i] = (x[i] - a) - b, two exact IEEE subtractions per lane.
+// Add positive binary32 magnitudes in their original RNE order. The
+// softplus main term is either zero or |x|, and the correction is in
+// [0, ln(2)]; if a nonzero term is subnormal the other term is normal and
+// far larger (or zero). Shift-jam preserves the guard/sticky bits without
+// using the approximate AIE FP32 adder for this final combination.
+static inline aie::vector<uint32_t,16> add_softplus_magnitudes(
+    aie::vector<uint32_t,16> x, aie::vector<uint32_t,16> y) {
+  using V = aie::vector<uint32_t,16>;
+  const auto c=[](uint32_t n) { return aie::broadcast<uint32_t,16>(n); };
+  const auto hi=[](V v,unsigned n) { return aie::accum<acc64,16>(v).to_vector<uint32_t>(n); };
+  const auto bit=[&](auto mask) { return aie::select(c(0),c(1),mask); };
+  const auto a=aie::max(x,y), b=aie::min(x,y);
+  const auto ea=hi(a,23), eb=hi(b,23);
+  const auto distance=aie::sub(ea,eb);
+  const auto sat=aie::min(aie::max(distance,c(1)),c(31));
+  const auto pow2bits=aie::accum<acc64,16>(aie::upshift(aie::sub(c(158),sat),7)).to_vector<uint16_t>(0);
+  const auto factors=aie::to_fixed_floor<int32_t>(aie::vector_cast<bfloat16>(pow2bits)).cast_to<uint32_t>();
+  const auto mantissa=[](V bits) { return aie::upshift(aie::bit_or(0x800000u,aie::bit_and(0x7fffffu,bits)),7); };
+  const auto p=aie::mul(mantissa(b),factors);
+  const auto shifted=p.template to_vector<uint32_t>(31);
+  const auto sticky=bit(aie::neq(aie::bit_and(0x7fffffffu,p.template to_vector<uint32_t>(0)),0u));
+  auto aligned=aie::bit_or(shifted,sticky);
+  aligned=aie::select(aligned,c(1),aie::ge(distance,32u));
+  aligned=aie::select(aligned,mantissa(b),aie::eq(distance,0u));
+  const auto sum=aie::add(mantissa(a),aligned);
+  const auto carry=aie::ge(sum,0x80000000u);
+  const auto normalized=aie::select(sum,aie::bit_or(hi(sum,1),aie::bit_and(1u,sum)),carry);
+  const auto q=hi(normalized,7), tail=aie::bit_and(127u,normalized);
+  const auto round=bit(aie::gt(tail,64u)|(aie::eq(tail,64u)&aie::eq(aie::bit_and(1u,q),1u)));
+  const auto exponent=aie::add(ea,bit(carry));
+  auto result=aie::add(aie::upshift(aie::sub(exponent,c(1)),23),aie::add(q,round));
+  result=aie::select(result,a,aie::eq(eb,0u)|aie::eq(a,0x7f800000u));
+  return aie::select(result,c(0x7fc00000),aie::gt(a,0x7f800000u));
+}
+
+// out[i] = (x[i] - a) - b, using the SDK's FP32 adder.
 __attribute__((noinline)) static void vector_sub16(const uint32_t x[16], uint32_t a, uint32_t b,
                                                   uint32_t out[16]) {
   aie::vector<float, 16> v = aie::vector_cast<float>(aie::load_v<16>(reinterpret_cast<const int32_t*>(x)));
