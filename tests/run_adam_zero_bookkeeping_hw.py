@@ -109,6 +109,9 @@ def run_adam(root, n):
                 assert counter.device.type == 'cpu' and not counters and not syncs, stats
                 assert not any(k.startswith('aten::add_.') for k in falls), falls
                 assert not falls.get('aten::zero_', {}).get('non_scalar_calls'), falls
+            else:
+                assert placements.get('aten::add_ scalar bookkeeping: fused Adam step') == 1, placements
+                assert not any(' host:' in key for key in placements), placements
             assert all(row['ok'] for row in checks.values()), checks
 
 

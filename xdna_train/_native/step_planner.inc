@@ -863,6 +863,8 @@ std::set<size_t> expression_writers(const Graph& graph,const step_graph::Dataflo
   return writers;
 }
 
+constexpr std::string_view kAdamDeviceBookkeeping="scalar bookkeeping: fused Adam step";
+
 Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step_graph::Dataflow& dataflow,
                const row_initialization::ReadyParents& ready_parents,std::set<size_t>& required) {
   Plan p;
@@ -871,6 +873,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   required=demanded_writers;
   p.placement.assign(size_t(nn), "");
   const auto& reads = dataflow.reads;
+  std::unordered_set<int64_t> adam_device_counters;
+  for(size_t event=0;event<g.size();++event) {
+    const auto& node=g[event];
+    if(node.op!="aten::_fused_adam_." && node.op!="aten::_fused_adamw_.")continue;
+    for(const auto& read:reads.at(event))
+      if(read.argument.index==5 && read.argument.elements.size()==1 && read.view.sid>=0 &&
+         read.view.xdna && read.view.dtype=="Float" && read.view.sizes.empty() && !read.view.offset)
+        adam_device_counters.insert(read.view.sid);
+  }
   std::map<int64_t,std::vector<dense_linear::WeightLayout>> dense_uses;
   std::map<int64_t,std::array<size_t,2>> dense_bias_votes;
   for(size_t event=0;event<g.size();++event) {
@@ -1873,6 +1884,17 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       } catch(const std::invalid_argument& error){reason=error.what();}
       p.placement[size_t(i)]=reason.empty()?"completed Float MSE":"host: "+reason;
       continue;
+    }
+    if(n.op=="aten::zero_." || n.op=="aten::add_.Tensor") {
+      const auto* target=dataflow.read(size_t(i),0);
+      const auto* rhs=n.op=="aten::add_.Tensor"?T(n,1):nullptr;
+      if(target && target->view.sizes.empty() && target->view.dtype=="Float" &&
+          target->view.xdna && !target->view.offset && adam_device_counters.count(target->view.sid) &&
+          (n.op=="aten::zero_." || (rhs && rhs->sizes.empty())) &&
+          channel_writes::writes_only(dataflow,size_t(i),target->argument,target->view)) {
+        p.placement[size_t(i)]=kAdamDeviceBookkeeping;
+        continue;
+      }
     }
     if(check=="constant_init" && n.op=="aten::zero_." && n.out_alias==std::vector<int>{0}) {
       const auto* target=dataflow.read(size_t(i),0);

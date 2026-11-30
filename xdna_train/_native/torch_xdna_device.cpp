@@ -13917,7 +13917,9 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     } else {
       if (!order[i]->done && shape_plan) {
         const auto& why=shape_plan->placement.at(i);
-        if (why.starts_with("host:")) {
+        if(why==step_plan::kAdamDeviceBookkeeping) {
+          record_host_placement(c10::str(order[i]->op.schema().name()," ",why));
+        } else if (why.starts_with("host:")) {
           record_host_placement(c10::str(order[i]->op.schema().name(), " ", why));
           if (copy_receipts_enabled() && is_copy_site(*order[i]))
             copy_receipt(order[i].get(),"planner_decline",why.c_str());
