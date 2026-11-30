@@ -116,7 +116,7 @@ class Capture(TorchDispatchMode):
         (directory / 'index.json').write_text(json.dumps(self.events) + '\n')
 
 
-def capture_unet_step(model, x, y, loss_fn, optimizer, output):
+def capture_unet_step(model, x, y, loss_fn, optimizer, output, *, compact=False):
     import xdna_train
     from xdna_train.device import _C
     from run_bn_row_capture_hw import conv_dy_hook
@@ -147,8 +147,9 @@ def capture_unet_step(model, x, y, loss_fn, optimizer, output):
         streams = _C.record_program_streams(False)
         for handle in handles:
             handle.remove()
-        torch.save(dict(rows=rows, inputs=inputs), output / 'row-taps.pt')
-        (output / 'streams.json').write_text(json.dumps(streams) + '\n')
+        if not compact:
+            torch.save(dict(rows=rows, inputs=inputs), output / 'row-taps.pt')
+            (output / 'streams.json').write_text(json.dumps(streams) + '\n')
 
     def cpu(t):
         return t.detach().cpu()
@@ -165,16 +166,27 @@ def capture_unet_step(model, x, y, loss_fn, optimizer, output):
         if dx_storage == gradients[conv].untyped_storage()._cdata:
             same_storage.append((name,conv))
         bn[name] = dict(sequence=sequence, x=bn_x, dy=bn_dy, dx=bn_dx)
-    torch.save(dict(bn=bn, conv_dy=conv_dy, loss=cpu(loss),
-                    gradients={name: cpu(p.grad) for name, p in model.named_parameters() if p.grad is not None}),
-               output / 'values.pt')
+    values = dict(gradients={name: cpu(p.grad) for name, p in model.named_parameters() if p.grad is not None},
+                  loss=cpu(loss))
+    if not compact:
+        torch.save(dict(bn=bn, conv_dy=conv_dy, **values), output / 'values.pt')
     # A mismatch must leave both snapshots and every parameter gradient on disk.
     for name, conv in same_storage:
         if not torch.equal(bn[name]['dx'].view(torch.int16), conv_dy[conv].view(torch.int16)):
+            if compact:
+                torch.save({'bn': name, 'dx': bn[name]['dx'], 'conv': conv, 'dy': conv_dy[conv]},
+                           output / 'bn-row-divergence.pt')
             raise RuntimeError(f'BN dX and conv dY differ for the same storage: {name}, {conv}')
     expected = {name for name, module in modules.items() if isinstance(module, torch.nn.BatchNorm2d)}
     if expected != bn.keys():
         raise RuntimeError(f'BN row capture incomplete: missing {sorted(expected - bn.keys())}')
+    if compact:
+        observations = {f'{name}/dY': dy for name, dy in conv_dy.items()}
+        for name, taps in bn.items():
+            observations[f'{name}/input'] = taps['x']
+            observations[f'{name}/dY'] = taps['dy']
+            observations[f'{name}/input_dY'] = taps['dx']
+        return loss, dict(values['gradients'], loss=values['loss']), observations, streams
     return loss
 
 

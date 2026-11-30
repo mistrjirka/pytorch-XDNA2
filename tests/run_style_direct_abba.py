@@ -15,7 +15,7 @@ from capture_zoo_numerics import capture_unet_step, model_zoo
 from npu_tolerance import within
 from zoo_fixture import vgg_fixture_identity, zoo_adam_lr
 from zoo_fallbacks import fallback_violations
-from zoo_observations import tensor_hash, write_vgg_observation
+from zoo_observations import tensor_hash, write_checked_observation
 
 
 def reference(root, platform, step):
@@ -83,6 +83,8 @@ def main():
     optimizer = torch.optim.Adam(model.parameters(), zoo_adam_lr(args.model))
     any_failed = False
     fallback_steps = {}
+    compact = args.strict_fallbacks or args.model == 'vgg11_128'
+    loss_samples = {}
     # Same opt-in native timeline as capture_model_crossings.py. Keep it off
     # for unprofiled timing arms; use the same setting for compared arms.
     profile_spans = os.getenv('XDNA_PROFILE_MAPPED_CPU', '').startswith('2')
@@ -108,7 +110,11 @@ def main():
         cpu_start=time.process_time()
         optimizer.zero_grad(set_to_none=True)
         if capture_bn:
-            loss=capture_unet_step(model,x,y,loss_fn,optimizer,args.output/f'step-{step}')
+            tapped = capture_unet_step(model, x, y, loss_fn, optimizer, args.output / f'step-{step}', compact=compact)
+            if compact:
+                loss, tensors, modules, stream = tapped
+            else:
+                loss = tapped
         else:
             loss = loss_fn(model(x).float(), y.float() if y.is_floating_point() else y)
             loss.backward()
@@ -142,20 +148,24 @@ def main():
             refs = [torch.tensor(r[str(step)], dtype=torch.float32) for r in loss_refs]
             vgg_losses[step] = dict(value=value, sha256=tensor_hash(sampled), parity=within(sampled, *refs), checked=checked)
             (args.output / 'loss-observations.json').write_text(json.dumps(vgg_losses) + '\n')
+        elif compact:
+            sampled = torch.tensor(value, dtype=torch.float32)
+            loss_samples[step] = dict(value=value, sha256=tensor_hash(sampled), checked=checked)
+            (args.output / 'loss-observations.json').write_text(json.dumps(loss_samples) + '\n')
         if not checked:
             continue
-        if capture_bn:
+        if capture_bn and not compact:
             tapped=torch.load(args.output/f'step-{step}'/'values.pt',weights_only=True)
             tensors=dict(tapped['gradients'],loss=tapped['loss'])
             stream=json.loads((args.output/f'step-{step}'/'streams.json').read_text())
-        else:
+        elif not capture_bn:
             stream = _C.record_program_streams(False)
             for hook in hooks:
                 hook.remove()
             tensors = {name: p.grad.detach().cpu() for name, p in model.named_parameters() if p.grad is not None}
             tensors['loss'] = loss.detach().cpu()
             modules = {name: t.detach().cpu() for name, t in observed.items()}
-            if args.model != 'vgg11_128':
+            if not compact:
                 torch.save(dict(values=tensors, module=modules, streams=stream), args.output / f'step-{step}.pt')
         expected_key = 'float_elementwise:div_out_155520'
         present = any(s['key'] == expected_key for job in stream for s in job['streams'])
@@ -166,8 +176,8 @@ def main():
         checks = {key: within(tensors[key], bf16[key], fp32[key]) for key in tensors}
         (args.output / f'checks-{step}.json').write_text(json.dumps(checks) + '\n')
         bad = {key: value for key, value in checks.items() if not value[0]}
-        if args.model == 'vgg11_128':
-            write_vgg_observation(args.output, args.references, step, tensors, modules, model, stream, checks)
+        if compact:
+            write_checked_observation(args.output, args.references, step, tensors, modules, model, stream, checks)
         any_failed |= bool(bad)
         print('STYLE_CHECK', step, len(checks)-len(bad), '/', len(checks), bad, flush=True)
     if args.strict_fallbacks:
