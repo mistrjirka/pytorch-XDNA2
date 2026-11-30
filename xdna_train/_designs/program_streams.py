@@ -387,7 +387,7 @@ def create_program_stream(request, family, options):
         types = (np.ndarray[(spec.tasks * INPUT_BYTES,), np.dtype[np.uint8]], np.ndarray[(4,), np.dtype[np.uint8]],
                  np.ndarray[(spec.tasks * OUTPUT_BYTES,), np.dtype[np.uint8]], np.ndarray[(4,), np.dtype[np.uint8]], marker_type)
         def emit(program, dma, source, unused, target, scratch, marker):
-            emit_float_loss(program, dma, source, target, spec)
+            emit_float_loss(program, dma, source, target, spec, engine_name=engine.name)
             complete(program, dma, marker)
         return ProgramStream(spec.key, types, emit)
 

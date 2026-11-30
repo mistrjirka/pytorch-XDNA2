@@ -43,6 +43,21 @@ class ProgramRequestTest(unittest.TestCase):
             'float_elementwise', {'tasks': 1})
         self.assertEqual(scalar.key, 'float_elementwise_n1')
 
+    def test_folded_float_stream_passes_requested_engine_to_emitter(self):
+        from unittest.mock import Mock, patch
+        from program_catalogue import CopyRequest, FloatElementwiseRequest, FloatMeanRequest, FloatSigmoidRequest
+        from program_streams import create_program_stream
+
+        union = ProgramRequest((CopyRequest(), FloatMeanRequest(), FloatElementwiseRequest(), FloatSigmoidRequest()))
+        with patch('float_loss.emit_float_loss') as emit:
+            for name, tasks in (('float_sigmoid', 576), ('float_elementwise', 1)):
+                stream = create_program_stream(union, name, {'tasks': tasks})
+                program = Mock()
+                stream.emit(program, None, None, None, None, None, None)
+                self.assertEqual(emit.call_args.kwargs, {'engine_name': name})
+                self.assertEqual(emit.call_args.args[-1].tasks, tasks)
+                self.assertEqual(program.complete_stage.call_args.args[0], name)
+
     def test_split_float_families_are_separate_declared_engines(self):
         from program_catalogue import FloatLossRequest, FloatElementwiseRequest, FloatSigmoidRequest, FloatBNRequest
         from float_loss import FloatLoss, FloatElementwise, FloatSigmoid, FloatBN

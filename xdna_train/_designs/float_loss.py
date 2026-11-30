@@ -779,14 +779,13 @@ def emit_float_div_out(program, dma, source, target, spec, complete):
     complete(src_rings)
 
 
-def emit_float_loss(program, dma, source, target, spec):
+def emit_float_loss(program, dma, source, target, spec, *, engine_name):
     from aie.dialects.aie import DMAChannelDir as D
     from aie.dialects.aiex import npu_write32
     from broadcast_split_dataflow import INPUT_PARTS, PACKET_ROWS, lock_value_address
     from dma_program import DmaLocks, ResidentDmaWave
     from split_transfers import frame, output_depth, start_dispatch
-    name = ('float_elementwise' if isinstance(spec, FloatElementwise) else
-            'float_bn' if isinstance(spec, FloatBN) else 'float_loss')
+    name = engine_name
     from column_workers import split_range
     array = program.array
     # Numerical frames are independent. The old broadcast computed the same
