@@ -1017,6 +1017,8 @@ struct DwBiasBo {
   ~DwBiasBo() { if (buffer.bo) bo_cache().release(buffer); }
 };
 
+namespace adam_engine { struct PackedParameter; }
+
 struct XdnaAllocation {
   uint64_t magic = kXdnaAllocationMagic;
   ShimBo* bo = nullptr;
@@ -1042,6 +1044,13 @@ struct XdnaAllocation {
   std::mutex packed_mutex;
   std::shared_ptr<void> packed;
   std::array<int64_t, 12> packed_tag{};
+  std::optional<allocation_version::Stamp> canonical_pack_stamp;
+  std::vector<std::shared_ptr<adam_engine::PackedParameter>> canonical_packs;
+  // A read-only canonical NCHW import already paid for by a forward reader.
+  // It is never the logical owner or a source for an incompatible grid.
+  std::optional<allocation_version::Stamp> imported_raster_stamp;
+  std::vector<int64_t> imported_raster_shape;
+  std::shared_ptr<XdnaConvRows> imported_raster;
   // One compact-to-tiled P-only result per allocation; never optimizer ownership.
   std::optional<dense_linear::WeightLayout> dense_p_order;
   std::optional<allocation_version::Stamp> dense_p_stamp;
@@ -3891,7 +3900,18 @@ struct XdnaConv3x3wDwRuntime {
       else {
         const auto& tensor=std::get<at::Tensor>(operand);
         const auto source=input ? direct_x(p,tensor) : tensor;
-        if (source.defined()) rows=conv_direct_input(source,true);
+        if (source.defined()) {
+          rows=conv_direct_input(source,true);
+          if(!rows && input && !p.stride2 && is_xdna(tensor) && tensor.is_contiguous() &&
+             !tensor.storage_offset() && !tensor.is_neg() && !tensor.is_conj()) {
+            if(auto* allocation=allocation_from_tensor(tensor)) {
+              std::lock_guard<std::mutex> lock(allocation->packed_mutex);
+              if(allocation->imported_raster && tensor.sizes().equals(allocation->imported_raster_shape) &&
+                 allocation_matches(allocation->imported_raster_stamp,*allocation))
+                rows=allocation->imported_raster;
+            }
+          }
+        }
       }
       const auto layout=rows ? describe_row_input(p,*rows,channels) : std::nullopt;
       TORCH_CHECK(layout || !std::holds_alternative<CapturedDwRows>(operand),
@@ -6824,6 +6844,10 @@ PackedParameter* matching_parameter_pack(const at::Tensor& weight,bool dx,int64_
     for(const auto& packed:root->parameter_packs)
       if(matches(packed) && packed->layout.slot==slot &&
           packed->layout.transpose==parameter_matrix::transposed(projection,dx))return packed.get();
+  if(allocation_matches(allocation->canonical_pack_stamp,*allocation))
+    for(const auto& packed:allocation->canonical_packs)
+      if(matches(packed) && packed->layout.slot==slot &&
+          packed->layout.transpose==parameter_matrix::transposed(projection,dx))return packed.get();
   return nullptr;
 }
 bool mapped_parameter_current(const at::Tensor& weight,bool dx,int64_t slot,int64_t stride2,size_t bytes,
@@ -6888,6 +6912,45 @@ void append_parameter_pack(const std::shared_ptr<Conv3x3wPacked>& state,size_t b
     owners.push_back(program);
   }
 }
+void prepare_canonical_parameter_field(const at::Tensor& weight,const parameter_pack::Shape& shape,
+    bool dx,int64_t slot,int64_t stride,const parameter_matrix::Projection& projection,
+    const std::shared_ptr<const program_selection::Program>& program) {
+  TORCH_CHECK(program && is_xdna(weight) && weight.scalar_type()==at::kBFloat16 && weight.is_contiguous() &&
+      !weight.storage_offset() && !weight.is_neg() && !weight.is_conj() && !virtual_value_of(weight),
+      "canonical parameter pack: expected a whole ordinary BF16 XDNA weight");
+  auto* allocation=allocation_from_tensor(weight);
+  const size_t bytes=(size_t(weight.numel())+1)/2*4;
+  TORCH_CHECK(bytes < instruction_binding::kRegion && allocation && allocation->bo && allocation->bytes>=bytes &&
+      weight.storage().nbytes()==size_t(weight.numel())*2 && !allocation->pending_value.load() &&
+      !has_unresolved_host_value(*allocation),"canonical parameter pack: source does not own a complete ready BO");
+  ensure_device_current(weight);
+  const auto stamp=allocation_stamp(*allocation);
+  if(!allocation_matches(allocation->canonical_pack_stamp,*allocation)) {
+    allocation->canonical_packs.clear();
+    allocation->canonical_pack_stamp=stamp;
+  }
+  std::shared_ptr<PackedParameter> packed;
+  prepare_parameter_pack(packed,shape,dx,slot,stride,projection);
+  const auto& layout=packed->layout;
+  chain_exec::StreamList streams;
+  std::vector<chain_exec::Targets> targets;
+  WeightUpdateOwners owners;
+  for(int64_t first=0;first<layout.tiles;first+=32) {
+    const auto count=std::min<int64_t>(32,layout.tiles-first);
+    streams.push_back({"parameter_pack",program_stream::catalogue().submission_key("parameter_pack",layout.key(first,count)+"_canonical"),
+                       layout.args(first,count)+" --canonical-input 1",{}});
+    targets.push_back({{0,{{allocation->bo,0}}},
+                       {1,{{packed->headers->bo,uint64_t(first*layout.control_bytes())}}},
+                       {2,{{packed->result->bo,0}}},{3,{{packed->scratch->bo,0}}}});
+    owners.push_back(program);
+  }
+  submit_weight_update(streams,targets,owners,packed->result->bo,"npu_parameter.canonical_pack");
+  TORCH_CHECK(allocation_matches(stamp,*allocation),"canonical parameter pack: weight changed while packing");
+  packed->headers.reset();packed->scratch.reset();
+  packed->ready=true;
+  allocation->canonical_packs.push_back(std::move(packed));
+}
+
 // A selected consumer declares this optional prefix before whole-step image
 // choice. Only real completed roots enter here, after their writer event.
 // Publish cache readiness only after the common submission's completion fence.
@@ -6895,12 +6958,15 @@ void prepare_completed_parameter_field(const at::Tensor& weight,const parameter_
     const std::shared_ptr<const program_selection::Program>& program) {
   const auto source=whole_state_field_input(weight);
   const auto shape=parameter_pack::original_shape(weight.dim(),[&](size_t d){return weight.size(d);});
-  if(!source || !shape)return;
-  TORCH_CHECK(program,"completed parameter field has no declared packing program");
+  TORCH_CHECK(shape && program,"parameter pack: unsupported shape or missing declared program");
   const bool dx=std::holds_alternative<parameter_layout::Dx>(demand);
   const auto slot=dx ? std::get<parameter_layout::Dx>(demand).slot : 10;
   const auto stride=std::visit([](const auto& value){return value.stride2;},demand);
   const auto projection=std::visit([](const auto& value){return value.projection;},demand);
+  if(!source) {
+    prepare_canonical_parameter_field(weight,*shape,dx,slot,stride,projection,program);
+    return;
+  }
   const auto transpose=parameter_matrix::transposed(projection,dx);
   for(const auto& packed:source->parameter_packs) {
     const auto& layout=packed->layout;
@@ -11403,6 +11469,18 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     } else if (pr && pr->phases.defined() && choices->padded && shape(pr->phases) == choices->padded->input) {
       selected = *choices->padded;
       x3 = pr->phases;
+    } else if(input.is_contiguous() && !input.storage_offset() && input.storage().nbytes()==size_t(input.numel())*2) {
+      const auto shift=conv_input_geometry::stem_shift(K,s,pd,input.size(1));
+      // One group at shift zero is precisely the unpadded phase order;
+      // the forward stem import has a zero tail in its 64-channel stripe.
+      if(shift.first==-1 && shift.groups==1 && shift.channels==selected.input[1])
+        if(auto stem=stem_rows_of(input,K,s,pd);stem && stem->rows.defined()) {
+          const auto dimensions=shape(stem->rows);
+          auto rows=conv_direct_input(stem->rows,true);
+          if(dimensions[0]==selected.input[0] && dimensions[2]==selected.input[2] && dimensions[3]==selected.input[3] &&
+             rows && rows->zero_channels && rows->zero_padding)
+            published.input=std::move(rows);
+        }
     }
     dy3 = grad_output;
   }

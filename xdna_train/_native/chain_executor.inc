@@ -1106,6 +1106,7 @@ std::optional<at::Tensor> stem_shift_input(const at::Tensor& input,int64_t K,
   // Release the previous step's sidecar before acquiring the next one.
   attach_stem_rows(input, nullptr);
   auto o=stem_shift_rows_dma(input,s,geometry,g);
+  const bool device_zeroed=bool(o);
   if(!o) {
     // V13b: retain the pre-existing pack only for segmented lazy sources.
     const auto value=virtual_value_of(input);
@@ -1143,8 +1144,10 @@ std::optional<at::Tensor> stem_shift_input(const at::Tensor& input,int64_t K,
   }
   // 64 channels (the rest zero): whole chunks, so the dW reads the rows
   // directly (conv_direct_input) instead of packing a host copy without the ring.
-  auto rt = g.rows_tensor(o, 64);
-  virtual_value_of(rt)->rows->block_stride = 128;  // one block: the per-op rows' value (conv_direct_input)
+  auto rt = g.rows_tensor(o,64,0,device_zeroed);
+  auto& rows=*virtual_value_of(rt)->rows;
+  rows.block_stride=128;  // one block: the per-op rows' value (conv_direct_input)
+  rows.zero_channels=device_zeroed;
   auto sr = std::make_shared<XdnaStemRows>();
   sr->rows = rt;
   sr->k = K;
@@ -2083,8 +2086,7 @@ struct ExecBase {
       for(size_t index=0;index<parameter_layouts[stage].size();++index) {
         const auto& read=parameter_layouts[stage][index].value;
         const auto& view=read.view;
-        if(!view.xdna || view.dtype!="BFloat16" || view.offset || !step_graph::contiguous(view) ||
-            (!view.field_root && !read.producer))continue;
+        if(!view.xdna || view.dtype!="BFloat16" || view.offset || !step_graph::contiguous(view))continue;
         if(parameter_pack::original_shape(view.sizes.size(),[&](size_t d){return view.sizes[d];}))
           parameter_field_requests.emplace_back(stage,index);
       }
@@ -2100,8 +2102,8 @@ struct ExecBase {
       const auto [stage,at]=parameter_field_requests[index];
       const auto& request=parameter_layouts[stage][at];
       const auto* weight=chain_match::tensor_arg(*order.at(size_t(request.weight.reader)),size_t(request.weight.operand));
-      TORCH_CHECK(weight,"completed weight prefix lost its declared argument");
-      if(!adam_engine::whole_state_field_input(*weight))continue;
+      TORCH_CHECK(weight && tensor_view_matches(*weight,request.value.view),
+          "parameter pack: the declared weight view changed before binding");
       if(request.value.producer) {
         const auto producer=std::find_if(order.begin(),order.end(),[&](const auto& node){return node->seq==*request.value.producer;});
         if(producer==order.end() || !(*producer)->done)return skip("weight field producer has not completed at its declared read");
@@ -5962,6 +5964,16 @@ struct Exec : ExecBase {
     for (const auto& cached : compact_raster_cache)
       if (cached.sizes == geometry.sizes && allocation_matches(cached.stamp, *a))
         return cached.source;
+    if(d[1]<=128 && tensor.sizes().equals(d)) {
+      std::lock_guard<std::mutex> lock(a->packed_mutex);
+      if(a->imported_raster && a->imported_raster_shape==d && allocation_matches(a->imported_raster_stamp,*a)) {
+        auto cached=std::static_pointer_cast<Conv3x3wPacked>(a->imported_raster->buffer);
+        Src source;source.rs=128;source.zero_channels=true;
+        source.at.push_back(g.block(cached,channels,0));
+        keep.push_back(std::move(cached));
+        return source;
+      }
+    }
     const auto service=program_compiler_service();
     if(!service)return std::nullopt;
     const auto& cat=program_stream::catalogue();
@@ -6019,6 +6031,15 @@ struct Exec : ExecBase {
     auto marker=acquire_npu_out_fresh(4096);
     submit(*program,entries,bindings,marker->bo,"npu_compact_copy_raster");
     owner->host_dirty=false;
+    if(d[1]<=128 && tensor.sizes().equals(d)) {
+      auto rows=g.row_value(owner,channels,128,true);
+      rows->zero_channels=true;
+      std::lock_guard<std::mutex> lock(a->packed_mutex);
+      TORCH_CHECK(allocation_matches(stamp,*a),"compact raster publication source changed during import");
+      a->imported_raster=std::move(rows);
+      a->imported_raster_shape=d;
+      a->imported_raster_stamp=stamp;
+    }
     keep.push_back(std::move(owner));
     compact_raster_cache.push_back({stamp, geometry.sizes, source});
     return source;

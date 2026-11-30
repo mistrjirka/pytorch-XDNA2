@@ -8,8 +8,8 @@ import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'xdna_train/_designs'))
-from flat_weight_pack import weight_pack_tiles
-from parameter_pack import ParameterPack
+from flat_weight_pack import CHUNK, INPUT_WORDS, STATE_WORDS, weight_pack_tiles
+from parameter_pack import ParameterPack, canonical_parameter_bytes, canonical_parameter_spans
 
 
 class ParameterSourceViewTest(unittest.TestCase):
@@ -23,6 +23,56 @@ class ParameterSourceViewTest(unittest.TestCase):
         for first,count in ((-1,1),(0,0),(10,1),(True,1)):
             with self.assertRaises(ValueError):
                 list(weight_pack_tiles(3,17,3,first=first,count=count))
+
+    def test_canonical_entry_reconstructs_flat_p_frame_payloads(self):
+        import numpy as np
+        from program_catalogue import ParameterPackRequest, ProgramRequest
+        from program_streams import create_program_stream
+        cases = ((3, 17, 3, {}), (195, 64, 3, {'projection': 'channels', 'part_channels': '128x64x3'}),
+                 (3, 64, 7, {'projection': 'stem', 'stride': 2, 'padding': 3}),
+                 (512, 100, 1, {}), (3, 32, 4, {'projection': 'four', 'stride2': 7}))
+        request = ProgramRequest((ParameterPackRequest(),))
+        for cin, cout, kernel, extra in cases:
+            opts = dict(cin=cin, cout=cout, kernel=kernel, objects=1, **extra)
+            total = ParameterPack(**opts, count=1).tile_count
+            values = cin * cout * kernel * kernel
+            compact = np.zeros((values + 1) & ~1, dtype=np.uint16)
+            compact[:values] = np.arange(values, dtype=np.uint32) % 65521
+            padded = np.zeros((values + CHUNK - 1) // CHUNK * CHUNK, dtype=np.uint16)
+            padded[:values] = compact[:values]
+            interleaved = np.full((len(padded) // CHUNK, STATE_WORDS), 0x7FC1, dtype=np.uint16)
+            interleaved[:, 2 * CHUNK:3 * CHUNK] = padded.reshape(-1, CHUNK)
+            for first in (0, total - 1):
+                options = dict(opts, first=first, count=min(32, total - first))
+                spec = ParameterPack(**options)
+                stream = create_program_stream(request, 'parameter_pack', dict(options, canonical_input=True))
+                self.assertEqual(stream.key, spec.key + '_canonical')
+                self.assertEqual(canonical_parameter_bytes(spec), compact.nbytes)
+                before = np.zeros((spec.count, INPUT_WORDS), dtype=np.uint16)
+                after = before.copy()
+                for i, tile in enumerate(spec.tiles):
+                    for span in tile.inputs:
+                        before[i, span.target:span.target + span.values] = interleaved.ravel()[span.source:span.source+span.values]
+                for start, i, target, count in canonical_parameter_spans(spec):
+                    after[i, target:target + count] = compact[start:start + count]
+                np.testing.assert_array_equal(after, before)
+
+    def test_grouped_canonical_entry_retains_replay_arguments(self):
+        from unittest.mock import patch
+        import json
+        from program_catalogue import ParameterPackRequest, ProgramRequest
+        from program_streams import build_catalogue_stream, create_program_stream
+
+        request = ProgramRequest((ParameterPackRequest(),))
+        opts = dict(cin=195, cout=64, kernel=3, count=1, objects=1, projection='channels',
+                    part_channels='128x64x3', canonical_input=True)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            with patch('program_streams._build_catalogue_program', return_value=(path, None)):
+                _, key, _ = build_catalogue_stream(path, request, 'parameter_pack', opts)
+            recorded = json.loads((path / (key + '.arguments.json')).read_text())
+        self.assertTrue(recorded['options']['canonical_input'])
+        self.assertEqual(create_program_stream(request, **recorded).key, key)
 
     def test_native_and_compiler_bounds_match_actual_reads(self):
         compiler=shutil.which('c++')

@@ -293,15 +293,49 @@ def run_parameter_frames(program,dma,output,scratch,spec):
 
 def emit_parameter_pack(program,dma,state,headers,output,scratch,spec):
     # TODO(D3): feed assembled frames directly from the memory tile when the
-    # partial-fill protocol owns its last-writer barrier. Until then this is
-    # an explicit NPU layout mover, not a CPU parameter pack.
+    # partial-fill protocol owns its last-writer barrier.
+    source_first=spec.source_view.offset//2
+    spans = ((part.source-source_first, i, part.target, part.values)
+             for i,tile in enumerate(spec.tiles) for part in tile.inputs)
+    emit_parameter_spans(program,dma,state,headers,output,scratch,spec,spans)
+
+
+def canonical_parameter_bytes(spec):
+    if spec.state_order:
+        raise ValueError('canonical parameter packing cannot read tiled Adam state')
+    values=spec.cin*spec.cout*spec.kernel*spec.kernel
+    size=(values+1)//2*4
+    if size >= 1<<28:
+        raise ValueError('canonical parameter packing requires a bounded input BO')
+    return size
+
+
+def canonical_parameter_spans(spec):
+    limit=canonical_parameter_bytes(spec)//2
+    # Same headers, frames and pack kernel as Flat P. Translate only the
+    # compile-time DMA addresses, without constructing an interleaved BO.
+    for i,tile in enumerate(spec.tiles):
+        for part in tile.inputs:
+            chunk, field_word=divmod(part.source,STATE_WORDS)
+            lane=field_word-2*CHUNK
+            if lane<0 or lane+part.values>CHUNK:
+                raise ValueError('canonical parameter span crosses a Flat P field')
+            first=chunk*CHUNK+lane
+            length=min(part.values,limit-first)
+            if length>0:
+                yield first,i,part.target,length
+
+
+def emit_parameter_spans(program,dma,source,headers,output,scratch,spec,spans):
     initialize_parameter_frames(program,dma,headers,scratch,spec)
     size=INPUT_WORDS*2
-    source_first=spec.source_view.offset//2
-    spans = ((state,scratch,part.values*2,(part.source-source_first)*2,(i+1)*size+part.target*2)
-             for i,tile in enumerate(spec.tiles) for part in tile.inputs)
-    copy_spans(program,dma,spans)
+    copy_spans(program,dma,((source,scratch,length*2,start*2,(tile+1)*size+target*2)
+                           for start,tile,target,length in spans))
     run_parameter_frames(program,dma,output,scratch,spec)
+
+
+def emit_canonical_parameter_pack(program,dma,source,headers,output,scratch,spec):
+    emit_parameter_spans(program,dma,source,headers,output,scratch,spec,canonical_parameter_spans(spec))
 
 
 OBJECT_BYTES = 9216

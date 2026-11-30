@@ -677,16 +677,21 @@ def create_program_stream(request, family, options):
         return ProgramStream(spec.key, types, emit)
 
     if engine.name == 'parameter_pack':
-        from parameter_pack import ParameterPack, emit_parameter_pack
-        spec = ParameterPack(**bind_stream_options(ParameterPack, options))
-        types = (np.ndarray[(spec.source_view.bytes,), np.dtype[np.uint8]],
+        from parameter_pack import (ParameterPack, canonical_parameter_bytes,
+                                    emit_canonical_parameter_pack, emit_parameter_pack)
+        values = dict(options)
+        canonical = values.pop('canonical_input', False)
+        spec = ParameterPack(**bind_stream_options(ParameterPack, values))
+        source_bytes = canonical_parameter_bytes(spec) if canonical else spec.source_view.bytes
+        emitter = emit_canonical_parameter_pack if canonical else emit_parameter_pack
+        types = (np.ndarray[(source_bytes,), np.dtype[np.uint8]],
                  np.ndarray[(32 * spec.control_bytes,), np.dtype[np.uint8]],
                  np.ndarray[(spec.result_bytes,), np.dtype[np.uint8]],
                  np.ndarray[(spec.scratch_bytes,), np.dtype[np.uint8]], marker_type)
         def emit(program, dma, state, headers, output, scratch, marker):
-            emit_parameter_pack(program, dma, state, headers, output, scratch, spec)
+            emitter(program, dma, state, headers, output, scratch, spec)
             complete(program, dma, marker)
-        return ProgramStream(spec.key, types, emit)
+        return ProgramStream(spec.key + ('_canonical' if canonical else ''), types, emit)
 
     import weight_update as wu
     if engine.name == 'dw' and 'dw_project_dense' in options:
@@ -903,9 +908,10 @@ def build_catalogue_stream(root, request, family, options, *, keep_prj=False):
         elif options.get('projection')=='channels' or spec_type in (RawRows,RawNormGather) or spec_type is not None and '_jh' in stream.key:
             # Batched replay args ride alongside the shared spec options;
             # validate the shared spec without them, then preserve everything.
-            shared={key:value for key,value in options.items() if not key.startswith('batched_row_')}
+            extra={key:value for key,value in options.items() if key.startswith('batched_row_') or key == 'canonical_input'}
+            shared={key:value for key,value in options.items() if key not in extra}
             parsed=bind_stream_options(spec_type or ParameterPack,shared)
-            payload=dict(family=family,options=dict(parsed,**{key:options[key] for key in options if key.startswith('batched_row_')}))
+            payload=dict(family=family,options=dict(parsed,**extra))
     directory, placement = _build_catalogue_program(root, request, stream, keep_prj=keep_prj)
     if family == 'conv4_adam':
         import struct
@@ -1035,6 +1041,7 @@ def main():
             command.add_argument('--bf16-column-sum')
         if family == "parameter_pack":
             command.add_argument('--row-copy')
+            command.add_argument('--canonical-input', type=int, choices=(1,), default=argparse.SUPPRESS)
             command.add_argument('--linear-frames',type=int)
             command.add_argument('--linear-raw',type=int,default=0)
             command.add_argument('--linear-bias',type=int,default=0)
@@ -1177,6 +1184,8 @@ def main():
             parser.error('parameter packing must select one consumer format')
         if has_field or has_bias or has_rows or has_gradient or has_gradient_rows or has_gradient_fields or has_raw_rows or has_norm or has_norm_raw:
             from parameter_pack import ParameterPack
+            if args.get('canonical_input'):
+                parser.error('canonical input requires a matrix parameter pack')
             if has_raw_rows and any(raw_rows[name] is None for name,parameter in inspect.signature(RawRows).parameters.items()
                                     if name in raw_rows and parameter.default is inspect.Parameter.empty):
                 parser.error('raw rows need their full root descriptor and destination geometry')
