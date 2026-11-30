@@ -4566,11 +4566,14 @@ struct Exec : ExecBase {
     int64_t wcin = cin_r[k];
     auto load_weight = [&] {
       if (w.defined()) return;
-      if (lazy_debug() && weight.requires_grad())  // step 7 census: why a trained weight packs from the host
-        std::fprintf(stderr, "lazy conv #%lu weights %s packed on the host: %s\n", (unsigned long)S[k].node,
-                     c10::str(weight.sizes()).c_str(),
-                     !request ? "no packing request" : !whole ? "input parts not one whole matrix"
-                                                     : "optimizer layout not current");
+      if (weight.requires_grad()) {
+        const char* why = !request ? "no packing request" : !whole ? "input parts not one whole matrix"
+                                                                 : "optimizer layout not current";
+        record_host_placement(c10::str("convolution weight packing: ", why));
+        if (lazy_debug())
+          std::fprintf(stderr, "lazy conv #%lu weights %s packed on the host: %s\n", (unsigned long)S[k].node,
+                       c10::str(weight.sizes()).c_str(), why);
+      }
       w = cpu_conv_weight(k);
       if (!parts[k].empty()) {
         // Part p's channels at chunk ch0 * 64 (zero channels to the next chunk).

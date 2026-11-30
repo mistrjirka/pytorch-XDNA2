@@ -14,6 +14,7 @@ import torch
 from capture_zoo_numerics import capture_unet_step, model_zoo
 from npu_tolerance import within
 from zoo_fixture import vgg_fixture_identity, zoo_adam_lr
+from zoo_fallbacks import fallback_violations
 from zoo_observations import tensor_hash, write_vgg_observation
 
 
@@ -33,6 +34,7 @@ def main():
     parser.add_argument('--check-step', type=int, default=5)
     parser.add_argument('--steps',type=int,help='continue with unchecked steady steps')
     parser.add_argument('--pinned-design',help='load existing compiler assets for this identity only')
+    parser.add_argument('--strict-fallbacks', action='store_true', help='fail on any non-scalar CPU fallback or host placement')
     args = parser.parse_args()
     total=args.steps or args.check_step
     if total<args.check_step: parser.error('steps must include the check step')
@@ -62,6 +64,8 @@ def main():
     from xdna_train.device import _C
     from xdna_tools.design_sources import program_source_identity
     xdna_train.register_xdna_device()
+    if args.strict_fallbacks and not hasattr(_C, 'host_placement_stats'):
+        parser.error('strict zoo fallback checks require a native build with always-on accounting')
     xdna_train.set_npu_mode(2)
     design = program_source_identity(Path(__file__).resolve().parents[1] / 'xdna_train/_designs')
     if args.pinned_design:
@@ -78,6 +82,7 @@ def main():
             for v in batch(torch.Generator().manual_seed(0)))
     optimizer = torch.optim.Adam(model.parameters(), zoo_adam_lr(args.model))
     any_failed = False
+    fallback_steps = {}
     # Same opt-in native timeline as capture_model_crossings.py. Keep it off
     # for unprofiled timing arms; use the same setting for compared arms.
     profile_spans = os.getenv('XDNA_PROFILE_MAPPED_CPU', '').startswith('2')
@@ -91,6 +96,8 @@ def main():
                 hooks.append(module.register_forward_hook(observe(name, observed)))
             _C.record_program_streams(True)
         xdna_train.synchronize()
+        if args.strict_fallbacks:
+            _C.reset_fallback_stats()
         print(f'STYLE_BEGIN {step}', flush=True)
         if profile_spans and not checked:
             xdna_train.reset_mapped_cpu_stats()
@@ -115,6 +122,9 @@ def main():
         xdna_train.synchronize()
         elapsed = time.perf_counter() - start
         cpu_elapsed = time.process_time() - cpu_start
+        if args.strict_fallbacks:
+            fallback_steps[step] = {'cpu': dict(_C.fallback_stats()), 'host': dict(_C.host_placement_stats())}
+            (args.output / 'fallback-checks.json').write_text(json.dumps(fallback_steps) + '\n')
         if profile_spans and not checked:
             end_ns = time.monotonic_ns()
             record = dict(start_ns=start_ns, item_start_ns=item_start_ns,
@@ -160,6 +170,11 @@ def main():
             write_vgg_observation(args.output, args.references, step, tensors, modules, model, stream, checks)
         any_failed |= bool(bad)
         print('STYLE_CHECK', step, len(checks)-len(bad), '/', len(checks), bad, flush=True)
+    if args.strict_fallbacks:
+        violations = fallback_violations(fallback_steps, total)
+        if violations:
+            print(f'STYLE_FALLBACK_CHECK failed: {violations}', flush=True)
+            any_failed = True
     raise SystemExit(int(any_failed))
 
 

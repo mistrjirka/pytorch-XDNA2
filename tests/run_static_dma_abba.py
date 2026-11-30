@@ -8,6 +8,8 @@ import statistics
 import subprocess
 import sys
 
+from zoo_fallbacks import fallback_violations
+
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -32,6 +34,10 @@ def main():
         for step in (1,check_step):
             values=json.loads((path/f'checks-{step}.json').read_text())
             checked[str(step)]={key:value for key,value in values.items() if not value[0]}
+        receipt = path / 'fallback-checks.json'
+        if not receipt.is_file():
+            raise RuntimeError(f'cannot accept {path}: strict fallback receipt missing')
+        checked['fallbacks'] = fallback_violations(json.loads(receipt.read_text()), 8)
         return checked
     def median_row(timings):
         return {k:statistics.median(timings[i][k] for i in (6,7,8))
@@ -68,7 +74,7 @@ def main():
             if model=='vgg11_128': env['XDNA_STREAMING_LINEAR']='1'
             command=[py,str(tests/'_main7_cached_native.py'),str(tests/'run_style_direct_abba.py'),
                      str(out),str(Path(reference['directory']).expanduser()),'--model',model,'--check-step',str(step),
-                     '--steps','8','--direct']
+                     '--steps','8','--direct','--strict-fallbacks']
             if arm.startswith('A'):
                 command+=['--pinned-design',build['design']]
             pending=[]
@@ -96,8 +102,9 @@ def main():
                 save()
                 print('BATCH_UNMATCHED',model,unmatched[model],flush=True)
                 continue
-            if rc and not (args.b_only and rc==1 and set(timings)==set(range(1,9)) and
-                           all((out/f'checks-{i}.json').is_file() for i in (1,step))):
+            if rc and not (rc==1 and set(timings)==set(range(1,9)) and
+                           all((out/f'checks-{i}.json').is_file() for i in (1,step)) and
+                           (out/'fallback-checks.json').is_file()):
                 raise RuntimeError(f'{arm} {model} failed before capture completed: {out}/run.log')
             actual=json.loads((out/'identity.json').read_text())
             assert actual==identity,(arm,model,actual)

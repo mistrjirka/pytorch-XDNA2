@@ -250,6 +250,8 @@ constexpr size_t kPageAlignment = 4096;
 constexpr uint64_t kXdnaAllocationMagic = 0x58444e41424f3031ULL; // "XDNABO01"
 thread_local c10::DeviceIndex g_current_device = 0;
 
+void record_host_placement(std::string reason);
+
 // Timeline-only probes neither change host thread settings nor emit log I/O.
 bool profile_timeline();
 void record_native_span(const char*, std::chrono::steady_clock::time_point,
@@ -3975,6 +3977,7 @@ struct XdnaConv3x3wDwRuntime {
       if (rows_stride) buf.reset();  // a packed copy has the other format
       if (buf) return;
       ScopedMappedCpu pack_phase("npu_conv3x3w.dw.pack");
+      record_host_placement(c10::str("dW ", role, " host packing"));
       if (lazy_debug()) {  // step 7 census: why a dW operand is a host pack
         const auto value = virtual_value_of(t);
         const auto rows = conv_direct_input(t, true);
@@ -11568,6 +11571,7 @@ convolution_backward_overrideable_xdna(
     }
     cpu_mask[1] = false;
   } else if (overlap_cpu_dw && have_npu_dx && output_mask[1]) {
+    record_host_placement("convolution_backward: overlap_cpu_dw");
     ensure_host_current(grad_output);
     ensure_host_current(weight);
     auto go_cpu = cpu_alias(grad_output);
@@ -13313,6 +13317,7 @@ bool choose_step_images(const step_schedule::KernelReferences& kernels, chain_ex
     } catch (const std::exception& error) {
       selection.programs.clear();
       chain_exec::g_failed_program_choices.fetch_add(1, std::memory_order_relaxed);
+      record_host_placement("whole-step program choice failed");
       std::fprintf(stderr, "torch-xdna2: whole-step program choice failed; its chains run on the host. %s\n", error.what());
     }
   }
@@ -13900,9 +13905,13 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       copy_receipt(order[i].get(),"attached","planned lazy result");
       run_lazy_result(*order[i], it->second);
     } else {
-      if (copy_receipts_enabled() && !order[i]->done && shape_plan && is_copy_site(*order[i])) {
+      if (!order[i]->done && shape_plan) {
         const auto& why=shape_plan->placement.at(i);
-        if (why.starts_with("host:"))copy_receipt(order[i].get(),"planner_decline",why.c_str());
+        if (why.starts_with("host:")) {
+          record_host_placement(c10::str(order[i]->op.schema().name(), " ", why));
+          if (copy_receipts_enabled() && is_copy_site(*order[i]))
+            copy_receipt(order[i].get(),"planner_decline",why.c_str());
+        }
       }
       execute_node(*order[i]);
     }
@@ -15278,8 +15287,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("_thnn_fused_gru_cell_backward", XDNA_LAZY_FN("_thnn_fused_gru_cell_backward", fused_gru_cell_backward_xdna));
 }
 
+namespace {
 struct FallbackStat {
   uint64_t calls = 0;
+  uint64_t non_scalar_calls = 0;
   uint64_t total_ns = 0;
 };
 
@@ -15294,13 +15305,38 @@ std::unordered_map<std::string, FallbackStat>& fallback_stats_map() {
   return *value;
 }
 
-bool profile_fallbacks() {
-  static const bool enabled = []() {
-    const char* raw = std::getenv("XDNA_PROFILE_FALLBACK");
-    return raw != nullptr && raw[0] != '\0' && raw[0] != '0';
-  }();
-  return enabled;
+std::map<std::string, uint64_t>& host_placement_stats_map() {
+  static auto* value = new std::map<std::string, uint64_t>();
+  return *value;
 }
+
+void record_host_placement(std::string reason) {
+  std::lock_guard<std::mutex> guard(fallback_stats_mutex());
+  ++host_placement_stats_map()[std::move(reason)];
+}
+
+// A scalar fallback must have at least one rank-zero tensor and no
+// higher-rank tensor on either side. A length-one vector is not a scalar.
+struct FallbackRank {
+  bool tensor = false;
+  bool non_scalar = false;
+  void observe(const c10::IValue& item) {
+    if (item.isTensor()) {
+      const auto t = item.toTensor();
+      if (t.defined()) {
+        tensor = true;
+        non_scalar |= t.dim() != 0;
+      }
+    } else if (item.isList()) {
+      for (const auto& x : item.toListRef()) observe(x);
+    } else if (item.isTuple()) {
+      for (const auto& x : item.toTupleRef().elements()) observe(x);
+    } else if (item.isGenericDict()) {
+      for (const auto& x : item.toGenericDict()) { observe(x.key()); observe(x.value()); }
+    }
+  }
+};
+}  // namespace
 
 bool schema_type_has_tensor(const c10::TypePtr& type) {
   if (type->kind() == c10::TypeKind::TensorType) return true;
@@ -15664,10 +15700,10 @@ void run_profiled_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack*
                  op.schema().overload_name().c_str(), shapes.c_str(), g_lazy_running ? " (inside a node)" : "",
                  rss.anon_kb);
   }
-  if (!profile_fallbacks()) {
-    run_cpu_fallback(op, stack);
-    return;
-  }
+  FallbackRank rank;
+  TORCH_INTERNAL_ASSERT(stack->size() >= op.schema().arguments().size());
+  const size_t start = stack->size() - op.schema().arguments().size();
+  for (size_t i = start; i < stack->size(); ++i) rank.observe((*stack)[i]);
   std::string name = op.schema().name();
   if (!op.schema().overload_name().empty()) {
     name += ".";
@@ -15676,12 +15712,14 @@ void run_profiled_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack*
   const auto t0 = std::chrono::steady_clock::now();
   run_cpu_fallback(op, stack);
   const auto t1 = std::chrono::steady_clock::now();
+  for (size_t i = start; i < stack->size(); ++i) rank.observe((*stack)[i]);
   if (profile_timeline()) record_native_span("deferred.cpu_fallback", t0, t1);
   const uint64_t ns = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
   std::lock_guard<std::mutex> guard(fallback_stats_mutex());
   auto& stat = fallback_stats_map()[name];
   ++stat.calls;
+  stat.non_scalar_calls += !rank.tensor || rank.non_scalar;
   stat.total_ns += ns;
 }
 
@@ -16255,6 +16293,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("reset_fallback_stats", []() {
     std::lock_guard<std::mutex> guard(fallback_stats_mutex());
     fallback_stats_map().clear();
+    host_placement_stats_map().clear();
+  });
+  m.def("host_placement_stats", []() {
+    std::lock_guard<std::mutex> guard(fallback_stats_mutex());
+    return host_placement_stats_map();
   });
   m.def("fallback_stats", []() {
     std::lock_guard<std::mutex> guard(fallback_stats_mutex());
@@ -16262,6 +16305,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     for (const auto& [name, stat] : fallback_stats_map()) {
       pybind11::dict item;
       item["calls"] = pybind11::int_(stat.calls);
+      item["non_scalar_calls"] = pybind11::int_(stat.non_scalar_calls);
       item["total_ns"] = pybind11::int_(stat.total_ns);
       item["total_ms"] = pybind11::float_(
           static_cast<double>(stat.total_ns) / 1.0e6);
