@@ -23,6 +23,25 @@ def test_xrt_backed_roundtrip() -> None:
     torch.testing.assert_close(x.cpu(), x_cpu)
 
 
+def test_boxed_cpu_fallback_is_scalar_bookkeeping_only() -> None:
+    from xdna_train.device import _load_native
+
+    native = _load_native()
+    scalar = torch.tensor(7.0).to('xdna')
+    vector = torch.tensor([7.0]).to('xdna')
+    native.reset_fallback_stats()
+    assert scalar.item() == 7.0
+    for tensor in (scalar, vector):
+        with pytest.raises(RuntimeError, match=r'XDNA missing coverage: aten::nonzero'):
+            torch.ops.aten.nonzero.default(tensor)
+    with pytest.raises(RuntimeError, match=r'XDNA missing coverage: aten::_local_scalar_dense'):
+        torch.ops.aten._local_scalar_dense.default(vector)
+    stats = native.fallback_stats()
+    assert set(stats) == {'aten::_local_scalar_dense'}
+    assert stats['aten::_local_scalar_dense']['calls'] == 1
+    assert stats['aten::_local_scalar_dense']['non_scalar_calls'] == 0
+
+
 def test_rectangular_bf16_gemm_matches_cpu() -> None:
     torch.manual_seed(2026)
     a_cpu = (torch.randn(256, 768) * 0.03).bfloat16()

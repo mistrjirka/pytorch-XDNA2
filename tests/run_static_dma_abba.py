@@ -8,7 +8,7 @@ import statistics
 import subprocess
 import sys
 
-from zoo_fallbacks import fallback_violations
+from zoo_fallbacks import expected_affine_packs, fallback_violations
 
 
 def main():
@@ -29,7 +29,7 @@ def main():
         (args.output/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
         (args.output/'unmatched.json').write_text(json.dumps(unmatched,indent=2)+'\n')
         (args.output/'parity.json').write_text(json.dumps(parity,indent=2)+'\n')
-    def model_checks(path,check_step):
+    def model_checks(path,check_step,expected_host):
         checked={}
         for step in (1,check_step):
             values=json.loads((path/f'checks-{step}.json').read_text())
@@ -37,7 +37,7 @@ def main():
         receipt = path / 'fallback-checks.json'
         if not receipt.is_file():
             raise RuntimeError(f'cannot accept {path}: strict fallback receipt missing')
-        checked['fallbacks'] = fallback_violations(json.loads(receipt.read_text()), 8)
+        checked['fallbacks'] = fallback_violations(json.loads(receipt.read_text()), 8, expected_host=expected_host)
         return checked
     def median_row(timings):
         return {k:statistics.median(timings[i][k] for i in (6,7,8))
@@ -48,6 +48,8 @@ def main():
         parity[arm]={}
         for model,reference in config['models'].items():
             if model in unmatched and arm!='B1': continue
+            expect_affine = build.get('expect_affine_packs', False)
+            expected_host = expected_affine_packs(model) if expect_affine else None
             out=args.output/arm/model
             library=Path(build['native']).expanduser().resolve(strict=True)
             identity=dict(native=library.stem,design=build['design'])
@@ -56,7 +58,7 @@ def main():
                 timings={int(i):data for i,data in json.loads((out/'timings.json').read_text()).items()}
                 assert set(timings)==set(range(1,9))
                 summary[arm][model]=median_row(timings)
-                parity[arm][model]=model_checks(out,reference['check_step'])
+                parity[arm][model]=model_checks(out,reference['check_step'],expected_host)
                 save()
                 print('BATCH_REUSE',arm,model,flush=True)
                 continue
@@ -75,6 +77,8 @@ def main():
             command=[py,str(tests/'_main7_cached_native.py'),str(tests/'run_style_direct_abba.py'),
                      str(out),str(Path(reference['directory']).expanduser()),'--model',model,'--check-step',str(step),
                      '--steps','8','--direct','--strict-fallbacks']
+            if expect_affine:
+                command+=['--expect-affine-packs']
             if arm.startswith('A'):
                 command+=['--pinned-design',build['design']]
             pending=[]
@@ -111,7 +115,7 @@ def main():
             assert set(timings)==set(range(1,9)) and all(timings[i]['dispatches'] for i in (6,7,8)),(arm,model,timings)
             (out/'timings.json').write_text(json.dumps(timings,indent=2)+'\n')
             summary[arm][model]=median_row(timings)
-            parity[arm][model]=model_checks(out,step)
+            parity[arm][model]=model_checks(out,step,expected_host)
             nonfinite=[i for i,data in timings.items() if isinstance(data['loss'],str)]
             if nonfinite: parity[arm][model]['nonfinite_steps']=nonfinite
             save()

@@ -4022,9 +4022,15 @@ struct XdnaConv3x3wDwRuntime {
       if (rows_stride) buf.reset();  // a packed copy has the other format
       if (buf) return;
       ScopedMappedCpu pack_phase("npu_conv3x3w.dw.pack");
-      record_host_placement(c10::str("dW ", role, " host packing"));
+      const auto value = virtual_value_of(t);
+      const bool affine_x = role[0] == 'X' && value &&
+          std::any_of(value->segments.begin(), value->segments.end(),
+                      [](const auto& segment) { return bool(segment.affine); });
+      if (affine_x)
+        record_host_placement(c10::str("dW X affine host packing ", t.sizes()));
+      else
+        record_host_placement(c10::str("dW ", role, " host packing"));
       if (lazy_debug()) {  // step 7 census: why a dW operand is a host pack
-        const auto value = virtual_value_of(t);
         const auto rows = conv_direct_input(t, true);
         std::string form = "a host tensor";
         if (rows) form = "per-op rows on another grid";
@@ -15730,13 +15736,27 @@ void xdna_cpu_fallback_run(
     const c10::OperatorHandle& op,
     torch::jit::Stack* stack) {
   if (execute_single_optimizer(op, stack) || execute_single_scalar_norm(op,stack)) return;
-  sync_host_threads();
   run_profiled_cpu_fallback(op, stack);
 }
 
 namespace {
 
 void run_profiled_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
+  FallbackRank rank;
+  const auto& schema = op.schema();
+  TORCH_INTERNAL_ASSERT(stack->size() >= schema.arguments().size());
+  const size_t start = stack->size() - schema.arguments().size();
+  for (size_t i = start; i < stack->size(); ++i) rank.observe((*stack)[i]);
+  // A scalar input can still produce a sized tensor (e.g. nonzero).
+  // Keep boxed bookkeeping only where the schema has no tensor outputs;
+  // scalar tensor-producing arithmetic belongs on its explicit engine.
+  const bool tensor_result = std::any_of(schema.returns().begin(), schema.returns().end(),
+      [](const auto& ret) { return schema_type_has_tensor(ret.type()); });
+  auto name = schema.name();
+  if (!schema.overload_name().empty()) name += "." + schema.overload_name();
+  TORCH_CHECK(rank.tensor && !rank.non_scalar && !tensor_result,
+              "XDNA missing coverage: ", name, " has no device implementation (boxed CPU fallback disabled)");
+  sync_host_threads();
   // Name the op for record_lazy_write while it runs.
   std::string phase_name;
   const char* prev_phase = g_mapped_phase;
@@ -15758,15 +15778,6 @@ void run_profiled_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack*
     std::fprintf(stderr, "lazy cpu fallback %s.%s%s%s RssAnon=%lld kB\n", op.schema().name().c_str(),
                  op.schema().overload_name().c_str(), shapes.c_str(), g_lazy_running ? " (inside a node)" : "",
                  rss.anon_kb);
-  }
-  FallbackRank rank;
-  TORCH_INTERNAL_ASSERT(stack->size() >= op.schema().arguments().size());
-  const size_t start = stack->size() - op.schema().arguments().size();
-  for (size_t i = start; i < stack->size(); ++i) rank.observe((*stack)[i]);
-  std::string name = op.schema().name();
-  if (!op.schema().overload_name().empty()) {
-    name += ".";
-    name += op.schema().overload_name();
   }
   const auto t0 = std::chrono::steady_clock::now();
   run_cpu_fallback(op, stack);

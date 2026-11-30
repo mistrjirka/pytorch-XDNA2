@@ -1,6 +1,6 @@
 import pytest
 
-from zoo_fallbacks import fallback_violations
+from zoo_fallbacks import expected_affine_packs, fallback_violations
 
 
 def test_scalar_cpu_bookkeeping_passes():
@@ -28,6 +28,23 @@ def test_mixed_cpu_op_and_host_placement_are_named():
         '1': {'non_scalar_cpu': {'aten::zero_': 2}, 'host': {}},
         '2': {'non_scalar_cpu': {}, 'host': {'aten::linear host: unsupported layout': 1,
                                           'aten::linear scalar bookkeeping: fused Adam step': 1}},
+    }
+
+
+@pytest.mark.parametrize(('model', 'count'), [('style_net', 3), ('unet', 5)])
+def test_affine_pack_allowance_requires_exact_shapes_and_counts(model, count):
+    expected = expected_affine_packs(model)
+    assert len(expected) == count
+    host = expected.copy()
+    steps = {1: {'cpu': {}, 'host': host}}
+    assert fallback_violations(steps, 1, expected_host=expected) == {}
+    first, second, *_ = expected
+    host[first] = 2
+    del host[second]
+    host['dW X host packing'] = 1
+    assert fallback_violations(steps, 1, expected_host=expected) == {
+        '1': {'non_scalar_cpu': {}, 'host': {first: 2, 'dW X host packing': 1},
+              'missing_host': {second: 1}},
     }
 
 

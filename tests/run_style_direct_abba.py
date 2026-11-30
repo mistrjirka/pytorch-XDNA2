@@ -14,7 +14,7 @@ import torch
 from capture_zoo_numerics import capture_unet_step, model_zoo
 from npu_tolerance import within
 from zoo_fixture import vgg_fixture_identity, zoo_adam_lr
-from zoo_fallbacks import fallback_violations
+from zoo_fallbacks import expected_affine_packs, fallback_violations
 from zoo_observations import tensor_hash, write_checked_observation
 
 
@@ -34,7 +34,8 @@ def main():
     parser.add_argument('--check-step', type=int, default=5)
     parser.add_argument('--steps',type=int,help='continue with unchecked steady steps')
     parser.add_argument('--pinned-design',help='load existing compiler assets for this identity only')
-    parser.add_argument('--strict-fallbacks', action='store_true', help='fail on any non-scalar CPU fallback or host placement')
+    parser.add_argument('--strict-fallbacks', action='store_true', help='fail on non-scalar CPU fallbacks and unexpected host placements')
+    parser.add_argument('--expect-affine-packs', action='store_true', help='require exactly the named affine operand packs in strict accounting')
     args = parser.parse_args()
     total=args.steps or args.check_step
     if total<args.check_step: parser.error('steps must include the check step')
@@ -181,7 +182,8 @@ def main():
         any_failed |= bool(bad)
         print('STYLE_CHECK', step, len(checks)-len(bad), '/', len(checks), bad, flush=True)
     if args.strict_fallbacks:
-        violations = fallback_violations(fallback_steps, total)
+        expected = expected_affine_packs(args.model) if args.expect_affine_packs else None
+        violations = fallback_violations(fallback_steps, total, expected_host=expected)
         if violations:
             print(f'STYLE_FALLBACK_CHECK failed: {violations}', flush=True)
             any_failed = True
