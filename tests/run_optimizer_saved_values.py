@@ -48,7 +48,7 @@ def child(graph):
     assert updated["single_op_optimizer_executions"] - before["single_op_optimizer_executions"] == 2 * (1 - graph), "single-op optimizer bypassed its plan"
     if not graph:
         assert updated["step_plan_cache_hits"] > before["step_plan_cache_hits"], "single-op optimizer rebuilt its metadata plan"
-    assert updated["npu_adam_host_fills"] - fills == 3, "old state was not preserved before overwrite"
+    assert updated["npu_adam_host_fills"] == fills, "old state preservation crossed the CPU"
     for name, old, wanted, current, now in zip(("P", "M", "V"), saved, expected, (p, m, v), reference):
         got = old.cpu()
         assert torch.equal(got, wanted), (name, "saved", got.flatten()[0], wanted.flatten()[0])

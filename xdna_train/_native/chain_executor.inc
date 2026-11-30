@@ -1,3 +1,5 @@
+#include "canonical_raster.h"
+#include "layout_raster_replay.h"
 // Part of torch_xdna_device.cpp (included there, one translation unit):
 // the chain executors: a plan's submissions as joined NPU runs (shared
 // Split out along the plan's structure (S12); it relies on everything the
@@ -16,10 +18,13 @@
 // Chain nodes get their results in the representation the per-op path
 // gives them (NPU rows, lazy segments, channel sums), so host readers and
 // the per-op ops around a chain keep working.
-// TODO(d): weights are packed and streams joined at every run; cache them per
-// structure key when the replay lands.
+#include "chain_packet_cache.h"
+#include "float_device_layout.h"
+#include "bn_gradient_plan.h"
+
 std::atomic<uint64_t> g_chain_runs{0}, g_chain_stages{0}, g_chain_bwd_runs{0}, g_boundary_source_snapshots{0}, g_merge_plans_used{0}, g_saved_source_bindings{0};
 std::atomic<uint64_t> g_chain_replays{0};  // submissions run from their cached stream (ReplayArena)
+std::atomic<uint64_t> g_parameter_bias_streams{0};
 bool& chain_exec_enabled() {
   static bool on = true;  // lazy_chain_exec (tests compare the graph bit for bit with it off)
   return on;
@@ -72,19 +77,50 @@ void add_stream(StreamList& list, const WindowStream& s) {
 // sources (region j = source j): each must fit its region, which the
 // executor checks before lowering (TODO(coverage): a larger SRC_REGION in
 // conv3x3w.py lifts that limit; a design change, so a full rebuild).
+std::optional<uint64_t> patch_address(const Targets& t, uint32_t argument, uint64_t encoded_offset) {
+  if (const auto physical=instruction_binding::wide_physical_patch(argument,encoded_offset)) {
+    argument=physical->first;
+    encoded_offset=physical->second;
+  }
+  const bool logical = argument >= instruction_binding::kPhysicalPorts;
+  TORCH_CHECK(argument < instruction_binding::kWindowLogicalPortEnd,
+              "XDNA chain: address patch uses an unknown logical port");
+  const auto it = t.find(argument);
+  // An unpatched address would leave the transfer on the dispatch's
+  // scratch base: the stream would run and silently miss its data.
+  TORCH_CHECK(it != t.end(), "XDNA chain: address patch on unbound ", logical ? "logical" : "physical",
+              " BO port ", argument);
+  TORCH_CHECK(!logical || encoded_offset <= std::numeric_limits<uint32_t>::max(),
+              "XDNA chain: logical address patch offset exceeds I32");
+  size_t region = size_t(encoded_offset / kRegion);
+  const bool linear = !logical && it->second.size() == 1;
+  const uint64_t offset = linear ? encoded_offset : encoded_offset % kRegion;
+  if (linear) region = 0;
+  TORCH_CHECK(region < it->second.size(), "XDNA chain: address patch outside the stage's buffers");
+  const auto& target = it->second[region];
+  TORCH_CHECK(target.bo, "XDNA chain: address patch has no declared BO");
+  return shim_bo_address(target.bo) +
+      instruction_binding::checked_bo_offset(target.off, offset, shim_bo_size(target.bo), logical);
+}
 void patch_targets(std::vector<uint32_t>& w, const Targets& t, ShimBo* base) {
-  instruction_binding::relocate(w, shim_bo_address(base), [&](uint32_t argument, size_t region) -> std::optional<uint64_t> {
-    const auto it = t.find(argument);
-    if (it == t.end()) return std::nullopt;
-    if (it->second.size() == 1 && region > 0) {
-      const auto& one = it->second.front();
-      TORCH_CHECK(one.off + region * kRegion < shim_bo_size(one.bo),
-                  "XDNA chain: address patch outside the stage's buffer");
-      return shim_bo_address(one.bo) + one.off + region * kRegion;
+  instruction_binding::relocate_offsets(w, shim_bo_address(base),
+      [&](uint32_t argument, uint64_t offset) { return patch_address(t, argument, offset); });
+}
+// Bank every block's views of a replayed port through logical regions:
+// logical (port, block, view) holds that block's views. Ports identical
+// for every block repeat block 0's views; the design's template addresses
+// every replayed wave through these regions, so each wave moves identical
+// bytes to identical addresses as the per-block stream it replaces.
+inline void bank_replay_port(Targets& t, uint32_t port, const std::vector<std::vector<Target>>& per_block) {
+  TORCH_CHECK(!per_block.empty(), "a replayed port has no bound blocks");
+  for (size_t b = 0; b < per_block.size(); ++b) {
+    TORCH_CHECK(!per_block[b].empty() && per_block[b].size() == per_block[0].size(),
+                "a replayed port's blocks have uneven views");
+    for (size_t j = 0; j < per_block[b].size(); ++j) {
+      const auto patch = instruction_binding::window_block_patch(port, uint32_t(b), uint32_t(j), 0);
+      t[patch.port].push_back(per_block[b][j]);
     }
-    TORCH_CHECK(region < it->second.size(), "XDNA chain: address patch outside the stage's buffers");
-    return shim_bo_address(it->second[region].bo) + it->second[region].off;
-  });
+  }
 }
 
 // Appends stream s: its ops after out's (header words 2, 3: op count, bytes
@@ -107,10 +143,13 @@ XdnaLazySegment act_segment(float slope) {
 }
 
 std::atomic<uint64_t> g_selected_submissions{0}, g_split_submissions{0}, g_failed_program_choices{0};
+std::atomic<uint64_t> g_streamed_instruction_submissions{0};
 using SelectedProgram = program_selection::Program;
 // A structure's choice, reused while its declared kernels stay the same.
 struct StepSelection {
   std::vector<program_partition::Requirement> requirements;
+  std::vector<size_t> requirement_lengths;
+  size_t requirements_fingerprint = 0;
   std::vector<std::shared_ptr<const SelectedProgram>> programs;  // per requirement
 };
 
@@ -123,7 +162,8 @@ struct LoweredSubmission {
 };
 struct SubmissionLog {
   std::mutex mutex;
-  bool on = false, lowered_on = false;
+  bool on = false, lowered_on = false, count_on = false;
+  std::map<std::string, size_t> stream_counts;
   std::vector<std::string> entries;
   std::vector<LoweredSubmission> lowered;
   std::vector<step_schedule::Kernels> schedules;
@@ -132,14 +172,15 @@ SubmissionLog& submission_log() {
   static auto* log = new SubmissionLog();
   return *log;
 }
-void log_submission(const ChainProgram& prog, const StreamList& stream, const std::vector<Targets>& targets,
+void log_submission(const ChainProgram& prog, std::span<const program_stream::Stream> stream, const std::vector<Targets>& targets,
                     ShimBo* base, const char* phase) {
   auto& log = submission_log();
   std::lock_guard<std::mutex> lock(log.mutex);
   // A selected image's name holds its cache path (it moves with every design
   // identity); which image runs is the partition's and coordination's check.
   const std::string name = prog.name.rfind("selected:", 0) == 0 ? "selected" : prog.name;
-  if (log.lowered_on) log.lowered.push_back({name, phase, stream});
+  if (log.lowered_on) log.lowered.push_back({name, phase, StreamList(stream.begin(), stream.end())});
+  if (log.count_on) for (const auto& entry : stream) ++log.stream_counts[entry.family];
   if (!log.on) return;
   std::map<ShimBo*, size_t> ids;
   auto id = [&](ShimBo* bo) {
@@ -161,17 +202,23 @@ void log_submission(const ChainProgram& prog, const StreamList& stream, const st
 // no stream) and runs them as one submission.  Its uploaded stream stays
 // (replayed while keys and targets repeat) until instruction-memory pressure
 // evicts it (alloc_instr_bo).
-void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& targets, ShimBo* base,
+void submit(ChainProgram& prog, std::span<const program_stream::Stream> stream, std::vector<Targets>& targets, ShimBo* base,
             const char* phase) {
+  const char* cost_label = execution_pipeline::cost_label ? execution_pipeline::cost_label : phase;
+  execution_pipeline::cost_submission(cost_label,
+      std::count_if(stream.begin(), stream.end(), [](const auto& s) { return !s.key.empty(); }),
+      !execution_pipeline::cost_label);
   std::lock_guard<std::mutex> program_lock(prog.mutex);
   TORCH_CHECK(prog.program, "XDNA submission has no program identity");
-  const auto context = program_contexts().acquire(*prog.program);
-  auto* kernel = context.get();
   struct Submitting {
     ChainProgram* was = g_submitting;
     explicit Submitting(ChainProgram* p) { g_submitting = p; }
     ~Submitting() { g_submitting = was; }
   } submitting(&prog);
+  ScopedNativeSpan acquire_context("program.acquire_context");
+  const auto context = program_contexts().acquire(*prog.program);
+  acquire_context.finish();
+  auto* kernel = context.get();
   if (prog.scratch_binding) {
     const auto& binding = *prog.scratch_binding;
     if (!prog.scratch) prog.scratch = acquire_npu_out_fresh(binding.bytes);
@@ -186,113 +233,213 @@ void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& 
     }
   }
   log_submission(prog, stream, targets, base, phase);
-  // Replay: the same keys and target addresses as this submission had last
-  // time => its uploaded stream as it is (no join, patch or upload).
+  constexpr size_t max_piece_words = kMaxDispatchInstrBytes / sizeof(uint32_t);
+  ScopedNativeSpan load_templates("instruction.template_lookup");
+  std::unordered_map<std::string_view, instruction_cache::Templates::Lease> templates;
+  struct Range { size_t first, end, words; };
+  std::vector<Range> ranges;
+  std::vector<size_t> words;
+  std::vector<std::vector<uint64_t>> signatures;
+  // Visit already-lowered entries; the byte limit below splits submissions,
+  // but does not bound how many entries an individual lowerer may create.
+  for (size_t k = 0; k < stream.size(); ++k) {
+    const auto& entry = stream[k];
+    if (entry.key.empty()) continue;
+    const auto [found, first] = templates.try_emplace(entry.key);
+    if (first) found->second = load_instruction_template(instruction_asset(prog, entry));
+    const auto& code = *found->second;
+    if (ranges.empty() || ranges.back().words + code.size() > max_piece_words) {
+      ranges.push_back({k, k+1, code.size()});
+      signatures.push_back({shim_bo_address(base)});
+    } else {
+      ranges.back().end = k+1;
+      ranges.back().words += code.size()-4;
+    }
+    auto& sig = signatures.back();
+    sig.push_back(code.generation);
+    sig.push_back(targets[k].size());
+    for (const auto& [argument, buffers] : targets[k]) {
+      sig.push_back(argument);
+      sig.push_back(buffers.size());
+      for (const auto& t : buffers) {
+        sig.push_back(shim_bo_address(t.bo));
+        sig.push_back(shim_bo_size(t.bo));
+        sig.push_back(t.off);
+      }
+    }
+  }
+  for (const auto& range : ranges) words.push_back(range.words);
   std::shared_ptr<ReplayArena::Instr> cached;
-  std::unique_lock<std::mutex> cached_lock;
+  if (g_replay) {
+    std::lock_guard<std::mutex> records(g_replay->instr_mutex);
+    const size_t i = g_replay->next_instr++;
+    if (i >= g_replay->instr.size()) g_replay->instr.resize(i + 1);
+    if (!g_replay->instr[i])
+      g_replay->instr[i] = std::make_shared<ReplayArena::Instr>(&replay_instruction_budget());
+    cached = g_replay->instr[i];
+  }
+  instruction_cache::Record standalone;
+  auto& record = cached ? *cached : standalone;
+  std::lock_guard<std::mutex> cached_lock(record.mutex);
   struct UsingInstr {
     ReplayArena::Instr* was = g_replay_instr;
     ~UsingInstr() { g_replay_instr = was; }
   } using_instr;
-  std::vector<uint64_t> sig;
-  if (g_replay) {
-    {
-      std::lock_guard<std::mutex> records(g_replay->instr_mutex);
-      const size_t i = g_replay->next_instr++;
-      if (i >= g_replay->instr.size()) g_replay->instr.resize(i + 1);
-      if (!g_replay->instr[i]) g_replay->instr[i] = std::make_shared<ReplayArena::Instr>();
-      cached = g_replay->instr[i];
-    }
-    cached_lock = std::unique_lock<std::mutex>(cached->mutex);
-    g_replay_instr = cached.get();
-    cached->last = ++g_replay_instr_clock;
-    sig.push_back(shim_bo_address(base));
-    for (size_t k = 0; k < stream.size(); ++k) {
-      sig.push_back(std::hash<std::string>{}(stream[k].key));
-      for (const auto& [arg, ts] : targets[k]) {
-        sig.push_back(arg);
-        for (const auto& t : ts) sig.push_back(shim_bo_address(t.bo) + t.off);
-      }
-    }
-  }
-  // A replayed flush owns its streams. The older non-arena copy is no
-  // longer used, and this program's mutex proves its dispatch completed.
-  // Keeping both copies can exhaust the instruction heap while the evictor
-  // correctly skips the program currently submitting.
-  if (cached) {
-    for (auto& piece : prog.instr)
-      if (piece.bo) shim_bo_free(piece.bo);
-    prog.instr.clear();
-  }
-  auto& pieces = cached ? cached->pieces : prog.instr;
-  if (cached && cached->can_replay(*prog.program, sig)) {
-    g_chain_replays.fetch_add(1, std::memory_order_relaxed);
-  } else {
-    // A failed allocation or upload must not leave the old signature paired
-    // with partially replaced instruction buffers on a later retry.
-    if (cached) cached->sig.clear();
-    ScopedMappedCpu prep_phase("npu_chain.join_upload");
-    std::vector<std::vector<uint32_t>> joined(1);
-    for (size_t k = 0; k < stream.size(); ++k) {
-      if (stream[k].key.empty()) continue;
-      auto w = prog.words.at(stream[k].key);
-      patch_targets(w, targets[k], base);
-      if (!joined.back().empty() && (joined.back().size() + w.size()) * 4 > kMaxDispatchInstrBytes) joined.emplace_back();
-      join(joined.back(), w);
-    }
-    if (joined.back().empty()) joined.pop_back();
-    // Another program's kernel group, or fewer dispatches: those BOs go.
-    if (cached && (!cached->image || !(*cached->image == *prog.program))) cached->free();
-    while (pieces.size() > joined.size()) {
-      if (pieces.back().bo) shim_bo_free(pieces.back().bo);
-      pieces.pop_back();
-    }
-    pieces.resize(joined.size());
-    for (size_t i = 0; i < joined.size(); ++i) {
-      const size_t bytes = joined[i].size() * 4;
-      auto& pc = pieces[i];
-      if (bytes > pc.bytes) {
-        if (pc.bo) shim_bo_free(pc.bo);
-        pc = {};
-        pc.bo = alloc_instr_bo(kernel, bytes);
-        if (!pc.bo) {
-          size_t arena_bytes = 0, program_bytes = 0;
-          if (g_replay) {
-            std::lock_guard<std::mutex> records(g_replay->instr_mutex);
-            for (const auto& in : g_replay->instr) {
-              if (!in) continue;
-              std::unique_lock<std::mutex> busy(in->mutex, std::defer_lock);
-              if (in != cached && !busy.try_lock()) continue;
-              for (const auto& piece : in->pieces)
-                if (piece.bo) arena_bytes += piece.bytes;
-            }
+  g_replay_instr = &record;
+  record.last = ++g_replay_instr_clock;
+  if (lazy_debug() && cached && record.image && *record.image == *prog.program)
+    for (size_t i = 0; i < ranges.size() && i < record.bindings.size(); ++i) {
+      const auto& was = record.bindings[i];
+      const auto& now = signatures[i];
+      if (was.empty() || was == now) continue;
+      // Decode the first differing field: [base], then per entry generation,
+      // argument count, per argument (argument, buffers, (address, size, offset)*).
+      size_t at = 0, n = std::min(was.size(), now.size());
+      while (at < n && was[at] == now[at]) ++at;
+      std::string where = at == 0 ? "base" : "?";
+      size_t p = 1;
+      for (size_t k = ranges[i].first; k < ranges[i].end && where == "?"; ++k) {
+        if (at < p + 2) { where = c10::str("entry ", stream[k].key, at == p ? " generation" : " arguments"); break; }
+        p += 2;
+        for (const auto& [argument, buffers] : targets[k]) {
+          if (at < p + 2) { where = c10::str("entry ", stream[k].key, " argument ", argument, " header"); break; }
+          p += 2;
+          if (at < p + 3 * buffers.size()) {
+            const char* field[] = {"address", "size", "offset"};
+            where = c10::str("entry ", stream[k].key, " argument ", argument, " buffer ", (at - p) / 3,
+                             " ", field[(at - p) % 3]);
+            break;
           }
-          for (const auto& piece : prog.instr)
-            if (piece.bo) program_bytes += piece.bytes;
-          TORCH_CHECK(false, "failed to allocate the ", prog.name, " stream (requested ", bytes,
-                      " B, active arena ", arena_bytes, " B, program cache ", program_bytes, " B): ", shim_last_error());
+          p += 3 * buffers.size();
         }
-        pc.bytes = bytes;
       }
-      TORCH_CHECK(shim_bo_write(pc.bo, joined[i].data(), bytes, 0) == 0 && shim_bo_sync_to_device(pc.bo) == 0,
-                  "failed to upload the ", prog.name, " stream: ", shim_last_error());
-      pc.words = joined[i].size();
+      std::fprintf(stderr, "lazy replay binding mismatch %s piece %zu at %zu (%s): %llx -> %llx\n",
+                   prog.name.c_str(), i, at, where.c_str(),
+                   (unsigned long long)(at < was.size() ? was[at] : 0),
+                   (unsigned long long)(at < now.size() ? now[at] : 0));
     }
-    if (cached) {
-      cached->program = prog.name;
-      cached->image = prog.program;
-      cached->sig = std::move(sig);
+  load_templates.finish();
+  auto validate = [&](size_t i) {
+    ScopedNativeSpan span("instruction.validate_bindings");
+    const auto& r = ranges[i];
+    for (size_t k = r.first; k < r.end; ++k) {
+      if (stream[k].key.empty()) continue;
+      instruction_binding::visit_patches(*templates.at(stream[k].key), [&](size_t, uint32_t arg, uint64_t off) {
+        (void)patch_address(targets[k], arg, off);
+      });
     }
-  }
-  ScopedMappedCpu run_phase(phase);  // dispatch and NPU wait
+  };
+  auto build = [&](size_t i) {
+    ScopedMappedCpu prep_phase("npu_chain.join_upload");
+    const auto& r = ranges[i];
+    std::vector<uint32_t> chunk, w;
+    chunk.reserve(r.words);
+    for (size_t k = r.first; k < r.end; ++k) {
+      if (stream[k].key.empty()) continue;
+      const auto& t = *templates.at(stream[k].key);
+      w.assign(t.begin(), t.end());
+      patch_targets(w, targets[k], base);
+      join(chunk, w);
+    }
+    return chunk;
+  };
+  auto upload = [&](ShimBo* buffer,const std::vector<uint32_t>& chunk) {
+    ScopedMappedCpu prep_phase("npu_chain.join_upload");
+    TORCH_CHECK(shim_bo_write(buffer,chunk.data(),chunk.size()*4,0)==0 && shim_bo_sync_to_device(buffer)==0,
+                "failed to upload the ",prog.name," stream: ",shim_last_error());
+    execution_pipeline::cost_upload(cost_label, chunk.size()*sizeof(uint32_t));
+  };
+  // Admission cannot evict other records. Only the scratch required for
+  // progress can reclaim completed resident pieces under driver pressure.
+  auto allocate = [&](size_t bytes) { return alloc_instr_bo(kernel, bytes); };
+  auto try_allocate = [&](size_t bytes) {
+    return shim_bo_alloc(xdna_device(), kernel, bytes, 1, shim_kernel_group_id(kernel, 1));
+  };
   ShimBo* data[5] = {base, base, base, base, base};
-  for (const auto& pc : pieces) {
+  size_t dispatched = 0;
+  auto execute_and_wait = [&](const InstrPiece& pc) {
+    ScopedMappedCpu run_phase(phase);
+    struct Observation { ShimBo* bo; const void* ptr; size_t bytes; uint64_t before; };
+    std::vector<Observation> observed;
+    uint64_t trace_id = 0;
+    std::vector<amdxdna_drm_query_hwctx> trace_contexts;
+    if (determinism_fixture::payload()) {
+      static std::atomic<uint64_t> next_id{0};
+      trace_id = ++next_id;
+      const auto& range = ranges.at(dispatched);
+      std::string bindings;
+      std::string keys;
+      auto observe = [&](ShimBo* bo) {
+        const auto it = std::find_if(observed.begin(), observed.end(), [=](const auto& x) { return x.bo == bo; });
+        if (it != observed.end()) return size_t(it - observed.begin());
+        const auto* ptr = shim_bo_map(bo);
+        TORCH_CHECK(ptr, "cannot map fixture binding: ", shim_last_error());
+        const auto bytes = shim_bo_size(bo);
+        observed.push_back({bo, ptr, bytes, determinism_fixture::hash(ptr, bytes)});
+        return observed.size() - 1;
+      };
+      for (size_t k = range.first; k < range.end; ++k) {
+        if (stream[k].key.empty()) continue;
+        keys += " " + stream[k].key;
+        for (const auto& [arg, ts] : targets[k]) {
+          size_t region = 0;
+          for (const auto& t : ts)
+            bindings += c10::str(" ", k - range.first, ":", arg, ":", region++, "=", observe(t.bo), "+", t.off);
+        }
+      }
+      std::fprintf(stderr, "DET dispatch %llu %s image=%s context=%p words=%zu keys:%s bindings:%s\n",
+                   static_cast<unsigned long long>(trace_id), phase, prog.program->image.c_str(),
+                   static_cast<void*>(kernel), size_t(pc.words), keys.c_str(), bindings.c_str());
+      trace_contexts = determinism_fixture::contexts();
+    }
     Conv3x3wRun run;
-    note_dispatch(kernel, prog.name);
+    const bool switched = note_dispatch(kernel, prog.name);
+    ScopedNativeSpan dispatch(switched ? "npu.dispatch_after_switch" : "npu.dispatch");
+    const auto started = std::chrono::steady_clock::now();
     run.r = shim_run_kernel_start(kernel, 3, pc.bo, pc.words, data, 5);
+    execution_pipeline::cost_dispatch(cost_label);
     TORCH_CHECK(run.r, prog.name, " dispatch failed: ", shim_last_error());
     run.wait();
+    dispatch.finish();
+    if (trace_id) determinism_fixture::placement(trace_id, trace_contexts);
+    for (size_t i = 0; i < observed.size(); ++i) {
+      const auto& x = observed[i];
+      TORCH_CHECK(shim_bo_sync_from_device(x.bo) == 0, "cannot sync fixture binding: ", shim_last_error());
+      const bool changed = determinism_fixture::hash(x.ptr, x.bytes) != x.before;
+      // A bound view can include input bytes or guard lanes. Record both
+      // hashes rather than treating every change as a numerical output.
+      determinism_fixture::emit("bo", c10::str(trace_id, " ", i, " ", changed ? "changed" : "unchanged"),
+                                x.ptr, x.bytes, changed, x.before);
+    }
+    if (lazy_debug() && dispatched < ranges.size()) {
+      // One line per piece: its wall time and the stream keys it runs.
+      const auto& r = ranges[dispatched];
+      std::string keys;
+      for (size_t k = r.first; k < r.end && keys.size() < 400; ++k)
+        if (!stream[k].key.empty()) keys += " " + stream[k].key;
+      std::fprintf(stderr, "lazy dispatch %s %.3f ms words %zu:%s\n", phase,
+                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
+                   size_t(pc.words), keys.c_str());
+    }
+    ++dispatched;
+  };
+  using Miss = instruction_cache::ReplayMiss;
+  constexpr const char* reasons[] = {"empty_record", "rolling", "pressure_eviction", "image", "binding_mismatch"};
+  size_t misses[size_t(Miss::Count)] = {}, hits = 0;
+  auto miss = [&](Miss reason) { ++misses[size_t(cached ? reason : Miss::Rolling)]; };
+  TORCH_CHECK(instruction_cache::dispatch_replay(record, *prog.program, words, std::move(signatures),
+                    validate, build, allocate, try_allocate, upload, execute_and_wait, miss, hits),
+              "failed to allocate bounded instruction storage for ",prog.name,": ",shim_last_error());
+  if (hits) {
+    execution_pipeline::cost_replay_pieces(cost_label, hits);
+    if (hits == ranges.size()) {
+      g_chain_replays.fetch_add(1, std::memory_order_relaxed);
+      execution_pipeline::cost_replay(cost_label);
+    }
   }
+  for (size_t i = 0; i < size_t(Miss::Count); ++i)
+    if (misses[i]) execution_pipeline::cost_replay_miss(cost_label, reasons[i], misses[i]);
+  if (record.stream_uploads) g_streamed_instruction_submissions.fetch_add(1,std::memory_order_relaxed);
 }
 
 // conv3x3w.py phase_plan: units per row phase U (64 half-grid positions
@@ -358,6 +505,14 @@ PoolPlan pool_plan(int64_t batch, int64_t height, int64_t wp) {
 // from padded grid row 0, plus the window, after the margin (buffer row q =
 // padded grid row q).  A handoff of c channels is rows c wide: 128, or 64
 // (a narrow conv's rows, conv3x3w --narrow, whose groups run in pairs).
+std::optional<window_inputs::RowStorage> describe_row_storage(const XdnaConvRows& rows) {
+  if(!rows.npu || !rows.base || !rows.npu->ptr)return std::nullopt;
+  const auto base=reinterpret_cast<uintptr_t>(rows.base),storage=reinterpret_cast<uintptr_t>(rows.npu->ptr);
+  if(base<storage || (base-storage)%sizeof(uint16_t) ||
+      (base-storage)/sizeof(uint16_t)>uint64_t(std::numeric_limits<int64_t>::max()))return std::nullopt;
+  return window_inputs::RowStorage{rows.strips,rows.wp,rows.rows,rows.row_stride,rows.block_stride,rows.margin,
+      int64_t((base-storage)/sizeof(uint16_t)),rows.npu->bytes};
+}
 struct Grid {
   int64_t B = 0, H = 0, W = 0, wp = 0, m_total = 0, groups = 0, gs = 0, read_rows = 0;
   Grid(int64_t b, int64_t h, int64_t w) : B(b), H(h), W(w), wp(w + 2) {
@@ -373,7 +528,7 @@ struct Grid {
   // A c-channel tensor's rows: one block of 64 or 128 channels, or
   // ceil(c / 128) blocks of 128 (the per-op multi-block layout: block b at b *
   // block_stride); channels past c are zero (host_rows pads the same way).
-  static int64_t pad(int64_t c) { return c <= 64 ? 64 : c <= 128 ? 128 : (c + 127) / 128 * 128; }
+  static int64_t pad(int64_t c) { return window_inputs::padded_channels(c); }
   static int64_t blocks(int64_t c) { return pad(c) > 128 ? pad(c) / 128 : 1; }
   static int64_t bw(int64_t c) { return std::min<int64_t>(pad(c), 128); }
   // Groups of a conv stream writing c channels.
@@ -457,12 +612,8 @@ struct Grid {
   // Rows wider than c (a channel slice of wider rows, or padded ones): one
   // buffer of r.row_stride-channel rows.
   std::optional<size_t> row_offset(const XdnaConvRows& r, int64_t c, int64_t rows = 0, int64_t blk = 0) const {
-    if (!r.npu || !r.base || !r.npu->ptr) return std::nullopt;
-    const auto base = reinterpret_cast<uintptr_t>(r.base), storage = reinterpret_cast<uintptr_t>(r.npu->ptr);
-    if (base < storage || (base - storage) % sizeof(uint16_t)) return std::nullopt;
-    const window_inputs::RowStorage layout{r.strips, r.wp, r.rows, r.row_stride, r.block_stride, r.margin,
-        int64_t((base - storage) / sizeof(uint16_t)), r.npu->bytes};
-    return window_inputs::read_offset(layout, {wp, m_total, c, rows ? rows : read_rows, blk});
+    const auto layout=describe_row_storage(r);
+    return layout ? window_inputs::read_offset(*layout,{wp,m_total,c,rows ? rows : read_rows,blk}) : std::nullopt;
   }
   std::optional<Target> npu_rows(const XdnaConvRows& r, int64_t c, int64_t rows = 0, int64_t blk = 0) const {
     const auto offset = row_offset(r, c, rows, blk);
@@ -480,12 +631,8 @@ struct Grid {
   // rs: rows of rs channels from padded grid row 0 at offset 0 instead (a
   // pool's: max, then index).
   // sync false: a second tensor over a buffer the caller just synced.
-  at::Tensor rows_tensor(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c, int64_t rs = 0,
-                        bool zero_padding = false, bool sync = true) const {
-    if (sync) {
-      TORCH_CHECK(shim_bo_sync_from_device(o->bo) == 0, "failed to sync conv chain output: ", shim_last_error());
-      o->host_dirty = false;
-    }
+  std::shared_ptr<XdnaConvRows> row_value(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c,
+                                         int64_t rs = 0, bool zero_padding = false) const {
     const auto layout = row_storage(c, o->bytes, rs);
     auto rows = std::make_shared<XdnaConvRows>();
     rows->base = static_cast<const uint16_t*>(o->ptr) + layout.base;
@@ -497,8 +644,16 @@ struct Grid {
     rows->rows = layout.rows;
     rows->buffer = o;
     rows->zero_padding = zero_padding;
+    return rows;
+  }
+  at::Tensor rows_tensor(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c, int64_t rs = 0,
+                        bool zero_padding = false, bool sync = true) const {
+    if (sync) {
+      TORCH_CHECK(shim_bo_sync_from_device(o->bo) == 0, "failed to sync conv chain output: ", shim_last_error());
+      o->host_dirty = false;
+    }
     auto value = std::make_shared<XdnaVirtualValue>();
-    value->rows = std::move(rows);
+    value->rows = row_value(o,c,rs,zero_padding);
     auto r = empty_memory_format({c10::SymInt(B), c10::SymInt(c), c10::SymInt(H), c10::SymInt(W)},
                                  at::ScalarType::BFloat16, at::Layout::Strided, c10::Device(kXdnaType, 0), false,
                                  at::MemoryFormat::Contiguous);
@@ -506,6 +661,27 @@ struct Grid {
     return r;
   }
 };
+
+// Debug-only observations of existing BN backward row buffers. Save CPU
+// copies, not graph references: retaining a deferred input can change planning.
+struct BnRowObservation {
+  uint64_t sequence;
+  uintptr_t input_storage;
+  uintptr_t dx_storage;
+  at::Tensor x, dy, dx;
+};
+thread_local bool observe_bn_rows = false;
+thread_local std::vector<BnRowObservation> observed_bn_rows;
+
+at::Tensor copy_observed_rows(const XdnaConvRows& rows, at::IntArrayRef sizes, bool sync) {
+  if (sync) {
+    TORCH_CHECK(rows.npu && shim_bo_sync_from_device(rows.npu->bo) == 0,
+                "BN diagnostic row readback failed: ", shim_last_error());
+  }
+  auto snapshot = at::empty(sizes, at::TensorOptions().dtype(at::kBFloat16).device(at::kCPU));
+  unpack_rows_into(rows, static_cast<uint16_t*>(snapshot.data_ptr()), sizes);
+  return snapshot;
+}
 
 // The 32 cores' float sums of c channels from a stats or epilogue S buffer
 // (as Conv3x3wRuntime::run add_sums): core c's {a[128], b[128]} are the
@@ -541,10 +717,11 @@ at::Tensor host_result(const DeferredOutMeta& meta, const float* v) {
 // Gives node n its results (results[j] for output j; undefined: none) and
 // marks it run.  The results must be the only references to them, so the
 // buffers (and their rows, sums) move into the outputs (adopt_result).
+thread_local const char* copy_receipt_engine=nullptr;
 void finish_node(DeferredNode& n, std::vector<at::Tensor> results) {
+  if(copy_receipt_engine)copy_receipt(&n,"npu",copy_receipt_engine);
   TORCH_INTERNAL_ASSERT(!n.done && !n.prepared_results,
                         "XDNA chain: a completed or staged node cannot be finished before its event");
-  if (lazy_capture().on) capture_node(n);
   for (size_t j = 0; j < results.size() && j < n.outputs.size(); ++j) {
     if (!results[j].defined() || n.out_meta[j].alias_arg >= 0) continue;
     if (auto so = n.outputs[j].lock()) adopt_result(so, n.out_meta[j], std::move(results[j]), n.op);
@@ -576,6 +753,7 @@ void publish_out_rows(DeferredNode& n, at::Tensor r) {
       allocation->virtual_value = virtual_value_of(r);
     }
     ++allocation->write_epoch;
+    retire_observed_device_value(allocation);
   }
   finish_node(n, {});
 }
@@ -598,11 +776,10 @@ struct HostInputs {
                    g.m_total, groups, int64_t(t.scalar_type())}};
     auto& entry = at[key];
     if (!entry.target.bo || entry.owner.expired()) {
-      // A channel view (step_plan::channel_view) packs from one host copy of
-      // it: host_rows reads contiguous NCHW. TODO: a strided converter would
-      // read the view in place (revisit if src_rows shows the copy).
+      // host_rows owns strided normalization without re-entering the source's
+      // dependent-read barrier. Offset contiguous views keep their old path.
       std::shared_ptr<XdnaConvRows> r;
-      if (t.is_contiguous() && t.storage_offset() == 0) {
+      if (!t.is_contiguous() || t.storage_offset() == 0) {
         r = host_rows(t, g.wp, g.m_total, groups, Grid::pad(t.size(1)));
       } else {
         ensure_host_current(t);
@@ -706,6 +883,7 @@ std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, 
     }
     if (!host_pass) {
       if (pro->seg) s.seg = *pro->seg;
+      s.zero_channels = !pro->seg && input.zero_channels;
       keep.push_back(pro->rows);
       keep.push_back(pro->keep);
       if (use_published) g_saved_source_bindings.fetch_add(1, std::memory_order_relaxed);
@@ -718,8 +896,12 @@ std::optional<OutsideSource> outside_source(const at::Tensor& t, const Grid& g, 
     const XdnaLazySegment* sg = v->rows || v->composite != XdnaVirtualValue::Composite::None ||
             v->segments.size() != 1 ? nullptr : &v->segments[0];
     if (!sg || sg->up != 1 || sg->dy || sg->dx || virtual_value_of(sg->source) ||
-        sg->source.sizes() != t.sizes() || !sg->source.is_contiguous()) {
-      if (lazy_debug()) std::fprintf(stderr, "lazy chain input: a lazy value the prologue cannot apply\n");
+        sg->source.sizes() != t.sizes() || !lazy_source_layout_ok(sg->source)) {
+      if (lazy_debug())  // step 7 census: which lazy form the chain cannot read
+        std::fprintf(stderr, "lazy chain input %s: a lazy value the prologue cannot apply (rows %d, composite %d, segments %zu%s)\n",
+                     c10::str(t.sizes()).c_str(), v->rows ? 1 : 0, int(v->composite), v->segments.size(),
+                     sg ? (sg->up != 1 ? ", upsampled" : sg->dy || sg->dx ? ", shifted" :
+                           virtual_value_of(sg->source) ? ", lazy source" : ", source view") : "");
       return std::nullopt;  // TODO: other lazy inputs
     }
     s.seg = *sg;
@@ -758,6 +940,23 @@ Conv3x3wPacked* ones_rows(const Grid& g) {
   return o.get();
 }
 
+// An immutable padding source for a folded row shorter than matrix padding.
+Conv3x3wPacked* zero_rows(const Grid& g) {
+  static std::mutex mutex;
+  static auto* rows=new std::map<size_t,std::shared_ptr<Conv3x3wPacked>>();
+  const size_t bytes=g.dbytes(64);
+  std::lock_guard<std::mutex> lock(mutex);
+  auto& buffer=(*rows)[bytes];
+  if (!buffer) {
+    auto fresh=acquire_packed_fresh(bytes);
+    std::memset(fresh->ptr,0,fresh->bytes);
+    TORCH_CHECK(shim_bo_sync_to_device(fresh->bo)==0,"failed to sync matrix zero rows: ",shim_last_error());
+    fresh->host_dirty=false;
+    buffer=std::move(fresh);
+  }
+  return buffer.get();
+}
+
 // The epilogue object (last B object of an --epilogue stream) of c
 // channels: per 64-channel half, at 4096 h, the prologue layout of the
 // activation's mask parameters (a narrow stream reads half 0 only).
@@ -787,6 +986,8 @@ const std::vector<uint8_t>& identity_objects(int64_t c) {
   }
   return o;
 }
+#include "pointwise_weight_cache.inc"
+
 // A KxK stride-s pad-p conv of an outside input of few channels (a stem) as
 // a 3x3 stride-1 conv at its output grid g: input row s (i + d) + a meets
 // kernel row s d + a + p, d in [dmin, dmax] (dmin = floor(-p / s)); the 3x3
@@ -794,63 +995,154 @@ const std::vector<uint8_t>& identity_objects(int64_t c) {
 // = dmin + 3 gy + 1), so channel ((gy G + gx) s^2 + a s + b) C + c of padded
 // output pixel (i', j') holds x[c] at (s (i' - 1 + shift_y) + a, s (j' - 1 +
 // shift_x) + b), zero outside the image.  The pad ring holds those values
-// too (a tap reads it), so the rows are written here (padded pixel 0 on),
-// one host pass from the NCHW input: the boundary pack the image needs
-// anyway, replacing at::im2col and the pack of its K K C channels.  The
+// too (a tap reads it), so the publication starts at padded pixel zero,
+// replacing at::im2col and the pack of its K K C channels. The
 // weight is W3[co][channel][ty][tx] = W[co][c][s d + a + p][s d' + b + p] (0
 // past the kernel; stem_shift_taps).  The NPU runs 9 taps of one chunk
 // instead of the im2col's 1 tap of ceil(K K C / 64).  The rows are attached
-// to the input: its dW reads them (dw_by_3x3).  nullopt: more than 64
-// channels.  TODO: more channels (chunks).
-std::optional<std::pair<at::Tensor, at::Tensor>> stem_shift_operands(const at::Tensor& input, const at::Tensor& weight,
-                                                                    int64_t s, int64_t p, const Grid& g) {
-  const int64_t B = input.size(0), C = input.size(1), H = input.size(2), W = input.size(3), K = weight.size(2);
+// to the input: its dW reads them (dw_by_3x3).
+struct StemAffineRows {
+  std::shared_ptr<Conv3x3wPacked> storage;
+  std::array<int64_t,4> steps;
+  uint64_t first;
+  allocation_version::Stamp stamp;
+};
+std::optional<StemAffineRows> stem_published_affine(const at::Tensor& input);
+std::shared_ptr<Conv3x3wPacked> stem_shift_rows_dma(const at::Tensor& input,int64_t stride,
+    const conv_input_geometry::StemShift& shift,const Grid& grid) {
+  auto* logical_owner=allocation_from_tensor(input);
+  if (!logical_owner || input.scalar_type()!=at::kBFloat16 || input.is_neg() || input.is_conj() ||
+      input.storage_offset()<0 || logical_owner->pending_value.load(std::memory_order_acquire)) return nullptr;
+  const auto logical_stamp=allocation_stamp(*logical_owner);
+  const auto value=virtual_value_peek(input);
+  int64_t up=1;
+  at::Tensor backing=input;
+  if (value && !value->rows) {
+    if(value->composite!=XdnaVirtualValue::Composite::None || value->segments.size()!=1 ||
+       !input.sizes().equals(value->sizes) || !input.strides().equals(value->strides) ||
+       input.storage_offset()!=value->storage_offset) return nullptr;
+    const auto& seg=value->segments.front();
+    if(seg.up!=2 || seg.affine || seg.act!=XdnaAct::None || seg.dx || seg.dy) return nullptr;
+    backing=seg.source;
+    up=seg.up;
+    if(!is_xdna(backing) || backing.dim()!=4 || backing.scalar_type()!=at::kBFloat16 ||
+       backing.is_neg() || backing.is_conj() || backing.storage_offset()<0 ||
+       backing.size(0)!=input.size(0) || backing.size(1)!=input.size(1) ||
+       input.size(2)%up || input.size(3)%up || backing.size(2)!=input.size(2)/up ||
+       backing.size(3)!=input.size(3)/up) return nullptr;
+  }
+  auto* owner=allocation_from_tensor(backing);
+  if(!owner || owner->pending_value.load(std::memory_order_acquire))return nullptr;
+  if(up!=1) {
+    TORCH_CHECK(owner->write_epoch.load()==value->segments.front().source_epoch,"shifted stem nearest source is stale");
+    std::lock_guard<std::mutex> lock(owner->pending_mutex);
+    if(owner->pending_host_write)return nullptr;
+  }
+  const auto backing_value=virtual_value_peek(backing);
+  const auto affine=backing_value?stem_published_affine(backing):std::nullopt;
+  if(backing_value?!affine:!owner->bo)return nullptr;
+  auto* source_bo=affine?affine->storage->bo:owner->bo;
+  const auto buffer_bytes=affine?affine->storage->bytes:owner->bytes;
+  const auto first=affine?affine->first:uint64_t(backing.storage_offset());
+  const auto steps=affine?affine->steps:std::array<int64_t,4>{backing.stride(0),backing.stride(1),backing.stride(2),backing.stride(3)};
+  const auto stamp=affine?affine->stamp:allocation_stamp(*owner);
+  const auto origin=first&~uint64_t(1);
+  uint64_t last=first-origin;
+  for (int axis=0;axis<4;++axis) {
+    const auto extent=backing.size(axis),step=steps[axis];
+    if(extent<=0 || step<=0 || uint64_t(extent-1)>(kRegion/2-1-last)/uint64_t(step)) return nullptr;
+    last+=uint64_t(extent-1)*step;
+  }
+  const auto source_bytes=(last/2+1)*4;
+  if(origin>buffer_bytes/2 || source_bytes>buffer_bytes-origin*2 ||
+     (!affine && origin+last>=backing.storage().nbytes()/2)) return nullptr;
+  const auto service=program_compiler_service();
+  if(!service) return nullptr;
+  const auto& cat=program_stream::catalogue();
+  const auto choice=service->prepare_images({cat.select("halfword_copy",std::nullopt).needs},cat);
+  const auto* ready=std::get_if<program_partition::Ready>(&choice.choice.result);
+  if(!ready || ready->programs.size()!=1) return nullptr;
+  auto out=grid.out(grid.conv_groups(64)*R::kGroupOutRows,64);
+  if(out->bytes>kRegion || out->bytes%4) return nullptr;
+  std::string text="t";
+  for(const auto value:{input.size(0),input.size(1),input.size(2),input.size(3),grid.H,grid.W,stride,
+                        shift.first,shift.groups,int64_t(source_bytes/4),int64_t(out->bytes/4),
+                        int64_t(first-origin),steps[0],steps[1],steps[2],steps[3]}) text+=","+std::to_string(value);
+  if(up!=1)text+=","+std::to_string(up);
+  auto key=text;
+  std::replace(key.begin(),key.end(),',','_');
+  const StreamList stream{{"halfword_copy",cat.submission_key("halfword_copy",key),"--halfword-copy "+text,{}}};
+  const auto& canonical=choice.choice.candidates.at(ready->programs.front()).identity;
+  const auto& image=choice.cached.at(canonical);
+  const auto& built=std::get<program_outcome::Image>(image.outcome.result);
+  const program_selection::Program selected{canonical,image,
+      program_kernel::Identity::compiled((image.directory/"program.xclbin").string(),image.outcome.source_identity,
+                                         image.outcome.request_identity,built.static_identity)};
+  auto* program=selected_chain_program(selected,stream);
+  if(!affine && up==1)ensure_device_current(backing);
+  TORCH_CHECK(allocation_from_tensor(input)==logical_owner && allocation_matches(logical_stamp,*logical_owner) &&
+              virtual_value_peek(input)==value && allocation_from_tensor(backing)==owner && allocation_matches(stamp,*owner) &&
+              virtual_value_peek(backing)==backing_value && !owner->pending_value.load(std::memory_order_acquire),
+              "stem source changed before DMA");
+  if(!affine && up!=1 && owner->coherency==XdnaCoherency::HostDirty) {
+    // Only upload the original leaf. ensure_device_current would also
+    // materialize dependents, including the nearest tensor being bypassed.
+    TORCH_CHECK(shim_bo_sync_to_device(source_bo)==0,"failed to sync nearest stem source: ",shim_last_error());
+    owner->coherency=XdnaCoherency::Clean;
+  }
+  auto marker=acquire_npu_out_fresh(4096);
+  std::vector<Targets> targets{{{0,{{source_bo,origin*2}}},{2,{{out->bo,0}}}}};
+  submit(*program,stream,targets,marker->bo,"npu_stem_shift_rows");
+  out->host_dirty=false;
+  return out;
+}
+
+std::optional<at::Tensor> stem_shift_input(const at::Tensor& input,int64_t K,
+                                          int64_t s,int64_t p,const Grid& g) {
+  const int64_t B = input.size(0), C = input.size(1), H = input.size(2), W = input.size(3);
   const auto geometry = conv_input_geometry::stem_shift(K, s, p, C);
   const int64_t dmin = geometry.first, G = geometry.groups, n = geometry.channels;
-  if (n > 64 || weight.size(3) != K || g.B != B || !is_xdna(input)) return std::nullopt;
-  ScopedMappedCpu phase("npu_chain.stem_pack");
-  // The last step's rows (a pending dW holds its own reference): released
-  // before the acquire, so a replayed flush gets the same buffer back.
+  if (n > 64 || g.B != B || !is_xdna(input)) return std::nullopt;
+  // Release the previous step's sidecar before acquiring the next one.
   attach_stem_rows(input, nullptr);
-  ensure_host_current(input);
-  ensure_host_current(weight);
-  const auto x = cpu_alias(input).contiguous();
-  const auto* xp = static_cast<const uint16_t*>(x.const_data_ptr());
-  auto o = g.out(g.conv_groups(64) * R::kGroupOutRows, 64);
-  auto* rows = static_cast<uint16_t*>(o->ptr);
-  const int64_t per = (g.H + 2) * g.wp;
-  at::parallel_for(0, B * (g.H + 2), 1, [&](int64_t lo, int64_t hi) {
-    for (int64_t r = lo; r < hi; ++r) {
-      const int64_t b = r / (g.H + 2), i = r % (g.H + 2);
-      for (int64_t j = 0; j < g.wp; ++j) {
-        uint16_t* q = rows + ((b * per + i * g.wp + j) * 64);
-        std::memset(q, 0, 64 * 2);
-        for (int64_t gy = 0; gy < G; ++gy)
-          for (int64_t gx = 0; gx < G; ++gx)
-            for (int64_t a = 0; a < s; ++a)
-              for (int64_t bb = 0; bb < s; ++bb) {
-                const int64_t y = s * (i - 1 + dmin + 3 * gy + 1) + a, xx = s * (j - 1 + dmin + 3 * gx + 1) + bb;
-                if (y < 0 || y >= H || xx < 0 || xx >= W) continue;
-                const int64_t ch0 = (((gy * G + gx) * s + a) * s + bb) * C;
-                for (int64_t c = 0; c < C; ++c) q[ch0 + c] = xp[((b * C + c) * H + y) * W + xx];
-              }
+  auto o=stem_shift_rows_dma(input,s,geometry,g);
+  if(!o) {
+    // V13b: retain the pre-existing pack only for segmented lazy sources.
+    const auto value=virtual_value_of(input);
+    const char* reason=value && !value->segments.empty()?"segmented lazy transform":
+        value && value->rows && value->rows->strips>1?"multi-strip published rows":nullptr;
+    TORCH_CHECK(reason,"shifted stem has no device ingress for this BF16 source");
+    std::fprintf(stderr,"torch-xdna2: V13b legacy host stem pack: %s\n",reason);
+    ScopedMappedCpu phase("npu_chain.stem_pack");
+    ensure_host_current(input);
+    const auto x = cpu_alias(input).contiguous();
+    const auto* xp = static_cast<const uint16_t*>(x.const_data_ptr());
+    o = g.out(g.conv_groups(64) * R::kGroupOutRows, 64);
+    auto* rows = static_cast<uint16_t*>(o->ptr);
+    const int64_t per = (g.H + 2) * g.wp;
+    at::parallel_for(0, B * (g.H + 2), 1, [&](int64_t lo, int64_t hi) {
+      for (int64_t r = lo; r < hi; ++r) {
+        const int64_t b = r / (g.H + 2), i = r % (g.H + 2);
+        for (int64_t j = 0; j < g.wp; ++j) {
+          uint16_t* q = rows + ((b * per + i * g.wp + j) * 64);
+          std::memset(q, 0, 64 * 2);
+          for (int64_t gy = 0; gy < G; ++gy)
+            for (int64_t gx = 0; gx < G; ++gx)
+              for (int64_t a = 0; a < s; ++a)
+                for (int64_t bb = 0; bb < s; ++bb) {
+                  const int64_t y = s * (i - 1 + dmin + 3 * gy + 1) + a, xx = s * (j - 1 + dmin + 3 * gx + 1) + bb;
+                  if (y < 0 || y >= H || xx < 0 || xx >= W) continue;
+                  const int64_t ch0 = (((gy * G + gx) * s + a) * s + bb) * C;
+                  for (int64_t c = 0; c < C; ++c) q[ch0 + c] = xp[((b * C + c) * H + y) * W + xx];
+                }
+        }
       }
-    }
-  });
-  TORCH_CHECK(shim_bo_sync_to_device(o->sub(0, static_cast<size_t>(B * per * 64 * 2))) == 0,
-              "failed to sync stem rows: ", shim_last_error());
+    });
+    TORCH_CHECK(shim_bo_sync_to_device(o->sub(0, static_cast<size_t>(B * per * 64 * 2))) == 0,
+                "failed to sync stem rows: ", shim_last_error());
+  }
   // 64 channels (the rest zero): whole chunks, so the dW reads the rows
   // directly (conv_direct_input) instead of packing a host copy without the ring.
-  const auto w = cpu_alias(weight).contiguous();
-  auto w3c = at::zeros({weight.size(0), 64, 3, 3}, w.options());
-  stem_shift_taps(K, s, p, C, [&](int64_t ch0, int64_t ty, int64_t tx, int64_t ky, int64_t kx) {
-    w3c.narrow(1, ch0, C).select(3, tx).select(2, ty).copy_(w.select(3, kx).select(2, ky));
-  });
-  c10::InferenceMode no_cache;  // see im2col_operands
-  auto w3 = xdna_empty_like_shape({c10::SymInt(weight.size(0)), c10::SymInt(64), c10::SymInt(3), c10::SymInt(3)},
-                                  weight.scalar_type());
-  cpu_alias(w3).copy_(w3c);
-  mark_host_dirty(w3);
   auto rt = g.rows_tensor(o, 64);
   virtual_value_of(rt)->rows->block_stride = 128;  // one block: the per-op rows' value (conv_direct_input)
   auto sr = std::make_shared<XdnaStemRows>();
@@ -859,7 +1151,7 @@ std::optional<std::pair<at::Tensor, at::Tensor>> stem_shift_operands(const at::T
   sr->s = s;
   sr->p = p;
   attach_stem_rows(input, std::move(sr));
-  return std::make_pair(rt, w3);
+  return rt;
 }
 
 }  // namespace chain_exec
@@ -892,13 +1184,73 @@ struct PublishedRowSource {
   allocation_version::Stamp version;
   XdnaConvRows rows;
 };
-using SavedSource = std::variant<CompositeSource, PublishedRowSource>;
-using SavedSources = scheduled_values::Store<row_declarations::Output, SavedSource>;
 
-std::optional<PublishedRowSource> capture_published_rows(const DeferredNode& node) {
-  if (!node.done || node.outputs.empty()) return std::nullopt;
-  const auto storage = node.outputs[0].lock();
-  auto* allocation = storage ? xdna_allocation_of(storage.get()) : nullptr;
+// A direct Float BO is ordinary tensor storage, rather than a virtual BF16 row
+// value. Capturing it never resolves pending work or performs a host transfer.
+// The caller must establish the original read's producer authority separately;
+// a clean allocation alone is not proof that a graph result is ready.
+struct CompactDeviceSource {
+  c10::Storage storage;
+  step_graph::Tensor view;
+  allocation_version::Stamp version;
+};
+using FloatDeviceSource = CompactDeviceSource;
+bool compact_device_current(const at::Tensor& tensor, const step_graph::Tensor& view,
+                            const CompactDeviceSource& source) {
+  if (!tensor_view_matches(tensor, view) || tensor.is_neg() || tensor.is_conj() ||
+      tensor.storage().unsafeGetStorageImpl() != source.storage.unsafeGetStorageImpl() ||
+      view.dtype!=source.view.dtype ||
+      float_device_layout::compact_bytes(view)!=float_device_layout::compact_bytes(source.view)) return false;
+  auto* allocation = xdna_allocation_of(source.storage.unsafeGetStorageImpl());
+  if (!allocation || !allocation->bo || allocation->pending_value.load(std::memory_order_acquire) ||
+      !float_device_layout::compact_whole(view, source.storage.nbytes(), allocation->bytes) ||
+      allocation->coherency == XdnaCoherency::HostDirty ||
+      !allocation_matches(std::optional<allocation_version::Stamp>{source.version}, *allocation)) return false;
+  {
+    std::lock_guard<std::mutex> guard(allocation->pending_mutex);
+    if (allocation->pending_host_write) return false;
+  }
+  {
+    std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+    if (allocation->virtual_value) return false;
+  }
+  return !allocation->pending_value.load(std::memory_order_acquire) &&
+      allocation_matches(std::optional<allocation_version::Stamp>{source.version}, *allocation);
+}
+std::optional<CompactDeviceSource> capture_compact_device(const at::Tensor& tensor, const step_graph::Tensor& view) {
+  if (!tensor_view_matches(tensor, view) || tensor.is_neg() || tensor.is_conj()) return std::nullopt;
+  auto* allocation = xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
+  if (!allocation || !float_device_layout::compact_whole(view, tensor.storage().nbytes(), allocation->bytes)) return std::nullopt;
+  CompactDeviceSource source{tensor.storage(), view, allocation_stamp(*allocation)};
+  if (!compact_device_current(tensor, view, source)) return std::nullopt;
+  return source;
+}
+bool float_device_current(const at::Tensor& tensor, const step_graph::Tensor& view, const FloatDeviceSource& source) {
+  return view.dtype=="Float" && compact_device_current(tensor,view,source);
+}
+std::optional<FloatDeviceSource> capture_float_device(const at::Tensor& tensor, const step_graph::Tensor& view) {
+  return view.dtype=="Float" ? capture_compact_device(tensor,view) : std::nullopt;
+}
+using SavedSource = std::variant<CompositeSource, PublishedRowSource>;
+// Expired placeholder only; a cache recipe holds no allocation identity.
+const allocation_version::Stamp& unbound_row_stamp() {
+  static const allocation_version::Stamp unbound{std::make_shared<const allocation_version::Identity>(),0};
+  return unbound;
+}
+struct SavedRequirements {
+  std::vector<row_declarations::Reference> references;
+  std::vector<std::pair<row_declarations::Boundary,step_graph::Tensor>> boundaries;
+};
+struct SavedSources : scheduled_values::Store<row_declarations::Reference, SavedSource> {
+  SavedRequirements* recording = nullptr;
+  void require(row_declarations::Reference key,size_t consumer) {
+    if (recording) recording->references.push_back(std::move(key));
+    else scheduled_values::Store<row_declarations::Reference, SavedSource>::require(std::move(key),consumer);
+  }
+};
+
+std::optional<PublishedRowSource> capture_row_storage(c10::StorageImpl* storage) {
+  auto* allocation = storage ? xdna_allocation_of(storage) : nullptr;
   if (!allocation || allocation->pending_value.load(std::memory_order_acquire)) return std::nullopt;
   {
     std::lock_guard<std::mutex> lock(allocation->pending_mutex);
@@ -924,26 +1276,58 @@ std::optional<PublishedRowSource> capture_published_rows(const DeferredNode& nod
   view.dtype = c10::toString(at::ScalarType::BFloat16);
   return PublishedRowSource{std::move(view), std::move(version), *value->rows};
 }
-std::optional<OutsideSource> published_row_input(const at::Tensor& tensor, const Grid& grid, int64_t channels,
-                                               const PublishedRowSource& saved, std::vector<std::shared_ptr<void>>& keep) {
-  if (channels <= 0 || saved.rows.row_stride <= 0 || !tensor_view_matches(tensor, saved.view)) return std::nullopt;
-  auto* allocation = xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
+std::optional<PublishedRowSource> capture_published_rows(const DeferredNode& node, size_t output = 0) {
+  if (!node.done || output >= node.outputs.size()) return std::nullopt;
+  const auto storage = node.outputs[output].lock();
+  return capture_row_storage(storage.get());
+}
+// Callers validate either the exact whole view or an explicit parent/slice pair.
+bool published_rows_current(const at::Tensor& tensor,const PublishedRowSource& saved) {
+  auto* allocation=xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
   if (!allocation || allocation->pending_value.load(std::memory_order_acquire) ||
-      !allocation_matches(std::optional<allocation_version::Stamp>{saved.version}, *allocation)) return std::nullopt;
-  {
-    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
-    if (allocation->pending_host_write) return std::nullopt;
-  }
+      !allocation_matches(std::optional<allocation_version::Stamp>{saved.version},*allocation)) return false;
+  std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+  return !allocation->pending_host_write;
+}
+std::optional<StemAffineRows> stem_published_affine(const at::Tensor& input) {
+  const auto saved=capture_row_storage(input.storage().unsafeGetStorageImpl());
+  if(!saved || !tensor_view_matches(input,saved->view) || !published_rows_current(input,*saved))return std::nullopt;
+  const auto raster=describe_row_storage(saved->rows);
+  if(!raster || input.size(1)>raster->row_stride)return std::nullopt;
+  const std::array<int64_t,4> shape{input.size(0),input.size(1),input.size(2),input.size(3)};
+  try {
+    const auto first=row_copy::pixel(*raster,shape,0,0,0,0)/2;
+    const auto row=adam_layout::layout_product(raster->wp,raster->row_stride);
+    const auto batch=adam_layout::layout_product(adam_layout::layout_sum(shape[2],2),row);
+    auto storage=std::shared_ptr<Conv3x3wPacked>(saved->rows.buffer,saved->rows.npu);
+    return StemAffineRows{std::move(storage),{batch,1,row,raster->row_stride},uint64_t(first),saved->version};
+  } catch(const std::invalid_argument&) {return std::nullopt;}
+    catch(const std::overflow_error&) {return std::nullopt;}
+}
+std::optional<OutsideSource> published_row_targets(const at::Tensor& tensor, const Grid& grid, int64_t channels,
+                                                 const PublishedRowSource& saved, std::vector<std::shared_ptr<void>>& keep) {
+  if (channels <= 0 || saved.rows.row_stride <= 0 || !published_rows_current(tensor,saved)) return std::nullopt;
+  auto* allocation = xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
   OutsideSource source;
   source.rs = saved.rows.row_stride;
+  if (channels > source.rs && channels % 128) return std::nullopt;
+  source.zero_channels = saved.rows.zero_channels;
+  // Bound: one view per 128-channel block of the published rows (or one
+  // for narrower rows); binding views for one replayed stream, no streams.
   for (int64_t block = 0; block < (channels <= source.rs ? 1 : channels / 128); ++block) {
     const auto target = grid.npu_rows(saved.rows, channels, 0, block);
     if (!target) return std::nullopt;
     source.at.push_back(*target);
   }
+  if (!allocation_matches(std::optional<allocation_version::Stamp>{saved.version}, *allocation)) return std::nullopt;
   keep.push_back(saved.rows.buffer);
   g_published_row_bindings.fetch_add(1, std::memory_order_relaxed);
   return source;
+}
+std::optional<OutsideSource> published_row_input(const at::Tensor& tensor, const Grid& grid, int64_t channels,
+                                               const PublishedRowSource& saved, std::vector<std::shared_ptr<void>>& keep) {
+  if (!tensor_view_matches(tensor, saved.view)) return std::nullopt;
+  return published_row_targets(tensor, grid, channels, saved, keep);
 }
 
 std::optional<CompositeSource> capture_composite_source(const DeferredNode& node) {
@@ -985,10 +1369,57 @@ std::optional<CompositeSource> capture_composite_source(const DeferredNode& node
   return saved;
 }
 
-std::optional<SavedSource> capture_saved_source(const DeferredNode& node) {
-  if (auto rows = capture_published_rows(node)) return SavedSource{std::move(*rows)};
-  if (auto composite = capture_composite_source(node)) return SavedSource{std::move(*composite)};
+std::optional<SavedSource> capture_saved_source(const DeferredNode& node, size_t output = 0) {
+  if (auto rows = capture_published_rows(node,output)) return SavedSource{std::move(*rows)};
+  // Composite recipes currently describe only the primary result.
+  if (output == 0)
+    if (auto composite = capture_composite_source(node)) return SavedSource{std::move(*composite)};
   return std::nullopt;
+}
+
+struct WrittenSource {
+  step_graph::Tensor view;
+  c10::weak_intrusive_ptr<c10::StorageImpl> storage;
+};
+std::optional<WrittenSource> prepare_written_source(const DeferredNode& node, const step_graph::Write& write) {
+  const auto* argument = std::get_if<step_graph::Argument>(&write.origin);
+  if (const auto* alias = std::get_if<step_graph::AliasedOutput>(&write.origin)) {
+    if (alias->index != 0) return std::nullopt;
+    argument = &alias->argument;
+  }
+  if (!argument || !argument->elements.empty() || node.out_meta.size() != 1 ||
+      node.out_meta[0].alias_arg < 0 || size_t(node.out_meta[0].alias_arg) != argument->index)
+    return std::nullopt;
+  // In-place inputs are released when the event finishes. Out= targets are
+  // already weak views. Retain only weak storage across that event, never a
+  // destination tensor or a pre-write row snapshot.
+  if (argument->index < node.inputs.size() && node.inputs[argument->index].isTensor()) {
+    const auto& tensor = node.inputs[argument->index].toTensor();
+    if (!tensor_view_matches(tensor, write.view)) return std::nullopt;
+    return WrittenSource{write.view, tensor.storage().getWeakStorageImpl()};
+  }
+  const auto target = std::find_if(node.weak_writes.begin(), node.weak_writes.end(), [&](const auto& value) {
+    return value.arg == argument->index && !value.list && value.views.size() == 1 && value.views[0].defined;
+  });
+  if (target == node.weak_writes.end()) return std::nullopt;
+  const auto& view = target->views[0];
+  if (view.sizes != write.view.sizes || view.strides != write.view.strides || view.offset != write.view.offset ||
+      c10::toString(view.dtype) != write.view.dtype) return std::nullopt;
+  return WrittenSource{write.view, view.storage};
+}
+std::optional<PublishedRowSource> capture_written_source(const DeferredNode& node, const WrittenSource& source) {
+  if (!node.done) return std::nullopt;
+  const auto storage = source.storage.lock();
+  auto rows = capture_row_storage(storage.get());
+  if (!rows) return std::nullopt;
+  auto parent = rows->view;
+  parent.sid = source.view.sid;
+  auto* allocation = storage ? xdna_allocation_of(storage.get()) : nullptr;
+  if (!channel_writes::channel_offset(source.view, parent) &&
+      (!allocation || !channel_writes::whole_reshape(source.view, parent) ||
+       !prepared_results::whole_reshape_alias(parent, source.view, storage->nbytes(), allocation->bytes) ||
+       !allocation_matches(std::optional<allocation_version::Stamp>{rows->version}, *allocation))) return std::nullopt;
+  return rows;
 }
 
 struct ExecutorContract {
@@ -1002,6 +1433,601 @@ bool execution_enabled(const ExecutorContract& contract) {
   return g_npu_mode.load(std::memory_order_relaxed) != 0 && contract.fragments_enabled() && lazy_pointwise_enabled();
 }
 
+// A channel projection is a private format pass. Both executor families own
+// its buffers until their consuming stage finishes, without publishing a fake
+// graph value or forming an unaligned DMA address into the original slice.
+struct ProjectionTile {
+  row_input_projection::Read read;
+  program_stream::Required<window_stream::Materialize> work;
+  std::shared_ptr<Conv3x3wPacked> packet;
+  std::optional<OutsideSource> input;
+  std::optional<WindowStream> descriptor;
+  std::optional<size_t> stream_index;
+};
+enum class StateRowsMode { Raw, ConsumerPrologue };
+struct StateRowsRead {
+  step_graph::Read read;
+  program_partition::Requirement needs;
+  std::optional<state_field_reads::Produced> writer;
+  StateRowsMode mode;
+  std::optional<state_field_view::View> view;
+};
+std::optional<StateRowsRead> describe_state_rows_read(const Grid& grid,const step_graph::Dataflow& flow,
+    const std::vector<std::shared_ptr<DeferredNode>>& order,const step_graph::Read& read,const at::Tensor& tensor,StateRowsMode mode) {
+  if (!tensor.defined() || tensor.dim()!=4 || tensor.size(0)!=grid.B || tensor.size(2)!=grid.H || tensor.size(3)!=grid.W ||
+      tensor.scalar_type()!=at::kBFloat16 || tensor.is_neg() || tensor.is_conj()) return std::nullopt;
+  const auto field_read=[&](const step_graph::Read& source)->std::optional<state_field_reads::ReadValue> {
+    if (!source.producer || *source.producer>=order.size()) return std::nullopt;
+    const auto& optimizer=order[*source.producer]->optimizer;
+    return optimizer ? state_field_reads::declared_read(flow,*optimizer,source) : std::nullopt;
+  };
+  auto declared=field_read(read);
+  if (!declared && mode==StateRowsMode::ConsumerPrologue && read.producer && *read.producer<order.size()) {
+    const auto& schema=order[*read.producer]->op.schema();
+    const auto* lowering=step_plan::catalogue().find(schema.name()+"."+schema.overload_name());
+    if (lowering && lowering->check=="activation")
+      if (const auto* source=state_field_reads::fresh_unary_input(flow,read)) declared=field_read(*source);
+  }
+  std::optional<state_field_reads::Produced> writer;
+  std::optional<state_field_view::View> view;
+  if (declared) {writer=declared->writer;view=declared->view;}
+  if (!writer) {
+    const auto operand=state_rows_operand(tensor);
+    if (!operand || (mode==StateRowsMode::Raw && operand->transform)) return std::nullopt;
+    view=operand->view;
+  }
+  return StateRowsRead{read,program_stream::catalogue().select("parameter_pack",std::nullopt).needs,std::move(writer),mode,std::move(view)};
+}
+std::optional<StateRowsOperand> borrow_state_rows_read(const StateRowsRead& request,const at::Tensor& tensor) {
+  TORCH_CHECK(tensor_view_matches(tensor,request.read.view),"state row logical input changed after declaration");
+  auto operand=state_rows_operand(tensor);
+  if (!operand || (request.mode==StateRowsMode::Raw && operand->transform)) return std::nullopt;
+  TORCH_CHECK(request.view.has_value()==operand->view.has_value() &&
+              (!request.view || request.view->same(*operand->view)),"state row source view differs from its declaration");
+  if (request.writer)
+    TORCH_CHECK(operand->field->field==request.writer->field &&
+                state_field_reads::same_order(request.writer->order,operand->field->order),
+                "optimizer field format differs from its declared writer");
+  return operand;
+}
+
+// These rows are private intermediates of this consumer's declared prefix.
+// They never replace the field's stamped interleaved authority or CPU reader.
+struct StateRowsInput {
+  struct Batch {
+    state_rows::Window recipe;
+    size_t controls_offset;  // bytes into merged_controls
+  };
+  StateRowsOperand source;
+  std::shared_ptr<Conv3x3wPacked> rows, staging, scratch, merged_controls;
+  std::vector<Batch> batches;
+  size_t init_stream = 0, gather_stream = 0, finish_stream = 0;
+
+  StateRowsInput(StateRowsOperand operand,const Grid& grid,int64_t channels,
+                 std::optional<state_field_mapping::Read> mapping=std::nullopt)
+      : source(std::move(operand)), rows(grid.out(grid.m_total,channels)),
+        staging(adam_engine::own_buffer(32*state_rows::kValues*2)) {
+    const state_rows::Geometry geometry(grid.B,channels,grid.H,grid.W,grid.read_rows);
+    if (!mapping && source.view) mapping=*source.view;
+    TORCH_CHECK(geometry.values==uint64_t(mapping ? state_field_mapping::values(*mapping) : source.field->values) &&
+                (!mapping || state_field_mapping::source(*mapping).root_values==source.field->values) && rows->bytes==geometry.words*2,
+                "state rows differ from their declared consumer extent");
+    std::vector<state_rows::Window> recipes;
+    for (size_t block=0;block<geometry.blocks;++block) {
+      // Bound: one state tile per row-block of the stage geometry (planner
+      // metadata, no streams).
+      const size_t start=block*geometry.block_words/state_rows::kValues;
+      const size_t end=(block*geometry.block_words+(geometry.wp+1+size_t(grid.m_total))*geometry.stride+
+                        state_rows::kValues-1)/state_rows::kValues;
+      // The existing allocator clears unused group tails. Convert the image
+      // and its borders, not all of that padding on every consumer replay.
+      for (size_t first=start;first<end;first+=32)
+        recipes.emplace_back(geometry,source.field->field,source.field->order,first,std::min<size_t>(32,end-first),mapping);
+    }
+    // Bound: one stream per op phase (init, gather, finish); every batch
+    // replays inside its phase's resident template (same legs, patched
+    // absolute addresses). Batches tile the state in ceil(tiles / kCores):
+    // one tile per AIE core per dispatch (adam_layout::kCores).
+    constexpr size_t kControlsPerBatch = 32*state_rows::kControlWords*sizeof(uint16_t);
+    merged_controls = adam_engine::own_buffer(recipes.size()*kControlsPerBatch);
+    // Phases run batch after batch, so phases separated into streams need
+    // disjoint scratch regions (partitioned, one batch slot each).
+    scratch = adam_engine::own_buffer(recipes.size()*33*state_rows::kInputWords*2);
+    for (size_t b=0;b<recipes.size();++b) {
+      TORCH_CHECK(recipes[b].controls.size()*sizeof(uint16_t)==kControlsPerBatch,
+                  "state row batch controls exceed their bounded frames");
+      std::memcpy(static_cast<char*>(merged_controls->ptr)+b*kControlsPerBatch,
+                  recipes[b].controls.data(),kControlsPerBatch);
+      batches.push_back({std::move(recipes[b]),b*kControlsPerBatch});
+    }
+    TORCH_CHECK(shim_bo_sync_to_device(merged_controls->bo)==0,"failed to sync state row controls: ",shim_last_error());
+  }
+  void lower(StreamList& entries) {
+    // Bound: one parameter_pack stream per op phase, not per batch phase.
+    // Every batch replays inside its phase's template; the per-batch trip
+    // count is ceil(tiles / kCores), a named hardware bound.
+    if (batches.empty()) return;
+    const auto shared=batches[0].recipe.args(state_rows::Initialize{});
+    std::string list;
+    for (const auto& batch:batches)
+      list+=std::to_string(batch.recipe.first)+","+std::to_string(batch.recipe.count)+";";
+    list.pop_back();
+    const auto base=size_t(source.field->first)*state_rows::kInputWords*2;
+    const auto key=std::string("parameter_pack_")+batches[0].recipe.key(state_rows::Initialize{});
+    const auto suffix="_n"+std::to_string(batches.size())+"_f"+std::to_string(batches[0].recipe.first)+
+        "_e"+std::to_string(batches.back().recipe.first+batches.back().recipe.count)+
+        "_s"+std::to_string(base);
+    for (const auto phase : {"init","gather","finish"}) {
+      const auto args=shared+" --batched-row-batches "+list+" --batched-row-base "+std::to_string(base)+
+          " --batched-row-stream-phase "+phase;
+      const auto stream_key=key+"_batched_"+phase+suffix;
+      if (!strcmp(phase,"init")) init_stream=entries.size();
+      else if (!strcmp(phase,"gather")) gather_stream=entries.size();
+      else finish_stream=entries.size();
+      entries.push_back({"parameter_pack",program_stream::catalogue().submission_key("parameter_pack",stream_key),args,{}});
+    }
+  }
+  void bind(std::vector<Targets>& targets) const {
+    TORCH_CHECK(state_rows_operand_current(source),"state field changed before its row conversion");
+    if (batches.empty()) return;
+    const auto& state=*source.field->state;
+    // Roles bound once at BO base zero; the replay emitter patches absolute
+    // offsets per batch (region 1 of port 2 is the rows plane).
+    const Targets binding={{0,{{state.bo,0}}},{1,{{merged_controls->bo,0}}},
+                           {2,{{staging->bo,0},{rows->bo,0}}},{3,{{scratch->bo,0}}}};
+    targets.at(init_stream)=binding;
+    targets.at(gather_stream)=binding;
+    targets.at(finish_stream)=binding;
+  }
+};
+
+// Keep read authority and its private conversion in one operand owner through
+// declaration, lowering and binding. Neither family publishes a tensor sidecar.
+struct StateRowsSource {
+  gradient_source::Read argument;
+  StateRowsRead declaration;
+  std::optional<StateRowsInput> prepared;
+
+  void lower(StreamList& stream) { if (prepared) prepared->lower(stream); }
+  void bind(std::vector<Targets>& targets) const { if (prepared) prepared->bind(targets); }
+};
+
+struct RawRowsRead {
+  step_graph::Read read;
+  size_t producer;
+  std::vector<raw_gradient_layout::Source> roots;
+  std::optional<state_field_view::View> view;
+  program_partition::Requirement needs;
+};
+std::vector<raw_gradient_layout::Source> describe_raw_sources(const dw_execution::Recipe& recipe) {
+  std::vector<dw_execution::Recipe> alternatives{recipe};
+  if(const auto* transformed=std::get_if<dw_execution::Transformed>(&recipe)) {
+    // Let flat_output select each existing variant's own projection. Padded
+    // FourTap has its own phase stride; stem is not the primary Column map.
+    if(transformed->padded) {
+      auto candidate=*transformed;
+      candidate.primary=*candidate.padded;candidate.padded.reset();
+      alternatives.emplace_back(std::move(candidate));
+    }
+    if(transformed->stem) {
+      auto candidate=*transformed;
+      candidate.primary=dw_execution::UnsupportedGeometry{};candidate.padded.reset();
+      alternatives.emplace_back(std::move(candidate));
+    }
+  }
+  std::vector<raw_gradient_layout::Source> sources;
+  for(const auto& alternative:alternatives) {
+    const auto& recipe=alternative;
+  const auto weight=std::visit([](const auto& value) {
+    using T=std::decay_t<decltype(value)>;
+    if constexpr(std::is_same_v<T,dw_execution::Transformed>) return value.operands.request.weight;
+    else return value.request.weight;
+  },recipe);
+  const auto projection=dw_execution::flat_output(recipe,weight);
+  if(!projection) continue;
+  const auto append=[&](const dw_execution::Native& geometry) {
+    const auto& plan=geometry.work.recipe;
+    if(!projection->matches(plan)) return;
+    const size_t count=size_t((plan.stride2 ? plan.chunks/4 : (plan.chunks+1)/2)*((plan.cochunks+1)/2));
+    std::vector<dw_output_layout::Pass> passes;
+    for(size_t i=0;i<count;++i) passes.push_back(XdnaConv3x3wDwRuntime::describe_output_pass(plan,i));
+    raw_gradient_layout::Source candidate{*projection,plan,std::move(passes),count*XdnaConv3x3wDwRuntime::kPassBytes};
+    if(std::none_of(sources.begin(),sources.end(),[&](const auto& previous) {
+      return previous.descriptor()==candidate.descriptor();
+    })) sources.push_back(std::move(candidate));
+  };
+  if(const auto* native=std::get_if<dw_execution::Native>(&recipe)) append(*native);
+  else if(const auto* pixel=std::get_if<dw_execution::Pixel>(&recipe)) append(dw_execution::Native{pixel->request,pixel->work});
+  else {
+    const auto& transformed=std::get<dw_execution::Transformed>(recipe);
+    for(const auto* geometry:{&transformed.primary,transformed.stem ? &*transformed.stem : nullptr,
+                             transformed.padded ? &*transformed.padded : nullptr})
+      if(const auto* native=geometry ? std::get_if<dw_execution::Native>(geometry) : nullptr) append(*native);
+  }
+  }
+  return sources;
+}
+std::optional<RawRowsRead> describe_raw_rows_read(const Grid& grid,const step_graph::Dataflow& flow,
+    const std::vector<std::shared_ptr<DeferredNode>>& order,const step_graph::Read& read) {
+  if(read.view.sizes.size()!=4 || read.view.sizes[0]!=grid.B || read.view.sizes[2]!=grid.H || read.view.sizes[3]!=grid.W)
+    return std::nullopt;
+  if(!read.producer || *read.producer>=order.size()) return std::nullopt;
+  const auto& producer=*order[*read.producer];
+  const auto& schema=producer.op.schema();
+  const auto* lowering=step_plan::catalogue().find(schema.name()+"."+schema.overload_name());
+  if(!lowering || lowering->deferred_batch!="dw" || !lowering->deferred_output ||
+     flow.output(read)!=lowering->deferred_output || !producer.dw_recipe) return std::nullopt;
+  const auto* write=flow.output_write(read);
+  if(!write || !step_graph::contiguous(write->view) || write->view.offset<0 ||
+     read.view.dtype!="BFloat16" || !read.view.xdna) return std::nullopt;
+  auto sources=describe_raw_sources(*producer.dw_recipe);
+  if(sources.empty()) return std::nullopt;
+  const auto values=sources.front().values;
+  TORCH_CHECK(std::all_of(sources.begin(),sources.end(),[&](const auto& source){return source.values==values;}),
+              "raw dW alternatives disagree on their original logical root");
+  try {
+    const state_field_view::View owner{values,0,write->view.sizes,write->view.strides};
+    if(!owner.identity() || read.view.offset<write->view.offset) return std::nullopt;
+    state_field_view::View view{values,read.view.offset-write->view.offset,read.view.sizes,read.view.strides};
+    std::optional<state_field_view::View> projection;
+    if(!view.identity()) projection=std::move(view);
+    return RawRowsRead{read,*read.producer,std::move(sources),std::move(projection),
+                      program_stream::catalogue().select("parameter_pack",std::nullopt).needs};
+  } catch(const std::invalid_argument&) {return std::nullopt;}
+    catch(const std::overflow_error&) {return std::nullopt;}
+}
+struct RawRowsInput {
+  struct Batch {
+    raw_gradient_layout::Window recipe;
+    size_t controls_offset;  // bytes into merged_controls
+  };
+  adam_engine::RawDwOperand source;
+  std::shared_ptr<Conv3x3wPacked> rows,staging,scratch,merged_controls;
+  std::vector<Batch> batches;
+  size_t init_stream = 0, gather_stream = 0, finish_stream = 0;
+  size_t state_base = 0;
+  RawRowsInput(adam_engine::RawDwOperand operand,const RawRowsRead& declaration,
+               const raw_gradient_layout::Source& declared,const Grid& grid,int64_t channels)
+      :source(std::move(operand)),rows(grid.out(grid.m_total,channels)),
+       staging(adam_engine::own_buffer(32*state_rows::kValues*2)) {
+    const auto& raw=adam_engine::complete_raw_dw_read(source);
+    const auto& plan=*source.value->plan;
+    state_base=raw.offset;
+    TORCH_CHECK(raw.buffer && raw.offset<=raw.buffer->bytes &&
+                raw.passes<=(raw.buffer->bytes-raw.offset)/XdnaConv3x3wDwRuntime::kPassBytes,
+                "published raw dW job slice exceeds its owner");
+    // Extent is this immutable job slice, never the unused tail of a batch BO.
+    std::vector<dw_output_layout::Pass> passes;
+    for(size_t i=0;i<raw.passes;++i) passes.push_back(XdnaConv3x3wDwRuntime::describe_output_pass(plan,i));
+    raw_gradient_layout::Source actual{source.value->gradient,plan,std::move(passes),raw.passes*XdnaConv3x3wDwRuntime::kPassBytes};
+    TORCH_CHECK(actual.descriptor()==declared.descriptor(),"raw dW source differs from its declared producer");
+    const state_rows::Geometry geometry(grid.B,channels,grid.H,grid.W,grid.read_rows);
+    TORCH_CHECK(rows->bytes==geometry.words*2,"raw dW destination differs from its canonical row declaration");
+    std::vector<raw_gradient_layout::Window> recipes;
+    for(size_t block=0;block<geometry.blocks;++block) {
+      // Bound: one state tile per row-block of the stage geometry (planner
+      // metadata, no streams).
+      const size_t start=block*geometry.block_words/state_rows::kValues;
+      const size_t end=(block*geometry.block_words+(geometry.wp+1+size_t(grid.m_total))*geometry.stride+
+                        state_rows::kValues-1)/state_rows::kValues;
+      for(size_t first=start;first<end;first+=32)
+        recipes.emplace_back(actual,declaration.view,geometry,first,std::min<size_t>(32,end-first));
+    }
+    // Bound: one stream per op phase (init, gather, finish); every batch
+    // replays inside its phase's resident template (same legs, patched
+    // absolute addresses). Batches tile the state in ceil(tiles / kCores):
+    // one tile per AIE core per dispatch (adam_layout::kCores).
+    constexpr size_t kControlsPerBatch = 32*state_rows::kControlWords*sizeof(uint16_t);
+    merged_controls = adam_engine::own_buffer(recipes.size()*kControlsPerBatch);
+    scratch = adam_engine::own_buffer(recipes.size()*33*state_rows::kInputWords*2);
+    for (size_t b=0;b<recipes.size();++b) {
+      TORCH_CHECK(recipes[b].controls.size()*sizeof(uint16_t)==kControlsPerBatch,
+                  "raw row batch controls exceed their bounded frames");
+      std::memcpy(static_cast<char*>(merged_controls->ptr)+b*kControlsPerBatch,
+                  recipes[b].controls.data(),kControlsPerBatch);
+      batches.push_back({std::move(recipes[b]),b*kControlsPerBatch});
+    }
+    TORCH_CHECK(shim_bo_sync_to_device(merged_controls->bo)==0,"failed to sync raw row controls: ",shim_last_error());
+  }
+  void lower(StreamList& entries) {
+    // Bound: one parameter_pack stream per op phase, not per batch phase.
+    // Every batch replays inside its phase's template; the per-batch trip
+    // count is ceil(tiles / kCores), a named hardware bound.
+    if (batches.empty()) return;
+    const auto shared=batches[0].recipe.args(state_rows::Initialize{});
+    std::string list;
+    for (const auto& batch:batches)
+      list+=std::to_string(batch.recipe.first)+","+std::to_string(batch.recipe.count)+";";
+    list.pop_back();
+    const auto base=state_base;
+    const auto key=std::string("parameter_pack_")+batches[0].recipe.key(state_rows::Initialize{});
+    const auto suffix="_n"+std::to_string(batches.size())+"_f"+std::to_string(batches[0].recipe.first)+
+        "_e"+std::to_string(batches.back().recipe.first+batches.back().recipe.count)+
+        "_s"+std::to_string(base);
+    for (const auto phase : {"init","gather","finish"}) {
+      const auto args=shared+" --batched-row-batches "+list+" --batched-row-base "+std::to_string(base)+
+          " --batched-row-stream-phase "+phase;
+      const auto stream_key=key+"_batched_"+phase+suffix;
+      if (!strcmp(phase,"init")) init_stream=entries.size();
+      else if (!strcmp(phase,"gather")) gather_stream=entries.size();
+      else finish_stream=entries.size();
+      entries.push_back({"parameter_pack",program_stream::catalogue().submission_key("parameter_pack",stream_key),args,{}});
+    }
+  }
+  void bind(std::vector<Targets>& targets) const {
+    TORCH_CHECK(adam_engine::raw_dw_operand_current(source),"raw dW read changed before binding its prefix");
+    if (batches.empty()) return;
+    const auto& raw=source.value->rows->rows();
+    const auto& buffer=*raw.buffer;
+    // Roles bound once at BO base zero; the replay emitter patches absolute
+    // offsets per batch (region 1 of port 2 is the rows plane).
+    const Targets binding={{0,{{buffer.bo,0}}},{1,{{merged_controls->bo,0}}},
+                           {2,{{staging->bo,0},{rows->bo,0}}},{3,{{scratch->bo,0}}}};
+    targets.at(init_stream)=binding;
+    targets.at(gather_stream)=binding;
+    targets.at(finish_stream)=binding;
+  }
+};
+struct RawRowsSource {
+  RawRowsRead declaration;
+  std::optional<RawRowsInput> prepared;
+  void prepare(const at::Tensor& tensor,const Grid& grid,int64_t channels,
+               const std::vector<std::shared_ptr<DeferredNode>>& order,std::optional<size_t> event) {
+    TORCH_CHECK(event && declaration.producer<*event && order.at(declaration.producer)->done,
+                "raw dW read reached its declared consumer deadline before registration");
+    TORCH_CHECK(tensor_view_matches(tensor,declaration.read.view),"raw dW tensor view changed before its prefix");
+    for(const auto& alternative:declaration.roots) {
+      auto operand=adam_engine::bind_raw_dw_read(tensor,alternative.gradient,order.at(declaration.producer)->seq);
+      if(!operand) continue;
+      const auto& plan=*operand->value->plan;
+      std::vector<dw_output_layout::Pass> passes;
+      for(size_t i=0;i<plan.passes.size();++i) passes.push_back(XdnaConv3x3wDwRuntime::describe_output_pass(plan,i));
+      const raw_gradient_layout::Source actual{operand->value->gradient,plan,std::move(passes),
+                                              plan.passes.size()*XdnaConv3x3wDwRuntime::kPassBytes};
+      if(actual.descriptor()!=alternative.descriptor()) continue;
+      if(!prepared) prepared.emplace(std::move(*operand),declaration,alternative,grid,channels);
+      return;
+    }
+    TORCH_CHECK(false,"raw dW consumer lost its declared source/projection/version");
+  }
+  // The schedule supports a late run count, not an optional missing source.
+  // A selected raw declaration must have bound/completed its exact producer.
+  void lower(StreamList& stream) {
+    TORCH_CHECK(prepared,"raw dW prefix lowered before source preparation");
+    prepared->lower(stream);
+  }
+  void bind(std::vector<Targets>& targets) const {
+    TORCH_CHECK(prepared,"raw dW prefix bound before source preparation");
+    prepared->bind(targets);
+  }
+};
+
+struct RowProjection {
+  row_input_projection::Read read;
+  window_inputs::OutputBuffer output;
+  std::shared_ptr<Conv3x3wPacked> rows;
+  std::vector<ProjectionTile> tiles;
+  int64_t width() const { return std::max<int64_t>(128,Grid::pad(read.channels)); }
+};
+RowProjection describe_projection(row_input_projection::Read read,const Grid& grid) {
+  auto tiles=row_input_projection::input_tiles(read,grid.conv_groups(128),program_stream::catalogue());
+  auto output=grid.output_plan(grid.conv_groups(128)*2048,std::max<int64_t>(128,Grid::pad(read.channels)));
+  TORCH_CHECK(output.blocks==tiles.size(),"projected output plane count mismatch");
+  RowProjection projection{std::move(read),std::move(output),{}, {}};
+  projection.tiles.reserve(tiles.size());
+  for (auto& tile:tiles) projection.tiles.push_back({std::move(tile.read),std::move(tile.work),{},{},{},{}});
+  return projection;
+}
+bool bind_projection_input(RowProjection& projection,const OutsideSource& parent) {
+  if (parent.seg) return false;
+  for (const auto& part:projection.tiles) {
+    const auto tile=row_input_projection::source_tile(part.read);
+    if (!tile || size_t(tile->block+bool(tile->next_channels))>=parent.at.size()) return false;
+  }
+  TORCH_CHECK(projection.rows,"projected input rows are not allocated");
+  for (auto& part:projection.tiles) {
+    const auto tile=row_input_projection::source_tile(part.read).value();
+    OutsideSource selected=parent;
+    selected.at={parent.at.at(size_t(tile.block))};
+    if (tile.next_channels) selected.at.push_back(parent.at.at(size_t(tile.block+1)));
+    part.descriptor=window_stream::describe(part.work.recipe,{parent.rs,1},tile.next_channels ? parent.rs : 0);
+    part.input=std::move(selected);
+  }
+  return true;
+}
+// Group projection tiles with identical stream descriptors so one template
+// replays per group; each replayed wave binds exactly what the per-tile
+// stream it replaces bound. Identical runs share one template; a partial
+// tail or an unaligned span forms its own group (constant: at most the
+// binding layouts times two chunk widths).
+inline std::vector<std::vector<size_t>> projection_replay_groups(const std::vector<ProjectionTile>& tiles) {
+  std::vector<std::vector<size_t>> groups;
+  for (size_t i = 0; i < tiles.size(); ++i) {
+    TORCH_CHECK(tiles[i].descriptor, "projected tile has no bound descriptor");
+    const auto key = tiles[i].descriptor->key();
+    bool placed = false;
+    for (auto& group : groups)
+      if (tiles[group[0]].descriptor->key() == key) { group.push_back(i); placed = true; break; }
+    if (!placed) groups.push_back({i});
+  }
+  return groups;
+}
+// Per-64-channel narrow plans widen into ONE per-output plan: several
+// 128-value frames of one loss stream and every source block gathered
+// through per-block bases of one bound source allocation
+// (bn_gradient_plan::widen_narrow_plans names the bounds).
+using bn_gradient_plan::widen_narrow_plans;
+void lower_projection(RowProjection& projection,StreamList& streams) {
+  // One replayed template per identical-descriptor group (two or more
+  // tiles); a single tile stays a single direct stream. No per-block
+  // fan-out: every tile-varying port is banked (bind_projection_output).
+  for (const auto& group : projection_replay_groups(projection.tiles)) {
+    auto replay = *projection.tiles[group[0]].descriptor;
+    if (group.size() >= 2) replay.block_replay = int64_t(group.size());
+    for (size_t index : group) projection.tiles[index].stream_index = streams.size();
+    add_stream(streams, replay);
+  }
+}
+void bind_projection_output(const RowProjection& projection,const Grid& grid,std::vector<Targets>& targets) {
+  // One replayed stream per identical-descriptor group: bind the first
+  // tile's views, bank every tile's views. No per-tile fan-out.
+  for (const auto& group : projection_replay_groups(projection.tiles)) {
+    TORCH_CHECK(!group.empty(), "replayed projection group has no tiles");
+    const auto& first = projection.tiles[group[0]];
+    auto& target = targets.at(first.stream_index.value());
+    const auto& first_sources = first.input.value().at;
+    target[0] = {first_sources.at(0)};
+    if (first_sources.size() == 2) target[3] = {first_sources.at(1)};
+    target[1] = {{first.packet->bo, 0}};
+    target[2] = {grid.block(projection.rows, projection.width(), int64_t(group[0]), true)};
+    if (group.size() < 2) continue;
+    std::vector<std::vector<Target>> x_b, b_b, c_b, xe_b;
+    for (size_t block : group) {
+      const auto& tile = projection.tiles[block];
+      const auto& sources = tile.input.value().at;
+      TORCH_CHECK(sources.size() == first_sources.size(),
+                  "replayed projection group needs one input layout per tile");
+      x_b.push_back({sources.at(0)});
+      b_b.push_back({Target{tile.packet->bo, 0}});
+      c_b.push_back({grid.block(projection.rows, projection.width(), int64_t(block), true)});
+      if (sources.size() == 2) xe_b.push_back({sources.at(1)});
+    }
+    TORCH_CHECK(xe_b.empty() || xe_b.size() == group.size(),
+                "replayed projection group needs uniform second inputs");
+    bank_replay_port(target, 0, x_b);
+    bank_replay_port(target, 1, b_b);
+    bank_replay_port(target, 2, c_b);
+    if (!xe_b.empty()) bank_replay_port(target, 3, xe_b);
+  }
+}
+
+struct BoundaryProjection {
+  row_input_projection::Boundary parent;
+  RowProjection format;
+};
+struct ReadyRowSource {
+  row_input_projection::Boundary parent;
+  step_graph::Tensor view;
+};
+std::optional<ReadyRowSource> describe_ready_row_source(const Grid* grid,
+    const std::vector<std::shared_ptr<DeferredNode>>& order,size_t reader,const step_graph::Read& read) {
+  if (read.producer || read.view.pending || !read.argument.elements.empty()) return std::nullopt;
+  torch::jit::Stack arguments;
+  if (order.at(reader)->done || !node_arguments(*order.at(reader),arguments)) return std::nullopt;
+  const auto& tensor=adam_engine::tensor_argument_at(read.argument,arguments,0);
+  if (tensor.is_neg() || tensor.is_conj() || !tensor_view_matches(tensor,read.view)) return std::nullopt;
+  auto snapshot=capture_row_storage(tensor.storage().unsafeGetStorageImpl());
+  if (!snapshot) return std::nullopt;
+  auto parent=snapshot->view;
+  parent.sid=read.view.sid;
+  if (parent.sizes.size()!=4 || parent.offset!=0 || !step_graph::contiguous(parent) ||
+      !parent.xdna || parent.dtype!="BFloat16") return std::nullopt;
+  const auto stride=snapshot->rows.row_stride;
+  if ((stride!=64 && stride!=128) || parent.sizes[1]<=0) return std::nullopt;
+  const int64_t blocks=(parent.sizes[1]-1)/stride+1;
+  if (blocks>std::numeric_limits<int64_t>::max()/stride) return std::nullopt;
+  const int64_t channels=blocks*stride;
+  if (stride==64 && blocks!=1) return std::nullopt;
+  if (grid) {
+    if (!grid->row_offset(snapshot->rows,channels,0,0) ||
+        !grid->row_offset(snapshot->rows,channels,0,blocks-1)) return std::nullopt;
+  } else {
+    const auto point=row_scalar_read::project(read.view,parent);
+    const auto layout=describe_row_storage(snapshot->rows);
+    if (!point || !layout || !row_scalar_read::byte_offset(*point,*layout)) return std::nullopt;
+  }
+  row_input_projection::Boundary boundary{{reader,read.argument.index},snapshot->version,channels};
+  return ReadyRowSource{std::move(boundary),std::move(parent)};
+}
+std::optional<ReadyRowSource> describe_ready_row_source(const Grid& grid,
+    const std::vector<std::shared_ptr<DeferredNode>>& order,size_t reader,const step_graph::Read& read) {
+  return describe_ready_row_source(&grid,order,reader,read);
+}
+struct ReadyCopyTargets {
+  row_initialization::ReadyParents parents;
+  std::shared_ptr<const step_graph::Dataflow> provenance;
+};
+// Inspect only actual boundary reads, outside the plan cache lock. The same
+// immutable trace then drives planning, so this is not another writer ledger.
+ReadyCopyTargets describe_ready_copy_targets(const step_graph::Graph& graph,
+    const std::vector<std::shared_ptr<DeferredNode>>& order,const channel_writes::Catalogue& writes) {
+  ReadyCopyTargets result;
+  const auto copy_rule=[&](const step_graph::Node& node) -> const channel_writes::Copy* {
+    const auto rule=writes.find(node.op);
+    return rule==writes.end() ? nullptr : std::get_if<channel_writes::Copy>(&rule->second);
+  };
+  if (!std::any_of(graph.begin(),graph.end(),[&](const auto& node){return copy_rule(node)!=nullptr;})) return result;
+  result.provenance=std::make_shared<const step_graph::Dataflow>(step_graph::trace(graph));
+  for (size_t node=0;node<graph.size();++node) {
+    const auto* rule=copy_rule(graph[node]);
+    const auto* target=rule ? result.provenance->read(node,rule->target.index,rule->target.elements) : nullptr;
+    const auto* source=rule ? result.provenance->read(node,rule->source.index,rule->source.elements) : nullptr;
+    if (target && source && target->view.sizes.size()!=4 && !source->producer) {
+      const auto geometry=channel_writes::reshape_witness(*result.provenance,target->view);
+      if (geometry) {
+        const auto& shape=geometry->sizes;
+        const auto parent=describe_ready_row_source(Grid{shape[0],shape[2],shape[3]},order,node,*source);
+        if (parent && parent->view.sizes==shape && channel_writes::whole_reshape(source->view,parent->view))
+          result.parents.emplace(parent->parent.source,parent->view);
+      }
+    }
+    const auto* read=target;
+    if (!read || read->producer || read->view.pending || !read->argument.elements.empty() ||
+        !channel_writes::dense_planes(read->view) || row_initialization::whole_target(*result.provenance,node,rule->target)) continue;
+    const auto& shape=read->view.sizes;
+    const auto parent=describe_ready_row_source(Grid{shape[0],shape[2],shape[3]},order,node,*read);
+    if (parent && row_initialization::whole_image(parent->view) && channel_writes::channel_offset(read->view,parent->view))
+      result.parents.emplace(parent->parent.source,parent->view);
+  }
+  return result;
+}
+std::optional<BoundaryProjection> describe_boundary_projection(const Grid& grid,const step_graph::Dataflow& provenance,
+    const std::vector<std::shared_ptr<DeferredNode>>& order,size_t reader,const step_graph::Read& read) {
+  auto source=describe_ready_row_source(grid,order,reader,read);
+  if (!source) return std::nullopt;
+  auto logical=row_input_projection::project_read(provenance,reader,read.argument.index,source->view);
+  if (!logical) return std::nullopt;
+  return BoundaryProjection{std::move(source->parent),describe_projection(std::move(*logical),grid)};
+}
+void require_boundary_rows(SavedSources& values,const row_input_projection::Boundary& boundary,
+    const step_graph::Tensor& parent,size_t consumer,const std::vector<std::shared_ptr<DeferredNode>>& order,
+    bool fresh=false) {
+  if (values.recording) {
+    values.recording->boundaries.emplace_back(boundary.source,parent);
+    return;
+  }
+  values.require(boundary.source,consumer);
+  if (values.find(boundary.source)) return;
+  torch::jit::Stack arguments;
+  const auto& node=*order.at(boundary.source.node);
+  if (node.done || !node_arguments(node,arguments)) return;
+  const auto& tensor=adam_engine::tensor_argument_at({boundary.source.argument,{}},arguments,0);
+  auto rows=capture_row_storage(tensor.storage().unsafeGetStorageImpl());
+  if (rows && (fresh || row_input_projection::same_version(boundary,rows->version)) && row_declarations::same_view(rows->view,parent))
+    values.publish(boundary.source,SavedSource{std::move(*rows)});
+}
+
+std::optional<at::Tensor> read_published_scalar(const at::Tensor& tensor,const row_scalar_read::Point& point,
+                                               const PublishedRowSource& rows) {
+  if(!tensor_view_matches(tensor,point.view) || !row_declarations::same_view(rows.view,point.parent) ||
+      !published_rows_current(tensor,rows))return std::nullopt;
+  const auto layout=describe_row_storage(rows.rows);
+  const auto offset=layout ? row_scalar_read::byte_offset(point,*layout) : std::nullopt;
+  auto* buffer=rows.rows.npu;
+  if(!offset || !buffer || !buffer->bo || *offset>buffer->bytes || sizeof(uint16_t)>buffer->bytes-*offset)return std::nullopt;
+  // Readback owns one cache line, not a host copy of the complete parent.
+  const size_t first=*offset/64*64,bytes=std::min<size_t>(64,buffer->bytes-first);
+  auto* line=buffer->sub(first,bytes);
+  uint16_t bits=0;
+  TORCH_CHECK(shim_bo_sync_from_device(line)==0 && shim_bo_read(line,&bits,sizeof(bits),*offset-first)==0,
+              "scalar row read failed: ",shim_last_error());
+  if(!published_rows_current(tensor,rows))return std::nullopt;
+  auto scalar=at::empty(std::vector<int64_t>(size_t(tensor.dim()),1),tensor.options().device(at::kCPU));
+  scalar.data_ptr<c10::BFloat16>()->x=bits;
+  g_published_row_bindings.fetch_add(1,std::memory_order_relaxed);
+  return scalar;
+}
+
 struct ExecBase {
   const std::vector<std::shared_ptr<DeferredNode>>& order;
   const size_t n_st;
@@ -1010,11 +2036,20 @@ struct ExecBase {
   std::shared_ptr<parameter_layout::Demands> packing;
   // Requirements, not ready packed values. Whole-source admission remains at use.
   std::vector<std::vector<parameter_layout::Request>> parameter_layouts;
+  // Optional completed-root coefficient prefixes, declared before image
+  // selection. These are indexes into the same consumer-owned demand scope.
+  std::vector<std::pair<size_t,size_t>> parameter_field_requests;
   SavedSources* saved_sources = nullptr;
+  const std::vector<std::unordered_set<int64_t>>* host_producers = nullptr;
+  bool producer_fell_back(const step_graph::Read& read) const {
+    return host_producers && read.producer && host_producers->at(*read.producer).count(read.view.sid);
+  }
   size_t saved_consumer = 0;
+  std::optional<size_t> read_event;
   HostInputs host;
   StreamList stream;
   std::vector<StreamList> geometry_streams;  // typed descriptors, no buffer targets
+  std::vector<std::optional<WindowStream>> upsample_geometry;  // the declared upsample window, for replay
   std::vector<program_stream::ScheduledKernel> program_stages;  // kernel order, known before source data
   // Per declared kernel. Consecutive streams on one image share a submission,
   // and every stream ends with a full worker barrier, so any kernel can cut.
@@ -1028,7 +2063,7 @@ struct ExecBase {
 
   ExecBase(const std::vector<std::shared_ptr<DeferredNode>>& o, size_t stages, const ExecutorContract& spec,
            std::shared_ptr<const step_graph::Dataflow> provenance)
-      : order(o), n_st(stages), contract(spec), provenance(std::move(provenance)), parameter_layouts(stages), geometry_streams(stages) {
+      : order(o), n_st(stages), contract(spec), provenance(std::move(provenance)), parameter_layouts(stages), geometry_streams(stages), upsample_geometry(stages) {
     TORCH_CHECK(this->provenance, "prepared execution needs graph provenance");
   }
   // Stage-slot references point into this object. Move only its unique owner.
@@ -1042,31 +2077,115 @@ struct ExecBase {
     packing->record(request);
     adam_engine::request_layout(weight, request);
   }
+  void declare_parameter_field_prefixes() {
+    parameter_field_requests.clear();
+    for(size_t stage=0;stage<parameter_layouts.size();++stage)
+      for(size_t index=0;index<parameter_layouts[stage].size();++index) {
+        const auto& read=parameter_layouts[stage][index].value;
+        const auto& view=read.view;
+        if(!view.xdna || view.dtype!="BFloat16" || view.offset || !step_graph::contiguous(view) ||
+            (!view.field_root && !read.producer))continue;
+        if(parameter_pack::original_shape(view.sizes.size(),[&](size_t d){return view.sizes[d];}))
+          parameter_field_requests.emplace_back(stage,index);
+      }
+  }
+  step_schedule::Kernels parameter_field_kernels() const {
+    step_schedule::Kernels result;
+    for(size_t i=0;i<parameter_field_requests.size();++i)
+      result.emplace_back(program_stream::catalogue().select("parameter_pack",std::nullopt).needs,true);
+    return result;
+  }
+  bool prepare_parameter_fields() {
+    for(size_t index=0;index<parameter_field_requests.size();++index) {
+      const auto [stage,at]=parameter_field_requests[index];
+      const auto& request=parameter_layouts[stage][at];
+      const auto* weight=chain_match::tensor_arg(*order.at(size_t(request.weight.reader)),size_t(request.weight.operand));
+      TORCH_CHECK(weight,"completed weight prefix lost its declared argument");
+      if(!adam_engine::whole_state_field_input(*weight))continue;
+      if(request.value.producer) {
+        const auto producer=std::find_if(order.begin(),order.end(),[&](const auto& node){return node->seq==*request.value.producer;});
+        if(producer==order.end() || !(*producer)->done)return skip("weight field producer has not completed at its declared read");
+      }
+      request_parameter_layout(request,*weight);
+      const bool dx=std::holds_alternative<parameter_layout::Dx>(request.packing);
+      const auto slot=dx ? std::get<parameter_layout::Dx>(request.packing).slot : 10;
+      const auto stride=std::visit([](const auto& value){return value.stride2;},request.packing);
+      const auto projection=std::visit([](const auto& value){return value.projection;},request.packing);
+      // Existing real native/mapped formats retain precedence; an old context
+      // is never activated or stamped current merely to obtain its buffers.
+      if(npu_adam_current(*weight,dx,slot,stride,0,projection))continue;
+      adam_engine::prepare_completed_parameter_field(*weight,request.packing,selected_kernels.at(index));
+    }
+    return true;
+  }
   void bind_parameter_versions() {
     for (auto& requests : parameter_layouts)
       for (auto& request : requests)
         if (request.value.producer) request.value.producer = order.at(*request.value.producer)->seq;
   }
   virtual bool prepare_metadata() = 0;
+  virtual bool sources_ready() const { return true; }
   virtual bool run() = 0;
-  virtual step_schedule::Kernels declared_kernels() const { return program_stages; }
+  virtual step_schedule::Kernels declared_kernels() const {
+    auto kernels=parameter_field_kernels();
+    kernels.insert(kernels.end(),program_stages.begin(),program_stages.end());
+    return kernels;
+  }
+  virtual void declare_input_formats(row_declarations::Table&) const {}
   virtual void declare_values(row_declarations::Table& values) const = 0;
   // Project handoffs only after every producer has declared its output layout.
   virtual void plan_row_handoffs(const row_declarations::Table&) {}
+  // Snapshot only the geometry members produced by plan_row_handoffs, before
+  // runtime binding. The replay closure does not capture the executor or order.
+  using RowRecipe = std::function<void(ExecBase&)>;
+  template<class Exec, class... Member>
+  static RowRecipe row_recipe(const Exec& exec, Member Exec::*... member) {
+    return [members=std::tuple{member...}, geometry=std::tuple{exec.*member...}, stages=exec.program_stages](ExecBase& base) {
+      base.program_stages=stages;
+      auto& bound=static_cast<Exec&>(base);
+      [&]<size_t... I>(std::index_sequence<I...>) {
+        ((bound.*std::get<I>(members)=std::get<I>(geometry)),...);
+      }(std::index_sequence_for<Member...>{});
+    };
+  }
+  virtual RowRecipe snapshot_row_recipe() { return {}; }
+  virtual void rebind_row_versions() {}
+  void read_boundary_version(row_input_projection::Boundary& parent) const {
+    parent.version=unbound_row_stamp();
+    torch::jit::Stack arguments;
+    const auto& reader=*order.at(parent.source.node);
+    if (reader.done || !node_arguments(reader,arguments)) return;
+    const auto& tensor=adam_engine::tensor_argument_at({parent.source.argument,{}},arguments,0);
+    if (tensor.defined())
+      if (auto rows=capture_row_storage(tensor.storage().unsafeGetStorageImpl())) parent.version=rows->version;
+  }
   virtual void require_saved_sources(SavedSources&, size_t, size_t) const {}
-  void connect_saved_sources(SavedSources& values, size_t consumer, size_t event) {
+  void connect_saved_sources(SavedSources& values, size_t consumer, size_t event,
+                             const SavedRequirements* requirements=nullptr) {
     saved_sources = &values;
     saved_consumer = consumer;
-    require_saved_sources(values, consumer, event);
+    read_event=event;
+    if (!requirements) { require_saved_sources(values, consumer, event); return; }
+    for (const auto& key:requirements->references) values.require(key,consumer);
+    for (const auto& [key,parent]:requirements->boundaries)
+      require_boundary_rows(values,{key,unbound_row_stamp(),0},parent,consumer,order,true);
+  }
+  SavedRequirements describe_saved_requirements(size_t consumer,size_t event) const {
+    SavedRequirements recipe;
+    SavedSources recorder;
+    recorder.recording=&recipe;
+    require_saved_sources(recorder,consumer,event);
+    return recipe;
   }
   void finish_saved_sources() {
     if (saved_sources) saved_sources->complete(saved_consumer);
     saved_sources = nullptr;
   }
-  std::optional<step_graph::Tensor> primary_view(size_t node, std::optional<size_t> same_view_argument = std::nullopt) const {
+  std::optional<step_graph::Tensor> output_view(size_t node, size_t output,
+                                               std::optional<size_t> same_view_argument = std::nullopt) const {
     const auto& source = *order.at(node);
-    if (source.out_meta.empty()) return std::nullopt;
-    const auto& meta = source.out_meta[0];
+    if (output >= source.out_meta.size()) return std::nullopt;
+    const auto& meta = source.out_meta[output];
     step_graph::Tensor view;
     if (meta.alias_arg >= 0) {
       // An alias marker alone does not describe the returned view. Only an
@@ -1104,7 +2223,7 @@ struct ExecBase {
     segments.clear();
     std::vector<const SelectedProgram*> owners;
     for (size_t i = 0; i < stream.size(); ++i) {
-      const auto* owner = selected_kernels.at(prerequisites + assigned[i]).get();
+      const auto* owner = selected_kernels.at(parameter_field_requests.size() + prerequisites + assigned[i]).get();
       if (owners.empty() || owners.back() != owner) {
         owners.push_back(owner);
         segments.push_back({nullptr, i, 0});
@@ -1114,7 +2233,7 @@ struct ExecBase {
     try {
       for (size_t s = 0; s < segments.size(); ++s) {
         const auto first = stream.begin() + segments[s].first;
-        segments[s].program = selected_chain_program(*owners[s], StreamList(first, first + segments[s].count));
+        segments[s].program = selected_chain_program(*owners[s], std::span(first, segments[s].count));
       }
     } catch (const std::runtime_error& error) {
       // A stream the design cannot build is missing coverage, not a resource
@@ -1134,10 +2253,10 @@ struct ExecBase {
       return;
     }
     for (const auto& segment : segments) {
-      const auto first = stream.begin() + segment.first;
       const auto bound = targets.begin() + segment.first;
       std::vector<Targets> part(bound, bound + segment.count);
-      chain_exec::submit(*segment.program, StreamList(first, first + segment.count), part, scratch->bo, contract.submission_label);
+      chain_exec::submit(*segment.program, std::span(stream).subspan(segment.first, segment.count),
+                         part, scratch->bo, contract.submission_label);
     }
   }
   template <class T> std::vector<T> per_stage(T v = T()) const { return std::vector<T>(n_st, v); }
@@ -1149,6 +2268,173 @@ struct ExecBase {
     TORCH_CHECK(shim_bo_sync_to_device(bb->bo) == 0, "failed to sync conv chain parameters: ", shim_last_error());
   }
 };
+// Only the tensors whose bytes enter a host-packed field are dependencies.
+// A prologue's activation input, for example, is read by the NPU; its host
+// object contains the affine coefficients and scalar geometry, not its pixels.
+struct PacketSource {
+  c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl> tensor;
+  c10::weak_intrusive_ptr<c10::StorageImpl> storage;
+  std::vector<int64_t> sizes, strides;
+  int64_t offset, dtype;
+  bool neg, conj;
+  uint32_t version;
+  std::optional<allocation_version::Stamp> publication;
+
+  bool operator==(const PacketSource& b) const {
+    auto live_tensor = tensor.lock();
+    auto live_storage = storage.lock();
+    return live_tensor && live_storage && live_tensor == b.tensor.lock() && live_storage == b.storage.lock() &&
+        sizes == b.sizes && strides == b.strides && offset == b.offset && dtype == b.dtype && neg == b.neg && conj == b.conj &&
+        version == b.version && bool(publication) == bool(b.publication) &&
+        (!publication || publication->matches(b.publication->identity.lock(), b.publication->epoch));
+  }
+};
+using PacketKey = chain_packet_cache::Key;
+using PacketFields = chain_packet_cache::Fields<PacketSource>;
+using PacketSignature = PacketFields::Signature;
+using PacketCache = chain_packet_cache::Cache<Conv3x3wPacked, PacketSource>;
+using PacketUpdate = chain_packet_cache::Update<PacketSource>;
+
+PacketCache& chain_packets() {
+  static auto* cache = new PacketCache(size_t(384) << 20);
+  return *cache;
+}
+
+std::optional<PacketSignature> weight_field(const at::Tensor& weight, PacketKey layout = {}) {
+  const auto& version = weight.unsafeGetTensorImpl()->version_counter();
+  // Inference tensors have no reliable CPU mutation counter.
+  if (!version.enabled()) return {};
+  std::optional<allocation_version::Stamp> publication;
+  if (is_xdna(weight)) {
+    auto* a = xdna_allocation_of(weight.storage().unsafeGetStorageImpl());
+    if (!a || a->pending_value.load(std::memory_order_acquire)) return {};
+    publication = allocation_stamp(*a);
+  }
+  PacketSignature signature{std::move(layout), {}};
+  signature.sources.push_back({c10::weak_intrusive_ptr(weight.getIntrusivePtr()), weight.storage().getWeakStorageImpl(),
+      weight.sizes().vec(), weight.strides().vec(), weight.storage_offset(), int64_t(weight.scalar_type()),
+      weight.is_neg(), weight.is_conj(), version.current_version(), publication});
+  return signature;
+}
+
+PacketCache::Packet chain_packet(const char* kind, const at::Tensor* weight, PacketKey layout, size_t bytes,
+                                const std::shared_ptr<Conv3x3wPacked>& view = {}) {
+  if (view) {
+    // The optimizer owns these views and writes *only* tap bands (adam F/D
+    // and parameter_pack object scatter). Only cache host-owned fields; a
+    // coef stream's writes and the BN epilogue are never marked valid here.
+    layout.add(bytes);
+    return chain_packets().device(std::move(layout), view);
+  }
+  return chain_packets().owned(kind, weight ? reinterpret_cast<uintptr_t>(weight->storage().unsafeGetStorageImpl()) : 0,
+                               std::move(layout), bytes, acquire_packed_fresh);
+}
+
+PacketKey prologue_key(const Grid& g) {
+  PacketKey key;
+  key.add(g.wp, g.H, g.m_total);
+  return key;
+}
+
+void append_prologue(PacketKey& key, const XdnaLazySegment* seg, int64_t channels) {
+  key.add(channels, seg ? seg->act : XdnaAct::None, seg ? std::bit_cast<uint32_t>(seg->slope) : 0u,
+          seg && bool(seg->affine));
+  if (seg && seg->affine) {
+    const auto [scale, shift] = affine_data(*seg);
+    for (int64_t i = 0; i < channels; ++i)
+      key.add(std::bit_cast<uint32_t>(scale[i]), std::bit_cast<uint32_t>(shift[i]));
+  }
+}
+
+struct PacketBuild {
+  PacketCache::Packet packet;
+  PacketUpdate update;
+  std::shared_ptr<Conv3x3wPacked> bb;
+  uint8_t* bytes;
+  PacketBuild(const char* kind, const at::Tensor* anchor, PacketKey key, size_t size,
+              const std::shared_ptr<Conv3x3wPacked>& view = {})
+      : packet(chain_packet(kind, anchor, std::move(key), size, view)), update(packet.entry->fields),
+        bb(packet.buffer), bytes(static_cast<uint8_t*>(bb->ptr)) {}
+  void finish() { update.finish([&] { ExecBase::sync(bb); }); }
+
+  // Tag-7 headers are compact semantically but use a fixed ABI object. Encode
+  // with the unchanged writer, and key the upload by exact nonzero words.
+  template<class Encode> void encoded(size_t field, size_t offset, Encode&& encode) {
+    std::array<uint32_t, kObj / sizeof(uint32_t)> object;
+    encode(reinterpret_cast<uint8_t*>(object.data()));
+    PacketKey key;
+    for (size_t i = 0; i < object.size(); ++i)
+      if (object[i]) key.add(i, object[i]);
+    update.field(field, PacketSignature{std::move(key), {}}, [&] { std::memcpy(bytes + offset, object.data(), kObj); });
+  }
+};
+
+std::shared_ptr<Conv3x3wPacked> prologue_packet(const char* kind, const Grid& g, const XdnaLazySegment* seg,
+                                             int64_t channels, int64_t padded) {
+  auto key = prologue_key(g);
+  key.add(channels, padded);
+  auto packet = chain_packet(kind, nullptr, key, size_t(padded / 64) * kObj);
+  append_prologue(key, seg, channels);
+  PacketUpdate update(packet.entry->fields);
+  update.field(0, PacketSignature{std::move(key), {}}, [&] {
+    auto* p = static_cast<uint8_t*>(packet.buffer->ptr);
+    for (int64_t ch = 0; ch < padded; ch += 64)
+      write_prologue_object(p + size_t(ch / 64) * kObj, seg, ch, channels, g.wp, g.H, g.m_total, 0);
+  });
+  update.finish([&] { ExecBase::sync(packet.buffer); });
+  return packet.buffer;
+}
+
+void prepare_projection_packet(RowProjection& projection,const Grid& grid) {
+  size_t i = 0;
+  for (auto& part:projection.tiles) {
+    const auto tile=row_input_projection::source_tile(part.read);
+    TORCH_CHECK(tile,"projected input has no physical channel tile");
+    auto layout = prologue_key(grid);
+    layout.add(i++);
+    PacketBuild packet("projection", nullptr, layout, kObj);
+    packet.encoded(0, 0, [&](uint8_t* p) {
+      const std::vector<unary_parameters::Export> output{row_input_projection::placement(part.read)};
+      window_exports::write_packet(reinterpret_cast<uint32_t*>(p), part.descriptor.value(),
+          {grid.wp,grid.H,grid.m_total}, uint32_t(tile->channels), output);
+    });
+    packet.finish();
+    part.packet = packet.bb;
+  }
+}
+program_stream::Required<window_stream::TapRows> pool_select_recipe(const Grid& half,int64_t channels) {
+  program_stream::WindowFeatures features;
+  features.set(program_stream::selector_index("prologue"));features.set(program_stream::selector_index("epilogue"));
+  window_stream::TapRows select{{half.conv_groups(channels),half.wp,Grid::narrow(channels),features},
+      {window_stream::InputRows{0,Grid::bw(channels)/64,1}},2,0};
+  return window_stream::require_program(std::move(select),program_stream::catalogue());
+}
+std::shared_ptr<Conv3x3wPacked> pool_select_packet(const Grid& half,int64_t channels,int64_t gradient_channels,
+    int64_t real_channels,int64_t block,int phase,const std::optional<XdnaLazySegment>& transform) {
+  const int64_t chunks=Grid::bw(channels)/64,first=block*chunks;
+  auto layout = prologue_key(half);
+  layout.add(channels, gradient_channels, real_channels, block, phase);
+  PacketBuild packet("pool_select", nullptr, layout, size_t(2 * chunks + 1) * kObj);
+  append_prologue(layout, transform ? &*transform : nullptr, gradient_channels);
+  packet.update.field(0, PacketSignature{std::move(layout), {}}, [&] {
+  auto* data = packet.bytes;
+  for(int64_t chunk=0;chunk<chunks;++chunk) {
+    write_prologue_object(data+size_t(2*chunk)*kObj,transform?&*transform:nullptr,
+        (first+chunk)*R::kKStep,gradient_channels,half.wp,half.H,half.m_total,0);
+    std::memcpy(data+size_t(2*chunk+1)*kObj,identity_objects(Grid::bw(channels)).data()+size_t(chunk)*kObj,kObj);
+  }
+  XdnaLazySegment select;
+  select.affine=std::make_shared<XdnaAffine>(XdnaAffine::Values{std::vector<float>(size_t(channels),1.f),
+      std::vector<float>(size_t(channels),-float(phase))});select.act=XdnaAct::Relu;
+  auto* epilogue=data+size_t(2*chunks)*kObj;std::memset(epilogue,0,kObj);
+  for(int64_t chunk=0;chunk<chunks;++chunk) {
+    write_prologue_object(epilogue+chunk*4096,&select,(first+chunk)*R::kKStep,real_channels,half.wp,half.H,half.m_total,0);
+    const int32_t equal=1;std::memcpy(epilogue+chunk*4096+3072+24,&equal,sizeof equal);
+  }
+  });
+  packet.finish();
+  return packet.bb;
+}
 template <class Execution, class... Args>
 std::unique_ptr<ExecBase> prepare(const ExecutorContract& contract, Args&&... args) {
   if (!execution_enabled(contract)) return nullptr;
@@ -1159,14 +2445,31 @@ std::unique_ptr<ExecBase> prepare(const ExecutorContract& contract, Args&&... ar
   } catch (const SourceRegionOverflow& error) {  // geometry declarations lower streams too
     execution->skip(error.what());
     return nullptr;
+  } catch (const std::invalid_argument& error) {
+    execution->skip(error.what());
+    return nullptr;
   }
+  execution->declare_parameter_field_prefixes();
   execution->bind_parameter_versions();
   return execution;
 }
 
 bool run_prepared(std::unique_ptr<ExecBase>& prepared) {
   if (!prepared) return false;
-  if (!g_conv_engines.load() || !execution_enabled(prepared->contract)) {
+  // Program selection precedes all graph effects. An unselected submission
+  // belongs wholly to the ordinary node fallback, so do not borrow device
+  // sources, wait producers or allocate prefix data before discovering that
+  // there is no verified program. Selected executions keep strict bind checks.
+  if (!g_conv_engines.load() || !execution_enabled(prepared->contract) || prepared->selected_kernels.empty()) {
+    if(prepared->read_event)copy_receipt(prepared->order.at(*prepared->read_event).get(),"decline",
+        prepared->selected_kernels.empty()?"no verified executor image":"executor disabled");
+    if(lazy_debug() && prepared->read_event &&
+        std::strcmp(prepared->contract.prepare_label,"npu_float_loss.prepare")==0 &&
+        prepared->order.at(*prepared->read_event)->op.schema().name()=="aten::log_sigmoid_forward")
+      std::fprintf(stderr,"lazy Float #%lu mode=%u run disabled: conv=%d enabled=%d selected=%zu stages=%zu\n",
+          (unsigned long)prepared->order.at(*prepared->read_event)->seq,
+          unsigned(float_loss_plan::Mode::LogSigmoid),int(g_conv_engines.load()),
+          int(execution_enabled(prepared->contract)),prepared->selected_kernels.size(),prepared->program_stages.size());
     prepared->finish_saved_sources();
     return false;
   }
@@ -1177,9 +2480,30 @@ bool run_prepared(std::unique_ptr<ExecBase>& prepared) {
     ExecBase& execution;
     ~CompleteSources() { execution.finish_saved_sources(); }
   } complete{*execution};
+  if(!execution->sources_ready() || !execution->prepare_parameter_fields()) {
+    if(execution->read_event)copy_receipt(execution->order.at(*execution->read_event).get(),"decline",
+        "selected executor lacks live declared sources or fields");
+    return false;
+  }
+  struct ReceiptEngine {
+    const char* previous;
+    ~ReceiptEngine(){copy_receipt_engine=previous;}
+  } receipt{std::exchange(copy_receipt_engine,execution->contract.submission_label)};
   return execution->run();
 }
 }  // namespace chain_exec
+
+void read_deferred_bn_sums(XdnaChannelStats& stats, size_t channels) {
+  for (const auto& buffer : stats.deferred_sums) {
+    std::vector<double> sum, sumsq;
+    chain_exec::read_sums(*buffer, int64_t(stats.coef_width), sum, sumsq);
+    stats.sum.insert(stats.sum.end(), sum.begin(), sum.end());
+    stats.sumsq.insert(stats.sumsq.end(), sumsq.begin(), sumsq.end());
+  }
+  stats.sum.resize(channels);
+  stats.sumsq.resize(channels);
+  stats.deferred_sums.clear();
+}
 
 namespace forward_exec {
 struct Exec;
@@ -1249,6 +2573,8 @@ struct Exec : ExecBase {
   struct CoefTarget {
     int stage = -1, slot = 0;
     float slope = 1.f;
+    std::shared_ptr<bn_epilogue::Destination> epilogue;
+    bool owned = false;  // actual BN saves/affine demand, not a graph consumer
   };
 
   using Src = Source;
@@ -1261,16 +2587,25 @@ struct Exec : ExecBase {
     InputLayouts inputs;
     WindowStream descriptor;
     LayoutContract contract = LayoutContract::Internal;
-    std::array<std::optional<row_declarations::Output>, 2> publications{};
+    std::array<std::optional<row_declarations::Reference>, 2> publications{};
   };
   struct TapRecipe {
     window_stream::TapRows recipe;
     program_partition::Requirement needs;
     int64_t blocks;
   };
+  // The transposed merge template, stored because Stream entries carry no
+  // descriptor to replay (streams_tconv reuses the declared template).
+  std::vector<std::optional<WindowStream>> tconv_merges = per_stage<std::optional<WindowStream>>();
   struct CoefficientWindow {
     coefficient_layout::Plan layout;
     WindowStream descriptor;
+  };
+  struct BiasBuffers {
+    std::shared_ptr<const adam_engine::FlatParameterValue> source;
+    std::shared_ptr<Conv3x3wPacked> output;
+    std::vector<size_t> streams;
+    std::vector<std::vector<Target>> destinations;
   };
 
   // A conv input that is a channel concatenation and / or a nearest 2x
@@ -1340,17 +2675,22 @@ struct Exec : ExecBase {
       per_stage<std::vector<std::optional<MergePlan>>>();
 
   // An im2col conv (a KxK stem): a 1x1 conv of these host operands.
-  std::vector<std::optional<std::pair<at::Tensor, at::Tensor>>> ic = per_stage<std::optional<std::pair<at::Tensor, at::Tensor>>>();
+  std::vector<std::optional<at::Tensor>> ic = per_stage<std::optional<at::Tensor>>();
   std::vector<std::optional<conv_input_geometry::Plan>> transforms = per_stage<std::optional<conv_input_geometry::Plan>>();
   std::optional<conv_input_geometry::Shape> x0;
   // cin / cout: the padded widths the streams and buffers use (Grid::pad);
   // cin_r / cout_r: the tensors' channels (weights, parameters, results).
   std::vector<int64_t> cin = per_stage<int64_t>(), cout = per_stage<int64_t>(), cin_r = per_stage<int64_t>(), cout_r = per_stage<int64_t>();
   std::vector<const at::Tensor*> bias = per_stage<const at::Tensor*>(nullptr);
+  std::vector<std::optional<program_stream::Required<parameter_pack::Bias>>> bias_layouts =
+      per_stage<std::optional<program_stream::Required<parameter_pack::Bias>>>();
+  std::vector<std::optional<BiasBuffers>> bias_inputs = per_stage<std::optional<BiasBuffers>>();
   std::vector<bool> s2 = per_stage<bool>(false), k1 = per_stage<bool>(false), k4 = per_stage<bool>(false),
                   pool = per_stage<bool>(false), tc = per_stage<bool>(false);
   std::vector<step_plan::PoolShape> psh = per_stage<step_plan::PoolShape>();
   std::vector<bool> mx = per_stage<bool>(false);
+  std::vector<bool> compact_sigmoid = per_stage<bool>(false);
+  std::vector<bool> plain_conv_c3_word = per_stage<bool>(false);
   size_t k0 = 0;  // the first conv (its input is x0)
   int64_t f0 = 1, gh = 0, gw = 0;
   bool up0 = false;
@@ -1359,9 +2699,30 @@ struct Exec : ExecBase {
   // Per BatchNorm, every prologue that applies its coefficients (one coef
   // write each, in that consumer's layout; the first also saves the stats).
   std::vector<std::vector<CoefTarget>> coef = per_stage<std::vector<CoefTarget>>();
+  std::vector<std::vector<std::shared_ptr<Conv3x3wPacked>>> owned_coefficient =
+      per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>();
   std::vector<std::vector<CoefficientWindow>> coefficient_plans = per_stage<std::vector<CoefficientWindow>>();
+  struct SavedNarrow {
+    size_t output, stream_index = 0;
+    bn_gradient_plan::Chunk plan;
+    std::shared_ptr<Conv3x3wPacked> input, frame;
+  };
+  std::vector<std::vector<SavedNarrow>> coefficient_saves = per_stage<std::vector<SavedNarrow>>();
+  std::vector<std::array<at::Tensor, 2>> coefficient_results = per_stage<std::array<at::Tensor, 2>>();
+  std::vector<std::array<std::optional<allocation_version::Stamp>, 2>> running_read_stamps =
+      per_stage<std::array<std::optional<allocation_version::Stamp>, 2>>();
   std::vector<bool> stats = per_stage<bool>(false);
-  std::vector<float> mean_value = per_stage<float>(0.f);  // a mean stage's result (publish_mean_statistics)
+  // A mean stage streams its producer's FP32 channel sums into a scalar;
+  // neither intermediate folds nor permutation copies go through DDR.
+  struct MeanFold {
+    size_t statistics, bytes, first_stream = 0;
+    std::string fields;
+    at::Tensor result;
+  };
+  std::vector<std::optional<MeanFold>> mean_folds = per_stage<std::optional<MeanFold>>();
+  // Stages whose statistics a BatchNorm reads (its coefficients, the
+  // attached host statistics). A mean alone never needs a host copy.
+  std::vector<bool> host_statistics = per_stage<bool>(false);
   // A unary tile has already used the export drains. Its reduction reads
   // those rows in a separate sum/combine pass, never through a host tensor.
   std::vector<std::optional<program_stream::Required<WindowStream>>> mean_passes =
@@ -1379,21 +2740,118 @@ struct Exec : ExecBase {
   std::vector<std::optional<SeparateUnary>> unary_passes = per_stage<std::optional<SeparateUnary>>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> unary_buffer = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   struct LayoutAttachment { size_t producer; };
-  using LayoutInput = std::variant<LayoutAttachment, program_stream::Required<window_stream::Materialize>>;
+  struct ConstantLayoutTile { int64_t block; };
+  struct LayoutPass {
+    std::variant<ConstantLayoutTile, row_initialization::CopyPass> value;
+    program_stream::Required<window_stream::Materialize> work;
+    std::optional<WindowStream> descriptor;
+  };
+  struct LayoutRaster {
+    int64_t block;
+    bool preserve;
+    std::vector<row_initialization::CopyTile> bands;
+  };
+  struct LayoutMaterialize {
+    std::vector<LayoutPass> passes;
+    std::vector<LayoutRaster> rasters;
+    std::optional<window_inputs::OutputBuffer> temporary;
+  };
+  // Group materialize passes with identical stream descriptors so one template
+  // replays per group; each replayed wave binds exactly what the per-pass
+  // stream it replaces bound. Identical runs share one template; a partial
+  // tail forms its own group. Constant passes never use port 3; a CopyPass
+  // with a non-zero previous forms its own group by binding shape (port 3
+  // presence is part of the key).
+  static inline bool layout_pass_has_prev_port(const LayoutPass& pass) {
+    if (const auto* copy = std::get_if<row_initialization::CopyPass>(&pass.value))
+      return !std::holds_alternative<row_initialization::FromZero>(copy->previous);
+    return false;
+  }
+  static inline std::vector<std::vector<size_t>> layout_replay_groups(const std::vector<LayoutPass>& passes) {
+    std::vector<std::vector<size_t>> groups;
+    for (size_t i = 0; i < passes.size(); ++i) {
+      TORCH_CHECK(passes[i].descriptor, "materialize pass has no bound descriptor");
+      const auto key = passes[i].descriptor->key();
+      const bool prev = layout_pass_has_prev_port(passes[i]);
+      bool placed = false;
+      for (auto& group : groups)
+        if (passes[group[0]].descriptor->key() == key &&
+            layout_pass_has_prev_port(passes[group[0]]) == prev) {
+          group.push_back(i); placed = true; break;
+        }
+      if (!placed) groups.push_back({i});
+    }
+    return groups;
+  }
+  using LayoutInput = std::variant<LayoutAttachment, LayoutMaterialize>;
   std::vector<std::optional<LayoutInput>> layout_inputs = per_stage<std::optional<LayoutInput>>();
-  std::vector<std::optional<WindowStream>> layout_streams = per_stage<std::optional<WindowStream>>();
-  std::vector<std::shared_ptr<Conv3x3wPacked>> layout_zero = per_stage<std::shared_ptr<Conv3x3wPacked>>();
+  std::vector<std::shared_ptr<Conv3x3wPacked>> layout_temporary = per_stage<std::shared_ptr<Conv3x3wPacked>>();
+
+  struct SavedRowsPlan {
+    using Source=std::variant<row_declarations::Output,row_declarations::Written,row_input_projection::Boundary>;
+    Source source;
+    step_graph::Tensor view;
+    int64_t physical_channels;
+    SavedRowsPlan(row_declarations::Reference reference,step_graph::Tensor parent,int64_t channels)
+        : source(std::visit([](const auto& role)->Source {
+            if constexpr(std::is_same_v<std::decay_t<decltype(role)>,row_declarations::Boundary>)
+              throw std::invalid_argument("boundary predecessor needs its allocation stamp");
+            else return role;
+          },reference)),view(std::move(parent)),physical_channels(channels) {}
+    SavedRowsPlan(row_input_projection::Boundary boundary,step_graph::Tensor parent)
+        : source(boundary),view(std::move(parent)),physical_channels(boundary.physical_channels) {}
+    row_declarations::Reference reference() const {
+      return std::visit([](const auto& role)->row_declarations::Reference {
+        if constexpr(std::is_same_v<std::decay_t<decltype(role)>,row_input_projection::Boundary>) return role.source;
+        else return role;
+      },source);
+    }
+  };
+  std::vector<std::optional<SavedRowsPlan>> layout_previous_plans=per_stage<std::optional<SavedRowsPlan>>();
+  struct ScalarRowsPlan { SavedRowsPlan parent; row_scalar_read::Point point; };
+  std::vector<std::vector<std::optional<ScalarRowsPlan>>> scalar_rows=per_stage<std::vector<std::optional<ScalarRowsPlan>>>();
+  struct OutputVersionPlan {
+    size_t node;
+    uint64_t sequence;
+    step_graph::Output output;
+    step_graph::Tensor view;
+  };
+  struct BoundaryVersionPlan { step_graph::Read read; step_graph::Tensor view; };
+  using LayoutVersion=std::variant<std::shared_ptr<RowWriteVersion>,OutputVersionPlan,PublishedWriteVersion,
+                                   BoundaryVersionPlan,BoundaryWriteVersion>;
+  std::vector<LayoutVersion> layout_versions=per_stage<LayoutVersion>();
+  std::vector<std::optional<OutsideSource>> layout_previous = per_stage<std::optional<OutsideSource>>();
+  std::vector<std::optional<uint16_t>> constant_bits = per_stage<std::optional<uint16_t>>();
   // Their operations, as the conv's recipe requires them.
   std::vector<window_stream::Exports> export_recipes = per_stage<window_stream::Exports>();
   std::vector<std::optional<WindowStream>> export_streams = per_stage<std::optional<WindowStream>>();
   // x op c stages: source 0's prologue (prepare_sum_inputs, written by host_sum).
   std::vector<std::optional<ConstantPrologue>> constant_prologues = per_stage<std::optional<ConstantPrologue>>();
   std::vector<std::shared_ptr<void>> keep;  // alive until the submission ends
+  struct CompactRasterCacheEntry {
+    allocation_version::Stamp stamp;
+    std::vector<int64_t> sizes;
+    Src source;
+  };
+  std::vector<CompactRasterCacheEntry> compact_raster_cache;
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   std::vector<std::optional<window_inputs::OutputBuffer>> output_plans = per_stage<std::optional<window_inputs::OutputBuffer>>();
   std::vector<std::optional<forward_row_values::Value>> row_values = per_stage<std::optional<forward_row_values::Value>>();
   std::vector<std::array<std::optional<forward_row_values::Source>, 2>> source_plans =
       per_stage<std::array<std::optional<forward_row_values::Source>, 2>>();
+  struct UnboundProjection {};
+  using CopySource=std::variant<UnboundProjection,forward_row_values::Value,row_declarations::ChannelProjection,ReadyRowSource>;
+  std::vector<CopySource> copy_sources=per_stage<CopySource>();
+  struct InputProjection : RowProjection {
+    std::variant<UnboundProjection, forward_row_values::Value, row_declarations::ChannelProjection,
+                 row_input_projection::Boundary> parent;
+  };
+  std::vector<std::array<std::optional<StateRowsSource>,2>> field_rows_sources =
+      per_stage<std::array<std::optional<StateRowsSource>,2>>();
+  std::vector<std::array<std::optional<RawRowsSource>,2>> raw_rows_sources =
+      per_stage<std::array<std::optional<RawRowsSource>,2>>();
+  std::vector<std::array<std::optional<InputProjection>, 2>> input_projections =
+      per_stage<std::array<std::optional<InputProjection>, 2>>();
   std::vector<std::vector<std::shared_ptr<Conv3x3wPacked>>> stat = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(),
     bbuf = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(), param = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>(),
     saved = per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>();
@@ -1403,12 +2861,14 @@ struct Exec : ExecBase {
   // per input block one sum-engine copy (its part times ones, the part's
   // prologue applied, padding zeroed) into copy_out, the input's value once
   // the submission completed (results), so the dW reads it in place.
+  struct InputCopyBlock { const Part* part; int64_t block; size_t stream; };
   struct InputCopy {
     std::optional<NormalRecipe> recipe;  // declared with the schedule
     std::shared_ptr<Conv3x3wPacked> out;
-    std::vector<size_t> streams;         // per copy: its stream
-    // Per copy: the part and its block, or (planes) the part's 64-channel chunk.
-    std::vector<std::pair<const Part*, int64_t>> blocks;
+    std::vector<size_t> streams;         // per part: its stream (replayed over the part's chunks)
+    // Per chunk: the part, its 64-channel chunk (planes) or block (whole),
+    // and the part's stream.
+    std::vector<InputCopyBlock> blocks;
     // Narrow parts (a part not whole 128-channel blocks, unet's 128 + 64):
     // one copy per 64-channel chunk, written at its channel offset into the
     // output's block rows (the sum's out_rs).
@@ -1427,11 +2887,16 @@ struct Exec : ExecBase {
   std::vector<std::optional<OutsideSource>> split_src = per_stage<std::optional<OutsideSource>>();
   std::vector<std::optional<OutsideSource>> mx_src = per_stage<std::optional<OutsideSource>>();
   std::vector<CoefRun> coef_runs;
+  // One stream per coefficient plan (replayed over its writes); runs keep
+  // their per-write bindings for banking and epilogue tracking.
+  std::vector<std::vector<std::shared_ptr<Conv3x3wPacked>>> folded_affines =
+      per_stage<std::vector<std::shared_ptr<Conv3x3wPacked>>>();
+  std::vector<std::vector<bn_epilogue::Write>> written_epilogues = per_stage<std::vector<bn_epilogue::Write>>();
   std::vector<MergeRun> merge_runs;
   std::vector<std::vector<size_t>> sk = per_stage<std::vector<size_t>>();
   std::vector<size_t> split_st = per_stage<size_t>(0);  // a declared split producer's first stream
-  std::vector<size_t> mx_st = per_stage<size_t>(0);     // a max-mode pool's first stream (one per 64-channel chunk)
-  std::vector<size_t> coef_stream;
+  std::vector<size_t> mx_st = per_stage<size_t>(0);     // a max-mode pool's stream (replayed per 64-channel chunk)
+  std::vector<std::vector<size_t>> coef_plan_stream = per_stage<std::vector<size_t>>();  // one stream per coef plan
   StreamList pstream;
   std::vector<StreamList> prerequisite_runs = per_stage<StreamList>();
   std::vector<ChainProgram*> stage_prerequisite = per_stage<ChainProgram*>(nullptr);
@@ -1558,9 +3023,32 @@ struct Exec : ExecBase {
   }
 
   void declare_conv_packing(size_t k) {
-    if (transforms[k] || tc[k] || k1[k] || k4[k]) return;
-    parameter_layouts[k].push_back(parameter_layout::forward(*provenance, {int(S[k].node), 1}, s2[k],
-        std::holds_alternative<SplitRows>(auxiliary[k]), bool(bias[k])));
+    if (S[k].pixel_matrix) {
+      const auto projection=parameter_matrix::PixelColumns{S[k].pixel_matrix->columns()};
+      const auto packing=S[k].pixel_matrix->transpose()
+          ? parameter_layout::Packing{parameter_layout::Dx{10,0,projection}}
+          : parameter_layout::Packing{parameter_layout::Forward{0,projection}};
+      parameter_layouts[k].push_back(parameter_layout::request(*provenance,{int(S[k].node),1},packing));
+      return;
+    }
+    auto request=parameter_layout::forward(*provenance, {int(S[k].node), 1}, s2[k],
+        std::holds_alternative<SplitRows>(auxiliary[k]), bool(bias[k]));
+    auto& forward=std::get<parameter_layout::Forward>(request.packing);
+    if(tc[k]) {
+      forward.stride2=1;
+      forward.projection=parameter_matrix::FourReverse{bool(bias[k])};
+    } else if(k4[k]) {
+      forward.projection=parameter_matrix::FourForward{std::holds_alternative<SplitRows>(auxiliary[k]),bool(bias[k])};
+    } else if(transforms[k]) {
+      if(std::holds_alternative<conv_input_geometry::StemShift>(transforms[k]->transform))
+        forward.projection=parameter_matrix::Stem{transforms[k]->stride[0],transforms[k]->padding[0]};
+      else forward.projection=parameter_matrix::Columns{};
+    } else if(!s2[k] && declared_parts[k]) {
+      parameter_matrix::ChannelGroups groups;
+      for(const auto& part:*declared_parts[k]) groups.channels.push_back(part.channels);
+      if(!parameter_matrix::canonical_groups(weight_shape(k)[1],groups)) forward.projection=std::move(groups);
+    }
+    parameter_layouts[k].push_back(std::move(request));
   }
 
   coefficient_layout::Plan matrix_coefficients(size_t k, int64_t blocks, int64_t chunks, int64_t) {
@@ -1572,11 +3060,54 @@ struct Exec : ExecBase {
   void declare_coefficient_layouts() {
     for (size_t k = 0; k < n_st; ++k) {
       coefficient_plans[k].clear();
+      // BN itself owns its saved statistics and affine, even when this
+      // submission has no downstream prologue consumer.
+      const bool conv_source=S[k].src>=0 && std::string(S[size_t(S[k].src)].handler->kind)=="conv";
+      if (coef[k].empty() && S[k].handler->publish_statistics && conv_source) {
+        const auto& n=node(k);
+        const auto* weight=tensor_arg(n,1);const auto* bias=tensor_arg(n,2);
+        const auto saved=[&](size_t i) {
+          return i<n.out_meta.size() && n.out_meta[i].defined && n.out_meta[i].alias_arg<0 &&
+              n.out_meta[i].dtype==at::kBFloat16 && n.out_meta[i].sizes==std::vector<int64_t>{cin_r[k]} &&
+              n.out_meta[i].strides==std::vector<int64_t>{1};
+        };
+        const auto present=[&](size_t i) {
+          return (i<n.inputs.size() && n.inputs[i].isTensor() && n.inputs[i].toTensor().defined()) ||
+              std::any_of(n.weak_writes.begin(),n.weak_writes.end(),[&](const auto& write) {
+                return write.arg==i && std::any_of(write.views.begin(),write.views.end(),[](const auto& view){return view.defined;});
+              });
+        };
+        const bool saves_required=weight && bias && weight->defined() && bias->defined() && n.inputs.size()>=8 &&
+            present(3)==present(4) && n.inputs[5].toBool() && n.out_meta.size()==3 && saved(1) && saved(2);
+        if(bn_gradient_plan::needs_owned_coefficient(false,true,conv_source,cin_r[k],cout_r[size_t(S[k].src)],saves_required))
+          coef[k].push_back({-1,0,1.f,{},true});
+      }
+      if (!coef[k].empty() && !coef[k][0].owned) {
+        const auto* weight = tensor_arg(node(k), 1);
+        const auto* bias = tensor_arg(node(k), 2);
+        if (weight && bias)
+          // Bound: one coef destination per input channel block; host
+          // planning records bound to one program selection, no streams.
+          for (auto& destination : bn_epilogue::forward_destinations(*weight, *bias, Grid::blocks(cin[k]),
+                                                                     Grid::bw(cin[k]) / 64))
+            coef[k].push_back({-1, 0, 1.f, std::move(destination)});
+      }
       for (const auto& target : coef[k]) {
-        const size_t consumer = size_t(target.stage);
-        const auto declare = S.at(consumer).handler->coefficient_destination;
-        TORCH_CHECK(declare, "coefficient consumer has no declared prologue layout");
-        auto layout = (this->*declare)(consumer, Grid::blocks(cin[k]), Grid::bw(cin[k]) / 64, target.slot);
+        coefficient_layout::Plan layout;
+        if (target.owned) {
+          layout=coefficient_layout::owned_sink(Grid::blocks(cin[k]));
+        } else if (target.epilogue) {
+          layout.object_stride = 1;
+          // Bound: one layout write per input channel block (the TODO step
+          // 5 S-region batching folds these runs, not streams).
+          for (int64_t block = 0; block < Grid::blocks(cin[k]); ++block)
+            layout.writes.push_back({size_t(block), size_t(block), 0, false});
+        } else {
+          const size_t consumer = size_t(target.stage);
+          const auto declare = S.at(consumer).handler->coefficient_destination;
+          TORCH_CHECK(declare, "coefficient consumer has no declared prologue layout");
+          layout = (this->*declare)(consumer, Grid::blocks(cin[k]), Grid::bw(cin[k]) / 64, target.slot);
+        }
         WindowStream descriptor;
         descriptor.groups = 1;
         descriptor.wp = 18;
@@ -1584,22 +3115,69 @@ struct Exec : ExecBase {
         descriptor.coef_slot = layout.object_stride;
         coefficient_plans[k].push_back(CoefficientWindow{std::move(layout), std::move(descriptor)});
       }
+      const auto& plans = coefficient_plans[k];
+      if (lazy_debug() && S[k].handler->publish_statistics)
+        std::fprintf(stderr, "lazy BN #%lu coef plan: targets=%zu source=%d channels=%ld first saves=%d\n",
+                     (unsigned long)node(k).seq, plans.size(), S[k].src, long(cin_r[k]),
+                     !plans.empty() && std::any_of(plans[0].layout.writes.begin(), plans[0].layout.writes.end(),
+                                                  [](const auto& p) { return p.source_block == 0 && p.save_statistics; }));
+      if (plans.empty() || S[k].src < 0 || cin_r[k] != cout_r[size_t(S[k].src)] ||
+          !bn_gradient_plan::supported_saved_channels(cin_r[k]) ||
+          std::none_of(plans[0].layout.writes.begin(), plans[0].layout.writes.end(),
+                       [](const auto& placement) { return placement.source_block == 0 && placement.save_statistics; })) continue;
+      const auto& n = node(k);
+      const auto absent = [&](size_t i) {
+        const auto& arg = n.inputs.at(i);
+        return (arg.isNone() || (arg.isTensor() && !arg.toTensor().defined())) &&
+            std::none_of(n.weak_writes.begin(), n.weak_writes.end(), [&](const auto& write) {
+              return write.arg == i && std::any_of(write.views.begin(), write.views.end(),
+                                                       [](const auto& view) { return view.defined; });
+            });
+      };
+      const bool tracked = n.inputs.size() >= 8 && !absent(3) && !absent(4);
+      if (n.inputs.size() < 8 || (!tracked && (!absent(3) || !absent(4))) || !n.inputs[5].toBool() || n.out_meta.size() != 3) {
+        if (lazy_debug() && n.inputs.size() >= 8)
+          std::fprintf(stderr, "lazy BN #%lu save admission: running=%d/%d training=%d outputs=%zu\n",
+                       (unsigned long)n.seq, !absent(3), !absent(4), n.inputs[5].toBool(), n.out_meta.size());
+        continue;
+      }
+      const auto save = [&](size_t i) {
+        const auto& meta = n.out_meta[i];
+        return meta.defined && meta.alias_arg < 0 && meta.dtype == at::kBFloat16 &&
+            meta.sizes == std::vector<int64_t>{cin_r[k]} && meta.strides == std::vector<int64_t>{1};
+      };
+      if (!save(1) || !save(2)) {
+        if (lazy_debug()) std::fprintf(stderr, "lazy BN #%lu save metadata: %s/%s, count=%zu/%zu, stride=%zu/%zu\n",
+            (unsigned long)n.seq, c10::toString(n.out_meta[1].dtype), c10::toString(n.out_meta[2].dtype),
+            n.out_meta[1].sizes.size(), n.out_meta[2].sizes.size(), n.out_meta[1].strides.size(), n.out_meta[2].strides.size());
+        continue;
+      }
+      // One widened narrow per output (mean/invstd constant); chunks share
+      // one frame and one loss instead of one triple per 64 channels.
+      for (size_t output : {1u, 2u}) {
+        std::vector<bn_gradient_plan::Chunk> chunks;
+        for (size_t first = 0; first < size_t(cin_r[k]); first += 64)
+          chunks.push_back(bn_gradient_plan::saved_chunk(size_t(cin_r[k]), kObj, first, output));
+        coefficient_saves[k].push_back({output, 0, widen_narrow_plans(std::move(chunks)), {}, {}});
+      }
     }
   }
 
   bool prepare_metadata() override {
     if (!geometry()) return false;
     resolve_unary_passes();
+    declare_slice_sum_rows();
     declare_coefficient_layouts();
     ghalf = Grid(g.B, g.H / 2, g.W / 2);
     gup = Grid(g.B, g.H / 2, g.W / 2);
     gfull = Grid(g.B, 2 * g.H, 2 * g.W);
     declare_outputs();
     declare_auxiliary();
+    declare_composite_parts();
     for (size_t k = 0; k < n_st; ++k)
       if (const auto declare = S[k].handler->declare_packing) (this->*declare)(k);
-    declare_composite_parts();
     if (!plan_inputs()) return false;
+    declare_input_projections();
     declare_normal_windows();
     prerequisite_streams();
     for (size_t k = 0; k < n_st; ++k)
@@ -1608,14 +3186,98 @@ struct Exec : ExecBase {
     return true;
   }
 
+  static row_declarations::Reference previous_reference(const row_initialization::CopyWrite& copy) {
+    if (const auto* output=std::get_if<step_graph::Output>(&copy.preserved().basis.origin))
+      return row_declarations::Output{copy.preserved().basis.node,output->index};
+    return row_declarations::Written{copy.preserved().basis.node,copy.value.view.sid};
+  }
+  void declare_previous_rows(const row_declarations::Table& values) {
+    for (size_t k=0;k<n_st;++k) {
+      layout_previous_plans[k].reset();
+      const auto* copy=S[k].row_init ? std::get_if<row_initialization::Copy>(&*S[k].row_init) : nullptr;
+      if (!copy || !copy->write.reads_previous_rows()) continue;
+      if (const auto* read=copy->write.ready_target()) {
+        auto ready=describe_ready_row_source(g,order,S[k].node,*read);
+        if (ready && row_declarations::same_view(ready->view,copy->write.value.view))
+          layout_previous_plans[k]=SavedRowsPlan{std::move(ready->parent),copy->write.value.view};
+        continue;
+      }
+      const auto source=previous_reference(copy->write);
+      const auto* entry=values.entry(source);
+      const auto* value=entry ? std::get_if<row_declarations::Declaration>(entry) : nullptr;
+      if (!value || !row_declarations::same_view(value->view,copy->write.value.view) ||
+          !std::holds_alternative<forward_row_values::Identity>(value->value.transform)) continue;
+      const auto stride=value->value.rows.row_stride;
+      if (stride<=0 || value->value.blocks>size_t(std::numeric_limits<int64_t>::max()/stride)) continue;
+      const int64_t channels=int64_t(value->value.blocks)*stride;
+      if (!row_declarations::merge_source(*value,{g.wp,g.m_total,channels,g.read_rows,0})) continue;
+      layout_previous_plans[k]=SavedRowsPlan{source,copy->write.value.view,channels};
+    }
+  }
+  void declare_scalar_reads(const row_declarations::Table& values) {
+    for(size_t k=0;k<n_st;++k) {
+      const auto* constant=S[k].row_init ? std::get_if<row_initialization::Constant>(&*S[k].row_init) : nullptr;
+      const auto* operands=constant ? std::get_if<row_initialization::UniformOperands>(&constant->scalar) : nullptr;
+      if(!operands)continue;
+      scalar_rows[k].resize(operands->inputs.size());
+      for(size_t argument=0;argument<operands->inputs.size();++argument) {
+        const auto& read=operands->inputs[argument];
+        if(!read.view.xdna)continue;
+        if(read.producer) {
+          const auto writer=row_declarations::writer_rows(values,*provenance,read);
+          if(!writer || !std::holds_alternative<forward_row_values::Identity>(writer->declaration->value.transform))continue;
+          const auto& parent=*writer->declaration;
+          auto point=row_scalar_read::project(read.view,parent.view);
+          if(!point || !row_scalar_read::byte_offset(*point,parent.value.rows))continue;
+          const auto stride=parent.value.rows.row_stride;
+          if(!parent.value.blocks || parent.value.blocks!=size_t((parent.view.sizes[1]-1)/stride+1) ||
+              parent.value.blocks>size_t(std::numeric_limits<int64_t>::max()/stride))continue;
+          scalar_rows[k][argument]=ScalarRowsPlan{SavedRowsPlan{writer->source,parent.view,int64_t(parent.value.blocks)*stride},std::move(*point)};
+        } else {
+          auto parent=describe_ready_row_source(nullptr,order,S[k].node,read);
+          auto point=parent ? row_scalar_read::project(read.view,parent->view) : std::nullopt;
+          if(point)scalar_rows[k][argument]=ScalarRowsPlan{SavedRowsPlan{std::move(parent->parent),parent->view},std::move(*point)};
+        }
+      }
+    }
+  }
   void require_saved_sources(SavedSources& values, size_t consumer, size_t event) const override {
+    for(const auto& operands:scalar_rows)
+      for(const auto& scalar:operands) {
+        if(!scalar)continue;
+        const auto& parent=scalar->parent;
+        if(const auto* boundary=std::get_if<row_input_projection::Boundary>(&parent.source))
+          require_boundary_rows(values,*boundary,parent.view,consumer,order);
+        else if(row_declarations::writer_node(parent.reference())<event)values.require(parent.reference(),consumer);
+      }
+    for (const auto& previous:layout_previous_plans) {
+      if (!previous) continue;
+      if (const auto* boundary=std::get_if<row_input_projection::Boundary>(&previous->source))
+        require_boundary_rows(values,*boundary,previous->view,consumer,order);
+      else if (row_declarations::writer_node(previous->reference())<event) values.require(previous->reference(),consumer);
+    }
+    for (const auto& source:copy_sources) {
+      if (const auto* published=std::get_if<row_declarations::ChannelProjection>(&source)) {
+        if (row_declarations::writer_node(published->source)<event) values.require(published->source,consumer);
+      } else if (const auto* ready=std::get_if<ReadyRowSource>(&source))
+        require_boundary_rows(values,ready->parent,ready->view,consumer,order);
+    }
     for (const auto& stage : S)
       if (stage.parts && stage.parts->fixed() && stage.parts->producer && *stage.parts->producer < event)
-        values.require({*stage.parts->producer, 0}, consumer);
+        values.require(row_declarations::Output{*stage.parts->producer, 0}, consumer);
+    for (const auto& projections : input_projections)
+      for (const auto& input : projections)
+        if (input) {
+          if (const auto* parent = std::get_if<row_declarations::ChannelProjection>(&input->parent)) {
+            if (row_declarations::writer_node(parent->source) < event) values.require(parent->source, consumer);
+          } else if (const auto* boundary=std::get_if<row_input_projection::Boundary>(&input->parent)) {
+            require_boundary_rows(values,*boundary,input->read.parent,consumer,order);
+          }
+        }
     for (const auto& plan : normal_windows)
       if (plan)
         for (const auto& output : plan->publications)
-          if (output && output->node < event) values.require(*output, consumer);
+          if (output && row_declarations::writer_node(*output) < event) values.require(*output, consumer);
   }
 
   void declare_values(row_declarations::Table& values) const override {
@@ -1624,16 +3286,84 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       if (!row_values[k]) continue;
       const auto value = row_declarations::globalize(*row_values[k], nodes);
-      if (S[k].channel_init) {
+      if (S[k].row_init) {
         TORCH_CHECK(value, "written row value has no global producer");
-        values.declare_written(*provenance, S[k].node, {S[k].channel_init->value.view, *value});
+        values.declare_written(*provenance, S[k].node, {row_initialization::view(*S[k].row_init), *value});
         continue;
       }
-      const auto view = primary_view(S[k].node, S[k].handler->same_view_argument);
-      if (view && value) values.declare({S[k].node, 0}, {*view, *value});
+      const auto event=S[k].node;
+      const auto& producer=*order.at(event);
+      // These publishers install whole rows at their original out= write.
+      // Use the exact weak destination, not the storage of the first operand.
+      if (value && declares_whole_out_rows(k) && producer.out_meta.size()==1 &&
+          producer.out_meta[0].alias_arg>=0 && !producer.weak_writes.empty()) {
+        const auto argument=size_t(producer.out_meta[0].alias_arg);
+        auto view=output_view(event,0,argument);
+        if (view && view->offset==0 && step_graph::contiguous(*view) &&
+            view->sizes==std::vector<int64_t>{g.B,cout_r[k],g.H,g.W} &&
+            std::holds_alternative<forward_row_values::Identity>(value->transform)) {
+          for (const auto& write:provenance->writes.at(event)) {
+            const auto* alias=std::get_if<step_graph::AliasedOutput>(&write.origin);
+            if (!alias || alias->index!=0 || alias->argument.index!=argument || !alias->argument.elements.empty() ||
+                !row_declarations::same_view(*view,write.view)) continue;
+            view->sid=write.view.sid;
+            values.declare_written(*provenance,event,{*view,*value,compact_tconv_sigmoid(k)});
+            break;
+          }
+        }
+      } else {
+        const auto view = output_view(event, 0, S[k].handler->same_view_argument);
+        if (view && value) values.declare({event, 0}, {*view, *value});
+      }
+      // allocate_unary gives both fresh results the same row geometry, but
+      // each result has its own storage, writer role and bounded publication.
+      if (S[k].unary_outputs == unary_parameters::Outputs::ValueAndBuffer) {
+        const auto buffer_view = output_view(S[k].node, 1);
+        if (buffer_view && value) {
+          auto buffer=*value;
+          buffer.output=1;
+          values.declare({S[k].node,1},{*buffer_view,std::move(buffer)});
+        }
+      }
+    }
+  }
+  void declare_copy_sources(const row_declarations::Table& values) {
+    for (size_t k=0;k<n_st;++k) {
+      copy_sources[k]=UnboundProjection{};
+      const auto* copy=S[k].row_init ? std::get_if<row_initialization::Copy>(&*S[k].row_init) : nullptr;
+      if (!copy || S[k].input_projections[0]) continue;
+      const auto& read=copy->write.value.assignments.back().source;
+      if (!read.producer) {
+        auto ready=describe_ready_row_source(g,order,S[k].node,read);
+        const auto& geometry=copy->write.value.assignments.back().source_geometry;
+        if (ready && (row_declarations::same_view(ready->view,read.view) ||
+                      (geometry && row_declarations::same_view(ready->view,*geometry) &&
+                       channel_writes::whole_reshape(read.view,ready->view)))) copy_sources[k]=std::move(*ready);
+        continue;
+      }
+      auto parent=row_declarations::projected_channels(values,*provenance,read);
+      if (!parent || parent->first!=0) continue;
+      auto geometry=parent->parent.view;
+      geometry.sid=read.view.sid; // projected_channels resolved the exact writer
+      if (!row_declarations::same_view(parent->parent.view,read.view) &&
+          !channel_writes::whole_reshape(read.view,geometry)) continue;
+      std::optional<forward_row_values::Value> local;
+      bool invalid=false;
+      for (size_t producer=0;producer<n_st;++producer) {
+        if (S[producer].node!=parent->parent.value.producer) continue;
+        if (local || producer>=k || !row_values[producer]) { invalid=true;break; }
+        local=parent->parent.value;
+        local->producer=producer;
+      }
+      if (invalid) continue;
+      if (local) copy_sources[k]=std::move(*local);
+      else copy_sources[k]=std::move(*parent);
     }
   }
   void plan_row_handoffs(const row_declarations::Table& values) override {
+    declare_scalar_reads(values);
+    declare_previous_rows(values);
+    declare_copy_sources(values);
     for (size_t k = 0; k < n_st; ++k) {
       if (!S[k].parts || !S[k].parts->fixed() || k1[k] || s2[k] || tc[k] || g.H % 2 || g.W % 2) continue;
       const auto& inputs = S[k].parts->inputs;
@@ -1653,12 +3383,119 @@ struct Exec : ExecBase {
         merge_plans[k][i] = MergePlan{*source, g.output_plan(g.m_total, source->output_width)};
       }
     }
+    resolve_input_projections(values);
     declare_global_windows(values);
+    declare_state_rows_inputs();
+    declare_forward_schedule();
+  }
+  template<class Fn> void for_row_boundaries(Fn&& fn) {
+    for (auto& operands:scalar_rows) for (auto& scalar:operands)
+      if (scalar) if (auto* b=std::get_if<row_input_projection::Boundary>(&scalar->parent.source)) fn(*b);
+    for (auto& previous:layout_previous_plans)
+      if (previous) if (auto* b=std::get_if<row_input_projection::Boundary>(&previous->source)) fn(*b);
+    for (auto& source:copy_sources) if (auto* ready=std::get_if<ReadyRowSource>(&source)) fn(ready->parent);
+    for (auto& projections:input_projections) for (auto& input:projections)
+      if (input) if (auto* b=std::get_if<row_input_projection::Boundary>(&input->parent)) fn(*b);
+  }
+  void rebind_row_versions() override { for_row_boundaries([&](auto& b){ read_boundary_version(b); }); }
+  RowRecipe snapshot_row_recipe() override {
+    for_row_boundaries([](auto& b){ b.version=unbound_row_stamp(); });
+    auto recipe=row_recipe(*this,&Exec::scalar_rows,&Exec::layout_previous_plans,&Exec::copy_sources,
+        &Exec::merge_plans,&Exec::input_projections,&Exec::normal_windows,&Exec::field_rows_sources,
+        &Exec::raw_rows_sources,&Exec::bias_layouts);
+    std::vector<std::optional<NormalRecipe>> copies;
+    for (const auto& copy:input_copy) copies.push_back(copy.recipe);
+    return [recipe=std::move(recipe),copies=std::move(copies)](ExecBase& base){
+      recipe(base);
+      auto& exec=static_cast<Exec&>(base);
+      for(size_t k=0;k<copies.size();++k) exec.input_copy[k].recipe=copies[k];
+    };
   }
 
   bool prepare_data() {
+    for (size_t k = 0; k < n_st; ++k) {
+      // Untracked BatchNorm keeps cleared (undefined) running arguments.
+      const auto* running = tensor_arg(node(k), 3);
+      if (!coefficient_saves[k].empty() && running && running->defined()) {
+        const auto* mean = tensor_arg(node(k), 3);
+        const auto* variance = tensor_arg(node(k), 4);
+        const int64_t count = g.B * g.H * g.W;
+        const auto valid = [&](const at::Tensor* t) {
+          if (!t || !is_xdna(*t) || t->scalar_type() != at::kBFloat16 || t->dim() != 1 ||
+              t->numel() != cin_r[k] || !t->is_contiguous() || t->storage_offset() != 0 ||
+              t->is_neg() || t->is_conj() || t->storage().nbytes() != size_t(t->numel()) * 2 ||
+              marker_of(t->storage().unsafeGetStorageImpl()) || virtual_value_of(*t)) return false;
+          auto* allocation = allocation_from_tensor(*t);
+          if (!allocation || !allocation->bo || allocation->pending_value.load()) return false;
+          std::lock_guard<std::mutex> guard(allocation->pending_mutex);
+          return !allocation->pending_host_write;
+        };
+        if (count <= 1 || count > (int64_t(1) << 20) || !valid(mean) || !valid(variance) ||
+            mean->storage().unsafeGetStorageImpl() == variance->storage().unsafeGetStorageImpl())
+          return skip_stage(k, "unsafe tracked BatchNorm running operands");
+        for (size_t i = 0; i < 2; ++i) {
+          const auto read = provenance->read(size_t(S[k].node), i + 3);
+          if (!read || (read->producer && !order.at(*read->producer)->done))
+            return skip_stage(k, "tracked BatchNorm running writer is not complete");
+          running_read_stamps[k][i] = allocation_stamp(*allocation_from_tensor(i ? *variance : *mean));
+        }
+      }
+      const auto* copy=S[k].row_init ? std::get_if<row_initialization::Copy>(&*S[k].row_init) : nullptr;
+      if (copy) {
+        if (copy->write.whole_target()) {
+          torch::jit::Stack arguments;
+          if (node(k).done || !node_arguments(node(k),arguments) ||
+              !whole_copy_target_matches(copy->write,adam_engine::tensor_argument_at(copy->write.copy.target,arguments,0)))
+            return skip_stage(k,"a copy destination without exact whole storage");
+        }
+        if (copy->write.reads_previous_rows() && !layout_previous_plans[k])
+          return skip_stage(k,"a copy predecessor without declared immutable rows");
+        const auto& projection=input_projections[k][0];
+        const bool declared=!std::holds_alternative<UnboundProjection>(copy_sources[k]) ||
+            (projection && !std::holds_alternative<UnboundProjection>(projection->parent));
+        if (!declared && std::holds_alternative<row_initialization::SnapshotRequired>(copy->source))
+          return skip_stage(k,"a changing copy source without declared immutable rows");
+        if (const auto* attached=std::get_if<LayoutAttachment>(&*layout_inputs[k]); declared && attached) {
+          const auto* local=std::get_if<forward_row_values::Value>(&copy_sources[k]);
+          if (!local || local->producer!=attached->producer || local->output!=0)
+            return skip_stage(k,"a changing copy source with a different attached output role");
+        }
+      }
+      for (size_t i=0;i<source_count(k);++i) {
+        const size_t argument=S[k].scalar_tensor ? 1-i : i;
+        const auto& declaration=S[k].input_projections[argument];
+        if (declaration && std::holds_alternative<row_input_projection::ExternalRead>(*declaration) && !input_projections[k][i])
+          return skip_stage(k,"an external slice without compatible ready full-parent rows");
+      }
+      bool projected = false;
+      for (const auto& input : input_projections[k]) {
+        if (!input) continue;
+        projected = true;
+        if (std::holds_alternative<UnboundProjection>(input->parent))
+          return skip_stage(k, "a projected input without declared parent rows");
+      }
+      if (S[k].row_init || (!projected && std::string(S[k].handler->kind) != "add") ||
+          node(k).out_meta.empty() || node(k).out_meta[0].alias_arg < 0) continue;
+      torch::jit::Stack arguments;
+      if (node(k).done || !node_arguments(node(k), arguments))
+        return skip_stage(k, "an elementwise destination that is no longer live");
+      // Recorded out= slots are weak writes, not retained stack tensors.
+      const auto& target = adam_engine::tensor_argument_at({size_t(node(k).out_meta[0].alias_arg), {}}, arguments, 0);
+      auto* storage = target.storage().unsafeGetStorageImpl();
+      auto* allocation = is_xdna(target) ? xdna_allocation_of(storage) : nullptr;
+      // A destination still pending (an in-place gradient sum into an
+      // earlier node's lazy output) has no allocation yet: its writer runs
+      // before this node's original event allocates the full storage, and
+      // the event-time publisher rechecks it then.
+      const bool pending = is_xdna(target) && marker_of(storage) != nullptr;
+      if ((!allocation && !pending) || target.is_neg() || target.is_conj())
+        return skip_stage(k, "an unsupported elementwise destination");
+      const auto view = prepared_output_view(target);
+      if (!prepared_results::whole_alias(view, view, storage->nbytes(), allocation ? allocation->bytes : storage->nbytes()))
+        return skip_stage(k, "a partial elementwise output destination");
+    }
     prepare_transforms();
-    return buffers() && sources();
+    return buffers() && sources() && prepare_bias_inputs();
   }
 
   bool run() override {
@@ -1672,6 +3509,7 @@ struct Exec : ExecBase {
   DeferredNode& node(size_t k) const { return *order[S[k].node]; }
   // A skip that names its stage: a whole submission falls back for one.
   bool skip_stage(size_t k, const char* why) const {
+    copy_receipt(&node(k),"decline",why);
     if (lazy_debug())
       std::fprintf(stderr, "lazy stage %zu (%s #%lu): %s\n", k, node(k).op.schema().name().c_str(),
                    (unsigned long)node(k).seq, why);
@@ -1690,15 +3528,85 @@ struct Exec : ExecBase {
     return transforms[k] ? transforms[k]->input : shape(*tensor_arg(node(k), 0));
   }
   conv_input_geometry::Shape weight_shape(size_t k) {
+    if (S[k].pixel_matrix) return S[k].pixel_matrix->effective_weight();
     return transforms[k] ? transforms[k]->weight : shape(*tensor_arg(node(k), 1));
   }
   bool shifted_input(size_t k) const {
     return transforms[k] && std::holds_alternative<conv_input_geometry::StemShift>(transforms[k]->transform);
   }
-  const at::Tensor* conv_x(size_t k) { return ic[k] ? &ic[k]->first : tensor_arg(node(k), 0); }
-  const at::Tensor* conv_w(size_t k) { return ic[k] ? &ic[k]->second : tensor_arg(node(k), 1); }
+  const at::Tensor* conv_x(size_t k) { return ic[k] ? &*ic[k] : tensor_arg(node(k), 0); }
+  const at::Tensor* conv_w(size_t k) { return tensor_arg(node(k), 1); }
+  at::Tensor cpu_conv_weight(size_t k) {
+    const auto& weight=*conv_w(k);
+    ensure_host_current(weight);
+    auto w=cpu_alias(weight).contiguous();
+    if (S[k].pixel_matrix) return pixel_linear_weight_cpu(w,*S[k].pixel_matrix);
+    if(!transforms[k]) return w;
+    const auto& plan=*transforms[k];
+    if(shifted_input(k)) {
+      auto projected=at::zeros(std::vector<int64_t>(plan.weight.begin(),plan.weight.end()),w.options());
+      stem_shift_taps(weight.size(2),plan.stride[0],plan.padding[0],weight.size(1),
+          [&](int64_t ch0,int64_t ty,int64_t tx,int64_t ky,int64_t kx) {
+            projected.narrow(1,ch0,weight.size(1)).select(3,tx).select(2,ty).copy_(w.select(3,kx).select(2,ky));
+          });
+      return projected;
+    }
+    return w.reshape(std::vector<int64_t>(plan.weight.begin(),plan.weight.end()));
+  }
   size_t source_count(size_t k) const {
     return s2[k] || tc[k] ? 0 : S[k].handler->inputs;
+  }
+  void declare_input_projections() {
+    // TODO(B3): route demanded views through compatible producer exports once
+    // read-output ownership is explicit. Until then each read costs a private
+    // NPU layout pass, not an unaligned DMA alias or a host pack.
+    for (size_t k = 0; k < n_st; ++k)
+      for (size_t i = 0; i < source_count(k); ++i) {
+        const size_t argument = S[k].scalar_tensor ? 1 - i : i;
+        const auto& read = S[k].input_projections[argument];
+        if (!read) continue;
+        const auto* known=std::get_if<row_input_projection::Read>(&*read);
+        if (!known) continue;  // A boundary parent is parsed in the row-handoff pass.
+        input_projections[k][i] = InputProjection{describe_projection(*known,g),UnboundProjection{}};
+      }
+  }
+  void resolve_input_projections(const row_declarations::Table& values) {
+    for (size_t k=0;k<n_st;++k)
+      for (size_t i=0;i<source_count(k);++i) {
+        const size_t argument=S[k].scalar_tensor ? 1-i : i;
+        const auto& declaration=S[k].input_projections[argument];
+        if (!declaration) continue;
+        const auto* external=std::get_if<row_input_projection::ExternalRead>(&*declaration);
+        if (!external) continue;
+        auto ready=describe_boundary_projection(g,*provenance,order,S[k].node,external->value);
+        if (ready) input_projections[k][i]=InputProjection{std::move(ready->format),std::move(ready->parent)};
+      }
+    for (size_t k = 0; k < n_st; ++k)
+      for (auto& input : input_projections[k]) {
+        if (!input || std::holds_alternative<row_input_projection::Boundary>(input->parent)) continue;
+        auto plan = row_input_projection::project_input_rows(values, *provenance, input->read.value,
+            g.conv_groups(128), program_stream::catalogue());
+        // The output role owns storage identity. Shape-only declarations do
+        // not carry the graph-local storage ID retained on the original read.
+        if (!plan || !row_declarations::same_view(plan->source.parent.view, input->read.parent) ||
+            plan->source.first != input->read.first || plan->source.channels != input->read.channels) continue;
+        std::optional<forward_row_values::Value> local;
+        bool ambiguous = false;
+        for (size_t parent = 0; parent < n_st; ++parent) {
+          if (S[parent].node != plan->source.parent.value.producer) continue;
+          if (local || parent >= k || !row_values[parent]) { ambiguous = true; break; }
+          local = row_values[parent];
+          local->output=plan->source.parent.value.output;
+        }
+        if (ambiguous) continue;
+        if (local) {
+          if (local->producer >= k || local->blocks != plan->source.parent.value.blocks ||
+              !std::holds_alternative<forward_row_values::Identity>(local->transform)) continue;
+          input->parent = std::move(*local);
+        } else {
+          input->parent = std::move(plan->source);
+        }
+      }
   }
   bool plan_inputs() {
     using namespace forward_row_values;
@@ -1708,7 +3616,9 @@ struct Exec : ExecBase {
         // (ones) is no argument, so its declaration stays the unread constant.
         const size_t i = S[k].scalar_tensor ? 1 - i0 : i0;
         const int parent = i ? S[k].src2 : S[k].src;
-        if (parent >= 0) {
+        if (S[k].input_projections[i]) {
+          source_plans[k][i0] = Argument{S[k].node, i};
+        } else if (parent >= 0) {
           if (size_t(parent) >= k || !row_values[size_t(parent)]) return skip("an undeclared forward row value");
           source_plans[k][i0] = *row_values[size_t(parent)];
         } else if (i == 0 && transforms[k]) {
@@ -1721,16 +3631,82 @@ struct Exec : ExecBase {
     return true;
   }
   Src row_source(const forward_row_values::Value& value) {
-    TORCH_CHECK(out[value.producer], "forward producer rows are not allocated");
+    TORCH_CHECK(value.output<=1,"forward row value has an invalid output role");
+    if (value.output==1)
+      TORCH_CHECK(S.at(value.producer).unary_outputs==unary_parameters::Outputs::ValueAndBuffer,
+                  "forward secondary rows have no declared buffer");
+    const auto& output=unary_output({value.producer,value.output});
+    TORCH_CHECK(output, "forward producer rows are not allocated");
     Src s;
     for (size_t b = 0; b < value.blocks; ++b)
-      s.at.push_back({out[value.producer]->bo, uint64_t(b) * uint64_t(value.rows.block_stride) * 2});
+      s.at.push_back({output->bo, uint64_t(b) * uint64_t(value.rows.block_stride) * 2});
     s.rs = value.rows.row_stride;
     s.coef = forward_row_values::coefficient_stage(value).has_value();
+    s.zero_channels = S.at(value.producer).row_init.has_value() &&
+        std::holds_alternative<forward_row_values::Identity>(value.transform);
     if (const auto* act = std::get_if<forward_row_values::Activation>(&value.transform)) s.seg = act_segment(act->slope);
     return s;
   }
+  std::optional<Src> projected_source(size_t k, size_t operand) {
+    auto& projection = input_projections[k][operand].value();
+    const auto* tensor = tensor_arg(node(k), projection.read.value.argument.index);
+    if (!tensor || tensor->is_neg() || tensor->is_conj() || !tensor_view_matches(*tensor, projection.read.value.view))
+      return std::nullopt;
+    Src parent;
+    if (const auto* local = std::get_if<forward_row_values::Value>(&projection.parent)) {
+      parent = row_source(*local);
+    } else {
+      const auto* declared=std::get_if<row_declarations::ChannelProjection>(&projection.parent);
+      const auto* boundary=std::get_if<row_input_projection::Boundary>(&projection.parent);
+      if (!declared && !boundary) return std::nullopt;
+      const row_declarations::Reference reference=declared ? declared->source : row_declarations::Reference{boundary->source};
+      const auto* saved = saved_sources ? saved_sources->find(reference) : nullptr;
+      const auto* rows = saved ? std::get_if<PublishedRowSource>(saved) : nullptr;
+      if (!rows || !row_declarations::same_view(rows->view, projection.read.parent)) return std::nullopt;
+      // Full logical view/version was checked above. Enumerate the declared
+      // padded planes, including a partial last block, before selecting one.
+      const int64_t physical_channels = declared ? int64_t(declared->parent.value.blocks) * declared->parent.value.rows.row_stride
+                                                 : boundary->physical_channels;
+      auto bound = published_row_targets(*tensor, g, physical_channels, *rows, keep);
+      if (!bound) return std::nullopt;
+      parent.at = std::move(bound->at);
+      parent.rs = bound->rs;
+    }
+    if (parent.coef || !bind_projection_input(projection,
+          OutsideSource{std::move(parent.at),parent.rs,std::move(parent.seg),parent.zero_channels})) return std::nullopt;
+    Src compact;
+    for (size_t block=0;block<projection.tiles.size();++block)
+      compact.at.push_back(g.block(projection.rows,projection.width(),int64_t(block)));
+    compact.rs = 128;
+    compact.zero_channels = true;
+    return compact;
+  }
+  void declare_state_rows_inputs() {
+    for (size_t k=0;k<n_st;++k) {
+      field_rows_sources[k]={};
+      raw_rows_sources[k]={};
+      if (!normal_recipes[k] || tc[k] || s2[k]) continue;
+      for (size_t i=0;i<source_count(k);++i) {
+        if (input_projections[k][i]) continue;
+        const auto& source=source_plans[k][i];
+        const auto* argument=source ? std::get_if<forward_row_values::Argument>(&*source) : nullptr;
+        if (!argument) continue;
+        const auto* tensor=tensor_arg(*order[argument->node],argument->operand);
+        if (!tensor || tensor->dim()!=4 || tensor->size(0)!=g.B || tensor->size(1)!=cin_r[k] ||
+            tensor->size(2)!=g.H || tensor->size(3)!=g.W) continue;
+        const auto* read=provenance->read(argument->node,argument->operand);
+        TORCH_CHECK(read,"state row input has no declared logical read");
+        if (auto declared=describe_state_rows_read(g,*provenance,order,*read,*tensor,StateRowsMode::ConsumerPrologue))
+          field_rows_sources[k][i]=StateRowsSource{{int(argument->node),int(argument->operand)},std::move(*declared),std::nullopt};
+        else if(auto raw=describe_raw_rows_read(g,*provenance,order,*read))
+          raw_rows_sources[k][i]=RawRowsSource{std::move(*raw),std::nullopt};
+      }
+    }
+    // TODO(B4/D3): projected/opaque expressions and other consumer grids
+    // need the same declared format prefix, not a CPU bridge.
+  }
   std::optional<Src> source(size_t k, int i) {
+    if (input_projections[k][size_t(i)]) return projected_source(k, size_t(i));
     const auto& declaration = source_plans[k][size_t(i)];
     TORCH_CHECK(declaration, "forward input has no logical source declaration");
     if (const auto* value = std::get_if<forward_row_values::Value>(&*declaration)) return row_source(*value);
@@ -1741,10 +3717,55 @@ struct Exec : ExecBase {
     } else {
       const size_t stage = std::get<forward_row_values::PreparedInput>(*declaration).stage;
       TORCH_CHECK(ic[stage], "forward transformed input is not prepared");
-      input = &ic[stage]->first;
+      input = &*ic[stage];
     }
     TORCH_CHECK(input, "forward boundary source has no tensor");
     const auto& t = *input;
+    if (S[k].handler->prepare_inputs==&Exec::prepare_sum_inputs && cin_r[k]<=64 && cin[k]==128) {
+      // A scheduled read must use its declared publication, not a newer
+      // compatible-looking row owner. No host formatter for this route.
+      std::optional<PublishedRowSource> live;
+      const PublishedRowSource* stamped=nullptr;
+      const auto reference=normal_windows[k]?normal_windows[k]->publications[size_t(i)]:std::nullopt;
+      if (reference) {
+        const auto* saved=saved_sources?saved_sources->find(*reference):nullptr;
+        stamped=saved?std::get_if<PublishedRowSource>(saved):nullptr;
+      } else {
+        live=capture_row_storage(t.storage().unsafeGetStorageImpl());
+        if (live) stamped=&*live;
+        else if(is_xdna(t) && !virtual_value_of(t))return compact_copy_raster(t,prepared_output_view(t));
+      }
+      if (!stamped || stamped->rows.row_stride!=128 || !stamped->rows.zero_channels ||
+          !stamped->rows.zero_padding) return std::nullopt;
+      const auto published=published_row_input(t,g,128,*stamped,keep);
+      if (!published) return std::nullopt;
+      s.at=std::move(published->at);
+      s.rs=published->rs;
+      s.zero_channels=published->zero_channels;
+      return s;
+    }
+    if(auto& raw=raw_rows_sources[k][size_t(i)]) {
+      raw->prepare(t,g,t.size(1),order,read_event);
+      // Bind one BO view per plane in the consumer's Core C format (128 lanes, or one narrow 64).
+      // Bound: one view per 128-channel block; binding views for one replayed stream.
+      for(int64_t block=0;block<Grid::blocks(t.size(1));++block)
+        s.at.push_back(g.block(raw->prepared->rows,t.size(1),block));
+      s.rs=Grid::bw(t.size(1));s.zero_channels=true;
+      return s;
+    }
+    if (auto& field=field_rows_sources[k][size_t(i)]) {
+      if (auto operand=borrow_state_rows_read(field->declaration,t)) {
+        auto& prepared=field->prepared;
+        prepared.emplace(std::move(*operand),g,t.size(1));
+        // Bind each physical Core-C-width (128 channels, or one narrow 64) plane; this only builds views.
+        // Bound: one view per 128-channel block; binding views for one replayed stream.
+        for (int64_t block=0;block<Grid::blocks(t.size(1));++block) s.at.push_back(g.block(prepared->rows,t.size(1),block));
+        s.rs=Grid::bw(t.size(1));
+        s.seg=prepared->source.transform;
+        s.zero_channels=true;
+        return s;
+      }
+    }
     if (saved_sources && normal_windows[k]) {
       const auto& output = normal_windows[k]->publications[size_t(i)];
       const auto* publication = output ? saved_sources->find(*output) : nullptr;
@@ -1752,8 +3773,36 @@ struct Exec : ExecBase {
         if (auto published = published_row_input(t, g, cin[k], *rows, keep)) {
           s.at = std::move(published->at);
           s.rs = published->rs;
+          s.zero_channels = published->zero_channels;
           return s;
         }
+    }
+    // A completed, exact row publication also exists after an ordered slice
+    // write that is outside this sum's selected submission. Bind that
+    // allocation/version, not a host projection of the compact alias.
+    if (S[k].handler->prepare_inputs==&Exec::prepare_sum_inputs && t.size(1)<128) {
+      if (const auto stamped=capture_row_storage(t.storage().unsafeGetStorageImpl());
+          stamped && stamped->rows.row_stride==128 && stamped->rows.zero_channels) {
+        if (auto published=published_row_input(t,g,cin[k],*stamped,keep)) {
+          s.at=std::move(published->at);
+          s.rs=published->rs;
+          s.zero_channels=published->zero_channels;
+          return s;
+        }
+      }
+    }
+    if (normal_recipes[k] && is_xdna(t) && t.dim()==4 && t.scalar_type()==at::kBFloat16 &&
+        t.is_contiguous() && !t.storage_offset() && !virtual_value_of(t)) {
+      // This is a standalone ingress only for compact storage, never a
+      // substitute for an attached fragment or a stamped row publication.
+      if (normal_windows[k] && normal_windows[k]->publications[size_t(i)]) return std::nullopt;
+      return compact_copy_raster(t,prepared_output_view(t));
+    }
+    // A plain wide boundary already has a consumer-owned blocked formatter.
+    // Use it before outside_source packs a wide row that would be discarded.
+    if (const auto prepare = S[k].handler->prepare_boundary) {
+      (this->*prepare)(k, t, s);
+      if (!s.at.empty()) return s;
     }
     auto o = outside_source(t, g, cin[k], host, keep);
     if (!o) return std::nullopt;
@@ -1771,14 +3820,17 @@ struct Exec : ExecBase {
     }
   }
   bool cat_parts(size_t k) {
-    auto v = consumable_value_of(*tensor_arg(node(k), 0));
+    auto v = virtual_value_of(*tensor_arg(node(k), 0));
     if (!v || v->rows || v->composite != XdnaVirtualValue::Composite::None) return true;  // not a cat / upsample
     bool cat = v->segments.size() > 1;
     for (const auto& sg : v->segments) cat = cat || sg.up != 1;
     if (!cat) return true;
-    // TODO(step 5): a 1x1 or stride-2 conv of a cat / upsample (not in the
-    // benchmark set's census).
-    if (k1[k] || s2[k] || tc[k]) return false;
+    // Topology does not require source bytes. Resolve source readers only
+    // after this path actually needs the composite, not for a field prefix.
+    v = consumable_value_of(*tensor_arg(node(k), 0));
+    if (!v) return true;
+    // TODO(step 5): stride-2/transposed composites need phase-aware sources.
+    if (s2[k] || tc[k]) return false;
     // Source j of a parts read sits at stream region j (256 MiB): an eager
     // cat with a larger part (B4 584x564 128-channel parts) is read as one
     // materialized tensor instead, as the planner does for a recorded one.
@@ -1799,7 +3851,7 @@ struct Exec : ExecBase {
     const auto* declared = declared_parts[k] ? &*declared_parts[k] : nullptr;
     TORCH_CHECK(!declared || declared->size() == v->segments.size(), "forward composite part count changed");
     const auto* publication = saved_sources && S[k].parts && S[k].parts->producer
-        ? saved_sources->find({*S[k].parts->producer, 0}) : nullptr;
+        ? saved_sources->find(row_declarations::Output{*S[k].parts->producer, 0}) : nullptr;
     const auto* saved = publication ? std::get_if<CompositeSource>(publication) : nullptr;
     if (saved && (saved->value.lock() != v || saved->parts.size() != v->segments.size())) saved = nullptr;
     size_t part = 0;
@@ -1815,7 +3867,7 @@ struct Exec : ExecBase {
       const auto* published = captured && captured->channels == pt.c && captured->up == sg.up ? &captured->rows : nullptr;
       auto o = outside_source(sg.source, sg.up == 2 ? ghalf : g, Grid::pad(pt.c), host, keep, 0, published);
       if (!o || o->seg) return false;
-      if (!sg.scale.empty() || sg.act != XdnaAct::None) pt.src.seg = sg;
+      if (sg.affine || sg.act != XdnaAct::None) pt.src.seg = sg;
       pt.src.rs = o->rs;
       if (sg.up == 1) {
         pt.src.zero_channels = o->zero_channels && !pt.src.seg;
@@ -1833,6 +3885,7 @@ struct Exec : ExecBase {
           // publication and bounded lifetimes, not a guessed producer layout.
           pt.merged = g.out(g.m_total, pt.cm);
         }
+        // The merge publishes one view per existing 128-channel window plane, not one dispatch per view.
         for (size_t b = 0; b < o->at.size(); ++b) pt.src.at.push_back(g.block(pt.merged, pt.cm, int64_t(b)));
       }
       part_chunks[k] += Grid::pad(pt.c) / 64;
@@ -1846,9 +3899,13 @@ struct Exec : ExecBase {
     const auto* declared = split_rows(k);
     if (!declared || declared->producer != k) return;
     const auto& plan = std::get<SplitRows>(auxiliary[k]);
-    const auto descriptor = window_stream::describe(plan.split.recipe, split_src[k]->rs);
+    auto descriptor = window_stream::describe(plan.split.recipe, split_src[k]->rs);
+    // One template replayed per input block (two or more); a single block
+    // stays a single direct stream. No per-block fan-out: every
+    // block-varying port is banked (bind, split arm).
+    if (plan.blocks >= 2) descriptor.block_replay = plan.blocks;
     split_st[k] = stream.size();
-    for (int64_t block = 0; block < plan.blocks; ++block) add_stream(stream, descriptor);
+    add_stream(stream, descriptor);
   }
   // The prologue object of chunk `chunk` of a c-channel source.
   void object(uint8_t* o, const Src& s, int64_t chunk, int64_t c) {
@@ -1865,27 +3922,27 @@ struct Exec : ExecBase {
     layouts[0] = {input.rs, input.at.size()};
     const auto descriptor = window_stream::describe(plan.recipe, layouts);
     tcr[k].s0 = stream.size();
-    for (int64_t output = 0; output < plan.blocks; ++output) {
-      for (int phase = 0; phase < 4; ++phase) add_stream(stream, descriptor);
-      stream.push_back(geometry_streams[k].at(0));
-    }
-  }
-
-  void declare_conv_geometry_streams(size_t k) {
-    if (tc[k]) {
-      program_stream::WindowSelectors fields{};
-      fields[program_stream::selector_index("prologue")] = 16;
-      std::vector<window_stream::TapSource> sources;
-      if (bias[k]) sources.push_back(window_stream::FixedRows{1, 64, 0});
-      sources.push_back(window_stream::InputRows{0, cin[k] / 64, 4});
-      window_stream::TapRows recipe{{gup.conv_groups(cout[k]), gup.wp, Grid::narrow(cout[k]),
-                                    program_stream::window_features(fields)}, std::move(sources), 16, bias[k] ? 4 : 0};
-      auto selected = program_stream::catalogue().select_features("conv3x3w", recipe.matrix.features);
-      tap_recipes[k] = TapRecipe{std::move(recipe), std::move(selected.needs), Grid::blocks(cout[k])};
-      add_stream(geometry_streams[k], g.merge(Grid::bw(cout[k]) / 64));
+    // Four phase passes and the merge per op, each replayed per 128-channel
+    // block (phases are a constant four); a single block stays five direct
+    // streams. The merge reuses the declared template. No per-block fan-out.
+    if (plan.blocks >= 2) {
+      for (int phase = 0; phase < 4; ++phase) {
+        auto replay = descriptor;
+        replay.block_replay = plan.blocks;
+        add_stream(stream, replay);
+      }
+      auto merge = tconv_merges.at(k).value();
+      merge.block_replay = plan.blocks;
+      add_stream(stream, merge);
       return;
     }
-    if (!s2[k]) return;
+    // Four phase passes and the merge (constant: the four stride-2 parity
+    // phases); a single block stays five direct streams.
+    for (int phase = 0; phase < 4; ++phase) add_stream(stream, descriptor);
+    stream.push_back(geometry_streams[k].at(0));
+  }
+
+  WindowStream describe_s2_geometry(size_t k) const {
     const bool nr = Grid::narrow(cout[k]);
     // The 4 phases of the input as one direct-rows input of 4 cin channels,
     // phase p's chunks in tap class p + 1 (conv3x3w.TAPS; a 4x4 TAPS4).
@@ -1907,18 +3964,44 @@ struct Exec : ExecBase {
     s.narrow = nr;
     s.stats = stats[k];
     s.kernel = k4[k] ? 4 : 0;
-    add_stream(geometry_streams[k], s);
+    return s;
+  }
+  void declare_conv_geometry_streams(size_t k) {
+    if (tc[k]) {
+      program_stream::WindowSelectors fields{};
+      fields[program_stream::selector_index("prologue")] = 16;
+      std::vector<window_stream::TapSource> sources;
+      if (bias[k]) sources.push_back(window_stream::FixedRows{1, 64, 0});
+      sources.push_back(window_stream::InputRows{0, cin[k] / 64, 4});
+      window_stream::TapRows recipe{{gup.conv_groups(cout[k]), gup.wp, Grid::narrow(cout[k]),
+                                    program_stream::window_features(fields)}, std::move(sources), 16, bias[k] ? 4 : 0};
+      auto selected = program_stream::catalogue().select_features("conv3x3w", recipe.matrix.features);
+      tap_recipes[k] = TapRecipe{std::move(recipe), std::move(selected.needs), Grid::blocks(cout[k])};
+      tconv_merges[k] = g.merge(Grid::bw(cout[k]) / 64);
+      add_stream(geometry_streams[k], *tconv_merges[k]);
+      return;
+    }
+    if (!s2[k]) return;
+    add_stream(geometry_streams[k], describe_s2_geometry(k));
   }
   void streams_s2(size_t k) {
     emit_split(k);
-    for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
+    // One template replayed per 128-channel block (two or more blocks);
+    // a single block stays a single direct stream. No per-block fan-out:
+    // every block-varying port is banked (bind_conv_inputs).
+    if (Grid::blocks(cout[k]) >= 2) {
+      auto replay = describe_s2_geometry(k);
+      replay.block_replay = Grid::blocks(cout[k]);
       sk[k].push_back(stream.size());
-      stream.push_back(geometry_streams[k].at(0));
+      add_stream(stream, replay);
+      return;
     }
+    // A single block's stream (constant: one).
+    sk[k].push_back(stream.size());
+    stream.push_back(geometry_streams[k].at(0));
   }
 
-  void declare_max_geometry_streams(size_t k) {
-    if (!mx[k]) return;
+  WindowStream describe_max_geometry(size_t k) const {
     // Max mode: [its split,] per 64-channel chunk a window reduce over the
     // taps (stride 2: the phase classes of the split's rows, sources at
     // phase p's chunk; stride 1: class 0 of the input's rows), into rows
@@ -1941,12 +4024,26 @@ struct Exec : ExecBase {
       s.in_cin = Grid::bw(cin[k]);
       s.prologue = 1;
     }
-    add_stream(geometry_streams[k], s);
+    return s;
+  }
+  void declare_max_geometry_streams(size_t k) {
+    if (!mx[k]) return;
+    add_stream(geometry_streams[k], describe_max_geometry(k));
   }
   void streams_max(size_t k) {
     emit_split(k);
+    // Max mode: one template replayed per 64-channel chunk (two or more);
+    // a single chunk stays a single direct stream. No per-chunk fan-out:
+    // every chunk-varying port is banked (bind, max arm).
     mx_st[k] = stream.size();
-    for (int64_t ch = 0; ch < cin[k] / 64; ++ch) stream.push_back(geometry_streams[k].at(0));
+    if (cin[k] / 64 >= 2) {
+      auto replay = describe_max_geometry(k);
+      replay.block_replay = cin[k] / 64;
+      add_stream(stream, replay);
+      return;
+    }
+    // A single chunk's stream (constant: one).
+    stream.push_back(geometry_streams[k].at(0));
   }
 
   // After the merges (they write the upsampled parts' full-grid rows), before
@@ -1985,48 +4082,89 @@ struct Exec : ExecBase {
         sum.output_stride = Grid::bw(cin[k]);
       }
       const auto descriptor = window_stream::describe(recipe, layouts);
+      // One stream per part, replayed over its chunks (two or more); a
+      // single chunk stays a single direct stream. No per-chunk fan-out:
+      // every chunk-varying port is banked (bind_input_copy).
       const int64_t n = copy.planes ? (pt.c + 63) / 64 : int64_t(pt.src.at.size());
-      for (int64_t b = 0; b < n; ++b) {
-        copy.streams.push_back(stream.size());
-        copy.blocks.push_back({&pt, b});
-        add_stream(stream, descriptor);
-      }
+      auto replay = descriptor;
+      if (n >= 2) replay.block_replay = n;
+      const size_t at = stream.size();
+      copy.streams.push_back(at);
+      add_stream(stream, replay);
+      for (int64_t b = 0; b < n; ++b) copy.blocks.push_back({&pt, b, at});
     }
   }
   void host_input_copy(size_t k) {
     auto& copy = input_copy[k];
-    for (const auto& [pt, b] : copy.blocks) {
+    size_t slot = 0;
+    // Per chunk: the part's chunk packet (banked per chunk at bind).
+    for (const auto& entry : copy.blocks) {
+      const auto& [pt, b, stream] = entry;
+      (void)stream;
       const int64_t planes = copy.planes ? 1 : 2;
-      auto bb = acquire_packed(static_cast<size_t>(2 * planes) * kObj);
-      auto* o = static_cast<uint8_t*>(bb->ptr);
+      auto key = prologue_key(g);
+      key.add(k, slot++, b, planes, pt->c, pt->src.coef, pt->src.raw);
+      PacketBuild packet("fwd_input_copy", nullptr, key, size_t(2 * planes) * kObj);
+      if (!pt->src.coef && !pt->src.raw) append_prologue(key, pt->src.seg ? &*pt->src.seg : nullptr, pt->c);
+      packet.update.field(0, pt->src.coef ? std::nullopt : std::optional<PacketSignature>{{std::move(key), {}}}, [&] {
+      auto* o = packet.bytes;
       for (int64_t ch = 0; ch < planes; ++ch) {
         const int64_t chunk = copy.planes ? b : b * 2 + ch;
         object(o + static_cast<size_t>(ch * 2) * kObj, pt->src, chunk, pt->c);
         object(o + static_cast<size_t>(ch * 2 + 1) * kObj, Src{}, chunk, pt->c);
       }
-      copy.b.push_back(bb);
-      sync(bb);
+      });
+      packet.finish();
+      copy.b.push_back(packet.bb);
     }
   }
   void bind_input_copy(size_t k) {
     auto& copy = input_copy[k];
-    for (size_t i = 0; i < copy.streams.size(); ++i) {
-      const auto& [pt, b] = copy.blocks[i];
-      auto& t = targets[copy.streams[i]];
-      t[1] = {{copy.b[i]->bo, 0}};
-      if (copy.planes) {
-        // Chunk b of the part (64 channels of its rows, block by block) into
-        // chunk ch0 + b of the output: block q / 2, channels 64 (q % 2).
-        const int64_t per = pt->src.rs / 64, q = pt->ch0 + b;
-        Target in = pt->src.at[size_t(b / per)], out = g.block(copy.out, cin[k], q / 2, true);
-        in.off += static_cast<uint64_t>(b % per) * 128;
-        out.off += static_cast<uint64_t>(q % 2) * 128;
-        t[0] = {in, copy.ones};
-        t[2] = {out};
-        continue;
+    // Blocks arrive part-major (streams_input_copy pushes each part's
+    // chunks together); each part's stream binds chunk 0 and banks every
+    // chunk's views (ports 0, 1, 2). No per-chunk fan-out.
+    for (size_t i = 0; i < copy.blocks.size();) {
+      const auto& first = copy.blocks[i];
+      size_t j = i;
+      while (j < copy.blocks.size() && copy.blocks[j].part == first.part &&
+             copy.blocks[j].stream == first.stream) ++j;
+      const int64_t chunks = int64_t(j - i);
+      TORCH_CHECK(chunks >= 1, "replayed copy part has no chunks");
+      auto& t = targets[first.stream];
+      const auto* pt = first.part;
+      std::vector<std::vector<Target>> x_b, b_b, c_b;
+      for (size_t h = i; h < j; ++h) {
+        const int64_t b = copy.blocks[h].block;
+        TORCH_CHECK(copy.b[h]->bo, "replayed copy packet does not match the chunk walk");
+        std::vector<Target> x, c;
+        if (copy.planes) {
+          // Chunk b of the part (64 channels of its rows) into chunk
+          // ch0 + b of the output: block q / 2, channels 64 (q % 2).
+          const int64_t per = pt->src.rs / 64, q = pt->ch0 + b;
+          Target in = pt->src.at[size_t(b / per)], out = g.block(copy.out, cin[k], q / 2, true);
+          in.off += static_cast<uint64_t>(b % per) * 128;
+          out.off += static_cast<uint64_t>(q % 2) * 128;
+          x = {in, copy.ones};
+          c = {out};
+        } else {
+          x = {pt->src.at[size_t(b)], copy.ones};
+          c = {g.block(copy.out, cin[k], pt->ch0 / 2 + b, true)};
+        }
+        if (h == i) {
+          t[0] = x;
+          t[1] = {{copy.b[h]->bo, 0}};
+          t[2] = c;
+        }
+        x_b.push_back(std::move(x));
+        b_b.push_back({Target{copy.b[h]->bo, 0}});
+        c_b.push_back(std::move(c));
       }
-      t[0] = {pt->src.at[size_t(b)], copy.ones};
-      t[2] = {g.block(copy.out, cin[k], pt->ch0 / 2 + b, true)};
+      if (chunks >= 2) {
+        bank_replay_port(t, 0, x_b);
+        bank_replay_port(t, 1, b_b);
+        bank_replay_port(t, 2, c_b);
+      }
+      i = j;
     }
   }
   // The copy as the input's value: the same data, now zero-padded rows a
@@ -2062,30 +4200,50 @@ struct Exec : ExecBase {
     std::vector<std::pair<int64_t, int64_t>> sources;
     for (auto& pt : parts[k]) {
       const int64_t per = Grid::pad(pt.c) / 64 / int64_t(pt.src.at.size());
-      for (size_t b = 0; b < pt.src.at.size(); ++b) {
-        sources.emplace_back(per, pt.src.rs);
-        if (!pt.merged) continue;
-        merge_runs.push_back({&pt, b, stream.size()});
-        add_stream(stream, g.merge(pt.src.rs / 64));
-      }
+      for (size_t b = 0; b < pt.src.at.size(); ++b) sources.emplace_back(per, pt.src.rs);
+    }
+    // One merge stream per merged part, replayed over the part's blocks
+    // (two or more); a single-block part stays a single direct stream.
+    // Parts are an op constant, blocks replay inside one template each.
+    for (auto& pt : parts[k]) {
+      if (!pt.merged) continue;
+      auto merge = g.merge(pt.src.rs / 64);
+      if (pt.src.at.size() >= 2) merge.block_replay = int64_t(pt.src.at.size());
+      merge_runs.push_back({&pt, 0, stream.size()});
+      add_stream(stream, merge);
     }
     streams_input_copy(k);
     if (bias[k]) sources.emplace_back(1, 64);
     // Keep the composite ABI's explicit list even for one source buffer.
     window_stream::MatrixOperands operands{part_chunks[k] + int64_t(bool(bias[k])),
-        window_stream::SourceRows{std::move(sources)}, std::nullopt, 1, 0};
-    if (bias[k]) operands.classes = std::array<int64_t, 5>{part_chunks[k], 1, 0, 0, 0};
+        window_stream::SourceRows{std::move(sources)}, std::nullopt, k1[k]?2:1, 0};
+    if(k1[k]) operands.classes=std::array<int64_t,5>{0,part_chunks[k]+int64_t(bool(bias[k])),0,0,0};
+    else if (bias[k]) operands.classes = std::array<int64_t, 5>{part_chunks[k], 1, 0, 0, 0};
     auto matrix = recipe.taps.matrix;
     matrix.exports = recipe.exports;
     const auto s = window_stream::describe(matrix, std::move(operands));
     if (!exports[k].empty()) export_streams[k] = s;
-    for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
+    // One template replayed per 128-channel block (two or more blocks);
+    // a single block stays a single direct stream. No per-block fan-out:
+    // every block-varying port is banked (bind_conv_inputs).
+    if (Grid::blocks(cout[k]) >= 2) {
+      auto replay = s;
+      replay.block_replay = Grid::blocks(cout[k]);
       sk[k].push_back(stream.size());
-      add_stream(stream, s);
+      add_stream(stream, replay);
+      return;
     }
+    // A single block's stream (constant: one).
+    sk[k].push_back(stream.size());
+    add_stream(stream, s);
   }
 
   window_stream::Normal describe_conv_recipe(size_t k) {
+    if (S[k].pixel_matrix) {
+      auto recipe=S[k].pixel_matrix->recipe(g.conv_groups(cout[k]),g.wp,stats[k],bool(bias[k]));
+      recipe.exports=export_recipes[k];
+      return recipe;
+    }
     window_stream::Convolution recipe{g.conv_groups(cout[k]), g.wp, cin[k], Grid::narrow(cout[k]),
                                       bool(bias[k]), k1[k], stats[k]};
     recipe.exports = export_recipes[k];
@@ -2109,8 +4267,45 @@ struct Exec : ExecBase {
       normal_recipes[k] = window_stream::require_program(std::move(recipe), program_stream::catalogue());
     }
   }
-  WindowStream describe_normal_window(size_t k, const InputLayouts& inputs) {
-    return window_stream::describe(normal_recipes.at(k).value().recipe, inputs);
+  void declare_slice_sum_rows() {
+    for (size_t k=0;k<n_st;++k) {
+      const auto event=S[k].node;
+      if (node(k).op.schema().name()!="aten::add" || S[k].handler->prepare_inputs!=&Exec::prepare_sum_inputs ||
+          !S[k].scalar.empty() || S[k].subtract || S[k].combine || cout_r[k]>64 || stats[k] ||
+          export_recipes[k].count || !users[k].empty() || node(k).out_meta.size()!=1 || node(k).out_meta[0].alias_arg>=0)
+        continue;
+      const auto is_copy=[&](size_t i) {
+        const auto* read=provenance->read(event,i);
+        if (!read || !read->producer || *read->producer>=event ||
+            order.at(*read->producer)->op.schema().name()!="aten::_copy_from") return false;
+        const auto local=i==0?S[k].src:S[k].src2;
+        return local<0 || (layout_inputs[size_t(local)] && cout[size_t(local)]==128 &&
+            std::holds_alternative<LayoutMaterialize>(*layout_inputs[size_t(local)]));
+      };
+      const bool first_copy=is_copy(0), second_copy=is_copy(1);
+      if (!first_copy || !second_copy) continue;
+      // Widen only completed slice-copy sums read as dY, not every narrow
+      // elementwise op. Both halves are arithmetic zeros beyond the logical
+      // channels, rather than an unwritten high half in a wider allocation.
+      for (size_t consumer=event+1;consumer<order.size();++consumer) {
+        if (order[consumer]->op.schema().name()!="aten::convolution_backward_overrideable") continue;
+        const auto* grad=provenance->read(consumer,0);
+        const bool exact=grad && grad->producer==event && grad->view.offset==0 && step_graph::contiguous(grad->view) &&
+            grad->view.sizes==std::vector<int64_t>{g.B,cout_r[k],g.H,g.W};
+        if (slice_sum_handoff::admit(cout_r[k],first_copy,second_copy,exact)) {
+          cin[k]=cout[k]=slice_sum_handoff::pitch;
+          break;
+        }
+      }
+    }
+  }
+  WindowStream describe_normal_window(size_t k, const InputLayouts& inputs, const char* path) {
+    try {
+      return window_stream::describe(normal_recipes.at(k).value().recipe, inputs);
+    } catch (const window_stream::IncompleteTapRows& error) {
+      throw window_stream::IncompleteTapRows(std::string(error.what()) + " stage=" + std::to_string(k) +
+          " event=" + std::to_string(S[k].node) + " path=" + path);
+    }
   }
   void declare_normal_windows() {
     declare_normal_recipes();
@@ -2128,7 +4323,7 @@ struct Exec : ExecBase {
       }
       // TODO(B3/B5): boundary/composite/prerequisite layouts must be declared
       // before they can use this early path. Never inspect future runtime rows.
-      if (complete) normal_windows[k] = NormalWindow{inputs, describe_normal_window(k, inputs)};
+      if (complete) normal_windows[k] = NormalWindow{inputs, describe_normal_window(k, inputs, "local declaration")};
     }
   }
   void declare_global_windows(const row_declarations::Table& values) {
@@ -2137,9 +4332,13 @@ struct Exec : ExecBase {
       const size_t count = source_count(k);
       if (!describe || !count || normal_windows[k]) continue;
       InputLayouts inputs{};
-      std::array<std::optional<row_declarations::Output>, 2> publications{};
+      std::array<std::optional<row_declarations::Reference>, 2> publications{};
       bool complete = true;
       for (size_t i = 0; i < count; ++i) {
+        if (input_projections[k][i]) {
+          inputs[i] = {128, input_projections[k][i]->tiles.size()};
+          continue;
+        }
         const auto& source = source_plans[k][i];
         if (const auto* value = source ? std::get_if<forward_row_values::Value>(&*source) : nullptr) {
           inputs[i] = {value->rows.row_stride, value->blocks};
@@ -2147,20 +4346,17 @@ struct Exec : ExecBase {
         }
         const auto* argument = source ? std::get_if<forward_row_values::Argument>(&*source) : nullptr;
         const auto* read = argument ? provenance->read(argument->node, argument->operand) : nullptr;
-        const auto* value = read ? row_declarations::primary_rows(values, *provenance, *read) : nullptr;
-        const bool primary = value != nullptr;
-        if (!value && read) value = row_declarations::written_rows(values, *provenance, *read);
+        const auto writer = read ? row_declarations::writer_rows(values, *provenance, *read) : std::nullopt;
+        const auto* value = writer && row_declarations::same_view(writer->declaration->view,read->view)
+            ? writer->declaration : nullptr;
         const auto rows = value ? row_declarations::merge_source(*value, {g.wp, g.m_total, cin[k], g.read_rows, 0})
                                 : std::nullopt;
         if (!rows) { complete = false; break; }
         inputs[i] = {rows->row_stride, rows->blocks};
-        // TODO(B4): requested written snapshots need their own bounded store
-        // key/capture path. Never alias them to output zero. Live validated
-        // rows remain available, but an intervening host read may repack.
-        if (primary && std::holds_alternative<forward_row_values::Identity>(value->value.transform))
-          publications[i] = row_declarations::Output{*read->producer, 0};
+        if (std::holds_alternative<forward_row_values::Identity>(value->value.transform))
+          publications[i] = writer->source;
       }
-      if (complete) normal_windows[k] = NormalWindow{inputs, describe_normal_window(k, inputs), LayoutContract::Conditional, publications};
+      if (complete) normal_windows[k] = NormalWindow{inputs, describe_normal_window(k, inputs, "global declaration"), LayoutContract::Conditional, publications};
     }
   }
   WindowStream normal_window(size_t k) {
@@ -2175,63 +4371,126 @@ struct Exec : ExecBase {
       }
       TORCH_CHECK(planned->contract == LayoutContract::Conditional, "forward source layout changed after stream declaration");
     }
-    return describe_normal_window(k, inputs);
+    return describe_normal_window(k, inputs, "runtime binding");
   }
   void streams_conv(size_t k) {
-    const auto s = normal_window(k);
+    auto s = normal_window(k);
+    const auto& meta=node(k).out_meta;
+    plain_conv_c3_word[k]=output_plans[k] && window_stream::owns_plain_c3_word(s,*output_plans[k],
+        R::kGroupOutRows,cout_r[k],meta.size()==1 && meta[0].alias_arg<0);
     if (!exports[k].empty()) export_streams[k] = s;
-    for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
+    // One template replayed per 128-channel block (two or more blocks);
+    // a single block stays a single direct stream. No per-block fan-out:
+    // every block-varying port is banked (bind_conv_inputs).
+    if (Grid::blocks(cout[k]) >= 2) {
+      s.block_replay = Grid::blocks(cout[k]);
       sk[k].push_back(stream.size());
       add_stream(stream, s);
+      return;
     }
+    // A single block's stream (constant: one).
+    sk[k].push_back(stream.size());
+    add_stream(stream, s);
   }
 
   void streams_coef(size_t k) {
+    // One template replayed per layout write of a plan (two or more
+    // writes); a single write stays a single direct stream. The worker
+    // loops the replay count with coef_chunk (stateless per call), and
+    // every write-varying port is banked (bind). No per-write fan-out.
     for (size_t d = 0; d < coefficient_plans[k].size(); ++d) {
       const auto& plan = coefficient_plans[k][d];
+      const int64_t writes = int64_t(plan.layout.writes.size());
+      TORCH_CHECK(writes >= 1, "coef plan without writes cannot run");
+      auto replay = plan.descriptor;
+      if (writes >= 2) replay.block_replay = writes;
+      coef_plan_stream[k].push_back(stream.size());
+      add_stream(stream, replay);
       for (auto placement : plan.layout.writes) {
         placement.save_statistics = placement.save_statistics && d == 0;  // the stats once per BatchNorm
         coef_runs.push_back({k, d, placement});
-        coef_stream.push_back(stream.size());
-        add_stream(stream, plan.descriptor);
       }
     }
+  }
+  // Saved-statistic narrows read completed coefficient objects and feed only
+  // later graph readers, so they run as one tail after every window stage
+  // instead of one program switch per BatchNorm.
+  void lower_coefficient_saves() {
+    auto& catalogue = program_stream::catalogue();
+    // Bound: one widened read/loss/write triple per output (mean/invstd
+    // constant); 64-channel chunks share one frame and one loss (see
+    // widen_narrow_plans). Forward saves hold at most 128 channels
+    // (supported_saved_channels), so one frame is exact here.
+    for (size_t k = 0; k < n_st; ++k)
+      for (auto& narrow : coefficient_saves[k]) {
+        TORCH_CHECK(narrow.plan.count <= fp32_fold::values,
+                    "widened forward BatchNorm save exceeds one narrow frame");
+        narrow.stream_index = stream.size();
+        stream.push_back({"copy", catalogue.submission_key("copy", narrow.plan.read.copy_key()), narrow.plan.read.copy_args()});
+        stream.push_back({"float_loss", catalogue.submission_key("float_loss", "n1"), "--tasks 1"});
+        stream.push_back({"copy", catalogue.submission_key("copy", narrow.plan.write.copy_key()), narrow.plan.write.copy_args()});
+      }
   }
 
   void streams_sum(size_t k) {
     const auto s = normal_window(k);
     if (!exports[k].empty()) export_streams[k] = s;
-    for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) {
+    // One template replayed per 128-channel block (two or more blocks);
+    // a single block stays a single direct stream. No per-block fan-out:
+    // every block-varying port is banked (bind_sum_inputs).
+    if (Grid::blocks(cout[k]) >= 2) {
+      auto replay = s;
+      replay.block_replay = Grid::blocks(cout[k]);
       sk[k].push_back(stream.size());
-      add_stream(stream, s);
+      add_stream(stream, replay);
+      return;
     }
+    // A single block's stream (constant: one).
+    sk[k].push_back(stream.size());
+    add_stream(stream, s);
   }
 
   void host_tconv(size_t k) {
     const auto& o = *tcr[k].x;
     const auto& weight = *conv_w(k);
-    ensure_host_current(weight);
-    const auto w = cpu_alias(weight).contiguous();
+    const auto* request=parameter_layout::packing_request(parameter_layouts[k],{int(S[k].node),1});
+    const int64_t mode=request?std::get<parameter_layout::Forward>(request->packing).stride2:0;
+    const auto projection=request?std::get<parameter_layout::Forward>(request->packing).projection:
+                                   parameter_matrix::Projection{parameter_matrix::Original{}};
+    if(request) request_parameter_layout(*request,weight);
+    const bool w_on_npu=request && npu_adam_current(weight,false,10,mode,0,projection);
+    at::Tensor w;
     const int64_t n = cin[k] / 64, nob = Grid::blocks(cout[k]), nb = bias[k] ? 1 : 0;
     const auto& taps = kStride2Taps[3];
     const auto& plan = std::get<TransposedRows>(auxiliary[k]);
     tcr[k].out_block = plan.block_bytes;
     tcr[k].b.resize(size_t(nob));
     std::vector<uint8_t> bpk;
-    if (bias[k]) {  // bias[o] at input channel 0, centre tap (object 4 of its 9)
+    auto pack_bias = [&] {  // bias[o] at input channel0, centre tap
+      if (!bpk.empty()) return;
       ensure_host_current(*bias[k]);
       const auto bv = cpu_alias(*bias[k]).contiguous();
       const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
       std::vector<uint16_t> wb(static_cast<size_t>(cout_r[k] * 64 * 9), 0);
       for (int64_t q = 0; q < cout_r[k]; ++q) wb[static_cast<size_t>(q * 64 * 9 + 4)] = bp[q];
       bpk.resize(size_t(nob) * 9 * kObj);
+      // Bound: one bias centre-tap object per 128-channel output block
+      // (banked per block at bind); host packets for the replayed phases.
       for (int64_t ob = 0; ob < nob; ++ob)
         xdna_conv3x3w_pack_weights_bfp16(wb.data(), bpk.data() + size_t(ob) * 9 * kObj, int(cout_r[k]), 64, 1, int(ob));
-    }
+    };
+    auto controls = prologue_key(gup);
+    append_prologue(controls, o.seg ? &*o.seg : nullptr, cin_r[k]);
     for (int ph = 0; ph < 4; ++ph) {
       const int a = kStride2Phases[ph][0], bq = kStride2Phases[ph][1];
-      auto wt = at::zeros({cout_r[k], cin_r[k], 3, 3}, w.options());
-      for (const auto& [cy, cx] : taps) wt.select(2, cy).select(2, cx).copy_(w.select(2, 3 - a - 2 * cy).select(2, 3 - bq - 2 * cx).t());
+      at::Tensor wt;
+      auto load_phase = [&] {
+        if (wt.defined()) return;
+        if (!w.defined()) {ensure_host_current(weight);w=cpu_alias(weight).contiguous();}
+        wt=at::zeros({cout_r[k],cin_r[k],3,3},w.options());
+        for (const auto& [cy,cx]:taps)
+          wt.select(2,cy).select(2,cx).copy_(w.select(2,3-a-2*cy).select(2,3-bq-2*cx).t());
+      };
       std::vector<int> c0, tap;
       for (int64_t ch = 0; ch < n; ++ch)
         for (const auto& [cy, cx] : taps) {
@@ -2239,21 +4498,34 @@ struct Exec : ExecBase {
           tap.push_back(cy * 3 + cx);
         }
       const size_t nt = taps.size();
+      // Bound: one B packet per (phase, output block) (banked per block
+      // at bind); host packets for the replayed phases.
       for (int64_t ob = 0; ob < nob; ++ob) {
-        std::vector<uint8_t> wpk(c0.size() * kObj);
-        xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(), int(cout_r[k]),
-                                              int(cin_r[k]), int(c0.size()), c0.data(), tap.data(), int(ob));
         // B: [the bias chunk's tap,] per chunk its prologue object, its taps.
-        auto bb = acquire_packed((size_t(nb) + size_t(n) * (nt + 1)) * kObj);
-        auto* pb = static_cast<uint8_t*>(bb->ptr);
-        if (nb) std::memcpy(pb, bpk.data() + (size_t(ob) * 9 + 4) * kObj, kObj);
-        for (int64_t ch = 0; ch < n; ++ch) {
-          auto* q = pb + (size_t(nb) + size_t(ch) * (nt + 1)) * kObj;
-          write_prologue_object(q, o.seg ? &*o.seg : nullptr, ch * R::kKStep, cin_r[k], gup.wp, gup.H, gup.m_total, 0);
-          std::memcpy(q + kObj, wpk.data() + size_t(ch) * nt * kObj, nt * kObj);
-        }
-        sync(bb);
-        tcr[k].b[size_t(ob)][size_t(ph)] = std::move(bb);
+        const size_t bytes=(size_t(nb)+size_t(n)*(nt+1))*kObj;
+        auto bb=w_on_npu?npu_adam_b(weight,false,ob,bytes,10,mode,ph,projection):nullptr;
+        TORCH_CHECK(bb || !w_on_npu,"transposed forward weight view does not fit its declared phase");
+        PacketKey layout;
+        layout.add(3, n, nb, cin_r[k], cout_r[k], ph, ob);
+        PacketBuild packet("fwd_transposed", &weight, layout, bytes, bb);
+        auto prologue = [&](int64_t ch) {return packet.bytes + (size_t(nb) + size_t(ch) * (nt + 1)) * kObj;};
+        if (nb && !device_bias_destination(k,ob,packet.bb,0,ph)) packet.update.field(2, weight_field(*bias[k]), [&] {
+          pack_bias();
+          std::memcpy(packet.bytes, bpk.data() + (size_t(ob) * 9 + 4) * kObj, kObj);
+        });
+        packet.update.field(1, PacketSignature{controls, {}}, [&] {
+          for (int64_t ch = 0; ch < n; ++ch)
+            write_prologue_object(prologue(ch), o.seg ? &*o.seg : nullptr, ch * R::kKStep, cin_r[k], gup.wp, gup.H, gup.m_total, 0);
+        });
+        if (!w_on_npu) packet.update.field(0, weight_field(weight), [&] {
+          load_phase();
+          std::vector<uint8_t> wpk(c0.size()*kObj);
+          xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(), int(cout_r[k]),
+                                              int(cin_r[k]), int(c0.size()), c0.data(), tap.data(), int(ob));
+          for (int64_t ch = 0; ch < n; ++ch) std::memcpy(prologue(ch) + kObj, wpk.data() + size_t(ch) * nt * kObj, nt * kObj);
+        });
+        packet.finish();
+        tcr[k].b[size_t(ob)][size_t(ph)] = packet.bb;
       }
       // Rows from offset 0 (row r = input grid pixel r + wp + 1): only the merge reads them.
       tcr[k].out[size_t(ph)] = acquire_npu_out(plan.total_bytes);
@@ -2274,34 +4546,76 @@ struct Exec : ExecBase {
     // host weight.  A stride-2 3x3 reads F in tap class order, with a
     // prologue object per chunk after the split, a bias chunk (adam.py
     // --f-s2); the next optimizer step writes the declared layout.
-    const bool whole = parts[k].empty() && !k1[k] && !k4[k] && chunks == weight.size(1) / 64;
+    bool whole = parts[k].empty() && chunks == Grid::pad(weight_shape(k)[1]) / 64;
     const auto* request = parameter_layout::packing_request(parameter_layouts[k], {int(S[k].node), 1});
-    const int64_t f_s2 = request ? std::get<parameter_layout::Forward>(request->packing).stride2 : 0;
+    const bool transposed_pack=request && std::holds_alternative<parameter_layout::Dx>(request->packing);
+    const int64_t f_s2=request?std::visit([](const auto& mode){return mode.stride2;},request->packing):0;
+    const auto projection=request?std::visit([](const auto& mode){return mode.projection;},request->packing):
+                                   parameter_matrix::Projection{parameter_matrix::Original{}};
+    if(!parts[k].empty() && request && !s2[k]) {
+      parameter_matrix::ChannelGroups actual;
+      for(const auto& part:parts[k]) actual.channels.push_back(part.c);
+      if(const auto* declared=std::get_if<parameter_matrix::ChannelGroups>(&projection))
+        whole=declared->channels==actual.channels && parameter_matrix::grouped_channels(weight_shape(k)[1],actual)==chunks*64;
+      else if(std::holds_alternative<parameter_matrix::Original>(projection))
+        whole=parameter_matrix::canonical_groups(weight_shape(k)[1],actual);
+    }
     if (whole && request) request_parameter_layout(*request, weight);
-    const bool w_on_npu = whole && request && npu_adam_current(weight, false, 10, f_s2);
+    const bool w_on_npu = whole && request && npu_adam_current(weight, transposed_pack, 10, f_s2,0,projection);
     at::Tensor w;
-    if (!w_on_npu) {
-      ensure_host_current(weight);
-      w = cpu_alias(weight).contiguous();
-    }
     int64_t wcin = cin_r[k];
-    if (!parts[k].empty()) {
-      // Part p's channels at chunk ch0 * 64 (zero channels to the next chunk).
-      auto wc = at::zeros({w.size(0), chunks * 64, w.size(2), w.size(3)}, w.options());
-      int64_t c0 = 0;
-      for (const auto& pt : parts[k]) {
-        wc.narrow(1, pt.ch0 * 64, pt.c).copy_(w.narrow(1, c0, pt.c));
-        c0 += pt.c;
+    auto load_weight = [&] {
+      if (w.defined()) return;
+      if (lazy_debug() && weight.requires_grad())  // step 7 census: why a trained weight packs from the host
+        std::fprintf(stderr, "lazy conv #%lu weights %s packed on the host: %s\n", (unsigned long)S[k].node,
+                     c10::str(weight.sizes()).c_str(),
+                     !request ? "no packing request" : !whole ? "input parts not one whole matrix"
+                                                     : "optimizer layout not current");
+      w = cpu_conv_weight(k);
+      if (!parts[k].empty()) {
+        // Part p's channels at chunk ch0 * 64 (zero channels to the next chunk).
+        auto wc = at::zeros({w.size(0), chunks * 64, w.size(2), w.size(3)}, w.options());
+        int64_t c0 = 0;
+        for (const auto& pt : parts[k]) {
+          wc.narrow(1, pt.ch0 * 64, pt.c).copy_(w.narrow(1, c0, pt.c));
+          c0 += pt.c;
+        }
+        w = wc;
+        wcin = chunks * 64;
       }
-      w = wc;
-      wcin = chunks * 64;
+      if (k1[k]) {  // as a 3x3 with only the centre tap
+        auto w3 = at::zeros({w.size(0), w.size(1), 3, 3}, w.options());
+        w3.select(3, 1).select(2, 1).copy_(w.select(3, 0).select(2, 0));
+        w = w3;
+      }
+    };
+    PacketKey plain_layout;
+    plain_layout.add(1, cin[k], cin_r[k], cout_r[k], chunks, bool(k1[k]), bool(k4[k]), bool(s2[k]), bool(split_rows(k)),
+                     bool(bias[k]), bool(stats[k]), !exports[k].empty(), parts[k].size());
+    for (const auto& pt : parts[k]) plain_layout.add(pt.ch0, pt.c);
+    plain_layout.add(bool(transforms[k]), bool(S[k].pixel_matrix));
+    if (transforms[k]) {
+      const auto& tr = *transforms[k];
+      plain_layout.add(tr.transform.index(), tr.stride[0], tr.stride[1], tr.padding[0], tr.padding[1]);
+      for (auto d : tr.weight) plain_layout.add(d);
     }
-    if (k1[k]) {  // as a 3x3 with only the centre tap
-      auto w3 = at::zeros({w.size(0), w.size(1), 3, 3}, w.options());
-      w3.select(3, 1).select(2, 1).copy_(w.select(3, 0).select(2, 0));
-      w = w3;
+    if (S[k].pixel_matrix) {
+      const auto& pm = *S[k].pixel_matrix;
+      plain_layout.add(pm.transpose(), pm.columns().channels(), pm.columns().pixels());
     }
-    const auto* wptr = w_on_npu ? nullptr : static_cast<const uint16_t*>(w.const_data_ptr());
+    auto controls = prologue_key(g);
+    bool produced_controls = false;
+    auto source_controls = [&](const Src& s, int64_t channels) {
+      controls.add(s.coef, s.raw);
+      if (s.coef) produced_controls = true;
+      else if (!s.raw) append_prologue(controls, s.seg ? &*s.seg : nullptr, channels);
+    };
+    if (!s2[k] || split_rows(k)) {
+      source_controls(src[k][0], cin_r[k]);
+      for (const auto& pt : parts[k]) source_controls(pt.src, pt.c);
+    }
+    // Bound: one B packet per 128-channel output block (banked per block
+    // at bind); host packets for one replayed stream, no streams.
     for (int64_t ob = 0; ob < Grid::blocks(cout[k]); ++ob) {
       if (k1[k]) {
         // B: per chunk [its prologue object (stride 1),] its centre tap; the
@@ -2312,34 +4626,46 @@ struct Exec : ExecBase {
           c0.push_back(int(ch * R::kKStep));
           tap.push_back(4);
         }
-        std::vector<uint8_t> taps(c0.size() * kObj);
-        xdna_conv3x3w_pack_weights_plan_bfp16(wptr, taps.data(), int(cout_r[k]), int(cin_r[k]), int(c0.size()), c0.data(),
-                                              tap.data(), int(ob));
         const size_t per = pro ? 2 : 1, nb = bias[k] ? 1 : 0;
         // Statistics' geometry object or the exports' tag-7 packet last (they
         // are exclusive per stream).
-        auto bb = acquire_packed(((size_t(chunks) + nb) * per + (stats[k] || !exports[k].empty() ? 1 : 0)) * kObj);
-        auto* b = static_cast<uint8_t*>(bb->ptr);
-        for (int64_t ch = 0; ch < chunks; ++ch) {
-          if (pro) object(b + size_t(ch) * per * kObj, src[k][0], ch, cin_r[k]);
-          std::memcpy(b + (size_t(ch) * per + per - 1) * kObj, taps.data() + size_t(ch) * kObj, kObj);
-        }
-        if (bias[k]) {
-          ensure_host_current(*bias[k]);
-          const auto bv = cpu_alias(*bias[k]).contiguous();
-          const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
-          std::vector<uint16_t> wb(static_cast<size_t>(cout_r[k] * 64 * 9), 0);
-          for (int64_t o = 0; o < cout_r[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
-          std::vector<uint8_t> packed(9 * kObj);
-          xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout_r[k]), 64, 1, int(ob));
-          auto* o = b + size_t(chunks) * per * kObj;
-          if (pro) write_prologue_object(o, nullptr, 0, 64, g.wp, g.H, g.m_total, 0);
-          std::memcpy(o + (per - 1) * kObj, packed.data() + 4 * kObj, kObj);
-        }
-        if (stats[k]) object(b + (size_t(chunks) + nb) * per * kObj, Src{}, 0, cin[k]);
-        if (!exports[k].empty()) write_export_packet(k, b + (size_t(chunks) + nb) * per * kObj);
-        bbuf[k].push_back(bb);
-        sync(bb);
+        const size_t b_bytes=((size_t(chunks) + nb) * per + (stats[k] || !exports[k].empty() ? 1 : 0)) * kObj;
+        auto bb=w_on_npu?npu_adam_b(weight,transposed_pack,ob,b_bytes,10,f_s2,0,projection):nullptr;
+        TORCH_CHECK(bb || !w_on_npu,"conv chain: flat1x1 weights do not fit the declared objects");
+        auto layout = plain_layout;
+        layout.add(ob);
+        PacketBuild packet("fwd_conv", &weight, std::move(layout), b_bytes, bb);
+        auto* b = packet.bytes;
+        if (!w_on_npu) packet.update.field(0, weight_field(weight), [&] {
+          load_weight();
+          std::vector<uint8_t> packed_taps(c0.size() * kObj);
+          xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), packed_taps.data(), int(cout_r[k]),
+                                               int(wcin), int(c0.size()), c0.data(), tap.data(), int(ob));
+          for (int64_t ch = 0; ch < chunks; ++ch)
+            std::memcpy(b + (size_t(ch) * per + per - 1) * kObj, packed_taps.data() + size_t(ch) * kObj, kObj);
+        });
+        if (pro || stats[k]) packet.update.field(1, produced_controls ? std::nullopt : std::optional<PacketSignature>{{controls, {}}}, [&] {
+          if (pro) {
+            for (int64_t ch = 0; ch < chunks; ++ch) chunk_object(b + size_t(ch) * per * kObj, ch);
+            if (bias[k]) write_prologue_object(b + size_t(chunks) * per * kObj, nullptr, 0, 64, g.wp, g.H, g.m_total, 0);
+          }
+          if (stats[k]) object(b + (size_t(chunks) + nb) * per * kObj, Src{}, 0, cin[k]);
+        });
+        if (bias[k] && !device_bias_destination(k,ob,packet.bb,(size_t(chunks)*per+per-1)*kObj))
+          packet.update.field(2, weight_field(*bias[k]), [&] {
+            auto* o = b + size_t(chunks) * per * kObj;
+            ensure_host_current(*bias[k]);
+            const auto bv = cpu_alias(*bias[k]).contiguous();
+            const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
+            std::vector<uint16_t> wb(static_cast<size_t>(cout_r[k] * 64 * 9), 0);
+            for (int64_t o = 0; o < cout_r[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
+            std::vector<uint8_t> packed(9 * kObj);
+            xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout_r[k]), 64, 1, int(ob));
+            std::memcpy(o + (per - 1) * kObj, packed.data() + 4 * kObj, kObj);
+          });
+        if (!exports[k].empty()) packet.encoded(3, (size_t(chunks) + nb) * per * kObj, [&](uint8_t* p) { write_export_packet(k, p); });
+        packet.finish();
+        bbuf[k].push_back(packet.bb);
         continue;
       }
       if (s2[k]) {
@@ -2352,14 +4678,6 @@ struct Exec : ExecBase {
         // the class's other taps.
         const auto& taps = k4[k] ? kStride2Taps4 : kStride2Taps;
         at::Tensor wq;
-        if (k4[k]) {
-          wq = at::zeros({w.size(0), 4 * cin[k], 3, 3}, w.options());
-          for (int ph = 0; ph < 4; ++ph) {
-            const int a = kStride2Phases[ph][0], bq = kStride2Phases[ph][1];
-            for (const auto& [ty, tx] : taps[ph])
-              wq.narrow(1, ph * cin[k], cin_r[k]).select(3, tx).select(2, ty).copy_(w.select(3, 2 * tx - 1 + bq).select(2, 2 * ty - 1 + a));
-          }
-        }
         std::vector<int> c0, tap;
         for (int ph = 0; ph < 4; ++ph) {
           const int a = kStride2Phases[ph][0], bq = kStride2Phases[ph][1];
@@ -2369,11 +4687,7 @@ struct Exec : ExecBase {
               tap.push_back(k4[k] ? ty * 3 + tx : kStride2Kernel[a][ty] * 3 + kStride2Kernel[bq][tx]);
             }
         }
-        std::vector<uint8_t> wk(w_on_npu ? 0 : c0.size() * kObj);
-        if (!w_on_npu)
-          xdna_conv3x3w_pack_weights_plan_bfp16(k4[k] ? static_cast<const uint16_t*>(wq.const_data_ptr()) : wptr, wk.data(),
-                                                int(cout_r[k]), int(k4[k] ? 4 * cin[k] : cin_r[k]), int(c0.size()),
-                                                c0.data(), tap.data(), int(ob));
+
         // With the split: each chunk's prologue object before its taps (the
         // bias chunk's an identity: it zeroes pads of the ones only).
         const bool pro = split_rows(k) != nullptr;
@@ -2382,45 +4696,63 @@ struct Exec : ExecBase {
             (c0.size() + nbias + (stats[k] ? 1 : 0) + (pro ? size_t(4 * chunks) + (bias[k] ? 1 : 0) : 0)) * kObj;
         // F's taps in the same places (adam.py s2_fwd_slots): only the
         // other objects written.
-        auto bb = w_on_npu ? npu_adam_b(weight, false, ob, b_bytes, 10, f_s2) : acquire_packed(b_bytes);
-        TORCH_CHECK(bb, "conv chain: the optimizer engine's F does not fit the stride-2 stage");
-        auto* b = static_cast<uint8_t*>(bb->ptr);
-        size_t done = 0;  // objects of wk written
-        auto put_phase = [&](int ph) {
-          for (int64_t ch = 0; ch < chunks; ++ch) {
-            if (pro) {
-              object(b, src[k][0], ch, cin_r[k]);
-              b += kObj;
-            }
+        auto bb = w_on_npu ? npu_adam_b(weight, transposed_pack, ob, b_bytes, 10, f_s2,0,projection) : nullptr;
+        TORCH_CHECK(bb || !w_on_npu, "conv chain: the optimizer engine's F does not fit the stride-2 stage");
+        auto layout = plain_layout;
+        layout.add(ob);
+        PacketBuild packet("fwd_conv", &weight, std::move(layout), b_bytes, bb);
+        auto walk = [&](auto write) {
+          size_t pos = 0, done = 0;
+          for (int ph = 0; ph < 4; ++ph) {
             const size_t nt = taps[size_t(ph)].size();
-            if (!w_on_npu) std::memcpy(b, wk.data() + done * kObj, nt * kObj);
-            b += nt * kObj;
-            done += nt;
+            for (int64_t ch = 0; ch < chunks; ++ch) {
+              write(packet.bytes + pos * kObj, ch, nt, done);
+              pos += nt + size_t(pro);
+              done += nt;
+            }
+            if (ph == 0) pos += nbias + size_t(pro && bias[k]);
           }
         };
-        put_phase(0);
-        if (bias[k]) {
-          ensure_host_current(*bias[k]);
-          const auto bv = cpu_alias(*bias[k]).contiguous();
-          const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
-          std::vector<uint16_t> wb(static_cast<size_t>(cout_r[k] * 64 * 9), 0);
-          for (int64_t o = 0; o < cout_r[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
-          std::vector<uint8_t> packed(9 * kObj);
-          xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout_r[k]), 64, 1, int(ob));
+        if (!w_on_npu) packet.update.field(0, weight_field(weight), [&] {
+          load_weight();
+          if (k4[k]) {
+            wq = at::zeros({w.size(0), 4 * cin[k], 3, 3}, w.options());
+            for (int ph = 0; ph < 4; ++ph) {
+              const int a = kStride2Phases[ph][0], bq = kStride2Phases[ph][1];
+              for (const auto& [ty, tx] : taps[ph])
+                wq.narrow(1, ph * cin[k], cin_r[k]).select(3, tx).select(2, ty).copy_(w.select(3, 2 * tx - 1 + bq).select(2, 2 * ty - 1 + a));
+            }
+          }
+          std::vector<uint8_t> wk(c0.size() * kObj);
+          xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>((k4[k] ? wq : w).const_data_ptr()), wk.data(),
+                                               int(cout_r[k]), int(k4[k] ? 4 * cin[k] : cin_r[k]), int(c0.size()),
+                                               c0.data(), tap.data(), int(ob));
+          walk([&](uint8_t* b, int64_t, size_t nt, size_t done) { std::memcpy(b + size_t(pro) * kObj, wk.data() + done * kObj, nt * kObj); });
+        });
+        const size_t bias_at = (size_t(chunks) * (taps[0].size() + size_t(pro)) + size_t(pro)) * kObj;
+        if (pro || stats[k]) packet.update.field(1, produced_controls ? std::nullopt : std::optional<PacketSignature>{{controls, {}}}, [&] {
           if (pro) {
-            write_prologue_object(b, nullptr, 0, 64, g.wp, g.H, g.m_total, 0);
-            b += kObj;
+            walk([&](uint8_t* b, int64_t ch, size_t, size_t) { object(b, src[k][0], ch, cin_r[k]); });
+            if (bias[k]) write_prologue_object(packet.bytes + bias_at - kObj, nullptr, 0, 64, g.wp, g.H, g.m_total, 0);
           }
-          for (size_t j = 0; j < nbias; ++j) {
-            const bool centre = taps[0][j] == std::pair<int, int>{1, 1};
-            std::memcpy(b, packed.data() + (centre ? 4 : 0) * kObj, kObj);
-            b += kObj;
-          }
-        }
-        for (int ph = 1; ph < 4; ++ph) put_phase(ph);
-        if (stats[k]) object(b, Src{}, 0, cin[k]);
-        bbuf[k].push_back(bb);
-        sync(bb);
+          if (stats[k]) object(packet.bytes + b_bytes - kObj, Src{}, 0, cin[k]);
+        });
+        if (bias[k] && !device_bias_destination(k, ob, packet.bb, bias_at))
+          packet.update.field(2, weight_field(*bias[k]), [&] {
+            ensure_host_current(*bias[k]);
+            const auto bv = cpu_alias(*bias[k]).contiguous();
+            const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
+            std::vector<uint16_t> wb(static_cast<size_t>(cout_r[k] * 64 * 9), 0);
+            for (int64_t o = 0; o < cout_r[k]; ++o) wb[static_cast<size_t>(o * 64 * 9 + 4)] = bp[o];
+            std::vector<uint8_t> packed(9 * kObj);
+            xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout_r[k]), 64, 1, int(ob));
+            for (size_t j = 0; j < nbias; ++j) {
+              const bool centre = taps[0][j] == std::pair<int, int>{1, 1};
+              std::memcpy(packet.bytes + bias_at + j * kObj, packed.data() + (centre ? 4 : 0) * kObj, kObj);
+            }
+          });
+        packet.finish();
+        bbuf[k].push_back(packet.bb);
         continue;
       }
       // B: per chunk the prologue object, then its 9 taps (output block
@@ -2430,23 +4762,26 @@ struct Exec : ExecBase {
       const size_t b_bytes = static_cast<size_t>(10 * chunks + nb + (stats[k] || !exports[k].empty() ? 1 : 0)) * kObj;
       // Plan step 5: the optimizer engine's packed weights (F) when it
       // stepped this weight last; only the non-weight objects written.
-      auto bb = parts[k].empty() && chunks == weight.size(1) / 64 ? npu_adam_b(weight, false, ob, b_bytes, 10) : nullptr;
+      auto bb = whole && request ? npu_adam_b(weight,transposed_pack,ob,b_bytes,10,0,0,projection) : nullptr;
       const bool taps_ready = bb != nullptr;
       TORCH_CHECK(taps_ready || !w_on_npu, "conv chain: the optimizer engine's F does not fit the stage");
-      if (!bb) bb = acquire_packed(b_bytes);
-      auto* b = static_cast<uint8_t*>(bb->ptr);
-      if (!taps_ready) {
+      auto layout = plain_layout;
+      layout.add(ob);
+      PacketBuild packet("fwd_conv", &weight, std::move(layout), b_bytes, bb);
+      auto* b = packet.bytes;
+      if (!taps_ready) packet.update.field(0, weight_field(weight), [&] {
+        load_weight();
         wpk.resize(static_cast<size_t>(chunks) * 9 * kObj);
-        xdna_conv3x3w_pack_weights_bfp16(wptr, wpk.data(), int(cout_r[k]), int(wcin), int(chunks), int(ob));
-      }
-      for (int64_t ch = 0; ch < chunks; ++ch) {
-        chunk_object(b + static_cast<size_t>(ch * 10) * kObj, ch);
-        if (!taps_ready)
-          std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
-                      9 * kObj);
-      }
-      if (bias[k]) {
-        // Weights [cout][64][3][3]: bias[o] at input channel 0, centre tap.
+        xdna_conv3x3w_pack_weights_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cout_r[k]), int(wcin), int(chunks), int(ob));
+        for (int64_t ch = 0; ch < chunks; ++ch)
+          std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj, 9 * kObj);
+      });
+      packet.update.field(1, produced_controls ? std::nullopt : std::optional<PacketSignature>{{controls, {}}}, [&] {
+        for (int64_t ch = 0; ch < chunks; ++ch) chunk_object(b + static_cast<size_t>(ch * 10) * kObj, ch);
+        if (stats[k]) object(b + static_cast<size_t>(10 * chunks + nb) * kObj, Src{}, 0, cin[k]);
+      });
+      if (bias[k] && !device_bias_destination(k,ob,packet.bb,size_t(10*chunks)*kObj)) packet.update.field(2, weight_field(*bias[k]), [&] {
+        // Host-input/opaque compatibility. Device P writes the same object.
         ensure_host_current(*bias[k]);
         const auto bv = cpu_alias(*bias[k]).contiguous();
         const auto* bp = static_cast<const uint16_t*>(bv.const_data_ptr());
@@ -2455,23 +4790,30 @@ struct Exec : ExecBase {
         std::vector<uint8_t> packed(9 * kObj);
         xdna_conv3x3w_pack_weights_bfp16(wb.data(), packed.data(), int(cout_r[k]), 64, 1, int(ob));
         std::memcpy(b + static_cast<size_t>(10 * chunks) * kObj, packed.data() + 4 * kObj, kObj);
-      }
-      if (stats[k]) object(b + static_cast<size_t>(10 * chunks + nb) * kObj, Src{}, 0, cin[k]);
-      if (!exports[k].empty()) write_export_packet(k, b + static_cast<size_t>(10 * chunks + nb) * kObj);
-      bbuf[k].push_back(bb);
-      sync(bb);
+      });
+      if (!exports[k].empty()) packet.encoded(3, size_t(10 * chunks + nb) * kObj, [&](uint8_t* p) { write_export_packet(k, p); });
+      packet.finish();
+      bbuf[k].push_back(packet.bb);
     }
     host_input_copy(k);
   }
 
+  unary_parameters::Export constant_fill_record(size_t k, int64_t block) {
+    TORCH_CHECK(constant_bits[k] && block >= 0 && block < Grid::blocks(cout_r[k]),
+                "constant initialization has no prepared output block");
+    return {unary_parameters::ConstantFill{*constant_bits[k]}, 0,
+            uint32_t(std::min<int64_t>(128, cout_r[k] - block * 128))};
+  }
   unary_parameters::Export unary_record(const UnaryExport& output) {
     const size_t u = output.stage;
-    if (S[u].channel_init) {
-      const auto& copy = S[u].channel_init->value.assignments.at(0);
-      TORCH_CHECK(output.output < 2, "channel initialization has only placed and zero outputs");
-      return {output.output == 0 ? unary_parameters::Operation{unary_parameters::ChannelPlace{uint32_t(copy.first)}}
-                                 : unary_parameters::Operation{unary_parameters::ChannelZero{}},
-              0, uint32_t(copy.channels)};
+    if (S[u].row_init) {
+      if (std::holds_alternative<row_initialization::Constant>(*S[u].row_init)) {
+        TORCH_CHECK(output.output == 0, "constant initialization has only one logical output");
+        return constant_fill_record(u, 0);
+      }
+      const auto& copy = std::get<row_initialization::Copy>(*S[u].row_init).write.value.assignments.back();
+      TORCH_CHECK(output.output == 0, "channel initialization has only one placed output");
+      return {unary_parameters::ChannelPlace{uint32_t(copy.first)},0,uint32_t(copy.channels)};
     }
     const auto& n = node(u);
     const auto& name = n.op.schema().name();
@@ -2509,32 +4851,76 @@ struct Exec : ExecBase {
     window_exports::write_packet(reinterpret_cast<uint32_t*>(object), export_streams[k].value(), {g.wp, g.H, g.m_total},
                                  uint32_t(cout_r[k]), list);
   }
+  // Declared once before lowering; publication runs after the transposed
+  // convolution's finish_node has released its tensor arguments.
+  bool compact_tconv_sigmoid(size_t k) const { return compact_sigmoid[k]; }
+  bool declares_whole_out_rows(size_t k) const {
+    return compact_tconv_sigmoid(k) || S[k].handler->prepare_inputs==&Exec::prepare_sum_inputs;
+  }
+  bool declare_compact_tconv_sigmoid(size_t k) {
+    const int p=S[k].src;
+    if (p<0 || !tc[size_t(p)]) return false;
+    // k4[] describes ordinary, non-transposed convolution only.
+    const auto weight=weight_shape(size_t(p));
+    if (weight[2]!=4 || weight[3]!=4) return false;
+    const auto* x=tensor_arg(node(k),0);
+    return node(k).op.schema().name()=="aten::sigmoid" && x && x->dim()==4 &&
+        x->size(1)==3 && x->size(2)==128 && x->size(3)==128 && !x->storage_offset();
+  }
   void streams_unary(size_t k) {
+    if (compact_tconv_sigmoid(k)) {
+      const auto& layout=output_plans[k]->rows;
+      const std::array<int64_t,4> shape{g.B,3,g.H,g.W};
+      const auto base=row_copy::pixel(layout,shape,0,0,0,0);
+      const auto pitch=layout.wp*layout.row_stride*2;
+      const auto suffix=std::to_string(g.B)+"_"+std::to_string(g.H)+"_"+std::to_string(base)+"_"+std::to_string(pitch);
+      const auto args="--loss-reduce sigmoid,"+std::to_string(g.B)+","+std::to_string(g.H)+","+std::to_string(base)+","+std::to_string(pitch);
+      sk[k].push_back(stream.size());
+      stream.push_back({"float_reduce",program_stream::catalogue().submission_key("float_reduce","sigmoid_"+suffix),args});
+      return;
+    }
     if (!unary_passes[k]) return;
     sk[k].push_back(stream.size());
     add_stream(stream, unary_passes[k]->stream.recipe);
   }
   void host_unary(size_t k) {
     if (!unary_passes[k]) return;
-    auto packet = acquire_packed(kObj);
-    std::vector<unary_parameters::Export> outputs;
-    for (size_t output = 0; output < size_t(unary_exports(k).count); ++output)
-      outputs.push_back(unary_record({k, output}));
-    window_exports::write_packet(static_cast<uint32_t*>(packet->ptr), unary_passes[k]->stream.recipe,
-                                 {g.wp, g.H, g.m_total}, uint32_t(cout_r[size_t(S[k].src)]), outputs);
-    sync(packet);
-    bbuf[k].push_back(std::move(packet));
+    auto layout = prologue_key(g);
+    layout.add(k);
+    PacketBuild packet("fwd_unary", nullptr, layout, kObj);
+    packet.encoded(0, 0, [&](uint8_t* p) {
+      std::vector<unary_parameters::Export> outputs;
+      for (size_t output = 0; output < size_t(unary_exports(k).count); ++output)
+        outputs.push_back(unary_record({k, output}));
+      window_exports::write_packet(reinterpret_cast<uint32_t*>(p), unary_passes[k]->stream.recipe,
+                                   {g.wp, g.H, g.m_total}, uint32_t(cout_r[size_t(S[k].src)]), outputs);
+    });
+    packet.finish();
+    bbuf[k].push_back(packet.bb);
   }
   void bind_unary(size_t k) {
+    if (compact_tconv_sigmoid(k)) {
+      const auto producer=size_t(S[k].src);
+      TORCH_CHECK(out[producer]->bo!=out[k]->bo,"sigmoid.out must preserve the raw tconv BO");
+      auto& bindings=targets[sk[k].at(0)];
+      bindings[0]={{out[producer]->bo,0}};
+      bindings[2]={{out[k]->bo,0}};
+      return;
+    }
     if (!unary_passes[k]) return;
     const size_t producer = size_t(S[k].src);
     auto& target = targets[sk[k].at(0)];
     target[0] = {g.block(out[producer], cout[producer], 0)};
     target[1] = {{bbuf[k].at(0)->bo, 0}};
+    // Bound: one export tile per unary output (op count, not size).
     for (size_t output = 0; output < size_t(unary_exports(k).count); ++output)
       target[2].push_back(g.block(unary_output({k, output}), cout[k], 0, true));
   }
   void declare_unary_program_stages(size_t k) {
+    if (compact_tconv_sigmoid(k)) {
+      program_stages.emplace_back(program_stream::catalogue().select_handler("float_reduce","relu").needs);
+      return;
+    }
     if (unary_passes[k]) program_stages.emplace_back(unary_passes[k]->stream.needs);
   }
 
@@ -2580,10 +4966,39 @@ struct Exec : ExecBase {
     // Per block: chunk c's object of source j at object 2 c + j, then the
     // exports' packet (one 64-channel plane: declare_unary_relations).
     const int64_t cb = Grid::bw(cin[k]) / 64;
+    auto controls = prologue_key(g);
+    controls.add(cin[k], S[k].subtract, bool(constant_prologues[k]));
+    bool device_controls = false;
+    for (size_t j = 0; j < 2; ++j) {
+      const auto& s = src[k][j];
+      controls.add(s.coef, s.raw);
+      if (s.coef) device_controls = true;
+      else if (!s.raw) append_prologue(controls, s.seg ? &*s.seg : nullptr, channels[j]);
+    }
+    if (constant_prologues[k]) {
+      controls.add(constant_prologues[k]->index());
+      std::visit([&](const auto& p) {
+        using P = std::decay_t<decltype(p)>;
+        if constexpr (std::is_same_v<P, AffinePrologue>) {
+          controls.add(p.scale.size(), p.shift.size());
+          for (auto v : p.scale) controls.add(v);
+          for (float v : p.shift) controls.add(std::bit_cast<uint32_t>(v));
+        } else {
+          controls.add(p.pieces.size());
+          for (const auto& v : p.pieces) controls.add(v[0], v[1], v[2]);
+        }
+      }, *constant_prologues[k]);
+    }
+    // Bound: one B packet per 128-channel input block (banked per block
+    // at bind); host packets for one replayed sum, no streams.
     for (int64_t ob = 0; ob < Grid::blocks(cin[k]); ++ob) {
+      PacketKey layout;
+      layout.add(k, ob, cb, bool(stats[k]), !exports[k].empty());
       // Statistics (a mean): the geometry object last (conv3x3w B_stat_tap).
-      auto bb = acquire_packed(static_cast<size_t>(2 * cb + (exports[k].empty() ? 0 : 1) + (stats[k] ? 1 : 0)) * kObj);
-      auto* b = static_cast<uint8_t*>(bb->ptr);
+      PacketBuild packet("fwd_sum", nullptr, layout,
+                         size_t(2 * cb + !exports[k].empty() + bool(stats[k])) * kObj);
+      auto* b = packet.bytes;
+      packet.update.field(0, device_controls ? std::nullopt : std::optional<PacketSignature>{{controls, {}}}, [&] {
       for (int64_t ch = 0; ch < cb; ++ch) {
         // Each source's own channels: its prologue zeroes channels past them,
         // and a product's broadcast source has one.
@@ -2592,10 +5007,11 @@ struct Exec : ExecBase {
         if (S[k].subtract) negate_prologue(b + static_cast<size_t>(ch * 2 + 1) * kObj);
         if (constant_prologues[k]) write_constant_prologue(b + static_cast<size_t>(ch * 2) * kObj, *constant_prologues[k], ob * cb + ch);
       }
-      if (!exports[k].empty()) write_export_packet(k, b + static_cast<size_t>(2 * cb) * kObj);
       if (stats[k]) object(b + static_cast<size_t>(2 * cb) * kObj, Src{}, 0, cin[k]);
-      bbuf[k].push_back(bb);
-      sync(bb);
+      });
+      if (!exports[k].empty()) packet.encoded(1, size_t(2 * cb) * kObj, [&](uint8_t* p) { write_export_packet(k, p); });
+      packet.finish();
+      bbuf[k].push_back(packet.bb);
     }
   }
 
@@ -2603,39 +5019,50 @@ struct Exec : ExecBase {
 
   void host_coef(size_t k) {
     auto& n = node(k);
-    // Per block the coef parameter object (conv3x3w.py --coef): float gamma
-    // at 0, beta at 1024, {1/count, eps} at 2048, backward = 0 at 2056, the
-    // consumer's prologue header at 3072.
-    const int64_t cbw = Grid::bw(cin[k]);
-    std::array<at::Tensor, 2> f;
-    for (int i : {1, 2}) {
-      const auto& t = *tensor_arg(n, size_t(i));
-      ensure_host_current(t);
-      f[size_t(i - 1)] = cpu_alias(t).to(at::kFloat).contiguous();
-    }
+    // Per target and block the coef parameter object (conv3x3w.py --coef):
+    // float gamma at 0, beta at 1024 (fields the optimizer writes: the
+    // objects live across steps, adam_engine::CoefficientObjects), {1/count,
+    // eps} at 2048, backward = 0 at 2056, the consumer's prologue header at
+    // 3072 (this chain's bytes, written only when they change).
+    const int64_t cbw = Grid::bw(cin[k]), blocks = Grid::blocks(cin[k]);
+    const at::Tensor *weight = tensor_arg(n, 1), *bias = tensor_arg(n, 2);
+    TORCH_CHECK(weight && bias, "conv chain: a BatchNorm coefficient stage without weight and bias");
+    const std::vector<const at::Tensor*> parameters{weight, bias};
+    auto objects = adam_engine::coefficient_objects(adam_engine::CoefficientObjects::Kind::Forward, parameters,
+                                                    cin_r[k], cbw, int64_t(coef[k].size()));
+    bool dirty = adam_engine::refresh_coefficient_fields(*objects, parameters, "host_coef", n.seq);
     // param[k]: per coefficient target its blocks (the prologue header is
     // the target's); saved[k]: per block, written by the first target's run.
-    const int64_t blocks = Grid::blocks(cin[k]);
-    for (const auto& target : coef[k])
-      for (int64_t ib = 0; ib < blocks; ++ib) {
-        auto pp = acquire_packed(kObj);
-        auto* p = static_cast<uint8_t*>(pp->ptr);
-        std::memset(p, 0, kObj);
-        for (size_t i = 0; i < 2; ++i)
-          std::memcpy(p + (i == 0 ? 0 : 1024), f[i].const_data_ptr<float>() + ib * cbw,
-                      static_cast<size_t>(std::clamp<int64_t>(cin_r[k] - ib * cbw, 0, cbw)) * sizeof(float));
-        const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[7].toDouble())};
-        std::memcpy(p + 2048, hdr_f, sizeof hdr_f);
-        std::vector<uint8_t> o(kObj);
-        Src geo;
-        if (target.slope != 1.f) geo.seg = act_segment(target.slope);
+    const size_t begin = size_t(objects->host_begin);
+    for (size_t t = 0; t < coef[k].size(); ++t) {
+      std::vector<uint8_t> o(kObj);
+      Src geo;
+      if (coef[k][t].epilogue)
+        std::memcpy(o.data() + 3072, coef[k][t].epilogue->header.data(), 32);
+      else {
+        if (coef[k][t].slope != 1.f) geo.seg = act_segment(coef[k][t].slope);
         object(o.data(), geo, 0, cin[k]);
-        std::memcpy(p + 3072, o.data() + 3072, 32);
-        param[k].push_back(pp);
-        sync(pp);
       }
-    for (int64_t ib = 0; ib < blocks; ++ib)
-      saved[k].push_back(acquire_npu_out(kObj));  // the backward parameter object it saves mean, invstd into
+      for (int64_t ib = 0; ib < blocks; ++ib) {
+        std::vector<uint8_t> chain(size_t(kObj) - begin, 0);
+        const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[7].toDouble())};
+        std::memcpy(chain.data() + (2048 - begin), hdr_f, sizeof hdr_f);
+        std::memcpy(chain.data() + (3072 - begin), o.data() + 3072, 32);
+        const size_t index = t * size_t(blocks) + size_t(ib);
+        dirty |= adam_engine::write_coefficient_host_bytes(*objects, index, std::move(chain));
+        param[k].push_back(objects->views.at(index));
+      }
+    }
+    if (dirty) sync(objects->buffer);
+    for (int64_t ib = 0; ib < blocks; ++ib) {
+      saved[k].push_back(acquire_npu_out(kObj));
+      folded_affines[k].push_back(acquire_npu_out(kObj));
+      if (auto owned=std::find_if(coef[k].begin(),coef[k].end(),[](const auto& target){return target.owned;}); owned!=coef[k].end()) {
+        const auto& plan=coefficient_plans[k].at(size_t(owned-coef[k].begin()));
+        owned_coefficient[k].push_back(acquire_npu_out(coefficient_layout::owned_sink_bytes(
+            plan.layout, plan.descriptor.coef, kObj)));
+      }
+    }
   }
 
   void results_pool(size_t k) {
@@ -2655,7 +5082,7 @@ struct Exec : ExecBase {
     const auto buf = out[k];
     const int64_t B = g.B, H = g.H, W = g.W, wph = g.wp, W2 = x.size(3);
     const int64_t K = psh[k].k, ps = psh[k].s, pp = psh[k].p;
-    auto job = std::make_shared<DeferredHostJob>([dst, buf, B, H, W, wph, W2, c, cr, K, ps, pp]() mutable {
+    auto job = pool_index_host_observer([dst, buf, B, H, W, wph, W2, c, cr, K, ps, pp]() mutable {
       TORCH_CHECK(shim_bo_sync_from_device(buf->bo) == 0, "failed to sync pool index rows: ", shim_last_error());
       const auto* rows = static_cast<const uint16_t*>(buf->ptr);
       auto* o = dst.data_ptr<int64_t>();
@@ -2689,13 +5116,42 @@ struct Exec : ExecBase {
     const std::string kind = S[size_t(p)].handler->kind;
     if (kind != "add" && kind != "unary") return skip("a mean without supported producer rows");
     stats[kind == "add" ? size_t(p) : k] = true;
+    return declare_mean_fold(k);
+  }
+  // The fold's final frame divides by the exact element count and rounds to
+  // BF16 once (a BF16 mean), or keeps the FP32 total (sum(dtype=float32)).
+  bool declare_mean_fold(size_t k) {
+    const auto& meta = node(k).out_meta.at(0);
+    if (!meta.sizes.empty() || (S[k].total ? meta.dtype != at::kFloat : meta.dtype != at::kBFloat16))
+      return skip("a mean without a device fold result type");
+    const size_t source = stats[k] ? k : size_t(S[k].src);
+    const int64_t width = Grid::bw(cout[source]), channels = cin_r[k];
+    const auto blocks = Grid::blocks(cout[source]);
+    const auto count = adam_layout::layout_product(adam_layout::layout_product(g.B, g.H), adam_layout::layout_product(g.W, channels));
+    if (channels <= 0 || width <= 0 || width > 128 || channels > blocks * width || (!S[k].total && count > (int64_t(1) << 24)))
+      return skip("a mean outside its exact device fold");
+    const auto planes = (channels-1)/width+1;
+    if (size_t(planes) > (size_t(1)<<28)/kSumBytes || planes >= 512)
+      return skip("statistics exceed the streaming fold argument region");
+    mean_folds[k] = MeanFold{source, size_t(planes)*kSumBytes, 0,
+        std::to_string(channels)+","+std::to_string(width)+","+std::to_string(kSumBytes)+","+
+        std::to_string(S[k].total?1:count)+","+std::to_string(!S[k].total), {}};
     return true;
   }
   void declare_mean_output(size_t k) {
     if (stats[k]) output_plans[k] = g.output_plan(g.gs * kSumGroupRows, cout[k]);
   }
-  void allocate_mean(size_t k) { if (stats[k]) allocate_rows(k); }
+  void allocate_mean(size_t k) {
+    if (stats[k]) allocate_rows(k);
+    auto& fold = mean_folds.at(k).value();
+    const auto& meta = node(k).out_meta.at(0);
+    fold.result = xdna_empty_like_shape(std::vector<c10::SymInt>(meta.sizes.begin(), meta.sizes.end()), meta.dtype);
+    prepare_npu_output(fold.result);
+    const auto* allocation = allocation_from_tensor(fold.result);
+    TORCH_CHECK(allocation && allocation->bo && allocation->bytes >= 4, "a mean result has no four-byte device word");
+  }
   void declare_mean_stream(size_t k) {
+    TORCH_CHECK(mean_folds.at(k), "a mean stage has no declared device fold");
     if (!stats[k]) return;
     const auto& value = row_values.at(size_t(S[k].src));
     TORCH_CHECK(value && std::holds_alternative<forward_row_values::Identity>(value->transform),
@@ -2708,37 +5164,52 @@ struct Exec : ExecBase {
     mean_passes[k] = program_stream::Required<WindowStream>{window_stream::describe(required.recipe, inputs), required.needs};
   }
   void streams_mean(size_t k) {
-    if (!stats[k]) return;
-    const auto& descriptor = mean_passes.at(k).value().recipe;
-    for (int64_t block = 0; block < Grid::blocks(cout[k]); ++block) {
-      sk[k].push_back(stream.size());
-      add_stream(stream, descriptor);
+    if (stats[k]) {
+      // One template replayed per 128-channel block (two or more blocks);
+      // a single block stays a single direct stream. No per-block fan-out.
+      const auto& descriptor = mean_passes.at(k).value().recipe;
+      if (Grid::blocks(cout[k]) >= 2) {
+        auto replay = descriptor;
+        replay.block_replay = Grid::blocks(cout[k]);
+        sk[k].push_back(stream.size());
+        add_stream(stream, replay);
+      } else {
+        sk[k].push_back(stream.size());
+        add_stream(stream, descriptor);
+      }
     }
+    // After the stream that writes the sums (this pass, or the earlier add
+    // producer's), in the same ordered submission list.
+    auto& fold = mean_folds.at(k).value();
+    const auto& catalogue = program_stream::catalogue();
+    auto key = "float_reduce_stats_" + fold.fields;
+    std::replace(key.begin(),key.end(),',','_');
+    fold.first_stream = stream.size();
+    stream.push_back({"float_reduce", catalogue.submission_key("float_reduce",key), "--loss-reduce "+fold.fields});
   }
   void host_mean(size_t k) { if (stats[k]) host_sum_sources(k, {cin_r[k], cin_r[k]}); }
-  void bind_mean(size_t k) { if (stats[k]) bind_sum_inputs(k); }
+  void bind_mean(size_t k) {
+    if (stats[k]) bind_sum_inputs(k);
+    const auto& fold = mean_folds.at(k).value();
+    const auto& sums = stat.at(fold.statistics);
+    TORCH_CHECK(!sums.empty() && sums[0]->parent && sums[0]->parent->bytes>=fold.bytes,
+                "streaming mean lost its statistics owner");
+    targets.at(fold.first_stream) = {{0, {{sums[0]->parent->bo, 0}}},
+        {2, {{allocation_from_tensor(fold.result)->bo, 0}}}};
+  }
   void declare_mean_program_stages(size_t k) {
-    if (stats[k]) program_stages.insert(program_stages.end(), size_t(Grid::blocks(cout[k])), mean_passes.at(k).value().needs);
-  }
-  void mean_from_statistics(size_t k, const XdnaChannelStats& st) {
-    // Accumulate the existing per-channel FP32 results and round only once.
-    double total = 0;
-    for (int64_t c = 0; c < cin_r[k]; ++c) total += st.sum[size_t(c)];
-    mean_value[k] = S[k].total ? float(total) : float(total / (st.count * double(cin_r[k])));
-    g_mean_stages.fetch_add(1, std::memory_order_relaxed);
-  }
-  void publish_mean_statistics(size_t k, size_t source, XdnaChannelStats& st) {
-    if (S[source].handler->publish_statistics != &Exec::publish_mean_statistics || size_t(S[source].src) != k) return;
-    mean_from_statistics(source, st);
+    // One replayed stage per op (or one direct stage); the block walk lives
+    // in the banked template, not in the stage list.
+    if (stats[k]) program_stages.insert(program_stages.end(), size_t(1), mean_passes.at(k).value().needs);
+    program_stages.emplace_back(program_stream::catalogue().select_handler("float_reduce", "stats").needs);
   }
   void results_mean(size_t k) {
-    if (stats[k]) {
-      const auto sums = read_statistics(k);
-      TORCH_CHECK(sums, "a reduction pass has no statistics buffer");
-      mean_from_statistics(k, *sums);
-    }
+    auto& fold = mean_folds.at(k).value();
+    TORCH_CHECK(fold.result.defined(), "a mean stage has no device result");
+    mark_device_dirty(fold.result);
+    g_mean_stages.fetch_add(1, std::memory_order_relaxed);
     std::vector<at::Tensor> res;
-    res.push_back(host_result(node(k).out_meta[0], &mean_value[k]));
+    res.push_back(std::move(fold.result));
     finish_node(node(k), std::move(res));
   }
   bool prepare_mean_inputs(size_t k) {
@@ -2766,6 +5237,9 @@ struct Exec : ExecBase {
     }
     st.coef_mean.resize(size_t(cout_r[k]));
     st.coef_invstd.resize(size_t(cout_r[k]));
+    st.coef_affine = folded_affines[source];
+    st.coef_width = size_t(cbw);
+    st.coef_epilogues = written_epilogues[source];
   }
 
   std::shared_ptr<XdnaChannelStats> read_statistics(size_t k) {
@@ -2784,6 +5258,49 @@ struct Exec : ExecBase {
     return st;
   }
 
+  std::optional<PreparedNodeResults::PreservedRows> preserved_alias_input(size_t k) {
+    if (node(k).out_meta.size()!=1 || node(k).out_meta[0].alias_arg<0) return std::nullopt;
+    // out= destinations are weak writes, not retained node.inputs. Resolve
+    // the original argument views just as publication does at their event.
+    torch::jit::Stack arguments;
+    const auto alias=size_t(node(k).out_meta[0].alias_arg);
+    if (!node_arguments(node(k),arguments) || alias>=arguments.size() || !arguments[alias].isTensor()) return std::nullopt;
+    const auto* target=&arguments[alias].toTensor();
+    if (!is_xdna(*target)) return std::nullopt;
+    const auto snapshot=[&](const step_graph::Read& read,const allocation_version::Stamp& stamp,
+                            const std::shared_ptr<Conv3x3wPacked>& buffer)
+        ->std::optional<PreparedNodeResults::PreservedRows> {
+      if (!read.argument.elements.empty()) return std::nullopt;
+      const auto* input=read.argument.index<arguments.size() && arguments[read.argument.index].isTensor() ?
+          &arguments[read.argument.index].toTensor() : nullptr;
+      auto* allocation=input && is_xdna(*input) ? xdna_allocation_of(input->storage().unsafeGetStorageImpl()) : nullptr;
+      if (!allocation || input->storage().unsafeGetStorageImpl()!=target->storage().unsafeGetStorageImpl() ||
+          input->dim()!=4 || input->is_neg() || input->is_conj() || !allocation_matches(stamp,*allocation) ||
+          !tensor_view_matches(*input,read.view) ||
+          !prepared_results::whole_alias(prepared_output_view(*input),prepared_output_view(*target),
+                                        target->storage().nbytes(),allocation->bytes)) return std::nullopt;
+      // This input was produced by a declared prefix and the consuming stream
+      // has completed. Retain its immutable private rows, not the destination
+      // tensor, its old CPU reader, or an unexecuted producer.
+      return PreparedNodeResults::PreservedRows{stamp,g.rows_tensor(buffer,input->size(1))};
+    };
+    for (size_t input=0;input<2;++input) {
+      if (const auto& field=field_rows_sources[k][input];field && field->prepared) {
+        const auto& prepared=*field->prepared;
+        if (!prepared.source.transform && (!prepared.source.view || prepared.source.view->identity()) &&
+            state_rows_operand_current(prepared.source))
+          if (auto saved=snapshot(field->declaration.read,prepared.source.field->stamp,prepared.rows)) return saved;
+      }
+      if (const auto& raw=raw_rows_sources[k][input];raw && raw->prepared) {
+        const auto& prepared=*raw->prepared;
+        if ((!raw->declaration.view || raw->declaration.view->identity()) &&
+            adam_engine::raw_dw_operand_current(prepared.source))
+          if (auto saved=snapshot(raw->declaration.read,prepared.source.stamp,prepared.rows)) return saved;
+      }
+    }
+    return std::nullopt;
+  }
+
   void results_rows(size_t k) {
     // A sum stream enables the prologue of both sources, which zeroes them at
     // the grid's padding positions, so every sum output (an activation copy,
@@ -2793,28 +5310,57 @@ struct Exec : ExecBase {
     // a constant prologue writes only real channels), so the row's channels
     // past cout_r read 0: a 1- or 3-channel loss gradient is a dW's dY too.
     const bool sum = std::string(S[k].handler->kind) == "add";
-    auto r = g.rows_tensor(out[k], cout_r[k], 0, sum);
-    if (sum) virtual_value_of(r)->rows->zero_channels = true;
-    auto st = read_statistics(k);
-    if (st) {
-      for (size_t source = 0; source < n_st; ++source)
-        if (const auto publish = S[source].handler->publish_statistics) (this->*publish)(k, source, *st);
-    }
-    if (!node(k).out_meta.empty() && node(k).out_meta[0].alias_arg > 0) {
-      // An out= overload (mul.out): the rows publish into that allocation.
-      // Its statistics (a mean's) were published above.
-      publish_out_rows(node(k), std::move(r));
-      return;
-    }
-    if (!node(k).out_meta.empty() && node(k).out_meta[0].alias_arg == 0) {
-      // In place (add_): self becomes the rows, as the eager rows add does.
-      auto* allocation = allocation_from_tensor(*tensor_arg(node(k), 0));
-      {
-        std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
-        allocation->virtual_value = virtual_value_of(r);
+    const bool widened = sum && cout_r[k]<=64 && cout[k]==128;
+    auto r = g.rows_tensor(out[k], cout_r[k], widened?128:0, sum);
+    if (plain_conv_c3_word[k]) virtual_value_of(r)->rows->initialized_c3_word=true;
+    if (sum) {
+      auto& rows=*virtual_value_of(r)->rows;
+      rows.zero_channels=true;
+      if (widened) {
+        rows.block_stride=output_plans[k]->rows.block_stride;
+        TORCH_CHECK(rows.npu && rows.npu->bo && rows.buffer && rows.rows==g.m_total &&
+            slice_sum_handoff::publication(g.groups,rows.wp,rows.rows,rows.row_stride,rows.npu->bytes,
+                                          rows.zero_padding,rows.zero_channels),
+            "Widened slice sum did not publish a complete dW raster");
       }
-      ++allocation->write_epoch;
-      finish_node(node(k), {});
+    }
+    std::shared_ptr<XdnaChannelStats> st;
+    if (host_statistics[k]) {
+      size_t reader = n_st, readers = 0;
+      for (size_t source = 0; source < n_st; ++source)
+        if (S[source].handler->publish_statistics && S[source].src == int(k)) {
+          reader = source;
+          ++readers;
+        }
+      if (lazy_debug() && readers == 1)
+        std::fprintf(stderr, "lazy BN #%lu coef results: narrow=%zu saves=%zu affines=%zu\n",
+                     (unsigned long)node(reader).seq, coefficient_saves[reader].size(), saved[reader].size(), folded_affines[reader].size());
+      if (readers == 1 && !coefficient_saves[reader].empty() && saved[reader].size() == 1 &&
+          folded_affines[reader].size() == 1) {
+        st = std::make_shared<XdnaChannelStats>();
+        st->count = double(g.B * g.H * g.W);
+        st->deferred_sums = stat[k];
+        st->coef_owner = node(reader).seq;
+        st->running_read_stamps = running_read_stamps[reader];
+        st->exact_coef = saved[reader][0];
+        st->coef_affine = folded_affines[reader];
+        st->coef_width = size_t(Grid::bw(cout[k]));
+        st->coef_epilogues = written_epilogues[reader];
+        for (auto& result : coefficient_results[reader]) mark_device_dirty(result);
+        st->coef_saves = std::move(coefficient_results[reader]);
+      } else if ((st = read_statistics(k))) {
+        for (size_t source = 0; source < n_st; ++source)
+          if (const auto publish = S[source].handler->publish_statistics) (this->*publish)(k, source, *st);
+      }
+    }
+    if (sum && !node(k).out_meta.empty() && node(k).out_meta[0].alias_arg >= 0) {
+      // An early submission may cross an older host reader of this target.
+      // Keep its destination untouched until the original mutation event.
+      std::vector<at::Tensor> results;
+      results.push_back(std::move(r));
+      auto preserved=preserved_alias_input(k);
+      stage_node_results(node(k), std::move(results));
+      std::get<PreparedNodeResults::Rows>(node(k).prepared_results->values[0]).preserved=std::move(preserved);
       return;
     }
     if (st) attach_channel_stats(r, std::move(st));
@@ -2824,8 +5370,26 @@ struct Exec : ExecBase {
   }
 
   conv_input_geometry::Shape stage_shape(size_t k) { return shape(*tensor_arg(node(k), 0)); }
+  conv_input_geometry::Shape layout_shape(size_t k) {
+    const auto& init=S[k].row_init.value();
+    if (const auto* constant=std::get_if<row_initialization::Constant>(&init)) {
+      const auto& sizes=constant->geometry ? constant->geometry->sizes : constant->target.view.sizes;
+      return {sizes[0],sizes[1],sizes[2],sizes[3]};
+    }
+    const auto& source=std::get<row_initialization::Copy>(init).write.value.assignments.back();
+    if (source.source_geometry) {
+      const auto& sizes=source.source_geometry->sizes;
+      return {sizes[0],sizes[1],sizes[2],sizes[3]};
+    }
+    return stage_shape(k);
+  }
 
   void declare_conv_geometry(size_t k) {
+    if (S[k].pixel_matrix) {
+      k1[k]=!S[k].pixel_matrix->transpose();
+      if (!x0) { x0=input_shape(k);k0=k; }
+      return;
+    }
     if (S[k].im2col) {
       const auto& n = node(k);
       const auto st = n.inputs[3].toIntVector(), pd = n.inputs[4].toIntVector();
@@ -2871,6 +5435,11 @@ struct Exec : ExecBase {
     return S[k].scalar.empty() ? tensor_arg(node(k), j)->size(1) : add_operand(k).size(1);
   }
   void declare_conv_channels(size_t k) {
+    if (S[k].pixel_matrix) {
+      cout_r[k]=S[k].pixel_matrix->output_channels();
+      if (node(k).inputs[2].isTensor()) bias[k]=&node(k).inputs[2].toTensor();
+      return;
+    }
     // A transposed conv's weight is (cin, cout, 4, 4).
     cout_r[k] = tensor_arg(node(k), 1)->size(tc[k] ? 1 : 0);
     if (node(k).inputs[2].isTensor() && node(k).inputs[2].toTensor().defined())
@@ -2880,6 +5449,7 @@ struct Exec : ExecBase {
   bool declare_coefficient_relations(size_t b) {
     if (S[b].src < 0 || size_t(S[b].src) >= n_st) return skip("coefficient source has no declared stage");
     stats[size_t(S[b].src)] = true;
+    host_statistics[size_t(S[b].src)] = true;
     std::vector<std::pair<int, float>> via{{int(b), 1.f}};
     for (int a : users[b])
       if (const auto activation = S[size_t(a)].handler->coefficient_activation)
@@ -2905,7 +5475,7 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       // The handler's grid input, not argument 0: c - x has its 0-d constant
       // there (the planner's "rsub"), and the whole submission fell back.
-      if (!tensor_arg(node(k), 0)) return skip_stage(k, "not one grid: no tensor input");
+      if (!tensor_arg(node(k), 0) && !S[k].row_init) return skip_stage(k, "not one grid: no tensor input");
       conv_input_geometry::Shape dims;
       try {
         dims = (this->*S[k].handler->geometry_input)(k);
@@ -2944,16 +5514,15 @@ struct Exec : ExecBase {
       const auto& x = *tensor_arg(node(k), 0);
       const auto& w = *tensor_arg(node(k), 1);
       if (shifted_input(k)) {
-        ic[k] = stem_shift_operands(x, w, plan.stride[0], plan.padding[0],
+        ic[k] = stem_shift_input(x, w.size(2), plan.stride[0], plan.padding[0],
                                     Grid(plan.input[0], plan.input[2], plan.input[3]));
         TORCH_CHECK(ic[k], "stem input preparation disagrees with its geometry plan");
       } else {
         const std::vector<c10::SymInt> stride(plan.stride.begin(), plan.stride.end());
         const std::vector<c10::SymInt> padding(plan.padding.begin(), plan.padding.end());
-        ic[k] = im2col_operands(x, w, stride, padding);
+        ic[k] = im2col_input(x, w.size(2), stride, padding);
       }
-      TORCH_CHECK(shape(ic[k]->first) == plan.input && shape(ic[k]->second) == plan.weight,
-                  "prepared convolution operands disagree with their geometry plan");
+      TORCH_CHECK(shape(*ic[k]) == plan.input,"prepared convolution input disagrees with its geometry plan");
     }
   }
 
@@ -2967,11 +5536,17 @@ struct Exec : ExecBase {
   void declare_sum_output(size_t k) {
     declare_rows(k, g.output_plan(g.gs * kSumGroupRows, cout[k]));
   }
+  int64_t pool_suffix_groups(size_t k) const {
+    return mx[k] || cout[k] != Grid::bw(cin[k]) ? 0 :
+        window_stream::compact_pool_suffix(g.B, 2*g.H, 2*g.W+2, Grid::bw(cin[k]), g.read_rows);
+  }
   void declare_pool_output(size_t k) {
     const int64_t rs = 2 * cout[k];
     const size_t lead = mx[k] ? size_t((g.wp + 1) * rs * 2) : 0;
+    const auto suffix = pool_suffix_groups(k);
     const size_t written = mx[k] ? lead + size_t(g.groups * R::kGroupOutRows * rs * 2)
-                                : size_t(pool_plan(g.B, 2 * g.H, 2 * g.W + 2).units * 64 * rs * 2);
+        : suffix ? size_t((g.m_total + suffix * R::kGroupOutRows) * rs * 2)
+                 : size_t(pool_plan(g.B, 2 * g.H, 2 * g.W + 2).units * 64 * rs * 2);
     const size_t bytes = std::max(written, size_t(g.read_rows * rs * 2));
     auto plan = window_inputs::output_buffer(g.row_storage(cout[k], bytes, rs), 1, bytes, lead, written);
     TORCH_CHECK(plan, "pool output has an invalid storage declaration");
@@ -2987,6 +5562,13 @@ struct Exec : ExecBase {
   }
   // A unary stage's rows keep its conv's tile layout (row stride, margins).
   void declare_unary_output(size_t k) {
+    if (compact_tconv_sigmoid(k)) {
+      const auto& src=output_plans.at(size_t(S[k].src)).value();
+      TORCH_CHECK(src.blocks==1 && src.rows.row_stride==64 && src.rows.wp==130,
+                  "compact sigmoid requires the K4 merge C64 raster");
+      declare_rows(k,src);
+      return;
+    }
     const size_t c = unary_passes[k] ? k : size_t(S[k].src);
     declare_rows(k, g.output_plan(g.conv_groups(cout[c]) * R::kGroupOutRows, cout[c]));
   }
@@ -3006,7 +5588,6 @@ struct Exec : ExecBase {
     if (!allocation.additional.empty()) unary_buffer[k] = std::move(allocation.additional.at(0));
   }
   const std::shared_ptr<Conv3x3wPacked>& unary_output(const UnaryExport& output) const {
-    if (S[output.stage].channel_init && output.output == 1) return layout_zero.at(output.stage);
     return output.output == 0 ? out.at(output.stage) : unary_buffer.at(output.stage);
   }
   void allocate_pool(size_t k) {
@@ -3026,19 +5607,21 @@ struct Exec : ExecBase {
   }
 
   bool buffers() {
-    // C > 128: a stage runs per 128-channel block (Grid::blocks): a conv one
-    // stream per output block (all input chunks each), a sum one per block, a
-    // BatchNorm one coef run per (its block, consumer block).
-    // TODO(step 5): one coef run per BatchNorm for all blocks and consumer
-    // blocks (design: coef over several S regions + a DMA copy of the prologue
-    // objects); now a BatchNorm of C feeding a conv of cout costs
-    // blocks(C) * blocks(cout) coef runs (~0.35 ms each).  Revisit when the
-    // NPU-resident profile shows them.
+    // C > 128: ceil(C/128) channel blocks (Grid::blocks). Each op keeps one
+    // stream replayed per block (conv, sum, mean, strided and transposed
+    // convs, cats, pools, phases, max, dW, coef).
     phase.emplace("npu_chain.fwd_buffers");
     for (size_t k = 0; k < n_st; ++k) {
       (this->*S[k].handler->allocate_output)(k);
-      if (stats[k])
-        for (int64_t o = 0; o < Grid::blocks(cout[k]); ++o) stat[k].push_back(acquire_npu_out(kSumBytes));
+      for (auto& input : input_projections[k])
+        if (input) input->rows = g.out(input->output);
+      if (stats[k]) {
+        const auto planes = Grid::blocks(cout[k]);
+        static_assert(kSumBytes % 4096 == 0);
+        auto owner = acquire_npu_out(adam_layout::layout_product(planes,kSumBytes));
+        for (int64_t o = 0; o < planes; ++o)
+          stat[k].push_back(packed_buffer::device_view(owner,size_t(o)*kSumBytes,kSumBytes));
+      }
     }
     return true;
   }
@@ -3065,6 +5648,11 @@ struct Exec : ExecBase {
     const size_t c = size_t(p);
     // A sum exports from its one 64-channel plane (window_exports::tile_shape).
     if (kind == "add" && Grid::bw(cout[c]) != 64) return skip("a unary export of a sum wider than 64 channels");
+    compact_sigmoid[k] = declare_compact_tconv_sigmoid(k);
+    if (compact_tconv_sigmoid(k)) {
+      cout[k]=cout[c];
+      return true; // standalone envelope stream after the merge, not an export tile
+    }
     const auto& x = *tensor_arg(node(k), 0);
     const int64_t hw = x.size(2) * x.size(3);
     // A 1x1 conv is the same window stream with only its centre tap: its
@@ -3082,7 +5670,11 @@ struct Exec : ExecBase {
   window_stream::Exports unary_exports(size_t k) const {
     const auto& op = node(k).op.schema().name();
     window_stream::Exports recipe;
-    if (S[k].channel_init) { recipe.count = 2; recipe.channel_layout = true; return recipe; }
+    if (S[k].row_init) {
+      recipe.count = 1;
+      recipe.channel_layout = true;
+      return recipe;
+    }
     recipe.count = int64_t(unary_parameters::output_count(S[k].unary_outputs));
     recipe.tanh = op == "aten::tanh";
     recipe.sigmoid = op == "aten::sigmoid";
@@ -3159,16 +5751,53 @@ struct Exec : ExecBase {
       }
     }
   }
+  #include "spatial_fold.inc"
+
   void declare_layout_geometry(size_t k) {
-    if (!x0) { x0 = stage_shape(k); k0 = k; }
+    if (!x0) { x0 = layout_shape(k); k0 = k; }
   }
   void declare_layout_channels(size_t k) {
-    TORCH_CHECK(S[k].channel_init, "channel initialization has no retained semantics");
-    cout_r[k] = S[k].channel_init->value.view.sizes[1];
+    TORCH_CHECK(S[k].row_init, "row initialization has no retained semantics");
+    cout_r[k] = row_initialization::view(*S[k].row_init).sizes[1];
   }
   void resolve_layout_inputs() {
+    const auto materialize = [&](size_t k) {
+      cout[k]=std::max<int64_t>(128,Grid::pad(cout_r[k]));
+      LayoutMaterialize result;
+      const auto append = [&](auto value,int64_t channels) {
+        auto recipe=window_stream::Materialize{g.conv_groups(128),g.wp,(channels+63)/64,unary_exports(k)};
+        result.passes.push_back({std::move(value),window_stream::require_program(std::move(recipe),program_stream::catalogue()),{}});
+      };
+      if (const auto* fill=std::get_if<row_initialization::Constant>(&*S[k].row_init)) {
+        // Bound: one raster tile per 128-channel output block (planner
+        // metadata for row initialization, no streams).
+        for (int64_t block=0;block<Grid::blocks(cout[k]);++block) {
+          if (std::holds_alternative<row_initialization::ZeroScalar>(fill->scalar))
+            result.rasters.push_back({block,false,{}});
+          else append(ConstantLayoutTile{block},std::min<int64_t>(128,cin_r[k]));
+        }
+      } else {
+        const auto& write=std::get<row_initialization::Copy>(*S[k].row_init).write;
+        const auto& copy=write.value;
+        row_initialization::CopyBasis basis=write.reads_previous_rows()
+            ? row_initialization::CopyBasis{row_initialization::FromWritten{}}
+            : row_initialization::CopyBasis{row_initialization::FromZero{}};
+        for (const auto& pass:row_initialization::copy_passes(copy.assignments.back(),cout_r[k],basis)) {
+          if (result.rasters.empty() || result.rasters.back().block!=pass.block)
+            result.rasters.push_back({pass.block,write.reads_previous_rows(),{}});
+          if (const auto* tile=std::get_if<row_initialization::CopyTile>(&pass.source))
+            result.rasters.back().bands.push_back(*tile);
+        }
+      }
+      TORCH_CHECK(!result.passes.empty() || !result.rasters.empty(),"channel initialization has no declared work");
+      layout_inputs[k]=std::move(result);
+    };
     for (size_t k = 0; k < n_st; ++k) {
-      if (!S[k].channel_init) continue;
+      if (!S[k].row_init) continue;
+      if (std::holds_alternative<row_initialization::Constant>(*S[k].row_init)) {
+        materialize(k);
+        continue;
+      }
       const int parent = S[k].src;
       std::optional<int64_t> columns;
       if (parent >= 0 && size_t(parent) < k)
@@ -3183,7 +5812,9 @@ struct Exec : ExecBase {
       // Only a finished raw producer tile is attachable. A backward unary's
       // derivative exists in export parts, not in its engine's raw gradient
       // tile. Materialize those finished rows instead of reusing raw gradients.
-      const bool attach = parent >= 0 && size_t(parent) < k && S[size_t(parent)].handler->describe_normal_recipe &&
+      const auto& initialization=std::get<row_initialization::Copy>(*S[k].row_init).write;
+      const bool attach = !S[k].input_projections[0] && !initialization.reads_previous_rows() &&
+          parent >= 0 && size_t(parent) < k && S[size_t(parent)].handler->describe_normal_recipe &&
           !stats[size_t(parent)] &&
           (!S[size_t(parent)].parts || (S[size_t(parent)].parts->inputs.size() == 1 && S[size_t(parent)].parts->inputs[0].up == 1)) &&
           !s2[size_t(parent)] && !tc[size_t(parent)] &&
@@ -3194,107 +5825,694 @@ struct Exec : ExecBase {
         const size_t producer = size_t(parent);
         layout_inputs[k] = LayoutAttachment{producer};
         cout[k] = *columns;
-        for (size_t output = 0; output < 2; ++output) exports[producer].push_back({k, output});
+        exports[producer].push_back({k,0});
         if (!export_recipes[producer].count) export_recipes[producer].count = 1;
         export_recipes[producer].include_outputs(unary_exports(k));
       } else {
-        cout[k] = 128;
-        auto recipe = window_stream::Materialize{g.conv_groups(128), g.wp, Grid::pad(cin_r[k]) / 64, unary_exports(k)};
-        layout_inputs[k] = window_stream::require_program(std::move(recipe), program_stream::catalogue());
+        materialize(k);
       }
     }
   }
   void declare_layout_output(size_t k) {
     TORCH_CHECK(layout_inputs[k], "channel initialization has no input interface declaration");
     declare_rows(k, g.output_plan(g.conv_groups(cout[k]) * R::kGroupOutRows, cout[k]));
+    if (auto* materialize=std::get_if<LayoutMaterialize>(&*layout_inputs[k]))
+      for (const auto& pass:materialize->passes)
+        if (const auto* copy=std::get_if<row_initialization::CopyPass>(&pass.value))
+          if (std::holds_alternative<row_initialization::Temporary>(copy->output)) {
+            materialize->temporary=g.output_plan(g.conv_groups(128)*R::kGroupOutRows,128);
+            break;
+          }
+    if (const auto* recipe=std::get_if<row_initialization::Copy>(&*S[k].row_init)) {
+      const auto* copy=&recipe->write;
+      if (copy->whole_target()) return;
+      if (const auto* ready=copy->ready_target()) {
+        layout_versions[k]=BoundaryVersionPlan{*ready,copy->value.view};
+        return;
+      }
+      if (const auto* argument=std::get_if<step_graph::Argument>(&copy->preserved().basis.origin)) {
+        RowWriteVersion::Basis basis=copy->reads_previous_rows()
+            ? RowWriteVersion::Basis{RowWriteVersion::Rows{copy->preserved().basis.view}}
+            : RowWriteVersion::Basis{RowWriteVersion::Zero{}};
+        layout_versions[k]=declare_row_write_version(*order.at(copy->preserved().basis.node),copy->preserved().basis.node,
+            *argument,copy->value.view,std::move(basis));
+      } else {
+        layout_versions[k]=OutputVersionPlan{copy->preserved().basis.node,order.at(copy->preserved().basis.node)->seq,
+            std::get<step_graph::Output>(copy->preserved().basis.origin),copy->value.view};
+      }
+    }
   }
   void allocate_layout(size_t k) {
-    const auto& plan = output_plans[k].value();
-    auto buffers = g.allocate_outputs(output_storage::Plan(plan, {plan}));
-    out[k] = std::move(buffers.first);
-    layout_zero[k] = std::move(buffers.additional.at(0));
+    const auto* materialize=std::get_if<LayoutMaterialize>(&*layout_inputs[k]);
+    const auto& plan=output_plans[k].value();
+    // The raster worker owns every word, including the leading and trailing
+    // halo. Do not zero the fresh allocation through a mapped CPU writer.
+    out[k]=materialize && !materialize->rasters.empty()?acquire_npu_out(plan.rows.bytes):g.out(plan);
+    if (materialize && materialize->temporary) layout_temporary[k]=g.out(*materialize->temporary);
+  }
+  std::optional<at::Tensor> read_scalar_rows(size_t k,size_t operand,const at::Tensor& tensor) {
+    const auto& plan=scalar_rows.at(k).at(operand);
+    const auto* source=plan && saved_sources ? saved_sources->find(plan->parent.reference()) : nullptr;
+    const auto* rows=source ? std::get_if<PublishedRowSource>(source) : nullptr;
+    if(!rows || !row_declarations::same_view(rows->view,plan->parent.view) || !published_rows_current(tensor,*rows))return std::nullopt;
+    const auto* boundary=std::get_if<row_input_projection::Boundary>(&plan->parent.source);
+    if(boundary && !row_input_projection::same_version(*boundary,rows->version))return std::nullopt;
+    return read_published_scalar(tensor,plan->point,*rows);
+  }
+  bool host_scalar_ready(const at::Tensor& tensor) const {
+    auto* allocation=xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
+    if(!allocation || allocation->pending_value.load(std::memory_order_acquire) ||
+        allocation->coherency==XdnaCoherency::DeviceDirty)return false;
+    {
+      std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+      if(allocation->pending_host_write)return false;
+    }
+    std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+    return !allocation->virtual_value;
+  }
+  std::optional<uint16_t> constant_row_bits(size_t k, const row_initialization::Constant& fill,
+                                            const torch::jit::Stack& arguments) {
+    if (std::holds_alternative<row_initialization::ZeroScalar>(fill.scalar)) return uint16_t(0);
+    if (const auto* literal = std::get_if<step_graph::Argument>(&fill.scalar))
+      return arguments.at(literal->index).toScalar().toBFloat16().x;
+    const auto& uniform = std::get<row_initialization::UniformOperands>(fill.scalar);
+    const auto declared=[&](size_t operand){return operand<scalar_rows[k].size() && scalar_rows[k][operand].has_value();};
+    for (size_t operand=0;operand<uniform.inputs.size();++operand) {
+      const auto& read=uniform.inputs[operand];
+      const auto& tensor = adam_engine::tensor_argument_at(read.argument, arguments, 0);
+      if (!tensor.defined() || !row_declarations::same_view(prepared_output_view(tensor), read.view) ||
+          tensor.is_neg() || tensor.is_conj() ||
+          (tensor.device().type() != at::kCPU && !is_xdna(tensor))) return std::nullopt;
+      if (is_xdna(tensor) && (tensor.storage_offset()!=0 || tensor.storage().nbytes()!=tensor.element_size()) &&
+          !declared(operand) && !host_scalar_ready(tensor)) return std::nullopt;
+    }
+    auto scalar_arguments = arguments;
+    for (size_t operand=0;operand<uniform.inputs.size();++operand) {
+      const auto& read=uniform.inputs[operand];
+      const auto& tensor = adam_engine::tensor_argument_at(read.argument, arguments, 0);
+      if(is_xdna(tensor) && declared(operand)) {
+        auto scalar=read_scalar_rows(k,operand,tensor);
+        if(!scalar)return std::nullopt;
+        scalar_arguments.at(read.argument.index)=std::move(*scalar);
+        continue;
+      }
+      if (is_xdna(tensor) && tensor.storage_offset()==0 && tensor.storage().nbytes()==tensor.element_size()) ensure_host_current(tensor);
+      const auto cpu = is_xdna(tensor) ? cpu_alias(tensor) : tensor;
+      // Rank affects Torch's scalar-tensor promotion. A four-dimensional
+      // expanded BF16 input must not become a zero-dimensional BF16 input.
+      scalar_arguments.at(read.argument.index) = cpu.as_strided(std::vector<int64_t>(size_t(cpu.dim()), 1),
+                                                               cpu.strides(), cpu.storage_offset());
+    }
+    const auto& target = adam_engine::tensor_argument_at(fill.target.argument, arguments, 0);
+    scalar_arguments.at(fill.target.argument.index) = at::empty(std::vector<int64_t>(4, 1), target.options().device(at::kCPU));
+    node(k).op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::CPU), &scalar_arguments);
+    TORCH_CHECK(scalar_arguments.size() == 1 && scalar_arguments[0].isTensor(), "uniform initialization needs one tensor result");
+    const auto& result = scalar_arguments[0].toTensor();
+    TORCH_CHECK(result.device().type() == at::kCPU && result.scalar_type() == at::kBFloat16 && result.numel() == 1,
+                "uniform initialization changed its scalar result contract");
+    return result.const_data_ptr<c10::BFloat16>()->x;
+  }
+  std::optional<Src> compact_copy_raster(const at::Tensor& tensor,const step_graph::Tensor& geometry) {
+    if (!is_xdna(tensor) || geometry.sizes.size()!=4 || tensor.scalar_type()!=at::kBFloat16 ||
+        !tensor.is_contiguous() || tensor.is_neg() || tensor.is_conj() || tensor.storage_offset() || virtual_value_of(tensor))
+      return std::nullopt;
+    const auto& d=geometry.sizes;
+    if (d[0]!=g.B || d[2]!=g.H || d[3]!=g.W || d[1]<=0 ||
+        tensor.numel()!=adam_layout::layout_product(adam_layout::layout_product(d[0],d[1]),
+                                                   adam_layout::layout_product(d[2],d[3]))) return std::nullopt;
+    auto* a=allocation_from_tensor(tensor);
+    const auto bytes=(uint64_t(tensor.numel())+1)/2*4;
+    if (!a || !a->bo || bytes>a->bytes || uint64_t(tensor.numel())*2!=tensor.storage().nbytes() ||
+        a->pending_value.load(std::memory_order_acquire)) return std::nullopt;
+    {std::lock_guard<std::mutex> lock(a->pending_mutex); if(a->pending_host_write)return std::nullopt;}
+    const auto channels=std::max<int64_t>(128,Grid::pad(d[1]));
+    const auto plane_bytes=g.dbytes(channels);
+    if (plane_bytes%256) return std::nullopt;
+    const auto input_sample=uint64_t(tensor.numel()/d[0])*2;
+    const auto output_sample=uint64_t(g.m_total/d[0])*256;
+    auto window=std::min(kRegion/input_sample,kRegion/output_sample);
+    // NchwRaster cuts the shim step and iteration bounds inside its
+    // resident template. The host only splits the relocation envelope.
+    if(input_sample%4 && uint64_t(d[0])>window)window&=~uint64_t(1);
+    if(!window)return std::nullopt; // One indivisible batch row exceeds the relocation region.
+    const auto stamp=allocation_stamp(*a);
+    for (const auto& cached : compact_raster_cache)
+      if (cached.sizes == geometry.sizes && allocation_matches(cached.stamp, *a))
+        return cached.source;
+    const auto service=program_compiler_service();
+    if(!service)return std::nullopt;
+    const auto& cat=program_stream::catalogue();
+    const auto choice=service->prepare_images({cat.select("halfword_copy",std::nullopt).needs},cat);
+    const auto* ready=std::get_if<program_partition::Ready>(&choice.choice.result);
+    if(!ready || ready->programs.size()!=1)return std::nullopt;
+    const auto& canonical=choice.choice.candidates.at(ready->programs.front()).identity;
+    const auto& image=choice.cached.at(canonical);
+    const auto& built=std::get<program_outcome::Image>(image.outcome.result);
+    const program_selection::Program selected{canonical,image,
+        program_kernel::Identity::compiled((image.directory/"program.xclbin").string(),image.outcome.source_identity,
+                                           image.outcome.request_identity,built.static_identity)};
+    const auto planes=Grid::blocks(channels);
+    auto owner=acquire_npu_out_fresh(plane_bytes*size_t(planes));
+    Src source;
+    source.rs=128;
+    source.zero_channels=true;
+    StreamList entries;
+    std::vector<Targets> bindings;
+    const auto append=[&](std::string text,Targets targets) {
+      auto key=text;  // submission key omits the compiler prefix
+      std::replace(key.begin(),key.end(),',','_');
+      entries.push_back({"halfword_copy",cat.submission_key("halfword_copy",key),"--halfword-copy "+text,{}});
+      bindings.push_back(std::move(targets));
+    };
+    for(int64_t plane=0;plane<planes;++plane) source.at.push_back(g.block(owner,channels,plane));
+    // Each relocation window owns a run of whole disjoint output planes.
+    // A large plane still takes one region at a time as before.
+    const auto plane_window=std::max<int64_t>(1,kRegion/plane_bytes);
+    for(int64_t plane=0;plane<planes;plane+=plane_window) {
+      const auto& dest=source.at[plane];
+      const auto run=std::min(planes-plane,plane_window);
+      uint64_t written=0;
+      for(uint64_t first=0;first<uint64_t(d[0]);first+=window) {
+        const auto count=std::min(window,uint64_t(d[0])-first);
+        auto span=count*output_sample;
+        if(first+count==uint64_t(d[0]))span=std::min(kRegion,plane_bytes-written);
+        std::string text="n";
+        for(const auto v:{int64_t(count),d[1],d[2],d[3],plane*128,int64_t(span/256)})text+=","+std::to_string(v);
+        if(run>1) text+=","+std::to_string(run)+","+std::to_string(plane_bytes/256);
+        append(std::move(text),{{0,{{a->bo,first*input_sample}}},{2,{{dest.bo,dest.off+written}}}});
+        written+=span;
+      }
+      while(written<plane_bytes) {
+        const auto span=std::min(kRegion,plane_bytes-written);
+        const auto s=std::to_string(span/256)+",0,"+std::to_string(g.wp)+","+std::to_string((g.H+2)*g.wp);
+        append("r,"+s+",0,0,0,0,0,0,0,0,0,0,128,0",{{2,{{dest.bo,dest.off+written}}}});
+        written+=span;
+      }
+    }
+    auto* program=selected_chain_program(selected,entries);
+    ensure_device_current(tensor);
+    TORCH_CHECK(allocation_from_tensor(tensor)==a && allocation_matches(stamp,*a) && !virtual_value_of(tensor),
+                "compact copy source changed before the raster sweep");
+    auto marker=acquire_npu_out_fresh(4096);
+    submit(*program,entries,bindings,marker->bo,"npu_compact_copy_raster");
+    owner->host_dirty=false;
+    keep.push_back(std::move(owner));
+    compact_raster_cache.push_back({stamp, geometry.sizes, source});
+    return source;
   }
   bool prepare_layout_inputs(size_t k) {
     TORCH_CHECK(layout_inputs[k], "channel initialization has no input interface");
-    const auto& init = S[k].channel_init.value();
-    auto& zero_node = *order.at(init.value.zero);
-    torch::jit::Stack zero_args, copy_args;
-    if (zero_node.done || node(k).done || !node_arguments(zero_node, zero_args) || !node_arguments(node(k), copy_args))
-      return skip_stage(k, "channel initialization target is no longer live");
-    const auto& zero = adam_engine::tensor_argument_at(init.zero.target, zero_args, 0);
+    if (const auto* fill = std::get_if<row_initialization::Constant>(&*S[k].row_init)) {
+      torch::jit::Stack arguments;
+      if (node(k).done || !node_arguments(node(k), arguments))
+        return skip_stage(k, "constant initialization target is no longer live");
+      const auto& target = adam_engine::tensor_argument_at(fill->target.argument, arguments, 0);
+      const auto& view = fill->target.view;
+      const auto& geometry = fill->geometry ? *fill->geometry : view;
+      auto* allocation = is_xdna(target) ? xdna_allocation_of(target.storage().unsafeGetStorageImpl()) : nullptr;
+      if (!allocation || target.is_neg() || target.is_conj() || !tensor_view_matches(target, view) ||
+          !prepared_results::whole_reshape_alias(geometry, prepared_output_view(target), target.storage().nbytes(), allocation->bytes))
+        return skip_stage(k, "constant initialization lacks an exact whole-storage target");
+      constant_bits[k] = constant_row_bits(k, *fill, arguments);
+      if (!constant_bits[k]) return skip_stage(k, "uniform initialization needs scalar storage");
+      if (std::holds_alternative<row_initialization::ZeroScalar>(fill->scalar)) return true;
+      // Materialize supplies the existing producer/tile interface. The fill
+      // renderer ignores its bits, so reuse the process-cached constant rows.
+      src[k][0] = ones_source(std::min<int64_t>(128, cin_r[k]));
+      return true;
+    }
+    const auto& init = std::get<row_initialization::Copy>(*S[k].row_init).write;
+    const bool whole=init.whole_target()!=nullptr;
+    auto& version=layout_versions.at(k);
+    const auto* cell=whole ? nullptr : std::get_if<std::shared_ptr<RowWriteVersion>>(&version);
+    const auto* output=whole ? nullptr : std::get_if<OutputVersionPlan>(&version);
+    const auto* boundary=whole ? nullptr : std::get_if<BoundaryVersionPlan>(&version);
+    torch::jit::Stack basis_args, copy_args;
+    if ((!whole && ((cell && !*cell) || (!cell && !output && !boundary))) || node(k).done || !node_arguments(node(k),copy_args))
+      return skip_stage(k,"channel initialization target is no longer live");
     const auto& target = adam_engine::tensor_argument_at(init.copy.target, copy_args, 0);
     const auto& source_tensor = adam_engine::tensor_argument_at(init.copy.source, copy_args, 0);
-    auto* allocation = is_xdna(zero) ? xdna_allocation_of(zero.storage().unsafeGetStorageImpl()) : nullptr;
-    if (!allocation || zero.is_neg() || zero.is_conj() || target.is_neg() || target.is_conj() ||
+    if (!is_xdna(target)) return skip_stage(k,"channel initialization target is not an XDNA value");
+    at::Tensor parent_tensor;
+    if (whole) {
+      parent_tensor=tensor_on_storage(target.storage().getWeakStorageImpl().lock(),init.value.view.sizes,
+          init.value.view.strides,init.value.view.offset,at::kBFloat16);
+    } else if (boundary) {
+      parent_tensor=tensor_on_storage(target.storage().getWeakStorageImpl().lock(),boundary->view.sizes,
+          boundary->view.strides,boundary->view.offset,at::kBFloat16);
+    } else if (cell && (*cell)->completed) {
+      auto storage=(*cell)->completed->storage.lock();
+      if (!storage) return skip_stage(k,"channel initialization predecessor storage expired");
+      parent_tensor=tensor_on_storage(std::move(storage),(*cell)->view.sizes,(*cell)->view.strides,
+                             (*cell)->view.offset,at::kBFloat16);
+    } else if (output) {
+      parent_tensor=tensor_on_storage(target.storage().getWeakStorageImpl().lock(),output->view.sizes,
+          output->view.strides,output->view.offset,at::kBFloat16);
+    } else {
+      auto& basis_node=*order.at(init.preserved().basis.node);
+      if (init.reads_previous_rows() || basis_node.done || !node_arguments(basis_node,basis_args))
+        return skip_stage(k,"channel initialization predecessor version is not available");
+      parent_tensor=adam_engine::tensor_argument_at(std::get<step_graph::Argument>(init.preserved().basis.origin),basis_args,0);
+    }
+    auto* allocation = is_xdna(parent_tensor) ? xdna_allocation_of(parent_tensor.storage().unsafeGetStorageImpl()) : nullptr;
+    if (!allocation || parent_tensor.is_neg() || parent_tensor.is_conj() || target.is_neg() || target.is_conj() ||
         source_tensor.is_neg() || source_tensor.is_conj() || !is_xdna(target) ||
-        target.storage().unsafeGetStorageImpl() != zero.storage().unsafeGetStorageImpl() ||
-        !tensor_view_matches(zero, init.value.view) || !tensor_view_matches(target, init.value.assignments[0].target) ||
-        !tensor_view_matches(source_tensor, init.value.assignments[0].source.view) ||
-        !prepared_results::whole_alias(init.value.view, prepared_output_view(zero), zero.storage().nbytes(), allocation->bytes))
+        target.storage().unsafeGetStorageImpl() != parent_tensor.storage().unsafeGetStorageImpl() ||
+        !tensor_view_matches(parent_tensor, init.value.view) || !tensor_view_matches(target, init.value.assignments.back().target) ||
+        !tensor_view_matches(source_tensor, init.value.assignments.back().source.view) ||
+        !prepared_results::whole_alias(init.value.view, prepared_output_view(parent_tensor), parent_tensor.storage().nbytes(), allocation->bytes) ||
+        (cell && (*cell)->completed && !allocation_matches((*cell)->completed->allocation,*allocation)))
       return skip_stage(k, "channel initialization lacks an exact whole-storage target");
+    if (const auto& geometry=init.value.assignments.back().source_geometry) {
+      auto* source_allocation=is_xdna(source_tensor) ? xdna_allocation_of(source_tensor.storage().unsafeGetStorageImpl()) : nullptr;
+      if (!source_allocation || !prepared_results::whole_reshape_alias(*geometry,prepared_output_view(source_tensor),
+            source_tensor.storage().nbytes(),source_allocation->bytes))
+        return skip_stage(k,"copy source reshape lacks exact whole storage");
+    }
     if (std::holds_alternative<LayoutAttachment>(*layout_inputs[k])) return true;
-    if (!prepare_inputs(k)) return false;
+    if (init.reads_previous_rows()) {
+      const auto& plan=layout_previous_plans[k];
+      const auto* saved=plan && saved_sources ? saved_sources->find(plan->reference()) : nullptr;
+      const auto* rows=saved ? std::get_if<PublishedRowSource>(saved) : nullptr;
+      const auto* expected=plan ? std::get_if<row_input_projection::Boundary>(&plan->source) : nullptr;
+      if (!rows || !row_declarations::same_view(rows->view,plan->view) ||
+          (boundary && (!expected || !row_input_projection::same_version(*expected,rows->version))))
+        return skip_stage(k,"channel replacement has no completed predecessor publication");
+      auto previous=published_row_input(parent_tensor,g,plan->physical_channels,*rows,keep);
+      if (!previous || (previous->rs!=64 && previous->rs!=128) ||
+          previous->at.size()!=size_t(Grid::blocks(cout[k])))
+        return skip_stage(k,"channel replacement has incompatible predecessor rows");
+      layout_previous[k]=std::move(*previous);
+      if (output) {
+        PublishedWriteVersion completed{output->node,output->sequence,output->output,output->view,
+            {target.storage().getWeakStorageImpl(),rows->version}};
+        version=std::move(completed);
+      } else if (boundary) {
+        BoundaryWriteVersion completed{expected->source,boundary->view,
+            {target.storage().getWeakStorageImpl(),rows->version}};
+        version=std::move(completed);
+      }
+    }
+    if (input_projections[k][0]) {
+      auto projected=projected_source(k,0);
+      if (!projected) return skip_stage(k,"a copy slice without its exact completed parent rows");
+      src[k][0]=std::move(*projected);
+    } else if (!std::holds_alternative<UnboundProjection>(copy_sources[k])) {
+      if (const auto* local=std::get_if<forward_row_values::Value>(&copy_sources[k])) {
+        src[k][0]=row_source(*local);
+      } else {
+        const auto* declared=std::get_if<row_declarations::ChannelProjection>(&copy_sources[k]);
+        const auto* ready=std::get_if<ReadyRowSource>(&copy_sources[k]);
+        TORCH_CHECK(declared || ready,"copy source has an invalid row declaration");
+        const row_declarations::Reference reference=declared ? declared->source : ready->parent.source;
+        const auto& view=declared ? declared->parent.view : ready->view;
+        const int64_t channels=declared ? int64_t(declared->parent.value.blocks)*declared->parent.value.rows.row_stride
+                                        : ready->parent.physical_channels;
+        const auto* saved=saved_sources ? saved_sources->find(reference) : nullptr;
+        const auto* rows=saved ? std::get_if<PublishedRowSource>(saved) : nullptr;
+        if (!rows || !row_declarations::same_view(rows->view,view))
+          return skip_stage(k,"a declared copy source without its exact completed publication");
+        at::Tensor source_parent=source_tensor;
+        if (const auto& geometry=init.value.assignments.back().source_geometry) {
+          auto* source_allocation=xdna_allocation_of(source_tensor.storage().unsafeGetStorageImpl());
+          if (!source_allocation || !prepared_results::whole_reshape_alias(*geometry,prepared_output_view(source_tensor),
+                source_tensor.storage().nbytes(),source_allocation->bytes))
+            return skip_stage(k,"copy source reshape lacks exact whole storage");
+          source_parent=tensor_on_storage(source_tensor.storage().getWeakStorageImpl().lock(),geometry->sizes,
+              geometry->strides,geometry->offset,at::kBFloat16);
+        }
+        auto bound=published_row_input(source_parent,g,channels,*rows,keep);
+        if (!bound) return skip_stage(k,"a declared copy source with a stale view or allocation version");
+        src[k][0].at=std::move(bound->at);
+        src[k][0].rs=bound->rs;
+      }
+    } else if (const auto rows=capture_row_storage(source_tensor.storage().unsafeGetStorageImpl())) {
+      auto bound=published_row_input(source_tensor,g,Grid::pad(cin_r[k]),*rows,keep);
+      if (!bound) return skip_stage(k,"halfword raster source publication has an incompatible view or grid");
+      src[k][0].at=std::move(bound->at);
+      src[k][0].rs=bound->rs;
+      src[k][0].zero_channels=bound->zero_channels;
+    } else if (is_xdna(source_tensor)) {
+      const auto& assignment=init.value.assignments.back();
+      auto compact=compact_copy_raster(source_tensor,assignment.source_geometry?*assignment.source_geometry:assignment.source.view);
+      if(!compact)return skip_stage(k,"unbound XDNA copy source has no admitted compact raster sweep");
+      src[k][0]=std::move(*compact);
+    } else if (!prepare_inputs(k)) return false;
     const auto& input = src[k][0];
     // TODO: declared affine/composite materialization must preserve copy bits.
     // Do not insert an identity float prologue: it can change NaN payloads.
-    if (input.at.size() != 1 || input.coef || input.seg || (input.rs != 64 && input.rs != 128))
-      return skip_stage(k, "channel initialization needs one raw row source");
+    if (input.at.size() != size_t(Grid::blocks(cin_r[k])) || input.coef || input.seg ||
+        (input.rs != 64 && input.rs != 128))
+      return skip_stage(k, "channel initialization needs canonical raw source planes");
+    const auto& rasters=std::get<LayoutMaterialize>(*layout_inputs[k]).rasters;
+    if (!rasters.empty()) {
+      const auto fits=[&](const Target& target,int64_t stride) {
+        return target.bo && target.off%4==0 && target.off<=shim_bo_size(target.bo) &&
+            uint64_t(g.m_total)*uint64_t(stride)*2<=shim_bo_size(target.bo)-target.off;
+      };
+      for (const auto& raster:rasters) {
+        if (raster.preserve) {
+          const auto& old=layout_previous[k].value();
+          const auto live=std::min<int64_t>(128,cout_r[k]-raster.block*128);
+          if (old.rs<live || !fits(old.at.at(size_t(raster.block)),old.rs))
+            return skip_stage(k,"halfword raster predecessor lacks its complete readable plane");
+        }
+        for (const auto& band:raster.bands)
+          if (band.source_first+band.channels>input.rs ||
+              !fits(input.at.at(size_t(band.source_block)),input.rs))
+            return skip_stage(k,"halfword raster bands exceed the completed source plane");
+      }
+    }
     return true;
   }
+  int64_t layout_source_block(const LayoutPass& pass) const {
+    if (const auto* copy=std::get_if<row_initialization::CopyPass>(&pass.value))
+      if (const auto* source=std::get_if<row_initialization::CopyTile>(&copy->source)) return source->source_block;
+    return 0;
+  }
+  int64_t layout_source_channels(size_t k,const LayoutPass& pass) const {
+    if (const auto* copy=std::get_if<row_initialization::CopyPass>(&pass.value))
+      if (const auto* source=std::get_if<row_initialization::CopyTile>(&copy->source)) return source->source_channels;
+    return std::min<int64_t>(128,cin_r[k]);
+  }
+  int64_t layout_saved_stride(size_t k,const LayoutPass& pass) const {
+    if (const auto* copy=std::get_if<row_initialization::CopyPass>(&pass.value)) {
+      if (std::holds_alternative<row_initialization::FromTemporary>(copy->previous)) return 128;
+      if (std::holds_alternative<row_initialization::FromWritten>(copy->previous)) return layout_previous[k].value().rs;
+    }
+    return 0;
+  }
+  unary_parameters::Export layout_record(size_t k,const LayoutPass& pass) {
+    if (const auto* constant=std::get_if<ConstantLayoutTile>(&pass.value)) return constant_fill_record(k,constant->block);
+    const auto& copy=std::get<row_initialization::CopyPass>(pass.value);
+    const bool replace=!std::holds_alternative<row_initialization::FromZero>(copy.previous);
+    const auto channels=uint32_t(std::min<int64_t>(128,cout_r[k]-copy.block*128));
+    return std::visit([replace,channels](const auto& tile) -> unary_parameters::Export {
+      using Tile=std::decay_t<decltype(tile)>;
+      if constexpr(std::is_same_v<Tile,row_initialization::ZeroTile>) {
+        if (replace) return {unary_parameters::ChannelKeep{channels},0,0};
+        return {unary_parameters::ChannelZero{},0,1};
+      } else {
+        unary_parameters::Operation operation=replace
+            ? unary_parameters::Operation{unary_parameters::ChannelReplace{uint32_t(tile.destination_first),channels}}
+            : unary_parameters::Operation{unary_parameters::ChannelPlace{uint32_t(tile.destination_first)}};
+        return {std::move(operation),uint32_t(tile.source_first),uint32_t(tile.channels)};
+      }
+    },copy.source);
+  }
+  // The relocation ABI has per-argument 256 MiB regions. Bind each window
+  // at its actual byte origin; pixel masking keeps the sample phase.
+  static constexpr int64_t kHalfwordRasterWindow=(int64_t(1)<<28)/256;
+  size_t halfword_raster_windows(size_t k) const {
+    return size_t(R::ceil_div(int64_t(output_plans[k]->block_bytes/256),kHalfwordRasterWindow));
+  }
+  // Raster geometry fields for one window; identical fields share one
+  // replay template (same RTP bands/live), differing only in bound addresses.
+  std::array<int64_t,15> raster_window_fields(size_t k,const LayoutRaster& raster,int64_t first) const {
+    const auto live=std::min<int64_t>(128,cout_r[k]-raster.block*128);
+    const auto old=raster.preserve?layout_previous[k].value().rs:0;
+    std::array<int64_t,15> fields{int64_t(output_plans[k]->block_bytes/256),g.m_total,g.wp,(g.H+2)*g.wp,old,old?live:0,
+                                  0,0,0,0,0,0,0,0,live};
+    TORCH_CHECK(raster.bands.size()<=2 && (!old || old>=live),"halfword raster predecessor or plane count changed");
+    for (size_t i=0;i<raster.bands.size();++i) {
+      const auto& b=raster.bands[i];
+      const size_t base=6+4*i;
+      fields[base]=src[k][0].rs;
+      fields[base+1]=b.source_first;
+      fields[base+2]=b.destination_first;
+      fields[base+3]=b.channels;
+    }
+    const auto total=fields[0],sample=fields[3];
+    auto part=fields;
+    part[0]=std::min(total-first,kHalfwordRasterWindow);
+    part[1]=std::clamp(g.m_total-first,int64_t(0),part[0]);
+    if(!part[1])std::fill(part.begin()+4,part.begin()+14,0);
+    return part;
+  }
+  static std::string raster_geometry_key(const std::array<int64_t,15>& part,int64_t sample,int64_t first) {
+    std::string geometry="r";
+    for(auto v:part)geometry+=","+std::to_string(v);
+    geometry+=","+std::to_string(first%sample);
+    return geometry;
+  }
+  // Bound addresses for one raster in one window (dest, src0, src1, prev;
+  // absent ports are nullopt). Same computation as bind_layout; used here
+  // to embed replay offsets in the stream args.
+  struct RasterPorts {
+    std::optional<Target> dest, src0, src1, prev;
+  };
+  RasterPorts raster_window_ports(size_t k,const LayoutRaster& raster,int64_t first) const {
+    RasterPorts ports;
+    const auto at=[first](Target t,int64_t rs) {t.off+=uint64_t(first)*uint64_t(rs)*2; return t;};
+    ports.dest=at(g.block(out[k],cout[k],raster.block),128);
+    if(first>=uint64_t(g.m_total))return ports;
+    if (raster.preserve) {
+      const auto& previous=layout_previous[k].value();
+      ports.prev=at(previous.at.at(size_t(raster.block)),previous.rs);
+    }
+    for (size_t j=0;j<raster.bands.size();++j) {
+      auto band_src=at(src[k][0].at.at(size_t(raster.bands[j].source_block)),src[k][0].rs);
+      if (j==0) ports.src0=band_src; else ports.src1=band_src;
+    }
+    return ports;
+  }
   void lower_layout(size_t k) {
-    const auto& input = layout_inputs[k].value();
-    if (const auto* materialize = std::get_if<program_stream::Required<window_stream::Materialize>>(&input)) {
-      layout_streams[k] = window_stream::describe(materialize->recipe, {src[k][0].rs, 1});
-      sk[k].push_back(stream.size());
-      add_stream(stream, *layout_streams[k]);
+    auto& input = layout_inputs[k].value();
+    if (auto* materialize = std::get_if<LayoutMaterialize>(&input)) {
+      const auto& catalogue=program_stream::catalogue();
+      const auto total=int64_t(output_plans[k]->block_bytes/256),sample=(g.H+2)*g.wp;
+      // Bound: one halfword-copy stream per 256MiB/256B raster window
+      // (kHalfwordRasterWindow, a named hardware bound). One stream per
+      // (op, window): every raster of the window replays inside that
+      // stream's resident template (same legs, patched addresses;
+      // per-raster bands ride an idle-fenced per-raster RTP patch).
+      // No per-raster or per-geometry fan-out. A case the replay cannot
+      // express raises here (uneven bands, split BOs), never a fallback
+      // per-block stream.
+      for(int64_t first=0;first<total;first+=kHalfwordRasterWindow) {
+        const auto& rasters=materialize->rasters;
+        TORCH_CHECK(!rasters.empty(),"halfword raster window has no rasters");
+        const auto carrier=raster_window_fields(k,rasters[0],first);
+        const auto geometry=raster_geometry_key(carrier,sample,first);
+        auto key=geometry;  // submission key omits the compiler prefix
+        std::replace(key.begin(),key.end(),',','_');
+        auto ports0=raster_window_ports(k,rasters[0],first);
+        TORCH_CHECK(ports0.dest,"replayed raster has no destination");
+        const auto dest_bo=ports0.dest->bo;
+        std::vector<layout_raster_replay::Entry> entries;
+        entries.reserve(rasters.size());
+        // Union-bound ports: the template legs cover every role any raster
+        // of the window needs; the python emitter binds each role at BO
+        // base zero and patches absolute offsets per replay.
+        std::optional<Target> union_src0,union_src1,union_prev;
+        for (size_t ri=0;ri<rasters.size();++ri) {
+          const auto part=raster_window_fields(k,rasters[ri],first);
+          auto ports=raster_window_ports(k,rasters[ri],first);
+          TORCH_CHECK(ports.dest && ports.dest->bo==dest_bo,"replayed rasters need one destination BO");
+          for (const auto& entry : {std::pair<const std::optional<Target>*,std::optional<Target>*>(&ports.src0,&union_src0),
+                                    {&ports.src1,&union_src1},{&ports.prev,&union_prev}}) {
+            if (*entry.first) {
+              if (*entry.second) {
+                TORCH_CHECK((*entry.first)->bo==(*entry.second)->bo,
+                            "replayed rasters need one BO per band role");
+              } else {
+                *entry.second=**entry.first;
+              }
+            }
+          }
+          const auto off=[&](const std::optional<Target>& t){return t?std::to_string(t->off):std::string("-1");};
+          entries.push_back({std::to_string(ports.dest->off)+","+off(ports.src0)+","+off(ports.src1)+","+off(ports.prev),part});
+        }
+        // Uniform bands already live in the carrier. Repeating them in the
+        // key could exceed the stream cache's filename limit.
+        const auto replay=layout_raster_replay::encode(carrier,entries);
+        sk[k].push_back(stream.size());
+        stream.push_back({"halfword_copy",catalogue.submission_key("halfword_copy",key+replay.key_suffix),
+                          "--halfword-copy "+geometry+" --raster-replay "+replay.argument,{}});
+      }
+      // Row-initialization lane: one replayed template per
+      // identical-descriptor pass group (two or more passes); a single pass
+      // stays a single direct stream. No per-block fan-out: every
+      // pass-varying port is banked (bind_layout).
+      for (auto& pass:materialize->passes)
+        pass.descriptor=window_stream::describe(pass.work.recipe,{src[k][0].rs,1},layout_saved_stride(k,pass));
+      for (const auto& group : layout_replay_groups(materialize->passes)) {
+        auto replay = *materialize->passes[group[0]].descriptor;
+        if (group.size() >= 2) replay.block_replay = int64_t(group.size());
+        sk[k].push_back(stream.size());
+        add_stream(stream, replay);
+      }
     } else {
       streams_unary(k);  // a verified resource/queue defusion, or an attached export
     }
   }
   void host_layout(size_t k) {
-    if (!std::holds_alternative<program_stream::Required<window_stream::Materialize>>(layout_inputs[k].value())) {
+    if (!std::holds_alternative<LayoutMaterialize>(layout_inputs[k].value())) {
       host_unary(k);
       return;
     }
-    auto packet = acquire_packed(kObj);
-    window_exports::write_packet(static_cast<uint32_t*>(packet->ptr), layout_streams[k].value(),
-        {g.wp, g.H, g.m_total}, uint32_t(cin_r[k]), {unary_record({k, 0}), unary_record({k, 1})});
-    sync(packet);
-    bbuf[k].push_back(std::move(packet));
+    size_t i = 0;
+    for (const auto& pass:std::get<LayoutMaterialize>(*layout_inputs[k]).passes) {
+      auto layout = prologue_key(g);
+      layout.add(k, i++);
+      PacketBuild packet("fwd_layout", nullptr, layout, kObj);
+      packet.encoded(0, 0, [&](uint8_t* p) {
+        window_exports::write_packet(reinterpret_cast<uint32_t*>(p), pass.descriptor.value(),
+            {g.wp,g.H,g.m_total}, uint32_t(layout_source_channels(k,pass)), {layout_record(k,pass)});
+      });
+      packet.finish();
+      bbuf[k].push_back(packet.bb);
+    }
+
   }
   void bind_layout(size_t k) {
-    if (!std::holds_alternative<program_stream::Required<window_stream::Materialize>>(layout_inputs[k].value())) {
+    if (!std::holds_alternative<LayoutMaterialize>(layout_inputs[k].value())) {
       bind_unary(k);
       return;
     }
-    auto& target = targets[sk[k].at(0)];
-    target[0] = src[k][0].at;
-    target[1] = {{bbuf[k].at(0)->bo, 0}};
-    target[2] = {g.block(out[k], cout[k], 0, true), g.block(layout_zero[k], cout[k], 0, true)};
+    const auto& materialize=std::get<LayoutMaterialize>(*layout_inputs[k]);
+    if (!materialize.rasters.empty()) {
+      const auto total=int64_t(output_plans[k]->block_bytes/256),sample=(g.H+2)*g.wp;
+      size_t stream_index=0;
+      // Same grouping as lower_layout: one stream per (op, window). The
+      // replay emitter binds every role at BO base zero and patches
+      // absolute offsets per raster, so the union of roles is bound here
+      // (first raster carrying each role) with per-role BO uniformity.
+      for(int64_t first=0;first<total;first+=kHalfwordRasterWindow) {
+        TORCH_CHECK(stream_index<sk[k].size(),"halfword raster window count changed");
+        auto& target=targets[sk[k][stream_index++]];
+        const auto& rasters=materialize.rasters;
+        auto ports0=raster_window_ports(k,rasters[0],first);
+        TORCH_CHECK(ports0.dest,"replayed raster has no destination");
+        target[2]={{ports0.dest->bo,0}};
+        if(first>=uint64_t(g.m_total))continue;
+        std::optional<Target> union_src0,union_src1,union_prev;
+        for (size_t ri=0;ri<rasters.size();++ri) {
+          auto ports=raster_window_ports(k,rasters[ri],first);
+          TORCH_CHECK(ports.dest && ports.dest->bo==ports0.dest->bo,
+                        "replayed rasters need one destination BO");
+          for (const auto& entry : {std::pair<const std::optional<Target>*,std::optional<Target>*>(&ports.src0,&union_src0),
+                                    {&ports.src1,&union_src1},{&ports.prev,&union_prev}}) {
+            if (*entry.first) {
+              if (*entry.second) {
+                TORCH_CHECK((*entry.first)->bo==(*entry.second)->bo,
+                            "replayed rasters need one BO per band role");
+              } else {
+                *entry.second=**entry.first;
+              }
+            }
+          }
+        }
+        if (union_src0) target[0]={{union_src0->bo,0}};
+        if (union_src1) target[3]={{union_src1->bo,0}};
+        if (union_prev) target[1]={{union_prev->bo,0}};
+      }
+      TORCH_CHECK(stream_index==sk[k].size(),"halfword raster window count changed");
+      return;
+    }
+    const auto& passes=materialize.passes;
+    const auto groups = layout_replay_groups(passes);
+    TORCH_CHECK(groups.size()==sk[k].size(),"channel layout pass group count changed");
+    const auto bind_pass = [&](size_t index, Targets& target) {
+      const auto& pass = passes[index];
+      target[0]={src[k][0].at.at(size_t(layout_source_block(pass)))};
+      target[1]={{bbuf[k].at(index)->bo,0}};
+      if (const auto* constant=std::get_if<ConstantLayoutTile>(&pass.value)) {
+        target[2]={g.block(out[k],cout[k],constant->block,true)};
+        return;
+      }
+      const auto& copy=std::get<row_initialization::CopyPass>(pass.value);
+      if (std::holds_alternative<row_initialization::Temporary>(copy.output)) {
+        TORCH_CHECK(layout_temporary[k],"channel copy has no declared temporary");
+        target[2]={g.block(layout_temporary[k],128,0,true)};
+      } else target[2]={g.block(out[k],cout[k],copy.block,true)};
+      if (std::holds_alternative<row_initialization::FromTemporary>(copy.previous)) {
+        TORCH_CHECK(layout_temporary[k],"channel copy has no completed temporary");
+        target[3]={g.block(layout_temporary[k],128,0)};
+      } else if (std::holds_alternative<row_initialization::FromWritten>(copy.previous))
+        target[3]={layout_previous[k].value().at.at(size_t(copy.block))};
+    };
+    // One replayed stream per identical-descriptor group: bind the first
+    // pass's views, bank every pass's views. No per-pass fan-out.
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+      const auto& group = groups[gi];
+      TORCH_CHECK(!group.empty(), "replayed layout group has no passes");
+      auto& target = targets[sk[k][gi]];
+      bind_pass(group[0], target);
+      if (group.size() < 2) continue;
+      std::vector<std::vector<Target>> x_b, b_b, c_b, p_b;
+      const bool prev = layout_pass_has_prev_port(passes[group[0]]);
+      for (size_t index : group) {
+        const auto& pass = passes[index];
+        TORCH_CHECK(layout_pass_has_prev_port(pass) == prev,
+                    "replayed layout group needs uniform previous ports");
+        Targets single;
+        bind_pass(index, single);
+        x_b.push_back(single.at(0)); b_b.push_back(single.at(1)); c_b.push_back(single.at(2));
+        if (prev) p_b.push_back(single.at(3));
+      }
+      bank_replay_port(target, 0, x_b);
+      bank_replay_port(target, 1, b_b);
+      bank_replay_port(target, 2, c_b);
+      if (prev) bank_replay_port(target, 3, p_b);
+    }
   }
   void declare_layout_program_stages(size_t k) {
-    if (const auto* materialize = std::get_if<program_stream::Required<window_stream::Materialize>>(&layout_inputs[k].value()))
-      program_stages.emplace_back(materialize->needs);
-    else declare_unary_program_stages(k);
+    if (const auto* materialize = std::get_if<LayoutMaterialize>(&layout_inputs[k].value())) {
+      const auto& catalogue=program_stream::catalogue();
+      // Bound: one optional halfword-copy stage per materialize; every
+      // raster of one window replays inside one stream (see lower_layout).
+      // The optional stage consumes every replayed wave.
+      if (!materialize->rasters.empty())
+        program_stages.emplace_back(catalogue.select("halfword_copy",std::nullopt).needs,true);
+      // Bound: one optional stage per materialize pass list; passes replay
+      // inside one banked template per identical-descriptor group (see
+      // lower_layout). The optional stage consumes every replayed wave with
+      // matching needs. At most 128 channels per pass; a partial tail forms
+      // its own group.
+      if (!materialize->passes.empty())
+        program_stages.emplace_back(materialize->passes.front().work.needs, true);
+    } else declare_unary_program_stages(k);
   }
   void results_layout(size_t k) {
-    const auto& init = S[k].channel_init.value();
-    auto& zero_node = *order.at(init.value.zero);
-    auto zero = g.rows_tensor(layout_zero[k], cout_r[k], cout[k], true);
-    auto placed = g.rows_tensor(out[k], cout_r[k], cout[k], true);
-    virtual_value_of(zero)->rows->zero_channels = true;
+    const auto bind_whole = [&](const step_graph::Read& written) {
+      torch::jit::Stack arguments;
+      TORCH_CHECK(node_arguments(node(k),arguments),"whole row destination is no longer live");
+      const auto& target=adam_engine::tensor_argument_at(written.argument,arguments,0);
+      auto* allocation=is_xdna(target) ? xdna_allocation_of(target.storage().unsafeGetStorageImpl()) : nullptr;
+      auto& rows=std::get<PreparedNodeResults::Rows>(node(k).prepared_results->values[0]);
+      TORCH_CHECK(allocation && !target.is_neg() && !target.is_conj() && tensor_view_matches(target,written.view) &&
+                  prepared_results::whole_reshape_alias(rows.view,prepared_output_view(target),target.storage().nbytes(),allocation->bytes),
+                  "whole row destination changed before staging");
+      rows.scope=PreparedNodeResults::Whole{written.view,allocation_stamp(*allocation).identity};
+    };
+    if (std::holds_alternative<row_initialization::Constant>(*S[k].row_init)) {
+      auto value = g.rows_tensor(out[k], cout_r[k], 128, true);
+      virtual_value_of(value)->rows->zero_channels = true;
+      std::vector<at::Tensor> results;
+      results.push_back(std::move(value));
+      stage_node_results(node(k), std::move(results));
+      const auto& constant=std::get<row_initialization::Constant>(*S[k].row_init);
+      bind_whole(constant.target);
+      return;
+    }
+    const auto& init = std::get<row_initialization::Copy>(*S[k].row_init).write;
+    auto placed = g.rows_tensor(out[k], cout_r[k], Grid::bw(cout[k]), true);
     virtual_value_of(placed)->rows->zero_channels = true;
-    auto version = declare_zero_write_version(zero_node, init.value.zero, init.zero, init.value.view);
-    try {
-      std::vector<at::Tensor> zeros;
-      zeros.push_back(std::move(zero));
-      stage_node_results(zero_node, std::move(zeros));
-      stage_zero_based_copy(node(k), S[k].node, std::move(placed), init.value, std::move(version));
-    } catch (...) {
-      zero_node.prepared_results.reset();
-      discard_zero_write_version(zero_node);
-      node(k).prepared_results.reset();
-      throw;
+    if (const auto* target=init.whole_target()) {
+      stage_node_results(node(k),{std::move(placed)});
+      bind_whole(*target);
+      return;
+    }
+    const auto& version=layout_versions.at(k);
+    if (const auto* cell=std::get_if<std::shared_ptr<RowWriteVersion>>(&version)) {
+      stage_channel_copy(node(k),S[k].node,std::move(placed),init,std::shared_ptr<const RowWriteVersion>{*cell});
+    } else if (const auto* ready=std::get_if<BoundaryWriteVersion>(&version)) {
+      stage_channel_copy(node(k),S[k].node,std::move(placed),init,*ready);
+    } else {
+      const auto* published=std::get_if<PublishedWriteVersion>(&version);
+      TORCH_CHECK(published,"copy output predecessor has not been bound");
+      stage_channel_copy(node(k),S[k].node,std::move(placed),init,*published);
     }
   }
 
@@ -3307,7 +6525,14 @@ struct Exec : ExecBase {
   void results_unary(size_t k) {
     const bool reduced = node(k).op.schema().name() == "aten::sum";
     auto rows = g.rows_tensor(out[k], cout_r[k], cout[k], reduced);
-    if (reduced) virtual_value_of(rows)->rows->zero_channels = true;
+    // The export renderer writes zero to every lane outside its channel range
+    // (unary_export_kernel.cc zero_invalid), fused or detached. So a narrow
+    // value in a detached 128-wide stream is readable as zero-channel rows,
+    // not a host crossing (lab04 BCE: sigmoid/log-sigmoid of the mask logit).
+    // The compact sigmoid writes only the live four-lane envelope.
+    // Its halo and unused lanes are not published as initialized padding.
+    virtual_value_of(rows)->rows->zero_channels = !compact_tconv_sigmoid(k);
+    virtual_value_of(rows)->rows->initialized_c3_word = compact_tconv_sigmoid(k);
     if (node(k).out_meta.at(0).alias_arg >= 0) {
       publish_out_rows(node(k), std::move(rows));
       return;
@@ -3315,10 +6540,35 @@ struct Exec : ExecBase {
     std::vector<at::Tensor> results;
     results.push_back(std::move(rows));
     if (S[k].unary_outputs == unary_parameters::Outputs::ValueAndBuffer)
-      results.push_back(g.rows_tensor(unary_buffer[k], cout_r[k], cout[k]));
+    {
+      auto buffer = g.rows_tensor(unary_buffer[k], cout_r[k], cout[k]);
+      virtual_value_of(buffer)->rows->zero_channels = true;
+      results.push_back(std::move(buffer));
+    }
     finish_node(node(k), std::move(results));
   }
   bool prepare_conv_inputs(size_t k) {
+    if (S[k].pixel_matrix && !S[k].pixel_matrix->transpose()) {
+      // This retained matrix recipe reads a whole folded row, including
+      // strides outside ordinary convolution's compatibility admission.
+      Src input;
+      const auto& declared=source_plans[k][0];
+      if (declared && std::holds_alternative<forward_row_values::Value>(*declared))
+        input=row_source(std::get<forward_row_values::Value>(*declared));
+      else {
+        auto ready=pixel_source(*tensor_arg(node(k),0),g,cin_r[k]);
+        if (!ready) return skip_stage(k,"pixel Linear has no finished folded source");
+        input=Src{std::move(ready->at),ready->rs,{},false,false,ready->zero_channels};
+        if (ready->seg) return skip_stage(k,"pixel Linear source needs materialization");
+      }
+      if (input.seg || input.coef || input.at.size()!=1 || input.rs<cin_r[k])
+        return skip_stage(k,"pixel Linear needs one raw folded row plane");
+      src[k][0]=std::move(input);
+      return true;
+    }
+    if (S[k].pixel_matrix || shifted_input(k)) return prepare_inputs(k);
+    // The shifted-stem gather owns its original input transforms. Only
+    // ordinary convolution readers expand a cat/nearest source again.
     if (S[k].src < 0) {
       if (!cat_parts(k)) return skip("a cat / upsample input the parts cannot read");
       if (!parts[k].empty()) return true;
@@ -3461,7 +6711,7 @@ struct Exec : ExecBase {
       auto x = source(k, 0);
       if (!x) return skip("an outside input the stages cannot read");
       if (S[k].scalar == "act") {
-        // An activation copy (the planner's dW input): source 0's own
+        // An activation copy (a demanded completed value): source 0's own
         // prologue applies it, a BatchNorm's through its coefficient target
         // (declare_coefficient_relations gives it this node's slope).
         if (x->raw || (x->seg && !x->coef)) return skip("an activation copy of a pending transform");
@@ -3484,6 +6734,12 @@ struct Exec : ExecBase {
       return true;
     }
     if (!prepare_inputs(k)) return false;
+    if (cin_r[k]<=64 && cin[k]==128) {
+      for (const auto& operand : src[k])
+        if (!slice_sum_handoff::input(operand.rs,operand.at.size(),operand.zero_channels,
+                                     bool(operand.seg) || bool(operand.coef) || operand.raw))
+          return skip_stage(k,"a widened dY slice sum without two completed zero-channel raster planes");
+    }
     // a - b negates source 1's prologue: only an identity one can take it.
     if (S[k].subtract && (src[k][1].seg || src[k][1].coef || src[k][1].raw))
       return skip("a subtraction whose subtrahend has a pending transform");
@@ -3519,7 +6775,9 @@ struct Exec : ExecBase {
     for (size_t k = 0; k < n_st; ++k) {
       if (!(pool[k] && mx[k] && psh[k].s == 1)) continue;
       auto o = outside_source(*tensor_arg(node(k), 0), g, cin[k], host, keep);
-      if (!o || o->at.size() != 1 || o->rs != Grid::bw(cin[k])) return skip("a pool input the max mode cannot read");
+      // One row block per 128 channels; its max streams read chunk by chunk.
+      if (!o || o->at.size() != size_t(Grid::blocks(cin[k])) || o->rs != Grid::bw(cin[k]))
+        return skip("a pool input the max mode cannot read");
       mx_src[k] = std::move(o);
     }
     for (size_t k = 0; k < n_st; ++k) {
@@ -3548,8 +6806,9 @@ struct Exec : ExecBase {
   }
   void schedule_split(size_t k) {
     const auto* declared = split_rows(k);
+    // One split stage per op; the block walk lives in the banked template.
     if (declared && declared->producer == k)
-      program_stages.insert(program_stages.end(), size_t(declared->blocks), declared->split.needs);
+      program_stages.insert(program_stages.end(), size_t(1), declared->split.needs);
   }
   // Materialization can remove a declared resize, and a boundary value can add
   // one. Its kernel stays declared while only its run count waits for the format.
@@ -3568,53 +6827,169 @@ struct Exec : ExecBase {
     program_stages.emplace_back(program_stream::catalogue().select_features("conv3x3w", program_stream::window_features(fields)).needs, true);
   }
   void declare_conv_program_stages(size_t k) {
-    const size_t outputs = size_t(Grid::blocks(cout[k]));
     if (tc[k]) {
       const auto& plan = tap_recipes.at(k).value();
-      for (int64_t output = 0; output < plan.blocks; ++output) {
-        program_stages.insert(program_stages.end(), 4, plan.needs);
-        schedule_stream(geometry_streams.at(k).at(0));
-      }
+      // Four phase passes and one merge per op (replayed or direct);
+      // phases are a constant four, the block walk lives in the banked
+      // templates, not in the stage list.
+      program_stages.insert(program_stages.end(), 4, plan.needs);
+      schedule_stream(geometry_streams.at(k).at(0));
     } else if (s2[k]) {
       schedule_split(k);
-      schedule_stream(geometry_streams.at(k).at(0), outputs);
+      // One geometry stage per op; the block walk lives in the banked template.
+      schedule_stream(geometry_streams.at(k).at(0), 1);
     } else {
       schedule_composite_merges(k);
       schedule_input_copy(k);
-      program_stages.insert(program_stages.end(), outputs, normal_recipes.at(k).value().needs);
+      // One stage per op; the block walk lives in the banked template.
+      program_stages.insert(program_stages.end(), size_t(1), normal_recipes.at(k).value().needs);
     }
   }
   void declare_coef_program_stages(size_t k) {
+    // One stage per coefficient plan (replayed over its writes); the write
+    // walk lives in the banked template. No per-write fan-out.
+    const auto& catalogue = program_stream::catalogue();
     for (const auto& plan : coefficient_plans.at(k)) {
       StreamList entry;
       add_stream(entry, plan.descriptor);
-      schedule_stream(entry.at(0), plan.layout.writes.size());
+      program_stages.emplace_back(catalogue.select(entry.at(0)).needs, true);
     }
   }
   void declare_sum_program_stages(size_t k) {
-    program_stages.insert(program_stages.end(), size_t(Grid::blocks(cout[k])), normal_recipes.at(k).value().needs);
+    // One stage per op (replayed or single); the block walk lives in the
+    // banked template, not in the stage list.
+    program_stages.insert(program_stages.end(), size_t(1), normal_recipes.at(k).value().needs);
   }
   void declare_max_program_stages(size_t k) {
     if (!mx[k]) return;
     schedule_split(k);
-    schedule_stream(geometry_streams.at(k).at(0), size_t(cin[k] / 64));
+    // One stage per op; the chunk walk lives in the banked template.
+    schedule_stream(geometry_streams.at(k).at(0), 1);
   }
   // Prerequisites are separate submissions that run before the main stream.
   step_schedule::Kernels declared_kernels() const override {
-    step_schedule::Kernels kernels;
+    auto kernels=parameter_field_kernels();
     for (const auto& runs : prerequisite_runs)
       for (const auto& run : runs) kernels.emplace_back(program_stream::catalogue().select(run).needs);
     kernels.insert(kernels.end(), program_stages.begin(), program_stages.end());
     return kernels;
   }
+  bool bias_parameter_supported(size_t k) const {
+    const auto* value=bias[k];
+    return value && is_xdna(*value) && value->scalar_type()==at::kBFloat16 && value->dim()==1 &&
+        value->is_contiguous() && value->storage_offset()==0 && !value->is_neg() && !value->is_conj() &&
+        value->numel()>0 && value->numel()<=(int64_t(1)<<16);
+  }
+  void declare_bias_layout(size_t k) {
+    if(!bias_parameter_supported(k)) return;
+    const auto* read=provenance->read(S[k].node,2);
+    TORCH_CHECK(read,"convolution bias has no declared read");
+    // Only inspect ready boundary metadata. An earlier graph writer may
+    // publish a device value later, so its conversion stays an optional run.
+    if(!read->producer && !adam_engine::flat_parameter_input(*bias[k])) return;
+    parameter_pack::Bias recipe{bias[k]->numel(),tc[k]?4:1};
+    if(s2[k] && !k1[k] && !tc[k]) {
+      const auto& taps=(k4[k]?kStride2Taps4:kStride2Taps)[0];
+      const auto centre=std::find(taps.begin(),taps.end(),std::pair<int,int>{1,1});
+      TORCH_CHECK(centre!=taps.end(),"stride-two bias has no centre object");
+      recipe.objects=int64_t(taps.size());
+      recipe.slot=int64_t(centre-taps.begin());
+    }
+    recipe.validate();
+    bias_layouts[k]=program_stream::Required<parameter_pack::Bias>{recipe,
+        program_stream::catalogue().select_handler("parameter_pack","bias").needs};
+  }
+  bool prepare_bias_inputs() {
+    for(size_t k=0;k<n_st;++k) {
+      if(!bias_parameter_supported(k)) continue;
+      auto source=adam_engine::flat_parameter_input(*bias[k]);
+      if(!source) continue;  // original host-input/opaque compatibility path
+      if(!bias_layouts[k]) return skip_stage(k,"bias format changed after its declaration");
+      const auto& recipe=bias_layouts[k]->recipe;
+      TORCH_CHECK(source->values==recipe.values,"bias source size changed");
+      BiasBuffers data;
+      data.source=std::move(source);
+      data.output=acquire_npu_out(size_t(recipe.blocks())*recipe.objects*kObj);
+      data.destinations.resize(size_t(recipe.blocks()),std::vector<Target>(size_t(recipe.targets),Target{nullptr,0}));
+      bias_inputs[k]=std::move(data);
+    }
+    return true;
+  }
+  void lower_bias(size_t k) {
+    if(!bias_inputs[k]) return;
+    auto& data=*bias_inputs[k];
+    const auto& recipe=bias_layouts[k]->recipe;
+    const auto count=std::min<int64_t>(16,recipe.tiles());
+    // One native stream; queue-limited P waves and the 16-BD scatter
+    // bank are modeled by the bias table emitter, not by host tile loops.
+    data.streams.push_back(stream.size());
+    stream.push_back({"parameter_pack",program_stream::catalogue().submission_key("parameter_pack",recipe.key(0,count)+"_all"),
+                      recipe.args(0,count)+" --bias-all 1",{}});
+  }
+  bool device_bias_destination(size_t k,int64_t block,const std::shared_ptr<Conv3x3wPacked>& buffer,
+                               size_t offset,int64_t destination=0) {
+    if(!bias_inputs[k]) return false;
+    const auto& recipe=bias_layouts[k]->recipe;
+    TORCH_CHECK(buffer && offset<=buffer->bytes && size_t(recipe.objects)*kObj<=buffer->bytes-offset,
+                "bias objects exceed their consumer buffer");
+    auto& target=bias_inputs[k]->destinations.at(size_t(block)).at(size_t(destination));
+    TORCH_CHECK(!target.bo,"duplicate bias destination");
+    target={buffer->bo,uint64_t(offset)};
+    return true;
+  }
+  void bind_bias_streams(size_t k) {
+    if(!bias_inputs[k]) return;
+    const auto& data=*bias_inputs[k];
+    const auto& recipe=bias_layouts[k]->recipe;
+    auto* allocation=xdna_allocation_of(bias[k]->storage().unsafeGetStorageImpl());
+    TORCH_CHECK(bias_parameter_supported(k) && bias[k]->numel()==recipe.values && allocation &&
+                allocation_matches(data.source->stamp,*allocation),"bias value changed before binding");
+    TORCH_CHECK(data.streams.size()==1,"incomplete bias stream list");
+    const uint64_t base=uint64_t(data.source->first)*adam_layout::kInObj*2;
+    const auto last=parameter_pack::parameter_word(recipe.blocks()*128-1);
+    TORCH_CHECK(base<=data.source->state->bytes && 2*(last+1)<=data.source->state->bytes-base,
+                "bias source exceeds its owner");
+    auto& bound=targets.at(data.streams.front());
+    bound[0]={{data.source->state->bo,base}};
+    bound[2]={{data.output->bo,0}}; // region zero: complete consumer objects
+    // Relocation offsets are 64-bit. Each destination occupies a virtual
+    // 256 MiB region under the same argument, not another XRT argument.
+    for(const auto& block:data.destinations)for(const auto& destination:block) {
+      TORCH_CHECK(destination.bo,"unbound bias consumer");
+      bound[2].push_back(destination);
+    }
+  }
   // Phase and pool prerequisites keep their own retained run lists.
   void declare_forward_schedule() {
     program_stages.clear();
     for (size_t k = 0; k < n_st; ++k) {
+      for (const auto& input : input_projections[k]) {
+        // Bound: one optional stage per projection; tiles replay inside one
+        // template each (see lower_projection). The optional stage consumes
+        // every replayed wave with matching needs.
+        if (!input || input->tiles.empty()) continue;
+        program_stages.emplace_back(input->tiles.front().work.needs, true);
+      }
+      for (const auto& input : field_rows_sources[k])
+        if (input) program_stages.emplace_back(input->declaration.needs,true);
+      for (const auto& input : raw_rows_sources[k])
+        if (input) program_stages.emplace_back(input->declaration.needs,true);
+      bias_layouts[k].reset();
+      declare_bias_layout(k);
+      if(bias_layouts[k]) program_stages.emplace_back(bias_layouts[k]->needs,true);
       const auto declare = S[k].handler->declare_program_stages;
       TORCH_CHECK(declare, "forward handler has no declared kernel schedule");
       (this->*declare)(k);
     }
+    // The saved-statistic narrow tail (lower_coefficient_saves): three
+    // stages per widened output.
+    const auto& catalogue = program_stream::catalogue();
+    for (size_t k = 0; k < n_st; ++k)
+      for (size_t i = 0; i < coefficient_saves[k].size(); ++i) {
+        program_stages.emplace_back(catalogue.select("copy", std::nullopt).needs);
+        program_stages.emplace_back(catalogue.select("float_loss", std::nullopt).needs);
+        program_stages.emplace_back(catalogue.select("copy", std::nullopt).needs);
+      }
   }
 
   void lower_conv(size_t k) {
@@ -3626,11 +7001,37 @@ struct Exec : ExecBase {
   void lower_coef(size_t k) { if (!coef[k].empty()) streams_coef(k); }
   void lower_max(size_t k) { if (mx[k]) streams_max(k); }
   void host_window(size_t k) { if (tc[k]) host_tconv(k); else host_conv(k); }
-  void host_coefficients(size_t k) { if (!coef[k].empty()) host_coef(k); }
+  void host_coefficients(size_t k) {
+    if (!coef[k].empty()) host_coef(k);
+    for (auto& narrow : coefficient_saves[k]) {
+      auto& result = coefficient_results[k][narrow.output - 1];
+      if (!result.defined()) {
+        result = xdna_empty_like_shape({c10::SymInt(cin_r[k])}, at::kBFloat16);
+        prepare_npu_output(result);
+      }
+      narrow.input = acquire_npu_out(fp32_fold::frame);
+      narrow.frame = acquire_npu_out(fp32_fold::frame);
+      std::memset(narrow.input->ptr, 0, fp32_fold::frame);
+      auto* header = static_cast<uint32_t*>(narrow.input->ptr);
+      header[0] = 1;  // FP32 to BF16, one RNE store
+      header[1] = uint32_t(narrow.plan.count);
+      sync(narrow.input);
+    }
+  }
   void no_stage_work(size_t) {}
 
   void streams() {
-    for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->lower)(k);
+    for (size_t k = 0; k < n_st; ++k) {
+      for (auto& input : input_projections[k]) {
+        if (!input) continue;
+        lower_projection(*input,stream);
+      }
+      for (auto& input:field_rows_sources[k]) if (input) input->lower(stream);
+      for (auto& input:raw_rows_sources[k]) if (input) input->lower(stream);
+      lower_bias(k);
+      (this->*S[k].handler->lower)(k);
+    }
+    lower_coefficient_saves();
   }
 
   void lower() { streams(); }
@@ -3641,8 +7042,8 @@ struct Exec : ExecBase {
     for (auto& runs : prerequisite_runs) runs.clear();
     for (size_t k = 0; k < n_st; ++k) {
       if (!s2[k] || std::holds_alternative<SplitRows>(auxiliary[k])) continue;
-      // Several blocks: a run per block into rows of 4 cin channels (--out-rs,
-      // block b at channel b * 128 of each phase).
+      // One phase run into rows of 4 cin channels (--out-rs, block b at
+      // channel b * 128 of each phase), replayed per input block.
       const auto& x = *tensor_arg(node(k), 0);
       WindowStream s;
       s.groups = x.size(0);
@@ -3656,10 +7057,14 @@ struct Exec : ExecBase {
         if (pstream[q].key == key) pidx[k] = int(q);
       if (pidx[k] < 0) {
         pidx[k] = int(pstream.size());
+        // One template replayed per input block (two or more); a single
+        // block stays a single direct stream. No per-block fan-out: every
+        // block-varying port is banked (run_prerequisites).
+        if (Grid::blocks(cin[k]) >= 2) s.block_replay = Grid::blocks(cin[k]);
         add_stream(pstream, s);
       }
       const auto& phase = std::get<PhaseRows>(auxiliary.at(k));
-      if (phase.producer == k) prerequisite_runs[k].assign(size_t(Grid::blocks(cin[k])), pstream.at(size_t(pidx[k])));
+      if (phase.producer == k) prerequisite_runs[k].assign(size_t(1), pstream.at(size_t(pidx[k])));
     }
     // Pool runs (conv3x3w --pool): input rows of bw channels, one block.
     for (size_t k = 0; k < n_st; ++k) {
@@ -3671,6 +7076,9 @@ struct Exec : ExecBase {
       s.chunks = Grid::bw(cin[k]) / 64;
       s.in_cin = Grid::bw(cin[k]);
       s.pool = x.size(2);
+      s.pool_compact = pool_suffix_groups(k);
+      TORCH_CHECK(!s.pool_compact || (s.groups == g.B && s.pool == 2*g.H && s.wp == 2*g.W+2),
+                  "compact pool prerequisite disagrees with declared output geometry");
       const auto key = s.key();
       for (size_t q = 0; q < pstream.size() && pidx[k] < 0; ++q)
         if (pstream[q].key == key) pidx[k] = int(q);
@@ -3691,7 +7099,7 @@ struct Exec : ExecBase {
       size_t declared = 0;
       for (size_t k = 0; k < n_st; ++k) {
         if (prerequisite_runs[k].empty()) continue;
-        stage_prerequisite[k] = selected_chain_program(*selected_kernels.at(declared), prerequisite_runs[k]);
+        stage_prerequisite[k] = selected_chain_program(*selected_kernels.at(parameter_field_requests.size()+declared), prerequisite_runs[k]);
         declared += prerequisite_runs[k].size();
       }
       return true;
@@ -3742,21 +7150,26 @@ struct Exec : ExecBase {
                     shim_last_error());
       }
       // Per block b: its chunks' prologue objects (the segment's channels from
-      // b * bw), C at channel b * bw of each phase; one submission for all.
+      // b * bw), C at channel b * bw of each phase; one replayed run binds
+      // block 0 and banks every block's views. No per-block fan-out.
       const int64_t bw = Grid::bw(cin[k]), nb = Grid::blocks(cin[k]);
-      auto pb = acquire_packed(static_cast<size_t>(cin[k] / 64) * kObj);
-      for (int64_t ch = 0; ch < cin[k] / 64; ++ch) {
-        write_prologue_object(static_cast<uint8_t*>(pb->ptr) + static_cast<size_t>(ch) * kObj, o->seg ? &*o->seg : nullptr,
-                              ch * R::kKStep, cin_r[k], gin.wp, gin.H, gin.m_total, 0);
-      }
-      TORCH_CHECK(shim_bo_sync_to_device(pb->bo) == 0, "failed to sync phase parameters: ", shim_last_error());
-      std::vector<Targets> pt(static_cast<size_t>(nb));
+      auto pb = prologue_packet("fwd_phase", gin, o->seg ? &*o->seg : nullptr, cin_r[k], cin[k]);
       const auto& runs = prerequisite_runs.at(k);
-      TORCH_CHECK(runs.size() == size_t(nb), "phase runs differ from declared metadata");
-      for (int64_t b = 0; b < nb; ++b) {
-        pt[size_t(b)][0] = {o->at[size_t(b)]};
-        pt[size_t(b)][1] = {{pb->bo, static_cast<uint64_t>(b * (bw / 64)) * kObj}};
-        pt[size_t(b)][2] = {{po->bo, static_cast<uint64_t>(b * bw * 2)}};
+      TORCH_CHECK(runs.size() == 1, "phase runs differ from declared metadata");
+      std::vector<Targets> pt(size_t(1));
+      pt[0][0] = {o->at[0]};
+      pt[0][1] = {{pb->bo, 0}};
+      pt[0][2] = {{po->bo, 0}};
+      if (nb >= 2) {
+        std::vector<std::vector<Target>> x_b, b_b, c_b;
+        for (int64_t b = 0; b < nb; ++b) {
+          x_b.push_back({o->at[size_t(b)]});
+          b_b.push_back({Target{pb->bo, static_cast<uint64_t>(b * (bw / 64)) * kObj}});
+          c_b.push_back({Target{po->bo, static_cast<uint64_t>(b * bw * 2)}});
+        }
+        bank_replay_port(pt[0], 0, x_b);
+        bank_replay_port(pt[0], 1, b_b);
+        bank_replay_port(pt[0], 2, c_b);
       }
       submit(*stage_prerequisite[k], runs, pt, po->bo, "npu_chain.phase");
       keep.push_back(pb);
@@ -3770,14 +7183,10 @@ struct Exec : ExecBase {
       if (!pool[k] || mx[k]) continue;
       const auto& x = *tensor_arg(node(k), 0);
       const Grid gin(x.size(0), x.size(2), x.size(3));
-      auto o = outside_source(x, gin, cin[k], host, keep, pool_plan(gin.B, gin.H, gin.wp).read_rows);
+      const auto read_rows = pool_suffix_groups(k) ? gin.m_total : pool_plan(gin.B, gin.H, gin.wp).read_rows;
+      auto o = outside_source(x, gin, cin[k], host, keep, read_rows);
       if (!o || o->at.size() != 1 || o->rs != Grid::bw(cin[k])) return skip("a pool input the pool run cannot read");
-      auto pb = acquire_packed(static_cast<size_t>(cin[k] / 64) * kObj);
-      for (int64_t ch = 0; ch < cin[k] / 64; ++ch) {
-        write_prologue_object(static_cast<uint8_t*>(pb->ptr) + static_cast<size_t>(ch) * kObj, o->seg ? &*o->seg : nullptr,
-                              ch * R::kKStep, cin_r[k], gin.wp, gin.H, gin.m_total, 0);
-      }
-      TORCH_CHECK(shim_bo_sync_to_device(pb->bo) == 0, "failed to sync pool parameters: ", shim_last_error());
+      auto pb = prologue_packet("fwd_pool", gin, o->seg ? &*o->seg : nullptr, cin_r[k], cin[k]);
       std::vector<Targets> pt(1);
       pt[0][0] = {o->at[0]};
       pt[0][1] = {{pb->bo, 0}};
@@ -3792,11 +7201,30 @@ struct Exec : ExecBase {
 
   bool host_objects() {
     phase.emplace("npu_chain.fwd_weights");
-    for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->host)(k);
+    for (size_t k = 0; k < n_st; ++k) {
+      for (auto& input : input_projections[k]) {
+        if (!input) continue;
+        prepare_projection_packet(*input,g);
+      }
+      (this->*S[k].handler->host)(k);
+    }
     return true;
   }
 
   void bind_conv_inputs(size_t k) {
+    // A single block binds directly; a replayed stream binds block 0 and
+    // banks every block's views (ports 0, 1, 2 and 4 for statistics).
+    // The template addresses every replayed wave through these regions, so
+    // each wave moves identical bytes to identical addresses as the
+    // per-block stream it replaces. Port 0 is identical for every block
+    // (plain, strided and merged convolutions read the same input rows).
+    const auto blocks = Grid::blocks(cout[k]);
+    const bool replay = blocks >= 2;
+    TORCH_CHECK(!replay || sk[k].size() == 1, "a replayed convolution keeps one stream");
+    TORCH_CHECK(!replay || bbuf[k].size() == size_t(blocks),
+                "replayed convolution coefficients do not match the block walk");
+    TORCH_CHECK(!replay || !stats[k] || stat[k].size() == size_t(blocks),
+                "replayed convolution statistics do not match the block walk");
     for (size_t ob = 0; ob < sk[k].size(); ++ob) {
       auto& t = targets[sk[k][ob]];
       if (s2[k] && bias[k]) {
@@ -3807,44 +7235,118 @@ struct Exec : ExecBase {
       } else {
         t[0] = src[k][0].at;
         for (const auto& pt : parts[k]) t[0].insert(t[0].end(), pt.src.at.begin(), pt.src.at.end());
+        if (S[k].pixel_matrix && S[k].pixel_matrix->zero_chunks()) t[0].push_back({zero_rows(g)->bo,0});
         if (bias[k]) t[0].push_back({ones_rows(g)->bo, 0});
       }
       t[1] = {{bbuf[k][ob]->bo, 0}};
       t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
       for (const auto& output : exports[k]) t[2].push_back(g.block(unary_output(output), cout[k], 0, true));  // C region j: export j
-      if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
+      if (stats[k]) t[4] = {{stat[k][ob]->parent->bo, size_t(ob)*kSumBytes}};
+      if (!replay) continue;
+      std::vector<std::vector<Target>> x_b, b_b, c_b, s_b;
+      for (int64_t block = 0; block < blocks; ++block) {
+        const size_t b = size_t(block);
+        x_b.push_back(t[0]);
+        b_b.push_back({Target{bbuf[k][b]->bo, 0}});
+        // Every block's C views: its output block plus the same export
+        // tiles today's per-block streams all appended.
+        auto views = std::vector<Target>{g.block(out[k], cout[k], block, true)};
+        for (size_t j = 1; j < t[2].size(); ++j) views.push_back(t[2][j]);
+        c_b.push_back(std::move(views));
+        if (stats[k]) s_b.push_back({Target{stat[k][b]->parent->bo, size_t(block)*kSumBytes}});
+      }
+      bank_replay_port(t, 0, x_b);
+      bank_replay_port(t, 1, b_b);
+      bank_replay_port(t, 2, c_b);
+      if (stats[k]) bank_replay_port(t, 4, s_b);
     }
     bind_input_copy(k);
   }
   void bind_sum_inputs(size_t k) {
+    // A single block binds directly; a replayed stream binds block 0 and
+    // banks every block's views (ports 0, 1, 2 and 4 for statistics).
+    // The template addresses every replayed wave through these regions, so
+    // each wave moves identical bytes to identical addresses as the
+    // per-block stream it replaces.
+    const auto blocks = Grid::blocks(cout[k]);
+    const bool replay = blocks >= 2;
+    TORCH_CHECK(!replay || sk[k].size() == 1, "a replayed sum keeps one stream");
+    TORCH_CHECK(!replay || bbuf[k].size() == size_t(blocks),
+                "replayed sum coefficients do not match the block walk");
+    TORCH_CHECK(!replay || !stats[k] || stat[k].size() == size_t(blocks),
+                "replayed sum statistics do not match the block walk");
+    TORCH_CHECK(!replay || (src[k][0].at.size() == size_t(blocks) && src[k][1].at.size() == size_t(blocks)),
+                "replayed sum inputs do not match the block walk");
     for (size_t ob = 0; ob < sk[k].size(); ++ob) {
       auto& t = targets[sk[k][ob]];
       t[0] = {src[k][0].at[ob], src[k][1].at[ob]};
       t[1] = {{bbuf[k][ob]->bo, 0}};
       t[2] = {g.block(out[k], cout[k], int64_t(ob), true)};
       for (const auto& output : exports[k]) t[2].push_back(g.block(unary_output(output), cout[k], 0, true));  // C region j: export j
-      if (stats[k]) t[4] = {{stat[k][ob]->bo, 0}};
+      if (stats[k]) t[4] = {{stat[k][ob]->parent->bo, size_t(ob)*kSumBytes}};
+      if (!replay) continue;
+      std::vector<std::vector<Target>> x_b, b_b, c_b, s_b;
+      for (int64_t block = 0; block < blocks; ++block) {
+        const size_t b = size_t(block);
+        x_b.push_back({src[k][0].at[b], src[k][1].at[b]});
+        b_b.push_back({Target{bbuf[k][b]->bo, 0}});
+        // Every block's C views: its output block plus the same export
+        // tiles today's per-block streams all appended.
+        auto views = std::vector<Target>{g.block(out[k], cout[k], block, true)};
+        for (size_t j = 1; j < t[2].size(); ++j) views.push_back(t[2][j]);
+        c_b.push_back(std::move(views));
+        if (stats[k]) s_b.push_back({Target{stat[k][b]->parent->bo, size_t(block)*kSumBytes}});
+      }
+      bank_replay_port(t, 0, x_b);
+      bank_replay_port(t, 1, b_b);
+      bank_replay_port(t, 2, c_b);
+      if (stats[k]) bank_replay_port(t, 4, s_b);
     }
   }
 
   bool bind() {
     targets = std::vector<Targets>(stream.size());
-    for (size_t k = 0; k < n_st; ++k) (this->*S[k].handler->bind_inputs)(k);
+    for (size_t k = 0; k < n_st; ++k) {
+      for (const auto& input : input_projections[k]) {
+        if (!input) continue;
+        bind_projection_output(*input,g,targets);
+      }
+      for (const auto& input:field_rows_sources[k]) if (input) input->bind(targets);
+      for (const auto& input:raw_rows_sources[k]) if (input) input->bind(targets);
+      bind_bias_streams(k);
+      (this->*S[k].handler->bind_inputs)(k);
+    }
     for (size_t k = 0; k < n_st; ++k) {
       const auto* split = split_rows(k);
       if (!split || split->producer != k) continue;
       // Input from conv output row 0; output from padded half-grid row 0
       // (the split writes row r = padded pixel r + wp + 1), block b at its
-      // channels of each phase.
+      // channels of each phase. One stream replayed per input block (or
+      // direct for a single block): block 0 binds directly, every block's
+      // views bank through logical regions. No per-block fan-out.
+      const auto blocks = Grid::blocks(cin[k]);
+      const bool replay = blocks >= 2;
       const auto& o = *split_src[k];
-      for (int64_t b = 0; b < Grid::blocks(cin[k]); ++b) {
+      TORCH_CHECK(!replay || o.at.size() == size_t(blocks),
+                  "replayed split inputs do not match the block walk");
+      const int64_t iterations = replay ? 1 : blocks;
+      std::vector<std::vector<Target>> x_b, c_b;
+      for (int64_t b = 0; b < iterations; ++b) {
         auto& t = targets[split_st[k] + size_t(b)];
         const auto& in = o.at[size_t(b)];
         t[0] = {{in.bo, in.off + static_cast<uint64_t>((gfull.wp + 1) * o.rs * 2)}};
         t[2] = {{phased[k]->bo, static_cast<uint64_t>(b * Grid::bw(cin[k]) * 2 + (g.wp + 1) * 4 * cin[k] * 2)}};
       }
+      if (!replay) continue;
+      for (int64_t b = 0; b < blocks; ++b) {
+        const auto& in = o.at[size_t(b)];
+        x_b.push_back({Target{in.bo, in.off + static_cast<uint64_t>((gfull.wp + 1) * o.rs * 2)}});
+        c_b.push_back({Target{phased[k]->bo, static_cast<uint64_t>(b * Grid::bw(cin[k]) * 2 + (g.wp + 1) * 4 * cin[k] * 2)}});
+      }
+      bank_replay_port(targets[split_st[k]], 0, x_b);
+      bank_replay_port(targets[split_st[k]], 2, c_b);
     }
-    // Max-mode pools.  B per chunk stream: per class chunk the input's
+    // Max-mode pools. B per chunk (banked per chunk at bind): per class chunk the input's
     // prologue object (pad -inf: a pad never wins the max), then per tap
     // {int32 first tap of the group, bf16[64] window index at byte 64}
     // (conv3x3w_kernel.cc max_window).  Stride 2: phase (a, b)'s half-grid tap
@@ -3868,10 +7370,20 @@ struct Exec : ExecBase {
       }
       const int nchunks = psh[k].s == 2 ? 4 : 1;
       const uint16_t neg_inf = 0xFF80;
+      // One template replayed per 64-channel chunk (two or more); a single
+      // chunk stays a single direct stream. Chunk 0 binds directly, every
+      // chunk's views bank through logical regions. No per-chunk fan-out.
+      const bool replay = n >= 2;
+      std::vector<std::vector<Target>> x_b, b_b, c_b;
       for (int64_t ch = 0; ch < n; ++ch) {
-        auto bb = acquire_packed((size_t(nchunks) + taps.size()) * kObj);
-        auto* b = static_cast<uint8_t*>(bb->ptr);
-        std::memset(b, 0, bb->bytes);
+        auto layout = prologue_key(g);
+        layout.add(k, ch, nchunks, cin_r[k], taps.size());
+        for (const auto& [phase, tap] : taps) layout.add(phase, tap);
+        PacketBuild packet("fwd_max_pool", nullptr, layout, (size_t(nchunks) + taps.size()) * kObj);
+        append_prologue(layout, seg, cin_r[k]);
+        packet.update.field(0, PacketSignature{std::move(layout), {}}, [&] {
+        auto* b = packet.bytes;
+        std::memset(b, 0, packet.bb->bytes);
         int cur = -1;
         for (size_t j = 0; j < taps.size(); ++j) {
           if (taps[j].first != cur) {  // the class chunk's prologue object
@@ -3887,68 +7399,219 @@ struct Exec : ExecBase {
           for (int l = 0; l < 64; ++l) std::memcpy(b + 64 + 2 * l, &t, 2);
           b += kObj;
         }
-        TORCH_CHECK(shim_bo_sync_to_device(bb->bo) == 0, "failed to sync pool parameters: ", shim_last_error());
-        auto& t = targets[mx_st[k] + size_t(ch)];
+        });
+        packet.finish();
+        const auto& bb = packet.bb;
+        // Chunk 0 binds directly; every chunk's packet and views are
+        // collected for banking below (replay) or bound per stream (direct).
+        std::vector<Target> x_views;
         if (psh[k].s == 2) {
           for (int64_t ph = 0; ph < 4; ++ph)
-            t[0].push_back({phased[k]->bo, static_cast<uint64_t>((ph * cin[k] + ch * 64) * 2)});
+            x_views.push_back({phased[k]->bo, static_cast<uint64_t>((ph * cin[k] + ch * 64) * 2)});
         } else {
-          t[0] = {{in.at[0].bo, in.at[0].off + static_cast<uint64_t>(ch * 64 * 2)}};
+          const int64_t per_block = in.rs / 64;
+          const auto& block = in.at.at(size_t(ch / per_block));
+          x_views.push_back({block.bo, block.off + static_cast<uint64_t>(ch % per_block * 64 * 2)});
         }
-        t[1] = {{bb->bo, 0}};
-        t[2] = {{out[k]->bo, static_cast<uint64_t>(((g.wp + 1) * 2 * cin[k] + ch * 64) * 2)}};
+        auto c_view = Target{out[k]->bo, static_cast<uint64_t>(((g.wp + 1) * 2 * cin[k] + ch * 64) * 2)};
+        if (!replay) {
+          auto& t = targets[mx_st[k] + size_t(ch)];
+          t[0] = x_views;
+          t[1] = {{bb->bo, 0}};
+          t[2] = {c_view};
+          keep.push_back(bb);
+          continue;
+        }
+        if (ch == 0) {
+          auto& t = targets[mx_st[k]];
+          t[0] = x_views;
+          t[1] = {{bb->bo, 0}};
+          t[2] = {c_view};
+        }
+        x_b.push_back(std::move(x_views));
+        b_b.push_back({Target{bb->bo, 0}});
+        c_b.push_back({std::move(c_view)});
         keep.push_back(bb);
+      }
+      if (replay) {
+        auto& t = targets[mx_st[k]];
+        bank_replay_port(t, 0, x_b);
+        bank_replay_port(t, 1, b_b);
+        bank_replay_port(t, 2, c_b);
       }
     }
     for (size_t k = 0; k < n_st; ++k) {
       if (!tc[k]) continue;
       const auto& o = *tcr[k].x;
-      for (int64_t ob = 0; ob < Grid::blocks(cout[k]); ++ob) {
-        const size_t s0 = tcr[k].s0 + size_t(ob) * 5, at = size_t(ob) * tcr[k].out_block;
-        for (size_t ph = 0; ph < 4; ++ph) {
-          auto& t = targets[s0 + ph];
-          t[0] = {o.at[0]};
-          if (bias[k]) t[0].insert(t[0].begin(), Target{ones_rows(gup)->bo, 0});
-          t[1] = {{tcr[k].b[size_t(ob)][ph]->bo, 0}};
-          t[2] = {{tcr[k].out[ph]->bo, at}};
-          targets[s0 + 4][0].push_back({tcr[k].out[ph]->bo, at});
+      // Bind four phase convolutions and their merge per op (replayed or
+      // direct): four streams and one merge bind block 0, banking every
+      // block's views. No per-block fan-out.
+      {
+        const int64_t plan_blocks = tap_recipes[k]->blocks;
+        const bool replay = plan_blocks >= 2;
+        TORCH_CHECK(!replay || (tcr[k].b.size() == size_t(plan_blocks) && tcr[k].out.size() == 4),
+                    "replayed transposed coefficients do not match the block walk");
+        const int64_t iterations = replay ? 1 : plan_blocks;
+        for (int64_t ob = 0; ob < iterations; ++ob) {
+          const size_t s0 = replay ? tcr[k].s0 : tcr[k].s0 + size_t(ob) * 5;
+          const size_t at = size_t(ob) * tcr[k].out_block;
+          std::vector<std::vector<Target>> m0_b, m2_b;
+          if (replay) {
+            for (int64_t block = 0; block < plan_blocks; ++block) {
+              const size_t bat = size_t(block) * tcr[k].out_block;
+              std::vector<Target> phase_views;
+              for (size_t ph = 0; ph < 4; ++ph)
+                phase_views.push_back({tcr[k].out[ph]->bo, bat});
+              m0_b.push_back(std::move(phase_views));
+              m2_b.push_back({g.block(out[k], cout[k], block, true)});
+            }
+          }
+          for (size_t ph = 0; ph < 4; ++ph) {
+            auto& t = targets[s0 + ph];
+            t[0] = {o.at[0]};
+            if (bias[k]) t[0].insert(t[0].begin(), Target{ones_rows(gup)->bo, 0});
+            t[1] = {{tcr[k].b[replay ? 0 : size_t(ob)][ph]->bo, 0}};
+            t[2] = {{tcr[k].out[ph]->bo, at}};
+            targets[s0 + 4][0].push_back({tcr[k].out[ph]->bo, at});
+            if (!replay) continue;
+            TORCH_CHECK(tcr[k].b[0].size() == 4, "replayed transposed phase packets do not match");
+            std::vector<std::vector<Target>> px_b, pb_b, pc_b;
+            for (int64_t block = 0; block < plan_blocks; ++block) {
+              const size_t b = size_t(block);
+              TORCH_CHECK(tcr[k].b[b].size() == 4, "replayed transposed phase packets do not match");
+              px_b.push_back(t[0]);
+              pb_b.push_back({Target{tcr[k].b[b][ph]->bo, 0}});
+              pc_b.push_back({Target{tcr[k].out[ph]->bo, size_t(block) * tcr[k].out_block}});
+            }
+            bank_replay_port(t, 0, px_b);
+            bank_replay_port(t, 1, pb_b);
+            bank_replay_port(t, 2, pc_b);
+          }
+          targets[s0 + 4][2] = {g.block(out[k], cout[k], ob, true)};
+          if (!replay) continue;
+          bank_replay_port(targets[s0 + 4], 0, m0_b);
+          bank_replay_port(targets[s0 + 4], 2, m2_b);
         }
-        targets[s0 + 4][2] = {g.block(out[k], cout[k], ob, true)};
       }
     }
     for (const auto& m : merge_runs) {
-      // Phase (a, b)'s region: where the merge reads pixel (y, x) of the
-      // half-grid rows from a (W/2 + 2) + b (conv3x3w --merge).
+      // One merge per part (replayed over the part's blocks, or direct for
+      // a single block): phase (a, b)'s region reads pixel (y, x) of the
+      // half-grid rows from a (W/2 + 2) + b (conv3x3w --merge). Block 0
+      // binds directly, every block's views bank through logical regions.
+      const int64_t blocks = int64_t(m.part->half.size());
+      TORCH_CHECK(blocks >= 1 && m.part->src.at.size() == size_t(blocks),
+                  "replayed merge halves do not match the part walk");
+      const bool replay = blocks >= 2;
       auto& t = targets[m.stream];
-      const auto& h = m.part->half[m.b];
-      for (int a = 0; a < 2; ++a)
-        for (int b = 0; b < 2; ++b)
-          t[0].push_back({h.bo, h.off + static_cast<uint64_t>(((1 - a) * ghalf.wp + 1 - b) * m.part->src.rs * 2)});
-      t[2] = {g.block(m.part->merged, m.part->cm, int64_t(m.b), true)};
+      std::vector<std::vector<Target>> x_b, c_b;
+      for (int64_t block = 0; block < (replay ? blocks : 1); ++block) {
+        const auto& h = m.part->half[size_t(block)];
+        std::vector<Target> views;
+        for (int a = 0; a < 2; ++a)
+          for (int b = 0; b < 2; ++b)
+            views.push_back({h.bo, h.off + static_cast<uint64_t>(((1 - a) * ghalf.wp + 1 - b) * m.part->src.rs * 2)});
+        if (block == 0) for (const auto& view : views) t[0].push_back(view);
+        x_b.push_back(std::move(views));
+        auto c = g.block(m.part->merged, m.part->cm, block, true);
+        if (block == 0) t[2] = {c};
+        c_b.push_back({std::move(c)});
+      }
+      if (!replay) continue;
+      bank_replay_port(t, 0, x_b);
+      bank_replay_port(t, 2, c_b);
     }
-    for (size_t q = 0; q < coef_runs.size(); ++q) {
-      const auto& run = coef_runs[q];
-      const size_t k = run.bn, u = size_t(coef[k].at(run.target).stage);
-      auto& t = targets[coef_stream[q]];
-      const auto& destination = run.destination;
-      const Target dest{bbuf[u].at(destination.buffer_block)->bo, destination.byte_offset(kObj)};
-      t[0] = {{stat[size_t(S[k].src)].at(destination.source_block)->bo, 0}};
-      t[1] = {{param[k].at(run.target * size_t(Grid::blocks(cin[k])) + destination.source_block)->bo, 0}};
-      // Region 1: the dX epilogue's copy of the object (unused: the backward
-      // chain writes its own).
-      t[2] = {dest, {scratch->bo, 0}};
-      t[3] = {{scratch->bo, 0}};
-      t[4] = {destination.save_statistics ? Target{saved[k].at(destination.source_block)->bo, 0}
-                                         : Target{scratch->bo, 0}};
+    // One stream per coefficient plan (replayed over its writes, or direct
+    // for a single write). Block 0 binds directly; every write's views bank
+    // through logical regions. No per-write fan-out.
+    for (size_t k = 0; k < n_st; ++k) {
+      for (size_t d = 0; d < coefficient_plans[k].size(); ++d) {
+        std::vector<size_t> runs;
+        for (size_t q = 0; q < coef_runs.size(); ++q)
+          if (coef_runs[q].bn == k && coef_runs[q].target == d) runs.push_back(q);
+        TORCH_CHECK(!runs.empty(), "replayed coef plan has no writes");
+        auto& t = targets[coef_plan_stream[k][d]];
+        const auto views_of = [&](size_t q) {
+          const auto& run = coef_runs[q];
+          const auto& consumer = coef[k].at(run.target);
+          const auto& destination = run.destination;
+          Target dest{scratch->bo, 0}, epilogue{scratch->bo, 0};
+          if (consumer.owned) {
+            dest = {owned_coefficient[k].at(destination.source_block)->bo, 0};
+            epilogue = {folded_affines[k].at(destination.source_block)->bo, 0};
+          } else if (consumer.epilogue) {
+            const auto& block = consumer.epilogue->blocks.at(destination.source_block);
+            auto buffer = block.buffer.lock();
+            TORCH_CHECK(buffer, "BatchNorm backward epilogue buffer expired before binding");
+            keep.push_back(buffer);
+            epilogue = {buffer->bo, block.offset};
+            bn_epilogue::host_written(*consumer.epilogue, destination.source_block);
+          } else {
+            const size_t u = size_t(consumer.stage);
+            dest = {bbuf[u].at(destination.buffer_block)->bo, destination.byte_offset(kObj)};
+            if (destination.save_statistics)
+              epilogue = {folded_affines[k].at(destination.source_block)->bo, 0};
+          }
+          std::vector<std::vector<Target>> ports(5);
+          ports[0].push_back({stat[size_t(S[k].src)].at(destination.source_block)->bo, 0});
+          ports[1].push_back({param[k].at(coef_runs[q].target * size_t(Grid::blocks(cin[k])) + destination.source_block)->bo, 0});
+          ports[2].push_back(dest);
+          ports[2].push_back(epilogue);
+          ports[3].push_back({scratch->bo, 0});
+          ports[4].push_back(destination.save_statistics ? Target{saved[k].at(destination.source_block)->bo, 0}
+                                                         : Target{scratch->bo, 0});
+          return ports;
+        };
+        auto first = views_of(runs[0]);
+        for (uint32_t p = 0; p < 5; ++p) t[p] = first[p];
+        if (runs.size() < 2) continue;
+        // Collect every write's views, then bank per port: logical
+        // (port, write, view) holds that write's views, so each replayed
+        // wave moves identical bytes to identical addresses as the
+        // per-write stream it replaces.
+        std::vector<std::vector<std::vector<Target>>> all;
+        for (size_t q : runs) {
+          auto views = views_of(q);
+          TORCH_CHECK(views.size() == 5 && views[2].size() == 2,
+                      "replayed coef writes need dest+epilogue views");
+          all.push_back(std::move(views));
+        }
+        for (uint32_t p = 0; p < 5; ++p) {
+          std::vector<std::vector<Target>> per_block;
+          for (auto& views : all) per_block.push_back(views[p]);
+          bank_replay_port(t, p, per_block);
+        }
+      }
+    }
+    for (size_t k = 0; k < n_st; ++k) for (const auto& narrow : coefficient_saves[k]) {
+      const auto* allocation = allocation_from_tensor(coefficient_results[k][narrow.output - 1]);
+      const size_t s = narrow.stream_index;
+      targets.at(s) = {{0, {{saved[k].at(narrow.plan.block)->bo, 0}}}, {2, {{narrow.input->bo, 0}}}};
+      targets.at(s + 1) = {{0, {{narrow.input->bo, 0}}}, {2, {{narrow.frame->bo, 0}}}};
+      targets.at(s + 2) = {{0, {{narrow.frame->bo, 0}}}, {2, {{allocation->bo, 0}}}};
     }
     return true;
   }
 
   void results() {
     phase.emplace("npu_chain.fwd_results");
+    for(const auto& data:bias_inputs)
+      if(data) g_parameter_bias_streams.fetch_add(data->streams.size(),std::memory_order_relaxed);
+    for (size_t k = 0; k < n_st; ++k) {
+      std::vector<std::pair<std::shared_ptr<bn_epilogue::Destination>, size_t>> writes;
+      for (const auto& run : coef_runs)
+        if (run.bn == k && coef[k].at(run.target).epilogue)
+          writes.emplace_back(coef[k].at(run.target).epilogue, run.destination.source_block);
+      if (!writes.empty())
+        written_epilogues[k] = bn_epilogue::forward_written(*tensor_arg(node(k), 1), *tensor_arg(node(k), 2), writes);
+    }
     for (size_t k = 0; k < n_st; ++k) publish_input_copy(k);
     for (size_t k = 0; k < n_st; ++k) {
-      if (!out[k]) continue;
+      // A mean over a sum producer's statistics owns no rows but still
+      // publishes its node's value. Skipping it left the node to recompute the
+      // whole reduction on the host (lab04 perceptual and BCE means).
+      const bool from_statistics = std::string(S[k].handler->kind) == "mean";
+      if (!out[k] && !from_statistics) continue;
       (this->*S[k].handler->result)(k);
     }
     // The phase run's rows of a stride-2 input whose dW reads them
@@ -3978,6 +7641,18 @@ struct Exec : ExecBase {
 // then retire family-specific state and planner compatibility adapters.
 const std::map<std::string, Handler>& handlers() {
   static const std::map<std::string, Handler> registered{
+    {"window.broadcast", {"broadcast", &Exec::declare_broadcast_geometry, &Exec::broadcast_shape, &Exec::declare_broadcast_channels,
+                     &Exec::lower_broadcast, &Exec::no_stage_work, &Exec::results_broadcast,
+                     &Exec::declare_broadcast_output, &Exec::allocate_broadcast,
+                     &Exec::prepare_broadcast_inputs, &Exec::bind_broadcast, 0, size_t(3),
+                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                     &Exec::declare_broadcast_program_stages}},
+    {"window.fold", {"fold", &Exec::declare_fold_geometry, &Exec::folded_shape, &Exec::declare_fold_channels,
+                     &Exec::lower_fold, &Exec::no_stage_work, &Exec::results_fold,
+                     &Exec::declare_fold_output, &Exec::allocate_rows,
+                     &Exec::prepare_fold_inputs, &Exec::bind_fold, 0, std::nullopt,
+                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                     &Exec::declare_fold_program_stages}},
     {"window.conv", {"conv", &Exec::declare_conv_geometry, &Exec::input_shape, &Exec::declare_conv_channels,
                      &Exec::lower_conv, &Exec::host_window, &Exec::results_rows,
                      &Exec::declare_conv_output, &Exec::allocate_rows,
@@ -4005,7 +7680,7 @@ const std::map<std::string, Handler>& handlers() {
                     &Exec::declare_sum_program_stages}},
     // Attached exports declare no kernel. A verified resource or queue split
     // instead declares a materialize pass through the same handler protocol.
-    {"window.channel_layout", {"layout", &Exec::declare_layout_geometry, &Exec::stage_shape, &Exec::declare_layout_channels,
+    {"window.channel_layout", {"layout", &Exec::declare_layout_geometry, &Exec::layout_shape, &Exec::declare_layout_channels,
                       &Exec::lower_layout, &Exec::host_layout, &Exec::results_layout,
                       &Exec::declare_layout_output, &Exec::allocate_layout,
                       &Exec::prepare_layout_inputs, &Exec::bind_layout, 1, std::nullopt,
@@ -4023,7 +7698,7 @@ const std::map<std::string, Handler>& handlers() {
                      &Exec::streams_mean, &Exec::host_mean, &Exec::results_mean,
                      &Exec::declare_mean_output, &Exec::allocate_mean,
                      &Exec::prepare_mean_inputs, &Exec::bind_mean, 0, std::nullopt,
-                     nullptr, nullptr, &Exec::declare_mean_relations, nullptr, &Exec::publish_mean_statistics,
+                     nullptr, nullptr, &Exec::declare_mean_relations, nullptr, nullptr,
                      nullptr, &Exec::declare_mean_stream, nullptr, &Exec::declare_mean_program_stages}},
     {"window.max", {"pool", &Exec::declare_pool_geometry, &Exec::stage_shape, &Exec::declare_same_channels,
                      &Exec::lower_max, &Exec::no_stage_work, &Exec::results_pool,
@@ -4125,21 +7800,28 @@ struct Exec : ExecBase {
   BackwardChain c;
   std::unordered_map<size_t, LazyResult>& lazy;
   const std::vector<BackwardStage>& S = c.stages;
+  const uint64_t epilogue_run = bn_epilogue::next_token.fetch_add(1, std::memory_order_relaxed);
+  std::vector<std::shared_ptr<bn_epilogue::Destination>> epilogue_destinations =
+      per_stage<std::shared_ptr<bn_epilogue::Destination>>();
   std::vector<const Handler*> stage_handlers = per_stage<const Handler*>(nullptr);
   struct EpilogueWindow {
     window_inputs::EpilogueLayout layout;
     StreamList::value_type descriptor;
   };
   std::vector<std::optional<EpilogueWindow>> epilogue_windows = per_stage<std::optional<EpilogueWindow>>();
+  struct EpilogueCarry { at::Tensor storage; allocation_version::Stamp stamp; };
+  std::map<size_t, int64_t> epilogue_carry_values;
+  std::vector<std::optional<EpilogueCarry>> epilogue_carry = per_stage<std::optional<EpilogueCarry>>();
   // An epilogue stage whose mask is a tanh / sigmoid backward: its stream
   // exports the derivative (tag 7) from a saved window of the forward output
   // instead of running the legacy epilogue, and it produces no sums.
-  bool unary_backward(size_t k) const { return S[k].mask && S[k].mask->unary(); }
+  bool unary_backward(size_t k) const { return S[k].mask && S[k].mask->tagged(); }
   bool legacy_epilogue(size_t k) const { return stage_handlers[k]->epilogue && !unary_backward(k); }
 
-  // C > 128: per 128-channel block (Grid::blocks).  A dX stage runs one
-  // stream per output block (all dY chunks, that block's identity chunks,
-  // mask, dot and sums); a BatchNorm backward one coef bwd + sum per block.
+  // C > 128: ceil(C/128) channel blocks (Grid::blocks). Each dX/dW stage
+  // keeps one stream replayed per block (phases, selects, windows, matrix,
+  // coef); a BatchNorm backward keeps one replayed coef run per plan plus
+  // one replayed sum.
   // Block b of c-channel rows r: 128-channel block rows, or c-wide rows (host
   // rows) at channel offset 128 b; with their row stride.
   struct Rows {
@@ -4182,19 +7864,25 @@ struct Exec : ExecBase {
     int t, dy, dx;
   };
 
-  using MatrixRecipe = program_stream::Required<window_stream::MatrixRows>;
+  using MatrixRecipe = std::variant<program_stream::Required<window_stream::MatrixRows>,
+                                    program_stream::Required<window_stream::Materialize>>;
   std::vector<std::optional<MatrixRecipe>> matrix_recipes = per_stage<std::optional<MatrixRecipe>>();
   struct PhaseRecipe {
     std::array<program_stream::Required<window_stream::TapRows>, 4> windows;
     StreamList::value_type merge;
+    window_stream::Descriptor merge_descriptor;  // the merge template, for replay
     int64_t blocks;
   };
   std::vector<std::optional<PhaseRecipe>> phase_recipes = per_stage<std::optional<PhaseRecipe>>();
+  // Per 128-channel block (2x2: blocks of dY; pool3: one block) its selects,
+  // phase sums and merge.
   struct PoolRecipe {
     program_stream::Required<window_stream::TapRows> select;
     int64_t selections;
     std::vector<program_stream::Required<window_stream::TapRows>> sums;
     StreamList::value_type merge;
+    window_stream::Descriptor merge_descriptor;  // the merge template, for replay
+    int64_t blocks;
   };
   std::vector<std::optional<PoolRecipe>> pool_recipes = per_stage<std::optional<PoolRecipe>>();
   struct UpsampleRecipe {
@@ -4231,7 +7919,62 @@ struct Exec : ExecBase {
   std::vector<std::shared_ptr<XdnaConvRows>> bn_input = per_stage<std::shared_ptr<XdnaConvRows>>();
   std::vector<XdnaLazySegment> epi = per_stage<XdnaLazySegment>();
   std::vector<std::vector<std::shared_ptr<XdnaConvRows>>> tensor_rows = per_stage<std::vector<std::shared_ptr<XdnaConvRows>>>();
+  std::vector<std::vector<StateRowsSource>> field_rows_sources=per_stage<std::vector<StateRowsSource>>();
+  std::vector<std::vector<std::pair<gradient_source::Read,RawRowsSource>>> raw_rows_sources=
+      per_stage<std::vector<std::pair<gradient_source::Read,RawRowsSource>>>();
+  struct CanonicalRowsSource {
+    gradient_source::Read argument;
+    step_graph::Read read;
+    row_copy::Plan copy;
+    std::shared_ptr<Conv3x3wPacked> rows;
+    std::optional<at::Tensor> tensor;
+    std::optional<allocation_version::Stamp> stamp;
+    size_t stream_index=0;
+  };
+  std::vector<std::vector<CanonicalRowsSource>> canonical_rows_sources=per_stage<std::vector<CanonicalRowsSource>>();
   std::vector<std::vector<size_t>> sk = per_stage<std::vector<size_t>>();
+  struct BnNarrow {
+    size_t output, count, tasks, stream_index = 0;
+    row_copy::Plan read, write;
+    std::shared_ptr<Conv3x3wPacked> input, output_frame;
+  };
+  std::vector<std::vector<BnNarrow>> bn_narrows = per_stage<std::vector<BnNarrow>>();
+  struct BnBias {
+    size_t consumer, fold = 0;
+    std::shared_ptr<Conv3x3wPacked> partials;
+    at::Tensor result;
+  };
+  std::vector<std::optional<BnBias>> bn_bias = per_stage<std::optional<BnBias>>();
+  std::optional<size_t> bn_bias_consumer(size_t k) const {
+    const size_t producer = size_t(S[k].node);
+    if (!provenance) return std::nullopt;
+    for (size_t i = producer + 1; i < order.size(); ++i) {
+      const auto& conv = *order[i];
+      if (conv.op.schema().name() != "aten::convolution_backward_overrideable" || conv.inputs.size() != 10 ||
+          conv.out_meta.size() <= 2 || conv.outputs.size() <= 2 || !conv.inputs[9].toBoolList().get(2)) continue;
+      const auto* read = provenance->read(i,0);
+      const auto* output = read ? provenance->output_write(*read) : nullptr;
+      if (!output || read->producer != producer || !std::holds_alternative<step_graph::Output>(output->origin) ||
+          std::get<step_graph::Output>(output->origin).index != 0 || !row_declarations::same_view(output->view,read->view)) continue;
+      const auto* dy = tensor_arg(conv,0);
+      if (!dy || dy->is_view() || dy->is_neg() || dy->is_conj()) continue;
+      const auto& meta = conv.out_meta[2];
+      if (meta.dtype == at::kBFloat16 && meta.sizes == std::vector<int64_t>{cw_r[k]} &&
+          meta.strides == std::vector<int64_t>{1}) return i;
+    }
+    return std::nullopt;
+  }
+  WindowStream bn_bias_fold(size_t k) const {
+    WindowStream fold;
+    fold.groups = 1; fold.wp = 18;
+    fold.chunks = fold.coef = Grid::bw(cw[k])/64;
+    fold.coef_bwd = 2;
+    if (const auto blocks = Grid::blocks(cw[k]); blocks > 1) fold.block_replay = blocks;
+    return fold;
+  }
+  struct ExactBnCopy { std::shared_ptr<Conv3x3wPacked> source, padded; size_t stream; };
+  std::vector<std::optional<ExactBnCopy>> bn_exact_copies = per_stage<std::optional<ExactBnCopy>>();
+  std::vector<std::array<at::Tensor, 2>> bn_results = per_stage<std::array<at::Tensor, 2>>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> out = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   std::vector<window_inputs::OutputBuffer> output_plans = per_stage<window_inputs::OutputBuffer>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> merged = per_stage<std::shared_ptr<Conv3x3wPacked>>(), up_rows = per_stage<std::shared_ptr<Conv3x3wPacked>>();  // up_rows: FromUp's split output
@@ -4239,6 +7982,19 @@ struct Exec : ExecBase {
   // FromDxT with phases: the phase run's identity prologue objects per chunk.
   std::vector<std::shared_ptr<Conv3x3wPacked>> dxt_objects = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   std::vector<std::vector<Rows>> mrows = per_stage<std::vector<Rows>>(), drows = per_stage<std::vector<Rows>>();
+  struct SavedInputProjection {
+    row_input_projection::Parent parent;
+    RowProjection format;
+  };
+  struct SavedProjections {
+    std::optional<SavedInputProjection> gradient,input,buffer;
+  };
+  std::vector<SavedProjections> saved_projections=per_stage<SavedProjections>();
+  struct SavedBufferRows {
+    std::variant<std::shared_ptr<XdnaConvRows>,std::reference_wrapper<RowProjection>> value;
+    std::vector<Rows> blocks;
+  };
+  std::vector<std::optional<SavedBufferRows>> saved_buffers = per_stage<std::optional<SavedBufferRows>>();
   std::vector<size_t> pre_stream = per_stage<size_t>();
   std::vector<PhaseDx> pdx = per_stage<PhaseDx>();
   std::vector<OutsideSource> up_dy = per_stage<OutsideSource>();
@@ -4268,7 +8024,13 @@ struct Exec : ExecBase {
       }
     }
 
-  void declare_window_output(size_t k) { output_plans[k] = g.output_plan(g.conv_groups(cw[k]) * R::kGroupOutRows, cw[k]); }
+  bool copy_gradient(size_t k) const {
+    return S[k].mask && S[k].mask->log_sigmoid() && S[k].input_plan.finished_identity();
+  }
+  void declare_window_output(size_t k) {
+    const int64_t width=copy_gradient(k) ? std::max<int64_t>(128,cw[k]) : cw[k];
+    output_plans[k] = g.output_plan(g.conv_groups(width) * R::kGroupOutRows, width);
+  }
   void declare_sum_output(size_t k) { output_plans[k] = g.output_plan(g.gs * kSumGroupRows, cw[k]); }
   bool no_stage_data(size_t) { return true; }
   bool host_window(size_t k) { return S[k].input_plan.transposed() ? host_dxt(k) : host_stage(k); }
@@ -4310,39 +8072,50 @@ struct Exec : ExecBase {
     return true;
   }
 
-  // A 1x1 conv's dX taps: its weights as a 3x3 with only the centre tap (pad
-  // 0 of a 1x1 is pad 1 of that 3x3), packed from the host.
-  // TODO: the optimizer's D pack of a 1x1 (one tap per chunk, not 9): a host
-  // pack per step and 8 zero taps per chunk now; revisit with step 8 or when
-  // a 1x1 dX dominates a network's backward.
+  // A1x1 dX retains the existing nine-tap window ABI. Its device pack writes
+  // the center object and leaves the other eight initialized to zero.
   static bool centre_tap_only(const at::Tensor& weight) { return weight.size(2) == 1; }
   static at::Tensor dx_taps(const at::Tensor& weight) {
     return centre_tap_only(weight) ? at::constant_pad_nd(weight, {1, 1, 1, 1}).contiguous() : weight;
   }
+  struct PhaseShortcutGeometry { int64_t channels, chunks; };
+  auto phase_shortcut_geometry(const auto& phase) -> std::optional<PhaseShortcutGeometry> {
+    if (!phase.shortcut) return std::nullopt;
+    const int64_t channels = planned_tensor(phase.shortcut->gradient).size(1);
+    if (channels <= 0) throw std::invalid_argument("backward phase shortcut needs positive channels");
+    return PhaseShortcutGeometry{channels, Grid::pad(channels) / 64};
+  }
   void declare_parameter_packing(size_t k) {
     if (const auto* dense = S[k].input_plan.dense()) {
-      // A 1x1 (centre_tap_only): host-packed, no D layout to request.
-      if (planned_tensor(dense->operands.weight).size(2) != 1)
-        parameter_layouts[k].push_back(parameter_layout::dense_dx(*provenance, dense->operands.weight, dense->prologue));
+      parameter_layouts[k].push_back(parameter_layout::dense_dx(*provenance, dense->operands.weight, dense->prologue));
     }
     if (const auto* phase = S[k].input_plan.phase()) {
       const auto& weight = planned_tensor(phase->primary.weight);
-      if (phase->kernel == 4 || cdy[k] != weight.size(0) || cw[k] != weight.size(1)) return;
-      const int64_t shortcut = phase->shortcut ? Grid::pad(planned_tensor(phase->shortcut->gradient).size(1)) / 64 : 0;
-      parameter_layouts[k].push_back(parameter_layout::phase_dx(*provenance, phase->primary.weight, shortcut));
+      if (cdy[k] != Grid::pad(weight.size(0)) || cw[k] != Grid::pad(weight.size(1))) return;
+      const auto shortcut = phase_shortcut_geometry(*phase);
+      auto request=parameter_layout::phase_dx(*provenance, phase->primary.weight, shortcut ? shortcut->chunks : 0);
+      if(phase->kernel==4) std::get<parameter_layout::Dx>(request.packing).projection=parameter_matrix::FourReverse{};
+      parameter_layouts[k].push_back(std::move(request));
     }
+    if(const auto* split=S[k].input_plan.transposed())
+      parameter_layouts[k].push_back(parameter_layout::request(*provenance,split->operands.weight,
+          parameter_layout::Dx{10,3,parameter_matrix::FourForward{true,false}}));
+    // A computed upsample dX (Up stage, FromUp epilogue) is a dense dX with
+    // a prologue per chunk: the same D slot-10 layout as dense_dx.
+    if (const auto* up = S[k].input_plan.upsample_dx())
+      parameter_layouts[k].push_back(parameter_layout::dense_dx(*provenance, up->weight, true));
   }
 
   void declare_phase_recipe(size_t k) {
     const auto* phase = S[k].input_plan.phase();
     if (!phase) return;
-    const int64_t secondary = phase->shortcut ? Grid::pad(planned_tensor(phase->shortcut->gradient).size(1)) / 64 : 0;
+    const auto secondary = phase_shortcut_geometry(*phase);
     auto describe = [&](int index) {
       const int64_t cls = phase->kernel == 4 ? 4 : index + 1, prologue = int64_t(1) << cls;
       program_stream::WindowSelectors fields{};
       fields[program_stream::selector_index("prologue")] = prologue;
       std::vector<window_stream::TapSource> sources{window_stream::InputRows{0, cdy[k] / 64, cls}};
-      if (index == 0 && secondary) sources.push_back(window_stream::InputRows{1, secondary, cls});
+      if (index == 0 && secondary) sources.push_back(window_stream::InputRows{1, secondary->chunks, cls});
       // Class 4 already selects the existing 4x4 phase taps. Keep kernel=0,
       // unlike the distinct forward-transposed bias stream convention.
       window_stream::TapRows recipe{{gh.conv_groups(cw[k]), gh.wp, Grid::narrow(cw[k]),
@@ -4351,8 +8124,9 @@ struct Exec : ExecBase {
     };
     std::array windows{describe(0), describe(1), describe(2), describe(3)};
     StreamList merged;
-    add_stream(merged, g.merge(Grid::bw(cw[k]) / 64));
-    phase_recipes[k] = PhaseRecipe{std::move(windows), std::move(merged.at(0)), Grid::blocks(cw[k])};
+    auto merge_descriptor = g.merge(Grid::bw(cw[k]) / 64);
+    add_stream(merged, merge_descriptor);
+    phase_recipes[k] = PhaseRecipe{std::move(windows), std::move(merged.at(0)), std::move(merge_descriptor), Grid::blocks(cw[k])};
   }
 
   bool prepare_metadata() override {
@@ -4380,9 +8154,7 @@ struct Exec : ExecBase {
     program_stream::WindowFeatures features;
     features.set(program_stream::selector_index("prologue"));
     features.set(program_stream::selector_index("epilogue"));
-    window_stream::TapRows select{{gh.conv_groups(cw[k]), gh.wp, Grid::narrow(cw[k]),
-                                  features},
-                                  {window_stream::InputRows{0, chunks, 1}}, 2, 0};
+    auto select=pool_select_recipe(gh,cw[k]);
     std::vector<program_stream::Required<window_stream::TapRows>> sums;
     if (pool->kernel == 3) {
       features.reset(program_stream::selector_index("epilogue"));
@@ -4395,9 +8167,12 @@ struct Exec : ExecBase {
       }
     }
     StreamList merged;
-    add_stream(merged, g.merge(chunks));
-    pool_recipes[k] = PoolRecipe{window_stream::require_program(std::move(select), program_stream::catalogue()),
-                                pool->kernel == 3 ? 9 : 4, std::move(sums), std::move(merged.at(0))};
+    auto merge_descriptor = g.merge(chunks);
+    add_stream(merged, merge_descriptor);
+    pool_recipes[k] = PoolRecipe{std::move(select),
+                                pool->kernel == 3 ? 9 : 4, std::move(sums), std::move(merged.at(0)),
+                                std::move(merge_descriptor),
+                                pool->kernel == 3 ? 1 : Grid::blocks(cw[k])};
   }
 
   void declare_source_prerequisites(size_t k) {
@@ -4436,14 +8211,63 @@ struct Exec : ExecBase {
     }
   }
 
+  void require_saved_sources(SavedSources& values,size_t consumer,size_t event) const override {
+    for (const auto& saved:saved_projections)
+      for (const auto* projection:{&saved.gradient,&saved.input,&saved.buffer}) {
+        if (!*projection) continue;
+        const auto& parent=(*projection)->parent;
+        if (const auto* internal=std::get_if<row_declarations::ChannelProjection>(&parent)) {
+          if (row_declarations::writer_node(internal->source)<event) values.require(internal->source,consumer);
+        } else {
+          const auto& boundary=std::get<row_input_projection::Boundary>(parent);
+          require_boundary_rows(values,boundary,(*projection)->format.read.parent,consumer,order);
+        }
+      }
+  }
   const row_declarations::Declaration* declared_rows(const row_declarations::Table& values, gradient_source::Read input) const {
     if (input.reader < 0 || input.operand < 0) return nullptr;
     const auto* read = provenance->read(size_t(input.reader), size_t(input.operand));
-    return read ? row_declarations::primary_rows(values, *provenance, *read) : nullptr;
+    const auto writer=read ? row_declarations::writer_rows(values,*provenance,*read) : std::nullopt;
+    return writer && row_declarations::same_view(writer->declaration->view,read->view) ? writer->declaration : nullptr;
+  }
+  std::optional<SavedInputProjection> project_ready_boundary(size_t reader,const step_graph::Read& read) const {
+    auto projection=describe_boundary_projection(g,*provenance,order,reader,read);
+    if (!projection) return std::nullopt;
+    return SavedInputProjection{std::move(projection->parent),std::move(projection->format)};
+  }
+  template<class Fn> void for_row_boundaries(Fn&& fn) {
+    for (auto& saved:saved_projections)
+      for (auto* projection:{&saved.gradient,&saved.input,&saved.buffer})
+        if (*projection) if (auto* b=std::get_if<row_input_projection::Boundary>(&(*projection)->parent)) fn(*b);
+  }
+  void rebind_row_versions() override { for_row_boundaries([&](auto& b){ read_boundary_version(b); }); }
+  RowRecipe snapshot_row_recipe() override {
+    for_row_boundaries([](auto& b){ b.version=unbound_row_stamp(); });
+    return row_recipe(*this,&Exec::saved_projections,&Exec::epilogue_windows,&Exec::field_rows_sources,
+        &Exec::raw_rows_sources,&Exec::canonical_rows_sources);
   }
   void plan_row_handoffs(const row_declarations::Table& values) override {
+    for (size_t k=0;k<n_st;++k) {
+      saved_projections[k]={};
+      if (!S[k].mask || !S[k].mask->log_sigmoid()) continue;
+      auto project=[&](gradient_source::Read source)->std::optional<SavedInputProjection> {
+        const auto* read=provenance->read(size_t(source.reader),size_t(source.operand));
+        if (!read) return std::nullopt;
+        auto plan=row_input_projection::project_input_rows(values,*provenance,*read,g.conv_groups(128),program_stream::catalogue());
+        if (!plan) return project_ready_boundary(size_t(source.reader),*read);
+        row_input_projection::Read logical{*read,plan->source.parent.view,plan->source.first,plan->source.channels};
+        return SavedInputProjection{std::move(plan->source),describe_projection(std::move(logical),g)};
+      };
+      if (copy_gradient(k) && S[k].input_plan.gradient)
+        saved_projections[k].gradient=project(S[k].input_plan.tensors.at(*S[k].input_plan.gradient));
+      saved_projections[k].input=project(S[k].mask->read());
+      saved_projections[k].buffer=project(S[k].mask->buffer_read().value());
+    }
     for (size_t k = 0; k < n_st; ++k) {
       if (!stage_handlers[k]->epilogue || !internal_inputs_declared[k] || !S[k].mask) continue;
+      // Two independent saved layouts bind at preparation. A primary-only
+      // declaration cannot supply the second value's stride or ownership.
+      if (S[k].mask->log_sigmoid()) continue;
       const auto* mask = declared_rows(values, S[k].mask->read());
       if (!mask) continue;
       const row_declarations::Declaration* dot = nullptr;
@@ -4457,12 +8281,31 @@ struct Exec : ExecBase {
       add_stream(descriptors, describe_window(k, layout->mask_stride, layout->dot_stride));
       epilogue_windows[k] = EpilogueWindow{*layout, std::move(descriptors.at(0))};
     }
+    declare_state_rows_reads();
+    for(size_t k=0;k<n_st;++k) {
+      canonical_rows_sources[k].clear();
+      for(const auto argument:S[k].input_plan.tensors) {
+        if(argument.reader<0 || argument.operand<0)continue;
+        const auto* read=provenance->read(size_t(argument.reader),size_t(argument.operand));
+        const auto* canonical=read?values.canonical(*provenance,*read):nullptr;
+        if(!canonical || read->view.sizes.size()!=4 || read->view.sizes[0]!=g.B ||
+            read->view.sizes[2]!=g.H || read->view.sizes[3]!=g.W ||
+            canonical->view.dtype!="BFloat16" || canonical->view.offset || !step_graph::contiguous(canonical->view))continue;
+        const auto channels=read->view.sizes[1];
+        try {
+          const auto output=g.output_plan(g.m_total,channels);
+          auto copy=canonical_raster::plan(read->view,canonical->bytes,output.rows);
+          canonical_rows_sources[k].push_back({argument,*read,std::move(copy),{},{},{},0});
+        } catch(const std::invalid_argument&) {} catch(const std::overflow_error&) {}
+      }
+    }
+    declare_program_schedule();
   }
 
   void declare_values(row_declarations::Table& values) const override {
     for (size_t k = 0; k < n_st; ++k) {
       if (std::holds_alternative<backward_results::NoNode>(S[k].results.publication)) continue;
-      const auto view = primary_view(S[k].node);
+      const auto view = output_view(S[k].node, 0);
       const auto& output = output_plans[k];
       if (view) values.declare({S[k].node, 0}, {*view,
           {S[k].node, output.rows, output.blocks, forward_row_values::Identity{}}});
@@ -4473,6 +8316,16 @@ struct Exec : ExecBase {
   void lower() { lower_inputs(); streams(); }
   // Backward prerequisites are already stages of its main joined stream.
   bool run_prerequisites() { return true; }
+
+  void dispatch() {
+    for (const auto& carry : epilogue_carry) if (carry) {
+      auto* allocation = allocation_from_tensor(carry->storage);
+      TORCH_CHECK(allocation && allocation_matches(carry->stamp, *allocation), "stale epilogue C carry at dispatch");
+    }
+    ExecBase::dispatch();
+    // Joined dispatch is synchronous. No published result references carry.
+    for (auto& carry : epilogue_carry) carry.reset();
+  }
 
   bool run() override {
     try {
@@ -4521,8 +8374,120 @@ struct Exec : ExecBase {
   // 6 %). TODO: zero the padding in the plan (the reading input's prologue,
   // or a producer that publishes zero-padded rows), so these reads need no
   // host pack.
-  std::shared_ptr<XdnaConvRows> grad_rows(const at::Tensor& t, int64_t c, bool zeroes_padding) {
+  void declare_state_rows_reads() {
+    for (size_t k=0;k<n_st;++k) {
+      auto& sources=field_rows_sources[k];
+      sources.clear();raw_rows_sources[k].clear();
+      if (!std::holds_alternative<backward_inputs::Window>(S[k].input_plan.recipe)) continue;
+      auto reads=S[k].input_plan.tensors;
+      if (S[k].mask && stage_handlers[k]->epilogue) {
+        reads.push_back(S[k].mask->read());
+        if (const auto buffer=S[k].mask->buffer_read()) reads.push_back(*buffer);
+      }
+      for (const auto argument:reads) {
+        if (std::any_of(sources.begin(),sources.end(),[&](const auto& source) {
+              return source.argument.reader==argument.reader && source.argument.operand==argument.operand;
+            })) continue;
+        const auto* tensor=tensor_arg(*order.at(size_t(argument.reader)),size_t(argument.operand));
+        if (!tensor) continue;
+        const auto* read=provenance->read(size_t(argument.reader),size_t(argument.operand));
+        TORCH_CHECK(read,"backward field has no declared tensor read");
+        if (auto declared=describe_state_rows_read(g,*provenance,order,*read,*tensor,StateRowsMode::Raw))
+          sources.push_back({argument,std::move(*declared),std::nullopt});
+        else if(auto raw=describe_raw_rows_read(g,*provenance,order,*read))
+          if(std::none_of(raw_rows_sources[k].begin(),raw_rows_sources[k].end(),[&](const auto& previous) {
+            return previous.first.reader==argument.reader && previous.first.operand==argument.operand;
+          })) raw_rows_sources[k].push_back({argument,RawRowsSource{std::move(*raw),std::nullopt}});
+      }
+    }
+  }
+  bool sources_ready() const override {
+    for(const auto& stage:canonical_rows_sources)for(const auto& source:stage)
+      if(producer_fell_back(source.read))return skip("backward canonical source producer fell back");
+    return true;
+  }
+  std::shared_ptr<XdnaConvRows> prepare_field_rows(size_t k,gradient_source::Read argument,const at::Tensor& tensor) {
+    for(auto& source:canonical_rows_sources[k]) {
+      if(source.argument.reader!=argument.reader || source.argument.operand!=argument.operand)continue;
+      auto* allocation=allocation_from_tensor(tensor);
+      TORCH_CHECK(source.read.producer && order.at(*source.read.producer)->done && tensor_view_matches(tensor,source.read.view) &&
+          !tensor.is_neg() && !tensor.is_conj() && tensor.storage().nbytes()==source.copy.source_bytes &&
+          allocation->bo && allocation->bytes>=source.copy.source_bytes && allocation->coherency==XdnaCoherency::DeviceDirty &&
+          !allocation->pending_value.load(std::memory_order_acquire),"backward canonical source changed");
+      {std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+        TORCH_CHECK(!allocation->pending_host_write,"backward canonical source has pending host work");}
+      {std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+        TORCH_CHECK(!allocation->virtual_value,"backward canonical source has noncanonical layout");}
+      if(!source.rows) {
+        source.tensor=tensor;source.stamp=allocation_stamp(*allocation);
+        source.rows=acquire_npu_out(source.copy.target_bytes);
+        std::memset(source.rows->ptr,0,source.rows->bytes);sync(source.rows);
+      } else TORCH_CHECK(source.stamp && allocation_matches(source.stamp,*allocation),"backward canonical source changed");
+      auto rows=g.row_value(source.rows,tensor.size(1),0,true);rows->zero_channels=true;
+      return rows;
+    }
+    for(auto& [read,source]:raw_rows_sources[k]) {
+      if(read.reader!=argument.reader || read.operand!=argument.operand) continue;
+      source.prepare(tensor,g,tensor.size(1),order,read_event);
+      auto rows=g.row_value(source.prepared->rows,tensor.size(1),Grid::bw(tensor.size(1)),true);
+      rows->zero_channels=true;
+      return rows;
+    }
+    for (auto& source:field_rows_sources[k]) {
+      if (source.argument.reader!=argument.reader || source.argument.operand!=argument.operand) continue;
+      if (auto operand=borrow_state_rows_read(source.declaration,tensor)) {
+        if (!source.prepared) source.prepared.emplace(std::move(*operand),g,tensor.size(1));
+        // A private producer slot in this submission, not a ready sidecar on
+        // the logical tensor. The declared prefix completes before its reader.
+        auto rows=g.row_value(source.prepared->rows,tensor.size(1),Grid::bw(tensor.size(1)),true);
+        rows->zero_channels=true;
+        return rows;
+      }
+      break;
+    }
+    return {};
+  }
+  std::shared_ptr<XdnaConvRows> prepare_tensor_rows(size_t k,size_t value,const at::Tensor& tensor,int64_t channels,bool zeroes_padding) {
+    if (auto rows=prepare_field_rows(k,S[k].input_plan.tensors.at(value),tensor)) return rows;
+    return grad_rows(k,tensor,channels,zeroes_padding);
+  }
+  std::shared_ptr<XdnaConvRows> grad_rows(size_t k, const at::Tensor& t, int64_t c, bool zeroes_padding) {
     auto op = rows_operand(t);
+    if (lazy_debug()) {
+      std::shared_ptr<XdnaVirtualValue> value;
+      if (is_xdna(t)) {
+        if (auto* allocation=xdna_allocation_of(t.storage().unsafeGetStorageImpl())) {
+          std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+          value=allocation->virtual_value;
+        }
+      }
+      const auto* segment=value ? single_segment(value.get()) : nullptr;
+      bool source_rows=false;
+      if (segment && segment->source.defined() && is_xdna(segment->source)) {
+        if (auto* allocation=xdna_allocation_of(segment->source.storage().unsafeGetStorageImpl())) {
+          std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+          source_rows=allocation->virtual_value && bool(allocation->virtual_value->rows);
+        }
+      }
+      const char* reason = op ? "none" :
+          t.scalar_type()!=at::kBFloat16 || t.dim()!=4 || t.numel()==0 ? "dtype/rank/empty" :
+          !t.is_contiguous() ? "noncontiguous-or-slice" : !value ? "no-virtual-value" :
+          t.sizes()!=c10::IntArrayRef(value->sizes) || t.strides()!=c10::IntArrayRef(value->strides) ||
+              t.storage_offset()!=value->storage_offset ? "view-mismatch" :
+          !value->rows && !segment ? "no-rows-or-single-segment" :
+          segment && (!segment->source.defined() || !segment->source.is_contiguous() ||
+              segment->source.sizes()!=t.sizes()) ? "segment-view" :
+          segment && !source_rows ? "segment-source-has-no-rows" : "slice-or-rows-unavailable";
+      const bool admission=op && op->rows && op->rows->npu && bool(g.row_offset(*op->rows,c));
+      std::fprintf(stderr, "lazy grad_rows #%lu operand=%d reason=%s prologue=%d npu_rows=%d segment=%d "
+                   "read_sizes=%s read_strides=%s read_offset=%lld virtual_sizes=%s virtual_strides=%s virtual_offset=%lld "
+                   "virtual_rows=%d source_rows=%d\n",
+                   (unsigned long)node(k).seq, int(bool(op)), reason, int(zeroes_padding), int(admission),
+                   int(op && op->seg), c10::str(t.sizes()).c_str(), c10::str(t.strides()).c_str(),
+                   (long long)t.storage_offset(), value ? c10::str(c10::IntArrayRef(value->sizes)).c_str() : "none",
+                   value ? c10::str(c10::IntArrayRef(value->strides)).c_str() : "none", value ? (long long)value->storage_offset : -1LL,
+                   int(value && value->rows), int(source_rows));
+    }
     std::shared_ptr<XdnaConvRows> r;
     if (zeroes_padding && op && !op->seg && g.npu_rows(*op->rows, c)) {
       r = op->rows;
@@ -4579,12 +8544,16 @@ struct Exec : ExecBase {
           auto& slot = tensor_rows[k].at(dense->tensor->value);
           TORCH_CHECK(slot, "backward dense tensor input is not prepared");
           auto source = std::get<window_inputs::TensorRows>(tensor_source(slot));
+          // Bound: one dense input view per dY channel block; binding
+          // views for one replayed stream, no streams.
           for (int64_t block = 0; block < Grid::blocks(cdy[k]); ++block) {
             source.dense_block = block;
             inputs[k].push_back({source, Grid::bw(cdy[k]) / 64, rows_rs(*slot, cdy[k]), Weights::Dense, dense->prologue});
           }
           continue;
         }
+        // Bound: one stage input per dY channel block; binding views for
+        // one replayed stream, no streams.
         for (int64_t block = 0; block < Grid::blocks(cdy[k]); ++block)
           inputs[k].push_back({StageRows{dense->stage, block, false}, Grid::bw(cdy[k]) / 64,
                                Grid::bw(cdy[k]), Weights::Dense, dense->prologue});
@@ -4663,23 +8632,54 @@ struct Exec : ExecBase {
     inputs[0] = {pdx[k].dy.rs, pdx[k].dy.at.size()};
     inputs[1] = {pdx[k].dy2.rs, pdx[k].dy2.at.size()};
     pre_stream[k] = stream.size();
-    for (int64_t block = 0; block < plan.blocks; ++block) {
-      for (const auto& window : plan.windows) add_stream(stream, window_stream::describe(window.recipe, inputs));
-      stream.push_back(plan.merge);
+    // Four phase passes and one merge per op (replayed or direct): the
+    // phases use different tap classes (a constant four), the block walk
+    // lives in the banked templates. The merge reuses the declared
+    // template. No per-block fan-out.
+    if (plan.blocks >= 2) {
+      for (const auto& window : plan.windows) {
+        auto replay = window_stream::describe(window.recipe, inputs);
+        replay.block_replay = plan.blocks;
+        add_stream(stream, replay);
+      }
+      auto merge = plan.merge_descriptor;
+      merge.block_replay = plan.blocks;
+      add_stream(stream, merge);
+      return;
     }
+    for (const auto& window : plan.windows) add_stream(stream, window_stream::describe(window.recipe, inputs));
+    stream.push_back(plan.merge);
   }
   void emit_pool_windows(size_t k) {
     const auto& plan = pool_recipes.at(k).value();
     window_stream::InputLayouts inputs{};
-    // The existing pool binder reads one channel-block view, not every
-    // buffer of a wider logical gradient. Its admission remains unchanged.
+    // Each select reads one 128-channel block of dY (prepare_pool).
     inputs[0] = {pdx[k].dy.rs, 1};
     const auto epilogue = window_stream::bind_epilogue(plan.select.recipe.matrix, pidx_rows[k].value().rs, 0);
     const auto select = window_stream::describe(plan.select.recipe, inputs, epilogue);
     pre_stream[k] = stream.size();
-    for (int64_t index = 0; index < plan.selections; ++index) add_stream(stream, select);
-    for (const auto& sum : plan.sums) add_stream(stream, window_stream::describe(sum.recipe, inputs));
-    stream.push_back(plan.merge);
+    // Pool3 is one block: straight-line selects, sums and merge (constant).
+    // A 2x2 pool replays four phase selects and one merge per block;
+    // selections are the four phases, and it has no sums. No per-block fan-out.
+    if (plan.blocks < 2) {
+      for (int64_t index = 0; index < plan.selections; ++index) add_stream(stream, select);
+      for (const auto& sum : plan.sums) add_stream(stream, window_stream::describe(sum.recipe, inputs));
+      stream.push_back(plan.merge);
+      return;
+    }
+    for (int64_t index = 0; index < plan.selections; ++index) {
+      auto replay = select;
+      replay.block_replay = plan.blocks;
+      add_stream(stream, replay);
+    }
+    for (const auto& sum : plan.sums) {
+      auto replay = window_stream::describe(sum.recipe, inputs);
+      replay.block_replay = plan.blocks;
+      add_stream(stream, replay);
+    }
+    auto merge = plan.merge_descriptor;
+    merge.block_replay = plan.blocks;
+    add_stream(stream, merge);
   }
   void emit_up_dx(size_t k) {
     const auto& window = upsample_recipes.at(k).value().window.value();
@@ -4702,16 +8702,43 @@ struct Exec : ExecBase {
       const auto read = plan.tensors[value];
       const at::Tensor* tensor = tensor_arg(*order[size_t(read.reader)], size_t(read.operand));
       if (!tensor) return skip("a gradient add without an outside operand");
-      tensor_rows[k][value] = grad_rows(*tensor, cw[k], tensor_read_zeroes_padding(k, value));
+      tensor_rows[k][value] = prepare_tensor_rows(k,value,*tensor,cw[k],tensor_read_zeroes_padding(k,value));
     }
     return true;
   }
 
+  bool prepare_saved_projection(SavedInputProjection& projection,const at::Tensor& tensor) {
+    const auto& read=projection.format.read;
+    if (tensor.is_neg() || tensor.is_conj() || !tensor_view_matches(tensor,read.value.view)) return false;
+    const auto source=row_input_projection::reference(projection.parent);
+    const auto* publication=saved_sources ? saved_sources->find(source) : nullptr;
+    const auto* rows=publication ? std::get_if<PublishedRowSource>(publication) : nullptr;
+    if (!rows || !row_declarations::same_view(rows->view,read.parent)) return false;
+    const int64_t channels=row_input_projection::physical_channels(projection.parent);
+    auto parent=published_row_targets(tensor,g,channels,*rows,host.keep);
+    return parent && bind_projection_input(projection.format,std::move(*parent));
+  }
   bool prepare_epi_rows(size_t k) {
+    // Bound: one mask view per 128-channel output block; binding views
+    // for one replayed stream, no streams.
     for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
-      auto m = rows_block(*mask[k], cw[k], ob);
+      std::optional<Rows> m;
+      if (const auto& projection=saved_projections[k].input) {
+        if (size_t(ob)>=projection->format.tiles.size()) return skip("a saved input projection missing its channel plane");
+        m=Rows{g.block(projection->format.rows,projection->format.width(),ob),128};
+      } else m=rows_block(*mask[k],cw[k],ob);
       if (!m) return skip("an activation input not in NPU rows");
       mrows[k].push_back(*m);
+      if (auto& saved=saved_buffers[k]) {
+        auto block=std::visit([&](const auto& source)->std::optional<Rows> {
+          if constexpr (std::is_same_v<std::decay_t<decltype(source)>,std::shared_ptr<XdnaConvRows>>)
+            return rows_block(*source,cw[k],ob);
+          else return size_t(ob)<source.get().tiles.size()
+              ? std::optional<Rows>{Rows{g.block(source.get().rows,source.get().width(),ob),128}} : std::nullopt;
+        },saved->value);
+        if (!block) return skip("a log-sigmoid buffer not in NPU rows");
+        saved->blocks.push_back(*block);
+      }
       if (dot[k]) {
         auto d = rows_block(*dot[k], cw[k], ob);
         if (!d) return skip("a BatchNorm input not in NPU rows");
@@ -4741,21 +8768,42 @@ struct Exec : ExecBase {
     const auto& declaration = *S[k].mask;
     const bool relu = declaration.relu();
     const auto& xt = planned_tensor(declaration.read());
-    const auto m = rows_operand(xt, false);
-    if (declaration.unary()) {
-      // The saved forward output: plain NPU rows (a forward unary stage's
-      // export), else host rows of the written-out tensor.
-      if (m && !m->seg && g.npu_rows(*m->rows, cw[k])) {
-        mask[k] = m->rows;
-      } else if (!virtual_value_of(xt) && xt.is_contiguous()) {
-        mask[k] = host_rows(xt, g.wp, g.m_total, R::ceil_div(g.read_rows, R::kGroupOutRows), Grid::pad(xt.size(1)));
-        flush_for_npu_read(*mask[k]->npu, "unary backward saved output");
-        host.keep.push_back(mask[k]);
+    if (declaration.tagged()) {
+      // Both operands retain their own rows, strides and owners. A saved
+      // buffer is never replaced by X or by a recomputed exponential.
+      auto prepare_saved=[&](gradient_source::Read read,const at::Tensor& value)->std::shared_ptr<XdnaConvRows> {
+        if (auto rows=prepare_field_rows(k,read,value)) return rows;
+        const auto source=rows_operand(value,false);
+        if (source && !source->seg && g.npu_rows(*source->rows,cw[k])) return source->rows;
+        if (!virtual_value_of(value) && value.is_contiguous()) {
+          auto rows=host_rows(value,g.wp,g.m_total,R::ceil_div(g.read_rows,R::kGroupOutRows),Grid::pad(value.size(1)));
+          flush_for_npu_read(*rows->npu,"unary backward saved value");
+          host.keep.push_back(rows);
+          return rows;
+        }
+        return {};
+      };
+      if (saved_projections[k].input) {
+        if (!prepare_saved_projection(*saved_projections[k].input,xt)) return skip("a projected saved input without its exact published parent");
       } else {
-        return skip("a unary backward's saved output in another lazy form");
+        mask[k]=prepare_saved(declaration.read(),xt);
+        if (!mask[k]) return skip("a unary backward's saved input in another lazy form");
+      }
+      if (const auto read=declaration.buffer_read()) {
+        const auto& buffer=planned_tensor(*read);
+        if (auto& projection=saved_projections[k].buffer) {
+          if (!prepare_saved_projection(*projection,buffer)) return skip("a projected saved buffer without its exact published parent");
+          saved_buffers[k]=SavedBufferRows{std::ref(projection->format),{}};
+        } else {
+          auto rows=prepare_saved(*read,buffer);
+          if (!rows) return skip("a log-sigmoid buffer in another lazy form");
+          saved_buffers[k]=SavedBufferRows{std::move(rows),{}};
+        }
       }
       return S[k].consumer < 0 || skip("a BatchNorm backward of a unary backward");
     }
+    auto field=prepare_field_rows(k,declaration.read(),xt);
+    const auto m=field ? std::optional<RowsOperand>{RowsOperand{std::move(field),nullptr,{}}} : rows_operand(xt,false);
     const XdnaAct want = relu ? XdnaAct::Relu : XdnaAct::None;
     // Rows of another layout without a pending pointwise (the per-op path's
     // strips, W > 64): through host rows.  TODO: one host pack, gone once
@@ -4845,35 +8893,143 @@ struct Exec : ExecBase {
                      order[size_t(read.reader)]->op.operator_name().name.c_str(), read.operand);
       return skip("an outside gradient the stages cannot read");
     }
+    if (auto& projection=saved_projections[k].gradient) {
+      if (!prepare_saved_projection(*projection,*gt))
+        return skip("a projected gradient without its exact published parent");
+      // This is private format storage, not a new graph output or host value.
+      tensor_rows[k][*plan.gradient]=g.row_value(projection->format.rows,cw_r[k],128,true);
+      return true;
+    }
     // A dense (dX) read takes the conv's dY channels, an identity pass its own.
     const auto* dense = plan.dense();
     tensor_rows[k][*plan.gradient] =
-        grad_rows(*gt, dense && dense->tensor ? cdy[k] : cw[k], tensor_read_zeroes_padding(k, *plan.gradient));
+        prepare_tensor_rows(k,*plan.gradient,*gt,dense && dense->tensor ? cdy[k] : cw[k],
+                            tensor_read_zeroes_padding(k,*plan.gradient));
     return true;
   }
 
   // --- stage ---
   bool bind_bn(size_t k) {
-    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
-      const size_t s = sk[k][size_t(ob)];
+    if (const auto& exact = bn_exact_copies[k]) {
+      targets.at(exact->stream) = {{0, {{exact->source->bo, 0}}},
+          {2, {{exact->padded ? exact->padded->bo : param[k].at(0)->bo, 0}}}};
+      if(exact->padded)
+        targets.at(exact->stream+1) = {{0, {{exact->padded->bo, 0}}}, {2, {{param[k].at(0)->bo, 0}}}};
+    }
+    // One coef stream replayed over its blocks (or direct for a single
+    // block): block 0 binds directly, every block's views bank through
+    // logical regions. No per-block fan-out.
+    const int64_t blocks = Grid::blocks(cw[k]);
+    const bool replay = blocks >= 2;
+    TORCH_CHECK(sk[k].size() == 2, "replayed BN keeps one coef and one sum stream");
+    auto& tc = targets[sk[k][0]];
+    std::vector<std::vector<Target>> c0_b, c1_b, c2_b, c3_b;
+    for (int64_t ob = 0; ob < (replay ? blocks : 1); ++ob) {
       const size_t e = size_t(S[k].src);
       const auto zr = bn_input[k] ? bn_input[k] : rows_of(*tensor_arg(node(k), 1));
       if (!zr) return skip("a BatchNorm input without rows");
       const auto z = rows_block(*zr, cw[k], ob);
       if (!z || z->rs != Grid::bw(cw[k])) return skip("a BatchNorm input of wide rows");  // TODO: a sum source of rs rows
-      targets[s][0] = {{sums[e][size_t(ob)]->bo, 0}};
-      targets[s][1] = {{param[k][size_t(ob)]->bo, 0}};
-      targets[s][2] = {{bbuf[k][size_t(ob)]->bo, 0}};
-      targets[s][3] = {{scratch->bo, 0}};
-      targets[s + 1][0] = {out_block(out, e, ob).at, z->at};
-      targets[s + 1][1] = {{bbuf[k][size_t(ob)]->bo, 0}};
-      targets[s + 1][2] = {g.block(out[k], cw[k], ob, true)};
+      if (ob == 0) {
+        tc[0] = {{sums[e][0]->bo, 0}};
+        tc[1] = {{param[k][0]->bo, 0}};
+        tc[2] = {{bbuf[k][0]->bo, 0}};
+        tc[3] = {{scratch->bo, 0}};
+      }
+      if (!replay) continue;
+      c0_b.push_back({Target{sums[e][size_t(ob)]->bo, 0}});
+      c1_b.push_back({Target{param[k][size_t(ob)]->bo, 0}});
+      c2_b.push_back({Target{bbuf[k][size_t(ob)]->bo, 0}});
+      c3_b.push_back({Target{scratch->bo, 0}});
+    }
+    if (replay) {
+      bank_replay_port(tc, 0, c0_b);
+      bank_replay_port(tc, 1, c1_b);
+      bank_replay_port(tc, 2, c2_b);
+      bank_replay_port(tc, 3, c3_b);
+    }
+    // A single block binds its sum directly; the narrows below bind for
+    // every block count.
+    if (blocks < 2) {
+      const size_t e = size_t(S[k].src);
+      const auto zr = bn_input[k] ? bn_input[k] : rows_of(*tensor_arg(node(k), 1));
+      if (!zr) return skip("a BatchNorm input without rows");
+      const auto z = rows_block(*zr, cw[k], 0);
+      if (!z || z->rs != Grid::bw(cw[k])) return skip("a BatchNorm input of wide rows");
+      targets[sk[k].back()][0] = {out_block(out, e, 0).at, z->at};
+      targets[sk[k].back()][1] = {{bbuf[k][0]->bo, 0}};
+      targets[sk[k].back()][2] = {g.block(out[k], cw[k], 0, true)};
+    } else {
+      auto& t = targets[sk[k].back()];
+      const size_t e = size_t(S[k].src);
+      const auto zr = bn_input[k] ? bn_input[k] : rows_of(*tensor_arg(node(k), 1));
+      if (!zr) return skip("a BatchNorm input without rows");
+      std::vector<std::vector<Target>> x_b, b_b, c_b;
+      for (int64_t block = 0; block < blocks; ++block) {
+        const size_t b = size_t(block);
+        const auto z = rows_block(*zr, cw[k], block);
+        if (!z || z->rs != Grid::bw(cw[k])) return skip("a BatchNorm input of wide rows");
+        if (block == 0) {
+          t[0] = {out_block(out, e, 0).at, z->at};
+          t[1] = {{bbuf[k][0]->bo, 0}};
+          t[2] = {g.block(out[k], cw[k], 0, true)};
+        }
+        x_b.push_back({out_block(out, e, block).at, z->at});
+        b_b.push_back({Target{bbuf[k][b]->bo, 0}});
+        c_b.push_back({g.block(out[k], cw[k], block, true)});
+      }
+      bank_replay_port(t, 0, x_b);
+      bank_replay_port(t, 1, b_b);
+      bank_replay_port(t, 2, c_b);
+    }
+    if (auto& bias = bn_bias[k]) {
+      auto* dst = allocation_from_tensor(bias->result);
+      auto& s = targets[sk[k].back()];
+      auto& f = targets[bias->fold];
+      std::vector<std::vector<Target>> partials, output;
+      for (int64_t ob = 0; ob < blocks; ++ob) {
+        partials.push_back({{bias->partials->bo, size_t(ob)*kSumBytes}});
+        output.push_back({{dst->bo, size_t(ob*Grid::bw(cw[k]))*sizeof(uint16_t)}});
+      }
+      s[4] = f[0] = partials.front();
+      // The coefficient reader and the outgoing padding drain must never
+      // share the same scratch range in a joined instruction stream.
+      f[1] = {{param[k].front()->bo,0}};
+      f[2] = output.front();
+      f[3] = {{scratch->bo,0}};
+      if (replay) {
+        bank_replay_port(s,4,partials);
+        bank_replay_port(f,0,partials);
+        bank_replay_port(f,2,output);
+      }
+    }
+    // The widened read gathers every block through per-block bases of the
+    // one sum-B allocation (host_bn); bbuf[k][0] is its first-block view.
+    for (const auto& narrow : bn_narrows[k]) {
+      const auto* allocation = allocation_from_tensor(bn_results[k][narrow.output - 1]);
+      TORCH_CHECK(allocation && allocation->bo && allocation->bytes >= size_t(cw_r[k]) * 2,
+                  "BatchNorm gradient has no device allocation");
+      const size_t s = narrow.stream_index;
+      targets[s] = {{0, {{bbuf[k].at(0)->parent->bo, 0}}}, {2, {{narrow.input->bo, 0}}}};
+      targets[s + 1] = {{0, {{narrow.input->bo, 0}}}, {2, {{narrow.output_frame->bo, 0}}}};
+      targets[s + 2] = {{0, {{narrow.output_frame->bo, 0}}}, {2, {{allocation->bo, 0}}}};
     }
     return true;
   }
 
   bool bind_stage(size_t k) {
-    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
+    // A single block binds directly; a replayed stream binds block 0 and
+    // banks every block's views (ports 0-4 as the stage uses them). The
+    // template addresses every replayed wave through these regions, so each
+    // wave moves identical bytes to identical addresses as the per-block
+    // stream it replaces. No per-block fan-out.
+    const int64_t blocks = Grid::blocks(cw[k]);
+    const bool replay = blocks >= 2;
+    TORCH_CHECK(!replay || sk[k].size() == 1, "a replayed dW keeps one stream");
+    TORCH_CHECK(!replay || bbuf[k].size() == size_t(blocks),
+                "replayed dW coefficients do not match the block walk");
+    std::vector<std::vector<Target>> x_b, b_b, c_b, m_b, s_b;
+    for (int64_t ob = 0; ob < (replay ? 1 : blocks); ++ob) {
       const size_t s = sk[k][size_t(ob)];
       auto& t = targets[s];
       if (S[k].input_plan.transposed()) {
@@ -4890,12 +9046,71 @@ struct Exec : ExecBase {
         }
       }
       t[1] = {{bbuf[k][size_t(ob)]->bo, 0}};
-      t[2] = {g.block(out[k], cw[k], ob, true)};
+      t[2] = {g.block(out[k], copy_gradient(k) ? std::max<int64_t>(128,cw[k]) : cw[k], ob, true)};
+      if (const auto it = epilogue_carry_values.find(s); it != epilogue_carry_values.end()) {
+        auto& carry = epilogue_carry[k];
+        if (!carry) {
+          auto storage = xdna_empty_like_shape({c10::SymInt(it->second)}, at::kBFloat16);
+          prepare_npu_output(storage);
+          carry.emplace(EpilogueCarry{storage, allocation_stamp(*allocation_from_tensor(storage))});
+        }
+        auto* allocation = allocation_from_tensor(carry->storage);
+        TORCH_CHECK(allocation && allocation_matches(carry->stamp, *allocation) && carry->storage.numel() == it->second,
+                    "stale epilogue C carry binding");
+        t[2].push_back({allocation->bo, 0});
+      }
       if (!stage_handlers[k]->epilogue) continue;
       t[3] = {mrows[k][size_t(ob)].at};  // the mask's rows, or a unary backward's saved output
-      if (unary_backward(k)) continue;
+      if (unary_backward(k)) {
+        if (saved_buffers[k]) t[3].push_back(saved_buffers[k]->blocks.at(size_t(ob)).at);
+        continue;
+      }
       if (dot[k]) t[3].push_back(drows[k][size_t(ob)].at);
       t[4] = {{sums[k][size_t(ob)]->bo, 0}};
+    }
+    if (!replay) return true;
+    auto& t = targets[sk[k][0]];
+    // Collect every block's views. Port 2 repeats the carry alongside
+    // each block's output, exactly as the per-block streams appended it.
+    const bool carry = t[2].size() > 1;
+    for (int64_t block = 0; block < blocks; ++block) {
+      const size_t b = size_t(block);
+      std::vector<Target> x_views;
+      if (S[k].input_plan.transposed()) {
+        TORCH_CHECK(prerequisite_input[k], "transposed dX stage has no split input");
+        const auto rows = source_rows(k, *prerequisite_input[k], block, 4 * Grid::bw(cdy[k]));
+        x_views.push_back(rows->at);
+      } else {
+        for (const auto& input : inputs[k]) {
+          auto rows = source_rows(k, input.source, block, input.row_stride);
+          if (!rows) return skip("a gradient input not in NPU rows");
+          x_views.push_back(rows->at);
+        }
+      }
+      x_b.push_back(std::move(x_views));
+      b_b.push_back({Target{bbuf[k][b]->bo, 0}});
+      auto c_views = std::vector<Target>{g.block(out[k], copy_gradient(k) ? std::max<int64_t>(128,cw[k]) : cw[k], block, true)};
+      if (carry) c_views.push_back(t[2][1]);
+      c_b.push_back(std::move(c_views));
+      if (!stage_handlers[k]->epilogue) continue;
+      std::vector<Target> mask_views = {mrows[k][b].at};
+      if (unary_backward(k)) {
+        if (saved_buffers[k]) mask_views.push_back(saved_buffers[k]->blocks.at(b).at);
+      } else {
+        if (dot[k]) mask_views.push_back(drows[k][b].at);
+        s_b.push_back({Target{sums[k][b]->bo, 0}});
+      }
+      m_b.push_back(std::move(mask_views));
+    }
+    bank_replay_port(t, 0, x_b);
+    bank_replay_port(t, 1, b_b);
+    bank_replay_port(t, 2, c_b);
+    // Port 3 (mask, dot, saved output) is banked whenever the epilogue
+    // binds it; port 4 (sums) only on the non-unary epilogue path, which
+    // is the only one that binds sums.
+    if (stage_handlers[k]->epilogue) {
+      bank_replay_port(t, 3, m_b);
+      if (!s_b.empty()) bank_replay_port(t, 4, s_b);
     }
     return true;
   }
@@ -4903,15 +9118,56 @@ struct Exec : ExecBase {
   // The tag-7 packet of a unary backward: the derivative of the stage's
   // gradient tile over all its channels, from the saved output.
   void write_derivative_packet(size_t k, uint8_t* object, int64_t ob) {
-    const bool tanh = S[k].mask->unary()->derivative == backward_mask::Derivative::Tanh;
     const uint32_t channels = uint32_t(std::min<int64_t>(128, cw_r[k] - ob * 128));
     unary_parameters::Operation operation = unary_parameters::TanhBackward{};
-    if (!tanh) operation = unary_parameters::SigmoidBackward{};
-    window_exports::write_packet(reinterpret_cast<uint32_t*>(object), describe_window(k, mrows[k][size_t(ob)].rs, 0),
+    if (S[k].mask->log_sigmoid()) operation=unary_parameters::LogSigmoidBackward{};
+    else if (S[k].mask->unary()->derivative != backward_mask::Derivative::Tanh)
+      operation = unary_parameters::SigmoidBackward{};
+    const int64_t buffer_stride=saved_buffers[k] ? saved_buffers[k]->blocks.at(size_t(ob)).rs : 0;
+    window_exports::write_packet(reinterpret_cast<uint32_t*>(object), describe_window(k, mrows[k][size_t(ob)].rs, 0, buffer_stride),
                                  {g.wp, g.H, g.m_total}, channels, {{operation, 0, channels}});
   }
 
+  std::shared_ptr<Conv3x3wPacked> epilogue_buffer(size_t k, size_t bytes, uint64_t offset, int64_t block,
+                                                 std::shared_ptr<Conv3x3wPacked> view) {
+    const auto& affine = epi[k].affine;
+    if (affine && affine->batch_norm && !unary_backward(k) && stage_handlers[k]->epilogue) {
+      if (block == 0)
+        epilogue_destinations[k] = bn_epilogue::backward_destination(
+            affine->batch_norm->weight, affine->batch_norm->bias, epilogue_run,
+            prologue_header(epi[k].act, epi[k].slope, g.wp, g.H, g.m_total, 0),
+            Grid::bw(cw[k]) / 64, Grid::blocks(cw[k]), offset, bytes, view);
+      if (auto& destination = epilogue_destinations[k])
+        return bn_epilogue::block_buffer(*destination, size_t(block), std::move(view));
+    }
+    return view ? view : acquire_packed(bytes);
+  }
+
+  void write_stage_epilogue(size_t k, const std::shared_ptr<Conv3x3wPacked>& buffer, uint64_t offset, int64_t block) {
+    const auto& destination = epilogue_destinations[k];
+    if (destination && epi[k].affine && bn_epilogue::forward_wrote(*epi[k].affine, destination, size_t(block))) {
+      bn_epilogue::g_device_objects.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    bn_epilogue::invalidate_object(buffer, offset);
+    write_epilogue_object(static_cast<uint8_t*>(buffer->ptr) + offset, epi[k], g, cw_r[k], block * 128);
+    if (destination) bn_epilogue::host_written(*destination, size_t(block));
+  }
+
   bool host_stage(size_t k) {
+    if (copy_gradient(k)) {
+      // Bound: one derivative packet per 128-channel output block (banked
+      // per block at bind); host packets for one replayed stream.
+      for (int64_t ob=0;ob<Grid::blocks(cw[k]);++ob) {
+        auto layout = prologue_key(g);
+        layout.add(k, ob);
+        PacketBuild packet("bwd_derivative", nullptr, layout, kObj);
+        packet.encoded(0, 0, [&](uint8_t* p) { write_derivative_packet(k, p, ob); });
+        packet.finish();
+        bbuf[k].push_back(packet.bb);
+      }
+      return true;
+    }
     const int64_t c = cw[k], cb = Grid::bw(c), nc = cb / 64;
     const bool epilogue = stage_handlers[k]->epilogue;
     const int64_t ay = cdy[k] / 64;
@@ -4929,10 +9185,9 @@ struct Exec : ExecBase {
     const int64_t first_block = selected ? selected->operands.channel / 128 : 0;
     const auto* request = selected ? parameter_layout::packing_request(parameter_layouts[k], selected->operands.weight) : nullptr;
     const auto* packing = request ? std::get_if<parameter_layout::Dx>(&request->packing) : nullptr;
-    const bool centre_tap = dense && centre_tap_only(*dx_weight);
-    TORCH_CHECK(!dense || centre_tap || (packing && packing->slot == (dense_prologue ? 10 : 9) && packing->stride2 == 0),
+    TORCH_CHECK(!dense || (packing && packing->slot == (dense_prologue ? 10 : 9) && packing->stride2 == 0),
                 "backward dense input does not match its declared packing");
-    if (dense && !centre_tap) request_parameter_layout(*request, *dx_weight);
+    if (dense) request_parameter_layout(*request, *dx_weight);
     // B: the dX weights of output block ob (dense chunks), the identity
     // centre taps (skip / outside gradient chunks), the epilogue object.
     // Identity objects: idn taps, or with prologues idn_pro (prologue, tap) pairs.
@@ -4940,42 +9195,44 @@ struct Exec : ExecBase {
     const size_t b_bytes = (dense + idn_objs + (epilogue ? 1 : 0)) * kObj;
     // Every block's taps from D: no host weight (unless its identity objects
     // do not fit D's spare room: the weights packed here).
-    const bool w_on_npu = dense && !centre_tap && ay == dx_weight->size(0) / 64 &&
+    const bool w_on_npu = dense && ay == Grid::pad(dx_weight->size(0)) / 64 &&
                           npu_adam_current(*dx_weight, true, packing->slot, packing->stride2, b_bytes);
-    if (dense && !w_on_npu) {
-      ensure_host_current(*dx_weight);
-      w = dx_taps(cpu_alias(*dx_weight).contiguous());
-      wpk.resize(static_cast<size_t>(9 * ay) * kObj);
-    }
+    auto layout = prologue_key(g);
+    layout.add(2, c, cdx_r[k], cdy_r[k], cw_r[k], ay, dense, dense_prologue, idn_pro, idn, epilogue, bool(unary_backward(k)));
+    const bool bn_destination = epi[k].affine && epi[k].affine->batch_norm && !unary_backward(k) && epilogue;
+    // Bound: one B packet (and sums slot) per 128-channel output block
+    // (banked per block at bind); host packets for one replayed stream.
     for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
       if (legacy_epilogue(k)) sums[k].push_back(acquire_npu_out(kSumBytes));
       // Plan step 5: the optimizer engine's packed dX weights (D) when it
       // stepped this weight last and packed them in this stage's layout.
-      auto bb = dense && !centre_tap && ay == dx_weight->size(0) / 64
+      auto bb = dense && ay == Grid::pad(dx_weight->size(0)) / 64
                     ? npu_adam_b(*dx_weight, true, first_block + ob, b_bytes, packing->slot)
                     : nullptr;
       const bool taps_ready = bb != nullptr;
       TORCH_CHECK(taps_ready || !w_on_npu, "conv chain: the optimizer engine's D does not fit the stage");
-      if (!bb) bb = acquire_packed(b_bytes);
-      auto* b = static_cast<uint8_t*>(bb->ptr);
-      if (dense) {
-        // The selected channel slice chooses the dX block of the conv's input channels.
-        if (!taps_ready)
-          xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
-                                              int(cdx_r[k]), int(ay), int(first_block + ob));
-        if (!dense_prologue) {
-          if (!taps_ready) std::memcpy(b, wpk.data(), dense * kObj);
-        } else {
-          // Per chunk: the identity prologue object, then its 9 taps.
-          for (int64_t ch = 0; ch < ay; ++ch) {
-            write_prologue_object(b + static_cast<size_t>(ch * 10) * kObj, nullptr, ch * R::kKStep, cdy_r[k], g.wp, g.H,
-                                  g.m_total, 0);
-            if (!taps_ready)
-              std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj,
-                          9 * kObj);
-          }
+      if (bn_destination) bb = epilogue_buffer(k, b_bytes, (dense + idn_objs) * kObj, ob, std::move(bb));
+      auto block = layout;
+      block.add(first_block + ob);
+      const bool external_epilogue = bool(bb);
+      PacketBuild packet("bwd_stage", dx_weight, block, b_bytes, bb);
+      bb = packet.bb;
+      auto* b = packet.bytes;
+      if (dense && !taps_ready) packet.update.field(0, weight_field(*dx_weight), [&] {
+        if (!w.defined()) {
+          ensure_host_current(*dx_weight);
+          w = dx_taps(cpu_alias(*dx_weight).contiguous());
+          wpk.resize(static_cast<size_t>(9 * ay) * kObj);
         }
-      }
+        xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
+                                            int(cdx_r[k]), int(ay), int(first_block + ob));
+        if (!dense_prologue) std::memcpy(b, wpk.data(), dense * kObj);
+        else for (int64_t ch = 0; ch < ay; ++ch)
+          std::memcpy(b + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj, 9 * kObj);
+      });
+      if (dense_prologue || idn_objs) packet.update.field(1, PacketSignature{block, {}}, [&] {
+      if (dense_prologue) for (int64_t ch = 0; ch < ay; ++ch)
+        write_prologue_object(b + static_cast<size_t>(ch * 10) * kObj, nullptr, ch * R::kKStep, cdy_r[k], g.wp, g.H, g.m_total, 0);
       if (idn_pro) {
         for (int64_t j = 0; j < int64_t(idn_pro); ++j) {
           const int64_t ch = j % nc;
@@ -4988,10 +9245,25 @@ struct Exec : ExecBase {
         for (size_t j = 0; j < idn; ++j)
           std::memcpy(b + (dense + j) * kObj, identity_objects(cb).data() + (j % size_t(nc)) * kObj, kObj);
       }
-      if (unary_backward(k)) write_derivative_packet(k, b + (dense + idn_objs) * kObj, ob);
-      else if (epilogue) write_epilogue_object(b + (dense + idn_objs) * kObj, epi[k], g, cw_r[k], ob * 128);
+      });
+      if (unary_backward(k)) {
+        const size_t offset = (dense + idn_objs) * kObj;
+        bn_epilogue::invalidate_object(bb, offset);
+        if (external_epilogue) packet.update.field(2, {}, [&] { write_derivative_packet(k, b + offset, ob); });
+        else packet.encoded(2, offset, [&](uint8_t* p) { write_derivative_packet(k, p, ob); });
+      }
+      else if (epilogue) {
+        auto epi_key = block;
+        if (!external_epilogue) append_prologue(epi_key, &epi[k], cw_r[k]);
+        auto write = [&] { write_stage_epilogue(k, bb, (dense + idn_objs) * kObj, ob); };
+        // Forward may publish into registered epilogue objects independently
+        // of the tap writer; defer to its content token, not the packet memo.
+        const auto& dest = epilogue_destinations[k];
+        if (dest && epi[k].affine && bn_epilogue::forward_wrote(*epi[k].affine, dest, size_t(ob))) write();
+        else packet.update.field(2, external_epilogue ? std::nullopt : std::optional<PacketSignature>{{std::move(epi_key), {}}}, write);
+      }
+      packet.finish();
       bbuf[k].push_back(bb);
-      sync(bb);
     }
     return true;
   }
@@ -5008,63 +9280,213 @@ struct Exec : ExecBase {
       ensure_host_current(t);
       return cpu_alias(t).to(at::kFloat).contiguous();
     };
-    const auto gamma_t = host_f(2), mean_t = host_f(5), invstd_t = host_f(6);
-    const float* mean_r = mean_t.const_data_ptr<float>();
-    const float* invstd_r = invstd_t.const_data_ptr<float>();
-    // The forward chain's exact values, if its BatchNorm left them.
-    if (auto ex = channel_stats_of(*tensor_arg(n, 5)); ex && ex->coef_mean.size() == size_t(cw_r[k])) {
-      mean_r = ex->coef_mean.data();
-      invstd_r = ex->coef_invstd.data();
+    // Gamma is a field the optimizer writes (adam_engine::CoefficientObjects).
+    const at::Tensor* weight = tensor_arg(n, 2);
+    TORCH_CHECK(weight, "conv chain: a BatchNorm backward stage without weight");
+    const std::vector<const at::Tensor*> parameters{weight};
+    auto objects = adam_engine::coefficient_objects(adam_engine::CoefficientObjects::Kind::Backward, parameters,
+                                                    cw_r[k], cb, 1);
+    bool dirty = adam_engine::refresh_coefficient_fields(*objects, parameters, "host_bn", n.seq);
+    const size_t begin = size_t(objects->host_begin);
+    // A matched device-save pair is copied after the object controls upload.
+    // Compatibility paths preserve the exact forward coefficients as well.
+    std::vector<float> mean(size_t(c), 0.f), invstd(size_t(c), 0.f);
+    if (!bn_exact_copies[k]) {
+      const auto* saved_mean = tensor_arg(n, 5);
+      const auto* saved_invstd = tensor_arg(n, 6);
+      auto ex = channel_stats_of(*saved_mean);
+      if (ex && ex->exact_coef && allocation_matches(ex->coef_invstd_stamp, *allocation_from_tensor(*saved_invstd))) {
+        TORCH_CHECK(shim_bo_sync_from_device(ex->exact_coef->bo) == 0, "failed to sync exact BatchNorm saves: ", shim_last_error());
+        const auto* bytes = static_cast<const uint8_t*>(ex->exact_coef->ptr);
+        for (size_t first = 0; first < size_t(cw_r[k]); first += 64) {
+          const auto offset = bn_gradient_plan::saved_offset + (first / 64) * bn_gradient_plan::saved_pair_bytes;
+          const size_t count=std::min<size_t>(64,size_t(cw_r[k])-first);
+          std::memcpy(mean.data() + first, bytes + offset, count * sizeof(float));
+          std::memcpy(invstd.data() + first, bytes + offset + 256, count * sizeof(float));
+        }
+      } else if (ex && ex->coef_mean.size() == size_t(cw_r[k])) {
+        std::copy_n(ex->coef_mean.data(), cw_r[k], mean.begin());
+        std::copy_n(ex->coef_invstd.data(), cw_r[k], invstd.begin());
+      } else {
+        const auto mean_t = host_f(5), invstd_t = host_f(6);
+        std::copy_n(mean_t.const_data_ptr<float>(), cw_r[k], mean.begin());
+        std::copy_n(invstd_t.const_data_ptr<float>(), cw_r[k], invstd.begin());
+      }
     }
-    // Padded to c channels (zero past the tensor's).
-    std::vector<float> gamma(size_t(c), 0.f), mean(size_t(c), 0.f), invstd(size_t(c), 0.f);
-    std::copy_n(gamma_t.const_data_ptr<float>(), cw_r[k], gamma.begin());
-    std::copy_n(mean_r, cw_r[k], mean.begin());
-    std::copy_n(invstd_r, cw_r[k], invstd.begin());
-    for (int64_t ib = 0; ib < Grid::blocks(c); ++ib) {
-      auto pp = acquire_packed(kObj);
-      auto* p = static_cast<uint8_t*>(pp->ptr);
-      std::memset(p, 0, kObj);
+    std::vector<uint8_t> o(kObj);
+    write_prologue_object(o.data(), nullptr, 0, cb, g.wp, g.H, g.m_total, 0);
+    // One sum-B allocation spans every block: the widened narrow reads all
+    // blocks through per-block bases of one bound source (see
+    // bn_gradient_plan::widen_narrow_plans); per-block views keep every
+    // per-block binding (coef, sum, host reads) unchanged.
+    const int64_t sum_blocks = Grid::blocks(c);
+    auto sum_b = acquire_npu_out(size_t(sum_blocks) * size_t(2 * nc) * kObj);
+    // Bound: one coefficient view per 128-channel block (banked per write
+    // at bind); host planning records, no streams here.
+    for (int64_t ib = 0; ib < sum_blocks; ++ib) {
+      std::vector<uint8_t> chain(size_t(kObj) - begin, 0);
+      auto* p = chain.data();
       const int64_t c0 = ib * cb;
-      std::memcpy(p, gamma.data() + c0, static_cast<size_t>(cb) * sizeof(float));
       for (int64_t ch = 0; ch < nc; ++ch) {
-        std::memcpy(p + 1024 + 512 * ch, mean.data() + c0 + ch * 64, 64 * sizeof(float));
-        std::memcpy(p + 1024 + 512 * ch + 256, invstd.data() + c0 + ch * 64, 64 * sizeof(float));
+        std::memcpy(p + (1024 - begin) + 512 * ch, mean.data() + c0 + ch * 64, 64 * sizeof(float));
+        std::memcpy(p + (1024 - begin) + 512 * ch + 256, invstd.data() + c0 + ch * 64, 64 * sizeof(float));
       }
       const float hdr_f[2] = {float(1.0 / double(g.B * g.H * g.W)), float(n.inputs[8].toDouble())};
-      std::memcpy(p + 2048, hdr_f, sizeof hdr_f);
-      const int32_t backward = 1;
-      std::memcpy(p + 2056, &backward, sizeof backward);
-      std::vector<uint8_t> o(kObj);
-      write_prologue_object(o.data(), nullptr, 0, cb, g.wp, g.H, g.m_total, 0);
-      std::memcpy(p + 3072, o.data() + 3072, 32);
-      param[k].push_back(pp);
-      sync(pp);
+      std::memcpy(p + (2048 - begin), hdr_f, sizeof hdr_f);
+      const int32_t backward = bn_affine_packet::stable_backward;
+      std::memcpy(p + (2056 - begin), &backward, sizeof backward);
+      std::memcpy(p + (3072 - begin), o.data() + 3072, 32);
+      dirty |= adam_engine::write_coefficient_host_bytes(*objects, size_t(ib), std::move(chain));
+      param[k].push_back(objects->views.at(size_t(ib)));
       // The sum's B: chunk c's objects of g and of z at 2 c, 2 c + 1 (the
       // coef writes them, and dgamma, dbeta in the second's tail).
-      bbuf[k].push_back(acquire_npu_out(static_cast<size_t>(2 * nc) * kObj));
+      bbuf[k].push_back(packed_buffer::device_view(sum_b, size_t(ib) * size_t(2 * nc) * kObj,
+                                                   size_t(2 * nc) * kObj));
+    }
+    TORCH_CHECK(bbuf[k].size() == size_t(sum_blocks),
+                "BatchNorm sum buffers do not match the block walk");
+    if (dirty) sync(objects->buffer);
+    if (auto& bias = bn_bias[k]) {
+      bias->partials = acquire_npu_out(size_t(sum_blocks)*kSumBytes);
+      const auto& meta = order[bias->consumer]->out_meta[2];
+      bias->result = xdna_empty_like_shape(std::vector<c10::SymInt>(meta.sizes.begin(), meta.sizes.end()), meta.dtype);
+      prepare_npu_output(bias->result);
+    }
+    for (auto& narrow : bn_narrows[k]) {
+      auto& result = bn_results[k][narrow.output - 1];
+      if (!result.defined()) {
+        const auto& meta = n.out_meta[narrow.output];
+        result = xdna_empty_like_shape(std::vector<c10::SymInt>(meta.sizes.begin(), meta.sizes.end()), meta.dtype);
+        prepare_npu_output(result);
+      }
+      // One widened narrow per present output (mean/invstd constant);
+      // 64-channel chunks share one frame set and one loss stream (a
+      // 128-value frame per task) instead of one triple per 64 channels.
+      // Bound (bn_gradient_plan::widen_narrow_plans): frames =
+      // ceil(channels / 128) inside ONE "n{frames}" stream.
+      narrow.input = acquire_npu_out(narrow.tasks * fp32_fold::frame);
+      narrow.output_frame = acquire_npu_out(narrow.tasks * fp32_fold::frame);
+      std::memset(narrow.input->ptr, 0, narrow.tasks * fp32_fold::frame);
+      for (size_t t = 0; t < narrow.tasks; ++t) {
+        auto* header = static_cast<uint32_t*>(narrow.input->ptr) + t * fp32_fold::frame / 4;
+        header[0] = 1;  // float_loss narrow: FP32 to BF16 RNE
+        header[1] = uint32_t(std::min<size_t>(fp32_fold::values, narrow.count - t * fp32_fold::values));
+      }
+      TORCH_CHECK(shim_bo_sync_to_device(narrow.input->bo) == 0, "failed to sync BatchNorm narrow controls: ", shim_last_error());
     }
     return true;
   }
 
   // --- up ---
   bool bind_up(size_t k) {
-    for (size_t ob = 0; ob < up_pre[k].size(); ++ob) {
-      size_t s0 = up_pre[k][ob];
+    // One pass per op (replayed or direct): block 0 binds directly, every
+    // block's views bank through logical regions. No per-block fan-out.
+    const int64_t blocks = upsample_recipes.at(k).value().blocks;
+    const bool replay = blocks >= 2;
+    const int64_t iterations = replay ? 1 : blocks;
+    if (replay) {
+      TORCH_CHECK(up_pre[k].size() == 1 && sk[k].size() == 1,
+                  "replayed upsample keeps one pass each");
+      TORCH_CHECK(bbuf[k].size() == size_t(blocks), "replayed upsample packets do not match the block walk");
+    }
+    for (int64_t ob = 0; ob < iterations; ++ob) {
+      size_t s0 = replay ? up_pre[k][0] : up_pre[k][size_t(ob)];
       if (S[k].input_plan.upsample_dx()) {
         targets[s0][0] = up_dy[k].at;
-        targets[s0][1] = {{upb_dxb[k][ob]->bo, 0}};
-        targets[s0][2] = {up_xb[k][ob]};
+        targets[s0][1] = {{upb_dxb[k][size_t(ob)]->bo, 0}};
+        targets[s0][2] = {up_xb[k][size_t(ob)]};
         ++s0;
       }
-      targets[s0][0] = {up_xb[k][ob]};
-      targets[s0][2] = {{upb_rows[k][ob]->bo, static_cast<uint64_t>((g.wp + 1) * 4 * Grid::bw(cw[k]) * 2)}};
-      auto& t = targets[sk[k][ob]];
-      t[0] = {{upb_rows[k][ob]->bo, 0}};
-      t[1] = {{bbuf[k][ob]->bo, 0}};
+      targets[s0][0] = {up_xb[k][size_t(ob)]};
+      targets[s0][2] = {{upb_rows[k][size_t(ob)]->bo, static_cast<uint64_t>((g.wp + 1) * 4 * Grid::bw(cw[k]) * 2)}};
+      auto& t = targets[replay ? sk[k][0] : sk[k][size_t(ob)]];
+      t[0] = {{upb_rows[k][size_t(ob)]->bo, 0}};
+      t[1] = {{bbuf[k][size_t(ob)]->bo, 0}};
       t[2] = {g.block(out[k], cw[k], int64_t(ob), true)};
     }
+    if (!replay) return true;
+    // Bank every block's views.
+    size_t s0 = up_pre[k][0];
+    std::vector<std::vector<Target>> w0_b, w1_b, w2_b, sp0_b, sp2_b, s0_b, s1_b, s2_b;
+    for (int64_t block = 0; block < blocks; ++block) {
+      const size_t b = size_t(block);
+      if (S[k].input_plan.upsample_dx()) {
+        w0_b.push_back(up_dy[k].at);
+        w1_b.push_back({Target{upb_dxb[k][b]->bo, 0}});
+        w2_b.push_back({up_xb[k][b]});
+      }
+      sp0_b.push_back({up_xb[k][b]});
+      sp2_b.push_back({Target{upb_rows[k][b]->bo, static_cast<uint64_t>((g.wp + 1) * 4 * Grid::bw(cw[k]) * 2)}});
+      s0_b.push_back({Target{upb_rows[k][b]->bo, 0}});
+      s1_b.push_back({Target{bbuf[k][b]->bo, 0}});
+      s2_b.push_back({g.block(out[k], cw[k], block, true)});
+    }
+    if (S[k].input_plan.upsample_dx()) {
+      auto& w = targets[up_pre[k][0]];
+      bank_replay_port(w, 0, w0_b);
+      bank_replay_port(w, 1, w1_b);
+      bank_replay_port(w, 2, w2_b);
+      ++s0;
+    }
+    auto& sp = targets[s0];
+    bank_replay_port(sp, 0, sp0_b);
+    bank_replay_port(sp, 2, sp2_b);
+    auto& t = targets[sk[k][0]];
+    bank_replay_port(t, 0, s0_b);
+    bank_replay_port(t, 1, s1_b);
+    bank_replay_port(t, 2, s2_b);
     return true;
+  }
+
+  // The upsample dX conv's B of input block `block`: per dY chunk its
+  // prologue object (dY's BatchNorm / activation) then its 9 dX taps. The
+  // taps come from the optimizer engine's D (slot 10) when it packed them
+  // for this weight's current value, else from the host weight `w` (packed
+  // here). Only the prologue objects are written per step.
+  std::shared_ptr<Conv3x3wPacked> upsample_dx_objects(size_t k, const gradient_source::DxOperands& dx, int64_t block,
+                                                      bool w_on_npu, at::Tensor& w) {
+    const int64_t ay = cdy[k] / 64;
+    const size_t bytes = static_cast<size_t>(10 * ay) * kObj;
+    const auto& weight = planned_tensor(dx.weight);
+    auto db = w_on_npu ? npu_adam_b(weight, true, block, bytes, adam_engine::kSlot) : nullptr;
+    const bool taps_ready = db != nullptr;
+    TORCH_CHECK(taps_ready || !w_on_npu, "conv chain: the optimizer engine's D does not fit the upsample dX");
+    PacketKey layout;
+    layout.add(4, ay, cdx_r[k], cdy_r[k], block);
+    PacketBuild packet("bwd_upsample_dx", &weight, layout, bytes, db);
+    auto* pb = packet.bytes;
+    if (!taps_ready) packet.update.field(0, weight_field(weight), [&] {
+      if (!w.defined()) {
+        ensure_host_current(weight);
+        w = dx_taps(cpu_alias(weight).contiguous());
+      }
+      std::vector<uint8_t> wpk(static_cast<size_t>(9 * ay) * kObj);
+      xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
+                                          int(cdx_r[k]), int(ay), int(block));
+      for (int64_t ch = 0; ch < ay; ++ch)
+        std::memcpy(pb + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj, 9 * kObj);
+    });
+    const auto* sg = up_dy[k].seg ? &*up_dy[k].seg : nullptr;
+    auto controls = prologue_key(gf);
+    append_prologue(controls, sg, cdy_r[k]);
+    packet.update.field(1, PacketSignature{std::move(controls), {}}, [&] {
+      for (int64_t ch = 0; ch < ay; ++ch)
+        write_prologue_object(pb + static_cast<size_t>(ch * 10) * kObj, sg, ch * R::kKStep, cdy_r[k], gf.wp, gf.H, gf.m_total, 0);
+    });
+    packet.finish();
+    return packet.bb;
+  }
+  // Whether the upsample dX reads D (requesting its layout), else the host
+  // weight it packs from (`w`, transposed taps).
+  bool upsample_dx_on_npu(size_t k, const gradient_source::DxOperands& dx) {
+    const auto& weight = planned_tensor(dx.weight);
+    const auto* request = parameter_layout::packing_request(parameter_layouts[k], dx.weight);
+    if (request) request_parameter_layout(*request, weight);
+    const size_t bytes = static_cast<size_t>(10 * (cdy[k] / 64)) * kObj;
+    if (request && cdy[k] == Grid::pad(weight.size(0)) &&
+        npu_adam_current(weight, true, adam_engine::kSlot, 0, bytes))
+      return true;
+    return false;
   }
 
   bool host_up(size_t k) {
@@ -5075,36 +9497,24 @@ struct Exec : ExecBase {
     // + ob) and rows,] the split's rows.
     at::Tensor w;
     const auto* dx = S[k].input_plan.upsample_dx();
-    if (dx) {
-      const auto& weight = planned_tensor(dx->weight);
-      ensure_host_current(weight);
-      w = dx_taps(cpu_alias(weight).contiguous());
-    }
-    const int64_t ay = cdy[k] / 64;
+    const bool w_on_npu = dx && upsample_dx_on_npu(k, *dx);
+    // Bound: one B packet and row buffer per 128-channel block (banked per
+    // block at bind); host packets for one replayed pass each.
     for (int64_t ob = 0; ob < Grid::blocks(c); ++ob) {
-      auto bb = acquire_packed(static_cast<size_t>(8 * nc) * kObj);
-      auto* b = static_cast<uint8_t*>(bb->ptr);
-      for (int64_t j = 0; j < 4 * nc; ++j) {
-        write_prologue_object(b + static_cast<size_t>(2 * j) * kObj, nullptr, (j % nc) * R::kKStep, cb, g.wp, g.H, g.m_total, 0);
-        std::memcpy(b + static_cast<size_t>(2 * j + 1) * kObj, identity_objects(cb).data() + static_cast<size_t>(j % nc) * kObj,
-                    kObj);
-      }
-      sync(bb);
-      bbuf[k].push_back(std::move(bb));
+      auto layout = prologue_key(g);
+      layout.add(k, ob, cb);
+      PacketBuild packet("bwd_upsample_identity", nullptr, layout, size_t(8 * nc) * kObj);
+      packet.update.field(0, PacketSignature{layout, {}}, [&] {
+        for (int64_t j = 0; j < 4 * nc; ++j) {
+          write_prologue_object(packet.bytes + size_t(2 * j) * kObj, nullptr, (j % nc) * R::kKStep, cb, g.wp, g.H, g.m_total, 0);
+          std::memcpy(packet.bytes + size_t(2 * j + 1) * kObj, identity_objects(cb).data() + size_t(j % nc) * kObj, kObj);
+        }
+      });
+      packet.finish();
+      bbuf[k].push_back(packet.bb);
       upb_rows[k].push_back(acquire_npu_out(plan.split_bytes));
       if (!dx) continue;
-      std::vector<uint8_t> wpk(static_cast<size_t>(9 * ay) * kObj);
-      xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
-                                          int(cdx_r[k]), int(ay), int(dx->channel / 128 + ob));
-      auto db = acquire_packed(static_cast<size_t>(10 * ay) * kObj);
-      auto* pb = static_cast<uint8_t*>(db->ptr);
-      const auto* sg = up_dy[k].seg ? &*up_dy[k].seg : nullptr;
-      for (int64_t ch = 0; ch < ay; ++ch) {
-        write_prologue_object(pb + static_cast<size_t>(ch * 10) * kObj, sg, ch * R::kKStep, cdy_r[k], gf.wp, gf.H, gf.m_total, 0);
-        std::memcpy(pb + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj, 9 * kObj);
-      }
-      sync(db);
-      upb_dxb[k].push_back(std::move(db));
+      upb_dxb[k].push_back(upsample_dx_objects(k, *dx, dx->channel / 128 + ob, w_on_npu, w));
       TORCH_CHECK(plan.dx, "upsample dX has no output declaration");
       upb_dx[k].push_back(gf.out(*plan.dx));
       up_xb[k].push_back(gf.block(upb_dx[k].back(), xbw[k], 0, true));
@@ -5131,22 +9541,10 @@ struct Exec : ExecBase {
     up_rows[k] = acquire_npu_out(plan.split_bytes);
     const auto* dx = S[k].input_plan.upsample_dx();
     if (!dx) return true;
-    const int64_t ay = cdy[k] / 64, xb = xbw[k];
-    const auto& weight = planned_tensor(dx->weight);
-    ensure_host_current(weight);
-    const auto w = dx_taps(cpu_alias(weight).contiguous());
-    std::vector<uint8_t> wpk(static_cast<size_t>(9 * ay) * kObj);
-    xdna_conv3x3w_pack_weights_dx_bfp16(static_cast<const uint16_t*>(w.const_data_ptr()), wpk.data(), int(cdy_r[k]),
-                                        int(cdx_r[k]), int(ay), int(dx->channel / 128));
-    auto bo = acquire_packed(static_cast<size_t>(10 * ay) * kObj);
-    auto* pb = static_cast<uint8_t*>(bo->ptr);
-    const auto* sg = up_dy[k].seg ? &*up_dy[k].seg : nullptr;
-    for (int64_t ch = 0; ch < ay; ++ch) {
-      write_prologue_object(pb + static_cast<size_t>(ch * 10) * kObj, sg, ch * R::kKStep, cdy_r[k], gf.wp, gf.H, gf.m_total, 0);
-      std::memcpy(pb + static_cast<size_t>(ch * 10 + 1) * kObj, wpk.data() + static_cast<size_t>(ch * 9) * kObj, 9 * kObj);
-    }
-    sync(bo);
-    up_dxb[k] = std::move(bo);
+    const int64_t xb = xbw[k];
+    at::Tensor w;
+    const bool w_on_npu = upsample_dx_on_npu(k, *dx);
+    up_dxb[k] = upsample_dx_objects(k, *dx, dx->channel / 128, w_on_npu, w);
     TORCH_CHECK(plan.dx, "upsample dX has no output declaration");
     up_dx[k] = gf.out(*plan.dx);
     up_x[k] = gf.block(up_dx[k], xb, 0, true);  // conv output rows: row r = padded pixel r + wp + 1
@@ -5187,34 +9585,21 @@ struct Exec : ExecBase {
     // pool3: selects of every window index t, into M_t (t = 4: phase 0's
     // rows directly); then per phase 1-3 its sum's B (per term chunk the
     // identity prologue, zeroing M_t's pads, and identity tap).
+    // 2x2: per 128-channel block (its chunks' channels from c0) its four
+    // selects (a constant four phases); pool3 has one block (pool_bwd_ok).
+    // Bound: selections per block are constant (4 phases, or 9 indices for
+    // pool3); packets banked per block at bind, no streams.
+    const int64_t blocks = pool_recipes.at(k).value().blocks;
+    for (int64_t ob = 0; ob < blocks; ++ob)
     for (int ph = 0; ph < (pool3[k] ? 9 : 4); ++ph) {
-      auto bo = acquire_packed(static_cast<size_t>(2 * nc + 1) * kObj);
-      auto* pb = static_cast<uint8_t*>(bo->ptr);
-      for (int64_t ch = 0; ch < nc; ++ch) {
-        write_prologue_object(pb + static_cast<size_t>(2 * ch) * kObj, dy->seg ? &*dy->seg : nullptr, ch * R::kKStep,
-                              cdy_r[k], gh.wp, gh.H, gh.m_total, 0);
-        std::memcpy(pb + static_cast<size_t>(2 * ch + 1) * kObj, identity_objects(Grid::bw(c)).data() + size_t(ch) * kObj,
-                    kObj);
-      }
-      XdnaLazySegment sel;
-      sel.scale.assign(size_t(c), 1.f);
-      sel.shift.assign(size_t(c), -float(ph));
-      sel.act = XdnaAct::Relu;  // slope 0: off the mask g = 0
-      auto* eo = pb + static_cast<size_t>(2 * nc) * kObj;
-      std::memset(eo, 0, kObj);
-      for (int64_t hf = 0; hf < nc; ++hf) {
-        write_prologue_object(eo + hf * 4096, &sel, hf * R::kKStep, cw_r[k], gh.wp, gh.H, gh.m_total, 0);
-        const int32_t eq = 1;
-        std::memcpy(eo + hf * 4096 + 3072 + 24, &eq, sizeof eq);
-      }
-      sync(bo);
+      auto bo=pool_select_packet(gh,c,cdy_r[k],cw_r[k],ob,ph,dy->seg);
       // The merge reads phase (a, b) from row a (W/2 + 2) + b (where a phase
       // dX conv writes it): the select writes there (pool_shift), so the
       // block holds those rows more.
       pdx[k].out_block = plan.phase_bytes;
       if (!pool3[k]) {
-        pdx[k].b[ph].push_back(std::move(bo));
-        pdx[k].out[ph] = acquire_npu_out(pdx[k].out_block);
+        pdx[k].b[ph].push_back(std::move(bo));  // bind_merge: block ob's objects
+        if (ob + 1 == blocks) pdx[k].out[ph] = acquire_npu_out(pdx[k].out_block * size_t(blocks));
         continue;
       }
       p3sel[k][size_t(ph)] = std::move(bo);
@@ -5226,16 +9611,19 @@ struct Exec : ExecBase {
     }
     for (int ph = 1; ph < 4 && pool3[k]; ++ph) {
       const auto terms = pool3_terms(kStride2Phases[ph][0], kStride2Phases[ph][1]);
-      auto bo = acquire_packed(terms.size() * static_cast<size_t>(2 * nc) * kObj);
-      auto* pb = static_cast<uint8_t*>(bo->ptr);
-      for (size_t i = 0; i < terms.size(); ++i)
-        for (int64_t ch = 0; ch < nc; ++ch) {
-          auto* o = pb + (i * size_t(nc) + size_t(ch)) * 2 * kObj;
-          write_prologue_object(o, nullptr, ch * R::kKStep, cw_r[k], gh.wp, gh.H, gh.m_total, 0);
-          std::memcpy(o + kObj, identity_objects(Grid::bw(c)).data() + size_t(ch) * kObj, kObj);
-        }
-      sync(bo);
-      p3sum[k][size_t(ph - 1)] = std::move(bo);
+      auto layout = prologue_key(gh);
+      layout.add(k, ph, nc, cw_r[k]);
+      PacketBuild packet("bwd_pool_sum", nullptr, layout, terms.size() * size_t(2 * nc) * kObj);
+      packet.update.field(0, PacketSignature{layout, {}}, [&] {
+        for (size_t i = 0; i < terms.size(); ++i)
+          for (int64_t ch = 0; ch < nc; ++ch) {
+            auto* o = packet.bytes + (i * size_t(nc) + size_t(ch)) * 2 * kObj;
+            write_prologue_object(o, nullptr, ch * R::kKStep, cw_r[k], gh.wp, gh.H, gh.m_total, 0);
+            std::memcpy(o + kObj, identity_objects(Grid::bw(c)).data() + size_t(ch) * kObj, kObj);
+          }
+      });
+      packet.finish();
+      p3sum[k][size_t(ph - 1)] = packet.bb;
       pdx[k].out[ph] = acquire_npu_out(pdx[k].out_block);
     }
     pool_sums[k] = acquire_npu_out(kSumBytes);
@@ -5248,7 +9636,17 @@ struct Exec : ExecBase {
     TORCH_CHECK(pool, "backward pool has no selected prerequisite");
     const auto& t = planned_tensor(pool->gradient);
     auto o = outside_source(t, gh, t.size(1), host, host.keep);
-    if (!o || o->at.size() != 1) return skip("a pool dY the select convs cannot read");
+    // One target per 128-channel block: separate block rows, or one row
+    // block at least c wide (host rows) read at each block's channel offset.
+    const int64_t blocks = Grid::blocks(cw[k]), bw = Grid::bw(cw[k]);
+    if (!o || (o->at.size() != size_t(blocks) && (o->at.size() != 1 || o->rs < blocks * bw)))
+      return skip("a pool dY the select convs cannot read");
+    if (o->at.size() == 1 && blocks > 1) {
+      const Target first = o->at[0];
+      o->at.clear();
+      // Each backward select computes one Core C pass (at most 128 channels); these bindings alias the same BO.
+      for (int64_t b = 0; b < blocks; ++b) o->at.push_back({first.bo, first.off + static_cast<uint64_t>(b * bw * 2)});
+    }
     pdx[k].dy = std::move(*o);
     auto ix = pool_index_of(planned_tensor(pool->indices));
     auto buf = ix ? ix->rows.lock() : nullptr;
@@ -5315,12 +9713,7 @@ struct Exec : ExecBase {
     if (split->phases) {
       // Identity prologue per chunk: the padding of dY's rows and its channels
       // past cdy_r read 0.
-      auto pb = acquire_packed(size_t(cyb / 64) * kObj);
-      for (int64_t ch = 0; ch < cyb / 64; ++ch)
-        write_prologue_object(static_cast<uint8_t*>(pb->ptr) + size_t(ch) * kObj, nullptr, ch * R::kKStep, cdy_r[k],
-                              gf.wp, gf.H, gf.m_total, 0);
-      TORCH_CHECK(shim_bo_sync_to_device(pb->bo) == 0, "failed to sync phase parameters: ", shim_last_error());
-      dxt_objects[k] = pb;
+      dxt_objects[k] = prologue_packet("bwd_phase", gf, nullptr, cdy_r[k], cyb);
     }
     return true;
   }
@@ -5334,59 +9727,148 @@ struct Exec : ExecBase {
     const auto* split = S[k].input_plan.transposed();
     TORCH_CHECK(split, "transposed backward has no selected split");
     const auto& weight = planned_tensor(split->operands.weight);
-    ensure_host_current(weight);
-    const auto w = cpu_alias(weight).contiguous();
+    const auto* request=parameter_layout::packing_request(parameter_layouts[k],split->operands.weight);
+    const int64_t mode=request?std::get<parameter_layout::Dx>(request->packing).stride2:0;
+    const auto projection=request?std::get<parameter_layout::Dx>(request->packing).projection:
+                                   parameter_matrix::Projection{parameter_matrix::Original{}};
+    if(request) request_parameter_layout(*request,weight);
+    const bool w_on_npu=request && npu_adam_current(weight,true,10,mode,0,projection);
     const int64_t cyb = Grid::bw(cdy[k]), ay = cyb / 64;
-    auto wq = at::zeros({cw_r[k], 4 * cyb, 3, 3}, w.options());
-    std::vector<int> c0, tap;
-    for (int ph = 0; ph < 4; ++ph) {
-      const int a = kStride2Phases[ph][0], bq = kStride2Phases[ph][1];
-      for (const auto& [ty, tx] : kStride2Taps4[ph])
-        wq.narrow(1, ph * cyb, cdy_r[k]).select(3, tx).select(2, ty).copy_(w.select(3, 2 * tx - 1 + bq).select(2, 2 * ty - 1 + a));
-      for (int64_t ch = 0; ch < ay; ++ch)
-        for (const auto& [ty, tx] : kStride2Taps4[ph]) {
-          c0.push_back(int(ph * cyb + ch * R::kKStep));
-          tap.push_back(ty * 3 + tx);
-        }
-    }
-    std::vector<uint8_t> wpk(c0.size() * kObj);
-    xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wq.const_data_ptr()), wpk.data(), int(cw_r[k]),
-                                          int(4 * cyb), int(c0.size()), c0.data(), tap.data(), 0);
     const size_t nt = 4, nchunks = static_cast<size_t>(4 * ay);
     sums[k].push_back(acquire_npu_out(kSumBytes));
-    auto bb = acquire_packed((nchunks * (nt + 1) + 1) * kObj);
-    auto* b = static_cast<uint8_t*>(bb->ptr);
-    for (size_t j = 0; j < nchunks; ++j) {
-      write_prologue_object(b + j * (nt + 1) * kObj, nullptr, int64_t(j % size_t(ay)) * R::kKStep, cdy_r[k], g.wp, g.H,
-                            g.m_total, 0);
-      std::memcpy(b + (j * (nt + 1) + 1) * kObj, wpk.data() + j * nt * kObj, nt * kObj);
+    const size_t bytes=(nchunks*(nt+1)+1)*kObj;
+    auto bb = w_on_npu ? npu_adam_b(weight, true, 0, bytes, 10, mode, 0, projection) : nullptr;
+    TORCH_CHECK(!w_on_npu || bb, "transposed backward weight view does not fit its declared matrix");
+    const bool bn_destination = epi[k].affine && epi[k].affine->batch_norm && !unary_backward(k) && stage_handlers[k]->epilogue;
+    if (bn_destination) bb = epilogue_buffer(k, bytes, nchunks * (nt + 1) * kObj, 0, std::move(bb));
+    auto layout = prologue_key(g);
+    layout.add(5, cw_r[k], cdy_r[k], cyb, bool(stage_handlers[k]->epilogue));
+    PacketBuild packet("bwd_transposed", &weight, layout, bytes, bb);
+    auto* b = packet.bytes;
+    packet.update.field(1, PacketSignature{layout, {}}, [&] {
+      for (size_t j = 0; j < nchunks; ++j)
+        write_prologue_object(b + j * (nt + 1) * kObj, nullptr, int64_t(j % size_t(ay)) * R::kKStep, cdy_r[k], g.wp, g.H, g.m_total, 0);
+    });
+    if (!w_on_npu) packet.update.field(0, weight_field(weight), [&] {
+      ensure_host_current(weight);
+      const auto w = cpu_alias(weight).contiguous();
+      auto wq = at::zeros({cw_r[k],4*cyb,3,3},w.options());
+      std::vector<int> c0, tap;
+      for (int ph = 0; ph < 4; ++ph) {
+        const int a = kStride2Phases[ph][0], bq = kStride2Phases[ph][1];
+        for (const auto& [ty,tx]:kStride2Taps4[ph])
+          wq.narrow(1,ph*cyb,cdy_r[k]).select(3,tx).select(2,ty).copy_(w.select(3,2*tx-1+bq).select(2,2*ty-1+a));
+        for (int64_t ch = 0; ch < ay; ++ch)
+          for (const auto& [ty, tx] : kStride2Taps4[ph]) {
+            c0.push_back(int(ph * cyb + ch * R::kKStep));
+            tap.push_back(ty * 3 + tx);
+          }
+      }
+      std::vector<uint8_t> wpk(c0.size()*kObj);
+      xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wq.const_data_ptr()), wpk.data(), int(cw_r[k]),
+                                          int(4 * cyb), int(c0.size()), c0.data(), tap.data(), 0);
+      for (size_t j = 0; j < nchunks; ++j)
+        std::memcpy(b + (j * (nt + 1) + 1) * kObj, wpk.data() + j * nt * kObj, nt * kObj);
+    });
+    if (stage_handlers[k]->epilogue) {
+      if (!bb) append_prologue(layout, &epi[k], cw_r[k]);
+      auto write = [&] { write_stage_epilogue(k, packet.bb, nchunks * (nt + 1) * kObj, 0); };
+      const auto& dest = epilogue_destinations[k];
+      if (dest && epi[k].affine && bn_epilogue::forward_wrote(*epi[k].affine, dest, 0)) write();
+      else packet.update.field(2, bb ? std::nullopt : std::optional<PacketSignature>{{std::move(layout), {}}}, write);
     }
-    write_epilogue_object(b + nchunks * (nt + 1) * kObj, epi[k], g, cw_r[k], 0);
-    bbuf[k].push_back(bb);
-    sync(bb);
+    packet.finish();
+    bbuf[k].push_back(packet.bb);
     return true;
   }
 
   // --- dx2 ---
   bool bind_merge(size_t k) {
-    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
-      const size_t s0 = pre_stream[k] + size_t(ob) * 5, at = size_t(ob) * pdx[k].out_block;
+    // Each dX plane binds four phase convolutions with up to 128 Core C
+    // lanes, then one DMA merge. One replayed pass per phase and one merge
+    // (two or more blocks); a single block binds directly. Block 0 binds
+    // directly, every block's views bank through logical regions.
+    // No per-block fan-out.
+    const int64_t blocks = Grid::blocks(cw[k]);
+    const bool replay = blocks >= 2;
+    const int64_t iterations = replay ? 1 : blocks;
+    std::vector<std::vector<Target>> m0_b, m2_b;
+    std::vector<std::vector<std::vector<Target>>> x_ph_b(4);
+    for (int64_t ob = 0; ob < iterations; ++ob) {
+      const size_t s0 = replay ? pre_stream[k] : pre_stream[k] + size_t(ob) * 5;
+      const size_t at = size_t(ob) * pdx[k].out_block;
       for (int ph = 0; ph < 4; ++ph) {
         targets[s0 + ph][0] = pdx[k].dy.at;
         if (ph == 0) targets[s0][0].insert(targets[s0][0].end(), pdx[k].dy2.at.begin(), pdx[k].dy2.at.end());
         targets[s0 + ph][1] = {{pdx[k].b[ph][size_t(ob)]->bo, 0}};
         targets[s0 + ph][2] = {{pdx[k].out[ph]->bo, at}};
-        if (pool_sums[k]) {  // FromPool: the output at the merge's phase offset, the index rows, the sums
+        if (pool_sums[k]) {  // FromPool: block ob's dY, the output at the merge's phase offset, its index rows, the sums
+          const size_t bw = size_t(Grid::bw(cw[k]));
           const size_t pool_shift =
-              static_cast<size_t>(kStride2Phases[ph][0] * gh.wp + kStride2Phases[ph][1]) * size_t(Grid::bw(cw[k])) * 2;
+              static_cast<size_t>(kStride2Phases[ph][0] * gh.wp + kStride2Phases[ph][1]) * bw * 2;
+          targets[s0 + ph][0] = {pdx[k].dy.at.at(size_t(ob))};
           targets[s0 + ph][2] = {{pdx[k].out[ph]->bo, at + pool_shift}};
-          targets[s0 + ph][3] = {pidx_rows[k]->at};
+          Target index = pidx_rows[k]->at;
+          index.off += static_cast<uint64_t>(size_t(ob) * bw * 2);
+          targets[s0 + ph][3] = {index};
           targets[s0 + ph][4] = {{pool_sums[k]->bo, 0}};
         }
       }
       for (int ph = 0; ph < 4; ++ph) targets[s0 + 4][0].push_back({pdx[k].out[ph]->bo, at});
       targets[s0 + 4][2] = {g.block(merged[k], cw[k], ob, true)};
+      if (!replay) continue;
     }
+    if (!replay) return true;
+    // Collect every block's views for banking (same shapes as above).
+    for (int64_t block = 0; block < blocks; ++block) {
+      const size_t b = size_t(block), bat = size_t(block) * pdx[k].out_block;
+      std::vector<Target> merge_views;
+      for (int ph = 0; ph < 4; ++ph) merge_views.push_back({pdx[k].out[ph]->bo, bat});
+      m0_b.push_back(std::move(merge_views));
+      m2_b.push_back({g.block(merged[k], cw[k], block, true)});
+      for (int ph = 0; ph < 4; ++ph) {
+        std::vector<Target> x_views;
+        if (pool_sums[k]) x_views.push_back(pdx[k].dy.at.at(b));
+        else {
+          x_views = pdx[k].dy.at;
+          if (ph == 0) x_views.insert(x_views.end(), pdx[k].dy2.at.begin(), pdx[k].dy2.at.end());
+        }
+        x_ph_b[size_t(ph)].push_back(std::move(x_views));
+      }
+    }
+    for (int ph = 0; ph < 4; ++ph) {
+      auto& t = targets[pre_stream[k] + size_t(ph)];
+      bank_replay_port(t, 0, x_ph_b[size_t(ph)]);
+      std::vector<std::vector<Target>> b_b, c_b;
+      for (int64_t block = 0; block < blocks; ++block) {
+        const size_t b = size_t(block), bat = size_t(block) * pdx[k].out_block;
+        b_b.push_back({Target{pdx[k].b[ph][b]->bo, 0}});
+        size_t off = bat;
+        if (pool_sums[k]) {
+          const size_t bw = size_t(Grid::bw(cw[k]));
+          off += static_cast<size_t>(kStride2Phases[ph][0] * gh.wp + kStride2Phases[ph][1]) * bw * 2;
+        }
+        c_b.push_back({Target{pdx[k].out[ph]->bo, off}});
+      }
+      bank_replay_port(t, 1, b_b);
+      bank_replay_port(t, 2, c_b);
+      if (pool_sums[k]) {
+        const size_t bw = size_t(Grid::bw(cw[k]));
+        Target index = pidx_rows[k]->at;
+        std::vector<std::vector<Target>> i_b;
+        for (int64_t block = 0; block < blocks; ++block) {
+          Target indexed = index;
+          indexed.off += static_cast<uint64_t>(size_t(block) * bw * 2);
+          i_b.push_back({std::move(indexed)});
+        }
+        bank_replay_port(t, 3, i_b);
+        auto& t4 = targets[pre_stream[k] + size_t(ph)];
+        std::vector<std::vector<Target>> s4_b(size_t(blocks), t4[4]);
+        bank_replay_port(t4, 4, s4_b);
+      }
+    }
+    bank_replay_port(targets[pre_stream[k] + 4], 0, m0_b);
+    bank_replay_port(targets[pre_stream[k] + 4], 2, m2_b);
     return true;
   }
 
@@ -5402,35 +9884,24 @@ struct Exec : ExecBase {
     // written by the next step after this consumer applies its declared request.
     const auto* request = parameter_layout::packing_request(parameter_layouts[k], phase->primary.weight);
     const int64_t d_s2 = request ? std::get<parameter_layout::Dx>(request->packing).stride2 : 0;
+    const auto projection=request?std::get<parameter_layout::Dx>(request->packing).projection:
+                                   parameter_matrix::Projection{parameter_matrix::Original{}};
     if (request) request_parameter_layout(*request, weight);
-    const bool w_on_npu = request && npu_adam_current(weight, true, adam_engine::kSlot, d_s2);
+    const bool w_on_npu = request && npu_adam_current(weight, true, adam_engine::kSlot, d_s2,0,projection);
     at::Tensor w;
-    if (!w_on_npu) {
-      ensure_host_current(weight);
-      w = cpu_alias(weight).contiguous();
-    }
     // The 1x1 shortcut: its dY and, as phase (0, 0)'s extra chunks, the
     // centre-tap objects of its transposed weight (a forward conv of dY2).
     const auto* dy2 = &pdx[k].dy2;
     const int64_t nob = Grid::blocks(c);
-    std::vector<std::vector<uint8_t>> w2pk(static_cast<size_t>(nob));
-    int64_t ay2 = 0;
-    if (phase->shortcut) {
-      const int64_t O2 = planned_tensor(phase->shortcut->gradient).size(1);
-      ay2 = Grid::pad(O2) / 64;
-      const auto& w2t = planned_tensor(phase->shortcut->weight);
-      ensure_host_current(w2t);
-      const auto w2 = cpu_alias(w2t).contiguous();
-      auto wt2 = at::zeros({cw_r[k], O2, 3, 3}, w2.options());
-      wt2.select(2, 1).select(2, 1).copy_(w2.select(3, 0).select(2, 0).t());
-      std::vector<int> c0(static_cast<size_t>(ay2)), tap(static_cast<size_t>(ay2), 4);
-      for (int64_t ch = 0; ch < ay2; ++ch) c0[size_t(ch)] = int(ch * R::kKStep);
-      for (int64_t ob = 0; ob < nob; ++ob) {
-        w2pk[size_t(ob)].resize(size_t(ay2) * kObj);
-        xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt2.const_data_ptr()), w2pk[size_t(ob)].data(),
-                                              int(cw_r[k]), int(O2), int(ay2), c0.data(), tap.data(), int(ob));
-      }
-    }
+    const auto* shortcut = phase->shortcut ? &planned_tensor(phase->shortcut->weight) : nullptr;
+    const auto secondary_geometry = phase_shortcut_geometry(*phase);
+    const int64_t O2 = secondary_geometry ? secondary_geometry->channels : 0;
+    const int64_t ay2 = secondary_geometry ? secondary_geometry->chunks : 0;
+    at::Tensor wt2;
+    auto controls = prologue_key(gh);
+    append_prologue(controls, dy->seg ? &*dy->seg : nullptr, cdy_r[k]);
+    auto shortcut_controls = prologue_key(gh);
+    if (shortcut) append_prologue(shortcut_controls, dy2->seg ? &*dy2->seg : nullptr, O2);
     pdx[k].out_block = plan.block_bytes;
     for (int ph = 0; ph < 4; ++ph) {
       // Phase (a, b) reads dY at p + (a + cy, b + cx) for its taps (cy, cx):
@@ -5448,41 +9919,64 @@ struct Exec : ExecBase {
           tap.push_back(cy * 3 + cx);
         }
       at::Tensor wt;
-      if (!w_on_npu) {
+      auto load_phase = [&] {
+        if (wt.defined()) return;
+        if (!w.defined()) {ensure_host_current(weight); w = cpu_alias(weight).contiguous();}
         wt = at::zeros({cw_r[k], cdy_r[k], 3, 3}, w.options());
         for (const auto& [cy, cx] : taps) {
           wt.select(2, cy).select(2, cx).copy_(
               f4 ? w.select(2, 3 - a - 2 * cy).select(2, 3 - bb - 2 * cx).t()
                  : w.select(2, kStride2Kernel[a][2 - a - cy]).select(2, kStride2Kernel[bb][2 - bb - cx]).t());
         }
-      }
+      };
       const size_t nt = taps.size();
       const int64_t extra = ph == 0 ? ay2 : 0;
       for (int64_t ob = 0; ob < nob; ++ob) {
-        std::vector<uint8_t> wpk(w_on_npu ? 0 : c0.size() * kObj);
-        if (!w_on_npu)
-          xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(),
-                                                int(cw_r[k]), int(cdy_r[k]), int(c0.size()), c0.data(), tap.data(),
-                                                int(ob));
         // B: per chunk its prologue object, then its taps (phase 0: then the
         // shortcut's chunks, one tap each); D's taps in the same places.
         const size_t b_bytes = (static_cast<size_t>(ay) * (nt + 1) + size_t(extra) * 2) * kObj;
-        auto bo = w_on_npu ? npu_adam_b(weight, true, ob, b_bytes, adam_engine::kSlot, d_s2, ph) : acquire_packed(b_bytes);
-        TORCH_CHECK(bo, "conv chain: the optimizer engine's D does not fit the FromDx2 stage");
-        auto* pb = static_cast<uint8_t*>(bo->ptr);
-        for (int64_t ch = 0; ch < ay; ++ch) {
-          auto* o = pb + static_cast<size_t>(ch) * (nt + 1) * kObj;
-          write_prologue_object(o, dy->seg ? &*dy->seg : nullptr, ch * R::kKStep, cdy_r[k], gh.wp, gh.H, gh.m_total, 0);
-          if (!w_on_npu) std::memcpy(o + kObj, wpk.data() + static_cast<size_t>(ch) * nt * kObj, nt * kObj);
+        auto bo = w_on_npu ? npu_adam_b(weight, true, ob, b_bytes, adam_engine::kSlot, d_s2, ph,projection) : nullptr;
+        TORCH_CHECK(bo || !w_on_npu, "conv chain: the optimizer engine's D does not fit the FromDx2 stage");
+        PacketKey layout;
+        layout.add(6, ay, cdy_r[k], cw_r[k], ph, f4, extra, extra ? O2 : 0, ob);
+        PacketBuild packet("bwd_dx2", &weight, layout, b_bytes, bo);
+        auto primary = [&](int64_t ch) { return packet.bytes + size_t(ch) * (nt + 1) * kObj; };
+        auto secondary = [&](int64_t ch) { return primary(ay) + size_t(ch) * 2 * kObj; };
+        packet.update.field(1, PacketSignature{controls, {}}, [&] {
+          for (int64_t ch = 0; ch < ay; ++ch)
+            write_prologue_object(primary(ch), dy->seg ? &*dy->seg : nullptr, ch * R::kKStep, cdy_r[k], gh.wp, gh.H, gh.m_total, 0);
+        });
+        if (!w_on_npu) packet.update.field(0, weight_field(weight), [&] {
+          load_phase();
+          std::vector<uint8_t> wpk(c0.size() * kObj);
+          xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt.const_data_ptr()), wpk.data(),
+                                               int(cw_r[k]), int(cdy_r[k]), int(c0.size()), c0.data(), tap.data(), int(ob));
+          for (int64_t ch = 0; ch < ay; ++ch) std::memcpy(primary(ch) + kObj, wpk.data() + size_t(ch) * nt * kObj, nt * kObj);
+        });
+        if (extra) {
+          packet.update.field(2, PacketSignature{shortcut_controls, {}}, [&] {
+            for (int64_t ch = 0; ch < extra; ++ch)
+              write_prologue_object(secondary(ch), dy2->seg ? &*dy2->seg : nullptr, ch * R::kKStep, O2, gh.wp, gh.H, gh.m_total, 0);
+          });
+          // No shortcut tap destination is declared to the optimizer: its
+          // packed representation is not the tail of the primary D view.
+          packet.update.field(3, weight_field(*shortcut), [&] {
+            if (!wt2.defined()) {
+              ensure_host_current(*shortcut);
+              const auto w2 = cpu_alias(*shortcut).contiguous();
+              wt2 = at::zeros({cw_r[k], O2, 3, 3}, w2.options());
+              wt2.select(2, 1).select(2, 1).copy_(w2.select(3, 0).select(2, 0).t());
+            }
+            std::vector<int> starts(size_t(extra), 0), centre(size_t(extra), 4);
+            for (int64_t ch = 0; ch < extra; ++ch) starts[size_t(ch)] = int(ch * R::kKStep);
+            std::vector<uint8_t> taps(size_t(extra) * kObj);
+            xdna_conv3x3w_pack_weights_plan_bfp16(static_cast<const uint16_t*>(wt2.const_data_ptr()), taps.data(),
+                                                 int(cw_r[k]), int(O2), int(extra), starts.data(), centre.data(), int(ob));
+            for (int64_t ch = 0; ch < extra; ++ch) std::memcpy(secondary(ch) + kObj, taps.data() + size_t(ch) * kObj, kObj);
+          });
         }
-        for (int64_t ch = 0; ch < extra; ++ch) {
-          auto* o = pb + (static_cast<size_t>(ay) * (nt + 1) + size_t(ch) * 2) * kObj;
-          write_prologue_object(o, dy2->seg ? &*dy2->seg : nullptr, ch * R::kKStep,
-                                planned_tensor(phase->shortcut->gradient).size(1), gh.wp, gh.H, gh.m_total, 0);
-          std::memcpy(o + kObj, w2pk[size_t(ob)].data() + size_t(ch) * kObj, kObj);
-        }
-        sync(bo);
-        pdx[k].b[ph].push_back(std::move(bo));
+        packet.finish();
+        pdx[k].b[ph].push_back(packet.bb);
       }
       // Output rows from offset 0 (row r = dY grid pixel r + wp + 1): only the
       // merge reads them.
@@ -5545,6 +10039,9 @@ struct Exec : ExecBase {
   }
 
   bool prepare() {
+    for (auto& saved:saved_projections)
+      for (auto* projection:{&saved.gradient,&saved.input,&saved.buffer})
+        if (*projection) (*projection)->format.rows=g.out((*projection)->format.output);
     // Each Epi stage's mask (the activation input's rows and BatchNorm affine)
     // and the rows its dot phase reads (its consumer's input, if another).
     for (size_t k = 0; k < n_st; ++k) {
@@ -5595,6 +10092,8 @@ struct Exec : ExecBase {
         up_xrs[k] = r.row_stride;
         const uint64_t base = static_cast<uint64_t>((r.base - static_cast<const uint16_t*>(r.npu->ptr)) * 2);
         up_x[k] = {r.npu->bo, base};
+        // Bound: one input view per 128-channel block (uniform row stride
+        // or block stride); binding views for one replayed pass, no streams.
         for (int64_t b = 0; b < Grid::blocks(cw[k]); ++b)
           up_xb[k].push_back({r.npu->bo, base + static_cast<uint64_t>(b * (r.row_stride >= cw[k] ? 128 : r.block_stride)) * 2});
         continue;
@@ -5635,35 +10134,57 @@ struct Exec : ExecBase {
   }
 
   void declare_window_program_stages(size_t k) {
-    for (int64_t block = 0; block < Grid::blocks(cw[k]); ++block)
-      program_stages.push_back(matrix_recipes.at(k).value().needs);
+    // One stage per op; the block walk lives in the banked template.
+    std::visit([&](const auto& recipe) {program_stages.push_back(recipe.needs);},matrix_recipes.at(k).value());
   }
   void declare_bn_program_stages(size_t k) {
     const auto& catalogue = program_stream::catalogue();
-    for (int64_t block = 0; block < Grid::blocks(cw[k]); ++block) {
-      program_stages.push_back(catalogue.select(geometry_streams.at(k).at(0)).needs);
-      program_stages.push_back(catalogue.select(geometry_streams.at(k).at(1)).needs);
+    if (bn_gradient_plan::supported_saved_channels(cw_r[k])) {
+      program_stages.emplace_back(catalogue.select("copy", std::nullopt).needs, true);
+      if(cw_r[k]%64)program_stages.emplace_back(catalogue.select("copy", std::nullopt).needs, true);
+    }
+    // One coef stage and one sum stage per op; the block walks live in the
+    // banked templates. No per-block fan-out.
+    program_stages.push_back(catalogue.select(geometry_streams.at(k).at(0)).needs);
+    program_stages.push_back(catalogue.select(geometry_streams.at(k).at(1)).needs);
+    if (bn_bias[k]) {
+      StreamList fold;
+      add_stream(fold,bn_bias_fold(k));
+      // The S partial drain and its ordered fold are one submission.
+      program_stages.emplace_back(catalogue.select(fold.front()).needs,false,std::string{},true);
     }
   }
   void declare_upsample_program_stages(size_t k) {
     const auto& plan = upsample_recipes.at(k).value();
     const auto sum = program_stream::catalogue().select(geometry_streams.at(k).at(0)).needs;
-    for (int64_t block = 0; block < plan.blocks; ++block) {
-      if (plan.window) program_stages.push_back(plan.window->needs);
-      program_stages.push_back(plan.split.needs);
-      program_stages.push_back(sum);
-    }
+    // One stage per pass; the block walk lives in the banked templates.
+    if (plan.window) program_stages.push_back(plan.window->needs);
+    program_stages.push_back(plan.split.needs);
+    program_stages.push_back(sum);
   }
   void declare_program_schedule() {
     const auto& catalogue = program_stream::catalogue();
     program_stages.clear();
     for (size_t k = 0; k < n_st; ++k) {
+      for (const auto& source:field_rows_sources[k]) program_stages.emplace_back(source.declaration.needs,true);
+      for (const auto& source:raw_rows_sources[k]) program_stages.emplace_back(source.second.declaration.needs,true);
+      for (const auto& source:canonical_rows_sources[k]) {
+        (void)source;program_stages.emplace_back(catalogue.select("copy",std::nullopt).needs,true);
+      }
+      for (const auto* projection:{&saved_projections[k].gradient,&saved_projections[k].input,&saved_projections[k].buffer})
+        // Bound: one optional stage per saved projection; tiles replay
+        // inside one banked template each (see lower_projection).
+        if (*projection && !(*projection)->format.tiles.empty())
+          program_stages.emplace_back((*projection)->format.tiles.front().work.needs, true);
       if (!S[k].input_plan.upsample_stage()) {
         if (const auto& up = upsample_recipes.at(k)) {
           if (up->window) program_stages.push_back(up->window->needs);
           program_stages.push_back(up->split.needs);
         }
         if (const auto& pool = pool_recipes.at(k)) {
+          // Pool3 is one block (straight-line passes); a 2x2 pool has one
+          // stage per select, sum and merge (four selects are a constant).
+          // The block walk lives in the banked templates, not in the list.
           for (int64_t index = 0; index < pool->selections; ++index) program_stages.push_back(pool->select.needs);
           for (const auto& sum : pool->sums) program_stages.push_back(sum.needs);
           program_stages.push_back(catalogue.select(pool->merge).needs);
@@ -5671,19 +10192,27 @@ struct Exec : ExecBase {
         if (const auto& split = transposed_splits.at(k)) program_stages.push_back(split->needs);
         if (const auto& phases = transposed_phases.at(k)) program_stages.push_back(phases->needs);
         if (const auto& phase = phase_recipes.at(k)) {
-          for (int64_t block = 0; block < phase->blocks; ++block) {
-            for (const auto& window : phase->windows) program_stages.push_back(window.needs);
-            program_stages.push_back(catalogue.select(phase->merge).needs);
-          }
+          // Four phase windows and one merge per op; the block walk lives
+          // in the banked templates, not in the stage list.
+          for (const auto& window : phase->windows) program_stages.push_back(window.needs);
+          program_stages.push_back(catalogue.select(phase->merge).needs);
         }
       }
       const auto declare = stage_handlers.at(k)->declare_program_stages;
       TORCH_CHECK(declare, "backward stage has no program requirement declaration");
       (this->*declare)(k);
     }
+    // The BatchNorm gradient narrow tail (lower_bn_narrows): three stages per
+    // widened output.
+    for (size_t k = 0; k < n_st; ++k)
+      for (size_t i = 0; i < bn_narrows[k].size(); ++i) {
+        program_stages.push_back(catalogue.select("copy", std::nullopt).needs);
+        program_stages.push_back(catalogue.select("float_loss", std::nullopt).needs);
+        program_stages.push_back(catalogue.select("copy", std::nullopt).needs);
+      }
   }
 
-  void declare_upsample_geometry_streams(size_t k) {
+  WindowStream describe_upsample_geometry(size_t k) const {
     const int64_t c = cw[k], cb = Grid::bw(c);
     const int64_t n4 = 4 * cb / 64;
     auto s = g.conv(c);
@@ -5692,13 +10221,40 @@ struct Exec : ExecBase {
     s.classes = {0, n4, 0, 0, 0};
     s.prologue = 2;
     s.narrow = Grid::narrow(c);
-    add_stream(geometry_streams[k], s);
+    return s;
+  }
+  void declare_upsample_geometry_streams(size_t k) {
+    auto descriptor = describe_upsample_geometry(k);
+    upsample_geometry[k] = descriptor;
+    add_stream(geometry_streams[k], descriptor);
   }
   void lower_upsample(size_t k) {
     const auto& plan = upsample_recipes.at(k).value();
-    for (int64_t ob = 0; ob < plan.blocks; ++ob) {
-      up_pre[k].push_back(stream.size());
-      if (plan.window) emit_up_dx(k);
+    // Per block [the dX conv,] the split, the upsample window below; one
+    // replayed pass each (two or more blocks), direct for a single block.
+    // The block walk lives in the banked templates (bind_up). No per-block
+    // fan-out.
+    const bool replay = plan.blocks >= 2;
+    up_pre[k].push_back(stream.size());
+    if (plan.window) {
+      if (replay) {
+        const auto& window = upsample_recipes.at(k).value().window.value();
+        window_stream::InputLayouts inputs{};
+        inputs[0] = {up_dy[k].rs, up_dy[k].at.size()};
+        auto replay_window = window_stream::describe(window.recipe, inputs);
+        replay_window.block_replay = plan.blocks;
+        add_stream(stream, replay_window);
+      } else emit_up_dx(k);
+    }
+    if (replay) {
+      auto replay_split = window_stream::describe(plan.split.recipe, up_xrs[k]);
+      replay_split.block_replay = plan.blocks;
+      add_stream(stream, replay_split);
+      auto replay_window = upsample_geometry.at(k).value();
+      replay_window.block_replay = plan.blocks;
+      sk[k].push_back(stream.size());
+      add_stream(stream, replay_window);
+    } else {
       emit_split(plan.split, up_xrs[k]);
       sk[k].push_back(stream.size());
       stream.push_back(geometry_streams[k].at(0));
@@ -5712,14 +10268,104 @@ struct Exec : ExecBase {
     s.chunks = s.coef = cb / 64;
     s.coef_bwd = true;
     add_stream(geometry_streams[k], s);
-    add_stream(geometry_streams[k], g.sum(cb));
+    auto sum = g.sum(cb);
+    sum.bn_dx = true;
+    if (auto consumer = bn_bias_consumer(k)) {
+      bn_bias[k] = BnBias{*consumer};
+      sum.bn_bias = true;
+    }
+    add_stream(geometry_streams[k], sum);
+    const auto& n = node(k);
+    const auto mask = n.inputs[9].toBoolList();
+    if (cw_r[k] <= 0 || (cw_r[k] & 1)) return;
+    for (size_t output = 1; output <= 2; ++output) {
+      if (!mask.get(output) || output >= n.outputs.size() || n.out_meta[output].dtype != at::kBFloat16 ||
+          n.out_meta[output].sizes.size() != 1 || n.out_meta[output].sizes[0] != cw_r[k]) continue;
+      // One widened narrow per present output; chunks share one frame set
+      // and one loss stream instead of one triple per 64 channels. Every
+      // source block is gathered through per-block bases of one bound
+      // allocation (host_bn's sum-B parent).
+      std::vector<bn_gradient_plan::Chunk> chunks;
+      for (int64_t first = 0; first < cw_r[k]; first += 64)
+        chunks.push_back(bn_gradient_plan::chunk(size_t(cw_r[k]), size_t(cb), kObj, size_t(first), output));
+      auto widened = widen_narrow_plans(std::move(chunks));
+      const size_t tasks = (widened.count + fp32_fold::values - 1) / fp32_fold::values;
+      bn_narrows[k].push_back({output, widened.count, tasks, 0,
+                               std::move(widened.read), std::move(widened.write), {}, {}});
+    }
   }
   void lower_bn(size_t k) {
-    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
-      sk[k].push_back(stream.size());
-      stream.push_back(geometry_streams[k].at(0));
-      stream.push_back(geometry_streams[k].at(1));
+    auto& catalogue = program_stream::catalogue();
+    if (bn_gradient_plan::supported_saved_channels(cw_r[k])) {
+      const auto* mean = tensor_arg(node(k), 5);
+      const auto* invstd = tensor_arg(node(k), 6);
+      if (mean && invstd && is_xdna(*mean) && is_xdna(*invstd)) {
+        const auto exact = channel_stats_of(*mean);
+        if (exact && exact->exact_coef && invstd->dim() == 1 && invstd->size(0) == cw_r[k] &&
+            invstd->storage_offset() == 0 && invstd->is_contiguous() && !invstd->is_neg() && !invstd->is_conj() &&
+            allocation_matches(exact->coef_invstd_stamp, *allocation_from_tensor(*invstd))) {
+          const auto plan = bn_gradient_plan::saved_to_backward(size_t(cw_r[k]), kObj);
+          std::shared_ptr<Conv3x3wPacked> padded;
+          if(cw_r[k]%64) {
+            padded=acquire_npu_out(kObj);
+            std::memset(padded->ptr,0,kObj);sync(padded);
+          }
+          bn_exact_copies[k] = ExactBnCopy{exact->exact_coef, std::move(padded), stream.size()};
+          stream.push_back({"copy", catalogue.submission_key("copy", plan.copy_key()), plan.copy_args()});
+          if(cw_r[k]%64) {
+            const auto physical=bn_gradient_plan::saved_to_backward(size_t(Grid::bw(cw_r[k])),kObj);
+            stream.push_back({"copy", catalogue.submission_key("copy", physical.copy_key()), physical.copy_args()});
+          }
+        }
+      }
     }
+    // One coef stream per op, replayed over its blocks (or direct for a
+    // single block), then one identity sum replayed per op (or direct for
+    // a single block), then narrows. The block walks live in the banked
+    // templates (bind_bn). No per-block fan-out.
+    const int64_t bn_blocks = Grid::blocks(cw[k]);
+    sk[k].push_back(stream.size());
+    if (bn_blocks >= 2) {
+      auto replay_coef = geometry_streams[k].at(0);
+      // Geometry entries carry no descriptor; rebuild the identical
+      // template (same chunks and slots) with replay set.
+      WindowStream coef;
+      coef.groups = 1;
+      coef.wp = 18;
+      coef.chunks = coef.coef = Grid::bw(cw[k]) / 64;
+      coef.coef_bwd = true;
+      coef.block_replay = bn_blocks;
+      add_stream(stream, coef);
+    } else stream.push_back(geometry_streams[k].at(0));
+    sk[k].push_back(stream.size());
+    if (bn_blocks >= 2) {
+      auto replay_sum = g.sum(Grid::bw(cw[k]));
+      replay_sum.bn_dx = true;
+      replay_sum.bn_bias = bool(bn_bias[k]);
+      replay_sum.block_replay = bn_blocks;
+      add_stream(stream, replay_sum);
+    } else stream.push_back(geometry_streams[k].at(1));
+    if (auto& bias = bn_bias[k]) {
+      bias->fold = stream.size();
+      add_stream(stream, bn_bias_fold(k));
+    }
+  }
+  // BatchNorm weight/bias gradient narrows read completed sum-B tails and
+  // feed only the optimizer, so they run as one tail after every window
+  // stage instead of one program switch per BatchNorm.
+  void lower_bn_narrows() {
+    auto& catalogue = program_stream::catalogue();
+    // Bound: one widened read/loss/write triple per present output; the
+    // 64-channel chunks share one frame set and one loss stream of
+    // ceil(channels / 128) tasks (see widen_narrow_plans).
+    for (size_t k = 0; k < n_st; ++k)
+      for (auto& narrow : bn_narrows[k]) {
+        narrow.stream_index = stream.size();
+        stream.push_back({"copy", catalogue.submission_key("copy", narrow.read.copy_key()), narrow.read.copy_args()});
+        stream.push_back({"float_loss", catalogue.submission_key("float_loss", "n" + std::to_string(narrow.tasks)),
+                          "--tasks " + std::to_string(narrow.tasks)});
+        stream.push_back({"copy", catalogue.submission_key("copy", narrow.write.copy_key()), narrow.write.copy_args()});
+      }
   }
   window_stream::MatrixRows describe_matrix_recipe(size_t k) {
     program_stream::WindowFeatures features;
@@ -5733,10 +10379,13 @@ struct Exec : ExecBase {
     }
     window_stream::MatrixRows recipe{g.conv_groups(cw[k]), g.wp, Grid::narrow(cw[k]), features, std::move(fixed)};
     if (unary_backward(k)) {
-      const bool tanh = S[k].mask->unary()->derivative == backward_mask::Derivative::Tanh;
       recipe.exports.count = 1;  // the derivative is the stage's result: C region 0
-      recipe.exports.tanh_backward = tanh;
-      recipe.exports.sigmoid_backward = !tanh;
+      if (S[k].mask->log_sigmoid()) recipe.exports.log_sigmoid_backward=true;
+      else {
+        const bool tanh = S[k].mask->unary()->derivative == backward_mask::Derivative::Tanh;
+        recipe.exports.tanh_backward = tanh;
+        recipe.exports.sigmoid_backward = !tanh;
+      }
     }
     return recipe;
   }
@@ -5746,17 +10395,31 @@ struct Exec : ExecBase {
       const auto describe = stage_handlers[k]->describe_matrix_recipe;
       if (!describe) continue;
       auto recipe = (this->*describe)(k);
-      matrix_recipes[k] = window_stream::require_program(std::move(recipe), program_stream::catalogue());
+      if (copy_gradient(k)) {
+        // A finished BF16 gradient is data, not an identity-matrix operand.
+        // Materialize preserves its bits instead of requantizing it to BFP16.
+        matrix_recipes[k]=window_stream::require_program(
+            window_stream::Materialize{g.conv_groups(128),g.wp,Grid::bw(cw[k])/64,recipe.exports},
+            program_stream::catalogue());
+      } else matrix_recipes[k] = window_stream::require_program(std::move(recipe), program_stream::catalogue());
     }
   }
-  WindowStream describe_window(size_t k, int64_t mask_stride, int64_t dot_stride) {
-    const auto& recipe = matrix_recipes.at(k).value().recipe;
-    // A unary backward reads its saved output where an epilogue reads its mask.
-    const bool unary = unary_backward(k);
-    const auto epilogue = unary ? std::nullopt : window_stream::bind_epilogue(recipe, mask_stride, dot_stride);
-    auto operands = recipe.fixed_inputs ? *recipe.fixed_inputs
-        : window_stream::matrix_operands(window_inputs::layout(inputs[k]));
-    return window_stream::describe(recipe, std::move(operands), epilogue, unary ? mask_stride : 0);
+  WindowStream describe_window(size_t k, int64_t mask_stride, int64_t dot_stride, int64_t buffer_stride = 0) {
+    return std::visit([&](const auto& planned)->WindowStream {
+      using Recipe=std::decay_t<decltype(planned.recipe)>;
+      const auto& recipe=planned.recipe;
+      if constexpr (std::is_same_v<Recipe,window_stream::Materialize>) {
+        if (inputs[k].size()!=1 || inputs[k].front().weights!=window_inputs::Weights::Identity)
+          throw std::runtime_error("materialize derivative needs one finished gradient");
+        return window_stream::describe(recipe,{inputs[k].front().row_stride,1},mask_stride,buffer_stride);
+      } else {
+        const bool unary = unary_backward(k);
+        const auto epilogue = unary ? std::nullopt : window_stream::bind_epilogue(recipe, mask_stride, dot_stride);
+        auto operands = recipe.fixed_inputs ? *recipe.fixed_inputs
+            : window_stream::matrix_operands(window_inputs::layout(inputs[k]));
+        return window_stream::describe(recipe, std::move(operands), epilogue, unary ? mask_stride : 0, buffer_stride);
+      }
+    },matrix_recipes.at(k).value());
   }
   void declare_internal_window_streams() {
     declare_matrix_recipes();
@@ -5766,30 +10429,77 @@ struct Exec : ExecBase {
     }
   }
   void lower_window(size_t k) {
-    for (int64_t ob = 0; ob < Grid::blocks(cw[k]); ++ob) {
+    // One template replayed per 128-channel block (two or more); a single
+    // block stays a single direct stream. The template is one block's
+    // descriptor (strides equal by construction of the row layouts, checked
+    // below); every block-varying port is banked (bind_stage). No per-block
+    // fan-out.
+    const int64_t blocks = Grid::blocks(cw[k]);
+    const bool replay = blocks >= 2;
+    const bool epilogue = stage_handlers[k]->epilogue;
+    if (!geometry_streams[k].empty()) {
+      // The internal template is one block's descriptor; replay it.
       sk[k].push_back(stream.size());
-      if (!geometry_streams[k].empty()) {
-        stream.push_back(geometry_streams[k].at(0));
-        g_declared_backward_windows.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        const bool epilogue = stage_handlers[k]->epilogue;
-        const int64_t mask_stride = epilogue ? mrows[k][size_t(ob)].rs : 0;
-        const int64_t dot_stride = epilogue && dot[k] ? drows[k][size_t(ob)].rs : 0;
-        if (const auto& planned = epilogue_windows[k]; planned && planned->layout.matches(mask_stride, dot_stride)) {
-          stream.push_back(planned->descriptor);
-          g_declared_epilogue_windows.fetch_add(1, std::memory_order_relaxed);
-        } else {
-          // Host materialization/other formats retain the same late constructor.
-          add_stream(stream, describe_window(k, mask_stride, dot_stride));
-        }
-      }
+      if (replay) {
+        // Geometry entries carry no descriptor; rebuild the one template
+        // (identical to every per-block stream below) with replay set.
+        auto descriptor = describe_window(k, 0, 0, 0);
+        descriptor.block_replay = blocks;
+        add_stream(stream, descriptor);
+      } else stream.push_back(geometry_streams[k].at(0));
+      g_declared_backward_windows.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    const int64_t mask_stride = epilogue ? mrows[k][0].rs : 0;
+    const int64_t dot_stride = epilogue && dot[k] ? drows[k][0].rs : 0;
+    const int64_t buffer_stride = saved_buffers[k] ? saved_buffers[k]->blocks.at(0).rs : 0;
+    for (int64_t ob = 1; ob < blocks; ++ob) {
+      const int64_t mask = epilogue ? mrows[k][size_t(ob)].rs : 0;
+      const int64_t dstr = epilogue && dot[k] ? drows[k][size_t(ob)].rs : 0;
+      const int64_t buf = saved_buffers[k] ? saved_buffers[k]->blocks.at(size_t(ob)).rs : 0;
+      TORCH_CHECK(!replay || (mask == mask_stride && dstr == dot_stride && buf == buffer_stride),
+                  "replayed dW blocks need one mask, dot and buffer stride");
+    }
+    auto descriptor = describe_window(k, mask_stride, dot_stride, buffer_stride);
+    const auto& planned = epilogue_windows[k];
+    sk[k].push_back(stream.size());
+    // The carry fast path is single-block only: a replayed stream uses the
+    // general per-block est loop instead (same bytes per block; the carry
+    // protocol batches K chunks, not output blocks). If the general path
+    // does not fit the memtile slabs, placement fails explicitly.
+    if (!replay && descriptor.admits_epi_phases()) {
+      descriptor.epi_phases = true;
+      epilogue_carry_values.emplace(stream.size(), descriptor.groups * R::kGroupOutRows * 128);
+      add_stream(stream, descriptor);
+    } else if (planned && planned->layout.matches(mask_stride, dot_stride)) {
+      // A maturing layout reuses one template for every block: rebuild the
+      // same descriptor (strides match) with replay set.
+      if (replay) {
+        auto maturing = describe_window(k, mask_stride, dot_stride, buffer_stride);
+        maturing.block_replay = blocks;
+        add_stream(stream, maturing);
+      } else stream.push_back(planned->descriptor);
+      g_declared_epilogue_windows.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      if (replay) descriptor.block_replay = blocks;
+      add_stream(stream, descriptor);
     }
   }
 
   void streams() {
-    // Up: per block [the dX conv,] the split, the identity sum (sk[k][b]);
-    // up_pre[k][b] its block's first stream.
+    // Up: per op [the dX conv,] the split, the identity sum (sk[k][0]);
+    // up_pre[k][0] its first stream. Block walks live in banked templates.
     for (size_t k = 0; k < n_st; ++k) {
+      for (auto& source:field_rows_sources[k]) source.lower(stream);
+      for (auto& source:raw_rows_sources[k]) source.second.lower(stream);
+      // Bound: one copy stream per canonical row source (op-constant
+      // sources, not channel blocks); copy lane.
+      for (auto& source:canonical_rows_sources[k]) if(source.rows) {
+        source.stream_index=stream.size();
+        stream.push_back({"copy",program_stream::catalogue().submission_key("copy",source.copy.copy_key()),source.copy.copy_args()});
+      }
+      for (auto* projection:{&saved_projections[k].gradient,&saved_projections[k].input,&saved_projections[k].buffer})
+        if (*projection) lower_projection((*projection)->format,stream);
       if (S[k].input_plan.upsample_stage()) {
         (this->*stage_handlers[k]->lower)(k);
         continue;
@@ -5811,6 +10521,7 @@ struct Exec : ExecBase {
       if (S[k].input_plan.phase()) emit_phase_windows(k);
       (this->*stage_handlers[k]->lower)(k);
     }
+    lower_bn_narrows();
   }
 
   bool load_programs() {
@@ -5823,6 +10534,8 @@ struct Exec : ExecBase {
     phase.emplace("npu_chain.bwd_buffers_weights");
     scratch = acquire_npu_out(kScratchBytes);
     for (size_t k = 0; k < n_st; ++k) {
+      for (auto* projection:{&saved_projections[k].gradient,&saved_projections[k].input,&saved_projections[k].buffer})
+        if (*projection) prepare_projection_packet((*projection)->format,g);
       const bool ok = (this->*stage_handlers[k]->host)(k);
       if (!ok) return false;
     }
@@ -5852,6 +10565,18 @@ struct Exec : ExecBase {
 
   bool bind() {
     targets = std::vector<Targets>(stream.size());
+    for (const auto& stage:field_rows_sources)
+      for (const auto& source:stage) source.bind(targets);
+    for (const auto& stage:raw_rows_sources)
+      for (const auto& source:stage) source.second.bind(targets);
+    for(const auto& stage:canonical_rows_sources)for(const auto& source:stage)if(source.rows) {
+      TORCH_CHECK(source.tensor && source.stamp && allocation_matches(source.stamp,*allocation_from_tensor(*source.tensor)),
+          "backward canonical source changed before dispatch");
+      targets.at(source.stream_index)={{0,{{allocation_from_tensor(*source.tensor)->bo,0}}},{2,{{source.rows->bo,0}}}};
+    }
+    for (const auto& saved:saved_projections)
+      for (const auto* projection:{&saved.gradient,&saved.input,&saved.buffer})
+        if (*projection) bind_projection_output((*projection)->format,g,targets);
     for (size_t k = 0; k < n_st; ++k) {
       if (!S[k].input_plan.upsample_stage()) continue;
       if (!bind_up(k)) return false;
@@ -5879,8 +10604,13 @@ struct Exec : ExecBase {
   }
 
   void results() {
+    for(const auto& stage:canonical_rows_sources)for(const auto& source:stage)if(source.rows)
+      TORCH_CHECK(source.tensor && source.stamp && allocation_matches(source.stamp,*allocation_from_tensor(*source.tensor)),
+          "backward canonical source changed during dispatch");
     g_chain_bwd_runs.fetch_add(1, std::memory_order_relaxed);
     phase.emplace("npu_chain.bwd_results");
+    for (const auto& exact : bn_exact_copies)
+      if (exact) g_bn_device_exact_handoffs.fetch_add(1, std::memory_order_relaxed);
     // A transposed dX's dY phases (TransposedSplit::phases): attached to dY
     // before any node finishes (finish_node releases arguments), so the conv
     // backward node, which runs after this submission for its dW, reads them
@@ -5907,7 +10637,12 @@ struct Exec : ExecBase {
       // clears the margins: a dW may read these rows in place as dY
       // (conv_direct_input).
       const bool zero_padding = stage_handlers[k]->epilogue || std::string(stage_handlers[k]->kind) == "bnb";
-      auto r = g.rows_tensor(out[k], cw_r[k], 0, zero_padding);
+      auto r = g.rows_tensor(out[k], cw_r[k], copy_gradient(k) ? 128 : 0, zero_padding);
+      // bind_unary_backward passes the logical channel count to tag 7.
+      // unary_export_part clears all invalid lanes *after* the derivative.
+      // Publish that guarantee so odd-channel dY can bind its existing
+      // partial co64/co128 row without a host pack.
+      if (unary_backward(k)) virtual_value_of(r)->rows->zero_channels = true;
       if (std::holds_alternative<backward_results::DxRows>(publication)) {
         // The dX now (its slices' readers may run before the node, which then
         // runs for its dW only: LazyResult::DwOnly).
@@ -5944,10 +10679,47 @@ struct Exec : ExecBase {
         finish_node(n, std::move(res));
         continue;
       }
+      if (observe_bn_rows) {
+        const auto& input = *tensor_arg(n, 1);
+        const auto z = bn_input[k] ? bn_input[k] : rows_of(input);
+        TORCH_CHECK(z && z->npu, "BN diagnostic lost its bound input rows");
+        const auto e = size_t(S[k].src);
+        const auto dx_storage = n.outputs[0].lock();
+        observed_bn_rows.push_back({n.seq,
+            reinterpret_cast<uintptr_t>(input.storage().unsafeGetStorageImpl()),
+            reinterpret_cast<uintptr_t>(dx_storage.get()),
+            copy_observed_rows(*z, input.sizes(), !z->npu->host_dirty),
+            copy_observed_rows(*g.row_value(out[e], cw_r[k]), input.sizes(), true),
+            copy_observed_rows(*virtual_value_of(r)->rows, input.sizes(), false)});
+      }
+      if (auto& bias = bn_bias[k]) {
+        auto& conv = *order[bias->consumer];
+        TORCH_CHECK(!conv.done && bn_bias_consumer(k) == bias->consumer,
+                    "BN bias consumer changed before publication");
+        if (const char* path = std::getenv("XDNA_DEBUG_BN_BIAS_PARTIALS")) {
+          TORCH_CHECK(shim_bo_sync_from_device(bias->partials->bo) == 0,
+                      "failed to read BN bias partials");
+          const auto name = std::string(path) + "/bn-" + std::to_string(n.seq) + ".bin";
+          auto* file = std::fopen(name.c_str(),"wb");
+          TORCH_CHECK(file,"cannot write BN bias partials to ",name);
+          const auto bytes = size_t(Grid::blocks(cw[k]))*kSumBytes;
+          const auto size = std::fwrite(bias->partials->ptr,1,bytes,file);
+          std::fclose(file);
+          TORCH_CHECK(size==bytes,"short BN bias partial dump");
+        }
+        mark_device_dirty(bias->result);
+        if (auto storage = conv.outputs[2].lock())
+          adopt_result(storage,conv.out_meta[2],std::move(bias->result),conv.op);
+        const auto mask = conv.inputs[9].toBoolList();
+        conv.inputs[9] = c10::IValue(c10::List<bool>({mask.get(0),mask.get(1),false}));
+      }
       // dgamma[64], dbeta[64] of chunk c at 4096, 4352 of object 2 c + 1 of
       // each block's sum B.
+      const auto mask_out = n.inputs[9].toBoolList();
+      const bool host_dg = mask_out.get(1) && n.outputs.size() > 1 && !bn_results[k][0].defined();
+      const bool host_db = mask_out.get(2) && n.outputs.size() > 2 && !bn_results[k][1].defined();
       std::vector<float> dg(size_t(cw[k])), db(size_t(cw[k]));
-      for (size_t ib = 0; ib < bbuf[k].size(); ++ib) {
+      for (size_t ib = 0; (host_dg || host_db) && ib < bbuf[k].size(); ++ib) {
         TORCH_CHECK(shim_bo_sync_from_device(bbuf[k][ib]->bo) == 0, "failed to sync conv chain sums: ", shim_last_error());
         const auto* bs = static_cast<const uint8_t*>(bbuf[k][ib]->ptr);
         for (size_t ch = 0; ch < size_t(Grid::bw(cw[k]) / 64); ++ch) {
@@ -5960,9 +10732,17 @@ struct Exec : ExecBase {
       db.resize(size_t(cw_r[k]));
       std::vector<at::Tensor> res(3);
       res[0] = std::move(r);
-      const auto mask_out = n.inputs[9].toBoolList();
-      if (mask_out.get(1) && n.outputs.size() > 1) res[1] = host_result(n.out_meta[1], dg.data());
-      if (mask_out.get(2) && n.outputs.size() > 2) res[2] = host_result(n.out_meta[2], db.data());
+      for (size_t output = 1; output <= 2; ++output) {
+        if (!mask_out.get(output) || output >= n.outputs.size()) continue;
+        auto& device = bn_results[k][output - 1];
+        if (device.defined()) {
+          mark_device_dirty(device);
+          res[output] = std::move(device);
+          g_bn_device_parameter_gradients.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          res[output] = host_result(n.out_meta[output], output == 1 ? dg.data() : db.data());
+        }
+      }
       finish_node(n, std::move(res));
     }
     g_chain_runs.fetch_add(1, std::memory_order_relaxed);
@@ -5981,7 +10761,7 @@ const std::map<std::string, Handler>& handlers() {
     {"window.gradient_sum", {"sum", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
                              &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_matrix_recipe, &Exec::declare_window_program_stages}},
     {"window.dx", {"dx", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
-                   &Exec::lower_window, &Exec::host_stage, &Exec::bind_stage, nullptr, &Exec::describe_matrix_recipe, &Exec::declare_window_program_stages}},
+                   &Exec::lower_window, &Exec::host_window, &Exec::bind_stage, nullptr, &Exec::describe_matrix_recipe, &Exec::declare_window_program_stages}},
     {"window.upsample", {"up", false, &Exec::declare_window_output, &Exec::no_stage_data, &Exec::no_stage_data,
                          &Exec::lower_upsample, &Exec::host_up, &Exec::no_stage_data, &Exec::declare_upsample_geometry_streams, nullptr, &Exec::declare_upsample_program_stages}},
   };
@@ -6018,7 +10798,10 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.copy_input = st.copy_input;
     cs.combine = st.combine;
     cs.total = st.total;
-    cs.channel_init = st.channel_init;
+    cs.row_init = st.row_init;
+    cs.input_projections = st.input_projections;
+    cs.pixel_unfold = st.pixel_unfold;
+    cs.pixel_matrix = st.pixel_matrix;
     cs.unary_outputs = st.unary_outputs;
     cs.subtract = st.subtract;
     cs.scalar = st.scalar;

@@ -24,11 +24,12 @@ PACKET_ROWS = (4, 1, 8, 16)
 # acquire would wait for the lock to equal zero (see `DmaLocks`).
 INPUT_PARTS = len(PACKET_ROWS)
 OBJECT_COLUMN = 0
+DMA_ZERO_BYTES = 4096
 
 
 def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: StoragePlan, *,
                                  input_depth: int, second_depth: int, output_depth: int,
-                                 parameter_count: int = 4):
+                                 parameter_count: int = 4, dma_zero: bool = False):
     import numpy as np
     from aie.dialects.aie import WireBundle, buffer, flow, lock, packetflow, tile
 
@@ -42,8 +43,9 @@ def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: Stor
     if (not isinstance(core_storage, StoragePlan) or core_storage.required_bytes > 65536
             or core_storage.stack_bytes == 0 or core_storage.persistent_bytes < 32 + 4 * parameter_count):
         raise ValueError("core storage needs a stack, cursors and parameters within 64 KiB")
-    if not isinstance(memory_storage, StoragePlan) or memory_storage.required_bytes > 524288:
-        raise ValueError("memory-tile storage exceeds 512 KiB")
+    zero_bytes = DMA_ZERO_BYTES if dma_zero else 0
+    if not isinstance(memory_storage, StoragePlan) or memory_storage.required_bytes > 524288-zero_bytes:
+        raise ValueError("memory-tile storage exceeds 512 KiB including the DMA zero source")
     shims, memory, cores = [], [], []
     for column in range(8):
         shim, mt = tile(column, 0), tile(column, 1)
@@ -52,7 +54,14 @@ def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: Stor
                           name=f"memory_arena_{column}", address=memory_storage.arena_offset)
         ml = tuple(lock(mt, lock_id=i, init=input_depth * INPUT_PARTS if i == 0 else second_depth * INPUT_PARTS if i == 10
                         else output_depth if i in (2, 4, 6, 8) else 0) for i in range(12))
-        memory.append(MemoryBinding(mt, mt_arena, ml))
+        zeros = None
+        if dma_zero:
+            # Keep immutable CDO data above 128 KiB (the bandwidth probe
+            # saw repeated-dispatch corruption at the bottom of the tile).
+            zeros = buffer(mt, np.ndarray[(zero_bytes,), np.dtype[np.int8]],
+                           name=f"memory_zero_{column}", address=524288-zero_bytes,
+                           initial_value=np.zeros(zero_bytes,np.int8))
+        memory.append(MemoryBinding(mt, mt_arena, ml, zeros))
         col_cores = []
         for row in range(4):
             ct = tile(column, row + 2)
@@ -110,6 +119,7 @@ class MemoryBinding:
     # input free/full, four output free/full pairs, second input free/full.
     # Both inputs count row parts (INPUT_PARTS per group).
     locks: tuple
+    zero: object = None
 
 
 @dataclass(frozen=True)

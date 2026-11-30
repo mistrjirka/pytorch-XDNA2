@@ -14,6 +14,8 @@ class CoefficientLayoutTest(unittest.TestCase):
             self.skipTest("C++ compiler unavailable")
         source = r'''
 #include "coefficient_layout.h"
+#include "instruction_binding.h"
+#include "../_designs/bn_affine_packet.h"
 #include <cassert>
 int main(){
   using namespace coefficient_layout;
@@ -52,6 +54,25 @@ int main(){
       assert(buffers[block][i]==(i<size_t(chunks*2) && i%2==size_t(slot)?int(block*10+i/2):-1));
     for(int count:saved)assert(count==1);
   }
+  // Owned U-Net C128 coefficient sink: both writer starts in view 0.
+  // The old identity stride sends the second writer to 0x4800.
+  const auto owned=owned_sink(1);
+  const auto old=identity(1,0);
+  constexpr size_t object=9216, coefficient_payload=4096;
+  auto sink_bytes=owned_sink_bytes(owned,2,object);
+  assert(sink_bytes==object+coefficient_payload);
+  assert(instruction_binding::checked_bo_offset(0,0,sink_bytes)==0);
+  assert(instruction_binding::checked_bo_offset(0,owned.object_stride*object,sink_bytes)==object);
+  assert(object+coefficient_payload<=sink_bytes);
+  bool old_rejected=false;
+  try {instruction_binding::checked_bo_offset(0,old.object_stride*object,object);}
+  catch(const std::out_of_range&) {old_rejected=true;}
+  assert(old_rejected && old.object_stride*object==0x4800);
+  // Folded affine view 1 is not the coefficient sink. Its second half
+  // stays at 4096; identity consumers still get two interleaved slots.
+  assert(instruction_binding::checked_bo_offset(0,bn_affine_packet::half_bytes,object)==4096);
+  assert(2*bn_affine_packet::half_bytes<=object);
+  assert(identity(1,1).object_stride==2 && identity(1,1).writes[0].object_offset==1);
   for(auto values:std::vector<std::vector<int64_t>>{{0,1,1,2},{1,0,1,2},{1,1,0,2},{1,1,1,0},{-1,2,2,10}}){
     bool rejected=false;try{matrix(values[0],values[1],values[2],values[3]);}catch(const std::invalid_argument&){rejected=true;}assert(rejected);
   }

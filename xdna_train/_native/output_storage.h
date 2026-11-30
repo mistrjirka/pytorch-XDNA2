@@ -8,6 +8,22 @@
 #include <vector>
 
 namespace output_storage {
+// Singleton-axis strides do not participate in an element's byte address.
+// Other axes must match exactly, including noncontiguous layouts.
+template <class Sizes, class Left, class Right>
+bool same_element_offsets(const Sizes& sizes, const Left& left, const Right& right) {
+  if (sizes.size() != left.size() || sizes.size() != right.size()) return false;
+  bool empty = false;
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    if (sizes[i] < 0) return false;
+    empty |= sizes[i] == 0;
+  }
+  if (empty) return true;
+  for (size_t i = 0; i < sizes.size(); ++i)
+    if (sizes[i] != 1 && left[i] != right[i]) return false;
+  return true;
+}
+
 struct Region {
   size_t offset;
   window_inputs::OutputBuffer output;

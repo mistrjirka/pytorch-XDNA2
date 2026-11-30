@@ -284,6 +284,15 @@ def register_xdna_device() -> None:
         from . import cpu_islands
 
         cpu_islands.install()
+    from . import dense_layers
+
+    dense_layers.install()
+    from . import pixel_layout
+
+    pixel_layout.install()
+    from . import pixel_linear
+
+    pixel_linear.install()
     _start_build_wait()
     _start_npu_mode()
     from torch.optim.optimizer import (
@@ -521,12 +530,11 @@ def allocator_stats() -> dict[str, int]:
 
 
 class lazy_graph_capture:
-    """The lazy graph's (default; off with XDNA_LAZY_GRAPH=0) nodes that run inside the block,
-    in run order, as dicts for the step 4 planner: {"op", "seq", "args",
+    """The lazy graph's (default; off with XDNA_LAZY_GRAPH=0) nodes recorded inside the block,
+    in record order (the order the flush planner sees), as dicts for the step 4 planner: {"op", "seq", "args",
     "w" (written arg indices), "out"}.  A tensor is {"s": storage id, "sh",
     "st", "o", "dt", "x": on xdna}; a fresh output gets a new storage id, so a
-    reader of id s depends on the last node that output or wrote s.  Make the
-    nodes run inside the block (e.g. loss.item()).
+    reader of id s depends on the last node that output or wrote s.
 
         with xdna_train.lazy_graph_capture() as nodes:
             ...one training step...
@@ -561,6 +569,11 @@ def async_dw_stats() -> dict:
 def reset_mapped_cpu_stats() -> None:
     """Reset profiling counters for XDNA handlers that execute on mapped CPU storage."""
     _C.reset_mapped_cpu_stats()
+
+
+def executor_cost_stats() -> dict[str, dict[str, int]]:
+    """Return per-executor submission, dispatch, upload and replay counters."""
+    return {str(name): dict(value) for name, value in dict(_C.executor_cost_stats()).items()}
 
 
 def mapped_cpu_stats() -> dict[str, dict[str, float | int]]:

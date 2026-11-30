@@ -304,6 +304,7 @@ def adam(S: In, P: In, O: Out, F: Out, D: Out, *, chunks: CompileTime[int] = 608
             rt.fill(s_l3[col].prod(), p, tap=TensorAccessPattern((p_elems,), 0, [1, 1, 1, ROWS * IN_OBJ], [0, 0, 0, 1]),
                     task_group=tg, wait=False, tile=Tile(col, 0))
         prev = None
+        # ceil(rounds / MAX_ITER): 64 shim iterations per block.
         for r0 in range(0, rounds, MAX_ITER):
             nr = min(MAX_ITER, rounds - r0)
             if prev is not None:

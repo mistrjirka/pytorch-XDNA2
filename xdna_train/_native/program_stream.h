@@ -6,6 +6,7 @@
 #include <codecvt>
 #include <locale>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -21,10 +22,10 @@ namespace program_stream {
 // reduce: a sum's statistics (its own fragment, so images without a mean keep
 // their code). The stream option stays stats; stats selects only a conv's.
 // divide: a sum's prologue divides by constants (an exact fp32 reciprocal).
-inline constexpr std::array<const char*, 27> kWindowFields = {
+inline constexpr std::array<const char*, 33> kWindowFields = {
     "merge", "split", "fold", "unfold", "coef", "phase", "pool", "add", "mat", "maxp", "prologue", "stats", "epilogue",
     "tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward", "combine", "reduce", "abs", "sgn",
-    "divide", "channel_sum", "log_sigmoid", "channel_layout"};
+    "divide", "channel_sum", "log_sigmoid", "channel_layout", "log_sigmoid_backward", "dense", "fold_worker", "sample_stream", "bn_dx", "bn_bias"};
 using WindowSelectors = std::array<int64_t, kWindowFields.size()>;
 using WindowFeatures = std::bitset<kWindowFields.size()>;
 inline WindowFeatures window_features(const WindowSelectors& selectors) {
@@ -46,6 +47,12 @@ struct Stream {
   std::string family, key, arguments;
   // Fixed storage avoids a heap allocation per selector on every replay.
   std::optional<WindowSelectors> selectors;
+  // Long repeated recipes can share one owned argument string. Per-use
+  // positions/buffer bindings are not shared and remain in schedule order.
+  std::shared_ptr<const std::string> shared_arguments;
+  const std::string& compiler_arguments() const {
+    return shared_arguments ? *shared_arguments : arguments;
+  }
 };
 using StreamList = std::vector<Stream>;
 struct Mode {
@@ -175,7 +182,13 @@ struct Catalogue {
         if (!selected.empty())
           entry = "{\"engine\":\"window\",\"engines\":[" + selected + "],\"fragments\":[" + fragments + "]}";
       } else if (remaining.erase(image)) {
-        entry = "{\"engine\":" + quote_json(image) + "}";
+        entry = "{\"engine\":" + quote_json(image);
+        std::string fragments;
+        for (const auto* name : {"fitted", "indexed", "bf16", "bf16_map", "blocked", "blocked_map", "edge", "float", "map", "norm", "stats", "relu", "cast", "rows", "sweeps", "frame", "add", "threshold", "bias", "pack"})
+          if (remaining.erase(image + "/fragment/" + name))
+            fragments += (fragments.empty() ? "" : ",") + quote_json(name);
+        if (!fragments.empty()) entry += ",\"fragments\":[" + fragments + "]";
+        entry += "}";
       }
       if (!entry.empty()) engines += (engines.empty() ? "" : ",") + entry;
     }
@@ -193,6 +206,8 @@ private:
     if (result.image_engine != "window") {
       if (selectors) throw std::invalid_argument("non-window stream has window selectors");
       result.needs.capabilities.insert(result.image_engine);
+      if(result.image_engine=="float_loss")result.needs.capabilities.insert("float_loss/fragment/frame");
+      if(result.image_engine=="parameter_pack")result.needs.capabilities.insert("parameter_pack/fragment/pack");
       return result;
     }
     if (!selectors) throw std::invalid_argument("window stream needs every selector");
@@ -225,7 +240,50 @@ public:
   Selection select(const std::string& family, const std::optional<WindowSelectors>& selectors) const {
     return select_fields(family, selectors);
   }
-  Selection select(const Stream& stream) const { return select(stream.family, stream.selectors); }
+  Selection select_handler(const std::string& family,const std::string& fragment) const {
+    auto result=select(family,std::nullopt);
+    if(result.image_engine=="float_loss")result.needs.capabilities.erase("float_loss/fragment/frame");
+    if(result.image_engine=="parameter_pack")result.needs.capabilities.erase("parameter_pack/fragment/pack");
+    result.needs.capabilities.insert(result.image_engine+"/fragment/"+fragment);
+    return result;
+  }
+  Selection select(const Stream& stream) const {
+    if(stream.family=="float_loss" || stream.family=="float_reduce" || stream.family=="float_ce_log" || stream.family=="float_ce_nll")
+      if(stream.selectors)throw std::invalid_argument("row handler stream has window selectors");
+    if(stream.family=="float_loss") {
+      const auto args=stream.compiler_arguments();
+      for (const auto& [option, fragment] : {std::pair{"--tasks ","frame"},
+           {"--bf16-add ","add"}, {"--bf16-threshold-backward ","threshold"},
+           {"--bf16-column-sum ","bias"}})
+        if (args.find(option)==0) return select_handler(stream.family,fragment);
+      throw std::invalid_argument("unknown production FloatLoss handler");
+    }
+    if(stream.family=="parameter_pack" && stream.compiler_arguments().find("--bias-values ")==0 &&
+       stream.compiler_arguments().find(" --bias-all 1")!=std::string::npos)
+      return select_handler(stream.family,"bias");
+    if(stream.family=="float_ce_log")return select_handler(stream.family,stream.compiler_arguments().find("--log-softmax-sweeps ")==0?"sweeps":"rows");
+    if(stream.family=="float_ce_nll")return select_handler(stream.family,stream.compiler_arguments().find("--nll-indexed ")==0?"indexed":"fitted");
+    if(stream.family=="float_reduce") {
+      const auto key=compiler_key(stream);
+      if(key.find("float_reduce_sigmoid_")==0)return select_handler(stream.family,"relu");
+      if(key.find("float_reduce_cast_")==0)return select_handler(stream.family,"cast");
+      if(key.find("float_reduce_stats_")==0)return select_handler(stream.family,"stats");
+      if(key.find("float_reduce_reduce_blocked_")==0) {
+        // Rows::key ends with the output block stride and the reverse flag.
+        const auto end=key.rfind('_'), start=key.rfind('_',end-1);
+        return select_handler(stream.family,key.substr(start+1,end-start-1)=="0"?"blocked":"blocked_map");
+      }
+      if(key.find("float_reduce_reduce_odd_planar_")==0)return select_handler(stream.family,"edge");
+      if(key.find("float_reduce_reduce_rows_")==0)
+        return select_handler(stream.family,key.find("_d")!=std::string::npos || key.find("_planar")!=std::string::npos?"bf16_map":"bf16");
+      if(key.find("float_reduce_reduce_n")!=0)throw std::invalid_argument("unknown FloatReduce key");
+      const auto start=key.find("_m");
+      if(start==std::string::npos)throw std::invalid_argument("missing FloatReduce mode");
+      const auto mode=std::stoi(key.substr(start+2));
+      return select_handler(stream.family,mode==3 || mode==4?"norm":mode==5?"bf16":mode==16?"relu":mode>=6?"map":"float");
+    }
+    return select(stream.family, stream.selectors);
+  }
 
 };
 // One declared kernel in execution order. Some movers exist only for a physical
@@ -233,14 +291,21 @@ public:
 struct ScheduledKernel {
   program_partition::Requirement needs;
   bool optional_runs = false;  // zero or more runs, adjacent to their consumer
-  ScheduledKernel(program_partition::Requirement required, bool optional = false)
-      : needs(std::move(required)), optional_runs(optional) {}
+  // A capability can cover distinct stages (e.g. Adam ingress and pack).
+  // This disambiguates their lowering without constraining image selection.
+  std::string submission_prefix;
+  bool keep_with_previous = false;  // verified co-resident parts of one submission
+  ScheduledKernel(program_partition::Requirement required, bool optional = false, std::string prefix = {},
+                  bool co_resident = false)
+      : needs(std::move(required)), optional_runs(optional), submission_prefix(std::move(prefix)),
+        keep_with_previous(co_resident) {}
 };
 
 // The declared kernel each lowered stream implements. Rejects any mismatch.
 inline std::vector<size_t> align_schedule(const std::vector<ScheduledKernel>& declared,
                                           const StreamList& streams, const Catalogue& catalogue) {
   const auto matches = [&](const ScheduledKernel& kernel, const Stream& stream) {
+    if (stream.key.compare(0, kernel.submission_prefix.size(), kernel.submission_prefix) != 0) return false;
     const auto actual = catalogue.select(stream).needs;
     return kernel.needs.profile == actual.profile && kernel.needs.capabilities == actual.capabilities;
   };

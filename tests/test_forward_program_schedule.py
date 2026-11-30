@@ -20,7 +20,8 @@ class ForwardProgramScheduleTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/chain_executor.inc").read_text()
         at = native.index("  void schedule_stream(")
-        methods = native[at:native.index("  void lower_conv(size_t k)", at)]
+        methods = (native[at:native.index('  bool bias_parameter_supported(size_t k)', at)] +
+                   native[native.index('  void declare_forward_schedule()', at):native.index('  void lower_conv(size_t k)', at)])
         source = r'''
 #include "program_stream.h"
 #include "window_stream.h"
@@ -39,12 +40,22 @@ struct Geometry {int64_t channels,up;};
 struct Exec;
 struct Handler {void(Exec::*declare_program_stages)(size_t)=nullptr;};
 struct Stage {const Handler* handler=nullptr;std::optional<int> parts;};
-struct Base {virtual ~Base()=default;virtual step_schedule::Kernels declared_kernels()const{return {};}};
+struct Base {virtual ~Base()=default;virtual step_schedule::Kernels declared_kernels()const{return {};}
+  step_schedule::Kernels parameter_field_prefixes;
+  auto parameter_field_kernels()const{return parameter_field_prefixes;}
+};
 struct Exec : Base {
   struct SplitRows {program_stream::Required<window_stream::Split> split;int64_t blocks;size_t producer;};
   struct TapRecipe {program_partition::Requirement needs;int64_t blocks;};
   struct CoefficientWindow {coefficient_layout::Plan layout;WindowStream descriptor;};
   struct CoefTarget {int stage=-1;};
+  struct ProjectionTile {program_stream::Required<window_stream::Materialize> work;};
+  struct InputProjection {std::vector<ProjectionTile> tiles;};
+  std::vector<std::array<std::optional<InputProjection>,2>> input_projections{1};
+  struct StateRowsRequest {program_partition::Requirement needs;};
+  struct StateRowsSource {StateRowsRequest declaration;};
+  std::vector<std::array<std::optional<StateRowsSource>,2>> field_rows_sources{1};
+  std::vector<std::array<std::optional<StateRowsSource>,2>> raw_rows_sources{1};
   size_t n_st=1;
   std::vector<Stage> S{1};
   std::vector<int64_t> cin{128},cout{128};
@@ -59,6 +70,10 @@ struct Exec : Base {
   std::vector<StreamList> geometry_streams{1};
   std::vector<StreamList> prerequisite_runs{1};
   std::vector<program_stream::ScheduledKernel> program_stages;
+  struct BiasLayout {program_partition::Requirement needs;};
+  std::vector<std::optional<BiasLayout>> bias_layouts{1};
+  bool bias_needed=false;
+  void declare_bias_layout(size_t k){if(bias_needed)bias_layouts[k]=BiasLayout{program_stream::catalogue().select("parameter_pack",std::nullopt).needs};}
   const SplitRows* split_rows(size_t k)const{return splits[k]?&*splits[k]:nullptr;}
   void no_stage_work(size_t){}
   void schedule_input_copy(size_t){}  // optional copies: run_cat_copy_rows.py
@@ -153,6 +168,35 @@ SETUP
   aligned.source_plans[0][0]=forward_row_values::PreparedInput{0};aligned.declare_forward_schedule();
   assert((program_stream::align_schedule(aligned.program_stages,{merge,merge,main_stream},c)==std::vector<size_t>{0,0,1}));
   assert((program_stream::align_schedule(aligned.program_stages,{main_stream},c)==std::vector<size_t>{1}));
+  // A source adapter must finish before the consuming kernel. Selection must
+  // see both needs, and removing or moving the adapter is not a valid schedule.
+  Exec projected;projected.S[0].handler=&sum;projected.normal_recipes[0]=normal();
+  window_stream::Exports placed;placed.count=1;placed.channel_layout=true;
+  auto adapter=window_stream::require_program(window_stream::Materialize{1,18,1,placed},c);
+  projected.input_projections[0][1]=Exec::InputProjection{{{adapter}}};
+  StreamList adapted;add_stream(adapted,window_stream::describe(adapter.recipe,{64,1}));
+  adapted.push_back(main_stream);declared(projected,adapted);
+  assert(!accepted(projected,{main_stream}));
+  std::swap(adapted[0],adapted[1]);assert(!accepted(projected,adapted));
+  projected.input_projections[0][1]->tiles.push_back({adapter});
+  adapted={};add_stream(adapted,window_stream::describe(adapter.recipe,{64,1}));
+  adapted.push_back(adapted.front());adapted.push_back(main_stream);declared(projected,adapted);
+  assert(!accepted(projected,{adapted.front(),main_stream}));
+  // Device bias conversion is an optional prefix, never a late write.
+  Exec biased;biased.S[0].handler=&conv;biased.normal_recipes[0]=normal();
+  biased.source_plans[0][0]=internal_rows();biased.bias_needed=true;
+  program_stream::Stream bias_pack{"parameter_pack","bias","real arguments",{}};
+  declared(biased,{bias_pack,main_stream});declared(biased,{bias_pack,bias_pack,main_stream});
+  declared(biased,{main_stream});assert(!accepted(biased,{main_stream,bias_pack}));
+  biased.bias_needed=false;biased.declare_forward_schedule();assert(!accepted(biased,{bias_pack,main_stream}));
+  // Exact field conversion declares every init/gather/finish before its reader.
+  Exec fields;fields.S[0].handler=&conv;fields.normal_recipes[0]=normal();fields.source_plans[0][0]=internal_rows();
+  fields.field_rows_sources[0][0]=Exec::StateRowsSource{{c.select("parameter_pack",std::nullopt).needs}};
+  program_stream::Stream state_rows{"parameter_pack","rows","real field phases",{}};
+  declared(fields,{state_rows,state_rows,state_rows,main_stream});declared(fields,{main_stream});
+  assert(!accepted(fields,{main_stream,state_rows}));
+  fields.field_rows_sources[0][0].reset();fields.declare_forward_schedule();
+  assert(!accepted(fields,{state_rows,main_stream}));
   // A stage with no kernel is declared as no work, unlike a missing handler.
   Exec act;act.S[0].handler=&affine;declared(act,{});
   act.S[0].handler=&missing;bool rejected=false;

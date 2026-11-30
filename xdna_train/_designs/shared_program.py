@@ -45,8 +45,8 @@ class ImageEngine:
         require_integer(self.input_depth, "engine input depth")
         if self.input_depth > 15:
             raise ValueError("input row parts exceed the lock counter")
-        if self.parameter_words > 63:
-            raise ValueError("the profile reserves RTP word 63 for dispatch")
+        if self.parameter_words > 64:
+            raise ValueError("the profile supports at most 64 engine RTP words before dispatch")
 
 
 class MemoryKind(Enum):
@@ -99,7 +99,9 @@ def place_program(engines, *, stack_bytes=None):
                                     for e in engines), persistent_bytes=persistent)
     if isinstance(core, StorageOverflow):
         return ProgramMemoryConflict(MemoryKind.CORE, core)
-    memory = plan_stage_storage(tuple(e.memory for e in engines), persistent_bytes=0, capacity_bytes=524288)
+    from broadcast_split_dataflow import DMA_ZERO_BYTES
+    zero_bytes=DMA_ZERO_BYTES if any(e.name=='halfword_copy' for e in engines) else 0
+    memory = plan_stage_storage(tuple(e.memory for e in engines), persistent_bytes=0, capacity_bytes=524288-zero_bytes)
     if isinstance(memory, StorageOverflow):
         return ProgramMemoryConflict(MemoryKind.TILE, memory)
     return ProgramPlacement(engines, core, memory, selector)
@@ -125,7 +127,7 @@ class ProgramImage:
         dma.start(*tasks)
         dma.retire_drained([*upstream, *tasks], drains)
 
-    def select_engine(self, name):
+    def select_engine(self, name, *, active=lambda column, row: True):
         from aie.dialects.aiex import npu_write32
         from broadcast_split_dataflow import lock_value_address
 
@@ -134,7 +136,8 @@ class ProgramImage:
         for column, cores in enumerate(self.array.cores):
             npu_write32(address=lock_value_address(column, 1, 0), value=4 * engine.input_depth)
             for row, binding in enumerate(cores):
-                binding.parameters[self.placement.selector] = 1 << index
+                # Selector zero skips arithmetic, not dispatch or the done lock.
+                binding.parameters[self.placement.selector] = (1 << index) if active(column, row) else 0
                 npu_write32(address=lock_value_address(column, row + 2, 0), value=engine.input_depth)
 
 
@@ -148,8 +151,14 @@ def emit_program(placement):
     # These are proposals. The caller must verify linked code, data and stack
     # before publishing an image. Placement alone is not a resource proof.
     array = create_broadcast_split_array(placement.core, placement.memory, input_depth=2, second_depth=2,
-                                         output_depth=1, parameter_count=placement.parameter_count)
-    for column in (1, 2, 3, 4):
+                                         output_depth=1, parameter_count=placement.parameter_count,
+                                         dma_zero=any(e.name=='halfword_copy' for e in placement.engines))
+    if any(f.frame.name == 'epi_b' for layout in placement.memory.stages for f in layout.frames):
+        from dataclasses import replace
+        first = array.memory[0]
+        locks = tuple(lock(first.tile, lock_id=i, init=0) for i in (12, 13, 14, 15))
+        array = replace(array, memory=(replace(first, locks=first.locks + locks), *array.memory[1:]))
+    for column in range(8):
         flow(array.memory[column].tile, WireBundle.DMA, 3, array.shims[column], WireBundle.DMA, 1)
     prepared = tuple(e.prepare() for e in placement.engines)
     kernels = tuple(kernel for engine in prepared for kernel in engine.kernels)
@@ -180,16 +189,9 @@ def program_source_identity():
     return identity(Path(__file__).parent)
 
 
-def verified_link_data_overflow(project, error, measured, budget):
-    """Recognize a final-stack link failure, not an estimated storage limit."""
-    from pathlib import Path
-    from program_resources import data_placement
-    from stage_storage import align_up
-
-    if measured is None or budget != align_up(measured.required_stack, 64) or budget <= 64:
-        return None
+def _link_data_overflows(error):
     diagnostic = re.compile(r"ld\.lld: error: section '(\.data|\.bss)' will not fit in region 'data': overflowed by ([1-9][0-9]*) bytes")
-    overflows = [int(match[2]) for match in diagnostic.finditer(str(error))]
+    overflows = [(match[1], int(match[2])) for match in diagnostic.finditer(str(error))]
     if not overflows:
         return None
     # Parallel clang/aiecc wrappers write these phrases in separate pieces.
@@ -201,6 +203,20 @@ def verified_link_data_overflow(project, error, measured, budget):
                    "Error: Command failed with exit code ", "Error linking ELF file", "Compilation failed", "clang", "error:"):
         remaining = remaining.replace(phrase, "")
     if re.fullmatch(r"[\s:1]*", remaining) is None:
+        return None
+    return overflows
+
+
+def verified_link_data_overflow(project, error, measured, budget):
+    """Recognize a final-stack link failure, not an estimated storage limit."""
+    from pathlib import Path
+    from program_resources import data_placement
+    from stage_storage import align_up
+
+    if measured is None or budget != align_up(measured.required_stack, 64) or budget <= 64:
+        return None
+    overflows = _link_data_overflows(error)
+    if not overflows:
         return None
     project = Path(project)
     expected = {(column, row) for column in range(8) for row in range(2, 6)}
@@ -235,10 +251,158 @@ def verified_link_data_overflow(project, error, measured, budget):
     # Parallel linker diagnostics do not identify a core. The smallest
     # reported overflow is a proven lower bound for at least one core, and
     # every final script above ends its data region at the actual 64-KiB limit.
-    return ResourceConflict("core_data", 65536 + min(overflows), 65536,
-                            {"measured_stack": measured.required_stack, "probe_link_inputs_sha256": measured.link_inputs_sha256,
-                             "readelf_version": measured.readelf_version, "linker_scripts_sha256": hashes,
+    stack_evidence = ({"stack_observation_artifacts_sha256": measured.artifacts_sha256,
+                       "stack_objdump_version": measured.objdump_version}
+                      if isinstance(measured, ProbeStacks) else
+                      {"probe_link_inputs_sha256": measured.link_inputs_sha256, "readelf_version": measured.readelf_version})
+    return ResourceConflict("core_data", 65536 + min(size for _, size in overflows), 65536,
+                            {"measured_stack": measured.required_stack, **stack_evidence, "linker_scripts_sha256": hashes,
                              "link_objects_sha256": objects, "required_is_lower_bound": True, "linker_error": str(error)})
+
+
+@dataclass(frozen=True)
+class ProbeCoreStack:
+    column: int
+    row: int
+    worst_case: int
+    analysis_only: bool
+
+
+@dataclass(frozen=True)
+class ProbeStacks:
+    cores: tuple[ProbeCoreStack, ...]
+    artifacts_sha256: str
+    objdump_version: str
+
+    @property
+    def required_stack(self):
+        return max(core.worst_case for core in self.cores)
+
+
+def placement_conflict(placement, evidence):
+    from broadcast_split_dataflow import DMA_ZERO_BYTES
+    overflow=placement.overflow
+    kind='core_data' if placement.memory is MemoryKind.CORE else 'memory_tile_data'
+    capacity=65536 if kind=='core_data' else 524288
+    reserved=capacity-overflow.capacity_bytes
+    if reserved not in ((0,) if kind=='core_data' else (0,DMA_ZERO_BYTES)):
+        raise ValueError('unverified program placement reserve')
+    return ResourceConflict(kind,overflow.required_bytes+reserved,capacity,
+                            dict(evidence,storage_lower_bound=asdict(overflow),reserved_bytes=reserved))
+
+
+def retained_probe_static_conflict(engines, measured: ProbeStacks):
+    from stage_storage import align_up
+
+    retained = [core for core in measured.cores if not core.analysis_only]
+    if not retained:
+        return None
+    witness = max(retained, key=lambda core: core.worst_case)
+    budget = align_up(witness.worst_case, 64)
+    if budget <= 64:
+        return None  # The original probe placement already fit this budget.
+    placement = place_program(engines, stack_bytes=budget)
+    if not isinstance(placement, ProgramMemoryConflict):
+        return None  # Only the analysis cores made the rebudgeted placement overflow.
+    return placement_conflict(placement,
+        {'measured_stack': witness.worst_case, 'stack_budget': budget,
+         'retained_probe_core': [witness.column, witness.row],
+         'stack_observation_artifacts_sha256': measured.artifacts_sha256,
+         'stack_objdump_version': measured.objdump_version, 'required_is_lower_bound': True})
+
+
+def _expanded_probe_script(script):
+    from program_resources import data_placement
+
+    region = re.compile(r"\bdata\s*\(!RX\)\s*:\s*ORIGIN\s*=\s*(0x[0-9a-fA-F]+),\s*LENGTH\s*=\s*(0x[0-9a-fA-F]+)")
+    matches = list(region.finditer(script))
+    if len(matches) != 1 or re.search(r'(?<![\w.])(?:LENGTH|LEN|l|ORIGIN|ORG|o)\s*\(', script):
+        return None
+    match = matches[0]
+    origin, length = (int(value, 16) for value in match.groups())
+    placement = data_placement(script, ())
+    if (not 0x70000 <= origin < 0x80000 or origin + length != 0x80000 or
+            placement.regions['stack'] != [0, 64] or placement.end != origin - 0x70000 or
+            not all(re.search(rf'\{section}\s*:\s*\{{[^}}]*\}}\s*>\s*data', script) for section in ('.data', '.bss'))):
+        return None
+    # The extra region is for disassembly only. Neither it nor an ELF using
+    # it is installed. Keep the origin and all symbols/absolute addresses.
+    return script[:match.start(2)] + hex(length + 0x10000) + script[match.end(2):]
+
+
+def recover_probe_stacks(project, error, peano):
+    """Recover stack observations only; never certify memory from this link."""
+    from pathlib import Path
+    import subprocess
+    import tempfile
+    from program_resources import ResourceOverflow, observe_stack
+
+    overflows = _link_data_overflows(error)
+    if not overflows:
+        return None
+    project = Path(project).resolve()
+    tools = Path(peano).resolve() / 'bin'
+    expected = {(c, r): f'main_core_{c}_{r}' for c in range(8) for r in range(2, 6)}
+    present = {p.stem for p in project.glob('main_core_*_*.elf')}
+    missing = set(expected.values()) - present
+    # One or more overflows must be attributed to actual missing cores. If
+    # aiecc canceled a core without complete inputs, fail closed.
+    if not 1 <= len(missing) <= min(4, len(overflows)) or present - set(expected.values()):
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix='stack-analysis-', dir=project) as scratch:
+            scratch = Path(scratch)
+            cores, reproduced = [], []
+            digest = hashlib.sha256()
+            for source in sorted([project / 'aie.mlir', *project.glob('*.cc'), *project.glob('*.o'),
+                                  *project.glob('main_core_*_*.ld.script')]):
+                digest.update(source.name.encode() + b'\0' + source.read_bytes())
+            for (c, r), core in expected.items():
+                elf = project / f'{core}.elf'
+                if core in missing:
+                    script = project / f'{core}.ld.script'
+                    expanded = _expanded_probe_script(script.read_text())
+                    if expanded is None or not (project / f'{core}.o').is_file():
+                        return None
+                    def relink(script, target):
+                        return subprocess.run([str(tools / 'clang'), '--target=aie2p-none-unknown-elf',
+                                               str(project / f'{core}.o'), '-Wl,--gc-sections',
+                                               '-Xlinker', '-T', '-Xlinker', str(script), '-o', str(target)], cwd=project,
+                                              capture_output=True, text=True, timeout=15)
+                    elf = scratch / elf.name
+                    result = relink(script, elf)
+                    again = _link_data_overflows(result.stderr)
+                    if result.returncode != 1 or elf.exists() or not again or result.stdout.strip():
+                        return None
+                    reproduced.extend(again)
+                    synthetic = scratch / script.name
+                    synthetic.write_text(expanded)
+                    digest.update(b'analysis-script\0' + synthetic.name.encode() + b'\0' + synthetic.read_bytes())
+                    result = relink(synthetic, elf)
+                    if result.returncode or result.stderr.strip() or result.stdout.strip():
+                        return None
+                kind = b'analysis-elf' if core in missing else b'retained-elf'
+                digest.update(kind + b'\0' + elf.name.encode() + b'\0' + elf.read_bytes())
+                listing = subprocess.run([str(tools / 'llvm-objdump'), '-d', '--no-show-raw-insn', str(elf)],
+                                         check=True, capture_output=True, text=True, timeout=15).stdout
+                cores.append(ProbeCoreStack(c, r, observe_stack(listing, 64).worst_case, core in missing))
+            if sorted(overflows) != sorted(reproduced):
+                return None
+            version = subprocess.run([str(tools / 'llvm-objdump'), '--version'], check=True,
+                                     capture_output=True, text=True, timeout=10).stdout.strip()
+            result = ProbeStacks(tuple(cores), digest.hexdigest(), version)
+            return result if result.required_stack > 64 else None
+    except (OSError, ValueError, KeyError, ResourceOverflow, subprocess.SubprocessError):
+        return None
+
+
+def can_inspect_failed_build_code(project, error):
+    # A failed link can leave valid ELFs for some cores. Those cannot justify
+    # a stack retry or a code-capacity conflict for the failed image.
+    if "ld.lld" in str(error) or "Error linking ELF file" in str(error):
+        return False
+    expected = {f"main_core_{c}_{r}.elf" for c in range(8) for r in range(2, 6)}
+    return {p.name for p in project.glob("main_core_*_*.elf") if p.is_file()} == expected
 
 
 def build_program_stream(out, engines, argument_types, emit_sequence, key, *, keep_prj=False, contract=None):
@@ -248,6 +412,16 @@ def build_program_stream(out, engines, argument_types, emit_sequence, key, *, ke
 
 def build_program_image(out, engines, *, keep_prj=False, contract=None):
     return _build_program(out, engines, None, keep_prj=keep_prj, contract=contract)
+
+
+def _overflow_proposal_identity(engines, placement):
+    # There is no realizable layout to hash. Bind the failure to the exact
+    # placement inputs and resource proof in the existing 16-hex field.
+    facts = (PROFILE, 64, [(e.name, e.variant, e.parameter_words, e.persistent_bytes, e.input_depth,
+                            asdict(e.core), asdict(e.memory)) for e in engines],
+             placement.memory.value, asdict(placement.overflow))
+    payload = json.dumps(facts, sort_keys=True, separators=(',', ':'), default=lambda value: value.value)
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
 def _build_program(out, engines, stream, *, keep_prj=False, contract=None):
@@ -267,6 +441,7 @@ def _build_program(out, engines, stream, *, keep_prj=False, contract=None):
     from aie.extras.context import mlir_mod_ctx
     from aie.utils.compile.utils import compile_external_kernel, compile_mlir_module
     from dma_program import ProgramDma
+    from xdna_tools.kernel_object_cache import managed_kernel_cache
     from program_resources import ResourceOverflow, collect_resource_facts, verify_resource_facts
     from stage_storage import align_up
 
@@ -295,7 +470,8 @@ def _build_program(out, engines, stream, *, keep_prj=False, contract=None):
     # JSON round-tripping normalizes tuples before comparing persisted data.
     request = json.loads(json.dumps(request))
     proposal = place_program(engines, stack_bytes=64)
-    proposal_identity = proposal.identity if isinstance(proposal, ProgramPlacement) else None
+    proposal_identity = (proposal.identity if isinstance(proposal, ProgramPlacement)
+                         else _overflow_proposal_identity(engines, proposal))
     # Same-key lowerings may overlap after the image lock is released. Each
     # job owns its stream and compiler workspace until the final atomic rename.
     # Keep failed jobs for diagnostics, never reuse their possibly stale ELFs.
@@ -303,14 +479,26 @@ def _build_program(out, engines, stream, *, keep_prj=False, contract=None):
     temporary_stream = job / "stream.bin"
     flags = ["--alloc-scheme=basic-sequential"]
 
+    external_kernels = ()
+    object_cache = managed_kernel_cache(Path(__file__).parent, config.peano_install_dir())
+
     def generate(placement, work=None):
+        nonlocal external_kernels
         with mlir_mod_ctx() as ctx:
             @device(AIEDevice.npu2)
             def dev():
                 program = emit_program(placement)
                 if work is not None:
-                    for kernel in program.kernels:
-                        compile_external_kernel(kernel, str(work), "aie2p")
+                    external_kernels = program.kernels
+                    staged = set()
+                    for kernel in external_kernels:
+                        if kernel.object_file_name in staged:
+                            continue  # Several IR entry points can share one object.
+                        if object_cache is None:
+                            compile_external_kernel(kernel, str(work), "aie2p")
+                        else:
+                            object_cache.stage(kernel, work, "aie2p", compile_external_kernel)
+                        staged.add(kernel.object_file_name)
 
                 @runtime_sequence(*argument_types)
                 def sequence(*arguments):
@@ -338,17 +526,30 @@ def _build_program(out, engines, stream, *, keep_prj=False, contract=None):
             try:
                 budget = 64
                 measured = None
+                original_probe_error = None
                 while True:
                     placement = proposal if budget == 64 else place_program(engines, stack_bytes=budget)
                     if isinstance(placement, ProgramMemoryConflict):
+                        if isinstance(measured, ProbeStacks):
+                            conflict = retained_probe_static_conflict(engines, measured)
+                            if conflict is None:
+                                raise original_probe_error
+                            raise ResourceOverflow(conflict, f"retained probe stack proves storage exceeds capacity: "
+                                                   f"{conflict.required} > {conflict.capacity} B")
                         if measured is None:
-                            raise ValueError("program storage proposal exceeds capacity", placement)
-                        kind = "core_data" if placement.memory is MemoryKind.CORE else "memory_tile_data"
-                        conflict = ResourceConflict(kind, placement.overflow.required_bytes, placement.overflow.capacity_bytes,
-                                                    {"measured_stack": measured.required_stack,
-                                                     "stack_budget": budget,
-                                                     "link_inputs_sha256": measured.link_inputs_sha256,
-                                                     "storage_lower_bound": asdict(placement.overflow)})
+                            for engine in engines:
+                                single = place_program((engine,), stack_bytes=budget)
+                                if isinstance(single, ProgramMemoryConflict):
+                                    raise ValueError(f"standalone engine {engine.name} storage exceeds capacity: "
+                                                     f"{single.overflow.required_bytes} > {single.overflow.capacity_bytes} B "
+                                                     f"({single.memory.value})")
+                            conflict = placement_conflict(placement,
+                                {"static_placement": proposal_identity, "stack_budget": budget})
+                            raise ResourceOverflow(conflict, f"combined program storage exceeds capacity: "
+                                                   f"{conflict.required} > {conflict.capacity} B")
+                        conflict = placement_conflict(placement,
+                            {"measured_stack": measured.required_stack, "stack_budget": budget,
+                             "link_inputs_sha256": measured.link_inputs_sha256})
                         raise ResourceOverflow(conflict, f"measured program storage exceeds capacity: {conflict.required} > {conflict.capacity} B")
                     work = job / f".{key}.stack{budget}.prj"
                     work.mkdir(exist_ok=True)
@@ -367,9 +568,20 @@ def _build_program(out, engines, stream, *, keep_prj=False, contract=None):
                         conflict = verified_link_data_overflow(work, error, measured, budget)
                         if conflict is not None:
                             raise ResourceOverflow(conflict, f"linked data needs at least {conflict.required} > {conflict.capacity} B") from error
-                        if not list(work.glob("main_core_*_*.elf")):
+                        if budget == 64 and measured is None:
+                            recovered = recover_probe_stacks(work, error, config.peano_install_dir())
+                            if recovered is not None:
+                                original_probe_error = error
+                                measured, budget = recovered, align_up(recovered.required_stack, 64)
+                                continue
+                        if not can_inspect_failed_build_code(work, error):
                             raise
-                    facts = collect_resource_facts(work, Path(config.peano_install_dir()) / "bin/llvm-readelf")
+                    try:
+                        facts = collect_resource_facts(work, Path(config.peano_install_dir()) / "bin/llvm-readelf")
+                    except Exception as proof_error:
+                        if compile_error is not None:
+                            raise compile_error from proof_error
+                        raise
                     code_overflow = max(c.code_end for c in facts.cores) > 16384
                     if compile_error is not None and not code_overflow:
                         raise compile_error
@@ -397,6 +609,10 @@ def _build_program(out, engines, stream, *, keep_prj=False, contract=None):
                 if isinstance(placement, ProgramPlacement):
                     conflict = replace(conflict, evidence={**conflict.evidence, "static_identity": placement.identity,
                                                           "stack_budget": budget})
+                if len(engines) == 1 and conflict.resource == 'code' and external_kernels:
+                    from kernel_declarations import code_size_evidence
+                    evidence = code_size_evidence(work, external_kernels, config.peano_install_dir())
+                    conflict = replace(conflict, evidence={**conflict.evidence, 'single_engine_code': evidence})
                 failure = {"schema": 1, "source_identity": source, "request": request, "proposal_identity": proposal_identity,
                            "stream_contract": contract,
                            "conflict": conflict.to_dict(), "message": str(error)}

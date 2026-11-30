@@ -31,6 +31,12 @@ class SharedProgramTest(unittest.TestCase):
         self.assertLessEqual(fitted.core.required_bytes, 65536)
         self.assertEqual(fitted.selector, 63)
 
+    def test_full_engine_rtp_prefix_does_not_include_selector(self):
+        proposal = place_program((engine("window", words=64), engine("other")))
+        self.assertEqual(proposal.selector, 64)
+        self.assertEqual(proposal.parameter_count, 65)
+        self.assertGreaterEqual(proposal.core.persistent_bytes, 32 + 4 * 65)
+
     def test_static_identity_changes_with_placement_variant_and_dispatch_order(self):
         a, b = engine("a"), engine("b")
         base = place_program((a, b))
@@ -44,7 +50,7 @@ class SharedProgramTest(unittest.TestCase):
         for engines in ((), (engine("a"), engine("a"))):
             with self.subTest(engines=engines), self.assertRaises(ValueError):
                 place_program(engines)
-        for options in ({"words": 64}, {"depth": 16}):
+        for options in ({"words": 65}, {"depth": 16}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 engine("a", **options)
 

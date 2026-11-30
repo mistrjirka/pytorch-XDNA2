@@ -39,11 +39,12 @@ From the repository root on an XDNA2 machine:
 PYTHONPATH=. python tests/quick_check.py
 ```
 
-This trains a small convolution network on CPU and XDNA from the same seed, checks
-loss agreement and actual NPU calls, then runs the standalone regression scripts.
-They cover views, tensor/storage semantics, matrix multiplication, deferred writes,
-weight-cache invalidation, recurrent-layer gradients, packing and runtime behavior.
-The suite requires IRON or the relevant cached convolution programs.
+This runs the existing CPU/NPU training oracle and three safety scripts, not the
+full regression. Use `--case SCRIPT.py` for the changed behavior and `--full` only
+for final acceptance. Focused runs have a five-minute total budget and retain logs.
+See [verification](verification.md) for build preparation, case arguments, evidence
+reuse and the final main-step-7 gate. Hardware checks require matching program
+caches. Do not add the smoke check after every focused case.
 
 Run NPU tests one at a time. Concurrent processes can exhaust hardware contexts.
 For a focused convolution check:
@@ -98,6 +99,72 @@ CPU fallback operations and mapped-CPU handlers.
 For backend changes, compare the affected workload and unrelated motifs. Check
 numerical agreement and dispatch counts as well as wall time. See
 [performance methodology](performance.md#reproducing-the-measurements).
+
+## Dense layers
+
+A bf16 `nn.Linear` on xdna runs as a 1x1 convolution of its input viewed as
+`[B, K, 1, 1]` (`xdna_train/dense_layers.py`, an `AutogradPrivateUse1`
+kernel for `aten::linear`). Autograd then records `convolution_backward`, so
+dX, dW and dB use the conv engine. Other dtypes keep the composite
+`addmm` / `matmul` decomposition. Elementwise ops of the `[*, N]` result
+(ReLU, dropout products, their backward) are recorded on the same 4-D views
+(`_native/dense_views.inc`), so the chain between two Linears joins the NPU
+submissions. Dropout's backward is recorded as `grad * mask` then `* scale`,
+the CPU kernel's arithmetic (`native_dropout_backward_xdna`).
+
+Spatial `mean.dim` over H and W reuses the DMA fold and a constant 1x1
+convolution, then exact division (`_native/pixel_views.inc`). Native mean
+autograd remains in charge. Its expanded-gradient division runs on the compact
+`[B, C, 1, 1]` gradient first, then a DMA broadcast writes the full grid.
+Both movers declare their kernel needs before source binding. Folded rows
+are pixel-major with adjacent channel blocks, not separate 128-channel planes.
+`xdna::_unfold_pixels` is their inverse layout, unlike the mean-gradient
+broadcast. Its explicit `pixel_stride` stream argument selects each pixel's
+channel group without changing the copy engine or the five-buffer ABI. Both
+functional movers have shape-only autograd rules (`pixel_layout.py`), using
+PyTorch2.14.1's `torch.library.register_autograd` contract. Inverse output tail
+channels are not claimed zero when the caller supplied arbitrary padded values.
+Matrix-gradient channel blocks first use a 1x1 fold to form one wide input row.
+TODO(B3): route that demanded format from the matrix producer and retire the
+extra DMA pass when its output-layout ownership can preserve all readers.
+This does not yet enable a channel-major flatten/Linear handoff.
+The activation is materialized on the NPU before DMA reads it. Standalone
+activation gradients retain their supported epilogue engine, with an identity
+prologue masking incoming padding instead of a host pack.
+
+A broadcast writes only valid pixels. Its allocation initializes the unwritten
+border, unused group tail and unused tail channels before dispatch (`_native/row_padding.h`), then
+flushes those ranges. It never clears or reads a valid tensor element. Rows can
+therefore declare zero padding and feed dW directly, even without an activation
+between the convolution and mean. `run_mean_dw_rows.py` checks that only the
+external image is packed, including a partial last channel block.
+
+The copy path leaves memory-tile lock10 counting two whole slots. dW restores
+that lock to its declared second-input depth times `INPUT_PARTS` before dispatch.
+Otherwise a following split dY transfer can wait forever for four row parts.
+This is a runtime entry contract, not a numerical-kernel change.
+
+This lowering needs whole contiguous BF16 images, height at most64,
+`H * W * ceil(C / 64) * 64 <= 4096`, and whole256-element DMA transfers
+for EACH physical block. Partial logical chunks fold explicit zero channels.
+The constant matrix excludes those channels, and backward broadcasts only the
+logical gradient. DMA requires declared zero channels before reading padding.
+Other dtypes, axes and shapes keep their existing fallback. Frozen 1x1 weight
+objects use a bounded, weak-storage cache with full content/view tags. They
+repack after writes, not every step. Tests `run_pixel_fold_hw.py` and
+`run_spatial_mean_hw.py` cover exact DMA payloads, forward tolerance, exact
+gradient values, cache reuse and explicit weight mutation.
+
+Stage handoffs carry up to `kMaxStageChannels` (4096) channels. Open:
+- flatten of a feature map into a Linear: torch's order is channel-major
+  (`c * H * W + p`), the DMA fold moves pixel-major; the consumer's weight
+  needs permuted columns (and dW the inverse), so that handoff is a host pass;
+- spatial means outside the constraints above, direct `mean.out`, and adaptive
+  average pools with output larger than 1x1;
+- inputs wider than 4096 (VGG's 25088-wide classifier input).
+
+`tests/run_dense_head_hw.py` checks placement and gradients for ResNet-style,
+3-D and flatten heads, and dropout against the CPU kernels.
 
 ## Compiler source dependencies
 
@@ -345,18 +412,36 @@ Parameters without a packed 3x3 layout (biases, norms, other kernel shapes) step
 in one flat arena per optimizer call: an Adam stream with `--cin 0 --cout 0`
 (key `n<chunks>_i0_o0_f0_d0`) runs only the Adam stage. Each parameter owns whole
 1024-value chunks in torch order, so one dispatch covers every small parameter.
-F and D are placeholders (`FLAT_PLACEHOLDER` bytes). The host packs G each step
-and repacks P, M and V only when the tensors changed on the host
-(`adam_layout::flat_layout`, the `adam_engine` flat arena in
-`torch_xdna_device.cpp`). One stream runs at most 255 rounds (the state rings'
-BD repeat count), so a larger arena runs as several streams over windows of one
-S buffer (`adam_layout::flat_windows`, `kFlatMaxChunks` = 8160 chunks). The
-step schedule declares one Adam kernel for the arena, after the packed
-parameters' kernels, and every window runs on that chosen program. TODO: a flat parameter whose gradient is a deferred dW
-of the same submission stays on host Adam; revisit when a network has one.
-The eager path applies the same rule at run time (`gradient_in_flight`): the
-submission may claim that dW job, so the arena could not read its gradient
-before the run.
+The arena's F/D arguments remain small placeholders for the Adam stream.
+A declared `parameter_pack` stage can separately read updated P and write real
+consumer objects for partial3x3 and1x1 weights. Direct native3x3,
+stride-two3x3, center1x1, ordinary/transposed4x4, column and stem dWs supply
+original-weight FP32 G by a producer tee or an explicit immutable-raw mover.
+Other G inputs still use the host boundary. P, M and V repack only when their
+tensors changed on the host (`adam_layout::flat_layout`, the `adam_engine` flat
+arena in `torch_xdna_device.cpp`). One stream runs at most255 rounds (the state
+rings' BD repeat count), so a larger arena runs as several streams over windows
+of one S buffer (`adam_layout::flat_windows`, `kFlatMaxChunks` =8160 chunks).
+The step schedule declares one Adam kernel for the arena after the packed
+parameters' kernels. Every window runs on that chosen program.
+
+Only the actual reader-owned typed result and projection can bypass host G.
+Shared job prerequisites are not unchanged-value proof. Pending targets bind
+before any read can launch their batch, without precreating moment state.
+Immutable raw C serves saved reads, ready producers and multiple consumers.
+The flat packing stage follows Adam in the same whole-step schedule and owns
+its selected image. The existing integer quantizer is unchanged. Aligned P
+envelopes avoid odd-BF16 DMA offsets, and the core selects original values.
+The window's actual channel padding controls object slots, including129->256.
+Readiness requires the exact parameter shape, allocation generation and epoch,
+and publishes only after the joined submission succeeds. Host P/M/V read
+callbacks retain only their state slice, not packing buffers.
+
+TODO(B3/B4/D3): finish4x4/stem/composite coefficient gathers, bounded large
+parameter views, saved device versions and opaque dependencies before main
+step7 completion. Different consumer exponent groups require requantization,
+not a permutation of existing packed records. See `gradient_layouts.md` for
+contracts, focused proof and the temporary extra NPU layout passes.
 
 The window port is tested separately before the production switch.
 `conv3x3w.stream_schedule()` records runtime-parameter writes and shim transfers
@@ -403,7 +488,11 @@ The known unsupported wide three-source U-Net stream still falls back on both
 paths. This is port verification, not full NPU coverage or a speed result.
 
 Copy and object broadcasts share memory-tile input 5 but count its locks
-differently, so each drained dispatch restores that path's free count. Queue a
+differently, so each drained dispatch restores that path's free count. The same
+applies to the memory-tile output free locks 2/4/6/8: parameter packing and the
+optimizer leave them at depth 2, and a depth-1 window stream that kept that count
+let a fast core overwrite a slot before the shim read it. The symptom was
+intermittent wrong rows in a combine stream after field-gradient packing. Queue a
 whole task group's demand at once: separate starts for a narrow iteration's two
 B fills can exhaust four queue slots at an odd geometry-object boundary.
 Use `--joined` on the runner with identical core images to check changed modes

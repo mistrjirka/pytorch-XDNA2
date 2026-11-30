@@ -185,27 +185,7 @@ RTP_LEN = 64
 # Tap classes: every input chunk of class c is read with TAPS[c] taps (their
 # row offsets in the RTP).  Class 0 is the dense 3x3; classes 1-4 are the four
 # input phases of a stride-2 conv run on the half grid (1, 2, 2, 4 taps).
-TAPS = (9, 1, 2, 2, 4)
-# --kernel 4: a 4x4 stride-2 pad-1 conv on the half grid.  Phase (a, b)
-# (class 1 + 2a + b) meets half-grid tap rows R4[a] (kernel row
-# ky = 2 ty - 1 + a, as the 3x3 classes) and columns R4[b]; class 0 is the
-# centre tap alone (a bias chunk reading ones).  17 offsets in the 18 slots.
-R4 = ((1, 2), (0, 1))
-TAPS4 = (1, 4, 4, 4, 4)
-
-
-def tap_table(kernel):
-    """(taps per class, RTP index of each class's first offset, the classes'
-    half / padded-grid taps (ty, tx)) of a stream's kernel."""
-    half = [(1, 1)], [(1, 0), (1, 1)], [(0, 1), (1, 1)], [(0, 0), (0, 1), (1, 0), (1, 1)]
-    if kernel == 4:
-        lists = [[(1, 1)]] + [[(ty, tx) for ty in R4[a] for tx in R4[b]] for a in range(2) for b in range(2)]
-    elif kernel == 2:  # a 2x2 stride-2 window: one tap per phase, none shifted
-        lists = [[(1, 1)]] * 5
-    else:
-        lists = [[(dy, dx) for dy in range(3) for dx in range(3)]] + list(half)
-    n = tuple(len(tl) for tl in lists)
-    return n, [6 + sum(n[:c]) for c in range(len(n))], lists
+from window_taps import TAPS, TAPS4, R4, tap_table
 RTP_COUNTS = 1                      # rtp[1 + c]: chunks of class c
 RTP_OFFS = [6 + sum(TAPS[:c]) for c in range(len(TAPS))]  # rtp[RTP_OFFS[c] + t]
 RTP_PRO = RTP_OFFS[-1] + TAPS[-1]   # 1: a prologue object precedes each dense chunk's taps in B
@@ -257,7 +237,10 @@ RTP_SEG = RTP_PWIN + 1
 # Pool mode (see conv3x3w(), --pool): 1 = on; it runs the phase mode's loop
 # (RTP_PCH chunks, RTP_PIT units, RTP_PNW windows).
 RTP_QCH = RTP_SEG + 1
-assert RTP_QCH < RTP_LEN and RTP_MATR < RTP_LEN
+# Replay: positive tap iterations per block, negative transform/coef block
+# count, zero for one unreplayed worker invocation. rtp[0] counts only taps.
+RTP_BLOCK_GROUPS = RTP_QCH + 1
+assert RTP_BLOCK_GROUPS < RTP_LEN and RTP_MATR < RTP_LEN
 # Combine engine (--combine, see conv3x3w()): per-source operations, byte j for
 # source j (combine_half in the kernel). The block's 63 words are taken, and a
 # window transform runs no taps (rtp[0] = 0), so it reuses class 0's first tap
@@ -274,20 +257,24 @@ def stream_key(groups, wp, chunks, in_cin=0, classes="", prologue=0, narrow=0, e
                mat=0, srcs="", out_rs=0, add=0, stats=0, coef=0, coef_bwd=0, coef_slot=10, epi_dot=0, phase=0,
                merge=0, pool=0, split=0, kernel=0, maxp=0, fold=0, unfold=0, exports=0, tanh=0, sigmoid=0,
                clamp=0, tanh_backward=0, sigmoid_backward=0, clamp_backward=0, saved=0, combine=0, abs=0, sgn=0,
-               divide=0, channel_sum=0, log_sigmoid=0, channel_layout=0):
+               divide=0, channel_sum=0, log_sigmoid=0, channel_layout=0, pixel_stride=0,
+               log_sigmoid_backward=0, saved_buffer=0, pool_compact=0, epi_phases=0, block_replay=0, bn_dx=0):
     return (f"g{groups}_w{wp}_c{chunks}" + (f"_i{in_cin}" if in_cin else "")
             + ("_s" + srcs.replace(":", "x").replace(",", "-") if srcs else "")
             + (f"_t{classes.replace(',', '-')}" if classes else "") + ("_p" if prologue == 1 else f"_p{prologue}" if prologue else "")
             + ("_n" if narrow else "") + (f"_e{epilogue}" if epilogue else "") + ("_m" if mat else "")
-            + (f"_o{out_rs}" if out_rs else "") + (f"_a{add}" if add else "") + ("_b" if stats else "") + (f"_k{'b' if coef_bwd else ''}{coef}" if coef else "") + (f"s{coef_slot}" if coef and coef_slot != 10 else "")
+            + (f"_o{out_rs}" if out_rs else "") + (f"_a{add}" if add else "") + ("_b" if stats else "") + (f"_k{'v' if coef_bwd == 2 else 'b' if coef_bwd else ''}{coef}" if coef else "") + (f"s{coef_slot}" if coef and coef_slot != 10 else "")
             + (f"_d{epi_dot}" if epi_dot else "") + (f"_x{phase}" if phase else "") + (f"_y{merge}" if merge else "") + (f"_v{pool}" if pool else "")
+            + (f"_V{pool_compact}" if pool_compact else "") + ("_E" if epi_phases else "")
             + (f"_u{split}" if split else "") + (f"_f{kernel}" if kernel else "") + ("_r" if maxp else "")
-            + (f"_h{fold}" if fold else "") + (f"_j{unfold}" if unfold else "")
+            + (f"_h{fold}" if fold else "") + (f"_j{unfold}" if unfold else "") + (f"_J{pixel_stride}" if pixel_stride else "")
             + (f"_z{exports}" + "t" * bool(tanh) + "s" * bool(sigmoid) + "c" * bool(clamp) + "T" * bool(tanh_backward)
                + "S" * bool(sigmoid_backward) + "C" * bool(clamp_backward) + "a" * bool(abs) + "g" * bool(sgn) + "R" * bool(channel_sum)
-               + "L" * bool(log_sigmoid) + "P" * bool(channel_layout)
+               + "L" * bool(log_sigmoid) + "P" * bool(channel_layout) + "G" * bool(log_sigmoid_backward)
                if exports else "")
-            + (f"_q{saved}" if saved else "") + (f"_l{combine}" if combine else "") + ("_D" if divide else ""))
+            + (f"_q{saved}" if saved else "") + (f"_Q{saved_buffer}" if saved_buffer else "")
+            + (f"_l{combine}" if combine else "") + ("_D" if divide else "") + ("_bn_dx" if bn_dx else "")
+            + (f"_R{block_replay}" if block_replay else ""))
 
 
 def phase_plan(batch, height, wp):
@@ -385,6 +372,12 @@ class StreamSchedule:
     params: list
     # ScheduleOp in call order.
     ops: list
+    interleave_c: bool = False
+    sum_second_ingress: bool = False
+    epi_resident_objects: int = 0
+    pool_raster: object = None
+    pool_slabs: dict = None
+    wide_pair: bool = False
 
 
 @dataclass
@@ -499,6 +492,7 @@ def stream_schedule(*,
     maxp: int = 0,
     fold: int = 0,
     unfold: int = 0,
+    pixel_stride: int = 0,
     engines: str = "",
     srcs: str = "",
     out_rs: int = 0,
@@ -516,7 +510,15 @@ def stream_schedule(*,
     channel_sum: int = 0,
     log_sigmoid: int = 0,
     channel_layout: int = 0,
+    log_sigmoid_backward: int = 0,
+    saved_buffer: int = 0,
     divide: int = 0,
+    shared_transport: int = 0,
+    pool_compact: int = 0,
+    epi_phases: int = 0,
+    block_replay: int = 0,
+    bn_dx: int = 0,
+    epi_carry: int = 0,  # internal phase: bit 0 restores, bit 1 saves raw C
 ):
     """The stream's stage parameters and shim transfers, without IRON objects.
 
@@ -532,11 +534,13 @@ def stream_schedule(*,
     ntaps, tbase, tap_lists = tap_table(kernel)
     assert sum(ntaps) <= RTP_PRO - RTP_OFFS[0]
     assert 3 <= wp and groups >= 1 and chunks >= 1
-    # Wide grid (wp > 66): every window as 3 segments (see SEG_ROWS), so one
-    # shim BD per core and chunk (4 per chunk).  A sum (add) or a merge reads
-    # rows without taps (one window, or none); phase / materialize: TODO
-    # (revisit with a wide stride-2 network).
-    wide = wp > MAX_WIDTH + 2 and not add and not merge and not pool and not split and not fold and not unfold
+    # Wide tap windows use 3 segments, one shim BD per core and chunk.
+    # A detached, direct-input export has no taps or prologue. Read one
+    # contiguous window from its first output pixel; C and the export mask
+    # keep their own existing padded-grid origins.
+    wide_mat = wp > MAX_WIDTH + 2 and mat and not add and in_cin and exports and not prologue and not phase
+    mat_shift = wp + 1 if wide_mat else 0
+    wide = wp > MAX_WIDTH + 2 and not (wide_mat or add or merge or pool or split or fold or unfold)
     assert not wide or ((in_cin or srcs) and not (phase or mat)), "wide grid: direct-input convs only"
     # A sum reads 128 rows of each window from the core's first output pixel,
     # window row wp + 1: past the 198 rows when wide, so its windows start at
@@ -579,12 +583,19 @@ def stream_schedule(*,
     # iteration of 32 units), but a unit is 64 positions of both row phases,
     # read as `q_nwin` windows (pool_plan), and drains as rows of 2 cin
     # channels (max, then index).
+    raster = None
     if pool:
         assert pool % 2 == 0 and wp % 2 == 0 and in_cin and in_cin % k == 0 and chunks * k <= in_cin
         assert not (stats or coef or epilogue or mat or add or narrow or classes or srcs or prologue or phase)
-        q_units, q_starts, q_nwin = pool_plan(groups, pool, wp)
+        if pool_compact:
+            from window_pool_raster import PoolRaster
+            raster = PoolRaster(groups, pool, wp, WIN_ROWS, in_cin)
+            if not shared_transport or chunks not in (1, 2) or in_cin != k*chunks or not raster.admits():
+                raise ValueError('compact pool requires one direct K64/K128 block and legal slab/BD limits')
+        else:
+            q_units, q_starts, q_nwin = pool_plan(groups, pool, wp)
         # A window per task on each column's A channel, one iteration in flight.
-        assert q_nwin <= 4, "pool: more windows per unit than a shim queue holds"
+        assert raster or q_nwin <= 4, "pool: more windows per unit than a shim queue holds"
     if merge:
         assert merge % 2 == 0 and wp % 2 == 0 and chunks
         assert not (stats or coef or epilogue or mat or add or narrow or classes or srcs or prologue or phase or pool)
@@ -600,6 +611,7 @@ def stream_schedule(*,
         u_wph, u_ip = u_wh + 2, (split + 2) * wp
         u_per = (u_hh + 2) * u_wph
         assert groups * u_hh * u_wh * u_c % MERGE_OBJ == 0, "split: phase size not a multiple of MERGE_OBJ"
+    assert pixel_stride >= 0 and (not pixel_stride or unfold), "inverse pixel fold requires an unfold stage"
     fu = fold or unfold
     if fu:
         assert not (fold and unfold) and wp >= 3 and chunks and in_cin >= chunks * k and out_rs >= chunks * k
@@ -610,6 +622,8 @@ def stream_schedule(*,
         assert f_h <= 64, "fold: H is the outer (iteration) dimension"
         assert groups * f_c % MERGE_OBJ == 0, "fold: a pixel's transfer not a multiple of MERGE_OBJ"
         assert not fold or (out_rs % (f_h * f_w) == 0 and out_rs // (f_h * f_w) >= f_c)
+        assert not pixel_stride or (pixel_stride % k == 0 and pixel_stride >= f_c
+                                    and in_cin >= f_h * f_w * pixel_stride), "inverse pixel fold has inconsistent pixel groups"
     # A plain copy is a DMA-only stage. Materialize without a prologue is the
     # producer of a standalone unary export (rows -> tanh/sigmoid/clamp -> rows).
     assert not mat or ((prologue or add or exports) and chunks <= 2 and not classes and not narrow and not epilogue)
@@ -642,7 +656,7 @@ def stream_schedule(*,
     # pixels.  At the end each core emits its sums as one more C object,
     # drained into S.  x cannot have its own input: a core has two input
     # DMA channels (A and B).
-    n_ep = 1 if epilogue else 0
+    n_ep = int(bool(epilogue) and not (epi_carry & 2))
     # Tagged exports: per producer tile one more B object (the tag-7 packet,
     # unary_export_packet.h) follows the tile's other objects, and the tile
     # leaves as `exports` projected tiles, export j into C region j. The raw
@@ -653,12 +667,16 @@ def stream_schedule(*,
     # more A window per iteration beside the tile like the epilogue's x (e_tap),
     # which the controller acquires after the packet.
     n_ex = 1 if exports else 0
-    backward = tanh_backward or sigmoid_backward or clamp_backward
-    assert 0 <= exports <= 4 and all(v in (0, 1) for v in (tanh, sigmoid, clamp, abs, sgn, channel_sum, log_sigmoid, channel_layout, *(
+    backward = tanh_backward or sigmoid_backward or clamp_backward or log_sigmoid_backward
+    assert 0 <= exports <= 4 and all(v in (0, 1) for v in (tanh, sigmoid, clamp, abs, sgn, channel_sum, log_sigmoid, channel_layout, log_sigmoid_backward, *(
         tanh_backward, sigmoid_backward, clamp_backward))) and \
         bool(exports) == bool(tanh or sigmoid or clamp or abs or sgn or channel_sum or log_sigmoid or channel_layout or backward), "exports name at least one unary operation"
-    assert saved >= 0 and bool(saved) == bool(backward), "a saved window exactly for backward exports"
+    assert (not backward or saved) and (not saved or backward or channel_layout) and saved >= 0, \
+        "a saved window requires backward exports or a channel-layout source"
     assert not saved or saved % 8 == 0, "saved rows hold whole 8-channel blocks"
+    assert saved_buffer >= 0 and bool(saved_buffer) == bool(log_sigmoid_backward), "log-sigmoid backward needs its actual saved buffer"
+    assert not saved_buffer or saved_buffer % 8 == 0, "saved buffer rows hold whole 8-channel blocks"
+    assert not log_sigmoid_backward or not (tanh_backward or sigmoid_backward or clamp_backward), "incompatible saved-window roles"
     assert not exports or not (stats or coef or epilogue or phase or pool or merge or split or fold or unfold
                                or maxp), "exports attach to plain conv, materialize or sum"
     # epi_dot (row stride of x2's direct rows): per group one more A window,
@@ -677,6 +695,7 @@ def stream_schedule(*,
     assert not combine >> 8 * min(add, 4), "combine names only the stream's sources"
     # divide: the stream's prologue objects may request the exact x / c mode
     # (header flag; the image compiles it). No transfer changes.
+    assert bn_dx in (0, 1) and not (bn_dx and (add != 2 or prologue != 1 or combine or exports or divide))
     assert divide in (0, 1) and not (divide and not (prologue and (add or mat))), \
         "divide is a sum or materialization prologue mode"
     kept = program_keeps(program) if selection is None else selection.bodies
@@ -685,11 +704,12 @@ def stream_schedule(*,
             "merge": merge, "split": split, "fold": fold, "unfold": unfold, "coef": coef, "phase": phase,
             # A sum's statistics are the reduce fragment.
             "pool": pool, "add": add, "mat": mat, "maxp": maxp, "prologue": prologue, "stats": stats and not add,
-            "reduce": stats if add else 0,
+            "reduce": stats if add and not bn_dx else 0, "bn_bias": stats if bn_dx else 0,
             "combine": combine, "epilogue": epilogue, "tanh": tanh, "sigmoid": sigmoid, "clamp": clamp,
             "tanh_backward": tanh_backward, "sigmoid_backward": sigmoid_backward, "clamp_backward": clamp_backward,
-            "abs": abs, "sgn": sgn, "divide": divide, "channel_sum": channel_sum, "log_sigmoid": log_sigmoid,
-            "channel_layout": channel_layout})
+            "abs": abs, "sgn": sgn, "divide": divide, "bn_dx": bn_dx, "channel_sum": channel_sum, "log_sigmoid": log_sigmoid,
+            "channel_layout": channel_layout, "log_sigmoid_backward": log_sigmoid_backward,
+            "dense": 0, "sample_stream": 0, "fold_worker": 0})
         selection.require(stage_engine, attachments)
     drops = tuple(f for f in FRAGMENTS if f not in kept)
     assert not (phase and "phase" in drops), f"program {program} leaves out the phase fragment"
@@ -708,10 +728,11 @@ def stream_schedule(*,
     # TODO: the epilogue/stats combination; revisit when a dX chain needs stats.
     assert not stats or not (epilogue or (mat and not add))  # a sum sets mat: its tiles are sums
     # Statistics of a sum (a loss reduction): one or two 64-channel planes
-    # (sums into channels 64 * plane) through their prologues (the kernel's
-    # tile origins are the prologue's), not wide.
-    assert not (stats and add) or (prologue and chunks <= 2 and wp <= MAX_WIDTH + 2 and selection is not None), \
-        "sum statistics need at most two prologue planes of a narrow grid and a selected program (reduce)"
+    # (sums into channels 64 * plane) through their prologues. Wide sums
+    # use the shifted direct source geometry; admit one plane there.
+    sum_stats_grid = wp <= MAX_WIDTH + 2 or (srcs and chunks == 1)
+    assert not (stats and add) or (prologue and chunks <= 2 and sum_stats_grid and selection is not None), \
+        "sum statistics need a selected reduce program with at most two narrow or one direct wide prologue planes"
     # Coefficient mode (coef = n chunks, 1 or 2: one 128-channel stats block;
     # BatchNorm between a --stats producer and a --prologue consumer, all on
     # the NPU).  X = the producer's S (+ one core region of slack), B = one
@@ -734,7 +755,7 @@ def stream_schedule(*,
     # param object, [0, 2048) and [2048, 4352) (with dgamma, dbeta at byte
     # 4096) -> the sum stream's B slots 2c and 2c + 1.  The rest -> scratch.
     # Column 0 holds 4 drain BDs per real core + 4 fill + 1 B of its 16.
-    assert not coef_bwd or coef
+    assert coef_bwd in (0, 1, 2) and (not coef_bwd or coef)
     # Narrow epilogue: x is 64 channels wide, half h = group 2it + h (its own
     # valid pixels), both halves use the parameters at 0 and sum into
     # channels 0-63; the iteration's x window (and the B object) follow its
@@ -770,7 +791,7 @@ def stream_schedule(*,
     if phase:
         x_elems = (max(p_bases.values()) + p_nwin * WIN_ROWS) * in_cin
     if pool:
-        x_elems = (max(q_starts.values()) + WIN_ROWS) * in_cin
+        x_elems = (raster.batch*raster.input_sample if raster else max(q_starts.values()) + WIN_ROWS) * in_cin
     if merge:
         x_elems = 4 * SRC_REGION
     if split:
@@ -782,19 +803,22 @@ def stream_schedule(*,
     X_ty = np.ndarray[(x_elems,), np.dtype[bfloat16]]
     xe_elems = (groups * GROUP_OUT_ROWS + win_span) * max(epilogue, saved, 1)
     XE_REGION = 1 << 27  # epi_dot: x2's patches (region 1) go to its own buffer (host)
-    if epi_dot:
+    if epi_dot or saved_buffer:
+        if saved_buffer:
+            source_rows=(groups * (2 if add else 1) * GROUP_OUT_ROWS + win_span)
+            assert source_rows * max(saved, saved_buffer) <= XE_REGION, "saved input views need bounded region bindings"
         xe_elems = 2 * XE_REGION
     Xe_ty = np.ndarray[(xe_elems,), np.dtype[bfloat16]]
     s_elems = GROUP_OUT_ROWS * N  # one output object per core
     S_ty = np.ndarray[(s_elems,), np.dtype[bfloat16]]
-    b_elems = (max(n_b, k) + (k if stats else 0)) * N // 8   # + the stats geometry object
+    b_elems = (max(n_b, k) + (k if stats and not bn_dx else 0)) * N // 8   # + the stats geometry object
     if phase or pool:  # chunk c's prologue object at c objects
         b_elems = chunks * k * N // 8
     if add and prologue:  # plane c's objects (one per source) at c * add objects, then the geometry object
-        b_elems = (chunks * n_b + (k if stats else 0)) * N // 8
+        b_elems = (chunks * n_b + (k if stats and not bn_dx else 0)) * N // 8
     B_ty = np.ndarray[(b_elems,), np.dtype[v8bfp16ebs8]]
     B_stat_tap = TensorAccessPattern((b_elems,), (chunks * n_b if add and prologue else max(n_b, k)) * N // 8,
-                                     [1, 1, 1, k * N // 8], [0, 0, 0, 1]) if stats else None
+                                     [1, 1, 1, k * N // 8], [0, 0, 0, 1]) if stats and not bn_dx else None
     c_rs = out_rs or N
     c_elems = groups * GROUP_OUT_ROWS * (out_rs or out_w)
     if add:  # rows of the sources' width, 4096 per group
@@ -807,7 +831,7 @@ def stream_schedule(*,
     OBJ = k * N // 8 * 9 // 2               # one B object in bf16 elements (9216 B)
     C_REGION = 1 << 27   # forward coef / exports: C region j's patches go to its own buffer (host)
     if coef:
-        c_elems = coef * 2 * OBJ if coef_bwd else 2 * C_REGION
+        c_elems = coef * 64 if coef_bwd == 2 else coef * 2 * OBJ if coef_bwd else 2 * C_REGION
         xe_elems = max(xe_elems, ROWS * M_CORE * N)
         Xe_ty = np.ndarray[(xe_elems,), np.dtype[bfloat16]]
     p_rs = out_rs or 4 * chunks * k  # phase: output row stride
@@ -815,7 +839,7 @@ def stream_schedule(*,
         c_elems = p_units * M_CORE * p_rs
     q_rs = 2 * chunks * k  # pool: output row stride (max, index)
     if pool:
-        c_elems = q_units * M_CORE * q_rs
+        c_elems = (raster.batch*raster.output_sample + pool_compact*GROUP_OUT_ROWS if raster else q_units*M_CORE) * q_rs
     if merge:
         c_elems = groups * m_ip * m_c
     if split:  # rows of p_rs (4 channels) channels
@@ -829,6 +853,44 @@ def stream_schedule(*,
         c_elems = exports * C_REGION
     C_ty = np.ndarray[(c_elems,), np.dtype[bfloat16]]
     B_tap = TensorTiler2D.group_tiler((1, max(n_b, k) * N // 8), (1, max(n_b, k) * N // 8), (1, 1))[0]
+
+    # Two independent affine shim sources. Memtile egress re-interleaves
+    # them before the core, keeping the exact original operand order.
+    sum_wave = (shared_transport and selection is not None and not selection.output_mask and
+                "sum" in selection.engines and "combine" not in selection.engines and
+                add == 2 and chunks == 1 and not
+                (prologue or exports or stats or combine) and
+                max(c_rs, *(rs for _, rs in src_list)) * (2 * GROUP_OUT_ROWS) // 2 < 1 << 20)
+
+    # With one input chunk the empty A iteration dimension can walk groups.
+    # Interleave the output halves during memory-tile egress, so C likewise
+    # has a free outer dimension and a row-major destination.
+    conv_wave = (shared_transport and selection is not None and chunks == 1 and in_cin and
+                 not (wide or mat or add or srcs or maxp or narrow or epilogue or
+                      coef or phase or merge or pool or split or fu or
+                      exports or saved or saved_buffer or epi_dot) and c_rs >= N and
+                 GROUP_OUT_ROWS * max(in_cin, c_rs) // 2 < 1 << 20)
+    # The epilogue wave packs one block's transfers, including one BPRE
+    # preload of that block's prologue objects. A replayed stream keeps the
+    # epilogue wave: every block replays the same template with patched
+    # addresses, so the BPRE preload is banked per block through the usual
+    # replay remap and each byte is read once (plain waves re-read X/B).
+    epi_wave = (shared_transport and selection is not None and "epilogue" in selection.fragments and
+                epilogue and (epi_carry and 1 <= chunks <= 2 and in_cin >= chunks*k and not narrow or
+                              chunks == 1 and in_cin and not narrow and c_rs >= N or
+                              chunks in (2, 3) and in_cin == chunks*k and not narrow and c_rs >= N and n_b//k <= (28 if chunks == 3 else 21) or
+                              narrow and chunks == 1 and in_cin == epilogue == k) and
+                not (wide or srcs or maxp or mat or add or stats or coef or phase or pool or
+                     merge or split or fu or exports or saved or saved_buffer or epi_dot) and
+                GROUP_OUT_ROWS * (2 if narrow else 1) * max(in_cin, c_rs if not narrow else k, epilogue) // 2 < 1 << 20)
+    slab_rows = (ROWS-1)*M_CORE + 2*wp + SEG_ROWS
+    wide_pair = bool(shared_transport and wide and narrow and src_list == [(1,k),(1,k)]
+                     and n_b and not (stats or epilogue or exports or saved or saved_buffer or maxp)
+                     and slab_rows <= ROWS*WIN_ROWS and GROUP_OUT_ROWS*k//2 < 1 << 20)
+    epi_pair = bool(epi_wave and narrow)
+    epi_wide_k = bool(epi_wave and (chunks > 1 or epi_carry))
+    if epi_carry and not epi_wave:
+        raise ValueError('unsupported phase-carry epilogue geometry')
 
     def c_tap(it, col, region=0):
         # The column's object of iteration it, streamed as (core, half) slabs
@@ -850,7 +912,7 @@ def stream_schedule(*,
         return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
                                    [M_CORE * c_rs, c_rs // 2 if maxp and out_rs else NH, c_rs, 1])
 
-    def a_taps(grp, col):
+    def a_taps(grp, col, wave=1):
         # One BD per input chunk, chained in one task (ChainFill).  A BD
         # per source with its 4th dimension over the chunks hangs.
         if in_cin:  # wide, one source in chunk parts: a BD per chunk and core
@@ -869,7 +931,8 @@ def stream_schedule(*,
             g, c = divmod(grp, chunks)
             return [TensorAccessPattern((x_elems,), SRC_REGION * j + (g * 2 * GROUP_OUT_ROWS + col * ROWS * 2 * M_CORE
                                                                       + add_shift) * rs
-                                        + c * k, [1, ROWS, WIN_ROWS, k], [0, 2 * M_CORE * rs, rs, 1])
+                                        + c * k, [wave, ROWS, WIN_ROWS, k],
+                                        [2 * GROUP_OUT_ROWS * rs, 2 * M_CORE * rs, rs, 1])
                     for j, (_, rs) in enumerate(src_list)]
         if wide:
             return [t for j, (n, _) in enumerate(src_list) for c in range(n) for t in segs(j, c)]
@@ -887,7 +950,7 @@ def stream_schedule(*,
                                         [M_CORE * in_cin, wp * in_cin, in_cin, 1]) for c in range(chunks)]
         if in_cin:
             base = (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE) * in_cin
-            return TensorAccessPattern((x_elems,), base, [chunks, ROWS, WIN_ROWS, k],
+            return TensorAccessPattern((x_elems,), base + mat_shift * in_cin, [chunks, ROWS, WIN_ROWS, k],
                                        [k, M_CORE * in_cin, in_cin, 1])
         base = grp * chunks * GROUP_ROWS * k + col * ROWS * M_CORE * k
         return TensorAccessPattern((x_elems,), base, [chunks, ROWS, WIN_ROWS, k],
@@ -903,6 +966,11 @@ def stream_schedule(*,
         # grid row).  Per core: half 0's rows, then half 1's (wide: channels
         # 64.. of the same rows; narrow: grp is the iteration's first group,
         # half 1 the next group's rows).
+        if add:
+            group,plane=divmod(grp,chunks)
+            base=region+(group*2*GROUP_OUT_ROWS+col*ROWS*2*M_CORE+wp+1)*rs+plane*k
+            return TensorAccessPattern((xe_elems,),base,[ROWS,2,WIN_ROWS//2,k],
+                                       [2*M_CORE*rs,M_CORE*rs,rs,1])
         base = region + (grp * GROUP_OUT_ROWS + col * ROWS * M_CORE + wp + 1) * rs
         return TensorAccessPattern((xe_elems,), base, [ROWS, 2, WIN_ROWS // 2, k],
                                    [M_CORE * rs, GROUP_OUT_ROWS * rs if narrow else k, rs, 1])
@@ -911,6 +979,11 @@ def stream_schedule(*,
         return e_tap(grp, col, XE_REGION, epi_dot)
 
     def s_tap(col):
+        if epi_pair:
+            return TensorAccessPattern((s_elems,), col*ROWS*M_CORE*N, [1, 2, ROWS*M_CORE, NH], [0, NH, N, 1])
+        if conv_wave or epi_wave:
+            return TensorAccessPattern((s_elems,), col * ROWS * M_CORE * N,
+                                       [1, 1, ROWS * M_CORE, N], [0, 0, N, 1])
         return TensorAccessPattern((s_elems,), col * ROWS * M_CORE * N, [ROWS, 2, M_CORE, NH],
                                    [M_CORE * N, NH, N, 1])
 
@@ -937,10 +1010,11 @@ def stream_schedule(*,
             buf[RTP_MSRC] = add or 1
             buf[RTP_PSTEP] = GROUP_OUT_ROWS
             buf[RTP_EPID] = 1 if epi_dot else 0
-            buf[RTP_BDROP] = 0 if n_b else 1
-            buf[RTP_MATR] = wp + 1 - add_shift
-            if combine:
-                buf[RTP_COMB] = combine
+            buf[RTP_BDROP] = 0 if n_b or sum_wave else 1
+            buf[RTP_MATR] = wp + 1 - add_shift - mat_shift
+            if combine or bn_dx or coef_bwd == 2:
+                # Above the two bytes of ordinary combine operators.
+                buf[RTP_COMB] = (2 << 16) if coef_bwd == 2 else (1 << 16) if bn_dx else combine
             for c in range(len(TAPS)):
                 buf[RTP_NTAPS + c] = ntaps[c]
                 buf[RTP_NPRO + c] = prologue >> c & 1
@@ -948,22 +1022,26 @@ def stream_schedule(*,
             buf[RTP_NPASS] = 2 if narrow else 1
             buf[RTP_PWIN] = p_win
             buf[RTP_SEG] = wp if wide else 0
+            buf[RTP_BLOCK_GROUPS] = 0
             if merge or split or fu:
                 buf[0] = 0
                 buf[RTP_BDROP] = 0
             buf[RTP_PCH] = chunks if phase else 0
+            if selection is not None and 'epilogue' in selection.fragments:
+                buf[RTP_PU] = epi_carry & 1
+
             if phase:
                 buf[0] = 0
                 buf[RTP_PIT] = 2 * p_units // 32
                 buf[RTP_PNW] = p_nwin
                 buf[RTP_PU] = p_units
                 buf[RTP_BDROP] = 0
-            buf[RTP_QCH] = 1 if pool else 0
+            buf[RTP_QCH] = -raster.batch if raster else int(bool(pool))
             if pool:
                 buf[0] = 0
                 buf[RTP_PCH] = chunks
-                buf[RTP_PIT] = q_units // 32
-                buf[RTP_PNW] = q_nwin
+                buf[RTP_PIT] = raster.batch*raster.bands + pool_compact if raster else q_units // 32
+                buf[RTP_PNW] = 1 if raster else q_nwin
                 buf[RTP_BDROP] = 0
             if add and prologue:
                 # The prologue finds a window's padding rows from row0 +
@@ -974,6 +1052,17 @@ def stream_schedule(*,
                 buf[RTP_CORE] = (n % COLS) * ROWS * 2 * M_CORE + (n // COLS) * 2 * M_CORE + add_shift
                 buf[RTP_PWIN] = chunks * add
                 buf[RTP_PSTEP] = 2 * GROUP_OUT_ROWS
+            if block_replay:
+                if add or mat or coef:
+                    buf[RTP_BLOCK_GROUPS] = -block_replay
+                elif not (phase or pool or merge or split or fu):
+                    # Narrow tap walks consume two grid groups per iteration.
+                    buf[RTP_BLOCK_GROUPS] = params[0]
+                    buf[0] = params[0] * block_replay
+                else:
+                    # Skip the worker's block body for phase/pool and DMA-only
+                    # replay. Their work is outside that loop.
+                    buf[RTP_BLOCK_GROUPS] = groups
 
     # Groups in flight.  Each group queues one task per shim channel, and a
     # shim channel's task queue holds 4: more silently drops tasks (hang).
@@ -991,7 +1080,7 @@ def stream_schedule(*,
         slots_n = 1
     # Wide, one source: a task per chunk (the cores as its BD iteration) while
     # a slot's A tasks fit the queue, else a chain of a BD per core and chunk.
-    n_ep_tasks = (1 + (1 if epi_dot else 0)) if n_ep else 1 if saved else 0
+    n_ep_tasks = (1 + (1 if epi_dot else 0)) if n_ep else (1 + bool(saved_buffer)) if saved else 0
     wide_tasks = wide and not srcs and (2 if narrow else 1) * chunks + n_ep_tasks <= 4
     # Narrow wide chains (a BD per core and chunk, 2 groups per iteration)
     # beyond 8 BDs: see gtg below.
@@ -999,8 +1088,13 @@ def stream_schedule(*,
     # chunks: 16 chained BDs + C exhaust a shim tile): the group's chunks go
     # in parts, each but the last its own task group of B objects and A
     # chains awaited before the next part reuses their BDs.
+    from dma_resources import DmaChannel, DmaDirection
+
     bpc = ROWS if wide else 1  # BDs per chunk
-    A_PART = 8 // ROWS if wide else 8  # chunks (a wide chunk takes a BD per core)
+    shim_bds = len(DmaChannel(0, 0, DmaDirection.MM2S, 0).descriptor_bank)
+    # Reserve half the shared shim bank for B/C and the other half of a
+    # staged load. A wide input chunk consumes one descriptor per core row.
+    A_PART = shim_bds // (2 * bpc)
     # Wide, one source, chained (not wide_tasks): its chain of a BD per core
     # and chunk takes the same parts beyond A_PART chunks (B4 584x564 195 ->
     # 64: 4 narrow chunks, 16 BDs; the deleted full-frame conv11's shape).
@@ -1032,7 +1126,7 @@ def stream_schedule(*,
     b_before = [0]
     for cl in cls_of:
         b_before.append(b_before[-1] + ntaps[cl] + (prologue >> cl & 1))
-    if epi_dot:
+    if epi_dot or saved_buffer:
         slots_n = 1
     # A narrow epilogue iteration queues 3 (with epi_dot 4) A tasks.
     if narrow and (n_ep or saved):
@@ -1066,13 +1160,16 @@ def stream_schedule(*,
         for r in range(ROWS):
             if r >= coef:
                 parts.append(seg(xe, xe_elems, 0, 2 * M_CORE * NH))
+            elif coef_bwd == 2:
+                parts += [seg(c, c_elems, r * 64, 64)]
             elif coef_bwd:
                 parts += [seg(c, c_elems, 2 * r * OBJ, 2048), seg(c, c_elems, (2 * r + 1) * OBJ, 2304)]
             else:
                 parts += [seg(c, c_elems, r * coef_slot * OBJ, 2048), seg(c, c_elems, C_REGION + r * 2048, 2048),
                           seg(sm, s_elems, 512 + 256 * r, 256)]
             if r < coef:
-                parts.append(seg(xe, xe_elems, 0, 2 * M_CORE * NH - 4352))
+                used = 64 if coef_bwd == 2 else 4352
+                parts.append(seg(xe, xe_elems, 0, 2 * M_CORE * NH - used))
         rt.drain(("C", 0), c, tap=parts[0][1], task_group=tg, wait=True, tile=Tile(0, 0))
         f = rt._tasks[-1]
         rt._tasks[-1] = chain_drain(f.fifo, parts, tg)
@@ -1122,7 +1219,7 @@ def stream_schedule(*,
             tg = rt.task_group()
             for col, (y, xx) in zip(MERGE_COLS, pix[w0:w0 + len(MERGE_COLS)]):
                 rt.fill(("M_IN", col), x, tap=TensorAccessPattern(
-                    (x_elems,), 0, [1, 1, groups, f_c], [0, 0, 9 * in_cin, 1]),
+                    (x_elems,), (y * f_w + xx) * pixel_stride, [1, 1, groups, f_c], [0, 0, 9 * in_cin, 1]),
                     task_group=tg, wait=False, tile=Tile(col, 0))
                 rt.drain(("M_OUT", col), c, tap=TensorAccessPattern(
                     (c_elems,), (y * wp + xx) * out_rs, [1, 1, groups, f_c], [0, 0, f_ip * out_rs, 1]),
@@ -1151,7 +1248,63 @@ def stream_schedule(*,
                         (c_elems,), base, [ROWS, 2, M_CORE, k], [M_CORE * p_rs, p_rs // 4, p_rs, 1]),
                         task_group=tg, wait=True, tile=Tile(col, 0))
                 rt.finish_task_group(tg)
-    if pool:
+    slabs = {}
+    if wide_pair:
+        # Two narrow groups per C tile; the A/B shim iteration field allows 64 groups.
+        for first in range(0,groups,64):
+            n = min(64,groups-first)
+            tg = rt.task_group()
+            rt.fill(('B',0), b, tap=TensorAccessPattern((b_elems,), B_tap.offset,
+                    [n,*B_tap.sizes[1:]], [0,*B_tap.strides[1:]]), task_group=tg, wait=False, tile=Tile(0,0))
+            for col in range(COLS):
+                slabs[tg,col] = slab_rows, tuple(row*M_CORE for row in range(ROWS))
+                base = (first*GROUP_OUT_ROWS+col*ROWS*M_CORE)*k
+                taps = [TensorAccessPattern((x_elems,), base+src*SRC_REGION, [n,1,slab_rows,k],
+                        [GROUP_OUT_ROWS*k,0,k,1]) for src in range(2)]
+                rt.fill(('PA',col), x, tap=taps[0], task_group=tg, wait=False, tile=Tile(col,0))
+                rt._tasks[-1] = chain_fill(('PA',col),x,taps,tg)
+                rt.drain(('C',col), c, tap=TensorAccessPattern((c_elems,), c_tap(first//2,col).offset,
+                         [n//2,2,ROWS*M_CORE,NH],[2*GROUP_OUT_ROWS*NH,GROUP_OUT_ROWS*NH,NH,1]),
+                         task_group=tg, wait=True, tile=Tile(col,0))
+            rt.finish_task_group(tg)
+    if raster:
+        def pool_sink(tg, ch, col, base, n, rows, step, kind):
+            # With two chunks stream the four cores' max planes, then
+            # their index planes. The shim scatters each into [max][index].
+            shape, stride = ([n, ROWS, rows, q_rs], [step*q_rs, rows*q_rs, q_rs, 1]) if chunks == 1 else (
+                [n, 2, ROWS*rows, k], [step*q_rs, chunks*k, q_rs, 1])
+            rt.drain((kind, col), c, tap=TensorAccessPattern((c_elems,), base*q_rs+ch*k, shape, stride),
+                     task_group=tg, wait=True, tile=Tile(col, 0))
+
+        for ch in range(chunks):
+            for band in range(raster.bands):
+                for sample in range(0, raster.batch, 64):
+                    n = min(64, raster.batch-sample)
+                    tg = rt.task_group()
+                    if band == sample == 0:
+                        bt = TensorAccessPattern((b_elems,), ch*k*N//8, B_tap.sizes, B_tap.strides)
+                        rt.fill(('B', 0), b, tap=bt, task_group=tg, wait=False, tile=Tile(0, 0))
+                    for col in range(COLS):
+                        y, lo, length, offsets = raster.band(band, col)
+                        slabs[tg, col] = length, offsets
+                        rt.fill(('PA', col), x, tap=TensorAccessPattern((x_elems,),
+                                (sample*raster.input_sample+lo)*in_cin+ch*k, [n, 1, length, k],
+                                [raster.input_sample*in_cin, 0, in_cin, 1]), task_group=tg, wait=False, tile=Tile(col, 0))
+                        pool_sink(tg, ch, col, sample*raster.output_sample+y*raster.half_pitch, n,
+                                  raster.half_pitch, raster.output_sample, 'C')
+                    rt.finish_task_group(tg)
+            # Legacy flat readers may stream into the zero suffix.
+            for suffix in range(0, pool_compact, 64):
+                n = min(64, pool_compact-suffix)
+                tg = rt.task_group()
+                for col in range(COLS):
+                    slabs[tg, col] = WIN_ROWS, (0,)*ROWS
+                    rt.fill(('PA', col), x, tap=TensorAccessPattern((x_elems,), ch*k,
+                            [n, 1, WIN_ROWS, k], [0, 0, in_cin, 1]), task_group=tg, wait=False, tile=Tile(col, 0))
+                    base = raster.batch*raster.output_sample + suffix*GROUP_OUT_ROWS + col*ROWS*M_CORE
+                    pool_sink(tg, ch, col, base, n, M_CORE, GROUP_OUT_ROWS, 'PC')
+                rt.finish_task_group(tg)
+    elif pool:
         for ch in range(chunks):
             for it in range(q_units // 32):
                 tg = rt.task_group()
@@ -1159,10 +1312,15 @@ def stream_schedule(*,
                     rt.fill(("B", 0), b, tap=TensorAccessPattern((b_elems,), ch * k * N // 8, [1, 1, 1, k * N // 8],
                                                                       [0, 0, 0, 1]),
                             task_group=tg, wait=False, tile=Tile(0, 0))
-                for w in range(q_nwin):
+                # Preserve [window, core] on each FIFO; fuse starts as
+                # long as the chain leaves room for both B and C in the
+                # 16-descriptor shim bank of column zero.
+                windows_per_chain = min(q_nwin, (16 - 2) // ROWS) if shared_transport else 1
+                for first in range(0, q_nwin, windows_per_chain):
                     for col in range(COLS):
                         taps = [TensorAccessPattern((x_elems,), q_starts[it * 32 + col * ROWS + r, w] * in_cin + ch * k,
-                                                    [1, 1, WIN_ROWS, k], [0, 0, in_cin, 1]) for r in range(ROWS)]
+                                                    [1, 1, WIN_ROWS, k], [0, 0, in_cin, 1])
+                                for w in range(first, min(first + windows_per_chain, q_nwin)) for r in range(ROWS)]
                         rt.fill(("A", col), x, tap=taps[0], task_group=tg, wait=False, tile=Tile(col, 0))
                         f = rt._tasks[-1]
                         rt._tasks[-1] = chain_fill(f.fifo, f._rt_data, taps, tg)
@@ -1172,6 +1330,68 @@ def stream_schedule(*,
                         (c_elems,), base, [ROWS, 2, M_CORE, k], [M_CORE * q_rs, chunks * k, q_rs, 1]),
                         task_group=tg, wait=True, tile=Tile(col, 0))
                 rt.finish_task_group(tg)
+    if sum_wave:
+        for first in range(0, groups, 64):
+            wave = min(64, groups - first)
+            tg = rt.task_group()
+            for col in range(COLS):
+                for end, tap in zip(('A', 'A1'), a_taps(first, col, wave), strict=True):
+                    rt.fill((end, col), x, tap=tap, task_group=tg, wait=False, tile=Tile(col, 0))
+                base = c_tap(first, col).offset
+                rt.drain(("C", col), c, tap=TensorAccessPattern(
+                    (c_elems,), base, [wave, 1, ROWS * 2 * M_CORE, NH],
+                    [2 * GROUP_OUT_ROWS * c_rs, 0, c_rs, 1]), task_group=tg, wait=True, tile=Tile(col, 0))
+            rt.finish_task_group(tg)
+    if conv_wave or epi_wave:
+        # The shim's six-bit iteration field and core C's four 256-entry
+        # queue runs at PARTS=16 repeats/group both cap a wave at 64 groups.
+        step = 2 if epi_pair else 1
+        for first in range(0, groups, 64*step):
+            wave = min(64, (groups-first)//step)
+            tg = rt.task_group()
+            if first == 0 and B_stat_tap is not None:
+                rt.fill(("B", 0), b, tap=B_stat_tap, task_group=tg, wait=False, tile=Tile(0, 0))
+            bt = TensorAccessPattern((b_elems,), B_tap.offset, [wave, *B_tap.sizes[1:]],
+                                     [0, *B_tap.strides[1:]])
+            if epi_wave:
+                if first == 0 and chunks != 3:
+                    rt.fill(('BPRE', 0), b, tap=B_tap, task_group=tg, wait=False, tile=Tile(0, 0))
+            else:
+                rt.fill(("B", 0), b, tap=bt, task_group=tg, wait=False, tile=Tile(0, 0))
+            for col in range(COLS):
+                at = a_tap(first, col)
+                a_shape, a_stride = [wave, *at.sizes[1:]], [GROUP_OUT_ROWS*in_cin, *at.strides[1:]]
+                if epi_wide_k:
+                    a_shape = [wave, 1, WIN_ROWS+(ROWS-1)*M_CORE, chunks*k]
+                    a_stride = [GROUP_OUT_ROWS*in_cin, 0, in_cin, 1]
+                if epi_pair:
+                    a_shape = [wave, 2, WIN_ROWS+(ROWS-1)*M_CORE, k]
+                    a_stride = [2*GROUP_OUT_ROWS*k, GROUP_OUT_ROWS*k, k, 1]
+                rt.fill(('A', col), x, tap=TensorAccessPattern((x_elems,), at.offset, a_shape, a_stride),
+                        task_group=tg, wait=False, tile=Tile(col, 0))
+                if epi_carry & 1:
+                    raw = TensorAccessPattern((c_elems,), (first*COLS+col)*ROWS*M_CORE*N,
+                        [wave, 1, ROWS*M_CORE, N], [GROUP_OUT_ROWS*N, 0, N, 1])
+                    rt.fill(('CR', col), 'carry', tap=raw, task_group=tg, wait=False, tile=Tile(col, 0))
+                if epi_wave and n_ep:
+                    et = e_tap(first, col)
+                    eshape = [wave, 2, WIN_ROWS//2+(ROWS-1)*M_CORE, k] if epi_pair else [wave, ROWS, WIN_ROWS//2, N]
+                    estride = [2*GROUP_OUT_ROWS*k, GROUP_OUT_ROWS*k, k, 1] if epi_pair else [GROUP_OUT_ROWS*epilogue, M_CORE*epilogue, epilogue, 1]
+                    et = TensorAccessPattern((xe_elems,), et.offset, eshape, estride)
+                    rt.fill(('XE', col), xe, tap=et, task_group=tg, wait=False, tile=Tile(col, 0))
+                    if chunks == 3 and col == 0:
+                        rt._tasks[-1] = chain_drain(('XE', 0), [('b', bt), ('xe', et)], tg)
+                    if epi_carry & 1:
+                        last = rt._tasks.pop()
+                        rt._tasks[-1] = chain_drain(('CR', col), [('carry', raw), ('xe', last.tap)], tg)
+                cs = [wave, 2, ROWS*M_CORE, NH] if epi_pair else [wave, 1, ROWS*M_CORE, N]
+                ct = [2*GROUP_OUT_ROWS*NH, GROUP_OUT_ROWS*NH, NH, 1] if epi_pair else [GROUP_OUT_ROWS*c_rs, 0, c_rs, 1]
+                base = ((first*COLS+col)*ROWS*M_CORE*N if epi_carry & 2 else c_tap(first//step, col).offset)
+                if epi_carry & 2:
+                    ct = [GROUP_OUT_ROWS*N, 0, N, 1]
+                rt.drain(('C', col), c, tap=TensorAccessPattern((c_elems,), base, cs, ct),
+                         task_group=tg, wait=True, tile=Tile(col, 0))
+            rt.finish_task_group(tg)
     tgs = [None] * slots_n
     open_slots = set()
 
@@ -1183,7 +1403,8 @@ def stream_schedule(*,
     # One task group per iteration (a narrow one reads two groups: two
     # tasks per input channel, so with 2 slots its queues hold 4).
     per_it = 2 if narrow else 1
-    iters = 0 if coef or phase or merge or pool or split or fu else groups * chunks if add else groups // per_it
+    iters = (0 if coef or phase or merge or pool or split or fu or sum_wave or conv_wave or epi_wave or wide_pair else
+             groups * chunks if add else groups // per_it)
     for it in range(iters):
         si = it % slots_n
         finish(si)
@@ -1195,7 +1416,14 @@ def stream_schedule(*,
             # Split groups: the iteration's first group in an awaited task
             # group of its own (its BDs free before the second group's).
             gtg, gw = (rt.task_group(), True) if split_grp and not last else (tg, False)
-            if stats and grp == 0 and (not narrow or len(a_parts) > 1):
+            if B_stat_tap is not None and grp == 0 and len(a_parts) > 1:
+                # The shared emitter issues groups in finish order. The
+                # geometry must precede every part, not sit in gtg (which
+                # finishes after the early parts' input-only groups).
+                geometry = rt.task_group()
+                rt.fill(("B", 0), b, tap=B_stat_tap, task_group=geometry, wait=True, tile=Tile(0, 0))
+                rt.finish_task_group(geometry)
+            elif B_stat_tap is not None and grp == 0 and not narrow:
                 rt.fill(("B", 0), b, tap=B_stat_tap, task_group=gtg, wait=gw, tile=Tile(0, 0))
             if (n_b or grp == 0) and len(a_parts) == 1:
                 bt = B_tap
@@ -1205,7 +1433,7 @@ def stream_schedule(*,
                 if narrow and (n_ep or n_ex) and not last:  # the epilogue/packet object follows the second group
                     bt = TensorAccessPattern((b_elems,), 0, [1, 1, 1, (n_b - k) * N // 8], [0, 0, 0, 1])
                 rt.fill(("B", 0), b, tap=bt, task_group=gtg, wait=gw, tile=Tile(0, 0))
-                if stats and grp == 0 and narrow:
+                if B_stat_tap is not None and grp == 0 and narrow:
                     # A narrow iteration queues 2 B tasks per slot: the
                     # geometry object chains into the first (queue depth 4).
                     f = rt._tasks[-1]
@@ -1248,6 +1476,9 @@ def stream_schedule(*,
                 if (n_ep or saved) and last:
                     rt.fill(("A", col), xe, tap=e_tap(first, col, rs=epilogue or saved), task_group=tg,
                             wait=False, tile=Tile(col, 0))
+                if saved_buffer and last:
+                    rt.fill(("A", col), xe, tap=e_tap(first, col, XE_REGION, saved_buffer), task_group=tg,
+                            wait=False, tile=Tile(col, 0))
                 if epi_dot and last:
                     rt.fill(("A", col), xe, tap=e2_tap(first, col), task_group=tg,
                             wait=False, tile=Tile(col, 0))
@@ -1266,7 +1497,9 @@ def stream_schedule(*,
                      wait=True, tile=Tile(col, 0))
         rt.finish_task_group(tg)
     return StreamSchedule(X_ty, B_ty, C_ty, Xe_ty, S_ty, kept, selection,
-                          [w.writes for w in writes], rt.ops)
+                          [w.writes for w in writes], rt.ops, interleave_c=bool(conv_wave or epi_wave),
+                          sum_second_ingress=bool(sum_wave), epi_resident_objects=n_b // k if epi_wave else 0,
+                          pool_raster=raster, pool_slabs=slabs, wide_pair=wide_pair)
 
 
 @iron.jit(aiecc_flags=["--dynamic-objFifos", "--alloc-scheme=basic-sequential"])
@@ -1330,7 +1563,8 @@ def conv3x3w(
          "GROUP_OUT": GROUP_OUT_ROWS, "RTP_CORE": RTP_CORE, "RTP_PSTEP": RTP_PSTEP, "RTP_PWIN": RTP_PWIN,
          "RTP_SEG": RTP_SEG, "RTP_EPID": RTP_EPID, "RTP_NPASS": RTP_NPASS, "RTP_PU": RTP_PU,
          "RTP_PNW": RTP_PNW, "RTP_PIT": RTP_PIT, "RTP_QCH": RTP_QCH, "RTP_MINNER": RTP_MINNER,
-         "RTP_MSRC": RTP_MSRC, "RTP_MODE": RTP_MODE},
+         "RTP_BLOCK_GROUPS": RTP_BLOCK_GROUPS,
+         "RTP_MSRC": RTP_MSRC, "RTP_MODE": RTP_MODE, "RTP_MATR": RTP_MATR},
         kept, selection)
 
     data_path = create_window_data_path(
@@ -1358,7 +1592,7 @@ def conv3x3w(
         "NPRO": RTP_NPRO, "NTAPS": RTP_NTAPS, "TBASE": RTP_TBASE, "NPASS": RTP_NPASS,
         "MODE": RTP_MODE, "EPID": RTP_EPID, "MSRC": RTP_MSRC, "PRO": RTP_PRO,
         "MINNER": RTP_MINNER, "BDROP": RTP_BDROP, "PCH": RTP_PCH, "PIT": RTP_PIT,
-        "PNW": RTP_PNW, "COMB": RTP_COMB,
+        "PNW": RTP_PNW, "COMB": RTP_COMB, "BLOCK": RTP_BLOCK_GROUPS,
     }, WIN_ROWS, len(TAPS), selection)
 
     workers = Worker.grid(ROWS, COLS, lambda row, col: Worker(

@@ -8,13 +8,17 @@ namespace channel_writes {
 struct Unknown {};
 struct Zero { step_graph::Argument target; };
 struct Copy { step_graph::Argument source, target; };
-using Operation = std::variant<Unknown, Zero, Copy>;
+struct Fill { step_graph::Argument target, scalar; };
+using Operation = std::variant<Unknown, Zero, Copy, Fill>;
 
 struct Assignment {
   size_t node;
   step_graph::Read source;
   step_graph::Tensor target;
   int64_t first, channels;
+  // Optional witnessed raster geometry for a whole flattened source. The
+  // original source read remains the sole version authority.
+  std::optional<step_graph::Tensor> source_geometry;
 };
 struct Observer { size_t node; step_graph::Read read; };
 struct Value {
@@ -51,6 +55,38 @@ inline bool dense_planes(const step_graph::Tensor& tensor) {
   return tensor.offset <= std::numeric_limits<int64_t>::max() - sample &&
       (!batches || tensor.strides[0] <= (std::numeric_limits<int64_t>::max() - tensor.offset - sample) / batches);
 }
+// A flattened whole tensor can name the same raster without being a graph
+// image view. This establishes geometry only, never a writer or a version.
+inline bool whole_reshape(const step_graph::Tensor& actual, const step_graph::Tensor& image) {
+  if (!dense_planes(image) || !step_graph::contiguous(image) || image.offset != 0 ||
+      !actual.xdna || actual.dtype != image.dtype || actual.sid != image.sid || actual.offset != 0 ||
+      !step_graph::contiguous(actual)) return false;
+  int64_t count = 1;
+  for (auto size : image.sizes) {
+    if (size <= 0 || count > std::numeric_limits<int64_t>::max() / size) return false;
+    count *= size;
+  }
+  if (actual.sizes.size() == 1) return actual.sizes[0] == count;
+  if (actual.sizes.size() == 2)
+    return image.sizes[2] == 1 && image.sizes[3] == 1 &&
+        actual.sizes[0] == image.sizes[0] && actual.sizes[1] == image.sizes[1];
+  return actual.sizes == image.sizes && actual.strides == image.strides;
+}
+
+inline std::optional<step_graph::Tensor> reshape_witness(const step_graph::Dataflow& flow,
+                                                         const step_graph::Tensor& actual) {
+  std::optional<step_graph::Tensor> result;
+  bool ambiguous = false;
+  const auto consider = [&](const step_graph::Tensor& view) {
+    if (!whole_reshape(actual, view)) return;
+    if (result && (result->sizes != view.sizes || result->strides != view.strides)) ambiguous = true;
+    else result = view;
+  };
+  for (const auto& reads : flow.reads) for (const auto& read : reads) consider(read.view);
+  for (const auto& writes : flow.writes) for (const auto& write : writes) consider(write.view);
+  return ambiguous ? std::nullopt : result;
+}
+
 inline std::optional<int64_t> channel_offset(const step_graph::Tensor& part, const step_graph::Tensor& full) {
   if (!dense_planes(full) || !dense_planes(part) || part.sid != full.sid || part.dtype != full.dtype || part.xdna != full.xdna ||
       part.sizes[0] != full.sizes[0] || part.sizes[2] != full.sizes[2] || part.sizes[3] != full.sizes[3] ||
@@ -140,37 +176,67 @@ inline Description describe(const step_graph::Dataflow& flow, const std::vector<
 }
 
 using Catalogue = std::map<std::string, Operation>;
-struct Initialization { Value value; Zero zero; Copy copy; };
+struct WriteBasis { size_t node; step_graph::Read target; };
+struct Initialization { Value value; Zero zero; Copy copy; WriteBasis basis; };
 
-// Describe the actual copy event, even if no later reader names its whole
-// parent. The explicit zero argument supplies that view, never the alias return.
-// Engine admission still owns tile bounds, source readiness and result roles.
+// Follow exact pre-write reads to the zero parent. Each copy retains its
+// immediate predecessor, so execution replaces that completed value in order.
 inline std::variant<Initialization, Unsupported> initialize_copy(const step_graph::Graph& graph,
     const step_graph::Dataflow& flow, const Catalogue& catalogue, size_t writer) {
   if (flow.reads.size() != graph.size() || flow.writes.size() != graph.size() || writer >= graph.size())
     return Unsupported{"copy initialization needs the complete graph trace"};
-  const auto copied = catalogue.find(graph[writer].op);
-  const auto* copy = copied == catalogue.end() ? nullptr : std::get_if<Copy>(&copied->second);
+  const auto operation = [&](size_t node) -> const Operation* {
+    const auto found = catalogue.find(graph[node].op);
+    return found == catalogue.end() ? nullptr : &found->second;
+  };
+  const auto* current = operation(writer);
+  const auto* copy = current ? std::get_if<Copy>(current) : nullptr;
   if (!copy) return Unsupported{"writer has no copy semantics"};
   const auto* target = flow.read(writer, copy->target.index, copy->target.elements);
   if (!target || !target->producer || *target->producer >= writer)
     return Unsupported{"copy initialization has no earlier basis"};
-  const size_t basis = *target->producer;
-  const auto initialized = catalogue.find(graph[basis].op);
-  const auto* zero = initialized == catalogue.end() ? nullptr : std::get_if<Zero>(&initialized->second);
-  if (!zero) return Unsupported{"copy initialization needs a direct zero basis"};
-  const auto* parent = flow.read(basis, zero->target.index, zero->target.elements);
-  if (!parent || !dense_planes(parent->view) || !step_graph::contiguous(parent->view) ||
-      !writes_only(flow, basis, zero->target, parent->view))
-    return Unsupported{"zero does not initialize the declared parent view"};
-  auto described = assignment(flow, writer, *copy, parent->view);
-  if (const auto* unsupported = std::get_if<Unsupported>(&described)) return *unsupported;
-  Value value{parent->view, basis, {std::get<Assignment>(std::move(described))}, {}};
-  for (size_t node = basis + 1; node <= writer; ++node)
-    for (const auto& read : flow.reads[node])
-      if (read.view.sid == value.view.sid && !(node == writer && same_argument(read.argument, copy->target)))
-        value.observers.push_back({node, read});
-  return Initialization{std::move(value), *zero, *copy};
+  const size_t basis_node = *target->producer;
+  std::vector<std::pair<size_t, Copy>> chain{{writer, *copy}};
+  size_t before = writer;
+  const step_graph::Read* previous = target;
+  for (;;) {
+    if (!previous->producer || *previous->producer >= before)
+      return Unsupported{"copy initialization has an unordered previous writer"};
+    const size_t node = *previous->producer;
+    const auto* action = operation(node);
+    if (const auto* zero = action ? std::get_if<Zero>(action) : nullptr) {
+      const auto* parent = flow.read(node, zero->target.index, zero->target.elements);
+      if (!parent || !dense_planes(parent->view) || !step_graph::contiguous(parent->view) ||
+          !writes_only(flow, node, zero->target, parent->view))
+        return Unsupported{"zero does not initialize the declared parent view"};
+      Value value{parent->view, node, {}, {}};
+      for (auto item = chain.rbegin(); item != chain.rend(); ++item) {
+        auto described = assignment(flow, item->first, item->second, parent->view);
+        if (const auto* unsupported = std::get_if<Unsupported>(&described)) return *unsupported;
+        value.assignments.push_back(std::get<Assignment>(std::move(described)));
+      }
+      const auto* basis_action = operation(basis_node);
+      const auto* basis_copy = basis_action ? std::get_if<Copy>(basis_action) : nullptr;
+      const auto argument = basis_copy ? basis_copy->target : zero->target;
+      const auto* basis = flow.read(basis_node, argument.index, argument.elements);
+      if (!basis) return Unsupported{"copy initialization has no exact predecessor argument"};
+      for (size_t observer = node + 1; observer <= writer; ++observer)
+        for (const auto& read : flow.reads[observer]) {
+          if (read.view.sid != value.view.sid) continue;
+          const auto own = std::find_if(chain.begin(), chain.end(), [&](const auto& item) {
+            return item.first == observer && same_argument(read.argument, item.second.target);
+          });
+          if (own == chain.end()) value.observers.push_back({observer, read});
+        }
+      return Initialization{std::move(value), *zero, *copy, {basis_node, *basis}};
+    }
+    const auto* predecessor = action ? std::get_if<Copy>(action) : nullptr;
+    if (!predecessor) return Unsupported{"copy initialization needs a zero or copied predecessor"};
+    chain.push_back({node, *predecessor});
+    previous = flow.read(node, predecessor->target.index, predecessor->target.elements);
+    if (!previous) return Unsupported{"copy initialization has no predecessor target read"};
+    before = node;
+  }
 }
 
 struct Projection { size_t consumer; step_graph::Read read; Description description; };

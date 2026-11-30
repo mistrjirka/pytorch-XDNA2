@@ -14,12 +14,13 @@ class PreparedNodeOutputsTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         native = root / 'xdna_train/_native'
         text = (native / 'torch_xdna_device.cpp').read_text()
-        declaration = 'struct ZeroWriteVersion {' + text.split('struct ZeroWriteVersion {', 1)[1].split('struct DeferredNode {', 1)[0]
+        declaration = 'struct RowWriteVersion {' + text.split('struct RowWriteVersion {', 1)[1].split('struct DeferredNode {', 1)[0]
         begin = text.index('const at::Tensor& tensor_argument_at(')
         resolver = text[begin:text.index('\nvoid preserve_optimizer_writes(', begin)]
         source = r'''
 #include "prepared_results.h"
 #include "channel_writes.h"
+#include "row_initialization.h"
 #include "allocation_version.h"
 #include <atomic>
 #include <cassert>
@@ -50,7 +51,11 @@ struct Storage {
 }
 namespace at {
 constexpr auto kBFloat16 = c10::BFloat16;
-struct Shape { std::vector<int64_t> value; std::vector<int64_t> vec() const { return value; } };
+struct Shape {
+  std::vector<int64_t> value;
+  std::vector<int64_t> vec() const { return value; }
+  bool operator==(const Shape& other) const { return value==other.value; }
+};
 struct Tensor {
   std::shared_ptr<c10::StorageImpl> owner;
   std::vector<int64_t> shape{2,4,2,3}, stride{24,6,3,1};
@@ -94,6 +99,8 @@ struct XdnaVirtualValue {
   int64_t storage_offset = 0;
   std::string dtype = "BFloat16";
 };
+using SavedSnapshot=std::variant<at::Tensor>;
+using SavedValueFactory=std::function<SavedSnapshot(const at::Tensor&)>;
 struct Job { std::function<void()> work; bool done = false; };
 struct XdnaAllocation {
   size_t bytes = 4096;
@@ -105,6 +112,7 @@ struct XdnaAllocation {
   std::shared_ptr<void> channel_stats, pool_index, stem_rows, phase_rows;
   std::shared_ptr<const allocation_version::Identity> identity = std::make_shared<allocation_version::Identity>();
   std::function<void()> dependents;
+  std::function<void(const SavedValueFactory&)> saved_dependents;
 };
 bool is_xdna(const at::Tensor& value) { return value.defined() && value.xdna; }
 bool tensor_view_matches(const at::Tensor& tensor,const step_graph::Tensor& view) {
@@ -121,9 +129,21 @@ void wait_pending_host_write(XdnaAllocation* allocation) {
   auto job = allocation->pending_host_write;
   if (job && !job->done) { job->done=true; job->work(); }
 }
-void materialize_dependents(XdnaAllocation* allocation) {
+void retire_observed_device_value(XdnaAllocation* allocation) {
+  assert(allocation->virtual_mutex.try_lock());
+  allocation->virtual_mutex.unlock();
+}
+void materialize_dependents(XdnaAllocation* allocation,const SavedValueFactory& snapshot={}) {
   auto work = std::move(allocation->dependents);
   if (work) work();
+  auto saved=std::move(allocation->saved_dependents);
+  if (saved) saved(snapshot);
+}
+void release_pending_host_write(XdnaAllocation* allocation) {allocation->pending_host_write.reset();}
+auto virtual_value_peek(const at::Tensor& tensor) {return tensor.owner->allocation->virtual_value;}
+bool ready_row_value(const XdnaVirtualValue& value) {
+  return value.rows && value.rows->buffer && value.rows->npu && value.rows->npu->bo &&
+      value.segments.empty() && value.operands.empty() && value.composite==XdnaVirtualValue::Composite::None;
 }
 ''' + declaration + r'''
 struct DeferredOutMeta {
@@ -136,7 +156,7 @@ struct DeferredNode {
   bool done=false, optimizer=false;
   uint64_t seq = 0;
   std::optional<PreparedNodeResults> prepared_results;
-  std::shared_ptr<ZeroWriteVersion> zero_write_version;
+  std::shared_ptr<RowWriteVersion> row_write_version;
   std::vector<DeferredOutMeta> out_meta;
   struct WeakView { std::weak_ptr<c10::StorageImpl> storage; };
   struct WeakWrite { std::vector<WeakView> views; };
@@ -147,6 +167,15 @@ namespace adam_engine {
 ''' + resolver + r'''
 }
 #include "prepared_node_outputs.inc"
+
+void stage_channel_copy(DeferredNode& node,size_t graph_node,at::Tensor result,
+                        const channel_writes::Value& value,std::shared_ptr<const RowWriteVersion> previous) {
+  const bool first=value.assignments.size()==1;
+  const size_t writer=first ? value.zero : value.assignments[value.assignments.size()-2].node;
+  const auto& view=first ? value.view : value.assignments[value.assignments.size()-2].target;
+  channel_writes::Initialization declaration{value,{{0,{}}},{{0,{}},{1,{}}},{writer,{view,{first?0u:1u,{}},std::nullopt}}};
+  stage_channel_copy(node,graph_node,std::move(result),row_initialization::CopyWrite{std::move(declaration)},std::move(previous));
+}
 
 at::Tensor rows(int tag) {
   at::Tensor value; value.owner=std::make_shared<c10::StorageImpl>();
@@ -182,6 +211,7 @@ void event_and_ownership() {
     publish_prepared_node_results(node,stack);
     assert(events==std::vector<int>({1,2}));
     assert(!node.prepared_results && !node.done && tag(target)==42 && allocation->write_epoch==6);
+    assert(!allocation->pending_host_write);
     assert(!allocation->channel_stats && !allocation->pool_index && !allocation->stem_rows && !allocation->phase_rows);
     assert(stack.size()==1 && stack[0].toTensor().owner.get()==storage && target.owner->allocation.get()==allocation);
   }
@@ -280,26 +310,26 @@ void zero_based_copies() {
     auto parent=rows(7), mapped=rows(42); auto part=parent; part.shape[1]=channels; part.offset=first*6;
     const auto value=copy_recipe(parent,first,channels);
     DeferredNode zero; zero.seq=101;
-    const auto version=declare_zero_write_version(zero,1,channel_writes::Zero{{0,{}}},value.view);
-    assert(version==declare_zero_write_version(zero,1,channel_writes::Zero{{0,{}}},value.view));
-    assert(zero.zero_write_version==version && !version->completed);
-    rejects([&] { declare_zero_write_version(zero,1,channel_writes::Zero{{1,{}}},value.view); });
-    assert(zero.zero_write_version==version && !version->completed);
+    const auto version=declare_row_write_version(zero,1,{0,{}},value.view);
+    assert(version==declare_row_write_version(zero,1,{0,{}},value.view));
+    assert(zero.row_write_version==version && !version->completed);
+    rejects([&] { declare_row_write_version(zero,1,{1,{}},value.view); });
+    assert(zero.row_write_version==version && !version->completed);
     auto early=alias_node(1); early.seq=102;
-    stage_zero_based_copy(early,2,mapped,value,version);
+    stage_channel_copy(early,2,mapped,value,version);
     torch::jit::Stack copy_args(2); copy_args[1]=part;
     rejects([&] { publish_prepared_node_results(early,copy_args); });
     assert(!early.prepared_results && !version->completed && tag(parent)==7);
-    const auto targets=prepare_zero_write_version(zero,{parent});
+    const auto targets=prepare_row_write_version(zero,{parent});
     assert(targets && !version->completed);
     parent.owner->allocation->virtual_value->rows->npu->tag=0;
     ++parent.owner->allocation->write_epoch; // the original zero event
-    complete_zero_write_version(zero,targets); zero.done=true;
-    assert(version->completed && !zero.zero_write_version);
+    complete_row_write_version(zero,targets); zero.done=true;
+    assert(version->completed && !zero.row_write_version);
     auto node=alias_node(1); node.seq=102;
     int readers=0;
     parent.owner->allocation->dependents=[&] { assert(tag(parent)==0); ++readers; };
-    stage_zero_based_copy(node,2,mapped,value,version);
+    stage_channel_copy(node,2,mapped,value,version);
     copy_args.resize(2); copy_args[1]=part;
     publish_prepared_node_results(node,copy_args);
     assert(readers==1 && tag(parent)==42 && parent.owner->allocation->write_epoch==7);
@@ -309,28 +339,28 @@ void zero_based_copies() {
   }
   auto parent=rows(7); const auto value=copy_recipe(parent,0,3);
   DeferredNode nested; nested.seq=101;
-  const auto version=declare_zero_write_version(nested,1,channel_writes::Zero{{1,{0}}},value.view);
+  const auto version=declare_row_write_version(nested,1,{1,{0}},value.view);
   torch::jit::Stack args(2); args[1]=c10::IValue(std::vector<c10::IValue>{parent});
-  const auto targets=prepare_zero_write_version(nested,args);
-  ++parent.owner->allocation->write_epoch; complete_zero_write_version(nested,targets);
+  const auto targets=prepare_row_write_version(nested,args);
+  ++parent.owner->allocation->write_epoch; complete_row_write_version(nested,targets);
   assert(version->completed);
   DeferredNode dropped; dropped.seq=103;
-  const auto discarded=declare_zero_write_version(dropped,4,channel_writes::Zero{{0,{}}},value.view);
-  discard_zero_write_version(dropped);
-  assert(!discarded->completed && !dropped.zero_write_version);
+  const auto discarded=declare_row_write_version(dropped,4,{0,{}},value.view);
+  discard_row_write_version(dropped);
+  assert(!discarded->completed && !dropped.row_write_version);
 }
 void zero_based_rejection() {
   for (int failure=0; failure<7; ++failure) {
     auto parent=rows(7), mapped=rows(42); auto part=parent; part.shape[1]=3;
     const auto value=copy_recipe(parent,0,3);
     DeferredNode zero; zero.seq=101;
-    const auto version=declare_zero_write_version(zero,1,channel_writes::Zero{{0,{}}},value.view);
-    const auto targets=prepare_zero_write_version(zero,{parent});
+    const auto version=declare_row_write_version(zero,1,{0,{}},value.view);
+    const auto targets=prepare_row_write_version(zero,{parent});
     parent.owner->allocation->virtual_value->rows->npu->tag=0;
     ++parent.owner->allocation->write_epoch;
-    complete_zero_write_version(zero,targets);
+    complete_row_write_version(zero,targets);
     auto node=alias_node(1); node.seq=102;
-    stage_zero_based_copy(node,2,mapped,value,version);
+    stage_channel_copy(node,2,mapped,value,version);
     if (failure==0) ++parent.owner->allocation->write_epoch;
     if (failure==1) { parent.owner->allocation=rows(99).owner->allocation; parent.owner->allocation->write_epoch=6; }
     if (failure==2) parent.owner->extent += 2;
@@ -344,35 +374,215 @@ void zero_based_rejection() {
   }
   auto parent=rows(7), mapped=rows(42); const auto value=copy_recipe(parent,0,3);
   DeferredNode zero; zero.seq=101;
-  const auto version=declare_zero_write_version(zero,1,channel_writes::Zero{{0,{}}},value.view);
+  const auto version=declare_row_write_version(zero,1,{0,{}},value.view);
   auto node=alias_node(1); node.seq=102;
   auto bad=value; bad.assignments.push_back(bad.assignments[0]);
-  rejects([&] { stage_zero_based_copy(node,2,mapped,bad,version); });
+  rejects([&] { stage_channel_copy(node,2,mapped,bad,version); });
   bad=value; bad.assignments[0].first=1;
-  rejects([&] { stage_zero_based_copy(node,2,mapped,bad,version); });
-  rejects([&] { stage_zero_based_copy(node,3,mapped,value,version); });
-  rejects([&] { stage_zero_based_copy(node,2,mapped,value,nullptr); });
+  rejects([&] { stage_channel_copy(node,2,mapped,bad,version); });
+  rejects([&] { stage_channel_copy(node,3,mapped,value,version); });
+  rejects([&] { stage_channel_copy(node,2,mapped,value,nullptr); });
   assert(!node.prepared_results);
   parent.owner->extent += 2;
-  rejects([&] { prepare_zero_write_version(zero,{parent}); });
+  rejects([&] { prepare_row_write_version(zero,{parent}); });
   assert(!version->completed);
   parent.owner->extent -= 2;
-  const auto targets=prepare_zero_write_version(zero,{parent}); parent.offset=1;
+  const auto targets=prepare_row_write_version(zero,{parent}); parent.offset=1;
   // Bindings retain the original view, so changing a different view does not
   // fabricate a changed producer. Changing the shared storage extent does.
   parent.owner->extent += 2;
-  rejects([&] { complete_zero_write_version(zero,targets); });
+  rejects([&] { complete_row_write_version(zero,targets); });
   assert(!version->completed);
-  discard_zero_write_version(zero);
+  discard_row_write_version(zero);
   const auto orphan=[] {
     auto tensor=rows(0); DeferredNode writer; writer.seq=101;
     auto view=prepared_output_view(tensor); view.sid=20;
-    auto result=declare_zero_write_version(writer,1,channel_writes::Zero{{0,{}}},view);
-    const auto targets=prepare_zero_write_version(writer,{tensor});
-    complete_zero_write_version(writer,targets);
+    auto result=declare_row_write_version(writer,1,{0,{}},view);
+    const auto targets=prepare_row_write_version(writer,{tensor});
+    complete_row_write_version(writer,targets);
     return result;
   }();
   assert(orphan->completed && !orphan->completed->storage.lock());
+}
+void ordered_copy_versions() {
+  auto parent=rows(7), first_result=rows(42), replacement=rows(84);
+  const auto first_value=copy_recipe(parent,0,3);
+  DeferredNode zero;zero.seq=101;
+  const auto zero_version=declare_row_write_version(zero,1,{0,{}},first_value.view);
+  const auto zero_target=prepare_row_write_version(zero,{parent});
+  parent.owner->allocation->write_epoch++;
+  complete_row_write_version(zero,zero_target);zero.done=true;
+  auto first=alias_node(1);first.seq=102;
+  auto part=parent;part.shape[1]=3;
+  const auto first_version=declare_row_write_version(first,2,{1,{}},first_value.view,
+      RowWriteVersion::Rows{first_value.assignments[0].target});
+  rejects([&] { declare_row_write_version(first,2,{1,{}},first_value.view); });
+  torch::jit::Stack args(2);args[1]=part;
+  const auto first_target=prepare_row_write_version(first,args);
+  stage_channel_copy(first,2,first_result,first_value,zero_version);
+  publish_prepared_node_results(first,args);
+  complete_row_write_version(first,first_target);first.done=true;
+  assert(first_version->completed && !first.row_write_version && tag(parent)==42);
+  assert(allocation_matches(first_version->completed->allocation,*parent.owner->allocation));
+  auto value=first_value;
+  auto assignment=value.assignments[0];assignment.node=3;assignment.first=1;assignment.target.offset=6;
+  assignment.source.view.sid=11;value.assignments.push_back(assignment);
+  auto second=alias_node(1);second.seq=103;
+  rejects([&] { stage_channel_copy(second,3,replacement,value,zero_version); });
+  int preserved=0;
+  parent.owner->allocation->dependents=[&] { assert(tag(parent)==42);++preserved; };
+  stage_channel_copy(second,3,replacement,value,first_version);
+  part.offset=6;args.resize(2);args[1]=part;
+  publish_prepared_node_results(second,args);
+  assert(preserved==1 && tag(parent)==84 && args.size()==1 && args[0].toTensor().offset==6);
+  assert(!allocation_matches(first_version->completed->allocation,*parent.owner->allocation));
+}
+void nonzero_copy_version() {
+  auto parent=rows(7),result=rows(42);auto part=parent;part.shape[1]=3;
+  const auto value=copy_recipe(parent,0,3);
+  row_initialization::CopyWrite declaration{value.view,value.assignments,{{0,{}},{1,{}}},
+      {1,{value.view,{0,{}},std::nullopt}},1};
+  assert(declaration.reads_previous_rows() && std::holds_alternative<row_initialization::WrittenRoot>(declaration.preserved().root));
+  DeferredNode fill;fill.seq=101;
+  const auto previous=declare_row_write_version(fill,1,{0,{}},value.view,RowWriteVersion::Rows{value.view});
+  const auto targets=prepare_row_write_version(fill,{parent});
+  ++parent.owner->allocation->write_epoch;complete_row_write_version(fill,targets);fill.done=true;
+  auto copy=alias_node(1);copy.seq=102;
+  int readers=0;parent.owner->allocation->dependents=[&]{assert(tag(parent)==7);++readers;};
+  stage_channel_copy(copy,2,result,declaration,previous);
+  torch::jit::Stack args(2);args[1]=part;publish_prepared_node_results(copy,args);
+  assert(readers==1 && tag(parent)==42 && args[0].toTensor().owner==parent.owner);
+  auto wrong=declaration;wrong.preserved().basis.node=0;
+  auto invalid=alias_node(1);invalid.seq=102;
+  rejects([&]{stage_channel_copy(invalid,2,result,wrong,previous);});
+}
+void whole_copy_scope() {
+  auto parent=rows(7),result=rows(42);
+  auto view=prepared_output_view(parent);view.sid=20;
+  auto source=view;source.sid=21;
+  const step_graph::Read target{view,{1,{}},std::nullopt};
+  channel_writes::Assignment assignment{2,{source,{0,{}},std::nullopt},view,0,4};
+  row_initialization::CopyWrite copy{target,assignment,{{0,{}},{1,{}}}};
+  assert(copy.whole_target() && !copy.reads_previous_rows() && whole_copy_target_matches(copy,parent));
+  for(int failure=0;failure<8;++failure) {
+    auto invalid=rows(7);
+    if(failure==0)invalid.owner->extent++;
+    if(failure==1)invalid.owner->allocation->bytes=95;
+    if(failure==2)invalid.offset=1;
+    if(failure==3)invalid.shape[1]=3;
+    if(failure==4)invalid.negative=true;
+    if(failure==5)invalid.conjugate=true;
+    if(failure==6)invalid.type=c10::Float;
+    if(failure==7)invalid.xdna=false;
+    assert(!whole_copy_target_matches(copy,invalid));
+  }
+  auto node=alias_node(1);
+  int reads=0;parent.owner->allocation->dependents=[&]{assert(tag(parent)==7);++reads;};
+  const auto owners=parent.owner.use_count();
+  stage_node_results(node,{result});
+  assert(!node.row_write_version && parent.owner.use_count()==owners && reads==0);
+  assert(std::holds_alternative<PreparedNodeResults::Whole>(std::get<PreparedNodeResults::Rows>(node.prepared_results->values[0]).scope));
+  torch::jit::Stack args(2);args[1]=parent;publish_prepared_node_results(node,args);
+  assert(reads==1 && tag(parent)==42 && args[0].toTensor().owner==parent.owner);
+}
+void published_copy_versions() {
+  for(size_t role:{size_t(0),size_t(1)}) {
+    auto parent=rows(7),result=rows(42);auto part=parent;part.shape[1]=3;
+    const auto value=copy_recipe(parent,0,3);
+    row_initialization::CopyWrite declaration{value.view,value.assignments,{{0,{}},{1,{}}},
+        row_initialization::CopyPredecessor{1,value.view,step_graph::Output{role}},row_initialization::OutputRoot{1,role}};
+    const auto owners=parent.owner.use_count();
+    PublishedWriteVersion previous{1,101,{role},value.view,
+        {parent.storage().getWeakStorageImpl(),allocation_stamp(*parent.owner->allocation)}};
+    assert(parent.owner.use_count()==owners);
+    auto invalid=alias_node(1);invalid.seq=102;
+    auto wrong=declaration;std::get<step_graph::Output>(wrong.preserved().basis.origin).index=1-role;
+    rejects([&]{stage_channel_copy(invalid,2,result,wrong,previous);});
+    auto copy=alias_node(1);copy.seq=102;
+    int readers=0;parent.owner->allocation->dependents=[&]{assert(tag(parent)==7);++readers;};
+    stage_channel_copy(copy,2,result,declaration,previous);
+    assert(parent.owner.use_count()==owners && !copy.done);
+    torch::jit::Stack args(2);args[1]=part;publish_prepared_node_results(copy,args);
+    assert(readers==1 && tag(parent)==42 && args[0].toTensor().owner==parent.owner);
+    auto stale=alias_node(1);stale.seq=102;
+    stage_channel_copy(stale,2,result,declaration,previous);args.resize(2);args[1]=part;
+    rejects([&]{publish_prepared_node_results(stale,args);});
+  }
+}
+void boundary_copy_versions() {
+  for(int failure=-1;failure<8;++failure) {
+    auto parent=rows(7),result=rows(42);auto part=parent;part.shape[1]=3;
+    auto value=copy_recipe(parent,0,3);auto assignment=value.assignments.back();
+    assignment.node=0;assignment.source.producer.reset();
+    row_initialization::CopyWrite declaration{{assignment.target,{1,{}},std::nullopt},value.view,
+        assignment,{{0,{}},{1,{}}}};
+    const auto owners=parent.owner.use_count();
+    BoundaryWriteVersion previous{{0,1},value.view,
+        {parent.storage().getWeakStorageImpl(),allocation_stamp(*parent.owner->allocation)}};
+    assert(parent.owner.use_count()==owners);
+    auto copy=alias_node(1);copy.seq=0;
+    if(failure==0)previous.source.node=1;
+    if(failure==1)previous.source.argument=0;
+    if(failure==2)std::get<row_initialization::ReadyTarget>(declaration.target).read.producer=0;
+    if(failure<3 && failure>=0) {
+      rejects([&]{stage_channel_copy(copy,0,result,declaration,previous);});continue;
+    }
+    int readers=0;parent.owner->allocation->dependents=[&]{assert(tag(parent)==7);++readers;
+      if(failure==6)++parent.owner->allocation->write_epoch;};
+    stage_channel_copy(copy,0,result,declaration,previous);
+    assert(parent.owner.use_count()==owners && !copy.row_write_version);
+    if(failure==3)++parent.owner->allocation->write_epoch;
+    if(failure==4)parent.owner->allocation->identity=std::make_shared<allocation_version::Identity>();
+    if(failure==5)parent.owner->extent+=2;
+    auto other=rows(8);
+    if(failure==7) {
+      auto& scope=std::get<PreparedNodeResults::WriteBased>(std::get<PreparedNodeResults::Rows>(copy.prepared_results->values[0]).scope);
+      std::get<BoundaryWriteVersion>(scope.previous).completed.storage=other.storage().getWeakStorageImpl();
+    }
+    torch::jit::Stack args(2);args[1]=part;
+    if(failure>=3) {rejects([&]{publish_prepared_node_results(copy,args);});assert(tag(parent)==7);}
+    else {publish_prepared_node_results(copy,args);assert(readers==1 && tag(parent)==42 &&
+        args[0].toTensor().owner==parent.owner && args[0].toTensor().shape==part.shape);}
+  }
+}
+void preserved_device_input() {
+  auto target=rows(7),source=rows(42),snapshot=rows(7);
+  auto* allocation=target.owner->allocation.get();
+  allocation->virtual_value.reset(); // A field is authoritative only in its deferred reader.
+  int host_reads=0,preserved=0;
+  allocation->pending_host_write=std::make_shared<Job>(Job{[&]{++host_reads;}});
+  at::Tensor old;
+  allocation->saved_dependents=[&](const SavedValueFactory& factory){
+    assert(factory && allocation->write_epoch==5 && !allocation->virtual_value);
+    old=std::get<at::Tensor>(factory(target));++preserved;
+    assert(old.owner!=target.owner && tag(old)==7);
+  };
+  auto node=alias_node(0);stage_node_results(node,{source});
+  std::get<PreparedNodeResults::Rows>(node.prepared_results->values[0]).preserved=
+      PreparedNodeResults::PreservedRows{allocation_stamp(*allocation),snapshot};
+  torch::jit::Stack args{target};publish_prepared_node_results(node,args);
+  assert(host_reads==0 && preserved==1 && !allocation->pending_host_write && allocation->write_epoch==6);
+  assert(tag(target)==42 && tag(old)==7);
+  target.owner->allocation->virtual_value->rows->npu->tag=99;
+  assert(tag(old)==7); // The saved input remains independent after another write.
+  for(int failure=0;failure<9;++failure){
+    auto t=rows(7),s=rows(42),saved=rows(7);auto* a=t.owner->allocation.get();
+    auto n=alias_node(0);stage_node_results(n,{s});auto stamp=allocation_stamp(*a);
+    if(failure==0)++a->write_epoch;
+    if(failure==1)saved=t;
+    if(failure==2)saved.shape={1,8,2,3};
+    if(failure==3)saved.negative=true;
+    if(failure==4)saved.offset=1;
+    if(failure==5)saved.owner->allocation->virtual_value->segments.push_back(1);
+    if(failure==6)saved.owner->allocation->pending_host_write=std::make_shared<Job>();
+    if(failure==7)saved.owner->allocation->pending_value=true;
+    if(failure==8)saved.owner->allocation->virtual_value.reset();
+    std::get<PreparedNodeResults::Rows>(n.prepared_results->values[0]).preserved=
+        PreparedNodeResults::PreservedRows{stamp,saved};
+    int reads=0;a->pending_host_write=std::make_shared<Job>(Job{[&]{++reads;}});
+    torch::jit::Stack stack{t};rejects([&]{publish_prepared_node_results(n,stack);});
+    assert(reads==0 && tag(t)==7);
+  }
 }
 void geometry() {
   auto value=prepared_output_view(rows(1));
@@ -391,7 +601,35 @@ void geometry() {
   invalid=value; invalid.sizes={std::numeric_limits<int64_t>::max(),4,2,3};
   assert(!prepared_results::whole_alias(invalid,invalid,96,4096));
 }
-int main() { geometry(); event_and_ownership(); preflight_and_failures(); fresh_and_rejection(); zero_based_copies(); zero_based_rejection();
+void whole_reshape_event() {
+  for (int failure=0; failure<6; ++failure) {
+    auto parent=rows(7), result=rows(42);
+    for (auto* tensor : {&parent,&result}) {
+      tensor->shape={2,4,1,1}; tensor->stride={4,1,1,1}; tensor->owner->extent=16;
+      auto& value=*tensor->owner->allocation->virtual_value;
+      value.sizes=tensor->shape; value.strides=tensor->stride;
+    }
+    auto node=alias_node(0);
+    stage_node_results(node,{result});
+    auto& staged=std::get<PreparedNodeResults::Rows>(node.prepared_results->values[0]);
+    step_graph::Tensor actual{0,{2,4},{4,1},0,"BFloat16",true,false};
+    staged.scope=PreparedNodeResults::Whole{actual,allocation_stamp(*parent.owner->allocation).identity};
+    auto target=parent; target.shape={2,4}; target.stride={4,1};
+    int barriers=0;
+    parent.owner->allocation->dependents=[&] {
+      ++barriers;
+      if (failure==3) ++parent.owner->allocation->write_epoch;
+      if (failure==4) parent.owner->allocation->identity=std::make_shared<allocation_version::Identity>();
+    };
+    if (failure==1) { target.shape={4,2}; target.stride={2,1}; }
+    if (failure==2) parent.owner->extent=18;
+    if (failure==5) parent.owner->allocation->identity=std::make_shared<allocation_version::Identity>();
+    torch::jit::Stack args{target};
+    if (failure) { rejects([&]{publish_prepared_node_results(node,args);}); assert(tag(parent)==7); }
+    else { publish_prepared_node_results(node,args); assert(barriers==1 && tag(parent)==42); }
+  }
+}
+int main() { geometry(); whole_reshape_event(); preserved_device_input(); event_and_ownership(); preflight_and_failures(); fresh_and_rejection(); zero_based_copies(); zero_based_rejection(); ordered_copy_versions(); nonzero_copy_version(); whole_copy_scope(); published_copy_versions(); boundary_copy_versions();
   std::cout << "Actual staged-result shell: event order, all-target preflight, versions, ownership and failures pass\n";
 }
 '''

@@ -80,7 +80,8 @@ for C, slope in ((64, 0.0), (128, 0.2)):
     run(f"pool{C}", {0: [(bo(kp, rows), 0)], 1: [(bo(kp, pro), 0)], 2: [(ob, 0)]})
     got = get(ob, out_rows * 2 * C * 2).reshape(out_rows, 2 * C)[:m_half]
     z = bf(x * sc[None, :, None, None] + sh[None, :, None, None])
-    z = np.maximum(z, bf(z * bf(np.float32(slope))))
+    # The prologue header carries the FP32 slope when BF16 cannot represent it.
+    z = np.maximum(z, bf(z * np.float32(slope)))
     mx, idx = pool_ref(z)
     ref = np.concatenate([half_rows(mx), half_rows(idx)], axis=1)
     # The max may differ in the sign of zero (ties of -0 and +0 at ReLU

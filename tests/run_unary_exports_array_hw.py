@@ -4,6 +4,7 @@ import json,sys
 import numpy as np
 import pyxrt
 repo=Path(__file__).resolve().parents[1];sys.path.insert(0,str(repo/'tests'))
+from generic_streams import COMPLETION_BYTES
 from unary_exports_support import load_host,relocate
 root=Path(sys.argv[1]);host=load_host(root.parent/'host.so')
 cases=json.loads((root/'references/cases.json').read_text());data=np.load(root/'references/references.npz')
@@ -20,7 +21,7 @@ def ordered(a):
  v=a.astype(np.int32);return np.where(v&0x8000,0x8000-(v&0x7fff),0x8000+v)
 words={c['name']:np.fromfile(root/(c['name']+'.bin'),np.uint32) for c in cases}
 first=cases[0]['name'];x=allocate(data[first+'_input'].nbytes);b=allocate(data[first+'_parameters'].nbytes)
-y=allocate(max(c['storage']['bytes'] for c in cases)+128);marker=allocate(128)
+y=allocate(max(c['storage']['bytes'] for c in cases)+128);marker=allocate(COMPLETION_BYTES)
 instr=allocate(max(v.nbytes for v in words.values()),True);results=[]
 for case in cases:
  name=case['name'];inputs=data[name+'_input'];params=data[name+'_parameters'];indices=data[name+'_indices'];expected=data[name+'_expected']
@@ -33,7 +34,7 @@ for case in cases:
  patched=relocate(host,words[name],x.address(),b.address(),y.address(),case['offsets'],markers=marker.address())
  put(instr,patched);put(x,inputs);put(b,params);maximum=0
  for replay in range(3):
-  put(y,before);put(marker,np.full(64,0x7fc1,np.uint16))
+  put(y,before);put(marker,np.full(COMPLETION_BYTES//2,0x7fc1,np.uint16))
   run=kernel(3,instr,len(patched),x,x,x,x,x);state=run.wait(10000)
   if state!=pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:raise RuntimeError('Stop on device state '+str(state))
   y.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)

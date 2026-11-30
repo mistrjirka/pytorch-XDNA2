@@ -1,4 +1,9 @@
 #include <ATen/ATen.h>
+#include <dlfcn.h>
+#include <drm/amdxdna_accel.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/InferSize.h>
 #include <ATen/TensorUtils.h>
@@ -24,6 +29,12 @@
 #include <ATen/ops/abs_native.h>
 #include <ATen/ops/sub_ops.h>
 #include <ATen/ops/mse_loss_ops.h>
+#include <ATen/ops/mse_loss_backward_ops.h>
+#include <ATen/ops/_to_copy_native.h>
+#include <ATen/ops/_log_softmax_ops.h>
+#include <ATen/ops/_log_softmax_backward_data_ops.h>
+#include <ATen/ops/nll_loss_forward_ops.h>
+#include <ATen/ops/nll_loss_backward_ops.h>
 #include <ATen/ops/smooth_l1_loss_ops.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/ops/add.h>
@@ -56,6 +67,7 @@
 #include "xrt_shim.h"
 #include "conv_pack.h"
 #include "instruction_cache.h"
+#include "instruction_templates.h"
 #include "instruction_binding.h"
 #include "packed_buffer.h"
 #include "program_kernel.h"
@@ -64,12 +76,17 @@
 #include "window_stream.h"
 #include "window_inputs.h"
 #include "output_storage.h"
+#include "row_padding.h"
 #include "execution_pipeline.h"
 #include "selected_program.h"
 #include "step_schedule.h"
 #include "conv_input_geometry.h"
 #include "dw_operand_geometry.h"
 #include "dw_stream.h"
+#include "dw_logical_publication.h"
+#include "pixel_linear.h"
+#include "image_linear.h"
+#include "dw_output_layout.h"
 #include "dw_execution.h"
 #include "forward_row_values.h"
 #include "coefficient_layout.h"
@@ -77,9 +94,28 @@
 #include "backward_stage.h"
 #include "step_graph.h"
 #include "channel_writes.h"
+#include "row_initialization.h"
+#include "row_input_projection.h"
+#include "row_scalar_read.h"
 #include "prepared_results.h"
 #include "stage_reads.h"
 #include "value_views.h"
+#include "flat_composite.h"
+#include "row_copy.h"
+#include "cat_gather_owner.h"
+#include "adaptive_pool.h"
+#include "float_loss_plan.h"
+#include "dense_state_ingress.h"
+#include "dense_sample_stream.h"
+#include "bf16_mse_plan.h"
+#include "fp32_fold.h"
+#include "bn_tracked_plan.h"
+#include "scalar_fold_plan.h"
+#include "float_ce_plan.h"
+#include "float_device_layout.h"
+#include "float_scalar_literal.h"
+#include <ATen/ops/_adaptive_avg_pool2d.h>
+#include <ATen/ops/_adaptive_avg_pool2d_backward.h>
 #include "row_declarations.h"
 #include "scheduled_values.h"
 #include "deferred_batches.h"
@@ -88,6 +124,11 @@
 #include "allocation_version.h"
 #include "optimizer_execution.h"
 #include "parameter_layout.h"
+#include "state_rows.h"
+#include "row_gradient_layout.h"
+#include "raw_gradient_layout.h"
+#include "field_gradient_layout.h"
+#include "state_field_reads.h"
 #include "program_outcome.h"
 #include "program_coordination.h"
 #include "program_compiler.h"
@@ -98,6 +139,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <execinfo.h>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -105,6 +147,8 @@
 #include <optional>
 #include <mutex>
 #include <unordered_map>
+#include <span>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 #include <array>
@@ -117,6 +161,7 @@
 #include <future>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <functional>
 #include <thread>
 #include <memory>
@@ -205,6 +250,28 @@ constexpr size_t kPageAlignment = 4096;
 constexpr uint64_t kXdnaAllocationMagic = 0x58444e41424f3031ULL; // "XDNABO01"
 thread_local c10::DeviceIndex g_current_device = 0;
 
+// Timeline-only probes neither change host thread settings nor emit log I/O.
+bool profile_timeline();
+void record_native_span(const char*, std::chrono::steady_clock::time_point,
+                        std::chrono::steady_clock::time_point);
+class ScopedNativeSpan {
+ public:
+  explicit ScopedNativeSpan(const char* name) : name_(name) {
+    if (profile_timeline()) start_ = std::chrono::steady_clock::now();
+  }
+  ~ScopedNativeSpan() { finish(); }
+  void finish() {
+    if (start_ == std::chrono::steady_clock::time_point{}) return;
+    record_native_span(name_, start_, std::chrono::steady_clock::now());
+    start_ = {};
+  }
+  ScopedNativeSpan(const ScopedNativeSpan&) = delete;
+  ScopedNativeSpan& operator=(const ScopedNativeSpan&) = delete;
+ private:
+  const char* name_;
+  std::chrono::steady_clock::time_point start_{};
+};
+
 // Lazy graph (XDNA_LAZY_GRAPH): non-zero while a backend kernel, a deferred
 // node or a host job runs.  Ops issued from there always run eagerly, and so
 // never wait for the graph lock that the thread waiting for them may hold.
@@ -239,13 +306,14 @@ std::mutex g_switch_mutex;
 const void* g_last_kernel = nullptr;
 std::string g_last_label;
 std::map<std::string, uint64_t> g_switches;
-void note_dispatch(const void* kernel, const std::string& label) {
+bool note_dispatch(const void* kernel, const std::string& label) {
   std::lock_guard<std::mutex> lock(g_switch_mutex);
-  if (kernel != g_last_kernel) {
-    if (g_last_kernel) ++g_switches[g_last_label + "->" + label];
-    g_last_kernel = kernel;
-    g_last_label = label;
-  }
+  if (kernel == g_last_kernel) return false;
+  const bool switched = g_last_kernel != nullptr;
+  if (switched) ++g_switches[g_last_label + "->" + label];
+  g_last_kernel = kernel;
+  g_last_label = label;
+  return switched;
 }
 
 std::atomic<int> g_host_threads{0};
@@ -279,14 +347,23 @@ void sync_host_threads() {
 }
 
 ShimDevice* xdna_device();
+bool evict_one_idle_instruction();
 
 program_kernel::Cache& program_contexts() {
   static auto* cache = new program_kernel::Cache([](const program_kernel::Identity& identity) {
     TORCH_CHECK(!shim_dispatch_poisoned(), "NPU context load refused after an incomplete timeout; restart the process");
     auto* kernel = shim_kernel_load(xdna_device(), identity.image.c_str(), nullptr, QOS_PRIORITY_NONE);
+    if (!kernel && std::getenv("XDNA_LAZY_GRAPH_DEBUG")) {
+      size_t count = 0, bytes = 0;
+      shim_instruction_bo_stats(&count, &bytes);
+      std::fprintf(stderr, "program context load stage=%s instruction_bos=%zu instruction_bytes=%zu image=%s\n",
+                   shim_kernel_load_stage(), count, bytes, identity.image.c_str());
+    }
+    if (!kernel && program_kernel::instruction_pressure(shim_kernel_load_stage(), shim_last_error()))
+      throw program_kernel::InstructionPressure("failed to load " + identity.image + ": " + shim_last_error());
     TORCH_CHECK(kernel, "failed to load ", identity.image, ": ", shim_last_error());
     return program_kernel::Lease(kernel, shim_kernel_close);
-  });
+  }, evict_one_idle_instruction);
   return *cache;
 }
 
@@ -302,13 +379,17 @@ std::vector<std::function<bool()>>& instr_evictors() {
   static auto* v = new std::vector<std::function<bool()>>();  // process lifetime
   return *v;
 }
+bool evict_one_idle_instruction() {
+  if (shim_dispatch_poisoned()) return false;
+  for (auto& evict : instr_evictors())
+    if (evict()) return true;
+  return false;
+}
 ShimBo* alloc_instr_bo(ShimKernel* kernel, size_t bytes) {
+  ScopedNativeSpan span("bo.instruction_alloc");
   for (;;) {
     if (auto* bo = shim_bo_alloc(xdna_device(), kernel, bytes, 1, shim_kernel_group_id(kernel, 1))) return bo;
-    bool freed = false;
-    for (auto& evict : instr_evictors())
-      if ((freed = evict())) break;
-    if (!freed) return nullptr;
+    if (!evict_one_idle_instruction()) return nullptr;
   }
 }
 
@@ -362,6 +443,7 @@ struct XdnaBoCache {
       }
     }
 
+    ScopedNativeSpan span("bo.tensor_alloc");
     ShimBo* bo =
         shim_bo_alloc(xdna_device(), nullptr, bytes, kTensorBoFlag, 0);
     TORCH_CHECK(
@@ -458,6 +540,7 @@ struct DeferredHostJob {
     fn = nullptr;  // drops the packed operands
     {
       std::lock_guard<std::mutex> lock(m);
+      if (failure || !value || !value->retain_after_host_read()) value.reset();
       err = failure;
       state = State::Done;
     }
@@ -470,10 +553,19 @@ struct DeferredHostJob {
     fn = nullptr;
     {
       std::lock_guard<std::mutex> lock(m);
+      value.reset();
       err = failure;
       state = State::Done;
     }
     cv.notify_all();
+  }
+
+  template<class T, class Valid>
+  std::shared_ptr<const T> borrow_device_value(Valid&& valid) {
+    std::lock_guard<std::mutex> lock(m);
+    if (err || (state!=State::Pending && state!=State::Done)) return {};
+    auto attached=std::dynamic_pointer_cast<const T>(value);
+    return attached && valid(*attached) ? attached : nullptr;
   }
 
   // Reader side: run the job if nobody did, else wait for it; every call
@@ -492,6 +584,7 @@ struct DeferredHostJob {
     if (state == State::Pending) {
       state = State::Dropped;
       fn = nullptr;
+      value.reset();
       cv.notify_all();
       return nullptr;
     }
@@ -505,10 +598,24 @@ struct DeferredHostJob {
   std::exception_ptr err;
   const uint64_t id;
   deferred_jobs::Inputs inputs;  // finalized before publication, no resource owners
+  std::shared_ptr<const deferred_jobs::DeviceValue> value;  // explicit result, never inherited with Inputs
   std::function<void()> fn;
   std::atomic<bool> consumed{false};  // a reader has asked for it (epoch bookkeeping)
   bool ends_dw_epoch = true;  // a dW: its first reader ends the async dW epoch
 };
+
+std::atomic<uint64_t> g_pool_index_host_decodes{0};
+
+// Observer-only jobs belong to the destination allocation, never to the
+// asynchronous training launcher. Device backward reads the stamped BO.
+std::shared_ptr<DeferredHostJob> pool_index_host_observer(std::function<void()> decode) {
+  auto job=std::make_shared<DeferredHostJob>([decode=std::move(decode)] {
+    g_pool_index_host_decodes.fetch_add(1,std::memory_order_relaxed);
+    decode();
+  },deferred_jobs::Known{});
+  job->ends_dw_epoch=false;
+  return job;
+}
 
 // Runs registered DeferredHostJobs on a helper thread when kicked.  The kick
 // comes from the conv backward after the last NPU dX of the step (learned from
@@ -655,13 +762,87 @@ const std::map<std::string, std::function<void(const deferred_batches::Demand&)>
 // Codes shared with the kernels in conv_pack.cpp (kAct*).
 enum class XdnaAct : int { None = 0, Leaky = 1, Relu = 2 };
 
+// Backward activation epilogue objects (write_epilogue_object) that the
+// forward BatchNorm's coef stage writes on the NPU (conv3x3w.py --coef region
+// 1: the forward's own scale and shift under the epilogue's header), so a
+// backward mask does not fold the parameters on the host each step. A
+// backward stage registers the B buffers that hold its object; the next
+// forward of that BatchNorm writes them (registry functions after
+// adam_engine::own_buffer). Content tokens tell the backward whether the
+// bytes are its own forward's: another forward of the same BatchNorm (a
+// recomputation) may have written them since.
+namespace bn_epilogue {
+struct Block {
+  std::shared_ptr<Conv3x3wPacked> own;   // the stage's persistent B buffer
+  std::weak_ptr<Conv3x3wPacked> buffer;  // own, or the optimizer's D view
+  uint64_t offset = 0;                   // the object's byte offset in it
+  uint64_t content = 0;                  // token of the forward that wrote it, 0: the host
+};
+struct Destination {
+  std::array<uint8_t, 32> header{};  // the epilogue object's prologue header
+  int64_t halves = 0;                // 64-channel halves per object
+  size_t bytes = 0;                  // the B buffer's size
+  bool view = false;                 // blocks are optimizer D views (not own buffers)
+  std::vector<Block> blocks;         // per BatchNorm channel block
+  uint64_t used_after = 0;           // the BatchNorm forward a backward last used it after
+  uint64_t claimed = 0;              // the backward run that holds it
+};
+// A forward's write of `block` of `destination` (XdnaAffine, XdnaChannelStats).
+struct Write {
+  std::weak_ptr<Destination> destination;
+  size_t block = 0;
+  uint64_t token = 0;
+};
+}  // namespace bn_epilogue
+
+// A lazy value's per-channel affine x * scale + shift. A training BatchNorm
+// keeps its weight and bias unread and folds them only when a host reader
+// needs the values (values()): the NPU chain folds them itself (the coef
+// stage reads the optimizer-written fields), so the parameters do not cross
+// to the host each step. A write to a parameter folds its live readers first
+// (materialize_dependents, affine_readers), so a fold sees the recorded version.
+struct XdnaAffine {
+  struct Values {
+    std::vector<float> scale, shift;
+  };
+  struct BatchNorm {
+    at::Tensor weight, bias;  // undefined: 1, 0
+    std::optional<allocation_version::Stamp> weight_version, bias_version;
+    std::vector<float> mean, invstd;
+  };
+  // A BatchNorm's parameters (kept after the fold) and the backward epilogue
+  // objects its forward's coef stage wrote (bn_epilogue).
+  struct BatchNormSource {
+    at::Tensor weight, bias;
+    std::vector<bn_epilogue::Write> epilogues;
+  };
+  struct Device {
+    std::vector<std::shared_ptr<Conv3x3wPacked>> blocks;
+    size_t channels, width;
+  };
+  explicit XdnaAffine(Values v) : state_(std::move(v)) {}
+  XdnaAffine(BatchNorm b, std::vector<bn_epilogue::Write> epilogues)
+      : batch_norm(BatchNormSource{b.weight, b.bias, std::move(epilogues)}), state_(std::move(b)) {}
+  XdnaAffine(Device d, BatchNormSource source) : batch_norm(std::move(source)), state_(std::move(d)) {}
+  const Values& values();  // resolves a BatchNorm once, only for a host reader
+  std::optional<Device> device_coefficients() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (const auto* device=std::get_if<Device>(&state_)) return *device;
+    return std::nullopt;
+  }
+  const std::optional<BatchNormSource> batch_norm;
+ private:
+  std::mutex mutex_;
+  std::variant<BatchNorm, Device, Values> state_;
+};
+
 // Channels of a lazy value: act(up(source) * scale + shift) per channel, with
 // up() a nearest upsample by an integer factor (XdnaPackSegment).
 struct XdnaLazySegment {
   at::Tensor source;            // contiguous NCHW bf16, never lazy itself
   uint64_t source_epoch = 0;    // write_epoch of source when recorded
   int64_t up = 1;
-  std::vector<float> scale, shift;  // per channel, empty: no affine
+  std::shared_ptr<XdnaAffine> affine;  // null: no affine (affine_data)
   XdnaAct act = XdnaAct::None;
   float slope = 0.f;            // Leaky only
   // An im2col tap (stem_im2col): pixel (y, x) reads source (y + dy, x + dx),
@@ -683,6 +864,8 @@ struct XdnaLazySegment {
 // `npu` and a margin, but its padding rows hold the conv's border outputs:
 // only a conv with the prologue (which zeroes them) reads it directly.
 struct XdnaConvRows {
+  // Exact C3 live-pixel envelope owned and initialized by the row producer.
+  bool initialized_c3_word = false;
   std::shared_ptr<void> buffer;  // keeps the memory alive
   const uint16_t* base = nullptr;
   int64_t block_stride = 0, row_stride = 128;  // elements
@@ -716,7 +899,7 @@ struct XdnaVirtualValue {
   // readers (run_ew) and materialize_virtual read it.  Never 4-D, so the
   // 4-D readers of segment / rows values (conv pack, rows kernels) never see
   // one.
-  enum class Composite { None, FlatCat, Elementwise, Fill } composite = Composite::None;
+  enum class Composite { None, FlatCat, Elementwise, Fill, ScalarBroadcast } composite = Composite::None;
   int ew_code = 0;
   float ew_alpha = 0.f;
   std::vector<XdnaLazySegment> operands;
@@ -735,8 +918,12 @@ struct XdnaVirtualValue {
 
 std::atomic<uint64_t> g_lazy_created{0}, g_lazy_consumed{0}, g_lazy_materialized{0};
 std::atomic<uint64_t> g_bn_stats_reused{0};
+std::atomic<uint64_t> g_bn_device_parameter_gradients{0};
+std::atomic<uint64_t> g_bn_device_saved_pairs{0}, g_bn_device_exact_handoffs{0}, g_bn_device_running_updates{0};
 // Mean / sum stages whose NPU channel sums gave the node its result (tests).
 std::atomic<uint64_t> g_mean_stages{0};
+// Rank-zero scalar additions / divisions computed in device frames (tests).
+std::atomic<uint64_t> g_scalar_folds{0};
 // Stride-2 inputs whose phase run rows were attached for their dW (XdnaPhaseRows).
 std::atomic<uint64_t> g_phase_rows_attached{0};
 // Conv inputs (cat / upsample parts) copied into zero-padded rows for their dW (Stage::copy_input).
@@ -761,6 +948,21 @@ struct XdnaChannelStats {
   // the mean (it grows with |mean|; a conv bias before the BatchNorm made
   // dbeta 7 points worse than graph off).
   std::vector<float> coef_mean, coef_invstd;
+  // Device saves belong to one original BN event. Once it consumes them,
+  // backward needs only the exact FP32 object and the two output versions.
+  std::optional<uint64_t> coef_owner;
+  std::array<std::optional<allocation_version::Stamp>, 2> running_read_stamps;
+  std::optional<uint64_t> running_published_owner;
+  std::array<std::optional<allocation_version::Stamp>, 2> running_published_stamps;
+  std::array<at::Tensor, 2> coef_saves;
+  std::shared_ptr<Conv3x3wPacked> exact_coef;
+  std::optional<allocation_version::Stamp> coef_invstd_stamp;
+  std::vector<std::shared_ptr<Conv3x3wPacked>> deferred_sums;
+  // The backward epilogue objects that coef stage wrote (bn_epilogue).
+  std::vector<bn_epilogue::Write> coef_epilogues;
+  // Immutable copy of this forward's rounded affine, for delayed host readers.
+  std::vector<std::shared_ptr<Conv3x3wPacked>> coef_affine;
+  size_t coef_width = 0;
   double count = 0;
   uint64_t epoch = 0;
   std::vector<int64_t> sizes;
@@ -797,9 +999,26 @@ struct LazyAccess {
   std::vector<std::shared_ptr<DeferredNode>> writers;
 };
 
+struct HostRowsCopy {
+  std::weak_ptr<const XdnaVirtualValue> value;
+  uint64_t epoch;
+  bool matches(const std::shared_ptr<XdnaVirtualValue>& current, uint64_t version) const {
+    return current && epoch == version && value.lock() == current;
+  }
+};
+
+// A dW batch pins just the BO, never the tensor's StorageImpl. Dropping a
+// StorageImpl pin could enter its pending-write fence from inside that very
+// write. This owner has no fence or back-reference to the allocation.
+struct DwBiasBo {
+  CachedBo buffer;
+  ~DwBiasBo() { if (buffer.bo) bo_cache().release(buffer); }
+};
+
 struct XdnaAllocation {
   uint64_t magic = kXdnaAllocationMagic;
   ShimBo* bo = nullptr;
+  std::shared_ptr<DwBiasBo> dw_bias_bo;
   void* mapped = nullptr;
   size_t bytes = 0;
   XdnaCoherency coherency = XdnaCoherency::Clean;
@@ -821,6 +1040,15 @@ struct XdnaAllocation {
   std::mutex packed_mutex;
   std::shared_ptr<void> packed;
   std::array<int64_t, 12> packed_tag{};
+  // One compact-to-tiled P-only result per allocation; never optimizer ownership.
+  std::optional<dense_linear::WeightLayout> dense_p_order;
+  std::optional<allocation_version::Stamp> dense_p_stamp;
+  std::shared_ptr<Conv3x3wPacked> dense_p;
+  std::shared_ptr<Conv3x3wPacked> dense_cold_f, dense_cold_d;
+  std::optional<allocation_version::Stamp> dense_first_stamp;
+  bool dense_cold_bias=false;
+  std::optional<allocation_version::Stamp> dense_vote_stamp;
+  std::array<uint64_t,2> dense_votes{};
 
   // This storage's own lazy value, and the storages whose lazy values read
   // this one.  Any access to this storage materializes those dependents first:
@@ -830,6 +1058,8 @@ struct XdnaAllocation {
   // replaces its allocation, even while the StorageImpl remains alive.
   std::shared_ptr<const allocation_version::Identity> identity;
   std::shared_ptr<XdnaVirtualValue> virtual_value;
+  // A canonical CPU copy is separate from the still-valid device rows.
+  std::optional<HostRowsCopy> host_rows_copy;
   std::shared_ptr<XdnaChannelStats> channel_stats;
   // A chain pool's indices: its index rows (struct XdnaPoolIndex).
   std::shared_ptr<struct XdnaPoolIndex> pool_index;
@@ -837,7 +1067,10 @@ struct XdnaAllocation {
   std::shared_ptr<struct XdnaStemRows> stem_rows;
   // A stride-2 conv's input phases (struct XdnaPhaseRows), for its dW.
   std::shared_ptr<struct XdnaPhaseRows> phase_rows;
-  std::vector<c10::weak_intrusive_ptr<c10::StorageImpl>> dependents;
+  // Failed preservation must restore unfinished reads without allocating.
+  std::list<c10::weak_intrusive_ptr<c10::StorageImpl>> dependents;
+  // Unfolded BatchNorm affines that read this storage (XdnaAffine).
+  std::list<std::weak_ptr<XdnaAffine>> affine_readers;
 
   // Lazy graph: recorded nodes that read or write this storage.
   LazyAccess lazy_access;
@@ -862,6 +1095,8 @@ void deferred_marker_deleter(void* ctx);
 void resolve_deferred_storage(c10::StorageImpl* storage);
 bool lazy_graph_enabled();
 bool lazy_debug();
+void copy_receipt(const DeferredNode*, const char* route, const char* detail);
+void copy_route(const char* route, const char* detail);
 
 
 ShimDevice* xdna_device() {
@@ -907,6 +1142,8 @@ at::Tensor cpu_alias_unchecked(const at::Tensor& t) {
   // the physical values (complex gradients lost their conjugation).
   if (t.is_conj()) alias = at::_conj(alias);
   if (t.is_neg()) alias = at::_neg_view(alias);
+  // Python scalar promotion depends on this flag, not only rank and dtype.
+  if (t.unsafeGetTensorImpl()->is_wrapped_number()) alias.unsafeGetTensorImpl()->set_wrapped_number(true);
   return alias;
 }
 
@@ -917,9 +1154,24 @@ void wait_pending_host_write(XdnaAllocation* allocation) {
     pending = allocation->pending_host_write;
   }
   if (pending) {
+    ScopedNativeSpan span("deferred.host_wait");
     if (!pending->consumed.exchange(true) && pending->ends_dw_epoch) async_dw_epoch_end();
     pending->run_or_wait();
   }
+}
+
+// A host write to a previously observed root retires its device value but
+// can leave the completed host job in the allocation. A completed job with
+// no value cannot hide a newer deferred coefficient buffer.
+bool has_unresolved_host_value(XdnaAllocation& allocation) {
+  std::shared_ptr<DeferredHostJob> pending;
+  {
+    std::lock_guard<std::mutex> guard(allocation.pending_mutex);
+    pending=allocation.pending_host_write;
+  }
+  if(!pending)return false;
+  std::lock_guard<std::mutex> guard(pending->m);
+  return pending->state!=DeferredHostJob::State::Done || pending->err || pending->value;
 }
 
 // A deferred dX fills the storage's lazy value: run it before the value is read.
@@ -940,6 +1192,12 @@ void set_pending_host_write(
         "XDNA allocation already has pending host work");
     allocation->pending_host_write = std::move(pending);
   }
+  // A new logical writer cannot inherit rows retained by an earlier host read.
+  {
+    std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+    allocation->virtual_value.reset();
+    allocation->host_rows_copy.reset();
+  }
   // The producer is a host writer.  A host consumer needs only the completion
   // fence; a device consumer additionally performs the normal sync-to-device.
   allocation->coherency = XdnaCoherency::HostDirty;
@@ -950,6 +1208,7 @@ void set_pending_host_write(
 void sync_host(XdnaAllocation* allocation) {
   wait_pending_host_write(allocation);
   if (allocation->coherency == XdnaCoherency::DeviceDirty) {
+    ScopedNativeSpan span("bo.tensor_readback");
     TORCH_CHECK(
         shim_bo_sync_from_device(allocation->bo) == 0,
         "XDNA sync-from-device failed: ",
@@ -958,7 +1217,78 @@ void sync_host(XdnaAllocation* allocation) {
   }
 }
 
-XdnaAllocation* xdna_allocation_of(c10::StorageImpl* storage);
+bool allocation_matches(const std::optional<allocation_version::Stamp>& stamp, XdnaAllocation& allocation);
+void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation, bool retain_rows = false);
+at::Tensor cpu_alias(const at::Tensor& tensor);
+std::atomic<uint64_t> g_bn_affine_folds{0};  // BatchNorm affines folded on the host (tests)
+
+const XdnaAffine::Values& XdnaAffine::values() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto* device = std::get_if<Device>(&state_)) {
+    TORCH_CHECK((device->width == 64 || device->width == 128) &&
+                    device->blocks.size() == (device->channels + device->width - 1) / device->width,
+                "XDNA BatchNorm affine has invalid device blocks");
+    Values v;
+    v.scale.resize(device->channels);
+    v.shift.resize(device->channels);
+    for (size_t block = 0; block < device->blocks.size(); ++block) {
+      const auto& buffer = device->blocks[block];
+      TORCH_CHECK(shim_bo_sync_from_device(buffer->bo) == 0,
+                  "failed to sync BatchNorm affine: ", shim_last_error());
+      const auto* bytes = static_cast<const uint8_t*>(buffer->ptr);
+      for (size_t ch = 0; ch < device->width && block * device->width + ch < device->channels; ++ch) {
+        const size_t half = ch / 64, lane = ch % 64;
+        const size_t tile = (lane / 8) * 64 + lane % 8;
+        uint16_t scale;
+        float shift;
+        std::memcpy(&scale, bytes + half * 4096 + tile * 2, sizeof scale);
+        std::memcpy(&shift, bytes + half * 4096 + 1024 + tile * 4, sizeof shift);
+        v.scale[block * device->width + ch] = float(c10::BFloat16(scale, c10::BFloat16::from_bits()));
+        v.shift[block * device->width + ch] = shift;
+      }
+    }
+    state_ = std::move(v);
+  }
+  if (auto* bn = std::get_if<BatchNorm>(&state_)) {
+    // A read of the parameter alone: its own dependents need no write barrier.
+    const auto read = [](const at::Tensor& t, const std::optional<allocation_version::Stamp>& version) {
+      if (!t.defined()) return at::Tensor();
+      auto* allocation = allocation_from_tensor(t);
+      TORCH_CHECK(allocation_matches(version, *allocation),
+                  "XDNA BatchNorm parameter changed before its affine was folded");
+      materialize_virtual(t.storage().unsafeGetStorageImpl(), allocation);
+      sync_host(allocation);
+      // cpu_alias() also preserves readers, including this affine. The
+      // explicit materialize/sync above already completed this read's bytes.
+      return cpu_alias_unchecked(t).to(at::kFloat).contiguous();
+    };
+    const auto w = read(bn->weight, bn->weight_version), b = read(bn->bias, bn->bias_version);
+    const size_t C = bn->mean.size();
+    Values v;
+    v.scale.resize(C);
+    v.shift.resize(C);
+    // ATen's affine: alpha = invstd * weight, beta = bias - mean * alpha, in fp32.
+    for (size_t c = 0; c < C; ++c) {
+      const float wc = w.defined() ? w.const_data_ptr<float>()[c] : 1.0f;
+      const float bc = b.defined() ? b.const_data_ptr<float>()[c] : 0.0f;
+      v.scale[c] = wc * bn->invstd[c];
+      v.shift[c] = bc - bn->mean[c] * v.scale[c];
+    }
+    state_ = std::move(v);
+    g_bn_affine_folds.fetch_add(1, std::memory_order_relaxed);
+  }
+  return std::get<Values>(state_);
+}
+
+// The segment's affine as kernel arguments (nullptr, nullptr: none).
+std::pair<const float*, const float*> affine_data(const XdnaLazySegment& seg) {
+  if (!seg.affine) return {nullptr, nullptr};
+  const auto& v = seg.affine->values();
+  return {v.scale.data(), v.shift.data()};
+}
+
+XdnaAllocation* xdna_allocation_of(const c10::StorageImpl* storage);
+allocation_version::Stamp allocation_stamp(XdnaAllocation& allocation);
 
 bool lazy_pointwise_enabled() {
   static const bool on = [] {
@@ -1015,7 +1345,7 @@ void sync_value_sources(const XdnaVirtualValue& value) {
   }
 }
 
-void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation);
+void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation, bool retain_rows);
 
 // dst (contiguous NCHW of `sizes`) = the tensor kept in `rows`.
 void unpack_rows_into(const XdnaConvRows& rows, uint16_t* dst, at::IntArrayRef sizes) {
@@ -1039,6 +1369,15 @@ void make_source_readable(const at::Tensor& src) {
   sync_host(allocation);
 }
 
+at::Tensor contiguous_segment_source(const at::Tensor& source) {
+  // Host C kernels require NCHW. Only a real host reader normalizes a view,
+  // and its caller must own this result until the last pointer read.
+  // Do not enter ensure_host_current here: a dependent can already hold its
+  // own value mutex while it reads this source.
+  make_source_readable(source);
+  return source.is_contiguous() ? source : cpu_alias_unchecked(source).contiguous();
+}
+
 // The lazy value of `tensor` when `tensor` is exactly the view it was created
 // with, so a consumer can read the value's sources in its place.
 std::shared_ptr<XdnaVirtualValue> consumable_value_of(const at::Tensor& tensor) {
@@ -1059,7 +1398,7 @@ const XdnaLazySegment* single_segment(const XdnaVirtualValue* value) {
       ? &value->segments[0] : nullptr;
 }
 
-// A whole contiguous NCHW bf16 tensor as a segment, read as it is.
+// A BF16 source read. Its tensor retains the exact logical view.
 XdnaLazySegment plain_segment(const at::Tensor& t) {
   XdnaLazySegment seg;
   seg.source = t;
@@ -1073,30 +1412,35 @@ std::vector<XdnaLazySegment> segments_of(const at::Tensor& t, const XdnaVirtualV
 }
 
 // The segments in the kernels' form (conv_pack.h), channel offsets assigned.
-// A source still kept in conv rows is read from them; `rows_alive` (if given)
-// holds those rows while the result is used.
-std::vector<XdnaPackSegment> pack_segments(
-    const std::vector<XdnaLazySegment>& segments,
-    std::vector<std::shared_ptr<XdnaConvRows>>* rows_alive = nullptr) {
-  std::vector<XdnaPackSegment> out;
+// Normalized copies and row buffers outlive their borrowed descriptors.
+struct PackedSegments {
+  std::vector<XdnaPackSegment> values;
+  std::vector<at::Tensor> sources;
+  std::vector<std::shared_ptr<XdnaConvRows>> rows;
+};
+PackedSegments pack_segments(const std::vector<XdnaLazySegment>& segments) {
+  PackedSegments out;
   int c0 = 0;
   for (const auto& seg : segments) {
     const int channels = int(seg.source.size(1));
-    XdnaPackSegment ps{static_cast<const uint16_t*>(seg.source.const_data_ptr()), c0, channels,
-                       int(seg.up), 1, 0, 0, seg.scale.empty() ? nullptr : seg.scale.data(),
-                       seg.shift.empty() ? nullptr : seg.shift.data(), int(seg.act), seg.slope,
+    const auto [scale, shift] = affine_data(seg);
+    at::Tensor normalized;
+    if (!seg.source.is_contiguous()) normalized=contiguous_segment_source(seg.source);
+    const auto& source=normalized.defined() ? normalized : seg.source;
+    XdnaPackSegment ps{static_cast<const uint16_t*>(source.const_data_ptr()), c0, channels,
+                       int(seg.up), 1, 0, 0, scale, shift, int(seg.act), seg.slope,
                        nullptr, 0, 0, 0, 0, 0, seg.dy, seg.dx};
-    if (auto rows = rows_of(seg.source)) {
-      TORCH_CHECK(rows_alive, "XDNA: conv rows read without holding them");
+    if (normalized.defined()) out.sources.push_back(std::move(normalized));
+    else if (auto rows = rows_of(seg.source)) {
       ps.rows = rows->base;
       ps.block_stride = long(rows->block_stride);
       ps.row_stride = long(rows->row_stride);
       ps.rows_s = int(rows->strips);
       ps.rows_so = int(rows->strip_out);
       ps.rows_wp = int(rows->wp);
-      rows_alive->push_back(std::move(rows));
+      out.rows.push_back(std::move(rows));
     }
-    out.push_back(ps);
+    out.values.push_back(ps);
     c0 += channels;
   }
   return out;
@@ -1113,9 +1457,7 @@ void set_virtual_value(const at::Tensor& tensor, std::shared_ptr<XdnaVirtualValu
     seg.source_epoch = src->write_epoch.load();
     std::lock_guard<std::mutex> guard(src->virtual_mutex);
     auto& deps = src->dependents;
-    deps.erase(std::remove_if(deps.begin(), deps.end(),
-                              [](const auto& w) { return w.expired(); }),
-               deps.end());
+    deps.remove_if([](const auto& w) { return w.expired(); });
     deps.push_back(tensor.storage().getWeakStorageImpl());
   }
   // Keep the coherency state: a recycled buffer may hold CPU-dirty lines, and
@@ -1125,9 +1467,24 @@ void set_virtual_value(const at::Tensor& tensor, std::shared_ptr<XdnaVirtualValu
   g_lazy_created.fetch_add(1, std::memory_order_relaxed);
 }
 
+at::Tensor snapshot_ready_rows(const at::Tensor& reference, const std::shared_ptr<XdnaConvRows>& rows) {
+  auto snapshot = xdna_empty_like_layout(reference);
+  if (!snapshot.is_contiguous() || !snapshot.sizes().equals(reference.sizes())) return {};
+  auto value = std::make_shared<XdnaVirtualValue>();
+  value->rows = rows;
+  set_virtual_value(snapshot, std::move(value));
+  return snapshot;
+}
+
+bool ready_row_value(const XdnaVirtualValue& value) {
+  return value.rows && value.rows->buffer && value.rows->base && value.rows->npu &&
+      value.segments.empty() && value.operands.empty() && value.composite == XdnaVirtualValue::Composite::None;
+}
+
 void clear_virtual_value(XdnaAllocation* allocation) {
   std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
   allocation->virtual_value.reset();
+  allocation->host_rows_copy.reset();
 }
 
 // Writes the lazy value of `storage`, if any, through the producer's recorded
@@ -1156,7 +1513,7 @@ void write_virtual_into(const XdnaVirtualValue& value, uint16_t* dst, at::IntArr
   int64_t c0 = c_off;
   for (const auto& seg : value.segments) {
     const int64_t n = seg.source.size(1);
-    auto rows = seg.up == 1 ? rows_of(seg.source) : nullptr;
+    auto rows = seg.up == 1 && seg.source.is_contiguous() ? rows_of(seg.source) : nullptr;
     if (rows) {
       for (int64_t nb = 0; nb * 128 < n; ++nb) {
         xdna_conv3x3w_unpack_output_strips_range_stats_bf16(
@@ -1164,10 +1521,10 @@ void write_virtual_into(const XdnaVirtualValue& value, uint16_t* dst, at::IntArr
             int(rows->strips), int(rows->strip_out), int(std::min<int64_t>(128, n - nb * 128)), int(C_total),
             int(c0 + nb * 128), 0, int(rows->rows), nullptr, nullptr, long(rows->row_stride));
       }
-      if (!seg.scale.empty() || seg.act != XdnaAct::None) {
+      if (seg.affine || seg.act != XdnaAct::None) {
+        const auto [scale, shift] = affine_data(seg);
         xdna_pointwise_planes_bf16(dst, int(B), int(C_total), int(c0), int(n), long(hw),
-                                   seg.scale.empty() ? nullptr : seg.scale.data(),
-                                   seg.shift.empty() ? nullptr : seg.shift.data(), int(seg.act), seg.slope);
+                                   scale, shift, int(seg.act), seg.slope);
       }
     } else {
       if (rows_of(seg.source)) make_source_readable(seg.source);
@@ -1175,10 +1532,9 @@ void write_virtual_into(const XdnaVirtualValue& value, uint16_t* dst, at::IntArr
     c0 += n;
   }
   // The other segments, at the offsets pack_segments assigns in order.
-  std::vector<std::shared_ptr<XdnaConvRows>> alive;
-  auto segs = pack_segments(value.segments, &alive);
+  auto input = pack_segments(value.segments);
   std::vector<XdnaPackSegment> keep;
-  for (auto sg : segs) {
+  for (auto sg : input.values) {
     if (sg.rows) continue;
     sg.c0 += int(c_off);
     keep.push_back(sg);
@@ -1193,11 +1549,22 @@ void write_virtual_into(const XdnaVirtualValue& value, uint16_t* dst, at::IntArr
 // producer view).  Called with out's virtual_mutex held.
 void write_composite_into(const XdnaVirtualValue& value, const at::Tensor& out);
 
-void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation) {
+void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation, bool retain_rows) {
   run_pending_value(allocation);
   std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
   auto value = allocation->virtual_value;
   if (!value) return;
+  const auto epoch = allocation->write_epoch.load();
+  const bool raw_rows = ready_row_value(*value);
+  if (raw_rows && allocation->host_rows_copy && allocation->host_rows_copy->matches(value, epoch)) {
+    if (!retain_rows) {
+      // Mutable/unknown aliases must invalidate the device representation
+      // before a CPU kernel can partially write or throw.
+      allocation->virtual_value.reset();
+      allocation->host_rows_copy.reset();
+    }
+    return;
+  }
   const auto t0 = std::chrono::steady_clock::now();
   sync_value_sources(*value);
   auto impl = c10::make_intrusive<c10::TensorImpl>(
@@ -1212,24 +1579,163 @@ void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation) 
   } else {
     write_virtual_into(*value, static_cast<uint16_t*>(out.mutable_data_ptr()), out.sizes(), out.size(1), 0);
   }
-  allocation->virtual_value.reset();
+  if (retain_rows && raw_rows) {
+    allocation->host_rows_copy = HostRowsCopy{value, epoch};
+  } else {
+    allocation->virtual_value.reset();
+    allocation->host_rows_copy.reset();
+  }
   allocation->coherency = XdnaCoherency::HostDirty;
   g_lazy_materialized.fetch_add(1, std::memory_order_relaxed);
+  if (lazy_debug()) {
+    std::fprintf(stderr, "lazy materialize %s rows=%d composite=%d\n", c10::str(out.sizes()).c_str(),
+                 int(bool(value->rows)), int(value->composite));
+    void* frames[24];
+    backtrace_symbols_fd(frames, backtrace(frames, 24), 2);
+  }
   record_lazy_write(value->rows ? "rows" : "values", t0);
 }
 
+struct SavedFieldRoot {at::Tensor tensor;int64_t values;};
+using SavedSnapshot = std::variant<at::Tensor,SavedFieldRoot>;
+using SavedValueFactory = std::function<SavedSnapshot(const at::Tensor&)>;
+enum class ReadPreservation { AllReaders, DeviceOnly };
+
+const at::Tensor& saved_snapshot_root(const SavedSnapshot& snapshot) {
+  const auto* field=std::get_if<SavedFieldRoot>(&snapshot);
+  return field ? field->tensor : std::get<at::Tensor>(snapshot);
+}
+at::Tensor saved_snapshot_view(const SavedSnapshot& snapshot,const at::Tensor& reference) {
+  const auto& root=saved_snapshot_root(snapshot);
+  if (!root.defined() || !root.is_contiguous() || root.storage_offset()!=0 || root.dtype()!=reference.dtype()) return {};
+  const auto* field=std::get_if<SavedFieldRoot>(&snapshot);
+  if (!field) return root.sizes().equals(reference.sizes()) ? root : at::Tensor{};
+  if (root.scalar_type()!=at::kBFloat16 || field->values<=0 || field->values!=root.numel() || reference.is_neg() || reference.is_conj()) return {};
+  if (reference.is_contiguous() && reference.storage_offset()==0 && reference.numel()==field->values)
+    return root.as_strided(reference.sizes(),reference.strides(),0);
+  try {
+    const state_field_view::View view(field->values,reference.storage_offset(),
+        reference.sizes().vec(),reference.strides().vec());
+    return root.as_strided(reference.sizes(),reference.strides(),view.offset);
+  } catch (const std::invalid_argument&) {return {};}
+    catch (const std::overflow_error&) {return {};}
+}
+struct SavedValueVersion {
+  allocation_version::Stamp stamp;
+  std::shared_ptr<XdnaVirtualValue> original;
+  SavedSnapshot snapshot;
+};
+
+bool preserve_saved_reader(XdnaAllocation* source, c10::StorageImpl* storage,
+                               std::optional<SavedValueVersion>& saved, const SavedValueFactory& field_snapshot = {}) {
+  auto* target = xdna_allocation_of(storage);
+  if (!target || target == source) return false;
+  const auto stamp = allocation_stamp(*source);
+  std::shared_ptr<XdnaVirtualValue> original, reader;
+  uint64_t reader_epoch;
+  {
+    std::scoped_lock lock(source->virtual_mutex, target->virtual_mutex);
+    original = source->virtual_value;
+    reader = target->virtual_value;
+    reader_epoch = target->write_epoch.load();
+    if ((!original || !ready_row_value(*original)) && !field_snapshot) return false;
+    if (!reader || source->pending_value.load() || target->pending_value.load() ||
+        !stamp.matches(source->identity, source->write_epoch.load())) return false;
+  }
+  const bool plain_rows = original && ready_row_value(*original);
+  const at::Tensor* reference = nullptr;
+  for (const auto* parts : {&reader->segments, &reader->operands}) for (const auto& part : *parts) {
+    if (!part.source.defined() || xdna_allocation_of(part.source.storage().unsafeGetStorageImpl()) != source) continue;
+    if (part.source_epoch != stamp.epoch || part.source.is_neg() || part.source.is_conj()) return false;
+    if (plain_rows) {
+      if (part.source.sizes() != c10::IntArrayRef(original->sizes) ||
+          part.source.strides() != c10::IntArrayRef(original->strides) ||
+          part.source.storage_offset() != original->storage_offset || part.source.dtype() != original->dtype) return false;
+    } else if (!field_snapshot) return false;
+    reference = &part.source;
+  }
+  if (!reference) return false;
+  if (saved && (saved->original != original ||
+                !saved->stamp.matches(source->identity, source->write_epoch.load()))) return false;
+  if (!saved) {
+    SavedSnapshot snapshot=plain_rows ? SavedSnapshot{snapshot_ready_rows(*reference,original->rows)} : field_snapshot(*reference);
+    if (!saved_snapshot_view(snapshot,*reference).defined()) return false;
+    auto* private_allocation=xdna_allocation_of(saved_snapshot_root(snapshot).storage().unsafeGetStorageImpl());
+    if (!private_allocation || private_allocation==source) return false;
+    saved.emplace(SavedValueVersion{stamp,original,std::move(snapshot)});
+  }
+  auto next = std::make_shared<XdnaVirtualValue>(*reader);
+  const auto* private_allocation=xdna_allocation_of(saved_snapshot_root(saved->snapshot).storage().unsafeGetStorageImpl());
+  const auto snapshot_epoch=private_allocation->write_epoch.load();
+  for (auto* parts : {&next->segments, &next->operands}) for (auto& part : *parts) {
+    if (part.source.defined() && xdna_allocation_of(part.source.storage().unsafeGetStorageImpl()) == source) {
+      auto view=saved_snapshot_view(saved->snapshot,part.source);
+      if (!view.defined()) return false;
+      part.source=std::move(view);
+      part.source_epoch = snapshot_epoch;
+    }
+  }
+  // The snapshot has real independent storage. A provider must complete
+  // its device copy before returning, never advertise a future value here.
+  std::scoped_lock lock(source->virtual_mutex, target->virtual_mutex);
+  if (source->virtual_value != original || saved->original != original || target->virtual_value != reader ||
+      target->write_epoch.load() != reader_epoch || !stamp.matches(source->identity, source->write_epoch.load()) ||
+      !saved->stamp.matches(source->identity, source->write_epoch.load())) return false;
+  target->virtual_value = std::move(next);
+  target->host_rows_copy.reset();
+  return true;
+}
+
 // Before any access to `allocation`: materialize the lazy values that read it.
-void materialize_dependents(XdnaAllocation* allocation) {
-  std::vector<c10::weak_intrusive_ptr<c10::StorageImpl>> deps;
+void materialize_dependents(XdnaAllocation* allocation, const SavedValueFactory& field_snapshot = {},
+                            ReadPreservation mode = ReadPreservation::AllReaders) {
+  std::list<c10::weak_intrusive_ptr<c10::StorageImpl>> deps, remaining;
+  std::list<std::weak_ptr<XdnaAffine>> affines;
   {
     std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
-    if (allocation->dependents.empty()) return;
+    if (allocation->dependents.empty() && allocation->affine_readers.empty()) return;
     deps.swap(allocation->dependents);
+    if (mode == ReadPreservation::AllReaders) affines.swap(allocation->affine_readers);
   }
-  for (auto& weak : deps) {
-    auto storage = weak.lock();
-    if (!storage) continue;
-    if (auto* dep = xdna_allocation_of(storage.get())) materialize_virtual(storage.get(), dep);
+  // Affine folds read this storage only (no further dependents), so they
+  // cannot re-enter this list.
+  try {
+    while (!affines.empty()) {
+      if (auto affine = affines.front().lock()) (void)affine->values();
+      affines.pop_front();
+    }
+  } catch (...) {
+    std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+    allocation->affine_readers.splice(allocation->affine_readers.begin(), affines);
+    allocation->dependents.splice(allocation->dependents.begin(), deps);
+    throw;
+  }
+  std::optional<SavedValueVersion> saved_value;
+  try {
+    while (!deps.empty()) {
+      auto storage = deps.front().lock();
+      if (storage)
+        if (auto* dep = xdna_allocation_of(storage.get()))
+          if (!preserve_saved_reader(allocation, storage.get(), saved_value, field_snapshot)) {
+            if (mode == ReadPreservation::DeviceOnly) {
+              remaining.splice(remaining.end(), deps, deps.begin());
+              continue;
+            }
+            materialize_virtual(storage.get(), dep);
+          }
+      deps.pop_front();
+    }
+  } catch (...) {
+    // Keep the failed read and its tail ahead of readers registered during
+    // preservation. A retry must not permit the write to bypass them.
+    std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+    remaining.splice(remaining.end(), deps);
+    allocation->dependents.splice(allocation->dependents.begin(), remaining);
+    throw;
+  }
+  if (!remaining.empty()) {
+    std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+    allocation->dependents.splice(allocation->dependents.begin(), remaining);
   }
 }
 
@@ -1252,6 +1758,7 @@ void ensure_device_current(const at::Tensor& tensor) {
   materialize_virtual(tensor.storage().unsafeGetStorageImpl(), allocation);
   wait_pending_host_write(allocation);
   if (allocation->coherency == XdnaCoherency::HostDirty) {
+    ScopedNativeSpan span("bo.tensor_sync_to_device");
     TORCH_CHECK(
         shim_bo_sync_to_device(allocation->bo) == 0,
         "XDNA sync-to-device failed: ",
@@ -1267,12 +1774,24 @@ void prepare_npu_output(const at::Tensor& tensor) {
   ensure_device_current(tensor);
 }
 
+void retire_observed_device_value(XdnaAllocation* allocation) {
+  std::shared_ptr<DeferredHostJob> reader;
+  {
+    std::lock_guard<std::mutex> guard(allocation->pending_mutex);
+    reader = allocation->pending_host_write;
+  }
+  if (!reader) return;
+  std::lock_guard<std::mutex> guard(reader->m);
+  if (reader->state == DeferredHostJob::State::Done) reader->value.reset();
+}
+
 void mark_host_dirty(const at::Tensor& tensor) {
   if (tensor.defined() && tensor.device().type() == kXdnaType) {
     auto* allocation = allocation_from_tensor(tensor);
     clear_virtual_value(allocation);
     allocation->coherency = XdnaCoherency::HostDirty;
     ++allocation->write_epoch;
+    retire_observed_device_value(allocation);
   }
 }
 
@@ -1282,6 +1801,7 @@ void mark_device_dirty(const at::Tensor& tensor) {
     clear_virtual_value(allocation);
     allocation->coherency = XdnaCoherency::DeviceDirty;
     ++allocation->write_epoch;
+    retire_observed_device_value(allocation);
   }
 }
 
@@ -1325,7 +1845,7 @@ std::shared_ptr<XdnaPoolIndex> pool_index_of(const at::Tensor& t) {
 }
 
 // A KxK stride-s pad-p stem conv's input as the 3x3 conv's rows
-// (chain_exec::stem_shift_operands), attached to the input it was made
+// (chain_exec::stem_shift_input), attached to the input it was made
 // from: its dW is the 3x3 dW of those rows (dw_by_3x3), no host im2col.
 struct XdnaStemRows {
   at::Tensor rows;
@@ -1383,7 +1903,7 @@ std::shared_ptr<XdnaPhaseRows> phase_rows_of(const at::Tensor& t) {
     return nullptr;
   return pr;
 }
-// stem_shift_operands' tap geometry: kernel row s d + a + p meets input row
+// stem_shift_input' tap geometry: kernel row s d + a + p meets input row
 // s (i + d) + a; 3x3 tap ty of shift group gy has d = ty - 1 + shift(gy),
 // shift(gy) = dmin + 3 gy + 1; groups per axis G.  Calls f(channel of (gy,
 // gx, a, b) at c = 0, ty, tx, ky, kx) for every pair inside the kernel.
@@ -1444,12 +1964,14 @@ struct XdnaAllocator final : c10::Allocator {
     }
     if (allocation->bo != nullptr) {
       release_pending_host_write(allocation);
-      bo_cache().release(CachedBo{
-          allocation->bo,
-          allocation->mapped,
-          allocation->bytes,
-          allocation->coherency == XdnaCoherency::HostDirty,
-      });
+      const bool host_dirty = allocation->coherency == XdnaCoherency::HostDirty;
+      if (allocation->dw_bias_bo) {
+        // Batch pins only read buffer.bo. Cache recycling waits for the
+        // last pin and observes the allocation's final host-dirty flag.
+        allocation->dw_bias_bo->buffer.host_dirty = host_dirty;
+      } else {
+        bo_cache().release(CachedBo{allocation->bo, allocation->mapped, allocation->bytes, host_dirty});
+      }
       allocation->bo = nullptr;
     }
     allocation->magic = 0;
@@ -1496,7 +2018,7 @@ struct XdnaAllocator final : c10::Allocator {
 
 XdnaAllocator g_xdna_allocator;
 
-XdnaAllocation* xdna_allocation_of(c10::StorageImpl* storage) {
+XdnaAllocation* xdna_allocation_of(const c10::StorageImpl* storage) {
   if (storage == nullptr || storage->data_ptr().get_deleter() != &XdnaAllocator::deleter)
     return nullptr;
   auto* a = static_cast<XdnaAllocation*>(storage->data_ptr().get_context());
@@ -1527,6 +2049,8 @@ bool tensor_view_matches(const at::Tensor& tensor, const step_graph::Tensor& vie
          tensor.storage_offset() == view.offset && c10::toString(tensor.scalar_type()) == view.dtype;
 }
 
+bool completed_gradient_rows(const at::Tensor& tensor);
+
 // Prerequisite inspection must not execute pending graph or tensor work.
 deferred_jobs::Inputs pending_dw_inputs(const at::Tensor& tensor) {
   if (!tensor.defined() || tensor.device().type() != kXdnaType) return deferred_jobs::Known{};
@@ -1543,6 +2067,7 @@ deferred_jobs::Inputs pending_dw_inputs(const at::Tensor& tensor) {
     return job->inputs;
   }
   if (allocation->pending_value.load(std::memory_order_acquire)) return deferred_jobs::Opaque{};
+  if(completed_gradient_rows(tensor)) return deferred_jobs::Known{};
   std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
   return allocation->virtual_value ? deferred_jobs::Inputs{deferred_jobs::Opaque{}}
                                    : deferred_jobs::Inputs{deferred_jobs::Known{}};
@@ -2040,6 +2565,27 @@ at::Tensor cpu_alias(const at::Tensor& t) {
   return cpu_alias_unchecked(t);
 }
 
+std::optional<at::Tensor> try_read_row_scalar(const at::Tensor& tensor);
+at::Tensor cpu_readonly(const at::Tensor& tensor) {
+  if (auto scalar=try_read_row_scalar(tensor)) return std::move(*scalar);
+  if (is_xdna(tensor)) {
+    auto* allocation = allocation_from_tensor(tensor);
+    bool rows = false;
+    {
+      std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+      rows = allocation->virtual_value && ready_row_value(*allocation->virtual_value);
+    }
+    if (rows) {
+      materialize_virtual(tensor.storage().unsafeGetStorageImpl(), allocation, true);
+      sync_host(allocation);
+      return cpu_alias_unchecked(tensor);
+    }
+  }
+  // TODO(B3/C1): other scalar formats still materialize their full parent.
+  // Replace that compatibility path when their semantic point recipes exist.
+  return cpu_alias(tensor);
+}
+
 // A copy (typically a dtype cast, e.g. autocast turning the BF16 weight gradient
 // into the FP32 parameter gradient) whose source is still a pending deferred
 // write (an NPU dW) must not force that job: the cast would end the overlap of the
@@ -2102,7 +2648,12 @@ void host_storage_copy(
   if (defer_copy_behind_pending_write(src, dst)) {
     return;
   }
-  ensure_host_current(src);
+  if (auto scalar=try_read_row_scalar(src)) {
+    cpu_alias(dst).copy_(*scalar, false);
+    mark_host_dirty(dst);
+    return;
+  }
+  auto src_cpu = cpu_readonly(src);
   if (src.numel() == 0) {
     return;
   }
@@ -2111,7 +2662,7 @@ void host_storage_copy(
       !src.is_conj() && !src.is_neg() && !dst.is_conj() && !dst.is_neg()) {
     std::memcpy(
         dst.mutable_data_ptr(),
-        src.const_data_ptr(),
+        src_cpu.const_data_ptr(),
         static_cast<size_t>(src.numel()) * src.element_size());
     mark_host_dirty(dst);
     return;
@@ -2120,11 +2671,12 @@ void host_storage_copy(
   // XDNA canonical storage is page-aligned host/SVM memory. Re-expose the
   // same bytes as non-owning CPU tensors so ATen handles dtype conversion and
   // arbitrary strides without staging allocations.
-  auto src_cpu = cpu_alias(src);
   auto dst_cpu = cpu_alias(dst);
   dst_cpu.copy_(src_cpu, false);
   mark_host_dirty(dst);
 }
+
+bool try_halfword_device_copy(const at::Tensor& src, const at::Tensor& dst);
 
 at::Tensor copy_from_and_resize(
     const at::Tensor& src,
@@ -2134,7 +2686,10 @@ at::Tensor copy_from_and_resize(
   } else {
     dst.resize_(src.sizes());
   }
-  host_storage_copy(src, dst);
+  if (!try_halfword_device_copy(src,dst)) {
+    copy_route("mapped_cpu","device copy declined (resize)");
+    host_storage_copy(src,dst);
+  }
   return dst;
 }
 
@@ -2151,7 +2706,10 @@ at::Tensor copy_from(
        src.strides().equals(dst.strides()) && src.dtype() == dst.dtype())) {
     return dst;
   }
-  host_storage_copy(src, dst);
+  if (!try_halfword_device_copy(src,dst)) {
+    copy_route("mapped_cpu","device copy declined");
+    host_storage_copy(src,dst);
+  }
   return dst;
 }
 
@@ -2377,6 +2935,13 @@ std::vector<MappedCpuSpan>& mapped_cpu_timeline_spans() {
   return *spans;
 }
 
+void record_native_span(const char* name, std::chrono::steady_clock::time_point start,
+                        std::chrono::steady_clock::time_point end) {
+  const uint64_t tid = std::hash<std::thread::id>()(std::this_thread::get_id());
+  std::lock_guard<std::mutex> guard(mapped_cpu_stats_mutex());
+  mapped_cpu_timeline_spans().push_back({tid, name, start.time_since_epoch().count(), end.time_since_epoch().count()});
+}
+
 class ScopedMappedCpu {
  public:
   explicit ScopedMappedCpu(const char* name)
@@ -2396,12 +2961,7 @@ class ScopedMappedCpu {
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             end - start_).count());
     record_mapped_cpu_ns(name_, ns);
-    if (profile_timeline()) {
-      const uint64_t tid = std::hash<std::thread::id>()(std::this_thread::get_id());
-      std::lock_guard<std::mutex> guard(mapped_cpu_stats_mutex());
-      mapped_cpu_timeline_spans().push_back(
-          {tid, name_, start_.time_since_epoch().count(), end.time_since_epoch().count()});
-    }
+    if (profile_timeline()) record_native_span(name_, start_, end);
   }
  private:
   const char* name_;
@@ -2483,8 +3043,14 @@ struct IronBuildReport {
           if (now - t0 >= seconds(2)) announce_locked();
         } else if (now - last_print >= seconds(20)) {
           last_print = now;
-          std::fprintf(stderr, "torch-xdna2: NPU kernel programs: %d/%d checked, %s elapsed\n",
-                       done, total, duration(elapsed()).c_str());
+          if (std::getenv("XDNA_LAZY_GRAPH_DEBUG")) {
+            const auto rss = execution_pipeline::parent_rss();
+            std::fprintf(stderr, "torch-xdna2: NPU kernel programs: %d/%d checked, %s elapsed, RssAnon=%lld kB RssShmem=%lld kB\n",
+                         done, total, duration(elapsed()).c_str(), rss.anon_kb, rss.shmem_kb);
+          } else {
+            std::fprintf(stderr, "torch-xdna2: NPU kernel programs: %d/%d checked, %s elapsed\n",
+                         done, total, duration(elapsed()).c_str());
+          }
           std::fflush(stderr);
         }
         cv.wait_for(lock, seconds(1));
@@ -2586,13 +3152,74 @@ void flush_for_npu_read(Conv3x3wPacked& b, const char* what) {
   b.host_dirty = false;
 }
 
-std::mutex& packed_pool_mutex() {
-  static auto* m = new std::mutex();
-  return *m;
+// Keep the three coherency classes separate but charge their idle BOs to
+// one byte budget. Live owners (including replay and published views) never
+// enter this pool and cannot be evicted.
+enum class PackedPoolKind : size_t { Input, Output, Rows };
+void destroy_pooled_packed(Conv3x3wPacked* p) noexcept {
+  auto* bo = p->bo;
+  delete p; // release sub-BO handles before the parent handle
+  if (bo) shim_bo_free(bo);
+}
+using UnpooledPacked = std::unique_ptr<Conv3x3wPacked, decltype(&destroy_pooled_packed)>;
+class PackedPool {
+ public:
+  static constexpr size_t default_limit = size_t(512) << 20;
+  explicit PackedPool(size_t limit = default_limit, bool one_per_size = false)
+      : limit_(limit), one_per_size_(one_per_size) {}
+  size_t limit() const { return limit_; }
+  UnpooledPacked take(PackedPoolKind kind, size_t bytes, const std::array<int64_t, 5>* tag = nullptr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& pool = bins_[size_t(kind)];
+    auto [first, end] = pool.equal_range(bytes);
+    if (first == end) return {nullptr, destroy_pooled_packed};
+    if (tag) {
+      const auto matching = std::find_if(first, end, [&](const auto& entry) { return entry.second->shape == *tag; });
+      if (matching != end) first = matching;
+    }
+    UnpooledPacked result(first->second, destroy_pooled_packed);
+    pool.erase(first);
+    bytes_ -= bytes;
+    return result;
+  }
+  void release(PackedPoolKind kind, Conv3x3wPacked* p) noexcept {
+    if (shim_dispatch_poisoned()) return; // an in-flight device may still use it
+    UnpooledPacked owned(p, destroy_pooled_packed);
+    try {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto& bin = bins_[size_t(kind)];
+      if (p->bytes > limit_ - bytes_ || (one_per_size_ && bin.contains(p->bytes))) return;
+      bin.emplace(p->bytes, p);
+      bytes_ += p->bytes;
+      owned.release();
+    } catch (...) { // allocation pressure must not escape a shared_ptr deleter
+    }
+  }
+  size_t bytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return bytes_;
+  }
+ private:
+  const size_t limit_;
+  const bool one_per_size_;
+  mutable std::mutex mutex_;
+  std::array<std::multimap<size_t, Conv3x3wPacked*>, 3> bins_;
+  size_t bytes_ = 0;
+};
+PackedPool& packed_buffers() {
+  static auto* pool = new PackedPool;
+  return *pool;
+}
+std::shared_ptr<Conv3x3wPacked> share_pooled_packed(UnpooledPacked owner, PackedPoolKind kind,
+                                                  PackedPool& pool = packed_buffers()) {
+  return {owner.release(), [kind, &pool](Conv3x3wPacked* p) { pool.release(kind, p); }};
 }
 
-std::multimap<size_t, Conv3x3wPacked*>& packed_pool() {
-  static auto* pool = new std::multimap<size_t, Conv3x3wPacked*>();
+PackedPool& dense_update_buffers() {
+  // Dense P/M/V generations can exceed the general 512 MiB pool by
+  // themselves. Keep just one idle BO per exact size, with a hard cap;
+  // live saved fields still prevent recycling their owning generation.
+  static auto* pool = new PackedPool(size_t(2) << 30, true);
   return *pool;
 }
 
@@ -2602,9 +3229,8 @@ std::multimap<size_t, Conv3x3wPacked*>& packed_pool() {
 // patched streams repeat, ReplayArena::Instr).  A buffer is reused only if
 // nothing else holds it any more (a result tensor kept from last step gets a
 // fresh one; its submission is then patched again).
-// A graph gets an arena from its second flush on (the first steps learn
-// shapes: each a new graph), and at most StepPlanCache::kArenas are kept (least
-// recently used freed: buffers and streams).
+// A graph records from its first qualifying flush. At most
+// StepPlanCache::kArenas are kept (least recently used freed first).
 // Instruction bytes per dispatch.  One large instruction buffer cannot be
 // placed in the driver's instruction pool even when smaller ones can (resnet18:
 // a 5.4 MB weight update failed with CREATE_BO EAGAIN after every evictor ran,
@@ -2623,7 +3249,8 @@ struct ReplayArena {
     std::shared_ptr<Conv3x3wPacked> p;
   };
   std::vector<Buf> bufs;
-  size_t next = 0;
+  size_t next = 0, retained_bytes = 0;
+  static constexpr size_t max_retained_bytes = size_t(128) << 20;
   // Per submission of the flush (in order): its program, the signature of
   // its stream keys and target addresses, its uploaded stream.
   using Instr = instruction_cache::Record;
@@ -2638,6 +3265,7 @@ struct ReplayArena {
   void clear() {
     instr.clear();
     bufs.clear();
+    retained_bytes = 0;
   }
   ~ReplayArena() { clear(); }
 
@@ -2649,17 +3277,30 @@ struct ReplayArena {
       return bufs[i].p;
     }
     auto p = fresh();
-    if (i >= bufs.size()) bufs.resize(i + 1);
-    bufs[i] = {out, p};
+    if (i < bufs.size() && bufs[i].p) {
+      retained_bytes -= bufs[i].p->bytes;
+      bufs[i] = {};
+    }
+    // Replay is an address cache, not a requirement to retain every
+    // transient BO. A fresh address invalidates the instruction signature.
+    if (bytes <= max_retained_bytes - retained_bytes) {
+      if (i >= bufs.size()) bufs.resize(i + 1);
+      bufs[i] = {out, p};
+      retained_bytes += bytes;
+    }
     return p;
   }
 };
 thread_local ReplayArena* g_replay = nullptr;
 thread_local ReplayArena::Instr* g_replay_instr = nullptr;
 std::atomic<uint64_t> g_replay_instr_clock{0};
+instruction_cache::ResidentBudget& replay_instruction_budget() {
+  static auto* budget = new instruction_cache::ResidentBudget(size_t(64) << 20);
+  return *budget;
+}
 
 std::shared_ptr<Conv3x3wPacked> acquire_packed_fresh(size_t bytes);
-std::shared_ptr<Conv3x3wPacked> acquire_npu_out_fresh(size_t bytes);
+std::shared_ptr<Conv3x3wPacked> acquire_npu_out_fresh(size_t bytes, PackedPool& pool = packed_buffers());
 std::shared_ptr<Conv3x3wPacked> acquire_packed(size_t bytes) {
   if (g_replay) return g_replay->take(false, bytes, [&] { return acquire_packed_fresh(bytes); });
   return acquire_packed_fresh(bytes);
@@ -2670,17 +3311,9 @@ std::shared_ptr<Conv3x3wPacked> acquire_npu_out(size_t bytes) {
 }
 
 std::shared_ptr<Conv3x3wPacked> acquire_packed_fresh(size_t bytes) {
-  Conv3x3wPacked* buf = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(packed_pool_mutex());
-    auto it = packed_pool().find(bytes);
-    if (it != packed_pool().end()) {
-      buf = it->second;
-      packed_pool().erase(it);
-    }
-  }
+  auto buf = packed_buffers().take(PackedPoolKind::Input, bytes);
   if (!buf) {
-    buf = new Conv3x3wPacked();
+    buf.reset(new Conv3x3wPacked());
     buf->bo = shim_bo_alloc(xdna_device(), nullptr, bytes, 2, 0);
     TORCH_CHECK(buf->bo, "failed to allocate conv3x3w input: ", shim_last_error());
     buf->ptr = shim_bo_map(buf->bo);
@@ -2688,21 +3321,7 @@ std::shared_ptr<Conv3x3wPacked> acquire_packed_fresh(size_t bytes) {
     buf->bytes = bytes;
     std::memset(buf->ptr, 0, bytes);
   }
-  return std::shared_ptr<Conv3x3wPacked>(buf, [](Conv3x3wPacked* b) {
-    if (shim_dispatch_poisoned()) return;  // a stuck command may still use it: leak
-    std::lock_guard<std::mutex> lock(packed_pool_mutex());
-    packed_pool().emplace(b->bytes, b);
-  });
-}
-
-std::mutex& out_pool_mutex() {
-  static auto* m = new std::mutex();
-  return *m;
-}
-
-std::multimap<size_t, Conv3x3wPacked*>& out_pool() {
-  static auto* pool = new std::multimap<size_t, Conv3x3wPacked*>();
-  return *pool;
+  return share_pooled_packed(std::move(buf), PackedPoolKind::Input);
 }
 
 // An NPU output buffer the CPU only ever reads.  Host memory is not coherent
@@ -2710,18 +3329,10 @@ std::multimap<size_t, Conv3x3wPacked*>& out_pool() {
 // recycled tensor) can be written back after the NPU wrote it, silently
 // replacing its result.  So outputs never come from the tensor allocator, and
 // a new buffer is flushed once.
-std::shared_ptr<Conv3x3wPacked> acquire_npu_out_fresh(size_t bytes) {
-  Conv3x3wPacked* buf = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(out_pool_mutex());
-    auto it = out_pool().find(bytes);
-    if (it != out_pool().end()) {
-      buf = it->second;
-      out_pool().erase(it);
-    }
-  }
+std::shared_ptr<Conv3x3wPacked> acquire_npu_out_fresh(size_t bytes, PackedPool& pool) {
+  auto buf = pool.take(PackedPoolKind::Output, bytes);
   if (!buf) {
-    buf = new Conv3x3wPacked();
+    buf.reset(new Conv3x3wPacked());
     buf->bo = shim_bo_alloc(xdna_device(), nullptr, bytes, 2, 0);
     TORCH_CHECK(buf->bo, "failed to allocate conv3x3w output: ", shim_last_error());
     buf->ptr = shim_bo_map(buf->bo);
@@ -2731,11 +3342,7 @@ std::shared_ptr<Conv3x3wPacked> acquire_npu_out_fresh(size_t bytes) {
                 "failed to sync conv3x3w output: ", shim_last_error());
   }
   buf->host_dirty = false;  // the CPU only reads it
-  return std::shared_ptr<Conv3x3wPacked>(buf, [](Conv3x3wPacked* b) {
-    if (shim_dispatch_poisoned()) return;  // a stuck command may still use it: leak
-    std::lock_guard<std::mutex> lock(out_pool_mutex());
-    out_pool().emplace(b->bytes, b);
-  });
+  return share_pooled_packed(std::move(buf), PackedPoolKind::Output, pool);
 }
 
 // XDNA_CONV_DIRECT_INPUT=0 turns stage 6 off (convs pack every input).
@@ -2764,23 +3371,9 @@ bool conv_prologue_enabled() {
 // whenever its geometry tag (B, row stride, H, W) changes; a reader flushes
 // it to the device before a dispatch.
 std::shared_ptr<Conv3x3wPacked> acquire_rows_buffer(size_t bytes, std::array<int64_t, 5> tag) {
-  static auto* mutex = new std::mutex();
-  static auto* pool = new std::multimap<size_t, Conv3x3wPacked*>();
-  Conv3x3wPacked* buf = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(*mutex);
-    auto range = pool->equal_range(bytes);
-    auto pick = range.first;
-    for (auto it = range.first; it != range.second; ++it) {
-      if (it->second->shape == tag) { pick = it; break; }
-    }
-    if (pick != range.second) {
-      buf = pick->second;
-      pool->erase(pick);
-    }
-  }
+  auto buf = packed_buffers().take(PackedPoolKind::Rows, bytes, &tag);
   if (!buf) {
-    buf = new Conv3x3wPacked();
+    buf.reset(new Conv3x3wPacked());
     buf->bo = shim_bo_alloc(xdna_device(), nullptr, bytes, 2, 0);
     TORCH_CHECK(buf->bo, "failed to allocate conv rows: ", shim_last_error());
     buf->ptr = shim_bo_map(buf->bo);
@@ -2796,11 +3389,7 @@ std::shared_ptr<Conv3x3wPacked> acquire_rows_buffer(size_t bytes, std::array<int
     std::lock_guard<std::mutex> lock(buf->subs_mutex);
     buf->host_dirty = true;  // its new writer writes it next
   }
-  return std::shared_ptr<Conv3x3wPacked>(buf, [](Conv3x3wPacked* b) {
-    if (shim_dispatch_poisoned()) return;  // a stuck command may still use it: leak
-    std::lock_guard<std::mutex> lock(*mutex);
-    pool->emplace(b->bytes, b);
-  });
+  return share_pooled_packed(std::move(buf), PackedPoolKind::Rows);
 }
 
 // Width tiling: images wider than 64 run as S vertical strips of `so` output
@@ -2842,8 +3431,7 @@ Conv3x3wStrips conv3x3w_strips(int64_t w) {
 struct ConvPackInput {
   std::shared_ptr<XdnaVirtualValue> lazy;
   std::vector<XdnaLazySegment> segments;
-  std::vector<std::shared_ptr<XdnaConvRows>> rows_alive;
-  std::vector<XdnaPackSegment> segs;
+  PackedSegments packed;
 };
 
 ConvPackInput conv_pack_input(const at::Tensor& t) {
@@ -2856,7 +3444,7 @@ ConvPackInput conv_pack_input(const at::Tensor& t) {
     auto x = cpu_alias(t);
     in.segments.push_back(plain_segment(x.is_contiguous() ? x : x.contiguous()));
   }
-  in.segs = pack_segments(in.segments, &in.rows_alive);
+  in.packed = pack_segments(in.segments);
   return in;
 }
 
@@ -2873,7 +3461,7 @@ void pack_conv3x3w_input(Conv3x3wPacked& buf, const ConvPackInput& x, at::IntArr
   const auto g = conv3x3w_strips(shape[3]);
   const int64_t groups = (shape[0] * g.s * (shape[2] + 2) * (g.wg + 2) + 2047) / 2048;
   xdna_conv3x3w_pack_segments_bf16(
-      x.segs.data(), int(x.segs.size()), static_cast<uint16_t*>(buf.ptr),
+      x.packed.values.data(), int(x.packed.values.size()), static_cast<uint16_t*>(buf.ptr),
       int(shape[0]), int(shape[1]), int(shape[2]), int(shape[3]), int(g.s), int(g.so),
       halo_zero ? 1 : 0, int(chunks), 0, int(groups));
   TORCH_CHECK(shim_bo_sync_to_device(buf.bo) == 0,
@@ -3049,6 +3637,29 @@ std::atomic<bool> g_conv_engines{false};
 // A deferred NPU dW: the packed X and dY (or their rows, stage 6), held until
 // the gradient's first reader runs it.  No tensors: the operands are
 // snapshotted when backward runs.
+struct Conv3x3wDwInputs {
+  std::shared_ptr<XdnaConvRows> input, gradient;
+};
+struct CapturedDwRows {
+  std::shared_ptr<XdnaConvRows> rows;
+  explicit CapturedDwRows(std::shared_ptr<XdnaConvRows> value):rows(std::move(value)) {
+    TORCH_CHECK(rows,"captured dW operand has no rows");
+  }
+};
+using DwOperand=std::variant<at::Tensor,CapturedDwRows>;
+struct DwOperands {DwOperand input,gradient;};
+DwOperand dw_operand(const at::Tensor& tensor,const std::shared_ptr<XdnaConvRows>& rows) {
+  return rows ? DwOperand{CapturedDwRows{rows}} : DwOperand{tensor};
+}
+struct OrderedDwBias {
+  program_stream::Stream stream;
+  at::Tensor original;
+  std::optional<allocation_version::Stamp> stamp;
+  std::optional<XdnaConvRows> rows;
+  std::shared_ptr<Conv3x3wPacked> partials;
+  uint64_t offset;
+};
+
 struct Conv3x3wDwJob {
   // A scalar invocation identity, not a retained node. Clearing completed
   // operands also clears this origin; missing origin never means no work.
@@ -3057,9 +3668,60 @@ struct Conv3x3wDwJob {
   std::shared_ptr<const deferred_batches::Bound> batch;  // metadata only, bound before a pending job is claimed
   std::shared_ptr<Conv3x3wPacked> x_buf, d_buf;
   std::shared_ptr<XdnaConvRows> x_rows, d_rows;
+  std::weak_ptr<DwBiasBo> bias_target;
+  std::optional<OrderedDwBias> ordered_bias;
 };
 
 using Conv3x3wDwPlan = dw_stream::Plan;
+
+at::Tensor xdna_empty_like_shape(c10::SymIntArrayRef sizes, at::ScalarType dtype);
+
+at::Tensor attach_dw_bias(Conv3x3wDwJob& job, int64_t channels) {
+  const dw_stream::BiasSum layout(channels);
+  auto padded = xdna_empty_like_shape({c10::SymInt(layout.output_bytes() / 2)}, at::kBFloat16);
+  prepare_npu_output(padded);
+  auto* allocation = allocation_from_tensor(padded);
+  auto owner = std::make_shared<DwBiasBo>();
+  owner->buffer = CachedBo{allocation->bo, allocation->mapped, allocation->bytes, false};
+  allocation->dw_bias_bo = owner;
+  job.bias_target = owner;
+  // Adopt a unique logical root, not an AD view of the padded allocation.
+  padded.unsafeGetTensorImpl()->set_sizes_contiguous({channels});
+  return padded;
+}
+
+struct DwBiasDeviceValue final : deferred_jobs::DeviceValue {
+  std::shared_ptr<DeferredHostJob> computation;
+  std::shared_ptr<DwBiasBo> owner;
+  allocation_version::Stamp stamp;
+  int64_t channels;
+  DwBiasDeviceValue(std::shared_ptr<DeferredHostJob> job, std::shared_ptr<DwBiasBo> buffer,
+                    allocation_version::Stamp version, int64_t count)
+      : computation(std::move(job)), owner(std::move(buffer)), stamp(std::move(version)), channels(count) {}
+};
+
+void bind_dw_bias(const at::Tensor& bias, const std::shared_ptr<DeferredHostJob>& computation) {
+  if (!bias.defined()) return;
+  auto reader = std::make_shared<DeferredHostJob>([computation] { computation->run_or_wait(); });
+  reader->inputs = computation->inputs;
+  set_pending_host_write(bias, reader);
+  mark_device_dirty(bias);
+  auto* allocation=allocation_from_tensor(bias);
+  std::lock_guard<std::mutex> lock(reader->m);
+  reader->value=std::make_shared<const DwBiasDeviceValue>(computation,allocation->dw_bias_bo,
+      allocation_stamp(*allocation),bias.size(0));
+}
+std::shared_ptr<Conv3x3wDwJob> make_dw_job(const Conv3x3wDwPlan& plan,const DwOperands& operands,Conv3x3wDwInputs rows) {
+  auto job=std::make_shared<Conv3x3wDwJob>();
+  job->x_rows=std::move(rows.input);job->d_rows=std::move(rows.gradient);
+  job->producer=planned_deferred_producer("dw");job->program=planned_dw_program();
+  if (job->producer) g_planned_dw_job_origins.fetch_add(1,std::memory_order_relaxed);
+  if (!plan.x_rs)
+    if (const auto* input=std::get_if<at::Tensor>(&operands.input)) job->x_buf=take_packed(*input,plan.chunks);
+  return job;
+}
+struct DwInputPreparation;
+Conv3x3wDwInputs prepare_dw_field_inputs(const Conv3x3wDwPlan& geometry,Conv3x3wDwInputs published={});
 
 // conv3x3w_dw.S2_COLS: dW column -> (phase, kernel row on the half grid).
 constexpr int kDwStride2Cols[6][2] = {{0, 1}, {1, 1}, {2, 0}, {2, 1}, {3, 0}, {3, 1}};
@@ -3073,11 +3735,12 @@ bool npu_adam_weight(const at::Tensor& weight);  // adam_engine: its optimizer s
 struct ChainProgram {
   std::string name;
   std::optional<program_kernel::Identity> program;
-  // Guards words and instr: the weight-update program is also submitted from
-  // the async dW helper thread (run_dw_batch).
+  // Guards dispatch state: the weight-update program is also submitted
+  // from the async dW helper thread (run_dw_batch).
   std::mutex mutex;
-  std::map<std::string, std::vector<uint32_t>> words;
+  std::filesystem::path directory;  // verified source-bound stream binaries
   std::vector<InstrPiece> instr;  // the last submission's dispatches (outside a replay arena)
+  bool stream_uploads = false;
   bool xclbin_requested = false;
   std::optional<StreamScratchBinding> scratch_binding;
   std::shared_ptr<Conv3x3wPacked> scratch;
@@ -3099,7 +3762,7 @@ void register_chain_program(ChainProgram* prog) {
       for (auto* p : *programs) {
         if (p == g_submitting) continue;
         std::unique_lock<std::mutex> busy(p->mutex, std::try_to_lock);
-        if (!busy || p->instr.empty()) continue;
+        if (!busy || std::none_of(p->instr.begin(), p->instr.end(), [](const auto& pc) { return pc.bo; })) continue;
         for (auto& pc : p->instr)
           if (pc.bo) shim_bo_free(pc.bo);
         p->instr.clear();
@@ -3114,6 +3777,8 @@ void register_chain_program(ChainProgram* prog) {
   if (std::find(programs->begin(), programs->end(), prog) == programs->end()) programs->push_back(prog);
 }
 
+#include "determinism_fixture.h"
+
 // Stream joining and submission (defined with the chain executor; every
 // engine family's submissions go through submit()).
 namespace chain_exec {
@@ -3125,10 +3790,11 @@ using Targets = std::map<uint32_t, std::vector<Target>>;
 void patch_targets(std::vector<uint32_t>& w, const Targets& t, ShimBo* base);
 void join(std::vector<uint32_t>& out, const std::vector<uint32_t>& s);
 using StreamList = program_stream::StreamList;
-void submit(ChainProgram& prog, const StreamList& stream, std::vector<Targets>& targets, ShimBo* base,
+void submit(ChainProgram& prog, std::span<const program_stream::Stream> stream, std::vector<Targets>& targets, ShimBo* base,
             const char* phase);
 }  // namespace chain_exec
 
+class DeferredDwRows;
 struct XdnaConv3x3wDwRuntime {
   static constexpr int64_t kKStep = dw_stream::kKStep;
   static constexpr int64_t kGroupOutRows = dw_stream::kGroupOutRows;
@@ -3136,8 +3802,8 @@ struct XdnaConv3x3wDwRuntime {
   // Beyond 15 chunks a packed operand's fill takes one group per task
   // (conv3x3w_dw.py per_task: the shim stride limit).
   static constexpr int64_t kMaxChunks = dw_stream::kMaxChunks;
-  static constexpr int64_t kAcc = 3 * 64 * 32;
-  static constexpr int64_t kCols = 6, kRows = 4;
+  static constexpr int64_t kAcc = dw_output_layout::core_values;
+  static constexpr int64_t kCols = dw_output_layout::columns, kRows = dw_output_layout::rows;
 
   std::mutex mutex;
 
@@ -3182,9 +3848,32 @@ struct XdnaConv3x3wDwRuntime {
     return pr ? pr->phases : at::Tensor();
   }
 
+  static std::optional<dw_stream::DirectRows> describe_row_input(
+      const Conv3x3wDwPlan& p,const XdnaConvRows& rows,int64_t channels) {
+    if (!rows.npu || !rows.npu->ptr || !rows.base || rows.row_stride<=0 || rows.margin<0 ||
+        channels<=0 || channels>dw_stream::kMaxDirectInputChunks*kKStep) return std::nullopt;
+    const auto base=reinterpret_cast<uintptr_t>(rows.base),buffer=reinterpret_cast<uintptr_t>(rows.npu->ptr);
+    if (base<buffer || (base-buffer)%sizeof(uint16_t)) return std::nullopt;
+    try {
+      const auto margin=adam_layout::layout_product(rows.margin,rows.row_stride);
+      const auto start=(base-buffer)/sizeof(uint16_t);
+      if (uint64_t(margin)>start) return std::nullopt;
+      const auto span=adam_layout::layout_product(
+          adam_layout::layout_sum(adam_layout::layout_product(p.groups,kGroupOutRows),dw_stream::direct_tail(p.wp)),rows.row_stride);
+      const int64_t stride=channels>rows.row_stride ? rows.block_stride : 0;
+      if (stride && stride<span) return std::nullopt;
+      const auto last=adam_layout::layout_product(((channels+63)/64-1)*64/rows.row_stride,stride);
+      const auto extent=adam_layout::layout_sum(last,span);
+      const auto first=start-uint64_t(margin),capacity=rows.npu->bytes/sizeof(uint16_t);
+      if (rows.strips!=p.strips || rows.wp!=p.wp || first>capacity || uint64_t(extent)>capacity-first) return std::nullopt;
+      return dw_stream::DirectRows{rows.row_stride,stride};
+    } catch (const std::invalid_argument&) {return std::nullopt;}
+      catch (const std::overflow_error&) {return std::nullopt;}
+  }
+
   // Actual published rows can run pending materialization. This is execution
   // preparation, never a shape/layout query during whole-step lowering.
-  static void prepare_row_inputs(Conv3x3wDwPlan& p, const at::Tensor& input, const at::Tensor& grad_output) {
+  static Conv3x3wDwInputs prepare_row_inputs(Conv3x3wDwPlan& p,const DwOperands& operands) {
     // Stage 6: operands still in directly readable rows are read there (the
     // forward or dX conv read them the same way and packed nothing).  Only
     // rows on this plan's grid (wp, strips). A stride-1 grid wider than one
@@ -3194,33 +3883,37 @@ struct XdnaConv3x3wDwRuntime {
     // row (operand_bo): all inside the buffer.
     // Rows of more channels than one row hold are 128-channel blocks: the
     // stream steps block_stride elements per block (conv_direct_input).
-    auto block_stride = [](const XdnaConvRows& r, int64_t channels) {
-      return channels > r.row_stride ? r.block_stride : int64_t(0);
-    };
-    auto on_grid = [&](const XdnaConvRows& r, int64_t channels) {
-      const auto row0 = size_t(r.base - r.margin * r.row_stride - static_cast<const uint16_t*>(r.npu->ptr)) * 2;
-      const int64_t rows = (p.groups * kGroupOutRows + dw_stream::direct_tail(p.wp)) * r.row_stride;
-      const int64_t bs = block_stride(r, channels);
-      if (bs && bs < rows) return false;  // blocks must not overlap the read window
-      const int64_t last = bs ? ((channels + 63) / 64 - 1) * 64 / r.row_stride * bs : 0;
-      return r.strips == p.strips && r.wp == p.wp && row0 + size_t(last + rows) * 2 <= r.npu->bytes;
-    };
-    if (const auto x = direct_x(p, input); x.defined()) {
-      if (auto r = conv_direct_input(x, true); r && on_grid(*r, x.size(1))) {
-        p.x_rs = r->row_stride;
-        p.x_bs = block_stride(*r, x.size(1));
+    const auto capture=[&](const DwOperand& operand,bool input,int64_t channels) {
+      std::shared_ptr<XdnaConvRows> rows;
+      if (const auto* captured=std::get_if<CapturedDwRows>(&operand)) rows=captured->rows;
+      else {
+        const auto& tensor=std::get<at::Tensor>(operand);
+        const auto source=input ? direct_x(p,tensor) : tensor;
+        if (source.defined()) rows=conv_direct_input(source,true);
       }
+      const auto layout=rows ? describe_row_input(p,*rows,channels) : std::nullopt;
+      TORCH_CHECK(layout || !std::holds_alternative<CapturedDwRows>(operand),
+                  "captured dW rows differ from their declared grid");
+      if (!layout) rows.reset();
+      else if (input) {p.x_rs=layout->stride;p.x_bs=layout->block_stride;}
+      else {p.d_rs=layout->stride;p.d_bs=layout->block_stride;}
+      return rows;
+    };
+    Conv3x3wDwInputs result{capture(operands.input,true,p.cin),capture(operands.gradient,false,p.cout)};
+    // Wide grids and extended input-channel passes have no packed X format.
+    // Missing boundary rows use the existing host-written direct format.
+    if ((p.wp > dw_stream::kMaxPackedWp || p.chunks > dw_stream::kMaxChunks) && !p.x_rs) {
+      p.x_rs = p.chunks * kKStep; p.x_host = true;
     }
-    if (auto r = conv_direct_input(grad_output, true); r && on_grid(*r, grad_output.size(1))) {
-      p.d_rs = r->row_stride;
-      p.d_bs = block_stride(*r, grad_output.size(1));
-    }
-    // A wide grid has no packed format: the host writes direct rows instead
-    // (pack_operands), all chunks in one row.
     if (p.wp > dw_stream::kMaxPackedWp) {
-      if (!p.x_rs) { p.x_rs = p.chunks * kKStep; p.x_host = true; }
       if (!p.d_rs) { p.d_rs = p.cochunks * kKStep; p.d_host = true; }
     }
+    return result;
+  }
+
+  static Conv3x3wDwInputs prepare_row_inputs(Conv3x3wDwPlan& p,const at::Tensor& input,const at::Tensor& gradient,
+                                            const Conv3x3wDwInputs& prepared={}) {
+    return prepare_row_inputs(p,{dw_operand(input,prepared.input),dw_operand(gradient,prepared.gradient)});
   }
 
   static void describe_passes(Conv3x3wDwPlan& p) {
@@ -3262,18 +3955,11 @@ struct XdnaConv3x3wDwRuntime {
   // deferred dW then reads neither tensor, so later writes to them (in-place
   // ops, dY reuse) cannot change the gradient.  x_buf / d_buf are the copies
   // the forward and dX runs already packed, else null and packed here.
-  void pack_operands(const at::Tensor& input, const at::Tensor& grad_output,
-                     const Conv3x3wDwPlan& p, Conv3x3wDwJob& job) {
+  void pack_operands(const DwOperands& operands,const Conv3x3wDwPlan& p,Conv3x3wDwJob& job) {
     auto& x_buf = job.x_buf;
     auto& d_buf = job.d_buf;
-    // Rows read directly are immutable snapshots already (host rows are never
-    // written after their kernel ran).
-    if (p.x_rs) {
-      const auto x = direct_x(p, input);
-      if (x.defined()) job.x_rows = conv_direct_input(x, true);
-    }
+    // Row capture already selected and retained these exact immutable operands.
     const bool x_phases = p.stride2;
-    if (p.d_rs) job.d_rows = conv_direct_input(grad_output, true);
     TORCH_CHECK(bool(job.x_rows) == (p.x_rs && !p.x_host) && bool(job.d_rows) == (p.d_rs && !p.d_host),
                 "XDNA conv3x3w_dw: direct operands changed after planning");
     xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
@@ -3281,8 +3967,11 @@ struct XdnaConv3x3wDwRuntime {
     // neighbours) does not have: repack it.
     if (p.strips > 1) d_buf.reset();
     // rows_stride > 0: host-written direct rows of that stride (a wide grid).
-    auto pack = [&](std::shared_ptr<Conv3x3wPacked>& buf, const at::Tensor& t, int64_t chunks,
+    auto pack = [&](std::shared_ptr<Conv3x3wPacked>& buf,const DwOperand& operand,const char* role,int64_t chunks,
                     bool halo_zero, bool phases, int64_t rows_stride) {
+      const auto* tensor=std::get_if<at::Tensor>(&operand);
+      TORCH_CHECK(tensor,"captured dW rows cannot fall back to tensor packing");
+      const auto& t=*tensor;
       if (rows_stride) buf.reset();  // a packed copy has the other format
       if (buf) return;
       ScopedMappedCpu pack_phase("npu_conv3x3w.dw.pack");
@@ -3299,12 +3988,12 @@ struct XdnaConv3x3wDwRuntime {
         } else if (value) {
           form = std::to_string(value->segments.size()) + " segment(s)";
           for (const auto& sg : value->segments)
-            form += std::string(" [") + (sg.scale.empty() ? "" : "affine ") + (sg.act == XdnaAct::None ? "" : "act ") +
+            form += std::string(" [") + (sg.affine ? "affine " : "") + (sg.act == XdnaAct::None ? "" : "act ") +
                     (sg.up != 1 ? "up " : "") + (virtual_value_of(sg.source) && virtual_value_of(sg.source)->rows ? "of rows" : "of a tensor") + "]";
         }
         const char* why = form.c_str();
         std::fprintf(stderr, "lazy dW packs %s %s on the host: %s (dW grid wp %lld strips %lld; rows wp %lld strips %lld)\n",
-                     &t == &input ? "X" : "dY", c10::str(t.sizes()).c_str(), why, (long long)p.wp, (long long)p.strips,
+                     role, c10::str(t.sizes()).c_str(), why, (long long)p.wp, (long long)p.strips,
                      (long long)(rows ? rows->wp : 0), (long long)(rows ? rows->strips : 0));
       }
       // A lazy X is packed from its sources, as the forward pack does: never
@@ -3319,21 +4008,21 @@ struct XdnaConv3x3wDwRuntime {
         std::memset(buf->ptr, 0, bytes);
         // Not a packed copy: a later pack of this pooled buffer must zero it.
         buf->shape = {-1, 0, 0, 0, 0};
-        xdna_rows_pack_segments_bf16(t_in.segs.data(), int(t_in.segs.size()), static_cast<uint16_t*>(buf->ptr),
+        xdna_rows_pack_segments_bf16(t_in.packed.values.data(), int(t_in.packed.values.size()), static_cast<uint16_t*>(buf->ptr),
                                      int(t.size(0)), int(t.size(1)), int(p.h), int(p.w), int(p.wp), int(rows_stride));
         TORCH_CHECK(shim_bo_sync_to_device(buf->bo) == 0, "failed to sync conv3x3w_dw rows: ", shim_last_error());
         return;
       }
       std::vector<int64_t> sizes(t.sizes().begin(), t.sizes().end());
       if (phases) {
-        t_in.segs = stride2_phases(t_in.segs, p.real_cin);
+        t_in.packed.values = stride2_phases(t_in.packed.values, p.real_cin);
         sizes = {p.batch, p.cin, p.h, p.w};
       }
       buf = acquire_packed(static_cast<size_t>(p.groups * chunks * kGroupRows * kKStep * 2));
       pack_conv3x3w_input(*buf, t_in, sizes, chunks, halo_zero);
     };
-    if (!p.x_rs || p.x_host) pack(x_buf, input, p.chunks, false, x_phases, p.x_host ? p.x_rs : 0);
-    if (!p.d_rs || p.d_host) pack(d_buf, grad_output, p.cochunks, true, false, p.d_host ? p.d_rs : 0);
+    if (!p.x_rs || p.x_host) pack(x_buf, operands.input,"X",p.chunks, false, x_phases, p.x_host ? p.x_rs : 0);
+    if (!p.d_rs || p.d_host) pack(d_buf, operands.gradient,"dY",p.cochunks, true, false, p.d_host ? p.d_rs : 0);
   }
 
   // The device buffer of an operand: packed, or rows from padded row 0
@@ -3355,37 +4044,26 @@ struct XdnaConv3x3wDwRuntime {
   // C [6 col][4 row][3 dx][8 ci blk][4 co blk][8 ci][8 co] fp32 of pass i
   // into gw [cout][cin][3][3] bf16 (stride 2: the phase conv's dW); column =
   // 3 * local input chunk + dy, row = 32-channel slice of the 128 outputs.
+  static dw_output_layout::Pass describe_output_pass(const Conv3x3wDwPlan& p, size_t i) {
+    if (p.chunks <= 0 || p.cochunks <= 0 || p.chunks > (p.stride2 ? kMaxChunks : dw_stream::kMaxDirectInputChunks) || p.cochunks > kMaxChunks ||
+        (p.stride2 && p.chunks % 4)) throw std::invalid_argument("invalid dW output pass geometry");
+    const int64_t input_passes = p.stride2 ? p.chunks / 4 : ceil_div(p.chunks, 2);
+    const int64_t output_passes = ceil_div(p.cochunks, 2);
+    if (i >= size_t(input_passes * output_passes)) throw std::out_of_range("dW output pass index");
+    const int64_t ci_pass = static_cast<int64_t>(i) / output_passes;
+    const int64_t co_pass = static_cast<int64_t>(i) % output_passes;
+    std::array<dw_output_layout::Column, dw_output_layout::columns> columns;
+    for (int64_t col = 0; col < kCols; ++col)
+      columns[size_t(col)] = {
+          p.stride2 ? (kDwStride2Cols[col][0] * (p.chunks / 4) + ci_pass) * 64 : (2 * ci_pass + col / 3) * 64,
+          p.stride2 ? kDwStride2Cols[col][1] : col % 3};
+    return {p.cin, p.cout, 2 * co_pass * 64, columns};
+  }
   static void unpack_pass(uint16_t* gw, const Conv3x3wDwPlan& p, size_t i, const float* cf) {
-    const int64_t ci_pass = static_cast<int64_t>(i) / ceil_div(p.cochunks, 2);
-    const int64_t co_pass = static_cast<int64_t>(i) % ceil_div(p.cochunks, 2);
-    for (int64_t col = 0; col < kCols; ++col) {
-      // Stride 2 (--s2): column col holds phase kDwStride2Cols[col][0] of
-      // real chunk ci_pass at kernel row kDwStride2Cols[col][1].
-      const int64_t ci0 = p.stride2
-          ? (kDwStride2Cols[col][0] * (p.chunks / 4) + ci_pass) * 64
-          : (2 * ci_pass + col / 3) * 64;
-      const int64_t dy = p.stride2 ? kDwStride2Cols[col][1] : col % 3;
-      if (ci0 >= p.cin) continue;
-      for (int64_t row = 0; row < kRows; ++row) {
-        const int64_t co0 = 2 * co_pass * 64 + row * 32;
-        if (co0 >= p.cout) continue;
-        const float* t = cf + (col * kRows + row) * kAcc;
-        for (int64_t dx = 0; dx < 3; ++dx)
-          for (int64_t cib = 0; cib < 8; ++cib)
-            for (int64_t cob = 0; cob < 4; ++cob)
-              for (int64_t a = 0; a < 8; ++a) {
-                const int64_t ci = ci0 + cib * 8 + a;
-                if (ci >= p.cin) continue;
-                const float* src = t + (((dx * 8 + cib) * 4 + cob) * 8 + a) * 8;
-                for (int64_t e = 0; e < 8; ++e) {
-                  const int64_t co = co0 + cob * 8 + e;
-                  if (co >= p.cout) continue;
-                  gw[((co * p.cin + ci) * 3 + dy) * 3 + dx] =
-                      c10::BFloat16(src[e]).x;
-                }
-              }
-      }
-    }
+    const auto layout = describe_output_pass(p, i);
+    layout.for_each_value([&](int64_t source, int64_t destination) {
+      gw[destination] = c10::BFloat16(cf[source]).x;
+    });
   }
   // The passes' _g streams (conv3x3w_dw --g-state): the dW written into the
   // G slots of a parameter's optimizer state s (adam.py's order), no
@@ -3405,7 +4083,8 @@ struct XdnaConv3x3wDwRuntime {
   // entries of a weight-update submission on `prog` ("dw:" keys).
   // The selected image loads their words (selected_chain_program).
   void pass_entries(chain_exec::StreamList& stream, std::vector<chain_exec::Targets>& targets,
-                    ShimBo* c_out, uint64_t off, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
+                    ShimBo* c_out, uint64_t off, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job,
+                    ShimBo* bias_bo = nullptr) {
     ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows, p.chunks, p.x_bs);
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows, p.cochunks, p.d_bs);
     for (size_t i = 0; i < p.passes.size(); ++i) {
@@ -3413,23 +4092,64 @@ struct XdnaConv3x3wDwRuntime {
       const auto name = program_stream::catalogue().submission_key("conv3x3w_dw", key);
       stream.push_back({"conv3x3w_dw", name, p.passes[i].second, {}});
       targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{c_out, off + i * kPassBytes}}}});
+      if (bias_bo && i < size_t(ceil_div(p.cochunks, 2))) {
+        const dw_stream::BiasSum bias(p.cout);
+        const auto with_bias = bias.attach(p.passes[i]);
+        stream.back().key = program_stream::catalogue().submission_key("conv3x3w_dw", with_bias.first);
+        stream.back().arguments = with_bias.second;
+        targets.back()[4] = {{bias_bo, uint64_t(bias.offset_bytes(i))}};
+      }
     }
   }
+  // Tee the same completed producer tiles into a flat member's G. The raw
+  // result is still written, so saved host readers never depend on mutable S.
+  void flat_pass_entries(chain_exec::StreamList& stream, std::vector<chain_exec::Targets>& targets,
+                         ShimBo* c_out, uint64_t off, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job,
+                         const dw_stream::FlatGradient& flat, ShimBo* state, uint64_t state_offset, ShimBo* bias_bo = nullptr) {
+    flat.validate(p);
+    TORCH_CHECK(state, "flat dW output has no state buffer");
+    const size_t first = stream.size();
+    pass_entries(stream, targets, c_out, off, p, job, bias_bo);
+    for (size_t i = first; i < stream.size(); ++i) {
+      const auto output = flat.pass(p.passes[i - first]);
+      const auto final = targets[i].count(4) ? dw_stream::BiasSum(p.cout).attach({output.key, output.args}) :
+                                             dw_stream::Pass{output.key, output.args};
+      stream[i].key = program_stream::catalogue().submission_key("conv3x3w_dw", final.first);
+      stream[i].arguments = final.second;
+      stream[i].shared_arguments.reset();
+      targets[i][3] = {{state, state_offset}};
+    }
+  }
+
   // A weight's dW passes into its state S, as entries of a weight-update
   // submission ("dw:" keys).
   void state_pass_entries(chain_exec::StreamList& stream,
                           std::vector<chain_exec::Targets>& targets, ShimBo* s, const Conv3x3wDwPlan& p,
-                          const Conv3x3wDwJob& job) {
+                          const Conv3x3wDwJob& job, ShimBo* raw = nullptr, uint64_t raw_offset = 0, ShimBo* bias_bo = nullptr) {
     ShimBo* x_bo = operand_bo(p, job.x_buf, job.x_rows, p.chunks, p.x_bs);
     ShimBo* d_bo = operand_bo(p, job.d_buf, job.d_rows, p.cochunks, p.d_bs);
+    size_t i = 0;
     for (const auto& pass : p.passes) {
-      const auto state = dw_stream::state_pass(pass);
+      const auto state = dw_stream::state_pass(pass, raw != nullptr);
       const auto name = program_stream::catalogue().submission_key("conv3x3w_dw", state.key);
       stream.push_back({"conv3x3w_dw", name, state.args, {}});
       targets.push_back({{0, {{x_bo, 0}}}, {1, {{d_bo, 0}}}, {2, {{s, 0}}}});
+      if (raw) {
+        targets.back().emplace(3, std::vector<chain_exec::Target>{{raw, raw_offset}});
+        raw_offset += kPassBytes;
+      }
+      if (bias_bo && i < size_t(ceil_div(p.cochunks, 2))) {
+        const dw_stream::BiasSum bias(p.cout);
+        const auto with_bias = bias.attach({state.key, state.args});
+        stream.back().key = program_stream::catalogue().submission_key("conv3x3w_dw", with_bias.first);
+        stream.back().arguments = with_bias.second;
+        targets.back()[4] = {{bias_bo, uint64_t(bias.offset_bytes(i))}};
+      }
+      ++i;
     }
   }
-  void compute_state(ShimBo* s, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job);
+  void compute_state(std::shared_ptr<Conv3x3wPacked> s, const Conv3x3wDwPlan& p,
+                     std::shared_ptr<Conv3x3wDwJob> job, std::shared_ptr<DeferredDwRows> rows);
 
   // w[co][ci][dy][dx] is the phase conv's weight at the one (phase, tap)
   // that reads kernel index (dy, dx).
@@ -3452,11 +4172,33 @@ std::unique_ptr<XdnaConv3x3wDwRuntime>& conv3x3w_dw_runtime_slot() {
   return *slot;
 }
 
+instruction_cache::Templates& instruction_templates() {
+  static auto* cache = new instruction_cache::Templates(size_t(256) << 20);
+  return *cache;
+}
+struct InstructionAsset {std::string path, key;};
+InstructionAsset instruction_asset(const ChainProgram& program, const program_stream::Stream& entry) {
+  auto path = (program.directory / (program_stream::catalogue().compiler_key(entry) + ".bin")).string();
+  const auto& abi = std::get<program_kernel::Compiled>(program.program->contract).abi;
+  auto key = abi + '\n' + path;
+  return {std::move(path), std::move(key)};
+}
+instruction_cache::Templates::Lease load_instruction_template(const InstructionAsset& asset) {
+  auto& cache = instruction_templates();
+  if (auto words = cache.find(asset.key)) return words;
+  const auto& path = asset.path;
+  auto blob = XdnaGemmRuntime::read_file(path);
+  TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "selected stream is not word aligned: ", path);
+  auto words = std::make_shared<instruction_cache::Templates::Words>(blob.size() / 4);
+  std::memcpy(words->data(), blob.data(), blob.size());
+  return cache.remember(asset.key, std::move(words));
+}
+
 // Compatibility dW/Adam grouping remains until the plan supplies each
 // stream's selected image. Physical context addresses are not identities.
 // Streams lower at the selected image's final ABI, and a chosen image is never
 // replaced by a per-submission choice.
-ChainProgram* selected_chain_program(const program_selection::Program& selected, const program_stream::StreamList& stream) {
+ChainProgram* selected_chain_program(const program_selection::Program& selected, std::span<const program_stream::Stream> stream) {
   static std::mutex mutex;  // main thread and the async dW helper
   static auto* programs = new std::map<program_kernel::Identity, ChainProgram>();  // process lifetime
   ChainProgram* prog;
@@ -3464,32 +4206,230 @@ ChainProgram* selected_chain_program(const program_selection::Program& selected,
     std::lock_guard<std::mutex> lock(mutex);
     prog = &(*programs)[selected.identity];
     if (!prog->program) {
-      prog->program = selected.identity;
+      prog->directory = selected.image.directory;
       prog->name = "selected:" + selected.identity.image;
+      prog->program = selected.identity;
       prog->scratch_binding = StreamScratchBinding::parse(program_stream::catalogue().completion);
       register_chain_program(prog);
     }
   }
   std::vector<std::pair<std::string, program_stream::Stream>> missing;
-  {
-    std::lock_guard<std::mutex> lock(prog->mutex);
-    for (const auto& entry : stream)
-      if (!entry.key.empty() && !prog->words.count(entry.key)) missing.emplace_back(selected.canonical, entry);
+  std::unordered_map<std::string_view, const program_stream::Stream*> unique;
+  for (const auto& entry : stream) {
+    if (entry.key.empty()) continue;
+    const auto [seen, first] = unique.try_emplace(entry.key, &entry);
+    if (first) {
+      if (!instruction_templates().find(instruction_asset(*prog, entry).key))
+        missing.emplace_back(selected.canonical, entry);
+    } else {
+      const auto& prior = *seen->second;
+      TORCH_CHECK(prior.family == entry.family && prior.selectors == entry.selectors &&
+                      (&prior.compiler_arguments() == &entry.compiler_arguments() ||
+                       prior.compiler_arguments() == entry.compiler_arguments()),
+                  "conflicting recipes for selected stream ", entry.key);
+    }
   }
   if (missing.empty()) return prog;
   const auto service = program_compiler_service();
   TORCH_CHECK(service, "XDNA program compiler is not configured");
   const auto& catalogue = program_stream::catalogue();
   service->lower_selected(missing, catalogue, {{selected.canonical, selected.image}});
-  for (const auto& [canonical, entry] : missing) {
-    auto blob = XdnaGemmRuntime::read_file((selected.image.directory / (catalogue.compiler_key(entry) + ".bin")).string());
-    TORCH_CHECK(blob.size() % 4 == 0 && blob.size() >= 16, "selected stream is not word aligned: ", entry.key);
-    std::vector<uint32_t> words(blob.size() / 4);
-    std::memcpy(words.data(), blob.data(), blob.size());
-    std::lock_guard<std::mutex> lock(prog->mutex);
-    prog->words.emplace(entry.key, std::move(words));
-  }
+  for (const auto& [canonical, entry] : missing)
+    (void)load_instruction_template(instruction_asset(*prog, entry));
   return prog;
+}
+
+// Same-dtype compact copies retain the destination StorageImpl. The old
+// destination BO is an exact read dependency for the first/last partial word.
+// This advances only the device write epoch; the existing ATen wrapper owns
+// the tensor's version counter, including inference-mode behavior.
+bool try_halfword_device_copy(const at::Tensor& src,const at::Tensor& dst) {
+  const auto decline=[](const char* why){copy_route("decline",why);return false;};
+  if(!is_xdna(src) || !is_xdna(dst))return decline("copy endpoint is not XDNA");
+  if(src.scalar_type()!=at::kBFloat16 || dst.scalar_type()!=at::kBFloat16)return decline("halfword copy requires BF16 endpoints");
+  if(src.is_neg() || dst.is_neg() || src.is_conj() || dst.is_conj() || !src.sizes().equals(dst.sizes()) ||
+     src.numel()<=0 || src.numel()>(int64_t(1)<<27))return decline("copy shape, view flags or 256 MiB window inadmissible");
+  const bool compact=src.is_contiguous() && dst.is_contiguous();
+  const bool same_physical_order=src.is_non_overlapping_and_dense() && dst.is_non_overlapping_and_dense() &&
+      src.strides().equals(dst.strides());
+  int64_t width=src.numel(), rows=1, ss=0, ts=0;
+  std::optional<std::string> permutation, separated_pairs;
+  if(!compact && !same_physical_order) {
+    // Collapse the shared affine order using both stride vectors. A real
+    // transpose that separates the two halves of a word does not belong to
+    // this recipe; neither does a destination with intersecting words.
+    struct Axis { int64_t size, source, target; };
+    std::vector<Axis> axes;
+    for(int64_t d=0;d<src.dim();++d) if(src.size(d)>1)
+      axes.push_back({src.size(d),src.stride(d),dst.stride(d)});
+    std::sort(axes.begin(),axes.end(),[](const Axis& a,const Axis& b) {return a.target<b.target;});
+    std::vector<Axis> reduced;
+    for(const auto axis:axes) {
+      if(axis.source<=0 || axis.target<=0)return false;
+      if(!reduced.empty() && axis.source%reduced.back().source==0 && axis.target%reduced.back().target==0 &&
+         axis.source/reduced.back().source==reduced.back().size && axis.target/reduced.back().target==reduced.back().size)
+        reduced.back().size*=axis.size;
+      else reduced.push_back(axis);
+    }
+    if(reduced.size()==2 && reduced[0].source==1 && reduced[0].target==1) {
+      width=reduced[0].size; rows=reduced[1].size; ss=reduced[1].source; ts=reduced[1].target;
+    } else if(reduced.size()==1) {
+      width=1; rows=reduced[0].size; ss=reduced[0].source; ts=reduced[0].target;
+    } else if(reduced.size()==2 && reduced[0].target==1 && !(reduced[0].size%2) &&
+              !(dst.storage_offset()%2) && reduced[1].target>=reduced[0].size && !(reduced[1].target%2) &&
+              std::max({reduced[0].source,reduced[1].source,reduced[1].target})<(int64_t(1)<<20)) {
+      const auto a=src.storage_offset(), b=dst.storage_offset();
+      const auto& x=reduced[0]; const auto& y=reduced[1];
+      constexpr int64_t limit=int64_t(1)<<27;
+      if(a<0 || b<0 || a>=limit || b>=limit)return false;
+      const auto ae=a+(x.size-1)*x.source+(y.size-1)*y.source;
+      const auto be=b+x.size+(y.size-1)*y.target;
+      if(ae>=limit || be>limit || src.storage().nbytes()<uint64_t(ae+1)*2 ||
+         dst.storage().nbytes()<uint64_t(be)*2)return false;
+      separated_pairs="p";
+      for(const auto v:{a,b,y.size,x.size/2,x.source,y.source,int64_t(2),y.target,(ae/2+1)*4,be*2})
+        *separated_pairs+=","+std::to_string(v);
+      width=1;
+    } else if(!reduced.empty() && reduced.size()<=4 && reduced[0].source==1 && reduced[0].target==1 &&
+              !(reduced[0].size%2) && !(src.storage_offset()%2) && !(dst.storage_offset()%2) &&
+              std::all_of(reduced.begin()+1,reduced.end(),[](const Axis& x) { return !((x.source|x.target)&1); })) {
+      // ND DMA visits the same logical indices in destination order. A
+      // full BF16 pair stays adjacent in both operands; no worker required.
+      uint64_t source_end=uint64_t(src.storage_offset()), target_end=uint64_t(dst.storage_offset());
+      constexpr uint64_t limit=(uint64_t(1)<<27);
+      if(source_end>=limit || target_end>=limit)return false;
+      std::string axes=std::to_string(reduced[0].size/2)+",4,4";
+      for(size_t i=0;i<reduced.size();++i) {
+        const auto axis=reduced[i];
+        if(uint64_t(axis.size-1)>(limit-source_end-1)/uint64_t(axis.source) ||
+           uint64_t(axis.size-1)>(limit-target_end-1)/uint64_t(axis.target))return false;
+        source_end+=uint64_t(axis.size-1)*axis.source;
+        target_end+=uint64_t(axis.size-1)*axis.target;
+        if(i) {
+          if((axis.source|axis.target)&1)return false;
+          axes+=","+std::to_string(axis.size)+","+std::to_string(axis.source*2)+","+std::to_string(axis.target*2);
+        }
+      }
+      if(src.storage().nbytes()<2*(source_end+1) || dst.storage().nbytes()<2*(target_end+1) ||
+         at::has_internal_overlap(dst)==at::MemOverlap::Yes || !dst.is_non_overlapping_and_dense())return false;
+      permutation=std::to_string(2*(source_end+1))+","+std::to_string(2*(target_end+1))+"xp"+
+          std::to_string(src.storage_offset()*2)+","+std::to_string(dst.storage_offset()*2)+","+axes;
+      width=1;  // The ND envelope above already proved the logical extent.
+    } else if (!reduced.empty() && reduced[0].target==1 &&
+               !(reduced[0].size%2) && !(dst.storage_offset()%2) && dst.is_non_overlapping_and_dense()) {
+      const auto ao=src.storage_offset(), bo=dst.storage_offset();
+      constexpr uint64_t limit=uint64_t(1)<<27;
+      if (uint64_t(ao)>=limit || uint64_t(bo)>=limit) return false;
+      uint64_t ae=ao,be=bo;
+      for(const auto x:reduced) {
+        if (uint64_t(x.size-1)>(limit-1-ae)/uint64_t(x.source) ||
+            uint64_t(x.size-1)>(limit-1-be)/uint64_t(x.target)) return false;
+        ae+=uint64_t(x.size-1)*x.source;
+        be+=uint64_t(x.size-1)*x.target;
+      }
+      if(src.storage().nbytes()<2*(ae+1) || dst.storage().nbytes()<2*(be+1))return false;
+      separated_pairs="a";
+      const auto append=[&](uint64_t v){*separated_pairs+=","+std::to_string(v);};
+      for(uint64_t v:{ae/2+1,ae/2+1,be/2+1,uint64_t(ao),uint64_t(ao+reduced[0].source),uint64_t(bo)/2})append(v);
+      for(size_t i=reduced.size();i-->0;) {
+        const auto x=reduced[i];
+        append(i?x.size:x.size/2);
+        append(i?x.source:x.source*2);
+        append(i?x.source:x.source*2);
+        append(i?x.target/2:1);
+      }
+      width=1;
+    } else return decline("copy has no supported rectangular or destination-word affine layout");
+  }
+  auto* a=allocation_from_tensor(src);
+  auto* b=allocation_from_tensor(dst);
+  if(!a || !b || !a->bo || !b->bo || a==b || a->bo==b->bo || virtual_value_of(dst) ||
+     a->pending_value.load(std::memory_order_acquire) || b->pending_value.load(std::memory_order_acquire))return false;
+  const auto source_virtual=virtual_value_of(src);
+  {
+    std::scoped_lock lock(a->pending_mutex,b->pending_mutex);
+    if(a->pending_host_write || b->pending_host_write)return false;
+  }
+  int64_t sa=src.storage_offset();
+  const int64_t da=dst.storage_offset();
+  auto* source_bo=a->bo;
+  size_t source_logical=src.storage().nbytes(), source_physical=a->bytes;
+  if(source_virtual) {
+    const auto& v=*source_virtual;
+    if(permutation || separated_pairs || !compact || v.composite!=XdnaVirtualValue::Composite::None || !v.segments.empty() || !v.rows ||
+       !v.dtype.Match<c10::BFloat16>() || v.storage_offset!=0 || sa!=0 || v.sizes.size()!=4 ||
+       v.sizes[0]<=0 || v.sizes[1]<=0 || v.sizes[2]!=1 || v.sizes[3]!=1 ||
+       v.strides!=std::vector<int64_t>{v.sizes[1],1,1,1} || src.numel()/v.sizes[0]!=v.sizes[1] ||
+       src.numel()%v.sizes[0])return decline("virtual copy source is not a whole finished singleton-spatial raster");
+    // A whole [B,C,1,1] raster and its zero-offset compact reshapes have
+    // one contiguous channel vector per sample. Bind the actual physical
+    // row BO, not the unmaterialized canonical allocation.
+    const auto& r=*v.rows;
+    if(!r.buffer || !r.npu || !r.npu->bo || r.npu->bo==b->bo || !r.npu->ptr || !r.base ||
+       r.strips!=1 || r.wp!=3 || r.rows!=v.sizes[0]*9 ||
+       (r.row_stride!=64 && r.row_stride!=128) || v.sizes[1]>r.row_stride)return false;
+    const auto base=reinterpret_cast<uintptr_t>(r.base), start=reinterpret_cast<uintptr_t>(r.npu->ptr);
+    if(base<start || (base-start)%4 || (base-start)/2>uint64_t(1)<<27)return false;
+    sa=int64_t((base-start)/2);
+    width=v.sizes[1]; rows=v.sizes[0]; ss=9*r.row_stride; ts=width;
+    source_bo=r.npu->bo;
+    source_logical=source_physical=r.npu->bytes;
+  }
+  if(rows>1 && ((ss|ts)&1 || ss<width || da<0 || ts<2*((da%2+width+1)/2) || std::max(ss,ts)>=1<<21))return false;
+  const auto extent=[width,rows](int64_t at,int64_t step,size_t logical,size_t physical)->std::optional<uint64_t> {
+    constexpr uint64_t limit=uint64_t(1)<<28;
+    if(at<0 || uint64_t(at)>limit/2 || (rows-1)*step>int64_t(limit/2))return std::nullopt;
+    const auto end=uint64_t(at+(rows-1)*step+width);
+    if(end>logical/2)return std::nullopt;
+    const uint64_t bytes=(end+1)/2*4;
+    if(bytes>physical || bytes>limit)return std::nullopt;
+    return bytes;
+  };
+  const auto src_bytes=extent(sa,ss,source_logical,source_physical);
+  const auto dst_bytes=extent(da,ts,dst.storage().nbytes(),b->bytes);
+  if(!src_bytes || !dst_bytes)return false;
+  const auto source_stamp=allocation_stamp(*a), destination_stamp=allocation_stamp(*b);
+  const auto service=program_compiler_service();
+  if(!service)return false;
+  const auto& catalogue=program_stream::catalogue();
+  const auto recipe=[&](char separator) {
+    std::string text=std::to_string(sa);
+    for(const uint64_t v:{uint64_t(da),uint64_t(width),*src_bytes,*dst_bytes}) text+=separator+std::to_string(v);
+    if(rows>1)for(const auto v:{rows,ss,ts}) text+=separator+std::to_string(v);
+    return text;
+  };
+  const std::string family=permutation?"copy":"halfword_copy";
+  auto geometry=separated_pairs?*separated_pairs:recipe(',');
+  auto halfword_key=geometry;
+  std::replace(halfword_key.begin(),halfword_key.end(),',','_');
+  const auto key=catalogue.submission_key(family,permutation?"rowcopy_"+parameter_matrix::compact_key(*permutation)
+                                                         :halfword_key);
+  const chain_exec::StreamList stream{{family,key,permutation?"--row-copy "+*permutation:"--halfword-copy "+geometry,{}}};
+  const auto plan=service->prepare_images({catalogue.select(stream.front()).needs},catalogue);
+  const auto* ready=std::get_if<program_partition::Ready>(&plan.choice.result);
+  if(!ready || ready->programs.size()!=1)return false;
+  const auto& canonical=plan.choice.candidates.at(ready->programs.front()).identity;
+  const auto& image=plan.cached.at(canonical);
+  const auto& built=std::get<program_outcome::Image>(image.outcome.result);
+  const program_selection::Program selected{canonical,image,
+      program_kernel::Identity::compiled((image.directory/"program.xclbin").string(),image.outcome.source_identity,
+                                         image.outcome.request_identity,built.static_identity)};
+  auto* program=selected_chain_program(selected,stream);
+  // Keep the tensor aliases and any observed old reader alive until after
+  // dispatch. These calls flush dirty compact bytes and protect clone readers.
+  if(!source_virtual) ensure_device_current(src);
+  ensure_device_current(dst);
+  TORCH_CHECK(allocation_from_tensor(src)==a && allocation_from_tensor(dst)==b &&
+              allocation_matches(source_stamp,*a) && allocation_matches(destination_stamp,*b) &&
+              virtual_value_of(src)==source_virtual && !virtual_value_of(dst),
+              "BF16 copy's source or predecessor destination changed before dispatch");
+  auto scratch=acquire_npu_out_fresh(4096);
+  const bool affine=separated_pairs && separated_pairs->starts_with("a,");
+  std::vector<chain_exec::Targets> targets{{{0,{{source_bo,0}}},{1,{{affine?source_bo:b->bo,0}}},{2,{{b->bo,0}}}}};
+  chain_exec::submit(*program,stream,targets,scratch->bo,"npu_halfword_copy");
+  copy_route("npu",permutation ? "copy affine permutation" : "halfword_copy");
+  mark_device_dirty(dst);
+  return true;
 }
 
 // Streams of one weight-update submission, each with the image its schedule
@@ -3504,7 +4444,7 @@ void submit_weight_update(const chain_exec::StreamList& stream,
   for (size_t first = 0; first < stream.size();) {
     size_t last = first + 1;
     while (last < stream.size() && owners[last] == owners[first]) ++last;
-    const chain_exec::StreamList part(stream.begin() + first, stream.begin() + last);
+    const auto part = std::span(stream).subspan(first, last - first);
     std::vector<chain_exec::Targets> bound(targets.begin() + first, targets.begin() + last);
     // Every stream has a choice: a dW or step without one ran on the CPU.
     TORCH_CHECK(owners[first], "weight update stream has no selected image");
@@ -3515,27 +4455,111 @@ void submit_weight_update(const chain_exec::StreamList& stream,
   }
 }
 
-void XdnaConv3x3wDwRuntime::compute_state(ShimBo* s, const Conv3x3wDwPlan& p, const Conv3x3wDwJob& job) {
-  chain_exec::StreamList stream;
-  std::vector<chain_exec::Targets> targets;
-  {
-    std::lock_guard<std::mutex> guard(mutex);
-    state_pass_entries(stream, targets, s, p, job);
-  }
-  // The shared service owns the physical lease and instruction storage
-  // through completion, including reader-triggered state dWs.
-  const WeightUpdateOwners owners(stream.size(), job.program);
-  if (!stream.empty()) submit_weight_update(stream, targets, owners, s, "npu_conv3x3w.dw.run");
-}
-
 // Plan B4: the step's dW of weights without optimizer-engine state (64-channel,
 // 1x1, stem, 4x4 and transposed convs, a weight before its state exists) are
 // not started one by one.  They register here; the first one needed (the
 // weight-update submission, or a reader of one gradient) runs every pending
 // one as ONE submission after the last dX, each pass into its own C tile.
-struct HostDwOutput { uint16_t* data; };
-struct StateDwOutput { std::shared_ptr<Conv3x3wPacked> buffer; };
-using DwOutput = std::variant<HostDwOutput, StateDwOutput>;
+// A computation publishes immutable FP32 rows before completing its job.
+// The separate host reader owns these rows, never the destination tensor or
+// parameter. Waiting on computation completion supplies the publication fence.
+class DeferredDwRows {
+ public:
+  struct Value {
+    std::shared_ptr<Conv3x3wPacked> buffer;
+    uint64_t offset;
+    size_t passes;
+  };
+
+  void validate(const std::shared_ptr<Conv3x3wPacked>& buffer, uint64_t offset, size_t passes) const {
+    TORCH_CHECK(!value_ && buffer && buffer->bo && buffer->ptr && passes && offset % alignof(float) == 0 &&
+                    offset <= buffer->bytes && passes <= (buffer->bytes - offset) / XdnaConv3x3wDwRuntime::kPassBytes,
+                "invalid or repeated raw dW publication");
+  }
+  void publish(const std::shared_ptr<Conv3x3wPacked>& buffer, uint64_t offset, size_t passes) {
+    validate(buffer, offset, passes);
+    value_.emplace(Value{buffer, offset, passes});
+  }
+  const Value& rows() const {
+    TORCH_CHECK(value_, "raw dW rows requested before computation completion");
+    return *value_;
+  }
+
+ private:
+  std::optional<Value> value_;
+};
+
+void read_dw_output(uint16_t* destination, const Conv3x3wDwPlan& plan, const DeferredDwRows& source) {
+  using R = XdnaConv3x3wDwRuntime;
+  const auto& rows = source.rows();
+  TORCH_CHECK(destination && rows.passes == plan.passes.size(), "raw dW readback geometry changed");
+  ScopedMappedCpu unpack_phase("npu_conv3x3w.dw.unpack");
+  const auto* cf = static_cast<const uint8_t*>(rows.buffer->ptr) + rows.offset;
+  // Stride two first produces the effective phase gradient, then its real taps.
+  std::vector<uint16_t> phase_dw(plan.stride2 ? size_t(plan.cout * plan.cin * 9) : 0);
+  uint16_t* gw = plan.stride2 ? phase_dw.data() : destination;
+  for (size_t i = 0; i < plan.passes.size(); ++i)
+    R::unpack_pass(gw, plan, i, reinterpret_cast<const float*>(cf + i * R::kPassBytes));
+  if (plan.stride2) R::stride2_taps(destination, gw, plan);
+}
+
+struct RawDwDeviceValue final : deferred_jobs::DeviceValue {
+  std::shared_ptr<DeferredHostJob> computation;
+  std::shared_ptr<DeferredDwRows> rows;
+  std::shared_ptr<const Conv3x3wDwPlan> plan;
+  dw_stream::FlatGradient gradient;
+
+  RawDwDeviceValue(std::shared_ptr<DeferredHostJob> computation, std::shared_ptr<DeferredDwRows> rows,
+                   std::shared_ptr<const Conv3x3wDwPlan> plan, dw_stream::FlatGradient gradient)
+      : computation(std::move(computation)), rows(std::move(rows)), plan(std::move(plan)), gradient(std::move(gradient)) {
+    TORCH_CHECK(this->computation && this->rows && this->plan, "raw dW value has no owned source");
+    this->gradient.validate(*this->plan);
+  }
+};
+
+std::shared_ptr<DeferredHostJob> raw_dw_reader(std::shared_ptr<DeferredHostJob> computation,
+                                             std::shared_ptr<DeferredDwRows> rows,
+                                             Conv3x3wDwPlan plan, uint16_t* destination) {
+  auto owned_plan = std::make_shared<const Conv3x3wDwPlan>(std::move(plan));
+  const auto projection = owned_plan->stride2 ? dw_stream::FlatProjection{dw_stream::PhaseFlat{}}
+                                             : dw_stream::FlatProjection{dw_stream::NativeFlat{}};
+  auto value = std::make_shared<const RawDwDeviceValue>(computation, std::move(rows), owned_plan,
+      dw_stream::FlatGradient(owned_plan->real_cin, owned_plan->cout, projection));
+  auto reader = std::make_shared<DeferredHostJob>([value, destination]() {
+    value->computation->run_or_wait();
+    read_dw_output(destination, *value->plan, *value->rows);
+  });
+  reader->inputs = computation->inputs;
+  reader->value = std::move(value);
+  return reader;
+}
+
+struct DwFlatTarget {
+  std::shared_ptr<Conv3x3wPacked> state;
+  uint64_t offset;
+  dw_stream::FlatGradient gradient;
+
+  DwFlatTarget(std::shared_ptr<Conv3x3wPacked> state, uint64_t offset, dw_stream::FlatGradient gradient)
+      : state(std::move(state)), offset(offset), gradient(gradient) {
+    const uint64_t chunks = uint64_t((gradient.values() + adam_layout::kChunk - 1) / adam_layout::kChunk);
+    const uint64_t bytes = chunks * adam_layout::kInObj * 2;
+    TORCH_CHECK(this->state && offset % (adam_layout::kInObj * 2) == 0 && offset <= this->state->bytes &&
+                    bytes <= this->state->bytes - offset, "flat dW target exceeds its state storage");
+  }
+};
+struct RawDwOutput {
+  std::shared_ptr<DeferredDwRows> rows;
+  std::optional<DwFlatTarget> flat;
+};
+struct StateDwOutput {
+  std::shared_ptr<Conv3x3wPacked> buffer;
+  std::shared_ptr<DeferredDwRows> rows;
+};
+using DwOutput = std::variant<RawDwOutput, StateDwOutput>;
+
+const std::shared_ptr<DeferredDwRows>& saved_dw_rows(const DwOutput& output) {
+  return std::visit([](const auto& target) -> const std::shared_ptr<DeferredDwRows>& { return target.rows; }, output);
+}
 
 struct PendingDw {
   std::weak_ptr<DeferredHostJob> job;
@@ -3559,6 +4583,28 @@ void register_pending_dw(PendingDw e) {
   std::lock_guard<std::mutex> lock(p.m);
   std::erase_if(p.v, [](const PendingDw& x) { return x.job.expired(); });
   p.v.push_back(std::move(e));
+}
+
+// Register a conversion only where its real reader is constructed. Inherited
+// job prerequisites alone cannot authorize a transpose, clone or opaque value.
+void register_flat_dw_read(const at::Tensor& source, const std::shared_ptr<DeferredHostJob>& reader,
+                          dw_stream::FlatGradient gradient) {
+  auto* allocation = xdna_allocation_of(source.storage().unsafeGetStorageImpl());
+  if (!allocation) return;
+  std::shared_ptr<DeferredHostJob> original;
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    original = allocation->pending_host_write;
+  }
+  if (!original) return;
+  std::shared_ptr<const RawDwDeviceValue> value;
+  {
+    std::lock_guard<std::mutex> lock(original->m);
+    value = std::dynamic_pointer_cast<const RawDwDeviceValue>(original->value);
+  }
+  if (!value) return;
+  reader->value = std::make_shared<const RawDwDeviceValue>(
+      value->computation, value->rows, value->plan, std::move(gradient));
 }
 
 void bind_pending_dw_inputs(const std::shared_ptr<const deferred_batches::Bound>& demand) {
@@ -3586,6 +4632,7 @@ struct DwBatch {
     std::shared_ptr<DeferredHostJob> job;  // null: the caller's own (already running) job
     PendingDw e;
     uint64_t off = 0;
+    std::shared_ptr<DwBiasBo> bias_pin;
   };
   std::vector<Item> items;
   std::shared_ptr<Conv3x3wPacked> c;
@@ -3655,10 +4702,10 @@ DwBatch claim_pending_dws(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own,
 // before the drain did not help). Same class as
 // https://github.com/1bit-MONSTER/engine/issues/666 (cause open there too).
 // So drain starts carry a marker and a surviving marker re-runs the host
-// passes once (they only write this buffer). The first dW command is always a
-// host-path batch: optimizer state exists only after the first optimizer step.
-// Cost: 6 cache lines per pass and a check. State-path drains (joined with
-// Adam) cannot re-run and are not covered. Revisit with an XRT, amdxdna or NPU
+// passes once. Native snapshots also retain their original G target: replay
+// rewrites G but never repeats Adam or changes P/M/V. The first dW command is
+// normally a raw batch, before optimizer state exists. Cost: 6 cache lines per
+// pass and a check. Revisit with an XRT, amdxdna or NPU
 // firmware update: remove when 600 one-step vgg11_128 runs count no
 // dw_drain_reissues.
 constexpr uint32_t kDrainMarker = 0x7fa5a5a5u;  // a NaN payload no dW sum has
@@ -3693,12 +4740,44 @@ bool drain_start_lost(const DwBatch& b) {
 }
 
 // The host passes' entries into the existing C buffer.
+void raw_pass_entries(DwBatch::Item& item, ShimBo* output, chain_exec::StreamList& stream,
+                      std::vector<chain_exec::Targets>& targets, bool ordered_ingress = true) {
+  if (!item.bias_pin) item.bias_pin = item.e.dw->bias_target.lock();
+  auto* bias_bo = item.bias_pin ? item.bias_pin->buffer.bo : nullptr;
+  if (bias_bo && item.e.dw->ordered_bias) {
+    if (ordered_ingress) {
+      const auto& leg = *item.e.dw->ordered_bias;
+      auto* allocation = leg.rows ? nullptr : allocation_from_tensor(leg.original);
+      TORCH_CHECK(leg.rows || (allocation && allocation_matches(leg.stamp, *allocation)),
+                  "original dY changed before the ordered dW bias read");
+      stream.push_back(leg.stream);
+      targets.push_back({{0, {{leg.rows ? leg.rows->npu->bo : allocation->bo, leg.offset}}},
+                         {2, {{bias_bo, 0}}}});
+      if (leg.partials) targets.back()[3] = {{leg.partials->bo, 0}};
+    }
+    bias_bo = nullptr;  // the ordinary dW tap reads the swapped operand
+  }
+  if (const auto* state = std::get_if<StateDwOutput>(&item.e.output)) {
+    item.e.rt->state_pass_entries(stream, targets, state->buffer->bo, item.e.plan, *item.e.dw, output, item.off, bias_bo);
+    return;
+  }
+  const auto& raw = std::get<RawDwOutput>(item.e.output);
+  if (raw.flat) {
+    const auto& flat = *raw.flat;
+    item.e.rt->flat_pass_entries(stream, targets, output, item.off, item.e.plan, *item.e.dw,
+                                flat.gradient, flat.state->bo, flat.offset, bias_bo);
+  } else {
+    item.e.rt->pass_entries(stream, targets, output, item.off, item.e.plan, *item.e.dw, bias_bo);
+  }
+}
+
 void host_pass_entries(DwBatch& b, chain_exec::StreamList& stream, std::vector<chain_exec::Targets>& targets,
                        WeightUpdateOwners& owners) {
   for (auto& it : b.items) {
-    if (!std::holds_alternative<HostDwOutput>(it.e.output) || it.e.plan.passes.empty()) continue;
+    if (!saved_dw_rows(it.e.output) || it.e.plan.passes.empty()) continue;
     std::unique_lock<std::mutex> lock(it.e.rt->mutex);
-    it.e.rt->pass_entries(stream, targets, b.c->bo, it.off, it.e.plan, *it.e.dw);
+    // The ordered leg already fenced its output before the raw drain check.
+    raw_pass_entries(it, b.c->bo, stream, targets, /*ordered_ingress=*/false);
     owners.resize(stream.size(), it.e.dw->program);
   }
 }
@@ -3708,18 +4787,20 @@ void add_dw_batch(DwBatch& b, chain_exec::StreamList& stream,
                   std::vector<chain_exec::Targets>& targets, WeightUpdateOwners& owners) {
   using R = XdnaConv3x3wDwRuntime;
   size_t passes = 0;
-  for (const auto& it : b.items)
-    if (std::holds_alternative<HostDwOutput>(it.e.output)) passes += it.e.plan.passes.size();
+  for (const auto& it : b.items) {
+    TORCH_CHECK(saved_dw_rows(it.e.output), "missing dW snapshot owner");
+    TORCH_CHECK(it.e.plan.passes.size() <= (std::numeric_limits<size_t>::max() / R::kPassBytes) - passes,
+                "dW snapshot allocation overflow");
+    passes += it.e.plan.passes.size();
+  }
   if (passes) b.c = acquire_npu_out(passes * R::kPassBytes);
   uint64_t off = 0;
   for (auto& it : b.items) {
     std::unique_lock<std::mutex> lock(it.e.rt->mutex);
     const auto& selected = it.e.dw->program;
-    if (const auto* state = std::get_if<StateDwOutput>(&it.e.output)) {
-      it.e.rt->state_pass_entries(stream, targets, state->buffer->bo, it.e.plan, *it.e.dw);
-    } else if (!it.e.plan.passes.empty()) {
+    if (!it.e.plan.passes.empty()) {
       it.off = off;
-      it.e.rt->pass_entries(stream, targets, b.c->bo, off, it.e.plan, *it.e.dw);
+      raw_pass_entries(it, b.c->bo, stream, targets);
       off += it.e.plan.passes.size() * R::kPassBytes;
     }
     owners.resize(stream.size(), selected);
@@ -3727,43 +4808,70 @@ void add_dw_batch(DwBatch& b, chain_exec::StreamList& stream,
   if (b.c) mark_drain_starts(b);
 }
 
-// After the submission: every gradient from its C tiles, the claimed jobs
-// done (with the failure, if any, which it returns).
+// Validate drain completion and publish immutable raw rows. BF16 readback is
+// separate work, so a device consumer does not require a host tensor pass.
 std::exception_ptr finish_dw_batch(DwBatch& b, std::exception_ptr failure) {
-  using R = XdnaConv3x3wDwRuntime;
-  if (!failure && b.c) {
+  if (!failure) {
     try {
-      ScopedMappedCpu unpack_phase("npu_conv3x3w.dw.unpack");
-      TORCH_CHECK(shim_bo_sync_from_device(b.c->bo) == 0, "failed to sync conv3x3w_dw output: ", shim_last_error());
-      if (drain_start_lost(b)) {
-        g_dw_drain_reissues.fetch_add(1, std::memory_order_relaxed);
-        chain_exec::StreamList stream;
-        std::vector<chain_exec::Targets> targets;
-        WeightUpdateOwners owners;
-        host_pass_entries(b, stream, targets, owners);
-        mark_drain_starts(b);
-        submit_weight_update(stream, targets, owners, b.c->bo, "npu_conv3x3w.dw.reissue");
+      if (b.c) {
+        ScopedMappedCpu complete_phase("npu_conv3x3w.dw.complete");
         TORCH_CHECK(shim_bo_sync_from_device(b.c->bo) == 0, "failed to sync conv3x3w_dw output: ", shim_last_error());
-        TORCH_CHECK(!drain_start_lost(b), "conv3x3w_dw: the NPU left a drain unwritten twice");
+        if (drain_start_lost(b)) {
+          g_dw_drain_reissues.fetch_add(1, std::memory_order_relaxed);
+          chain_exec::StreamList stream;
+          std::vector<chain_exec::Targets> targets;
+          WeightUpdateOwners owners;
+          host_pass_entries(b, stream, targets, owners);
+          mark_drain_starts(b);
+          submit_weight_update(stream, targets, owners, b.c->bo, "npu_conv3x3w.dw.reissue");
+          TORCH_CHECK(shim_bo_sync_from_device(b.c->bo) == 0, "failed to sync conv3x3w_dw output: ", shim_last_error());
+          TORCH_CHECK(!drain_start_lost(b), "conv3x3w_dw: the NPU left a drain unwritten twice");
+        }
       }
-      const auto* cf = static_cast<const uint8_t*>(b.c->ptr);
+      // Preflight every result before publishing any. Claims and the job
+      // completion fence prevent concurrent publication/read of these cells.
       for (const auto& it : b.items) {
-        const auto* host = std::get_if<HostDwOutput>(&it.e.output);
-        if (!host) continue;
-        const auto& plan = it.e.plan;
-        // Stride 2: dW' of the phase conv first, then its real taps.
-        std::vector<uint16_t> phase_dw(plan.stride2 ? size_t(plan.cout * plan.cin * 9) : 0);
-        uint16_t* gw = plan.stride2 ? phase_dw.data() : host->data;
-        for (size_t i = 0; i < plan.passes.size(); ++i)
-          R::unpack_pass(gw, plan, i, reinterpret_cast<const float*>(cf + it.off + i * R::kPassBytes));
-        if (plan.stride2) R::stride2_taps(host->data, gw, plan);
+        const auto& rows = saved_dw_rows(it.e.output);
+        TORCH_CHECK(rows, "missing dW snapshot owner");
+        rows->validate(b.c, it.off, it.e.plan.passes.size());
       }
+      for (const auto& it : b.items)
+        saved_dw_rows(it.e.output)->publish(b.c, it.off, it.e.plan.passes.size());
     } catch (...) {
       failure = std::current_exception();
     }
   }
   complete_dw_batch(b, failure);
   return failure;
+}
+
+// Once a bias feeds Adam, a repaired dW must not write that gradient or
+// its flat G tee after the update. Fence both already-claimed batches once.
+void fence_optimizer_dw_prefix(DwBatch& host, DwBatch& state) {
+  auto failure=finish_dw_batch(host,{});
+  failure=finish_dw_batch(state,failure);
+  host.items.clear();
+  state.items.clear();
+  host.c.reset();
+  state.c.reset();
+  if (failure) std::rethrow_exception(failure);
+}
+
+void XdnaConv3x3wDwRuntime::compute_state(std::shared_ptr<Conv3x3wPacked> state, const Conv3x3wDwPlan& plan,
+                                        std::shared_ptr<Conv3x3wDwJob> job, std::shared_ptr<DeferredDwRows> rows) {
+  DwBatch batch;
+  batch.items.push_back({nullptr, {{}, this, plan, std::move(job), StateDwOutput{std::move(state), std::move(rows)}}});
+  std::exception_ptr failure;
+  try {
+    chain_exec::StreamList stream;
+    std::vector<chain_exec::Targets> targets;
+    WeightUpdateOwners owners;
+    add_dw_batch(batch, stream, targets, owners);
+    if (!stream.empty()) submit_weight_update(stream, targets, owners, batch.c->bo, "npu_conv3x3w.dw.run");
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  if (auto error = finish_dw_batch(batch, failure)) std::rethrow_exception(error);
 }
 
 // A reader needs one registered dW. Join other jobs only when its producer
@@ -3786,6 +4894,20 @@ void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {
   if (auto f = finish_dw_batch(b, failure)) std::rethrow_exception(f);  // the caller's own job reports it
 }
 
+// Inputs are already immutable packed buffers or private rows. Registration
+// needs a real gradient destination, not synthetic effective input tensors.
+void register_raw_dw(const at::Tensor& gradient,uint16_t* destination,XdnaConv3x3wDwRuntime* runtime,
+                     const Conv3x3wDwPlan& plan,const std::shared_ptr<Conv3x3wDwJob>& job, const at::Tensor& bias={}) {
+  auto rows=std::make_shared<DeferredDwRows>();
+  auto computation=std::make_shared<DeferredHostJob>([job,runtime]() {run_dw_batch(runtime,job.get());});
+  computation->inputs=deferred_jobs::Known{{{computation->id,job->producer}}};
+  auto reader=raw_dw_reader(computation,rows,plan,destination);
+  set_pending_host_write(gradient,reader);
+  bind_dw_bias(bias, computation);
+  register_pending_dw({computation,runtime,plan,job,RawDwOutput{std::move(rows)}});
+  if (async_dw_enabled()) DeferredJobLauncher::instance().add(computation);
+}
+
 // ---- Optimizer engine (plan step 5; xdna_train/_designs/adam.py) ----
 // A 3x3 conv weight [cout][cin][3][3] (cin, cout multiples of 128) keeps its
 // optimizer state on the NPU: S = chunks of 1024 values [G fp32 | P | M | V
@@ -3806,6 +4928,9 @@ std::unique_ptr<XdnaAdamRuntime>& adam_runtime_slot() {
 std::atomic<uint64_t> g_npu_adam_params{0};  // parameters stepped on the NPU
 std::atomic<uint64_t> g_npu_adam_g_state{0};  // of them with the dW's G as it lay
 std::atomic<uint64_t> g_npu_adam_host_fills{0};  // parameter / moment tensors filled from S (host reads)
+// BatchNorm coefficient fields the optimizer wrote (used without a host read)
+// and fields the optimizer appended to its weight-update submission.
+std::atomic<uint64_t> g_coefficient_fields_device{0}, g_coefficient_field_streams{0};
 
 namespace adam_engine {
 using namespace adam_layout;
@@ -3818,11 +4943,19 @@ int64_t s2_dx_base(int64_t ncho, int64_t d_s2, int ph) {
   return adam_layout::s2_dx_base(ncho, d_s2, ph, stride2_tap_counts());
 }
 
+struct PackedParameter {
+  parameter_pack::Layout layout;
+  std::shared_ptr<Conv3x3wPacked> headers, result, scratch;
+  std::vector<std::shared_ptr<Conv3x3wPacked>> views;
+  bool ready=false;
+};
+
 struct Param {
   // Independent optimizers can share a parameter, but not their moments.
   c10::weak_intrusive_ptr<c10::StorageImpl> m_owner{c10::intrusive_ptr<c10::StorageImpl>()};
   c10::weak_intrusive_ptr<c10::StorageImpl> v_owner{c10::intrusive_ptr<c10::StorageImpl>()};
   std::array<const c10::StorageImpl*, 2> moment_storages{};
+  std::string selection_key;
   int64_t cin = 0, cout = 0, chunks = 0, f_obs = 0, d_obs = 0;
   int64_t d_slot = kSlot;  // D's objects per dY chunk: 10 (prologue slot + taps) or 9 (taps only)
   // A stride-2 conv's layouts (adam.py --f-s2 / --d-s2; 0: the plain ones).
@@ -3837,6 +4970,7 @@ struct Param {
   // known by its allocation: the lazy graph adopts a node's result into the
   // storage the caller holds, the allocation moves with it.
   std::shared_ptr<DeferredHostJob> g_job, g_read;
+  std::shared_ptr<DeferredDwRows> g_rows;
   // g_job's work, for the weight-update submission to run inside its stream.
   XdnaConv3x3wDwRuntime* g_rt = nullptr;
   Conv3x3wDwPlan g_plan;
@@ -3849,6 +4983,7 @@ struct Param {
   uint64_t f_epoch = 0;
   // D: per dX (input channel) block; d_s2: per block and phase.
   std::vector<std::shared_ptr<Conv3x3wPacked>> f_views, d_views;
+  std::array<std::shared_ptr<PackedParameter>,2> packed;
   // P, M, V of S are the parameter's and its moments' values while those
   // tensors are the allocations and write epochs the last step left (their
   // host bytes are then pending host writes filled from S if read).
@@ -3859,7 +4994,7 @@ struct Param {
 // execution snapshot before claiming, since step_prepare clears q.g_job.
 bool claim_state_dw(DwBatch& batch, Param& q) {
   if (!q.g_rt || !q.g_dw || !q.g_job) return false;
-  DwBatch::Item item{q.g_job, {q.g_job, q.g_rt, q.g_plan, q.g_dw, StateDwOutput{q.s}, q.g_dw->producer}};
+  DwBatch::Item item{q.g_job, {q.g_job, q.g_rt, q.g_plan, q.g_dw, StateDwOutput{q.s, q.g_rows}, q.g_dw->producer}};
   batch.items.reserve(batch.items.size() + 1);
   if (!item.job->claim()) return false;
   batch.items.push_back(std::move(item));
@@ -3938,6 +5073,189 @@ std::shared_ptr<Conv3x3wPacked> own_buffer(size_t bytes) {
   return b;
 }
 
+// BatchNorm coefficient objects (conv3x3w.py --coef) that live across steps,
+// so the optimizer writes gamma/beta into them (parameter_pack Field) and the
+// host does not read P each step. Field bytes are the optimizer's, all other
+// object bytes (headers, saved statistics) the chain's. Each side writes only
+// its own cache lines, and every host write is flushed before use, so a
+// whole-buffer flush never writes stale host lines over an NPU field.
+struct CoefficientField {
+  c10::weak_intrusive_ptr<c10::StorageImpl> owner{c10::intrusive_ptr<c10::StorageImpl>()};
+  const c10::StorageImpl* storage = nullptr;
+  int64_t storage_offset = 0;
+  parameter_pack::Field layout{};
+  std::shared_ptr<Conv3x3wPacked> headers;
+  // The parameter version the objects hold. Empty: rewrite before use.
+  std::optional<allocation_version::Stamp> written;
+  // A chain used the objects since the optimizer's last field write; idle
+  // counts the optimizer steps without such a use (unused objects drop).
+  bool used = false;
+  int idle = 0;
+};
+struct CoefficientObjects {
+  enum class Kind { Forward, Backward } kind;
+  std::vector<CoefficientField> fields;  // forward: gamma at 0, beta at 1024; backward: gamma at 0
+  int64_t host_begin = 0;                // first chain-owned byte of each object
+  std::shared_ptr<Conv3x3wPacked> buffer, scratch;
+  std::vector<std::shared_ptr<Conv3x3wPacked>> views;  // per (target, block) object
+  std::vector<std::vector<uint8_t>> host_bytes;        // last chain region per object
+  bool alive() const {
+    return std::none_of(fields.begin(), fields.end(), [](const auto& f) { return f.owner.expired(); });
+  }
+  bool stale() const {
+    return std::all_of(fields.begin(), fields.end(), [](const auto& f) { return f.idle >= 2; });
+  }
+};
+std::mutex coefficient_objects_mutex;
+std::vector<std::shared_ptr<CoefficientObjects>> coefficient_objects_registry;
+
+// TODO(B4): consumers register here at use time and the optimizer looks the
+// objects up by parameter storage. Revisit with planner-declared consumer
+// layouts (parameter_layout::Demands), which do not yet cover rank-1 fields.
+std::shared_ptr<CoefficientObjects> coefficient_objects(CoefficientObjects::Kind kind,
+    const std::vector<const at::Tensor*>& parameters, int64_t values, int64_t width, int64_t targets) {
+  std::lock_guard<std::mutex> lock(coefficient_objects_mutex);
+  auto& registry = coefficient_objects_registry;
+  std::erase_if(registry, [](const auto& objects) { return !objects->alive() || objects->stale(); });
+  for (const auto& objects : registry) {
+    if (objects->kind != kind || objects->fields.size() != parameters.size()) continue;
+    bool same = true;
+    for (size_t i = 0; same && i < parameters.size(); ++i) {
+      const auto& f = objects->fields[i];
+      same = f.storage == parameters[i]->storage().unsafeGetStorageImpl() &&
+             f.storage_offset == parameters[i]->storage_offset() && f.layout.values == values &&
+             f.layout.width == width && f.layout.targets == targets;
+    }
+    if (same) {
+      for (auto& f : objects->fields) f.used = true;
+      return objects;
+    }
+  }
+  auto objects = std::make_shared<CoefficientObjects>();
+  objects->kind = kind;
+  objects->host_begin = kind == CoefficientObjects::Kind::Forward ? 2048 : 1024;
+  for (size_t i = 0; i < parameters.size(); ++i) {
+    CoefficientField f;
+    f.owner = parameters[i]->storage().getWeakStorageImpl();
+    f.storage = parameters[i]->storage().unsafeGetStorageImpl();
+    f.storage_offset = parameters[i]->storage_offset();
+    TORCH_CHECK(parameters[i]->dim() == 1 && parameters[i]->is_contiguous() && parameters[i]->numel() == values,
+                "coefficient field requires an exact contiguous parameter view");
+    f.layout = {values, width, targets, int64_t(i) * 1024};
+    f.layout.validate();
+    f.used = true;
+    TORCH_CHECK(f.layout.offset + 4 * width <= objects->host_begin, "coefficient field overlaps chain bytes");
+    f.headers = own_buffer(f.layout.headers_bytes());
+    auto* data = static_cast<uint8_t*>(f.headers->ptr);
+    for (int64_t b = 0; b < (f.layout.blocks() + 31) / 32 * 32; ++b)
+      f.layout.write_control(data + size_t(b) * parameter_pack::Field::control_bytes, b);
+    TORCH_CHECK(shim_bo_sync_to_device(f.headers->bo) == 0, "failed to sync coefficient field metadata: ", shim_last_error());
+    objects->fields.push_back(std::move(f));
+  }
+  const auto& layout = objects->fields.at(0).layout;
+  objects->buffer = own_buffer(layout.result_bytes());
+  objects->scratch = own_buffer(parameter_pack::Field::scratch_bytes);
+  for (int64_t t = 0; t < targets; ++t)
+    for (int64_t b = 0; b < layout.blocks(); ++b)
+      objects->views.push_back(packed_buffer::device_view(objects->buffer, layout.object_offset(t, b), size_t(kObj)));
+  objects->host_bytes.resize(objects->views.size());
+  registry.push_back(objects);
+  return objects;
+}
+
+// Fields an optimizer step of `parameter` writes: (objects, field index) of
+// the objects a chain used since the previous write (taken: the use clears).
+// A field it skips keeps its old stamp, so a later use refreshes it on the host.
+std::vector<std::pair<std::shared_ptr<CoefficientObjects>, size_t>> take_coefficient_fields(const at::Tensor& parameter) {
+  std::lock_guard<std::mutex> lock(coefficient_objects_mutex);
+  std::vector<std::pair<std::shared_ptr<CoefficientObjects>, size_t>> found;
+  const auto* storage = parameter.storage().unsafeGetStorageImpl();
+  for (const auto& objects : coefficient_objects_registry)
+    if (objects->alive())
+      for (size_t i = 0; i < objects->fields.size(); ++i) {
+        auto& f = objects->fields[i];
+        if (f.storage != storage || f.storage_offset != parameter.storage_offset() ||
+            parameter.dim() != 1 || !parameter.is_contiguous() || parameter.numel() != f.layout.values) continue;
+        if (!f.used) {
+          ++f.idle;
+          continue;
+        }
+        f.used = false;
+        f.idle = 0;
+        f.written.reset();  // a partially failed device write cannot retain the old stamp
+        found.emplace_back(objects, i);
+      }
+  return found;
+}
+// After the optimizer published the parameter (`version`): the fields hold it.
+void coefficient_fields_written(const std::vector<std::pair<std::shared_ptr<CoefficientObjects>, size_t>>& fields,
+                                const std::optional<allocation_version::Stamp>& version) {
+  std::lock_guard<std::mutex> lock(coefficient_objects_mutex);
+  for (const auto& [objects, i] : fields) objects->fields.at(i).written = version;
+}
+
+// Host path for fields the optimizer did not write since the parameter's last
+// change (first step, a host optimizer, a CPU write). Returns whether any
+// host bytes changed.
+thread_local const char* adam_fill_trigger = "other";
+thread_local uint64_t adam_fill_trigger_seq = 0;
+struct AdamFillTrigger {
+  const char* previous = adam_fill_trigger;
+  uint64_t previous_seq = adam_fill_trigger_seq;
+  AdamFillTrigger(const char* site, uint64_t seq) { adam_fill_trigger=site; adam_fill_trigger_seq=seq; }
+  ~AdamFillTrigger() { adam_fill_trigger=previous; adam_fill_trigger_seq=previous_seq; }
+};
+bool refresh_coefficient_fields(CoefficientObjects& objects, const std::vector<const at::Tensor*>& parameters,
+                                const char* site, uint64_t seq) {
+  bool dirty = false;
+  for (size_t i = 0; i < objects.fields.size(); ++i) {
+    auto& f = objects.fields[i];
+    const auto& t = *parameters.at(i);
+    auto* allocation = xdna_allocation_of(t.storage().unsafeGetStorageImpl());
+    std::optional<allocation_version::Stamp> written;
+    {
+      std::lock_guard<std::mutex> lock(coefficient_objects_mutex);
+      written = f.written;
+    }
+    if (allocation && allocation_matches(written, *allocation)) {
+      g_coefficient_fields_device.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    ScopedMappedCpu scope("npu_chain.coef_field_host");
+    if(lazy_debug()) std::fprintf(stderr,"lazy coef host site=%s #%lu field=%zu storage=%p\n",
+        site,(unsigned long)seq,i,(void*)t.storage().unsafeGetStorageImpl());
+    AdamFillTrigger trigger(site,seq);
+    ensure_host_current(t);
+    const auto values = cpu_alias(t).to(at::kFloat).contiguous();
+    TORCH_CHECK(values.numel() == f.layout.values, "coefficient field parameter changed size");
+    auto* base = static_cast<uint8_t*>(objects.buffer->ptr);
+    for (int64_t target = 0; target < f.layout.targets; ++target)
+      for (int64_t b = 0; b < f.layout.blocks(); ++b) {
+        auto* p = reinterpret_cast<float*>(base + f.layout.object_offset(target, b) + size_t(f.layout.offset));
+        std::fill_n(p, f.layout.width, 0.f);
+        std::copy_n(values.const_data_ptr<float>() + b * f.layout.width, f.layout.block_values(b), p);
+      }
+    const auto stamp = allocation ? std::optional<allocation_version::Stamp>(allocation_stamp(*allocation)) : std::nullopt;
+    {
+      std::lock_guard<std::mutex> lock(coefficient_objects_mutex);
+      f.written = stamp;
+    }
+    dirty = true;
+  }
+  return dirty;
+}
+// Writes the chain-owned bytes [host_begin, kObj) of object `index` if they changed.
+bool write_coefficient_host_bytes(CoefficientObjects& objects, size_t index, std::vector<uint8_t> bytes) {
+  TORCH_CHECK(bytes.size() == size_t(kObj - objects.host_begin), "coefficient object chain region size");
+  if (objects.host_bytes.at(index) == bytes) return false;
+  const auto& layout = objects.fields.at(0).layout;
+  const int64_t target = int64_t(index) / layout.blocks(), block = int64_t(index) % layout.blocks();
+  std::memcpy(static_cast<uint8_t*>(objects.buffer->ptr) + layout.object_offset(target, block) + size_t(objects.host_begin),
+              bytes.data(), bytes.size());
+  objects.host_bytes[index] = std::move(bytes);
+  return true;
+}
+
 // State element offsets (uint16 units) of value (co, ci, t): chunk ((ob nch
 // + ch) 9 + t) 8 + 2 rowc + half, inside [cib][cob][a][e].
 template <class F>
@@ -3955,13 +5273,22 @@ void for_each_value(int64_t cin, int64_t cout, F f) {
   }
 }
 
-bool eligible(const at::Tensor& p, const at::Tensor& g, const at::Tensor& m, const at::Tensor& v) {
+bool gradient_matches(const at::Tensor& p,const at::Tensor& g,bool physical) {
+  return g.defined() && g.device().type()==kXdnaType && g.scalar_type()==at::kBFloat16 &&
+      g.sizes()==p.sizes() && !g.is_neg() && !g.is_conj() &&
+      (physical || (g.is_contiguous() && g.storage_offset()==0));
+}
+
+bool writable_state_tensor(const at::Tensor& tensor);
+std::string state_selection_key(const at::Tensor& tensor);
+bool eligible(const at::Tensor& p, const at::Tensor& g, const at::Tensor& m, const at::Tensor& v,
+              bool physical_gradient=false) {
   auto ok = [&](const at::Tensor& t) {
     return t.defined() && t.device().type() == kXdnaType && t.scalar_type() == at::ScalarType::BFloat16 &&
-           t.is_contiguous() && t.sizes() == p.sizes() && t.storage_offset() == 0;
+           writable_state_tensor(t) && t.sizes() == p.sizes();
   };
-  return ok(p) && ok(g) && ok(m) && ok(v) && p.dim() == 4 && p.size(2) == 3 && p.size(3) == 3 &&
-         p.size(0) % 128 == 0 && p.size(1) % 128 == 0 && !p.is_neg() && !g.is_neg();
+  return ok(p) && gradient_matches(p,g,physical_gradient) && ok(m) && ok(v) && p.dim() == 4 && p.size(2) == 3 && p.size(3) == 3 &&
+         adam_layout::native_state_supported(p.size(1),p.size(0)) && !p.is_neg() && !g.is_neg();
 }
 
 // F's and D's layouts (q.f_s2, q.d_slot, q.d_s2) and the stream packing
@@ -4007,8 +5334,9 @@ Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, c
   auto& parameter = parameter_states(p);
   const std::array<const c10::StorageImpl*, 2> moments{m.storage().unsafeGetStorageImpl(), v.storage().unsafeGetStorageImpl()};
   prune_states(parameter);
+  const auto selection=state_selection_key(p)+";"+state_selection_key(m)+";"+state_selection_key(v);
   for (const auto& state : parameter.states) {
-    if (state->moment_storages == moments && !state->m_owner.expired() && !state->v_owner.expired() &&
+    if (state->selection_key==selection && state->moment_storages == moments && !state->m_owner.expired() && !state->v_owner.expired() &&
         state->cin == p.size(1) && state->cout == p.size(0)) {
       follow_parameter_layout(*state, parameter.active);
       return *state;
@@ -4024,6 +5352,7 @@ Param& state_of(const at::Tensor& p, const at::Tensor& m, const at::Tensor& v, c
   q.m_owner = m.storage().getWeakStorageImpl();
   q.v_owner = v.storage().getWeakStorageImpl();
   q.moment_storages = moments;
+  q.selection_key=selection;
   q.cout = layout.cout;
   q.cin = layout.cin;
   q.chunks = layout.chunks;
@@ -4095,21 +5424,185 @@ bool packed_current(const Param& state, const at::Tensor& parameter) {
 }
 
 
-// The gradient tensor [cout][cin][3][3] bf16 from G (round to nearest even,
-// as the dW program's host unpack).
-void unpack_g(const Conv3x3wPacked& state, int64_t cin, int64_t cout, uint16_t* gw) {
-  ScopedMappedCpu phase("npu_adam.grad_read");
-  TORCH_CHECK(shim_bo_sync_from_device(state.bo) == 0, "failed to sync the adam state: ", shim_last_error());
-  const auto* st = static_cast<const uint16_t*>(state.ptr);
-  for_each_value(cin, cout, [&](int64_t base, int64_t j, int64_t w) {
-    float f;
-    const uint32_t u = uint32_t(st[base + 2 * j]) | uint32_t(st[base + 2 * j + 1]) << 16;
-    std::memcpy(&f, &u, sizeof f);
-    gw[w] = c10::BFloat16(f).x;
-  });
+// A retained raw result is immutable, so only its computation must finish
+// before S is reused. Legacy/opaque readers still need their actual read.
+void preserve_state_gradient(Param& q) {
+  if (!q.g_read) return;
+  std::shared_ptr<const RawDwDeviceValue> value;
+  {
+    std::lock_guard<std::mutex> lock(q.g_read->m);
+    value = std::dynamic_pointer_cast<const RawDwDeviceValue>(q.g_read->value);
+  }
+  if (value) value->computation->run_or_wait();
+  else q.g_read->run_or_wait();
 }
 
 }  // namespace adam_engine
+
+namespace bn_epilogue {
+// Per BatchNorm (its parameters' storages) the destinations of its epilogue
+// objects. A forward writes a destination only when a backward used it after
+// that BatchNorm's previous forward; one it skips drops (the graph changed).
+struct Entry {
+  c10::weak_intrusive_ptr<c10::StorageImpl> weight{c10::intrusive_ptr<c10::StorageImpl>()},
+      bias{c10::intrusive_ptr<c10::StorageImpl>()};
+  const c10::StorageImpl *weight_id = nullptr, *bias_id = nullptr;
+  std::array<int64_t, 4> views{};  // parameter offsets and lengths, not storage-only identity
+  uint64_t forward = 0;  // token of the last forward that wrote destinations
+  std::vector<std::shared_ptr<Destination>> destinations;
+  bool alive() const { return (!weight_id || !weight.expired()) && (!bias_id || !bias.expired()); }
+};
+std::mutex registry_mutex;
+std::vector<Entry> registry;
+std::atomic<uint64_t> next_token{1};
+std::atomic<uint64_t> g_device_objects{0};  // backward epilogue objects the forward wrote (tests)
+
+const c10::StorageImpl* storage_id(const at::Tensor& t) {
+  return t.defined() ? t.storage().unsafeGetStorageImpl() : nullptr;
+}
+// Locked. An undefined parameter (affine=False) keys as null.
+Entry* find_entry(const at::Tensor& weight, const at::Tensor& bias, bool create) {
+  std::erase_if(registry, [](const Entry& e) { return !e.alive(); });
+  const std::array<int64_t, 4> views{weight.defined() ? weight.storage_offset() : 0,
+                                      weight.defined() ? weight.numel() : 0,
+                                      bias.defined() ? bias.storage_offset() : 0,
+                                      bias.defined() ? bias.numel() : 0};
+  for (auto& e : registry)
+    if (e.weight_id == storage_id(weight) && e.bias_id == storage_id(bias) && e.views == views) return &e;
+  if (!create || (!weight.defined() && !bias.defined())) return nullptr;
+  Entry e;
+  if (weight.defined()) e.weight = weight.storage().getWeakStorageImpl();
+  if (bias.defined()) e.bias = bias.storage().getWeakStorageImpl();
+  e.weight_id = storage_id(weight);
+  e.bias_id = storage_id(bias);
+  e.views = views;
+  registry.push_back(std::move(e));
+  return &registry.back();
+}
+
+// The destinations a forward writes, of its block geometry (`blocks` objects
+// of `halves` halves). Not used since the previous forward: dropped.
+std::vector<std::shared_ptr<Destination>> forward_destinations(const at::Tensor& weight, const at::Tensor& bias,
+                                                               int64_t blocks, int64_t halves) {
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  auto* e = find_entry(weight, bias, false);
+  if (!e) return {};
+  std::erase_if(e->destinations, [&](const auto& d) {
+    return d->used_after != e->forward || d->halves != halves || int64_t(d->blocks.size()) != blocks ||
+           std::any_of(d->blocks.begin(), d->blocks.end(), [](const Block& b) { return b.buffer.expired(); });
+  });
+  std::vector<std::shared_ptr<Destination>> out;
+  for (const auto& d : e->destinations)
+    if (d->halves == halves && int64_t(d->blocks.size()) == blocks) out.push_back(d);
+  return out;
+}
+
+// After the forward's run wrote these (destination, block)s: their token.
+std::vector<Write> forward_written(const at::Tensor& weight, const at::Tensor& bias,
+                                   const std::vector<std::pair<std::shared_ptr<Destination>, size_t>>& writes) {
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  auto* e = find_entry(weight, bias, false);
+  if (!e || writes.empty()) return {};
+  const uint64_t token = next_token.fetch_add(1, std::memory_order_relaxed);
+  e->forward = token;
+  std::vector<Write> out;
+  for (const auto& [d, block] : writes) {
+    d->blocks.at(block).content = token;
+    out.push_back({d, block, token});
+  }
+  return out;
+}
+
+// A backward stage's destination (run: its backward run's id), matched by
+// geometry and, for D views, block 0's view; created when new. Null when its
+// object would alias another destination's (a D view another stage writes).
+std::shared_ptr<Destination> backward_destination(const at::Tensor& weight, const at::Tensor& bias, uint64_t run,
+                                                  const std::array<uint8_t, 32>& header, int64_t halves, int64_t blocks,
+                                                  uint64_t offset, size_t bytes, const std::shared_ptr<Conv3x3wPacked>& view0) {
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  auto* e = find_entry(weight, bias, true);
+  if (!e) return nullptr;
+  for (const auto& d : e->destinations) {
+    if (d->claimed == run || d->header != header || d->halves != halves || int64_t(d->blocks.size()) != blocks ||
+        d->bytes != bytes || d->view != bool(view0) || d->blocks[0].offset != offset)
+      continue;
+    if (view0 && d->blocks[0].buffer.lock() != view0) continue;
+    d->claimed = run;
+    d->used_after = e->forward;
+    return d;
+  }
+  if (view0)
+    for (const auto& other : registry)
+      for (const auto& d : other.destinations)
+        if (d->view && d->blocks[0].offset == offset && d->blocks[0].buffer.lock() == view0) return nullptr;
+  auto d = std::make_shared<Destination>();
+  d->header = header;
+  d->halves = halves;
+  d->bytes = bytes;
+  d->view = bool(view0);
+  d->blocks.resize(size_t(blocks));
+  for (auto& b : d->blocks) b.offset = offset;
+  d->claimed = run;
+  d->used_after = e->forward;
+  e->destinations.push_back(d);
+  return d;
+}
+
+// Block `block`'s B buffer: its own persistent one (allocated once), or `view`
+// (an optimizer D view: a changed view's bytes are not a forward's).
+std::shared_ptr<Conv3x3wPacked> block_buffer(Destination& d, size_t block, std::shared_ptr<Conv3x3wPacked> view) {
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  auto& b = d.blocks.at(block);
+  if (view) {
+    if (b.buffer.lock() != view) {
+      b.buffer = view;
+      b.content = 0;
+    }
+    return view;
+  }
+  if (!b.own) {
+    b.own = adam_engine::own_buffer(d.bytes);
+    b.buffer = b.own;
+    b.content = 0;
+  }
+  return b.own;
+}
+
+// True when the affine's forward wrote block `block` of `d` and nothing
+// overwrote it since (the backward then skips its host fold and write).
+bool forward_wrote(const XdnaAffine& affine, const std::shared_ptr<Destination>& d, size_t block) {
+  if (!affine.batch_norm) return false;
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  const auto content = d->blocks.at(block).content;
+  return content && std::any_of(affine.batch_norm->epilogues.begin(), affine.batch_norm->epilogues.end(),
+                                [&](const Write& w) { return w.destination.lock() == d && w.block == block && w.token == content; });
+}
+
+// Weight packing can rewrite D's spare objects. Invalidate their tokens before
+// an optimizer submission, including one that fails after a partial write.
+void invalidate_weight_views() {
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  for (auto& entry : registry)
+    for (auto& destination : entry.destinations)
+      if (destination->view)
+        for (auto& block : destination->blocks) block.content = 0;
+}
+
+// Another stage may reuse the same D object without a BatchNorm affine.
+void invalidate_object(const std::shared_ptr<Conv3x3wPacked>& buffer, uint64_t offset) {
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  for (auto& entry : registry)
+    for (auto& destination : entry.destinations)
+      for (auto& block : destination->blocks)
+        if (block.offset == offset && block.buffer.lock() == buffer) block.content = 0;
+}
+
+// The host wrote block `block`'s object (no forward write is current).
+void host_written(Destination& d, size_t block) {
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  d.blocks.at(block).content = 0;
+}
+}  // namespace bn_epilogue
 
 // Only a weight the engine has stepped (its state exists): an eligible shape
 // alone says nothing about the optimizer (none, SGD, a CPU one).
@@ -4130,9 +5623,18 @@ bool npu_adam_layout(const adam_engine::Param& q, bool dx, int64_t slot, int64_t
 // spare objects (bias, stats).  dX (D, `slot` objects per dY chunk; s2:
 // s2_dx_slots): per input-channel block, then adam_engine::kDxSpare spare
 // objects (identity taps, epilogue).
+namespace adam_engine {
+bool mapped_parameter_current(const at::Tensor&, bool, int64_t, int64_t, size_t,const parameter_matrix::Projection&);
+std::shared_ptr<Conv3x3wPacked> mapped_parameter_b(const at::Tensor&, bool, int64_t, size_t, int64_t, int64_t, int,const parameter_matrix::Projection&);
+}
+
 std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, int64_t ob, size_t bytes, int64_t slot,
-                                           int64_t s2 = 0, int ph = 0) {
-  if (!adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return nullptr;
+                                           int64_t s2 = 0, int ph = 0,const parameter_matrix::Projection& projection=parameter_matrix::Original{}) {
+  if(auto packed=adam_engine::mapped_parameter_b(weight,dx,ob,bytes,slot,s2,ph,projection)) {
+    (dx?g_npu_adam_d_reads:g_npu_adam_f_reads).fetch_add(1,std::memory_order_relaxed);
+    return packed;
+  }
+  if (parameter_matrix::mapped(projection) || !adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return nullptr;
   auto* qp = adam_engine::find_param(weight);
   if (!qp) return nullptr;
   auto& q = *qp;
@@ -4157,8 +5659,10 @@ std::shared_ptr<Conv3x3wPacked> npu_adam_b(const at::Tensor& weight, bool dx, in
 // True when npu_adam_b will give every block of this weight (the chain need
 // not read the weight on the host: it is a pending fill from S); with
 // bytes, also that a block's B of that size fits (plain layouts).
-bool npu_adam_current(const at::Tensor& weight, bool dx, int64_t slot, int64_t s2 = 0, size_t bytes = 0) {
-  if (!adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return false;
+bool npu_adam_current(const at::Tensor& weight, bool dx, int64_t slot, int64_t s2 = 0, size_t bytes = 0,
+                      const parameter_matrix::Projection& projection=parameter_matrix::Original{}) {
+  if(adam_engine::mapped_parameter_current(weight,dx,slot,s2,bytes,projection)) return true;
+  if (parameter_matrix::mapped(projection) || !adam_runtime_slot() || !adam_engine::eligible(weight, weight, weight, weight)) return false;
   auto* q = adam_engine::find_param(weight);
   return q && adam_engine::packed_current(*q, weight) && npu_adam_layout(*q, dx, slot, s2) &&
          bytes <= static_cast<size_t>(dx ? q->d_obs : q->f_obs) * adam_engine::kObj;
@@ -4180,9 +5684,7 @@ Param* dw_target(const at::Tensor& weight, const Conv3x3wDwPlan& plan, XdnaConv3
   if (!npu_adam_weight(weight) || !rt.state_ready(plan)) return nullptr;
   auto* q = find_param(weight);
   if (!q) return nullptr;
-  // The last step's gradient may still be unread: fill it before G is
-  // overwritten (its tensor alive: gradient accumulation, a later read).
-  if (q->g_read) q->g_read->run_or_wait();
+  preserve_state_gradient(*q);
   return q;
 }
 
@@ -4202,32 +5704,239 @@ const at::Tensor& tensor_argument_at(const step_graph::Argument& argument,
 }
 
 void preserve_optimizer_writes(const std::vector<step_graph::Argument>& writes,
-                               const torch::jit::Stack& stack, size_t base) {
+                               const torch::jit::Stack& stack, size_t base, const SavedValueFactory& field_snapshot = {},
+                               ReadPreservation mode = ReadPreservation::AllReaders) {
   TORCH_CHECK(base <= stack.size(), "optimizer write barrier has an invalid stack base");
   for (const auto& write : writes) {
     const auto& tensor = tensor_argument_at(write, stack, base);
     if (tensor.defined() && tensor.device().type() == kXdnaType)
-      materialize_dependents(allocation_from_tensor(tensor));
+      materialize_dependents(allocation_from_tensor(tensor), field_snapshot, mode);
   }
 }
 
-// G is also a saved tensor value. A new explicit gradient can replace it
-// without another backward (whose dw_target already preserves the old read).
-// Finish that read before any dW claim, since it can need another state job.
-// TODO(B4/D3): device-version snapshots instead of this host preservation.
-bool prepare_state_gradient(Param& q, const at::Tensor& gradient, const optimizer_execution::Gradient& request) {
+// Preserve an earlier G computation before manual repacking. Immutable raw
+// rows keep saved readers valid without filling their CPU tensors.
+// Do this before claims because an earlier computation can need a state job.
+bool prepare_state_gradient(Param& q, const at::Tensor& gradient, const optimizer_execution::Gradient& request,
+                            const std::shared_ptr<const RawDwDeviceValue>& device_input = {}) {
   if (q.g_job && allocation_matches(q.gradient, *allocation_from_tensor(gradient)) &&
       optimizer_execution::permits_state_gradient(request.source, q.g_job->inputs, q.g_job->id))
     return true;
-  if (q.g_read) q.g_read->run_or_wait();
-  ensure_host_current(gradient);
+  preserve_state_gradient(q);
+  if (!device_input) ensure_host_current(gradient);
   return false;
+}
+
+using StateField = state_fields::Field;
+using FlatStateOrder = state_fields::Flat;
+using NativeStateOrder = state_fields::Native;
+using DenseStateOrder = state_fields::Dense;
+using StateFieldOrder = state_fields::Order;
+
+struct StateFieldValue : deferred_jobs::DeviceValue {
+  std::shared_ptr<Conv3x3wPacked> state;
+  int64_t first, values;
+  allocation_version::Stamp stamp;
+  StateField field;
+  StateFieldOrder order;
+  // Completed coefficient variants belong to this stamped root version, not
+  // to whichever optimizer context last selected a writable subview. Event
+  // execution, like the existing optimizer pack caches, serializes mutation.
+  mutable std::vector<std::shared_ptr<PackedParameter>> parameter_packs;
+  mutable std::shared_ptr<Conv3x3wPacked> flat_parameter_state;
+  struct DensePacks {
+    std::shared_ptr<Conv3x3wPacked> forward, dx;
+    bool bias;
+  };
+  std::optional<DensePacks> dense_packs;
+
+  StateFieldValue(std::shared_ptr<Conv3x3wPacked> buffer, int64_t base, int64_t count,
+                  allocation_version::Stamp version, StateField role, StateFieldOrder layout)
+      : state(std::move(buffer)), first(base), values(count), stamp(std::move(version)), field(role), order(layout) {
+    TORCH_CHECK(state && first >= 0 && values > 0 && size_t(field) < 3, "invalid state field value");
+    const auto* dense = std::get_if<DenseStateOrder>(&order);
+    const uint64_t chunks = dense ? uint64_t(dense->state_chunks()) : uint64_t(values / kChunk + (values % kChunk != 0));
+    if (dense) TORCH_CHECK(adam_layout::layout_product(dense->k,dense->o)==values,"Dense state logical shape changed");
+    const uint64_t capacity = state->bytes / (kInObj * 2);
+    TORCH_CHECK(uint64_t(first) <= capacity && chunks <= capacity - uint64_t(first), "short state field value");
+    if (const auto* native = std::get_if<NativeStateOrder>(&order))
+      TORCH_CHECK(native->cin > 0 && native->cout > 0 && native->cin % 128 == 0 && native->cout % 128 == 0 &&
+                  values % native->cin == 0 && values / native->cin % 9 == 0 && values / native->cin / 9 == native->cout,
+                  "native state field geometry differs from its values");
+  }
+  bool retain_after_host_read() const noexcept override { return true; }
+};
+using StateFieldInputs = std::array<std::shared_ptr<const StateFieldValue>, 3>;
+using MomentInputs = std::array<std::shared_ptr<const StateFieldValue>, 2>;
+struct DenseGradientValue final : deferred_jobs::DeviceValue {
+  std::shared_ptr<Conv3x3wPacked> buffer;
+  DenseStateOrder order;
+  allocation_version::Stamp stamp;
+  DenseGradientValue(std::shared_ptr<Conv3x3wPacked> b,DenseStateOrder o,allocation_version::Stamp s)
+      :buffer(std::move(b)),order(std::move(o)),stamp(std::move(s)) {}
+  bool retain_after_host_read() const noexcept override { return true; }
+};
+std::shared_ptr<const DenseGradientValue> dense_gradient_owner(const at::Tensor& t) {
+  if(!t.defined() || t.dim()!=2 || t.scalar_type()!=at::kBFloat16 || !t.is_contiguous() || t.storage_offset() ||
+      t.is_neg() || t.is_conj())return {};
+  auto* a=xdna_allocation_of(t.storage().unsafeGetStorageImpl());
+  if(!a)return {};
+  std::shared_ptr<DeferredHostJob> job;
+  {std::lock_guard<std::mutex> lock(a->pending_mutex);job=a->pending_host_write;}
+  if(!job)return {};
+  return job->borrow_device_value<DenseGradientValue>([&](const auto& value) {
+    return t.size(0)==value.order.o && t.size(1)==value.order.k && allocation_matches(value.stamp,*a);
+  });
+}
+
+// This borrows root authority only. A consumer must validate its whole or
+// strided logical view before it can address any field bytes.
+std::shared_ptr<const StateFieldValue> state_field_owner(const at::Tensor& tensor) {
+  if (!tensor.defined() || tensor.scalar_type()!=at::kBFloat16 || tensor.is_neg() || tensor.is_conj()) return {};
+  auto* allocation = xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
+  if (!allocation) return {};
+  std::shared_ptr<DeferredHostJob> reader;
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    reader = allocation->pending_host_write;
+  }
+  if (!reader) return {};
+  std::lock_guard<std::mutex> lock(reader->m);
+  const auto value = std::dynamic_pointer_cast<const StateFieldValue>(reader->value);
+  const bool readable = reader->state == DeferredHostJob::State::Pending ||
+                        reader->state == DeferredHostJob::State::Done;
+  if (!readable || reader->err || !value || !allocation_matches(value->stamp,*allocation)) return {};
+  return value;
+}
+
+// A compact weight's current Dense P pack (dense_linear_execution.inc) records
+// which physical order its dense consumers use. A later optimizer flush plans
+// the first state in that order instead of choosing one by flush grouping.
+std::optional<bool> dense_forward_bias_metadata(const c10::StorageImpl* storage) {
+  auto* a=xdna_allocation_of(storage);
+  if(!a)return {};
+  std::lock_guard<std::mutex> lock(a->packed_mutex);
+  if(!allocation_matches(a->dense_vote_stamp,*a))return {};
+  return a->dense_votes[1]>=a->dense_votes[0];
+}
+
+std::vector<int64_t> dense_weight_order_metadata(const c10::StorageImpl* storage) {
+  auto* allocation=xdna_allocation_of(storage);
+  if(!allocation)return {};
+  std::lock_guard<std::mutex> lock(allocation->packed_mutex);
+  const auto& order=allocation->dense_p_order;
+  if(!order || !allocation_matches(allocation->dense_p_stamp,*allocation))return {};
+  return {order->k,order->o,order->fold?order->fold->channels():0,order->fold?order->fold->pixels():0};
+}
+
+std::optional<step_graph::FieldRoot> field_root_metadata(const c10::StorageImpl* storage) {
+  auto* allocation=xdna_allocation_of(storage);
+  if(!allocation)return {};
+  std::shared_ptr<DeferredHostJob> reader;
+  {std::lock_guard<std::mutex> lock(allocation->pending_mutex);reader=allocation->pending_host_write;}
+  if(!reader)return {};
+  std::lock_guard<std::mutex> lock(reader->m);
+  const auto source=std::dynamic_pointer_cast<const StateFieldValue>(reader->value);
+  if(reader->err || !source || !allocation_matches(source->stamp,*allocation) ||
+      (reader->state!=DeferredHostJob::State::Pending && reader->state!=DeferredHostJob::State::Done))return {};
+  const auto* native=std::get_if<NativeStateOrder>(&source->order);
+  const auto* dense=std::get_if<DenseStateOrder>(&source->order);
+  return step_graph::FieldRoot{source->values,size_t(source->field),native?native->cin:0,native?native->cout:0,
+      dense?dense->k:0,dense?dense->o:0,dense&&dense->fold?dense->fold->channels():0,dense&&dense->fold?dense->fold->pixels():0};
+}
+
+std::string state_selection_key(const at::Tensor& tensor) {
+  std::string key=std::to_string(tensor.storage_offset());
+  for(auto n:tensor.sizes())key+=","+std::to_string(n);
+  key+="/";
+  for(auto n:tensor.strides())key+=","+std::to_string(n);
+  if(const auto root=field_root_metadata(tensor.storage().unsafeGetStorageImpl()))
+    key+="F"+std::to_string(root->values)+","+std::to_string(root->field)+","+std::to_string(root->cin)+","+std::to_string(root->cout)+
+        ","+std::to_string(root->dense_k)+","+std::to_string(root->dense_o)+","+std::to_string(root->dense_c)+","+std::to_string(root->dense_pixels);
+  return key;
+}
+std::shared_ptr<const StateFieldValue> writable_state_field_input(const at::Tensor& tensor) {
+  const auto source=state_field_owner(tensor);
+  if(!source)return {};
+  try {
+    (void)state_field_view::View(source->values,tensor.storage_offset(),tensor.sizes().vec(),tensor.strides().vec()).check_one_to_one();
+    return source;
+  } catch(const std::invalid_argument&) {return {};}
+    catch(const std::overflow_error&) {return {};}
+}
+bool writable_state_tensor(const at::Tensor& tensor) {
+  if(!tensor.defined() || tensor.is_neg() || tensor.is_conj())return false;
+  if(auto source=state_field_owner(tensor))
+    return !std::holds_alternative<DenseStateOrder>(source->order) && bool(writable_state_field_input(tensor));
+  return tensor.is_contiguous() && tensor.storage_offset()==0;
+}
+bool writable_state_inputs(const at::Tensor& p,const at::Tensor& m,const at::Tensor& v) {
+  if(!writable_state_tensor(p) || !writable_state_tensor(m) || !writable_state_tensor(v))return false;
+  return p.storage().unsafeGetStorageImpl()!=m.storage().unsafeGetStorageImpl() &&
+         p.storage().unsafeGetStorageImpl()!=v.storage().unsafeGetStorageImpl() &&
+         m.storage().unsafeGetStorageImpl()!=v.storage().unsafeGetStorageImpl();
+}
+
+bool state_field_whole_view(const at::Tensor& tensor,const StateFieldValue& value) {
+  if (!tensor.is_contiguous() || tensor.storage_offset()!=0 || value.values!=tensor.numel()) return false;
+  if (const auto* dense=std::get_if<DenseStateOrder>(&value.order))
+    return tensor.dim()==2 && tensor.size(0)==dense->o && tensor.size(1)==dense->k;
+  const auto* native=std::get_if<NativeStateOrder>(&value.order);
+  return !native || (tensor.dim()==4 && tensor.size(0)==native->cout && tensor.size(1)==native->cin &&
+                     tensor.size(2)==3 && tensor.size(3)==3);
+}
+std::shared_ptr<const StateFieldValue> state_field_input(const at::Tensor& tensor) {
+  auto value=state_field_owner(tensor);
+  return value && state_field_whole_view(tensor,*value) ? value : nullptr;
+}
+
+// A cross-flush Dense update only reuses one stamped P/M/V arena. Three
+// shape-compatible but independently published roots do not establish it.
+std::optional<StateFieldInputs> dense_state_input(const std::array<const at::Tensor*,3>& tensors,
+                                                  const DenseStateOrder& order) {
+  StateFieldInputs result;
+  for(size_t role=0;role<result.size();++role) result[role]=state_field_input(*tensors[role]);
+  return state_fields::same_dense_arena(order,result) ? std::optional<StateFieldInputs>{std::move(result)} : std::nullopt;
+}
+
+// Strict whole-root predicates remain available to whole-only consumers.
+// Writable aliases use writable_state_field_input plus the separate private
+// capture/complete-root overlay/publication path; they never retag this root.
+std::shared_ptr<const StateFieldValue> whole_state_field_input(const at::Tensor& tensor) {
+  auto source=state_field_owner(tensor);
+  return source && tensor.is_contiguous() && tensor.storage_offset()==0 && tensor.numel()==source->values
+      ? std::move(source) : nullptr;
+}
+bool whole_state_inputs(const at::Tensor& p,const at::Tensor& m,const at::Tensor& v) {
+  if(!p.defined() || !m.defined() || !v.defined()) return false;
+  // Distinct tensor allocations may share one interleaved S (supported role
+  // swaps). Multiple mutable roles on the SAME allocation need separate
+  // publication semantics and must not be retagged as three whole fields.
+  if(p.storage().unsafeGetStorageImpl()==m.storage().unsafeGetStorageImpl() ||
+     p.storage().unsafeGetStorageImpl()==v.storage().unsafeGetStorageImpl() ||
+     m.storage().unsafeGetStorageImpl()==v.storage().unsafeGetStorageImpl()) return false;
+  for(const auto* tensor:{&p,&m,&v})
+    if(auto source=state_field_owner(*tensor); source &&
+       (!tensor->is_contiguous() || tensor->storage_offset()!=0 || tensor->numel()!=source->values)) return false;
+  return true;
+}
+MomentInputs native_moment_inputs(const Param& target, const at::Tensor& m, const at::Tensor& v) {
+  MomentInputs result{};
+  const std::array<const at::Tensor*, 2> tensors{&m, &v};
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    if (allocation_matches(target.pmv[i + 1], *allocation_from_tensor(*tensors[i]))) continue;
+    auto source=writable_state_field_input(*tensors[i]);
+    if(source && tensors[i]->numel()==adam_layout::layout_product(adam_layout::layout_product(target.cin,target.cout),9))
+      result[i]=std::move(source);
+  }
+  return result;
 }
 
 // A step of parameter q before the joined run (torch's fused Adam semantics,
 // adam.py): its state in S current, its scalars in P, both flushed.
 void step_prepare(Param& q, const at::Tensor& param, const at::Tensor& grad, const at::Tensor& m, const at::Tensor& v,
-                  double lr, double b1, double b2, double wd, double eps, double t, bool adamw, bool g_in_state) {
+                  double lr, double b1, double b2, double wd, double eps, double t, bool adamw, bool g_in_state,
+                  const std::shared_ptr<Conv3x3wPacked>& parameter_source = {}, const MomentInputs& moment_sources = {}) {
   ScopedMappedCpu phase("npu_adam.prepare");
   auto host = [](const at::Tensor& x) {
     ensure_host_current(x);
@@ -4240,7 +5949,9 @@ void step_prepare(Param& q, const at::Tensor& param, const at::Tensor& grad, con
   std::array<uint16_t*, 3> hp{};
   for (size_t i = 0; i < 3; ++i) {
     auto* a = allocation_from_tensor(*pmv[i]);
-    if (allocation_matches(q.pmv[i], *a))
+    const auto* source = i ? moment_sources[i - 1].get() : nullptr;
+    if (source) TORCH_CHECK(allocation_matches(source->stamp, *a), "native moment input changed before preparation");
+    if (allocation_matches(q.pmv[i], *a) || (i == 0 && parameter_source) || source)
       release_pending_host_write(a);
     else
       hp[i] = host(*pmv[i]);
@@ -4259,6 +5970,7 @@ void step_prepare(Param& q, const at::Tensor& param, const at::Tensor& grad, con
     });
   }
   q.g_job = nullptr;  // G consumed
+  q.g_rows.reset();  // saved readers and the claimed batch own their raw result
   const float prm[8] = {float(-lr / (1 - std::pow(b1, t))), float(1 / std::sqrt(1 - std::pow(b2, t))), float(eps),
                         float(1 - b1), float(b2), float(1 - b2), float(adamw ? 0.0 : wd), float(adamw ? 1 - lr * wd : 1.0)};
   for (int64_t r = 0; r < kRows; ++r) std::memcpy(static_cast<uint16_t*>(q.p->ptr) + r * kInObj, prm, sizeof prm);
@@ -4278,26 +5990,48 @@ void step_prepare(Param& q, const at::Tensor& param, const at::Tensor& grad, con
 // TODO: a conv whose dX runs per op (dY from outside the chains: the
 // planner's "Dx of an outside dY") packs its weight from the host, so its
 // fill runs every step; the per-op runtime reading D removes it.
-void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const at::Tensor& v) {
+allocation_version::Stamp finish_state_root(const at::Tensor& tensor,const StateFieldValue& output);
+void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const at::Tensor& v,
+                 const StateFieldInputs& roots={}) {
   {
     ScopedMappedCpu sync_out("npu_adam.sync_out");
     TORCH_CHECK(shim_bo_sync_from_device(q.s->bo) == 0, "failed to sync the adam state: ", shim_last_error());
   }
   const std::array<const at::Tensor*, 3> pmv{&param, &m, &v};
   for (size_t i = 0; i < 3; ++i) {
+    if(roots[i]) {q.pmv[i]=finish_state_root(*pmv[i],*roots[i]);continue;}
     auto* dst = static_cast<uint16_t*>(cpu_alias(*pmv[i]).data_ptr());
     release_pending_host_write(allocation_from_tensor(*pmv[i]));  // a finished job keeps the slot
-    set_pending_host_write(*pmv[i], std::make_shared<DeferredHostJob>([cin = q.cin, cout = q.cout, s = q.s, dst, i]() {
+    auto reader = std::make_shared<DeferredHostJob>([cin = q.cin, cout = q.cout, s = q.s, dst, i, owner=pmv[i]->storage().unsafeGetStorageImpl()]() {
+      if(lazy_debug()) std::fprintf(stderr,"lazy adam fill site=step_finish owner=%p field=%zu trigger=%s #%lu\n",(void*)owner,i,adam_fill_trigger,(unsigned long)adam_fill_trigger_seq);
       ScopedMappedCpu fill("npu_adam.host_fill");
       const auto* st = static_cast<const uint16_t*>(s->ptr);
       for_each_value(cin, cout, [&](int64_t base, int64_t j, int64_t w) { dst[w] = st[base + (2 + int64_t(i)) * kChunk + j]; });
       g_npu_adam_host_fills.fetch_add(1, std::memory_order_relaxed);
-    }, deferred_jobs::Known{}));
+    }, deferred_jobs::Known{});
+    set_pending_host_write(*pmv[i], reader);
     q.pmv[i] = allocation_stamp(*allocation_from_tensor(*pmv[i]));
+    auto value = std::make_shared<const StateFieldValue>(q.s, 0, pmv[i]->numel(), *q.pmv[i],
+        StateField(i), NativeStateOrder{q.cin, q.cout});
+    std::lock_guard<std::mutex> lock(reader->m);
+    if (reader->state == DeferredHostJob::State::Pending) reader->value = std::move(value);
   }
   q.f_epoch = q.pmv[0]->epoch;
-  activate_param(param, q);
+  if(!roots[0]) activate_param(param, q);
   g_npu_adam_params.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Legacy direct-native P helper. Optimizer P/M/V now uses the bounded
+// capture_state_inputs path below for independent roles/orders and snapshots.
+// F/D readiness alone never authorizes a field input.
+std::shared_ptr<Conv3x3wPacked> native_parameter_source(const Param& target, const at::Tensor& parameter) {
+  auto* allocation = allocation_from_tensor(parameter);
+  if (allocation_matches(target.pmv[0], *allocation)) return {};
+  const auto* source = find_param(parameter);
+  if (!source || source == &target || !source->s || source->s == target.s ||
+      source->cin != target.cin || source->cout != target.cout || source->s->bytes != target.s->bytes ||
+      target.s->bytes > (uint64_t(1) << 28) || !allocation_matches(source->pmv[0], *allocation)) return {};
+  return source->s;
 }
 
 // The flat arena: every planned parameter the 3x3 state layout cannot hold
@@ -4308,17 +6042,18 @@ void step_finish(Param& q, const at::Tensor& param, const at::Tensor& m, const a
 // bias costs no dispatch of its own; tail lanes stay zero (zero G, M, V keep
 // P zero). P, M, V stay in S between steps like a 3x3 state's.
 std::atomic<uint64_t> g_npu_adam_flat_params{0};
-bool flat_eligible(const at::Tensor& p, const at::Tensor& g, const at::Tensor& m, const at::Tensor& v) {
+std::atomic<uint64_t> g_npu_adam_flat_arena_allocations{0};
+bool flat_eligible(const at::Tensor& p, const at::Tensor& g, const at::Tensor& m, const at::Tensor& v,
+                   bool physical_gradient=false) {
   auto ok = [&](const at::Tensor& t) {
     return t.defined() && t.device().type() == kXdnaType && t.scalar_type() == at::ScalarType::BFloat16 &&
-           t.is_contiguous() && t.sizes() == p.sizes() && t.storage_offset() == 0 && !t.is_neg();
+           writable_state_tensor(t) && t.sizes() == p.sizes() && !t.is_neg();
   };
-  return p.numel() > 0 && ok(p) && ok(g) && ok(m) && ok(v);
+  return p.numel() > 0 && ok(p) && gradient_matches(p,g,physical_gradient) && ok(m) && ok(v) && writable_state_inputs(p,m,v);
 }
-// A gradient whose deferred producer (a dW job) has not finished: this
-// submission may claim that job (claim_pending_dws), so flat_prepare could
-// not read it before the run.  Such a parameter takes the host optimizer, as
-// the step planner's DwGradient rule (see its flat TODO).
+// An unfinished gradient without an explicitly bound producer output cannot
+// be read by flat_prepare after this submission claims its computation.
+// Keep the guard for transformed, opaque and already-running producers.
 bool gradient_in_flight(const at::Tensor& g) {
   auto* allocation = allocation_from_tensor(g);
   std::shared_ptr<DeferredHostJob> pending;
@@ -4330,14 +6065,354 @@ bool gradient_in_flight(const at::Tensor& g) {
   std::lock_guard<std::mutex> lock(pending->m);
   return pending->state == DeferredHostJob::State::Pending || pending->state == DeferredHostJob::State::Running;
 }
+enum class DwInputRoute { Producer, Raw };
+struct DwInput {
+  std::shared_ptr<DeferredHostJob> reader;
+  std::shared_ptr<const RawDwDeviceValue> value;
+  std::optional<allocation_version::Stamp> stamp;
+  DwInputRoute route;
+};
+
+std::optional<DwInput> pending_dw_input(const at::Tensor& parameter, const at::Tensor& gradient,
+                                         const optimizer_execution::Gradient& declaration,
+                                         const deferred_batches::Bound& demand) {
+  // A finished graph value may change the gradient, even if it has one dW
+  // prerequisite. Only a direct declared dW or an actual external value can
+  // use this producer output. Other inverse transforms remain device work.
+  const auto shape = parameter_pack::original_shape(parameter.dim(), [&](size_t i){return parameter.size(i);});
+  if (std::holds_alternative<optimizer_execution::ValueGradient>(declaration.source) || !shape)
+    return std::nullopt;
+  auto* allocation = xdna_allocation_of(gradient.storage().unsafeGetStorageImpl());
+  if (!allocation) return std::nullopt;
+  const auto stamp = allocation_stamp(*allocation);
+  std::shared_ptr<DeferredHostJob> reader;
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    reader = allocation->pending_host_write;
+  }
+  const auto inputs = pending_dw_inputs(gradient);
+  const auto* known = std::get_if<deferred_jobs::Known>(&inputs);
+  if (!reader || !known || known->jobs.size() != 1) return std::nullopt;
+  std::shared_ptr<const RawDwDeviceValue> value;
+  {
+    std::lock_guard<std::mutex> lock(reader->m);
+    if (reader->state != DeferredHostJob::State::Pending) return std::nullopt;
+    value = std::dynamic_pointer_cast<const RawDwDeviceValue>(reader->value);
+  }
+  if (!value || value->gradient.cin != shape->cin || value->gradient.cout != shape->cout ||
+      value->gradient.kernel() != shape->kernel ||
+      value->plan->passes.empty() || known->jobs[0].id != value->computation->id) return std::nullopt;
+  const auto* original = std::get_if<deferred_jobs::Known>(&value->computation->inputs);
+  if (!original || original->jobs.size() != 1 || original->jobs[0].id != value->computation->id ||
+      original->jobs[0].producer != known->jobs[0].producer) return std::nullopt;
+  const auto producer = original->jobs[0].producer;
+  const auto disposition = demand.classify(producer, value->computation->id);
+  if (disposition != deferred_batches::Disposition::Planned && disposition != deferred_batches::Disposition::External)
+    return std::nullopt;
+  if (const auto* source = std::get_if<optimizer_execution::DwGradient>(&declaration.source))
+    if (!producer || *producer != source->producer) return std::nullopt;
+  auto& registry = pending_dws();
+  std::lock_guard<std::mutex> lock(registry.m);
+  for (const auto& entry : registry.v) {
+    if (entry.job.lock() != value->computation) continue;
+    const auto* raw = std::get_if<RawDwOutput>(&entry.output);
+    if (saved_dw_rows(entry.output) != value->rows || entry.producer != producer || !value->gradient.matches(entry.plan))
+      return std::nullopt;
+    if (!raw || raw->flat) break;
+    std::lock_guard<std::mutex> job_lock(value->computation->m);
+    if (value->computation->state == DeferredHostJob::State::Pending && allocation_matches(stamp, *allocation))
+      return DwInput{reader, value, stamp, DwInputRoute::Producer};
+  }
+  std::lock_guard<std::mutex> job_lock(value->computation->m);
+  if (value->computation->state == DeferredHostJob::State::Dropped || !allocation_matches(stamp, *allocation))
+    return std::nullopt;
+  return DwInput{reader, value, stamp, DwInputRoute::Raw};
+}
+
+// A consumer's exact registered raw result, independent of optimizer G
+// eligibility. The CPU reader remains untouched; it still owns observation of
+// the original tensor while a private prefix converts the immutable FP32 rows.
+struct RawDwOperand {
+  std::shared_ptr<DeferredHostJob> reader;
+  std::shared_ptr<const RawDwDeviceValue> value;
+  allocation_version::Stamp stamp;
+  c10::weak_intrusive_ptr<c10::StorageImpl> storage;
+};
+bool raw_dw_operand_current(const RawDwOperand& source) {
+  const auto storage=source.storage.lock();
+  auto* allocation=storage ? xdna_allocation_of(storage.get()) : nullptr;
+  if(!allocation || !allocation_matches(source.stamp,*allocation) || allocation->pending_value.load()) return false;
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    if(allocation->pending_host_write!=source.reader) return false;
+  }
+  std::lock_guard<std::mutex> lock(source.reader->m);
+  return !source.reader->err && source.reader->value==source.value &&
+      (source.reader->state==DeferredHostJob::State::Pending || source.reader->state==DeferredHostJob::State::Done);
+}
+std::optional<RawDwOperand> bind_raw_dw_read(const at::Tensor& tensor,
+    const dw_stream::FlatGradient& projection,uint64_t producer) {
+  auto* allocation=is_xdna(tensor) ? xdna_allocation_of(tensor.storage().unsafeGetStorageImpl()) : nullptr;
+  if(!allocation || tensor.scalar_type()!=at::kBFloat16 || tensor.is_neg() || tensor.is_conj() ||
+      allocation->pending_value.load()) return std::nullopt;
+  const auto stamp=allocation_stamp(*allocation);
+  std::shared_ptr<DeferredHostJob> reader;
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    reader=allocation->pending_host_write;
+  }
+  if(!reader) return std::nullopt;
+  std::shared_ptr<const RawDwDeviceValue> value;
+  {
+    std::lock_guard<std::mutex> lock(reader->m);
+    if(reader->err || (reader->state!=DeferredHostJob::State::Pending && reader->state!=DeferredHostJob::State::Done))
+      return std::nullopt;
+    value=std::dynamic_pointer_cast<const RawDwDeviceValue>(reader->value);
+  }
+  if(!value || !projection.same(value->gradient) || !projection.matches(*value->plan)) return std::nullopt;
+  {
+    std::lock_guard<std::mutex> lock(value->computation->m);
+    const auto* identity=std::get_if<deferred_jobs::Known>(&value->computation->inputs);
+    // Verify the identity of THIS value's owned computation. Prerequisites
+    // never synthesize a new value or authorize an arbitrary expression.
+    if(value->computation->err || value->computation->state==DeferredHostJob::State::Dropped ||
+       !identity || identity->jobs.size()!=1 || identity->jobs[0].producer!=std::optional<uint64_t>{producer} ||
+       identity->jobs[0].id!=value->computation->id) return std::nullopt;
+  }
+  {
+    auto& registry=pending_dws();
+    std::lock_guard<std::mutex> lock(registry.m);
+    for(const auto& entry:registry.v) if(entry.job.lock()==value->computation) {
+      if(saved_dw_rows(entry.output)!=value->rows || entry.producer!=std::optional<uint64_t>{producer} ||
+         !projection.matches(entry.plan)) return std::nullopt;
+    }
+  }
+  RawDwOperand result{reader,std::move(value),stamp,tensor.storage().getWeakStorageImpl()};
+  return raw_dw_operand_current(result) ? std::optional<RawDwOperand>{std::move(result)} : std::nullopt;
+}
+const DeferredDwRows::Value& complete_raw_dw_read(const RawDwOperand& source) {
+  TORCH_CHECK(raw_dw_operand_current(source),"raw dW read changed before its consumer prefix");
+  source.value->computation->run_or_wait();
+  TORCH_CHECK(raw_dw_operand_current(source),"raw dW read changed while completing its producer");
+  const auto& rows=source.value->rows->rows();
+  TORCH_CHECK(rows.passes==source.value->plan->passes.size(),"raw dW source pass geometry changed");
+  return rows;
+}
+
+template <class Bind>
+bool bind_dw_producer(const DwInput& input, const at::Tensor& gradient, Bind&& bind) {
+  auto* allocation = xdna_allocation_of(gradient.storage().unsafeGetStorageImpl());
+  TORCH_CHECK(allocation && allocation_matches(input.stamp, *allocation), "flat dW gradient changed before binding");
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    TORCH_CHECK(allocation->pending_host_write == input.reader, "flat dW gradient reader changed before binding");
+  }
+  {
+    std::lock_guard<std::mutex> lock(input.reader->m);
+    TORCH_CHECK(input.reader->value == input.value, "flat dW gradient value changed before binding");
+  }
+  auto& registry = pending_dws();
+  std::lock_guard<std::mutex> lock(registry.m);
+  for (auto& entry : registry.v) {
+    if (entry.job.lock() != input.value->computation) continue;
+    std::lock_guard<std::mutex> job_lock(input.value->computation->m);
+    TORCH_CHECK(saved_dw_rows(entry.output) == input.value->rows && allocation_matches(input.stamp, *allocation),
+                "dW producer changed before binding");
+    if (input.value->computation->state != DeferredHostJob::State::Pending) return false;
+    return bind(entry);
+  }
+  return false;  // a concurrent completion uses the immutable raw-value route
+}
+
+bool bind_flat_dw(const DwInput& input, const at::Tensor& gradient, DwFlatTarget target) {
+  return bind_dw_producer(input, gradient, [&](PendingDw& entry) {
+    TORCH_CHECK(target.gradient.same(input.value->gradient), "flat dW reader projection changed before binding");
+    target.gradient.validate(entry.plan);
+    auto* raw = std::get_if<RawDwOutput>(&entry.output);
+    if (!raw || raw->flat) return false;
+    raw->flat.emplace(std::move(target));
+    return true;
+  });
+}
+
+bool bind_native_dw(const DwInput& input, const at::Tensor& gradient, const std::shared_ptr<Conv3x3wPacked>& state) {
+  return bind_dw_producer(input, gradient, [&](PendingDw& entry) {
+    auto* raw = std::get_if<RawDwOutput>(&entry.output);
+    if (!raw || raw->flat) return false;
+    const auto& projection = input.value->gradient.projection;
+    TORCH_CHECK(std::holds_alternative<dw_stream::NativeFlat>(projection) || std::holds_alternative<dw_stream::PhaseFlat>(projection),
+                "native dW target needs its original3x3 projection");
+    TORCH_CHECK(input.value->gradient.cin % 128 == 0 && input.value->gradient.cout % 128 == 0,
+                "native dW target requires complete state blocks");
+    input.value->gradient.validate(entry.plan);
+    const auto bytes = adam_layout::state_chunks(input.value->gradient.cin, input.value->gradient.cout) * adam_layout::kInObj * 2;
+    TORCH_CHECK(state && state->bytes >= uint64_t(bytes), "native dW state target is too short");
+    entry.output = StateDwOutput{state, raw->rows};
+    return true;
+  });
+}
+
+void append_raw_flat_copy(const DwInput& input, const DwFlatTarget& target,
+                          const std::shared_ptr<const program_selection::Program>& program,
+                          chain_exec::StreamList& stream, std::vector<chain_exec::Targets>& targets,
+                          WeightUpdateOwners& owners) {
+  const auto& source = input.value->rows->rows();
+  const auto& plan = *input.value->plan;
+  target.gradient.validate(plan);
+  TORCH_CHECK(source.passes == plan.passes.size() && target.gradient.same(input.value->gradient),
+              "flat raw-copy source projection changed");
+  const int64_t output_passes = (plan.cochunks + 1) / 2;
+  for (size_t i = 0; i < plan.passes.size(); ++i) {
+    const auto copy = target.gradient.raw_pass(int64_t(i) / output_passes, int64_t(i) % output_passes);
+    stream.push_back({"adam", program_stream::catalogue().submission_key("adam", copy.key), copy.args, {}});
+    targets.push_back({{0, {{target.state->bo, target.offset}}},
+                       {2, {{source.buffer->bo, source.offset + i * XdnaConv3x3wDwRuntime::kPassBytes}}}});
+    owners.push_back(program);
+  }
+}
+
+struct CanonicalGradient {};
+struct FieldGradient {
+  std::shared_ptr<const StateFieldValue> source;
+  std::optional<state_field_view::View> view;
+  FieldGradient(std::shared_ptr<const StateFieldValue> value,std::optional<state_field_view::View> read={})
+      :source(std::move(value)),view(std::move(read)) {
+    TORCH_CHECK(source && (!view || view->root_values==source->values),"field gradient needs its actual bounded owner");
+  }
+  int64_t values() const { return view?view->values:source->values; }
+};
+
+std::optional<FieldGradient> gradient_field_input(const at::Tensor& tensor) {
+  auto source=state_field_owner(tensor);
+  if(!source)return std::nullopt;
+  if(tensor.is_contiguous() && tensor.storage_offset()==0 && tensor.numel()==source->values)
+    return FieldGradient{std::move(source)};
+  // Storage coordinates are rank-independent; the actual field owns the
+  // bound. Coefficient consumers retain their whole/native-shape contract.
+  try {
+    const state_field_view::View view{source->values,tensor.storage_offset(),
+        tensor.sizes().vec(),tensor.strides().vec()};
+    return FieldGradient{std::move(source),view};
+  } catch(const std::invalid_argument&) { return std::nullopt; }
+    catch(const std::overflow_error&) { return std::nullopt; }
+}
+
+struct RowGradient {
+  std::shared_ptr<const XdnaConvRows> rows;
+  bf16_gradient::ReadSource<row_gradient_layout::Source> source;
+  allocation_version::Stamp stamp;
+  RowGradient(std::shared_ptr<const XdnaConvRows> owner,bf16_gradient::ReadSource<row_gradient_layout::Source> layout,allocation_version::Stamp version)
+      :rows(std::move(owner)),source(std::move(layout)),stamp(std::move(version)) {
+    TORCH_CHECK(rows && rows->buffer && rows->npu && rows->base,"row gradient needs its actual completed owner");
+  }
+};
+std::optional<RowGradient> row_gradient_input(const at::Tensor& gradient);
+using FinishedGradient=std::variant<CanonicalGradient,FieldGradient,RowGradient>;
+FinishedGradient finished_gradient_input(const at::Tensor& gradient) {
+  if(auto field=gradient_field_input(gradient))return std::move(*field);
+  if(auto rows=row_gradient_input(gradient))return std::move(*rows);
+  return CanonicalGradient{};
+}
+struct NativeCurrentGradient {};
+struct NativeProducedGradient { DwInput source; };
+using NativeGradient = std::variant<CanonicalGradient, NativeCurrentGradient, NativeProducedGradient, DwInput, FieldGradient, RowGradient>;
+struct CanonicalDeviceGradient {
+  allocation_version::Stamp stamp;
+  bf16_gradient::ReadSource<row_gradient_layout::Source> source;
+  std::shared_ptr<const DwBiasDeviceValue> pending_bias;
+};
+
+std::optional<CanonicalDeviceGradient> attached_bias_gradient(const at::Tensor& gradient) {
+  if (!is_xdna(gradient) || gradient.scalar_type()!=at::kBFloat16 || gradient.dim()!=1 ||
+      !gradient.is_contiguous() || gradient.storage_offset() || gradient.is_neg() || gradient.is_conj()) return std::nullopt;
+  auto* allocation=allocation_from_tensor(gradient);
+  std::shared_ptr<DeferredHostJob> reader;
+  {std::lock_guard<std::mutex> lock(allocation->pending_mutex);reader=allocation->pending_host_write;}
+  if (!reader) return std::nullopt;
+  std::shared_ptr<const DwBiasDeviceValue> value;
+  {std::lock_guard<std::mutex> lock(reader->m);value=std::dynamic_pointer_cast<const DwBiasDeviceValue>(reader->value);}
+  if (!value) return std::nullopt;
+  TORCH_CHECK(value->channels==gradient.size(0) && value->owner==allocation->dw_bias_bo &&
+      value->owner->buffer.bo==allocation->bo && allocation_matches(value->stamp,*allocation),
+      "attached dW bias gradient view or owner changed");
+  constexpr int64_t lanes=dw_stream::BiasSum::channels_per_pass;
+  TORCH_CHECK(uint64_t(dw_stream::BiasSum(value->channels).output_bytes())<=value->owner->buffer.bytes,
+      "attached dW bias BO is shorter than its padded gradient");
+  const window_inputs::RowStorage rows{1,3,9,lanes,lanes,0,0,allocation->bytes};
+  return CanonicalDeviceGradient{value->stamp,bf16_gradient::ReadSource<row_gradient_layout::Source>{
+      row_gradient_layout::Source{{1,value->channels,1,1},rows}},std::move(value)};
+}
+using FlatGradient = std::variant<CanonicalGradient, DwInput, FieldGradient, RowGradient, CanonicalDeviceGradient>;
+
+bool attached_bias_ordered(const DwBiasDeviceValue& bias, const DwBatch& host, const DwBatch& state) {
+  const auto owns=[&](const DwBatch& batch) {
+    return std::any_of(batch.items.begin(),batch.items.end(),[&](const auto& item) {
+      return item.job==bias.computation && item.bias_pin==bias.owner;
+    });
+  };
+  std::lock_guard<std::mutex> lock(bias.computation->m);
+  return !bias.computation->err && (bias.computation->state==DeferredHostJob::State::Done ||
+      (bias.computation->state==DeferredHostJob::State::Running && (owns(host) || owns(state))));
+}
+bool attached_bias_needs_prefix(const DwBiasDeviceValue& bias, const DwBatch& host, const DwBatch& state) {
+  if (!attached_bias_ordered(bias,host,state))
+    throw std::runtime_error("attached dW bias producer is not ordered before optimizer gather");
+  return !attached_bias_ordered(bias,DwBatch{},DwBatch{});
+}
+using GradientTransfer = std::variant<std::monostate,std::shared_ptr<const RawDwDeviceValue>,FieldGradient,RowGradient>;
+GradientTransfer native_gradient_transfer(const NativeGradient& input) {
+  if(const auto* raw=std::get_if<DwInput>(&input)) return raw->value;
+  if(const auto* field=std::get_if<FieldGradient>(&input)) return *field;
+  if(const auto* rows=std::get_if<RowGradient>(&input)) return *rows;
+  return {};
+}
+
+bool native_raw_copy_supported(const Param& target, const DwInput& source) {
+  return target.s->bytes <= (uint64_t(1) << 28) &&
+         source.value->plan->passes.size() <= (uint64_t(1) << 28) / XdnaConv3x3wDwRuntime::kPassBytes;
+}
+
+std::optional<DwInput> native_raw_gradient(const Param& target, const at::Tensor& parameter,
+    const at::Tensor& gradient, const optimizer_execution::Gradient& declaration, const deferred_batches::Bound& demand) {
+  auto source = pending_dw_input(parameter, gradient, declaration, demand);
+  if (!source || (source->route != DwInputRoute::Producer && !native_raw_copy_supported(target, *source))) return std::nullopt;
+  const auto& projection = source->value->gradient.projection;
+  if (!std::holds_alternative<dw_stream::NativeFlat>(projection) &&
+      !std::holds_alternative<dw_stream::PhaseFlat>(projection)) return std::nullopt;
+  return source;
+}
+
+struct FlatParameterValue final : StateFieldValue {
+  FlatParameterValue(std::shared_ptr<Conv3x3wPacked> buffer, int64_t base, int64_t count, allocation_version::Stamp version)
+      : StateFieldValue(std::move(buffer), base, count, std::move(version), StateField::Parameter, FlatStateOrder{}) {}
+};
+
+std::shared_ptr<const FlatParameterValue> flat_parameter_input(const at::Tensor& parameter) {
+  return std::dynamic_pointer_cast<const FlatParameterValue>(state_field_input(parameter));
+}
+
+struct FlatInput {
+  size_t index;
+  std::array<const at::Tensor*, 4> tensors;
+  FlatGradient gradient;
+  std::optional<parameter_layout::Demand> packing;
+  StateFieldInputs state_sources;
+  // Chains' coefficient objects (BatchNorm parameters) this step writes.
+  std::vector<std::pair<std::shared_ptr<CoefficientObjects>, size_t>> fields;
+};
+
 struct FlatMember {
   std::array<c10::weak_intrusive_ptr<c10::StorageImpl>, 3> owners{
       c10::weak_intrusive_ptr<c10::StorageImpl>(c10::intrusive_ptr<c10::StorageImpl>()),
       c10::weak_intrusive_ptr<c10::StorageImpl>(c10::intrusive_ptr<c10::StorageImpl>()),
       c10::weak_intrusive_ptr<c10::StorageImpl>(c10::intrusive_ptr<c10::StorageImpl>())};
   std::array<const c10::StorageImpl*, 3> storages{};
+  std::array<std::string,3> selection_keys;
   int64_t base = 0, values = 0;
   std::array<std::optional<allocation_version::Stamp>, 3> pmv;  // as Param::pmv
+  std::array<std::shared_ptr<PackedParameter>,2> packed;
+  std::string resident_four_key;
+  std::shared_ptr<Conv3x3wPacked> resident_four_controls;
 };
 struct FlatArena {
   std::vector<FlatMember> members;
@@ -4352,9 +6427,539 @@ struct FlatArena {
     return true;
   }
 };
+std::atomic<uint64_t> g_conv4_adam_published_packs{0};
+std::atomic<uint64_t> g_conv4_adam_legacy_packs{0};
+
+std::optional<program_stream::Stream> resident_four_stream(const FlatInput& input) {
+  if (!input.packing) return std::nullopt;
+  const auto& w = *input.tensors[0];
+  const auto shape = parameter_pack::original_shape(w.dim(), [&](size_t d) { return w.size(d); });
+  if (!shape || !optimizer_execution::resident_four_shape(*shape)) return std::nullopt;
+  const auto& [f, d] = *input.packing;
+  const auto* forward = f ? std::get_if<parameter_matrix::FourForward>(&f->projection) : nullptr;
+  const auto* reverse = d ? std::get_if<parameter_matrix::FourReverse>(&d->projection) : nullptr;
+  const auto* stem = f ? std::get_if<parameter_matrix::Stem>(&f->projection) : nullptr;
+  // A stem (im2col) k4 forward: the fused kernel writes the Stem layout its
+  // 1x1 consumer reads. Forward-only; a Stem reverse demand stays legacy.
+  // Any admissible k4 shape publishes; the projection (not the shape) decides.
+  if (stem && !d && shape->kernel == 4) {
+    if (!optimizer_execution::resident_four_shape(*shape)) return std::nullopt;
+    const auto ci = std::to_string(shape->cin), co = std::to_string(shape->cout);
+    const auto s = std::to_string(stem->stride), p = std::to_string(stem->padding);
+    const auto family = "conv4_adam";
+    return program_stream::Stream{family, program_stream::catalogue().submission_key(family,
+        "i"+ci+"_o"+co+"_f0_b0_d1_s"+s+"_p"+p),
+        "--cin "+ci+" --cout "+co+" --forward-mode 0 --reverse-bias 0 --directions 1 --stem-stride "+s+" --stem-padding "+p, {}};
+  }
+  if ((!f && !d) || (f && !forward) || (d && (!reverse || d->stride2 != 1 || d->slot != 10)))
+    return std::nullopt;
+  const auto ci = std::to_string(shape->cin), co = std::to_string(shape->cout);
+  const auto j = std::to_string(f ? f->stride2 : 1), b = std::to_string(reverse && reverse->bias);
+  const auto mask = std::to_string(unsigned(bool(f)) + 2 * unsigned(bool(d)));
+  const auto family = "conv4_adam";
+  return program_stream::Stream{family, program_stream::catalogue().submission_key(family,
+      "i"+ci+"_o"+co+"_f"+j+"_b"+b+"_d"+mask),
+      "--cin "+ci+" --cout "+co+" --forward-mode "+j+" --reverse-bias "+b+" --directions "+mask, {}};
+}
+
+void prepare_resident_four_controls(FlatMember& member, const program_stream::Stream& stream,
+    const program_selection::Program& selected) {
+  if (member.resident_four_controls && member.resident_four_key == stream.key) return;
+  const auto* program = selected_chain_program(selected, std::span(&stream, 1));
+  const auto key = program_stream::catalogue().compiler_key(stream);
+  const auto path = program->directory / (key + ".controls");
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  TORCH_CHECK(in, "missing resident convolution Adam controls: ", path.string());
+  const auto extent = in.tellg();
+  in.seekg(0);
+  uint32_t bytes = 0;
+  in.read(reinterpret_cast<char*>(&bytes), sizeof(bytes));
+  TORCH_CHECK(in && bytes > 0 && bytes % 64 == 0 && bytes < instruction_binding::kRegion &&
+              extent == std::streamoff(sizeof(bytes) + bytes), "invalid resident convolution Adam controls: ", path.string());
+  auto control = own_buffer(bytes);
+  in.read(static_cast<char*>(control->ptr), bytes);
+  TORCH_CHECK(in && shim_bo_sync_to_device(control->bo) == 0, "cannot load resident convolution Adam controls: ", path.string());
+  member.resident_four_controls = std::move(control);
+  member.resident_four_key = stream.key;
+}
+
 std::vector<std::unique_ptr<FlatArena>>& flat_arenas() {
   static auto* arenas = new std::vector<std::unique_ptr<FlatArena>>();  // process lifetime
   return *arenas;
+}
+void append_state_field_input(const StateFieldValue& source, int64_t destination_first, int64_t destination_values,
+    StateField destination_field, const std::shared_ptr<Conv3x3wPacked>& state,
+    const std::shared_ptr<const program_selection::Program>& program,
+    chain_exec::StreamList& streams, std::vector<chain_exec::Targets>& targets, WeightUpdateOwners& owners) {
+  TORCH_CHECK(program && state && source.values == destination_values && destination_first >= 0 &&
+              size_t(destination_field) < 3, "state field input geometry changed");
+  const auto* dense = std::get_if<state_fields::Dense>(&source.order);
+  const int64_t chunks = dense ? dense->state_chunks() : source.values / kChunk + (source.values % kChunk != 0);
+  const uint64_t capacity = state->bytes / (kInObj * 2);
+  TORCH_CHECK(uint64_t(destination_first) <= capacity && uint64_t(chunks) <= capacity - uint64_t(destination_first),
+              "short state field destination");
+  // The existing P-field DMA is a bit copy. Shift each physical base to
+  // select the real source/destination field, without changing its stride.
+  // Validate the accessed field envelope, not the unused trailing G slots.
+  for (int64_t first = 0; first < chunks; first += kFlatMaxChunks) {
+    const auto count = std::min(kFlatMaxChunks, chunks - first);
+    const uint64_t source_offset = ((uint64_t(source.first) + uint64_t(first)) * kInObj + size_t(source.field) * kChunk) * 2;
+    const uint64_t destination_offset = ((uint64_t(destination_first) + uint64_t(first)) * kInObj + size_t(destination_field) * kChunk) * 2;
+    const uint64_t span = (uint64_t(count - 1) * kInObj + 3 * kChunk) * 2;
+    TORCH_CHECK(source_offset <= source.state->bytes && span <= source.state->bytes - source_offset &&
+                destination_offset <= state->bytes && span <= state->bytes - destination_offset,
+                "state field copy exceeds its physical buffers");
+    streams.push_back({"adam", program_stream::catalogue().submission_key("adam", "param_n" + std::to_string(count)),
+                       "--parameter-chunks " + std::to_string(count), {}});
+    targets.push_back({{0, {{state->bo, destination_offset}}}, {2, {{source.state->bo, source_offset}}}});
+    owners.push_back(program);
+  }
+}
+
+void append_gradient_field_input(const StateFieldValue& source,const at::Tensor& gradient,
+    int64_t destination_first,int64_t destination_values,const std::shared_ptr<Conv3x3wPacked>& state,
+    const std::shared_ptr<const program_selection::Program>& program,
+    chain_exec::StreamList& streams,std::vector<chain_exec::Targets>& targets,WeightUpdateOwners& owners,
+    std::vector<std::shared_ptr<Conv3x3wPacked>>& buffers) {
+  TORCH_CHECK(program && state && destination_first>=0 && source.values==destination_values,
+              "gradient field destination changed");
+  auto* allocation=xdna_allocation_of(gradient.storage().unsafeGetStorageImpl());
+  TORCH_CHECK(allocation && allocation_matches(source.stamp,*allocation),"gradient field changed before binding");
+  const uint64_t chunks=uint64_t((source.values-1)/kChunk+1),capacity=state->bytes/(kInObj*2);
+  TORCH_CHECK(uint64_t(destination_first)<=capacity && chunks<=capacity-uint64_t(destination_first),
+              "short gradient field destination");
+  // Source and destination use the same explicit state order. The typed
+  // admission owns that proof. Each bounded window touches G only, even when
+  // its P/M/V source shares the destination S buffer.
+  for(int64_t ordinal=0;ordinal<source.values;ordinal+=int64_t(1)<<16) {
+    const parameter_pack::GradientField layout{std::min<int64_t>(int64_t(1)<<16,source.values-ordinal)};
+    layout.validate();
+    const auto field=layout.field();
+    auto headers=own_buffer(field.headers_bytes()),staging=own_buffer(layout.staging_bytes()),scratch=own_buffer(field.scratch_bytes);
+    for(int64_t block=0;block<(field.blocks()+31)/32*32;++block)
+      field.write_control(static_cast<uint8_t*>(headers->ptr)+size_t(block)*field.control_bytes,block);
+    TORCH_CHECK(shim_bo_sync_to_device(headers->bo)==0,"failed to sync gradient field controls: ",shim_last_error());
+    const uint64_t source_base=(uint64_t(source.first+ordinal/kChunk)*kInObj+size_t(source.field)*kChunk)*2;
+    const uint64_t destination_base=uint64_t(destination_first+ordinal/kChunk)*kInObj*2;
+    for(int64_t first=0;first<field.blocks();first+=32) {
+      const auto count=std::min<int64_t>(32,field.blocks()-first);
+      const auto view=field.source_view(first,count);
+      TORCH_CHECK(source_base<=source.state->bytes && view.offset<=source.state->bytes-source_base &&
+                  view.bytes<=source.state->bytes-source_base-view.offset,"short gradient field source");
+      // The field stream's input and output offsets are relative to this
+      // window. Its source and destination BO bindings select the real chunk.
+      const parameter_pack::GradientField local{std::min<int64_t>(count*128,layout.values-first*128)};
+      streams.push_back({"parameter_pack",program_stream::catalogue().submission_key("parameter_pack",local.key(0,count)),
+                         local.args(0,count),{}});
+      targets.push_back({{0,{{source.state->bo,source_base+view.offset}}},
+                         {1,{{headers->bo,uint64_t(first)*field.control_bytes}}},
+                         {2,{{staging->bo,0},{state->bo,destination_base+layout.destination_offset(first)}}},{3,{{scratch->bo,0}}}});
+      owners.push_back(program);
+    }
+    buffers.push_back(headers);buffers.push_back(staging);buffers.push_back(scratch);
+  }
+  buffers.push_back(source.state);buffers.push_back(state);
+}
+
+template<class Source>
+void append_gradient_gather_input(const Source& source,Conv3x3wPacked& input,size_t source_base,
+    const allocation_version::Stamp& stamp,const at::Tensor& gradient,state_fields::Order order,
+    int64_t destination_first,int64_t destination_values,const std::shared_ptr<Conv3x3wPacked>& state,
+    const std::shared_ptr<const program_selection::Program>& program,
+    chain_exec::StreamList& streams,std::vector<chain_exec::Targets>& targets,WeightUpdateOwners& owners,
+    std::vector<std::shared_ptr<Conv3x3wPacked>>& buffers,
+    std::optional<StateField> destination_field={}) {
+  TORCH_CHECK(program && state && input.bo && destination_first>=0 && source.values==destination_values &&
+              source_base<=input.bytes && source.bytes()<=input.bytes-source_base,"gradient gather destination changed");
+  auto* allocation=xdna_allocation_of(gradient.storage().unsafeGetStorageImpl());
+  TORCH_CHECK(allocation && allocation_matches(stamp,*allocation),"gradient source changed before binding");
+  const uint64_t chunks=uint64_t((destination_values-1)/kChunk+1),capacity=state->bytes/(kInObj*2);
+  TORCH_CHECK(uint64_t(destination_first)<=capacity && chunks<=capacity-uint64_t(destination_first),
+              "short gradient gather destination");
+  const uint64_t base=uint64_t(destination_first)*kInObj*2;
+  const field_gradient_layout::Source* whole_field = nullptr;
+  if constexpr (std::is_same_v<Source,field_gradient_layout::Source>) whole_field=&source;
+  if constexpr (std::is_same_v<Source,bf16_gradient::ReadSource<field_gradient_layout::Source>>)
+    if (!source.view) whole_field=&source.root;
+  if (whole_field) {
+    // Equal-order complete P/M/V fields differ only in the base of each
+    // chunk. One affine template replays over the chunks without staging.
+    constexpr int64_t state_stride=kInObj*2,field_bytes=kChunk*2;
+    if (destination_field && destination_values%kChunk==0 &&
+        !std::holds_alternative<state_fields::Dense>(order) && state_fields::same_order(whole_field->order,order) &&
+        whole_field->bytes()<state_rows::kRegion) {
+      const size_t src_field=(2+size_t(whole_field->field))*field_bytes;
+      const size_t dst_field=(2+size_t(*destination_field))*field_bytes;
+      const size_t extent=size_t(chunks-1)*state_stride+field_bytes;
+      const auto src_addr=shim_bo_address(input.bo)+source_base+src_field;
+      const auto dst_addr=shim_bo_address(state->bo)+base+dst_field;
+      if (src_addr+extent<=dst_addr || dst_addr+extent<=src_addr) {
+        row_copy::Plan copy{extent,extent,{}};
+        copy.add(0,0,field_bytes,chunks,state_stride,state_stride);
+        const auto& catalogue=program_stream::catalogue();
+        streams.push_back({"parameter_pack",catalogue.submission_key("parameter_pack",copy.copy_key()),copy.copy_args()});
+        targets.push_back({{0,{{input.bo,source_base+src_field}}},{2,{{state->bo,base+dst_field}}}});
+        owners.push_back(program);
+        buffers.push_back(state);
+        return;
+      }
+    }
+  }
+  auto staging=own_buffer(32*state_rows::kValues*4),scratch=own_buffer(33*state_rows::kInputWords*2);
+  const size_t tiles=(size_t(destination_values)+state_rows::kValues-1)/state_rows::kValues;
+  for(size_t first=0;first<tiles;first+=32) {
+    const bf16_gradient::Window<Source> window{source,order,first,std::min<size_t>(32,tiles-first),destination_field};
+    const auto destination=window.target_view();
+    TORCH_CHECK(base<=state->bytes && destination.offset<=state->bytes-base &&
+                destination.bytes<=state->bytes-base-destination.offset,"gradient gather exceeds state destination");
+    auto headers=own_buffer(window.controls.size()*2);
+    std::memcpy(headers->ptr,window.controls.data(),window.controls.size()*2);
+    TORCH_CHECK(shim_bo_sync_to_device(headers->bo)==0,"failed to sync gradient gather controls: ",shim_last_error());
+    for(const auto& phase:window.phases()) {
+      const auto view=window.source_view(phase);
+      TORCH_CHECK(view.offset<=input.bytes-source_base && view.bytes<=input.bytes-source_base-view.offset,
+                  "gradient gather exceeds its physical source");
+      const auto selected=window.stream(phase);
+      streams.push_back({"parameter_pack",program_stream::catalogue().submission_key("parameter_pack",selected.first),
+                         selected.second,{}});
+      targets.push_back({{0,{{input.bo,source_base+view.offset}}},{1,{{headers->bo,0}}},
+                         {2,{{staging->bo,0},{state->bo,base+destination.offset}}},{3,{{scratch->bo,0}}}});
+      owners.push_back(program);
+    }
+    buffers.push_back(std::move(headers));
+  }
+  // The gradient variant retains its actual source owner through wait.
+  buffers.push_back(std::move(staging));buffers.push_back(std::move(scratch));buffers.push_back(state);
+}
+
+void append_gradient_row_input(const RowGradient& source,const at::Tensor& gradient,state_fields::Order order,
+    int64_t destination_first,int64_t destination_values,const std::shared_ptr<Conv3x3wPacked>& state,
+    const std::shared_ptr<const program_selection::Program>& program,
+    chain_exec::StreamList& streams,std::vector<chain_exec::Targets>& targets,WeightUpdateOwners& owners,
+    std::vector<std::shared_ptr<Conv3x3wPacked>>& buffers) {
+  append_gradient_gather_input(source.source,*source.rows->npu,0,source.stamp,gradient,order,destination_first,
+                              destination_values,state,program,streams,targets,owners,buffers);
+}
+
+void append_optimizer_field_gradient(const FieldGradient& input,const at::Tensor& gradient,state_fields::Order order,
+    int64_t destination_first,int64_t destination_values,const std::shared_ptr<Conv3x3wPacked>& state,
+    const std::shared_ptr<const program_selection::Program>& program,
+    chain_exec::StreamList& streams,std::vector<chain_exec::Targets>& targets,WeightUpdateOwners& owners,
+    std::vector<std::shared_ptr<Conv3x3wPacked>>& buffers) {
+  const auto& source=*input.source;
+  TORCH_CHECK(!std::holds_alternative<DenseStateOrder>(source.order) && !std::holds_alternative<DenseStateOrder>(order),
+      "legacy optimizer does not bind a Dense gradient field");
+  const bool same=!input.view && state_fields::same_order(source.order,order);
+  if(same) {
+    append_gradient_field_input(source,gradient,destination_first,destination_values,state,program,streams,targets,owners,buffers);
+    return;
+  }
+  const bf16_gradient::ReadSource<field_gradient_layout::Source> layout{
+      {source.values,source.field,source.order},input.view};
+  const auto base=size_t(adam_layout::layout_product(source.first,kInObj*2));
+  append_gradient_gather_input(layout,*source.state,base,source.stamp,gradient,order,destination_first,
+                              destination_values,state,program,streams,targets,owners,buffers);
+}
+
+struct StateInputCapture {
+  const at::Tensor* tensor;
+  std::shared_ptr<const StateFieldValue> source;
+  StateFieldOrder order;
+  std::shared_ptr<const StateFieldValue>* result;
+};
+// Capture every read before writing ANY destination. A direct role swap in
+// one S buffer, or a cycle across contexts, must never observe an earlier copy.
+void capture_state_inputs(const std::vector<StateInputCapture>& inputs,
+    const std::shared_ptr<const program_selection::Program>& program) {
+  if(inputs.empty()) return;
+  TORCH_CHECK(program,"state inputs have no declared conversion program");
+  chain_exec::StreamList streams;
+  std::vector<chain_exec::Targets> targets;
+  WeightUpdateOwners owners;
+  std::vector<std::shared_ptr<Conv3x3wPacked>> buffers,captured;
+  for(const auto& input:inputs) {
+    TORCH_CHECK(writable_state_field_input(*input.tensor)==input.source,"state input reader changed before capture");
+    const auto& source=*input.source;
+    const state_field_view::View selection{source.values,input.tensor->storage_offset(),input.tensor->sizes().vec(),input.tensor->strides().vec()};
+    selection.check_one_to_one();
+    TORCH_CHECK(!std::holds_alternative<state_fields::Dense>(source.order) && !std::holds_alternative<state_fields::Dense>(input.order),
+        "legacy optimizer does not capture Dense fields");
+    const int64_t chunks=(selection.values-1)/kChunk+1;
+    auto destination=own_buffer(size_t(chunks)*kInObj*2);
+    const bf16_gradient::ReadSource<field_gradient_layout::Source> layout{
+        {source.values,source.field,source.order},selection.identity()?std::nullopt:std::optional<state_field_view::View>{selection}};
+    const auto base=size_t(adam_layout::layout_product(source.first,kInObj*2));
+    append_gradient_gather_input(layout,*source.state,base,source.stamp,*input.tensor,input.order,0,selection.values,
+                                destination,program,streams,targets,owners,buffers,StateField::Parameter);
+    buffers.push_back(source.state);
+    captured.push_back(std::move(destination));
+  }
+  submit_weight_update(streams,targets,owners,captured.front()->bo,"npu_adam.state_inputs");
+  for(size_t i=0;i<inputs.size();++i) {
+    const auto& input=inputs[i];
+    TORCH_CHECK(writable_state_field_input(*input.tensor)==input.source,"state input reader changed during capture");
+    // Publication here is private and follows the real completion fence. The
+    // original tensor/reader remains unchanged until its optimizer event.
+    *input.result=std::make_shared<const StateFieldValue>(captured[i],0,input.tensor->numel(),input.source->stamp,
+                                                        StateField::Parameter,input.order);
+  }
+}
+
+std::shared_ptr<const StateFieldValue> overlay_state_root(const at::Tensor& tensor,const StateFieldValue& old,
+    const StateFieldValue& updated,const std::shared_ptr<const program_selection::Program>& program,
+    const std::shared_ptr<const program_selection::Program>& copy_program) {
+  const state_field_view::View selection{old.values,tensor.storage_offset(),tensor.sizes().vec(),tensor.strides().vec()};
+  const field_gradient_layout::OverlaySource layout{{old.values,old.field,old.order},
+      {updated.values,updated.field,updated.order},selection};
+  auto merged=own_buffer(layout.bytes());
+  auto output=own_buffer(layout.root.bytes());
+  chain_exec::StreamList streams;
+  std::vector<chain_exec::Targets> targets;
+  WeightUpdateOwners owners;
+  std::vector<std::shared_ptr<Conv3x3wPacked>> buffers{old.state,updated.state,merged,output};
+  const auto root_chunks=(old.values-1)/kChunk+1;
+  append_state_field_input(old,0,old.values,old.field,merged,copy_program,streams,targets,owners);
+  append_state_field_input(updated,root_chunks,updated.values,updated.field,merged,copy_program,streams,targets,owners);
+  append_gradient_gather_input(layout,*merged,0,old.stamp,tensor,old.order,0,old.values,output,
+                              program,streams,targets,owners,buffers,updated.field);
+  submit_weight_update(streams,targets,owners,output->bo,"npu_adam.root_overlay");
+  TORCH_CHECK(allocation_matches(old.stamp,*allocation_from_tensor(tensor)),"state root changed during overlay");
+  return std::make_shared<const StateFieldValue>(output,0,old.values,old.stamp,updated.field,old.order);
+}
+
+template<class F>
+void for_each_flat_value(int64_t first,int64_t values,F f);
+
+allocation_version::Stamp finish_state_root(const at::Tensor& tensor,const StateFieldValue& output) {
+  // N is the explicit stamped root bound, not storage capacity or slice strides.
+  auto root=tensor.as_strided({output.values},{1},0);
+  auto* dst=static_cast<uint16_t*>(cpu_alias_unchecked(root).data_ptr());
+  release_pending_host_write(allocation_from_tensor(root));
+  auto reader=std::make_shared<DeferredHostJob>([s=output.state,first=output.first,values=output.values,field=output.field,order=output.order,dst,owner=root.storage().unsafeGetStorageImpl()] {
+    if(lazy_debug()) std::fprintf(stderr,"lazy adam fill site=finish_state_root owner=%p field=%zu trigger=%s #%lu\n",(void*)owner,size_t(field),adam_fill_trigger,(unsigned long)adam_fill_trigger_seq);
+    ScopedMappedCpu fill("npu_adam.host_fill");
+    TORCH_CHECK(shim_bo_sync_from_device(s->bo)==0,"failed to read overlaid state root: ",shim_last_error());
+    const auto* data=static_cast<const uint16_t*>(s->ptr);
+    const auto copy=[&](int64_t base,int64_t lane,int64_t logical) {dst[logical]=data[first*kInObj+base+(2+size_t(field))*kChunk+lane];};
+    if(const auto* native=std::get_if<NativeStateOrder>(&order))for_each_value(native->cin,native->cout,copy);
+    else if(const auto* dense=std::get_if<DenseStateOrder>(&order))state_fields::for_each_dense_value(*dense,0,copy);
+    else for_each_flat_value(0,values,copy);
+    g_npu_adam_host_fills.fetch_add(1,std::memory_order_relaxed);
+  },deferred_jobs::Known{});
+  set_pending_host_write(root,reader);
+  const auto stamp=allocation_stamp(*allocation_from_tensor(root));
+  std::shared_ptr<const StateFieldValue> value;
+  if(output.field==StateField::Parameter && std::holds_alternative<FlatStateOrder>(output.order))
+    value=std::make_shared<const FlatParameterValue>(output.state,output.first,output.values,stamp);
+  else {
+    auto root_value=std::make_shared<StateFieldValue>(output.state,output.first,output.values,stamp,output.field,output.order);
+    root_value->dense_packs=output.dense_packs;
+    value=std::move(root_value);
+  }
+  std::lock_guard<std::mutex> lock(reader->m);
+  if(reader->state==DeferredHostJob::State::Pending)reader->value=std::move(value);
+  return stamp;
+}
+
+// Publish only after the caller's device update fence. No host fill runs
+// until a consumer asks for the logical tensor; current Dense consumers
+// borrow the stamped state. Distinct mutable tensors are mandatory.
+inline void finish_dense_state(const std::array<const at::Tensor*,3>& tensors,
+                               const DenseStateOrder& order, const std::shared_ptr<Conv3x3wPacked>& state,
+                               int64_t first, StateFieldValue::DensePacks packs) {
+  const auto values=adam_layout::layout_product(order.k,order.o);
+  std::array<const c10::StorageImpl*,3> storage{};
+  for(size_t role=0;role<tensors.size();++role) {
+    const auto& t=*tensors[role];
+    TORCH_CHECK(t.dim()==2 && t.size(0)==order.o && t.size(1)==order.k && t.scalar_type()==at::kBFloat16 &&
+        t.is_contiguous() && !t.storage_offset() && !t.is_neg() && !t.is_conj() &&
+        allocation_from_tensor(t),"Dense Adam completion does not match its whole logical P/M/V views");
+    storage[role]=t.storage().unsafeGetStorageImpl();
+    for(size_t prior=0;prior<role;++prior)
+      TORCH_CHECK(storage[prior]!=storage[role],"Dense Adam cannot publish aliased mutable roles");
+  }
+  std::array<std::optional<StateFieldValue>,3> publications;
+  for(size_t role=0;role<tensors.size();++role)
+    publications[role].emplace(state,first,values,allocation_stamp(*allocation_from_tensor(*tensors[role])),StateField(role),order);
+  {
+    auto* parameter=allocation_from_tensor(*tensors[0]);
+    std::lock_guard<std::mutex> lock(parameter->packed_mutex);
+    if(!parameter->dense_first_stamp) parameter->dense_first_stamp=publications[0]->stamp;
+    parameter->dense_p.reset();
+    parameter->dense_cold_f.reset();
+    parameter->dense_cold_d.reset();
+  }
+  publications[0]->dense_packs=std::move(packs);
+  for(size_t role=0;role<tensors.size();++role) finish_state_root(*tensors[role],*publications[role]);
+}
+
+PackedParameter* matching_parameter_pack(const at::Tensor& weight,bool dx,int64_t slot,int64_t stride2,size_t bytes,
+                             const parameter_matrix::Projection& projection) {
+  if(g_npu_mode.load(std::memory_order_relaxed)<2 || !is_xdna(weight) || weight.dim()!=4 ||
+     weight.scalar_type()!=at::kBFloat16 || !weight.is_contiguous() || weight.storage_offset()!=0) return nullptr;
+  auto* storage=weight.storage().unsafeGetStorageImpl();
+  auto* allocation=xdna_allocation_of(storage);
+  if(!allocation) return nullptr;
+  const auto matches=[&](const std::shared_ptr<PackedParameter>& packed) {
+    if(!packed || !packed->ready) return false;
+    const auto& layout=packed->layout;
+    return parameter_matrix::same(layout.projection,projection) &&
+           weight.size(0)==layout.shape.cout && weight.size(1)==layout.shape.cin &&
+           weight.size(2)==layout.shape.kernel && weight.size(3)==layout.shape.kernel && layout.stride2==stride2 &&
+           (!dx || stride2 || layout.slot==slot) && bytes<=size_t(layout.objects*kObj);
+  };
+  if(auto* state=find_param(weight);state && packed_current(*state,weight) && matches(state->packed[size_t(dx)]))
+    return state->packed[size_t(dx)].get();
+  for(const auto& arena:flat_arenas()) {
+    if(!arena->alive()) continue;
+    for(const auto& member:arena->members) {
+      const auto& packed=member.packed[size_t(dx)];
+      if(member.storages[0]==storage && allocation_matches(member.pmv[0],*allocation) && matches(packed)) return packed.get();
+    }
+  }
+  if(const auto root=whole_state_field_input(weight))
+    for(const auto& packed:root->parameter_packs)
+      if(matches(packed) && packed->layout.slot==slot &&
+          packed->layout.transpose==parameter_matrix::transposed(projection,dx))return packed.get();
+  return nullptr;
+}
+bool mapped_parameter_current(const at::Tensor& weight,bool dx,int64_t slot,int64_t stride2,size_t bytes,
+                         const parameter_matrix::Projection& projection) {
+  return matching_parameter_pack(weight,dx,slot,stride2,bytes,projection)!=nullptr;
+}
+std::shared_ptr<Conv3x3wPacked> mapped_parameter_b(const at::Tensor& weight,bool dx,int64_t ob,size_t bytes,
+                                           int64_t slot,int64_t stride2,int phase,const parameter_matrix::Projection& projection) {
+  auto* packed=matching_parameter_pack(weight,dx,slot,stride2,bytes,projection);
+  if(!packed || ob<0 || ob>=packed->layout.blocks || phase<0 || phase>=packed->layout.phase_views()) return nullptr;
+  const size_t block=size_t(packed->layout.objects*kObj);
+  const size_t offset=packed->layout.phase_offset(phase,stride2_tap_counts());
+  if(offset>block || bytes>block-offset) return nullptr;
+  const int parts=packed->layout.phase_views();
+  if(packed->views.empty())
+    for(int64_t b=0;b<packed->layout.blocks;++b)
+      for(int ph=0;ph<parts;++ph) {
+        const size_t at=packed->layout.phase_offset(ph,stride2_tap_counts());
+        packed->views.push_back(packed_buffer::device_view(packed->result,
+            packed->layout.packed_offset+size_t(b)*block+at,block-at));
+      }
+  return packed->views[size_t(ob*parts+phase)];
+}
+void prepare_parameter_pack(std::shared_ptr<PackedParameter>& previous,parameter_pack::Shape shape,bool transpose,int64_t slot,int64_t stride2,
+                            parameter_matrix::Projection projection=parameter_matrix::Original{},
+                            parameter_matrix::StateOrder order=parameter_matrix::StateOrder::Flat) {
+  if(previous && parameter_matrix::same(previous->layout.projection,projection) &&
+     previous->layout.shape.cin==shape.cin && previous->layout.shape.cout==shape.cout &&
+     previous->layout.shape.kernel==shape.kernel && previous->layout.slot==slot && previous->layout.stride2==stride2 &&
+     previous->layout.state_order==order) {
+    previous->ready=false;
+    return;
+  }
+  const bool axis_transpose=parameter_matrix::transposed(projection,transpose);
+  const auto layout=parameter_pack::layout(shape,axis_transpose,slot,stride2,stride2_tap_counts(),std::move(projection),order);
+  auto result=std::make_shared<PackedParameter>();
+  result->layout=layout;
+  result->headers=own_buffer(layout.headers_bytes);
+  result->result=own_buffer(layout.result_bytes);
+  result->scratch=own_buffer(parameter_pack::Layout::scratch_bytes);
+  auto* data=static_cast<uint8_t*>(result->headers->ptr);
+  for(int64_t i=0;i<(layout.tiles+31)/32*32;++i)
+    layout.write_control(data+size_t(i)*layout.control_bytes(),i);
+  TORCH_CHECK(shim_bo_sync_to_device(result->headers->bo)==0,"failed to sync flat packing metadata: ",shim_last_error());
+  previous=std::move(result);
+}
+void append_parameter_pack(const std::shared_ptr<Conv3x3wPacked>& state,size_t base,const PackedParameter& packed,
+                      const std::shared_ptr<const program_selection::Program>& program,
+                      chain_exec::StreamList& streams,std::vector<chain_exec::Targets>& targets,WeightUpdateOwners& owners) {
+  const auto& layout=packed.layout;
+  for(int64_t first=0;first<layout.tiles;first+=32) {
+    const int64_t count=std::min<int64_t>(32,layout.tiles-first);
+    const auto source=layout.source_view(first,count);
+    TORCH_CHECK(state && base<=state->bytes && source.offset<=state->bytes-base &&
+                source.bytes<=state->bytes-base-source.offset,"parameter source view exceeds its state");
+    const auto key=layout.key(first,count);
+    streams.push_back({"parameter_pack",program_stream::catalogue().submission_key("parameter_pack",key),
+                       layout.args(first,count),{}});
+    targets.push_back({{0,{{state->bo,uint64_t(base+source.offset)}}},
+                       {1,{{packed.headers->bo,uint64_t(first*layout.control_bytes())}}},
+                       {2,{{packed.result->bo,0}}},{3,{{packed.scratch->bo,0}}}});
+    owners.push_back(program);
+  }
+}
+// A selected consumer declares this optional prefix before whole-step image
+// choice. Only real completed roots enter here, after their writer event.
+// Publish cache readiness only after the common submission's completion fence.
+void prepare_completed_parameter_field(const at::Tensor& weight,const parameter_layout::Packing& demand,
+    const std::shared_ptr<const program_selection::Program>& program) {
+  const auto source=whole_state_field_input(weight);
+  const auto shape=parameter_pack::original_shape(weight.dim(),[&](size_t d){return weight.size(d);});
+  if(!source || !shape)return;
+  TORCH_CHECK(program,"completed parameter field has no declared packing program");
+  const bool dx=std::holds_alternative<parameter_layout::Dx>(demand);
+  const auto slot=dx ? std::get<parameter_layout::Dx>(demand).slot : 10;
+  const auto stride=std::visit([](const auto& value){return value.stride2;},demand);
+  const auto projection=std::visit([](const auto& value){return value.projection;},demand);
+  const auto transpose=parameter_matrix::transposed(projection,dx);
+  for(const auto& packed:source->parameter_packs) {
+    const auto& layout=packed->layout;
+    if(packed->ready && layout.shape.cin==shape->cin && layout.shape.cout==shape->cout &&
+        layout.shape.kernel==shape->kernel && layout.transpose==transpose && layout.slot==slot &&
+        layout.stride2==stride && parameter_matrix::same(layout.projection,projection))return;
+  }
+  std::shared_ptr<PackedParameter> packed;
+  prepare_parameter_pack(packed,*shape,dx,slot,stride,projection);
+  chain_exec::StreamList streams;
+  std::vector<chain_exec::Targets> targets;
+  WeightUpdateOwners owners;
+  std::vector<std::shared_ptr<Conv3x3wPacked>> buffers{source->state};
+  auto state=source->flat_parameter_state;
+  size_t base=0;
+  const bool direct=source->field==StateField::Parameter && std::holds_alternative<FlatStateOrder>(source->order);
+  if(direct) {
+    state=source->state;
+    base=size_t(adam_layout::layout_product(source->first,kInObj*2));
+  } else if(!state) {
+    const field_gradient_layout::Source layout{source->values,source->field,source->order};
+    state=own_buffer(layout.bytes());
+    const auto first=size_t(adam_layout::layout_product(source->first,kInObj*2));
+    append_gradient_gather_input(layout,*source->state,first,source->stamp,weight,FlatStateOrder{},0,source->values,
+                                state,program,streams,targets,owners,buffers,StateField::Parameter);
+  }
+  append_parameter_pack(state,base,*packed,program,streams,targets,owners);
+  // Every stream is the already-declared parameter_pack engine. No private
+  // compiler choice or independent scheduler is introduced by this prefix.
+  submit_weight_update(streams,targets,owners,packed->result->bo,"npu_parameter.field_pack");
+  TORCH_CHECK(state_field_owner(weight)==source && allocation_matches(source->stamp,*allocation_from_tensor(weight)),
+              "completed parameter field changed during packing");
+  if(!direct)source->flat_parameter_state=std::move(state);
+  packed->ready=true;
+  source->parameter_packs.push_back(std::move(packed));
+}
+
+// A coefficient field's streams (parameter_pack Field, 32 blocks each): the
+// member's updated P (at `base` in S) into every target object of the chains'
+// coef objects, after the Adam windows of the same submission.
+void append_coefficient_field(const std::shared_ptr<Conv3x3wPacked>& state, size_t base,
+                              const CoefficientObjects& objects, size_t index,
+                              const std::shared_ptr<const program_selection::Program>& program,
+                              chain_exec::StreamList& streams, std::vector<chain_exec::Targets>& targets,
+                              WeightUpdateOwners& owners) {
+  const auto& field = objects.fields.at(index);
+  const auto& layout = field.layout;
+  for (int64_t first = 0; first < layout.blocks(); first += 32) {
+    const int64_t count = std::min<int64_t>(32, layout.blocks() - first);
+    const auto source = layout.source_view(first, count);
+    TORCH_CHECK(state && base <= state->bytes && source.offset <= state->bytes - base &&
+                    source.bytes <= state->bytes - base - source.offset,
+                "coefficient field source view exceeds its state");
+    streams.push_back({"parameter_pack",
+                       program_stream::catalogue().submission_key("parameter_pack", layout.key(first, count)),
+                       layout.args(first, count), {}});
+    targets.push_back({{0, {{state->bo, uint64_t(base + source.offset)}}},
+                       {1, {{field.headers->bo, uint64_t(first) * parameter_pack::Field::control_bytes}}},
+                       {2, {{objects.buffer->bo, 0}}}, {3, {{objects.scratch->bo, 0}}}});
+    owners.push_back(program);
+    g_coefficient_field_streams.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 // The arena of exactly these (parameter, first, second moment) tensors, in
 // order; a new member set makes a new arena (its first step packs from the host).
@@ -4367,7 +6972,8 @@ FlatArena& flat_arena(const std::vector<std::array<const at::Tensor*, 3>>& tenso
     for (size_t i = 0; same && i < tensors.size(); ++i)
       for (size_t r = 0; same && r < 3; ++r)
         same = arena->members[i].storages[r] == tensors[i][r]->storage().unsafeGetStorageImpl() &&
-               arena->members[i].values == tensors[i][0]->numel();
+               arena->members[i].values == tensors[i][0]->numel() &&
+               arena->members[i].selection_keys[r]==state_selection_key(*tensors[i][r]);
     if (same) return *arena;
   }
   auto arena = std::make_unique<FlatArena>();
@@ -4377,6 +6983,7 @@ FlatArena& flat_arena(const std::vector<std::array<const at::Tensor*, 3>>& tenso
     for (size_t r = 0; r < 3; ++r) {
       m.owners[r] = member[r]->storage().getWeakStorageImpl();
       m.storages[r] = member[r]->storage().unsafeGetStorageImpl();
+      m.selection_keys[r]=state_selection_key(*member[r]);
     }
     m.base = chunks;
     m.values = member[0]->numel();
@@ -4391,30 +6998,41 @@ FlatArena& flat_arena(const std::vector<std::array<const at::Tensor*, 3>>& tenso
   arena->f = own_buffer(arena->layout.forward_bytes);
   arena->d = own_buffer(arena->layout.dx_bytes);
   arenas.push_back(std::move(arena));
+  g_npu_adam_flat_arena_allocations.fetch_add(1, std::memory_order_relaxed);
   return *arenas.back();
 }
 // A member's values: (state offset in uint16 units of lane 0's chunk, lane, value).
 template <class F>
-void for_each_flat_value(const FlatMember& member, F f) {
+void for_each_flat_value(int64_t first,int64_t values,F f) {
 #pragma omp parallel for schedule(static)
-  for (int64_t w = 0; w < member.values; ++w) f((member.base + w / kChunk) * kInObj, w % kChunk, w);
+  for (int64_t w = 0; w < values; ++w) f((first + w / kChunk) * kInObj, w % kChunk, w);
+}
+template <class F>
+void for_each_flat_value(const FlatMember& member,F f) {
+  for_each_flat_value(member.base,member.values,std::move(f));
 }
 // Before the joined run: G from the gradients (bf16, exact in fp32), P, M, V
 // from the host unless S still holds their values, the scalars, flushed.
-void flat_prepare(FlatArena& arena, const std::vector<std::array<const at::Tensor*, 4>>& tensors, double lr, double b1,
+void flat_prepare(FlatArena& arena, const std::vector<FlatInput>& inputs, double lr, double b1,
                   double b2, double wd, double eps, double t, bool adamw) {
   ScopedMappedCpu phase("npu_adam.flat_prepare");
   auto* st = static_cast<uint16_t*>(arena.s->ptr);
-  for (size_t i = 0; i < tensors.size(); ++i) {
+  for (size_t i = 0; i < inputs.size(); ++i) {
     auto& member = arena.members[i];
-    const auto& [param, grad, m, v] = tensors[i];
-    ensure_host_current(*grad);
-    const auto* gp = static_cast<const uint16_t*>(cpu_alias(*grad).data_ptr());
+    const auto& [param, grad, m, v] = inputs[i].tensors;
+    const uint16_t* gp = nullptr;
+    if (std::holds_alternative<CanonicalGradient>(inputs[i].gradient)) {
+      ensure_host_current(*grad);
+      gp = static_cast<const uint16_t*>(cpu_alias(*grad).data_ptr());
+    }
     std::array<const uint16_t*, 3> hp{};
     const std::array<const at::Tensor*, 3> pmv{param, m, v};
     for (size_t r = 0; r < 3; ++r) {
       auto* a = allocation_from_tensor(*pmv[r]);
       if (allocation_matches(member.pmv[r], *a)) {
+        release_pending_host_write(a);
+      } else if (inputs[i].state_sources[r]) {
+        TORCH_CHECK(allocation_matches(inputs[i].state_sources[r]->stamp, *a), "flat state field input changed before preparation");
         release_pending_host_write(a);
       } else {
         ensure_host_current(*pmv[r]);
@@ -4422,8 +7040,10 @@ void flat_prepare(FlatArena& arena, const std::vector<std::array<const at::Tenso
       }
     }
     for_each_flat_value(member, [&](int64_t base, int64_t j, int64_t w) {
-      st[base + 2 * j] = 0;  // G fp32 = the bf16 gradient, exact
-      st[base + 2 * j + 1] = gp[w];
+      if (gp) {
+        st[base + 2 * j] = 0;  // BF16 host gradient represented exactly as FP32.
+        st[base + 2 * j + 1] = gp[w];
+      }
       for (size_t r = 0; r < 3; ++r)
         if (hp[r]) st[base + (2 + int64_t(r)) * kChunk + j] = hp[r][w];
     });
@@ -4431,33 +7051,114 @@ void flat_prepare(FlatArena& arena, const std::vector<std::array<const at::Tenso
   const float prm[8] = {float(-lr / (1 - std::pow(b1, t))), float(1 / std::sqrt(1 - std::pow(b2, t))), float(eps),
                         float(1 - b1), float(b2), float(1 - b2), float(adamw ? 0.0 : wd), float(adamw ? 1 - lr * wd : 1.0)};
   for (int64_t r = 0; r < kRows; ++r) std::memcpy(static_cast<uint16_t*>(arena.p->ptr) + r * kInObj, prm, sizeof prm);
+  // A bound producer may run while a host-only gradient is resolved. G and
+  // P/M/V occupy separate cache lines, and own_buffer flushed initial zeros.
+  // Never dirty a produced G lane before flushing the CPU state fields.
+  static_assert(kChunk * sizeof(float) % 64 == 0 && kInObj * sizeof(uint16_t) % 64 == 0);
   ScopedMappedCpu sync_in("npu_adam.sync_in");
   TORCH_CHECK(shim_bo_sync_to_device(arena.s->bo) == 0 && shim_bo_sync_to_device(arena.p->bo) == 0,
               "failed to sync the flat adam arena: ", shim_last_error());
 }
 // After the joined run: each member's P, M, V tensors are pending host
 // writes filled from S if read (step_finish's protocol).
-void flat_finish(FlatArena& arena, const std::vector<std::array<const at::Tensor*, 4>>& tensors) {
+void flat_finish(FlatArena& arena, const std::vector<FlatInput>& inputs,
+                 const std::vector<StateFieldInputs>& roots) {
   {
     ScopedMappedCpu sync_out("npu_adam.sync_out");
     TORCH_CHECK(shim_bo_sync_from_device(arena.s->bo) == 0, "failed to sync the flat adam arena: ", shim_last_error());
   }
-  for (size_t i = 0; i < tensors.size(); ++i) {
+  for (size_t i = 0; i < inputs.size(); ++i) {
     auto& member = arena.members[i];
-    const std::array<const at::Tensor*, 3> pmv{tensors[i][0], tensors[i][2], tensors[i][3]};
+    const std::array<const at::Tensor*, 3> pmv{inputs[i].tensors[0], inputs[i].tensors[2], inputs[i].tensors[3]};
     for (size_t r = 0; r < 3; ++r) {
-      auto* dst = static_cast<uint16_t*>(cpu_alias(*pmv[r]).data_ptr());
+      if(roots[inputs[i].index][r]) {
+        member.pmv[r]=finish_state_root(*pmv[r],*roots[inputs[i].index][r]);
+        continue;
+      }
+      // This is the next reader's destination, not a read of the old P/M/V.
+      auto* dst = static_cast<uint16_t*>(cpu_alias_unchecked(*pmv[r]).data_ptr());
       release_pending_host_write(allocation_from_tensor(*pmv[r]));
-      set_pending_host_write(*pmv[r], std::make_shared<DeferredHostJob>([s = arena.s, member, dst, r]() {
+      auto reader = std::make_shared<DeferredHostJob>([s = arena.s, first=member.base, values=member.values, dst, r, owner=pmv[r]->storage().unsafeGetStorageImpl()]() {
+        if(lazy_debug()) std::fprintf(stderr,"lazy adam fill site=flat_finish owner=%p field=%zu trigger=%s #%lu\n",(void*)owner,r,adam_fill_trigger,(unsigned long)adam_fill_trigger_seq);
         ScopedMappedCpu fill("npu_adam.host_fill");
         const auto* st = static_cast<const uint16_t*>(s->ptr);
-        for_each_flat_value(member, [&](int64_t base, int64_t j, int64_t w) { dst[w] = st[base + (2 + int64_t(r)) * kChunk + j]; });
+        for_each_flat_value(first,values,[&](int64_t base, int64_t j, int64_t w) { dst[w] = st[base + (2 + int64_t(r)) * kChunk + j]; });
         g_npu_adam_host_fills.fetch_add(1, std::memory_order_relaxed);
-      }, deferred_jobs::Known{}));
+      }, deferred_jobs::Known{});
+      set_pending_host_write(*pmv[r], reader);
       member.pmv[r] = allocation_stamp(*allocation_from_tensor(*pmv[r]));
+      // Capture after publication, which advances the allocation's epoch.
+      std::shared_ptr<const StateFieldValue> value;
+      if (r == 0) value = std::make_shared<const FlatParameterValue>(arena.s, member.base, member.values, *member.pmv[r]);
+      else value = std::make_shared<const StateFieldValue>(arena.s, member.base, member.values, *member.pmv[r],
+                                                         StateField(r), FlatStateOrder{});
+      std::lock_guard<std::mutex> lock(reader->m);
+      if (reader->state == DeferredHostJob::State::Pending) reader->value = std::move(value);
+    }
+    // Publication may turn a canonical tensor into a stamped field root.
+    // Keep the published selection, not the pre-update layout. P/M/V stamps
+    // independently decide whether this arena already holds current values.
+    for (size_t r = 0; r < pmv.size(); ++r)
+      member.selection_keys[r] = state_selection_key(*pmv[r]);
+    if(inputs[i].packing) {
+      if(inputs[i].packing->forward) member.packed[0]->ready=true;
+      if(inputs[i].packing->dx) member.packed[1]->ready=true;
     }
     g_npu_adam_flat_params.fetch_add(1, std::memory_order_relaxed);
   }
+}
+
+SavedSnapshot snapshot_state_field(const at::Tensor& reference,
+    const std::shared_ptr<const program_selection::Program>& program) {
+  if (!program || g_npu_mode.load(std::memory_order_relaxed) < 2) return {};
+  const auto source = state_field_owner(reference);
+  if (!source) return {};
+  if (!state_field_whole_view(reference,*source)) {
+    try {
+      (void)state_field_view::View(source->values,reference.storage_offset(),
+          reference.sizes().vec(),reference.strides().vec());
+    } catch (const std::invalid_argument&) {return {};}
+      catch (const std::overflow_error&) {return {};}
+  }
+  const auto* dense = std::get_if<state_fields::Dense>(&source->order);
+  const auto chunks = dense ? dense->state_chunks() : source->values / kChunk + (source->values % kChunk != 0);
+  auto buffer = own_buffer(size_t(chunks) * kInObj * 2);
+  chain_exec::StreamList streams;
+  std::vector<chain_exec::Targets> targets;
+  WeightUpdateOwners owners;
+  append_state_field_input(*source, 0, source->values, source->field, buffer, program, streams, targets, owners);
+  submit_weight_update(streams, targets, owners, buffer->bo, "npu_adam.snapshot");
+  TORCH_CHECK(allocation_matches(source->stamp, *allocation_from_tensor(reference)),
+              "state field changed while preserving its old value");
+  // Preserve one actual field root, not a parent shape guessed from a slice.
+  auto snapshot=at::empty({source->values},reference.options());
+  auto* dst = static_cast<uint16_t*>(cpu_alias_unchecked(snapshot).data_ptr());
+  auto reader = std::make_shared<DeferredHostJob>([buffer, values=source->values, field=source->field, order=source->order, dst, owner=snapshot.storage().unsafeGetStorageImpl()] {
+    if(lazy_debug()) std::fprintf(stderr,"lazy adam fill site=snapshot_state_field owner=%p field=%zu trigger=%s #%lu\n",(void*)owner,size_t(field),adam_fill_trigger,(unsigned long)adam_fill_trigger_seq);
+    ScopedMappedCpu fill("npu_adam.host_fill");
+    TORCH_CHECK(shim_bo_sync_from_device(buffer->bo) == 0, "failed to read preserved state field: ", shim_last_error());
+    const auto* data = static_cast<const uint16_t*>(buffer->ptr);
+    const auto copy = [&](int64_t base, int64_t lane, int64_t logical) {
+      dst[logical] = data[base + (2 + size_t(field)) * kChunk + lane];
+    };
+    if (const auto* native = std::get_if<NativeStateOrder>(&order)) for_each_value(native->cin, native->cout, copy);
+    else if (const auto* dense = std::get_if<DenseStateOrder>(&order)) state_fields::for_each_dense_value(*dense, 0, copy);
+    else for_each_flat_value(0, values, copy);
+    g_npu_adam_host_fills.fetch_add(1, std::memory_order_relaxed);
+  }, deferred_jobs::Known{});
+  set_pending_host_write(snapshot, reader);
+  const auto stamp = allocation_stamp(*allocation_from_tensor(snapshot));
+  std::shared_ptr<const StateFieldValue> value;
+  if (source->field == StateField::Parameter && std::holds_alternative<FlatStateOrder>(source->order))
+    value = std::make_shared<const FlatParameterValue>(buffer, 0, source->values, stamp);
+  else value = std::make_shared<const StateFieldValue>(buffer, 0, source->values, stamp, source->field, source->order);
+  {
+    std::lock_guard<std::mutex> lock(reader->m);
+    if (reader->state == DeferredHostJob::State::Pending) reader->value = std::move(value);
+  }
+  // This is a real immutable interleaved field, not canonical rows. Saved
+  // readers share its storage but retain their own checked logical views.
+  return SavedFieldRoot{std::move(snapshot),source->values};
 }
 
 // Planned effects must also run when the engine is disabled or unavailable.
@@ -4492,6 +7193,12 @@ optimizer_execution::BoundInvocation prepare_optimizer(const c10::OperatorHandle
                 "optimizer state context does not match its parameter/moment arguments");
   }
   for (const auto& write : invocation.writes) (void)tensor_argument_at(write, *stack, base);
+  // Completed fields need no gradient work. Copy them before opaque input
+  // resolution can start dW; defer every unsupported callback until binding.
+  if (invocation.preservation_program)
+    preserve_optimizer_writes(invocation.writes, *stack, base, [&](const at::Tensor& reference) {
+      return snapshot_state_field(reference, invocation.preservation_program);
+    }, ReadPreservation::DeviceOnly);
   std::vector<deferred_jobs::Inputs> inputs;
   for (const auto& gradient : gs) {
     auto input = pending_dw_inputs(gradient);
@@ -4534,10 +7241,25 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
                eps = arg(10).toDouble();
   auto ps = arg(0).toTensorVector(), gs = arg(1).toTensorVector(), ms = arg(2).toTensorVector(),
        vs = arg(3).toTensorVector(), ss = arg(5).toTensorVector();
+  // Shared mutable roots require one combined write transaction. Decline the
+  // whole call before creating/preparing any private state: routing individual
+  // aliases to CPU beside a device update would still race root publication.
+  // No logical view is constructed here; selected-view admission is checked
+  // below, and unsupported/unselected views remain ordinary CPU fallbacks.
+  if(ms.size()!=ps.size() || vs.size()!=ps.size())return false;
+  std::set<const c10::StorageImpl*> mutable_roots;
+  for(size_t i=0;i<ps.size();++i) for(const auto* tensor:{&ps[i],&ms[i],&vs[i]}) {
+    if(!tensor->defined() || !mutable_roots.insert(tensor->storage().unsafeGetStorageImpl()).second)return false;
+  }
   std::vector<bool> done(ps.size(), false);
   // Per parameter its NPU state when its step runs there: it has a chosen
   // image (its streams lower there at first use), else the CPU steps it.
   std::vector<Param*> npu(ps.size(), nullptr);
+  struct ParameterPackRun {
+    std::shared_ptr<Conv3x3wPacked> state;
+    std::shared_ptr<PackedParameter> packed;
+  };
+  std::vector<ParameterPackRun> native_packs;
   size_t left = 0;
   const auto& selected = invocation.parameters;
   TORCH_CHECK(selected.empty() || selected.back().index < ps.size(),
@@ -4546,9 +7268,105 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     const auto position = size_t(request - selected.data());
     return position < invocation.programs.size() ? invocation.programs[position] : nullptr;
   };
+  // Parse finished sources once, before either family creates or prepares
+  // state. Only an actual owned reader authorizes a noncanonical G view.
+  std::vector<FinishedGradient> finished(ps.size());
+  if(invocation.gradient_program) {
+    const auto capture=[&](size_t i) {
+      TORCH_CHECK(i<ps.size() && i<gs.size(),"gradient source plan exceeds its argument list");
+      finished[i]=finished_gradient_input(gs[i]);
+    };
+    for(const auto& request:selected)capture(request.index);
+    for(const auto& request:invocation.flat)capture(request.index);
+  }
+  const auto physical=[&](size_t i){return !std::holds_alternative<CanonicalGradient>(finished[i]);};
   for (size_t i = 0; i < ps.size(); ++i) {
+    const auto dense=std::find_if(invocation.dense.begin(),invocation.dense.end(),[i](const auto& r){return r.index==i;});
+    if(dense!=invocation.dense.end() && invocation.dense_ingress_program && invocation.dense_update_program) {
+      const std::array<const at::Tensor*,3> pmv{&ps[i],&ms[i],&vs[i]};
+      const auto& geometry=dense->update.root.state;
+      const auto state=dense_state_input(pmv,geometry);
+      const auto gradient=dense_gradient_owner(gs[i]);
+      if(!gradient && lazy_debug()) {
+        // Why the Dense update lost its gradient owner (diagnostic only).
+        auto* a=gs[i].defined()?xdna_allocation_of(gs[i].storage().unsafeGetStorageImpl()):nullptr;
+        std::shared_ptr<DeferredHostJob> job;
+        if(a){std::lock_guard<std::mutex> lock(a->pending_mutex);job=a->pending_host_write;}
+        std::string why=!a?"no allocation":!job?"no pending device value":"value rejected";
+        if(job) {
+          std::lock_guard<std::mutex> lock(job->m);
+          const auto value=std::dynamic_pointer_cast<const DenseGradientValue>(job->value);
+          why+=c10::str(" state=",int(job->state)," err=",bool(job->err)," dense=",bool(value),
+                        " stamp=",value?allocation_matches(value->stamp,*a):false);
+        }
+        std::fprintf(stderr,"lazy dense Adam #%zu has no Dense gradient owner: %s\n",i,why.c_str());
+      }
+      std::array<XdnaAllocation*,3> compact{};
+      if(!state && gradient) for(size_t role=0;role<pmv.size();++role) {
+        const auto& t=*pmv[role];
+        if(!t.is_contiguous() || t.storage_offset() || t.is_neg() || t.is_conj() || t.scalar_type()!=at::kBFloat16 ||
+            t.sizes().vec()!=std::vector<int64_t>{geometry.o,geometry.k} || virtual_value_of(t))continue;
+        auto* a=xdna_allocation_of(t.storage().unsafeGetStorageImpl());
+        if(!a || !a->bo || a->pending_value.load())continue;
+        if(has_unresolved_host_value(*a))continue;
+        compact[role]=a;
+      }
+      const bool initialize=compact[0] && compact[1] && compact[2];
+      if(lazy_debug() && !((state || initialize) && gradient && gradient->order.same_order(geometry)))
+        std::fprintf(stderr,"lazy dense Adam #%zu not run: state=%d compact=%d%d%d gradient=%d order=%d\n",i,bool(state),
+                     bool(compact[0]),bool(compact[1]),bool(compact[2]),bool(gradient),
+                     gradient?int(gradient->order.same_order(geometry)):-1);
+      if((state || initialize) && gradient && gradient->order.same_order(geometry)) {
+        auto s=state?(*state)[0]->state:acquire_npu_out_fresh(geometry.state_bytes());
+        const int64_t first=state?(*state)[0]->first:0;
+        const auto state_offset=adam_layout::layout_product(first,kInObj*2);
+        TORCH_CHECK(gradient->buffer->bo && s->bo && gradient->buffer->bo!=s->bo,
+                    "dense Adam requires distinct compact gradient and P/M/V views");
+        const auto handoff=optimizer_execution::bind_dense_gradient(dense->update,dense->gradient,dense->gradient.result,
+            gradient->order,0,gradient->buffer->bytes,state_offset,s->bytes,true);
+        dense->update.validate_packs(instruction_binding::kRegion);
+        // Preserve the input P/M/V version for any retained saved fields.
+        // Fused Adam reads compact BF16 G and leaves the FP32 prefix dead.
+        auto& output_pool=dense_update_buffers();
+        auto next=acquire_npu_out_fresh(geometry.state_bytes(),output_pool);
+        auto controls=own_buffer(64);
+        auto f=acquire_npu_out_fresh(dense->update.forward_bytes(),output_pool);
+        auto d=acquire_npu_out_fresh(dense->update.dx_bytes(),output_pool);
+        ensure_host_current(ss[i]); const auto t=cpu_alias(ss[i]).item<double>();
+        const float prm[8]={float(-lr/(1-std::pow(b1,t))),float(1/std::sqrt(1-std::pow(b2,t))),float(eps),
+                            float(1-b1),float(b2),float(1-b2),float(adamw?0:wd),float(adamw?1-lr*wd:1)};
+        std::memcpy(controls->ptr,prm,sizeof(prm));
+        TORCH_CHECK(shim_bo_sync_to_device(controls->bo)==0,"cannot upload Dense Adam scalars");
+        chain_exec::StreamList streams;
+        std::vector<chain_exec::Targets> targets;
+        WeightUpdateOwners owners;
+        if(initialize) {
+          const dense_state_ingress::Recipe ingress{geometry,dense_state_ingress::Mode::ParameterMoments};
+          std::array<std::optional<dense_state_ingress::Span>,3> spans;
+          chain_exec::Targets binding{{2,{{s->bo,0}}}};
+          for(size_t role=0;role<compact.size();++role) {
+            ensure_device_current(*pmv[role]);
+            spans[role]=dense_state_ingress::Span{compact[role]->bo,0,int64_t(compact[role]->bytes)};
+            binding[dense_state_ingress::source_slots[role]].push_back({compact[role]->bo,0});
+          }
+          ingress.validate(spans,{s->bo,0,int64_t(s->bytes)});
+          streams.push_back({"adam",program_stream::catalogue().submission_key("adam",ingress.key()),ingress.args(),{}});
+          targets.push_back(std::move(binding)); owners.push_back(invocation.dense_ingress_program);
+        }
+        streams.push_back(dense->update.fused_stream(program_stream::catalogue()));
+        targets.push_back({{0,{{s->bo,uint64_t(handoff.state)}}},
+                           {1,{{controls->bo,0},{gradient->buffer->bo,uint64_t(handoff.source)}}},
+                           {2,{{next->bo,0}}},{3,{{f->bo,0}}},{4,{{d->bo,0}}}});
+        owners.push_back(invocation.dense_update_program);
+        { std::lock_guard<std::mutex> lock(slot->mutex);
+          submit_weight_update(streams,targets,owners,next->bo,"npu_adam.dense_update"); }
+        finish_dense_state(pmv,geometry,next,0,{std::move(f),std::move(d),dense->update.forward_bias});
+        done[i]=true;
+        continue;
+      }
+    }
     const auto* request = optimizer_execution::parameter_request(selected, i);
-    if (request && program_of(request) && eligible(ps[i], gs[i], ms[i], vs[i])) {
+    if (request && program_of(request) && writable_state_inputs(ps[i],ms[i],vs[i]) && eligible(ps[i], gs[i], ms[i], vs[i],physical(i))) {
       const auto& parameter = tensor_argument_at(request->inputs.parameter.argument, *stack, base);
       const auto& first = tensor_argument_at(request->inputs.first_moment.argument, *stack, base);
       const auto& second = tensor_argument_at(request->inputs.second_moment.argument, *stack, base);
@@ -4556,8 +7374,20 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       const auto boundary = boundary_layout(parameter, request->inputs.parameter.view);
       const auto* demand = boundary ? &*boundary : local;
       auto& q = state_of(parameter, first, second, &request->initial.recipe, demand);
+      for(auto& packed:q.packed) if(packed) packed->ready=false;
       if (demand) {
         apply_layout_demand(q, *demand);
+        if(invocation.parameter_pack_program && optimizer_execution::native_pack_supported(*request)) {
+          const parameter_pack::Shape shape{q.cin,q.cout,3};
+          if(demand->forward && parameter_matrix::mapped(demand->forward->projection)) {
+            prepare_parameter_pack(q.packed[0],shape,false,10,demand->forward->stride2,demand->forward->projection,parameter_matrix::StateOrder::Tiled);
+            native_packs.push_back({q.s,q.packed[0]});
+          }
+          if(demand->dx && parameter_matrix::mapped(demand->dx->projection)) {
+            prepare_parameter_pack(q.packed[1],shape,true,demand->dx->slot,demand->dx->stride2,demand->dx->projection,parameter_matrix::StateOrder::Tiled);
+            native_packs.push_back({q.s,q.packed[1]});
+          }
+        }
         g_planned_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
         if (boundary && !local) g_boundary_optimizer_packing_requests.fetch_add(1, std::memory_order_relaxed);
       }
@@ -4571,35 +7401,183 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   // per dispatch; torch keeps a step tensor per parameter).
   struct FlatRun {
     FlatArena* arena;
-    std::vector<size_t> indices;
+    std::vector<FlatInput> inputs;
     double t;
+    std::optional<program_stream::Stream> resident_four;
   };
   std::vector<FlatRun> flat_runs;
   if (invocation.flat_program) {
-    std::map<double, std::vector<size_t>> by_step;
+    std::map<double, std::vector<FlatInput>> by_step;
+    std::set<uint64_t> producers;
     for (const auto& request : invocation.flat) {
       const size_t i = request.index;
       TORCH_CHECK(i < ps.size(), "optimizer flat plan does not match its argument list");
-      if (done[i] || !flat_eligible(ps[i], gs[i], ms[i], vs[i]) || gradient_in_flight(gs[i])) continue;
+      if (done[i] || !flat_eligible(ps[i], gs[i], ms[i], vs[i],physical(i))) continue;
+      const auto* declaration = optimizer_execution::gradient_request(invocation.gradients, i);
+      TORCH_CHECK(declaration, "flat parameter is missing its gradient read");
+      auto producer = pending_dw_input(ps[i], gs[i], *declaration, *bound.dw);
+      // Only one target needs the live tile. Further consumers use the same
+      // immutable raw value, never another dW computation or a CPU gradient.
+      if (producer && !producers.insert(producer->value->computation->id).second)
+        producer->route = DwInputRoute::Raw;
+      FlatGradient gradient=std::visit([](const auto& source)->FlatGradient{return source;},finished[i]);
+      if(producer) gradient=std::move(*producer);
+      if (std::holds_alternative<CanonicalGradient>(gradient))
+        if (auto bias=attached_bias_gradient(gs[i])) {
+          TORCH_CHECK(invocation.gradient_program,"attached dW bias requires a device optimizer gather");
+          gradient=std::move(*bias);
+        }
+      // A host callback is not a physical gradient format. Unknown pending
+      // values keep their pre-claim compatibility path until a mover exists.
+      if (std::holds_alternative<CanonicalGradient>(gradient) && gradient_in_flight(gs[i])) continue;
+      // A completed device-authoritative vector is already canonical in its
+      // allocation BO. Describe it as one pixel with contiguous channels to
+      // reuse the checked row gather, without changing the tensor or its alias.
+      if (std::holds_alternative<CanonicalGradient>(gradient) && invocation.gradient_program &&
+          gs[i].dim()==1 && gs[i].is_contiguous() && gs[i].storage_offset()==0) {
+        auto* allocation=allocation_from_tensor(gs[i]);
+        bool canonical=!allocation->pending_value.load(std::memory_order_acquire);
+        {
+          std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+          if(allocation->pending_host_write) {
+            std::lock_guard<std::mutex> job_lock(allocation->pending_host_write->m);
+            canonical=canonical && allocation->pending_host_write->state==DeferredHostJob::State::Done &&
+                      !allocation->pending_host_write->err;
+          }
+        }
+        {
+          std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+          canonical=canonical && !allocation->virtual_value;
+        }
+        if(canonical && allocation->coherency==XdnaCoherency::DeviceDirty &&
+           uint64_t(gs[i].numel())<=allocation->bytes/2) {
+          const window_inputs::RowStorage rows{1,3,9,128,128,0,0,allocation->bytes};
+          gradient=CanonicalDeviceGradient{allocation_stamp(*allocation),
+              bf16_gradient::ReadSource<row_gradient_layout::Source>{
+                  row_gradient_layout::Source{{1,gs[i].numel(),1,1},rows}}};
+        }
+      }
       ensure_host_current(ss[i]);
-      by_step[cpu_alias(ss[i]).item<double>()].push_back(i);
+      std::optional<parameter_layout::Demand> packing;
+      if(request.packing && invocation.parameter_pack_program) {
+        const auto& shape=request.packing->recipe;
+        const auto live=parameter_pack::original_shape(ps[i].dim(),[&](size_t d){return ps[i].size(d);});
+        TORCH_CHECK(live && live->cout==shape.cout && live->cin==shape.cin && live->kernel==shape.kernel,
+                    "flat parameter shape changed after packing declaration");
+        const auto* local=invocation.packing?invocation.packing->find(request.inputs.parameter):nullptr;
+        const auto boundary=boundary_layout(ps[i],request.inputs.parameter.view);
+        if(boundary) packing=*boundary;
+        else if(local) packing=*local;
+      }
+      by_step[cpu_alias(ss[i]).item<double>()].push_back({i, {&ps[i], &gs[i], &ms[i], &vs[i]}, std::move(gradient),std::move(packing)});
     }
-    for (auto& [t, indices] : by_step) {
+    const auto add_flat_run = [&](double t, std::vector<FlatInput> inputs,
+                                  std::optional<program_stream::Stream> resident_four = {}) {
       std::vector<std::array<const at::Tensor*, 3>> members;
-      for (size_t i : indices) members.push_back({&ps[i], &ms[i], &vs[i]});
+      for (const auto& input : inputs) members.push_back({input.tensors[0], input.tensors[2], input.tensors[3]});
       auto& arena = flat_arena(members);
-      for (size_t i : indices) {
-        done[i] = true;
+      for (size_t member = 0; member < inputs.size(); ++member) {
+        auto& input = inputs[member];
+        const std::array<const at::Tensor*, 3> pmv{input.tensors[0], input.tensors[2], input.tensors[3]};
+        for (size_t r = 0; r < pmv.size(); ++r) {
+          auto* allocation = xdna_allocation_of(pmv[r]->storage().unsafeGetStorageImpl());
+          if (allocation && !allocation_matches(arena.members[member].pmv[r], *allocation)) {
+            input.state_sources[r]=writable_state_field_input(*pmv[r]);
+          }
+        }
+      }
+      for (const auto& input : inputs) {
+        done[input.index] = true;
         --left;
       }
-      flat_runs.push_back({&arena, std::move(indices), t});
+      flat_runs.push_back({&arena, std::move(inputs), t, std::move(resident_four)});
+    };
+    for (auto& [t, inputs] : by_step) {
+      std::vector<FlatInput> legacy;
+      std::vector<std::pair<FlatInput,program_stream::Stream>> resident;
+      for (auto& input : inputs) {
+        auto stream = invocation.conv4_update_program ? resident_four_stream(input) : std::nullopt;
+        if (stream) resident.emplace_back(std::move(input),std::move(*stream));
+        else legacy.push_back(std::move(input));
+      }
+      if (!legacy.empty()) add_flat_run(t,std::move(legacy));
+      // Keep the unchanged flat record ABI. Isolating the fused owner lets
+      // the other members still use bounded, whole-round legacy windows.
+      for (auto& [input, stream] : resident) {
+        std::vector<FlatInput> member;
+        member.push_back(std::move(input));
+        add_flat_run(t,std::move(member),std::move(stream));
+      }
     }
   }
-  auto flat_tensors = [&](const FlatRun& run) {
-    std::vector<std::array<const at::Tensor*, 4>> tensors;
-    for (size_t i : run.indices) tensors.push_back({&ps[i], &gs[i], &ms[i], &vs[i]});
-    return tensors;
-  };
+  // Retain actual old full roots independently of the selected private inputs.
+  std::vector<StateFieldInputs> old_roots(ps.size()),root_outputs(ps.size());
+  for(size_t i=0;i<ps.size();++i) if(done[i]) {
+    const std::array<const at::Tensor*,3> tensors{&ps[i],&ms[i],&vs[i]};
+    for(size_t role=0;role<3;++role) if(auto source=writable_state_field_input(*tensors[role])) {
+      const state_field_view::View selection{source->values,tensors[role]->storage_offset(),tensors[role]->sizes().vec(),tensors[role]->strides().vec()};
+      if(!selection.identity())old_roots[i][role]=std::move(source);
+    }
+  }
+  std::vector<StateFieldInputs> native_state_sources(ps.size());
+  std::vector<StateInputCapture> state_captures;
+  for(size_t i=0;i<ps.size();++i) if(npu[i]) {
+    const auto moments=native_moment_inputs(*npu[i],ms[i],vs[i]);
+    auto& sources=native_state_sources[i];
+    sources[1]=moments[0];sources[2]=moments[1];
+    if(!allocation_matches(npu[i]->pmv[0],*allocation_from_tensor(ps[i])))
+      sources[0]=writable_state_field_input(ps[i]);
+    const std::array<const at::Tensor*,3> tensors{&ps[i],&ms[i],&vs[i]};
+    for(size_t r=0;r<3;++r) if(sources[r])
+      state_captures.push_back({tensors[r],sources[r],NativeStateOrder{npu[i]->cin,npu[i]->cout},&sources[r]});
+  }
+  for(auto& run:flat_runs) for(auto& input:run.inputs) {
+    const std::array<const at::Tensor*,3> tensors{input.tensors[0],input.tensors[2],input.tensors[3]};
+    for(size_t r=0;r<3;++r) if(input.state_sources[r])
+      state_captures.push_back({tensors[r],input.state_sources[r],FlatStateOrder{},&input.state_sources[r]});
+  }
+  capture_state_inputs(state_captures,invocation.state_input_program);
+  // Bind all producer outputs before any host-gradient read can start a
+  // declared batch. Initial arena zeros are already flushed, and subsequent
+  // CPU preparation leaves these cache-line-disjoint G fields untouched.
+  for (auto& run : flat_runs)
+    for (size_t i = 0; i < run.inputs.size(); ++i) {
+      auto& input = run.inputs[i];
+      if (auto* producer=std::get_if<DwInput>(&input.gradient)) {
+        if (producer->route == DwInputRoute::Producer && !bind_flat_dw(*producer, *input.tensors[1],
+            DwFlatTarget{run.arena->s, uint64_t(run.arena->members[i].base * kInObj * 2), producer->value->gradient}))
+          producer->route = DwInputRoute::Raw;
+        if (!producer->reader->consumed.exchange(true) && producer->reader->ends_dw_epoch)
+          async_dw_epoch_end();
+      }
+    }
+  // Allocate packing metadata before flat preparation can retire old host views.
+  for(const auto& run:flat_runs)
+    for(size_t i=0;i<run.inputs.size();++i) {
+      auto& member=run.arena->members[i];
+      for(auto& packed:member.packed) if(packed) packed->ready=false;
+      const auto& input=run.inputs[i];
+      if(!input.packing) continue;
+      const auto& weight=*input.tensors[0];
+      const auto shape=parameter_pack::original_shape(weight.dim(),[&](size_t d){return weight.size(d);});
+      TORCH_CHECK(shape,"flat parameter has no declared coefficient geometry");
+      if(input.packing->forward) prepare_parameter_pack(member.packed[0],*shape,false,10,input.packing->forward->stride2,input.packing->forward->projection);
+      if(input.packing->dx) prepare_parameter_pack(member.packed[1],*shape,true,input.packing->dx->slot,input.packing->dx->stride2,input.packing->dx->projection);
+      if(run.resident_four) prepare_resident_four_controls(member,*run.resident_four,*invocation.conv4_update_program);
+    }
+  for (const auto& run : flat_runs)
+    flat_prepare(*run.arena, run.inputs, lr, b1, b2, wd, eps, run.t, adamw);
+  // Resolve readiness, not the gradient's CPU view, before claiming any work.
+  // All pending tee targets and their CPU state fields are already prepared.
+  for (const auto& run : flat_runs)
+    for (const auto& input : run.inputs)
+      if (const auto* producer=std::get_if<DwInput>(&input.gradient);producer && producer->route == DwInputRoute::Raw) {
+        producer->value->computation->run_or_wait();
+        (void)producer->value->rows->rows();
+        auto* allocation = xdna_allocation_of(input.tensors[1]->storage().unsafeGetStorageImpl());
+        TORCH_CHECK(allocation && allocation_matches(producer->stamp, *allocation),
+                    "flat raw gradient changed while waiting for its producer");
+      }
   // The step plan's weight-update submission: every planned dW (a weight's
   // passes into its G, from this step's conv backward) and then every NPU
   // step, joined into one dispatch on the weight_update program.  A dW
@@ -4607,25 +7585,65 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   // a gradient the step packs from the tensor is read here (the host
   // fallback's too: it would read them after the NPU step, a switch back).
   const auto& bound_batch = bound.dw;
-  std::vector<bool> g_in_state(ps.size(), false);
+  std::vector<NativeGradient> gradient_inputs(ps.size());
   {
     ScopedMappedCpu grads("npu_adam.gradients");
     for (size_t i = 0; i < ps.size(); ++i) {
       const auto* read = optimizer_execution::gradient_request(invocation.gradients, i);
       TORCH_CHECK(read, "optimizer parameter is missing its gradient read");
-      if (auto* q = npu[i]) g_in_state[i] = prepare_state_gradient(*q, gs[i], *read);
+      if (auto* q = npu[i]) {
+        if(const auto* field=std::get_if<FieldGradient>(&finished[i])) {
+          preserve_state_gradient(*q);
+          gradient_inputs[i]=*field;
+          continue;
+        }
+        if(const auto* rows=std::get_if<RowGradient>(&finished[i])) {
+          preserve_state_gradient(*q);
+          gradient_inputs[i]=*rows;
+          continue;
+        }
+        auto raw = native_raw_gradient(*q, ps[i], gs[i], *read, *bound_batch);
+        if (prepare_state_gradient(*q, gs[i], *read, raw ? raw->value : nullptr)) {
+          gradient_inputs[i] = NativeCurrentGradient{};
+        } else if (raw) {
+          if (!raw->reader->consumed.exchange(true) && raw->reader->ends_dw_epoch) async_dw_epoch_end();
+          if (raw->route == DwInputRoute::Producer && bind_native_dw(*raw, gs[i], q->s))
+            gradient_inputs[i] = NativeProducedGradient{std::move(*raw)};
+          else if (native_raw_copy_supported(*q, *raw))
+            gradient_inputs[i] = std::move(*raw);
+          else
+            ensure_host_current(gs[i]);  // TODO(D3): bounded raw input views after a lost producer binding
+        }
+      }
+    }
+    // Bind all native targets before waiting on any already-bound raw source.
+    for (size_t i = 0; i < ps.size(); ++i) {
+      if (const auto* raw = std::get_if<DwInput>(&gradient_inputs[i])) {
+        raw->value->computation->run_or_wait();
+        (void)raw->value->rows->rows();
+        auto* allocation = xdna_allocation_of(gs[i].storage().unsafeGetStorageImpl());
+        TORCH_CHECK(allocation && allocation_matches(raw->stamp, *allocation),
+                    "native raw gradient changed while waiting for its producer");
+      }
     }
   }
   // Separate ordered groups preserve host-first/state-second stream order.
   // Both own the same output/emission/completion protocol, not Param pointers.
   DwBatch host_dws, state_dws;
   state_dws.items.reserve(ps.size());
-  std::vector<Param*> runs;
-  WeightUpdateOwners run_programs;
+  struct NativeRun {
+    size_t index;
+    Param* state;
+    std::shared_ptr<const program_selection::Program> program;
+    StateFieldInputs state_sources;
+    GradientTransfer gradient;
+  };
+  std::vector<NativeRun> runs;
+  runs.reserve(ps.size());
   std::exception_ptr failure;
   try {
     for (size_t i = 0; i < ps.size(); ++i) {
-      if (!g_in_state[i]) continue;
+      if (!std::holds_alternative<NativeCurrentGradient>(gradient_inputs[i])) continue;
       auto& q = *npu[i];
       // Preparation finished every replaced saved-G read before these claims.
       if (!q.g_read->consumed.exchange(true) && q.g_read->ends_dw_epoch) async_dw_epoch_end();
@@ -4639,11 +7657,18 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       if (!npu[i]) continue;
       ensure_host_current(ss[i]);
       const double t = cpu_alias(ss[i]).item<double>();
-      step_prepare(*npu[i], ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw, g_in_state[i]);
-      runs.push_back(npu[i]);
-      run_programs.push_back(program_of(optimizer_execution::parameter_request(selected, i)));
+      NativeRun run{i,npu[i], program_of(optimizer_execution::parameter_request(selected, i)),
+                    native_state_sources[i],native_gradient_transfer(gradient_inputs[i])};
+      const std::array<const at::Tensor*,3> tensors{&ps[i],&ms[i],&vs[i]};
+      for(size_t r=0;r<3;++r) if(run.state_sources[r])
+        TORCH_CHECK(allocation_matches(run.state_sources[r]->stamp,*allocation_from_tensor(*tensors[r])),
+                    "native state input changed after capture");
+      step_prepare(*npu[i], ps[i], gs[i], ms[i], vs[i], lr, b1, b2, wd, eps, t, adamw,
+                   !std::holds_alternative<CanonicalGradient>(gradient_inputs[i]),
+                   run.state_sources[0] ? run.state_sources[0]->state : nullptr,
+                   MomentInputs{run.state_sources[1],run.state_sources[2]});
+      runs.push_back(std::move(run));
     }
-    for (const auto& run : flat_runs) flat_prepare(*run.arena, flat_tensors(run), lr, b1, b2, wd, eps, run.t, adamw);
     // One weight-update submission: the host-stepped weights' dW, every
     // planned dW's passes, then each parameter's step (patched to its own S,
     // P, F, D); it splits where the chosen image changes.
@@ -4654,14 +7679,123 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     add_dw_batch(state_dws, stream, targets, owners);
     {
       std::lock_guard<std::mutex> lock(slot->mutex);
-      for (size_t r = 0; r < runs.size(); ++r) {
-        const auto* q = runs[r];
-        owners.push_back(run_programs[r]);
-        stream.push_back({"adam", program_stream::catalogue().submission_key("adam", q->key), q->args, {}});
+      bool fence_bias=false;
+      for (const auto& run:flat_runs) for (const auto& input:run.inputs)
+        if (const auto* canonical=std::get_if<CanonicalDeviceGradient>(&input.gradient); canonical && canonical->pending_bias) {
+          // A completed writer has already passed its own repair fence.
+          fence_bias |= attached_bias_needs_prefix(*canonical->pending_bias,host_dws,state_dws);
+        }
+      if (fence_bias) {
+        TORCH_INTERNAL_ASSERT(!stream.empty() && (host_dws.c || state_dws.c));
+        submit_weight_update(stream,targets,owners,(host_dws.c?host_dws.c:state_dws.c)->bo,"npu_adam.run");
+        fence_optimizer_dw_prefix(host_dws,state_dws);
+        stream.clear(); targets.clear(); owners.clear();
+      }
+      std::vector<std::shared_ptr<Conv3x3wPacked>> gradient_buffers;
+      for(const auto& run:runs) {
+        if(const auto* field=std::get_if<FieldGradient>(&run.gradient))
+          append_optimizer_field_gradient(*field,gs[run.index],NativeStateOrder{run.state->cin,run.state->cout},
+                                          0,field->values(),run.state->s,invocation.gradient_program,
+                                          stream,targets,owners,gradient_buffers);
+        else if(const auto* rows=std::get_if<RowGradient>(&run.gradient))
+          append_gradient_row_input(*rows,gs[run.index],NativeStateOrder{run.state->cin,run.state->cout},0,
+                                    rows->source.values,run.state->s,invocation.gradient_program,
+                                    stream,targets,owners,gradient_buffers);
+      }
+      for(const auto& run:flat_runs)
+        for(size_t i=0;i<run.inputs.size();++i) {
+          if(const auto* field=std::get_if<FieldGradient>(&run.inputs[i].gradient))
+            append_optimizer_field_gradient(*field,*run.inputs[i].tensors[1],FlatStateOrder{},run.arena->members[i].base,
+                                            run.arena->members[i].values,run.arena->s,invocation.gradient_program,
+                                            stream,targets,owners,gradient_buffers);
+          else if(const auto* rows=std::get_if<RowGradient>(&run.inputs[i].gradient))
+            append_gradient_row_input(*rows,*run.inputs[i].tensors[1],FlatStateOrder{},run.arena->members[i].base,
+                                      run.arena->members[i].values,run.arena->s,invocation.gradient_program,
+                                      stream,targets,owners,gradient_buffers);
+          else if(const auto* canonical=std::get_if<CanonicalDeviceGradient>(&run.inputs[i].gradient)) {
+            if (const auto& bias=canonical->pending_bias) {
+              TORCH_CHECK(attached_bias_ordered(*bias,DwBatch{},DwBatch{}),
+                  "attached dW bias producer is not complete before optimizer gather");
+            }
+            auto* allocation=allocation_from_tensor(*run.inputs[i].tensors[1]);
+            Conv3x3wPacked source;
+            source.bo=allocation->bo;
+            source.bytes=allocation->bytes;
+            append_gradient_gather_input(canonical->source,source,0,canonical->stamp,*run.inputs[i].tensors[1],
+                                        FlatStateOrder{},run.arena->members[i].base,run.arena->members[i].values,
+                                        run.arena->s,invocation.gradient_program,stream,targets,owners,gradient_buffers);
+          }
+        }
+      // All field copies precede every update. Another context can read the
+      // same old M/V, so copying per update would observe an earlier write.
+      for (const auto& run : runs)
+        for (size_t i = 0; i < run.state_sources.size(); ++i)
+          if (const auto& source = run.state_sources[i])
+            append_state_field_input(*source, 0, source->values, StateField(i), run.state->s,
+                                     run.program, stream, targets, owners);
+      for (const auto& run : flat_runs)
+        for (size_t i = 0; i < run.inputs.size(); ++i)
+          for (size_t r = 0; r < run.inputs[i].state_sources.size(); ++r)
+            if (const auto& source = run.inputs[i].state_sources[r])
+              append_state_field_input(*source, run.arena->members[i].base, run.arena->members[i].values,
+                                       StateField(r), run.arena->s, invocation.flat_program, stream, targets, owners);
+      for (const auto& run : runs) {
+        const auto* q = run.state;
+        const auto* raw=std::get_if<std::shared_ptr<const RawDwDeviceValue>>(&run.gradient);
+        const bool copy_gradient = raw!=nullptr;
+        const auto gradient_mode = copy_gradient && (*raw)->plan->stride2 ? 1 : 0;
+        if (invocation.conv_update_program && !q->packed[0] && !q->packed[1] &&
+            q->cin<=2048 && q->cout<=2048 && q->f && q->d &&
+            q->f_obs>0 && q->d_obs>0 && q->f->bytes<instruction_binding::kRegion && q->d->bytes<instruction_binding::kRegion) {
+          // The native G32/P/M/V, pack destinations and version publication
+          // are identical to legacy Adam; only the local updated-P handoff changes.
+          const auto ci=std::to_string(q->cin),co=std::to_string(q->cout),f=std::to_string(q->f_obs),d=std::to_string(q->d_obs),
+                     s=std::to_string(q->d_slot),a=std::to_string(q->f_s2),b=std::to_string(q->d_s2);
+          const auto g = std::to_string(gradient_mode);
+          const auto key="i"+ci+"_o"+co+"_f"+f+"_d"+d+"_s"+s+"_a"+a+"_b"+b+(copy_gradient?"_G"+g:"");
+          const auto args="--cin "+ci+" --cout "+co+" --f-obs "+f+" --d-obs "+d+" --d-slot "+s+" --f-s2 "+a+" --d-s2 "+b+
+              (copy_gradient ? " --copy-g 1 --g-s2 "+g : "");
+          owners.push_back(invocation.conv_update_program);
+          stream.push_back({"conv_adam",program_stream::catalogue().submission_key("conv_adam",key),args,{}});
+          targets.push_back({{0,{{q->s->bo,0}}},{1,{{q->p->bo,0}}},{2,{{q->s->bo,0}}},{3,{{q->f->bo,0}}},{4,{{q->d->bo,0}}}});
+          if (copy_gradient) {
+            const auto& value = (*raw)->rows->rows();
+            targets.back().at(0).push_back({value.buffer->bo,value.offset});
+          }
+          continue;
+        }
+        const auto key = q->key + (copy_gradient ? "_G" + std::to_string(gradient_mode) : "");
+        const auto args = q->args + (copy_gradient ? " --copy-g 1 --g-s2 " + std::to_string(gradient_mode) : "");
+        owners.push_back(run.program);
+        stream.push_back({"adam", program_stream::catalogue().submission_key("adam", key), args, {}});
         targets.push_back({{0, {{q->s->bo, 0}}}, {1, {{q->p->bo, 0}}}, {2, {{q->s->bo, 0}}}, {3, {{q->f->bo, 0}}}, {4, {{q->d->bo, 0}}}});
+        if (copy_gradient) {
+          const auto& value = (*raw)->rows->rows();
+          targets.back().at(0).push_back({value.buffer->bo, value.offset});
+        }
       }
       for (const auto& run : flat_runs) {
         const auto& arena = *run.arena;
+        for (size_t i = 0; i < run.inputs.size(); ++i) {
+          const auto& input = run.inputs[i];
+          if (const auto* producer=std::get_if<DwInput>(&input.gradient);producer && producer->route == DwInputRoute::Raw)
+            append_raw_flat_copy(*producer, DwFlatTarget{arena.s, uint64_t(arena.members[i].base * kInObj * 2),
+                                 producer->value->gradient}, invocation.flat_program, stream, targets, owners);
+        }
+        if (run.resident_four) {
+          TORCH_INTERNAL_ASSERT(arena.members.size()==1);
+          const auto& member=arena.members.front();
+          const auto& packed=member.packed;
+          const auto& demand=*run.inputs.front().packing;
+          const bool f=bool(demand.forward), d=bool(demand.dx);
+          stream.push_back(*run.resident_four);
+          owners.push_back(invocation.conv4_update_program);
+          targets.push_back({{0,{{arena.s->bo,0}}}, {1,{{arena.p->bo,0},{member.resident_four_controls->bo,0}}},
+                             {2,{{arena.s->bo,0}}},
+                             {3,{{f ? packed[0]->result->bo : arena.f->bo, f ? packed[0]->layout.packed_offset : 0}}},
+                             {4,{{d ? packed[1]->result->bo : arena.d->bo, d ? packed[1]->layout.packed_offset : 0}}}});
+          continue;
+        }
         for (const auto& [window, layout] : arena.windows) {
           owners.push_back(invocation.flat_program);
           stream.push_back({"adam", program_stream::catalogue().submission_key("adam", layout.key), layout.args, {}});
@@ -4671,9 +7805,33 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
                              {3, {{arena.f->bo, 0}}}, {4, {{arena.d->bo, 0}}}});
         }
       }
-      const auto completion = !runs.empty() ? runs[0]->s->bo : !flat_runs.empty() ? flat_runs[0].arena->s->bo
+      for(const auto& run:flat_runs)
+        for(size_t i=0;i<run.inputs.size();++i) {
+          const auto& input=run.inputs[i];
+          const auto& member=run.arena->members[i];
+          if(!input.packing || run.resident_four) continue;
+          if(input.packing->forward) append_parameter_pack(run.arena->s,size_t(member.base*kInObj*2),*member.packed[0],invocation.parameter_pack_program,stream,targets,owners);
+          if(input.packing->dx) append_parameter_pack(run.arena->s,size_t(member.base*kInObj*2),*member.packed[1],invocation.parameter_pack_program,stream,targets,owners);
+        }
+      // BatchNorm parameters the chains read as coefficient fields. Without
+      // the packing image the fields stay stale (the chain refreshes them).
+      if (invocation.parameter_pack_program)
+        for (auto& run : flat_runs)
+          for (size_t i = 0; i < run.inputs.size(); ++i) {
+            auto& input = run.inputs[i];
+            input.fields = take_coefficient_fields(*input.tensors[0]);
+            for (const auto& [objects, f] : input.fields)
+              append_coefficient_field(run.arena->s, size_t(run.arena->members[i].base * kInObj * 2), *objects, f,
+                                       invocation.parameter_pack_program, stream, targets, owners);
+          }
+      for(const auto& packed:native_packs)
+        append_parameter_pack(packed.state,0,*packed.packed,invocation.parameter_pack_program,stream,targets,owners);
+      const auto completion = !runs.empty() ? runs[0].state->s->bo : !flat_runs.empty() ? flat_runs[0].arena->s->bo
                                                                                  : host_dws.c ? host_dws.c->bo : nullptr;
-      if (!stream.empty()) submit_weight_update(stream, targets, owners, completion, "npu_adam.run");
+      if (!stream.empty()) {
+        bn_epilogue::invalidate_weight_views();
+        submit_weight_update(stream, targets, owners, completion, "npu_adam.run");
+      }
     }
   } catch (...) {
     failure = std::current_exception();
@@ -4682,10 +7840,34 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
   failure = finish_dw_batch(state_dws, failure);
   if (failure) std::rethrow_exception(failure);
   for (size_t i = 0; i < ps.size(); ++i)
-    if (!npu[i]) ensure_host_current(gs[i]);
+    if (!done[i]) ensure_host_current(gs[i]);
+  for(size_t i=0;i<ps.size();++i) if(npu[i]) {
+    const std::array<const at::Tensor*,3> tensors{&ps[i],&ms[i],&vs[i]};
+    for(size_t role=0;role<3;++role) if(old_roots[i][role])
+      root_outputs[i][role]=overlay_state_root(*tensors[role],*old_roots[i][role],
+          StateFieldValue{npu[i]->s,0,ps[i].numel(),old_roots[i][role]->stamp,StateField(role),NativeStateOrder{npu[i]->cin,npu[i]->cout}},
+          invocation.state_input_program,invocation.preservation_program);
+  }
+  for(const auto& run:flat_runs) for(size_t member=0;member<run.inputs.size();++member) {
+    const auto& input=run.inputs[member];
+    const std::array<const at::Tensor*,3> tensors{input.tensors[0],input.tensors[2],input.tensors[3]};
+    for(size_t role=0;role<3;++role) if(old_roots[input.index][role])
+      root_outputs[input.index][role]=overlay_state_root(*tensors[role],*old_roots[input.index][role],
+          StateFieldValue{run.arena->s,run.arena->members[member].base,tensors[role]->numel(),old_roots[input.index][role]->stamp,StateField(role),FlatStateOrder{}},
+          invocation.state_input_program,invocation.preservation_program);
+  }
   for (size_t i = 0; i < ps.size(); ++i)
-    if (npu[i]) step_finish(*npu[i], ps[i], ms[i], vs[i]);
-  for (const auto& run : flat_runs) flat_finish(*run.arena, flat_tensors(run));
+    if (npu[i]) step_finish(*npu[i], ps[i], ms[i], vs[i],root_outputs[i]);
+  for (const auto& run : flat_runs) {
+    flat_finish(*run.arena, run.inputs,root_outputs);
+    for (const auto& input : run.inputs) if (input.packing && input.tensors[0]->dim()==4 && input.tensors[0]->size(2)==4) {
+      auto& count = run.resident_four ? g_conv4_adam_published_packs : g_conv4_adam_legacy_packs;
+      count.fetch_add(unsigned(bool(input.packing->forward))+unsigned(bool(input.packing->dx)),std::memory_order_relaxed);
+    }
+    for (size_t i = 0; i < run.inputs.size(); ++i)
+      if (!run.inputs[i].fields.empty()) coefficient_fields_written(run.inputs[i].fields, run.arena->members[i].pmv[0]);
+  }
+  for(const auto& packed:native_packs) packed.packed->ready=true;
   if (left == ps.size()) return false;
   if (!left) {
     torch::jit::drop(*stack, n_args);
@@ -4764,9 +7946,153 @@ bool lazy_layout_ok(const at::Tensor& t) {
       t.numel() > 0;
 }
 
+bool lazy_source_layout_ok(const at::Tensor& tensor) {
+  if (!tensor.defined() || tensor.scalar_type()!=at::kBFloat16 || tensor.dim()!=4 || tensor.numel()<=0 ||
+      tensor.is_neg() || tensor.is_conj()) return false;
+  const auto bytes=tensor.storage().nbytes();
+  if (bytes%sizeof(uint16_t) || bytes/sizeof(uint16_t)>uint64_t(std::numeric_limits<int64_t>::max())) return false;
+  try {
+    const state_field_view::View view(int64_t(bytes/sizeof(uint16_t)),tensor.storage_offset(),
+        {tensor.size(0),tensor.size(1),tensor.size(2),tensor.size(3)},
+        {tensor.stride(0),tensor.stride(1),tensor.stride(2),tensor.stride(3)});
+    return true;
+  } catch (const std::invalid_argument&) {return false;}
+    catch (const std::overflow_error&) {return false;}
+}
+
 // A tensor that is, or is a per-channel pointwise of, a tensor kept in conv
 // rows (stage 4): the rows kernels read it there.  seg (null: the rows
 // themselves) carries the pointwise; keep holds both alive.
+struct CompletedCompositeRoot final : deferred_jobs::DeviceValue {
+  flat_composite::Layout layout;
+  std::vector<std::shared_ptr<XdnaConvRows>> pieces;
+  allocation_version::Stamp stamp;
+  CompletedCompositeRoot(flat_composite::Layout description,std::vector<std::shared_ptr<XdnaConvRows>> rows,
+                         allocation_version::Stamp version)
+      :layout(std::move(description)),pieces(std::move(rows)),stamp(std::move(version)) {
+    TORCH_CHECK(pieces.size()==layout.shapes.size(),"completed composite pieces differ from their root");
+    for(const auto& piece:pieces)TORCH_CHECK(piece && piece->npu && piece->buffer,"composite publication needs real completed rows");
+  }
+  bool retain_after_host_read() const noexcept override{return true;}
+};
+std::shared_ptr<const CompletedCompositeRoot> completed_composite_root(const at::Tensor& tensor) {
+  if(!tensor.defined() || tensor.scalar_type()!=at::kBFloat16 || tensor.is_neg() || tensor.is_conj())return {};
+  auto* allocation=xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
+  if(!allocation)return {};
+  std::shared_ptr<DeferredHostJob> reader;
+  {std::lock_guard<std::mutex> lock(allocation->pending_mutex);reader=allocation->pending_host_write;}
+  if(!reader)return {};
+  std::lock_guard<std::mutex> lock(reader->m);
+  auto value=std::dynamic_pointer_cast<const CompletedCompositeRoot>(reader->value);
+  return value && !reader->err && allocation_matches(value->stamp,*allocation) &&
+      (reader->state==DeferredHostJob::State::Pending || reader->state==DeferredHostJob::State::Done)?value:nullptr;
+}
+std::vector<int64_t> ready_row_root_shape(const c10::StorageImpl* storage) {
+  auto* allocation=xdna_allocation_of(storage);
+  if(!allocation || allocation->pending_value.load(std::memory_order_acquire))return {};
+  std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+  const auto& value=allocation->virtual_value;
+  if(!value || !value->rows || !value->rows->npu || value->rows->strips!=1 || value->sizes.size()!=4 ||
+      value->storage_offset!=0 || !value->dtype.Match<c10::BFloat16>())return {};
+  step_graph::Tensor root;root.sizes=value->sizes;root.strides=value->strides;
+  if(!step_graph::contiguous(root))return {};
+  return value->sizes;
+}
+
+// A bare ReLU preserves exactly the predicate `!(x <= 0)`, including
+// NaNs. Its untransformed rows may supply a threshold mask, but not the
+// logical ReLU value (in particular, never mark it as an ordinary row root).
+at::Tensor threshold_relu_mask_source(const c10::StorageImpl* storage, c10::IntArrayRef sizes,
+                                      c10::IntArrayRef strides, int64_t offset) {
+  auto* allocation=xdna_allocation_of(storage);
+  if (!allocation || offset!=0 || sizes.size()!=4 || allocation->pending_value.load(std::memory_order_acquire)) return {};
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    if (allocation->pending_host_write) return {};
+  }
+  std::shared_ptr<XdnaVirtualValue> value;
+  {
+    std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+    value=allocation->virtual_value;
+  }
+  if (!value || value->rows || !value->operands.empty() || value->composite!=XdnaVirtualValue::Composite::None ||
+      !value->dtype.Match<c10::BFloat16>() || value->storage_offset!=0 || sizes!=c10::IntArrayRef(value->sizes) ||
+      !output_storage::same_element_offsets(sizes,strides,value->strides)) return {};
+  const auto* seg=single_segment(value.get());
+  if (!seg || seg->act!=XdnaAct::Relu || seg->affine || seg->dy || seg->dx) return {};
+  const auto& source=seg->source;
+  if (!source.defined() || !is_xdna(source) || source.is_neg() || source.is_conj() ||
+      source.scalar_type()!=at::kBFloat16 || source.storage_offset()!=0 || source.sizes()!=sizes || !source.is_contiguous()) return {};
+  auto* root=source.storage().unsafeGetStorageImpl();
+  if (root==storage || ready_row_root_shape(root)!=value->sizes || write_epoch_of(source)!=seg->source_epoch) return {};
+  return source;
+}
+
+struct StateRowsOperand {
+  std::shared_ptr<const adam_engine::StateFieldValue> field;
+  c10::weak_intrusive_ptr<c10::StorageImpl> source;
+  std::optional<XdnaLazySegment> transform;
+  std::shared_ptr<XdnaVirtualValue> expression;
+  std::optional<state_field_view::View> view;
+};
+
+std::optional<StateRowsOperand> state_rows_field_operand(const at::Tensor& tensor) {
+  if (!tensor.defined() || tensor.scalar_type() != at::kBFloat16 ||
+      tensor.is_neg() || tensor.is_conj()) return std::nullopt;
+  if (auto field=adam_engine::state_field_owner(tensor)) {
+    std::optional<state_field_view::View> view;
+    if (!adam_engine::state_field_whole_view(tensor,*field)) {
+      try {
+        view.emplace(field->values,tensor.storage_offset(),tensor.sizes().vec(),tensor.strides().vec());
+      } catch (const std::invalid_argument&) {return std::nullopt;}
+        catch (const std::overflow_error&) {return std::nullopt;}
+    }
+    return StateRowsOperand{std::move(field),tensor.storage().getWeakStorageImpl(),{}, {},std::move(view)};
+  }
+  return std::nullopt;
+}
+std::optional<StateRowsOperand> state_rows_operand(const at::Tensor& tensor) {
+  if (auto field=state_rows_field_operand(tensor)) return field;
+  if (!tensor.defined() || tensor.scalar_type()!=at::kBFloat16 || tensor.dim()!=4 || tensor.is_neg() || tensor.is_conj()) return std::nullopt;
+  if (!tensor.is_contiguous() || tensor.storage_offset()!=0) return std::nullopt;
+  auto* allocation = xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
+  if (!allocation || allocation->pending_value.load()) return std::nullopt;
+  std::shared_ptr<XdnaVirtualValue> value;
+  {
+    std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+    value = allocation->virtual_value;
+  }
+  if (!value || value->rows || !value->operands.empty() || value->segments.size() != 1 ||
+      value->composite != XdnaVirtualValue::Composite::None ||
+      tensor.sizes() != c10::IntArrayRef(value->sizes) || tensor.strides() != c10::IntArrayRef(value->strides) ||
+      tensor.storage_offset() != value->storage_offset || tensor.dtype() != value->dtype) return std::nullopt;
+  const auto& segment = value->segments.front();
+  if (!segment.source.defined() || segment.up != 1 || segment.dy || segment.dx ||
+      (segment.act == XdnaAct::Leaky && segment.slope > 1.f) ||
+      !segment.source.sizes().equals(tensor.sizes())) return std::nullopt;
+  auto field=state_rows_field_operand(segment.source);
+  if (!field || field->field->stamp.epoch!=segment.source_epoch) return std::nullopt;
+  field->transform=segment;
+  field->expression=std::move(value);
+  return field;
+}
+
+bool state_rows_operand_current(const StateRowsOperand& operand) {
+  const auto storage = operand.source.lock();
+  auto* allocation = storage ? xdna_allocation_of(storage.get()) : nullptr;
+  if (!allocation) return false;
+  std::shared_ptr<DeferredHostJob> reader;
+  {
+    std::lock_guard<std::mutex> guard(allocation->pending_mutex);
+    reader = allocation->pending_host_write;
+  }
+  if (!reader) return false;
+  std::lock_guard<std::mutex> guard(reader->m);
+  return !reader->err && reader->value == operand.field &&
+      (reader->state == DeferredHostJob::State::Pending || reader->state == DeferredHostJob::State::Done) &&
+      allocation_matches(operand.field->stamp,*allocation);
+}
+
 struct RowsOperand {
   std::shared_ptr<XdnaConvRows> rows;
   const XdnaLazySegment* seg = nullptr;
@@ -4812,10 +8138,18 @@ std::optional<RowsOperand> rows_operand(const at::Tensor& t, bool allow_slice = 
   }
   if (!t.is_contiguous()) return std::nullopt;
   auto value = consumable_value_of(t);
-  if (!value) return std::nullopt;
+  if (!value) {
+    // A whole row value may be viewed with different singleton-axis strides.
+    // Keep this relaxation local to row reads; all other view checks stay exact.
+    value = virtual_value_of(t);
+    if (!value || t.sizes() != c10::IntArrayRef(value->sizes) || t.dtype() != value->dtype ||
+        t.storage_offset() != value->storage_offset ||
+        !output_storage::same_element_offsets(t.sizes(), t.strides(), value->strides)) return std::nullopt;
+    sync_value_sources(*value);
+  }
   if (value->rows) return RowsOperand{value->rows, nullptr, value};
   const auto* seg = single_segment(value.get());
-  if (!seg || seg->source.sizes() != t.sizes()) return std::nullopt;
+  if (!seg || !seg->source.is_contiguous() || seg->source.sizes() != t.sizes()) return std::nullopt;
   auto rows = rows_of(seg->source);
   if (!rows) return std::nullopt;
   return RowsOperand{std::move(rows), seg, value};
@@ -4895,13 +8229,17 @@ std::shared_ptr<XdnaConvRows> host_rows(const at::Tensor& t, int64_t wp, int64_t
     std::memset(buf->ptr, 0, buf->bytes);
     buf->shape = tag;
   }
-  // A segment source is never lazy and is contiguous NCHW: only read it.
+  // Contiguous sources keep the existing read-only path. Only a strided host
+  // fallback normalizes its source, without changing the logical value.
   // (ensure_host_current, also inside cpu_alias, would first compute every
   // lazy value reading this storage on the host, lab04's act(BN(x0)) of this
   // very cat: 15 ms.)
-  sync_host(allocation_from_tensor(t));
-  const auto src = cpu_alias_unchecked(t);
-  TORCH_CHECK(src.is_contiguous(), "XDNA conv3x3w: a segment source must be contiguous");
+  at::Tensor src;
+  if (!t.is_contiguous()) src=contiguous_segment_source(t);
+  else {
+    sync_host(allocation_from_tensor(t));
+    src=cpu_alias_unchecked(t);
+  }
   const auto* sp = static_cast<const uint16_t*>(src.const_data_ptr());
   auto* d = static_cast<uint16_t*>(buf->ptr);
   TORCH_CHECK(wp == W + 2, "XDNA conv3x3w: host rows need an untiled grid");
@@ -4926,18 +8264,40 @@ std::shared_ptr<XdnaConvRows> host_rows(const at::Tensor& t, int64_t wp, int64_t
 // core reads (conv3x3w_host.prologue_object is the spec): bf16 scale and fp32
 // shift per 8-channel block, each block's 8 values repeated for 8 rows (one
 // 64-lane vector; the core has no scalar float unit), then int32 {wp,
-// (H+2)*wp, m_total, slope as bf16 bits << 16, 1, row0}.  Channels past
+// (H+2)*wp, m_total, BF16 slope/flags, 1, row0, pad/eq, FP32 slope}.
+// Word 7 is used only when word 3 bit 2 is set. Channels past
 // `channels` get 0, 0 and stay 0.
+// The prologue object's header (byte 3072): geometry and the activation, no
+// affine values (a bn_epilogue destination's header before any fold).
+std::array<uint8_t, 32> prologue_header(XdnaAct act, float leaky_slope, int64_t wp, int64_t h, int64_t m_total,
+                                        int64_t row0) {
+  const float slope = act == XdnaAct::Leaky ? leaky_slope : act == XdnaAct::Relu ? 0.f : 1.f;
+  uint32_t slope_bits;
+  std::memcpy(&slope_bits, &slope, sizeof slope_bits);
+  // Preserve the legacy word (including ReLU/divide flags). Non-BF16-exact
+  // finite slopes use bit 2 and the otherwise unused final header word.
+  const bool exact = (slope_bits & 0x7fffffffu) < 0x7f800000u && (slope_bits & 0xffffu);
+  const int32_t hdr[8] = {int32_t(wp), int32_t((h + 2) * wp), int32_t(m_total),
+                          // Bit 0: ReLU, whose backward mask differs from a zero slope
+                          // for NaN and infinite values (conv3x3w_kernel.cc epilogue_half).
+                          int32_t(uint32_t(c10::BFloat16(slope).x) << 16 | uint32_t(act == XdnaAct::Relu) | (exact ? 4u : 0u)),
+                          1, int32_t(row0), 0, exact ? int32_t(slope_bits) : 0};
+  std::array<uint8_t, 32> bytes{};
+  std::memcpy(bytes.data(), hdr, sizeof hdr);
+  return bytes;
+}
+
 void write_prologue_object(uint8_t* o, const XdnaLazySegment* seg, int64_t c0, int64_t channels,
                            int64_t wp, int64_t h, int64_t m_total, int64_t row0) {
   auto* sc = reinterpret_cast<uint16_t*>(o);
   auto* sh = reinterpret_cast<float*>(o + 1024);
+  const auto [scale, shift] = seg ? affine_data(*seg) : std::pair<const float*, const float*>{};
   for (int j = 0; j < 64; ++j) {
     const int64_t c = c0 + j;
     float a = 0.f, b = 0.f;
     if (c < channels) {
-      a = seg && !seg->scale.empty() ? seg->scale[c] : 1.f;
-      b = seg && !seg->shift.empty() ? seg->shift[c] : 0.f;
+      a = scale ? scale[c] : 1.f;
+      b = shift ? shift[c] : 0.f;
     }
     const uint16_t abits = c10::BFloat16(a).x;
     for (int r = 0; r < 8; ++r) {
@@ -4945,14 +8305,8 @@ void write_prologue_object(uint8_t* o, const XdnaLazySegment* seg, int64_t c0, i
       sh[(j / 8) * 64 + r * 8 + j % 8] = b;
     }
   }
-  const XdnaAct act = seg ? seg->act : XdnaAct::None;
-  const float slope = act == XdnaAct::Leaky ? seg->slope : act == XdnaAct::Relu ? 0.f : 1.f;
-  const int32_t hdr[8] = {int32_t(wp), int32_t((h + 2) * wp), int32_t(m_total),
-                          // Bit 0: ReLU, whose backward mask differs from a zero slope
-                          // for NaN and infinite values (conv3x3w_kernel.cc epilogue_half).
-                          int32_t(uint32_t(c10::BFloat16(slope).x) << 16 | uint32_t(act == XdnaAct::Relu)),
-                          1, int32_t(row0), 0, 0};
-  std::memcpy(o + 3072, hdr, sizeof hdr);
+  const auto hdr = prologue_header(seg ? seg->act : XdnaAct::None, seg ? seg->slope : 0.f, wp, h, m_total, row0);
+  std::memcpy(o + 3072, hdr.data(), hdr.size());
 }
 
 // Rows of one grid differ only in their strides, which the rows kernels take
@@ -5103,8 +8457,7 @@ std::vector<XdnaEwLeaf> ew_piece_leaves(const EwPlan& plan, size_t p, std::vecto
       L.So = int(r.strip_out);
       L.wp = int(r.wp);
       if (op->seg) {
-        L.scale = opt_data(op->seg->scale);
-        L.shift = opt_data(op->seg->shift);
+        std::tie(L.scale, L.shift) = affine_data(*op->seg);
         L.act = int(op->seg->act);
         L.slope = op->seg->slope;
       }
@@ -5203,6 +8556,14 @@ void write_composite_into(const XdnaVirtualValue& value, const at::Tensor& out) 
     std::fill_n(dst, out.numel(), c10::BFloat16(value.ew_alpha).x);
     return;
   }
+  if (value.composite == Composite::ScalarBroadcast) {
+    const auto& scalar = value.operands.at(0).source;
+    // A dependent holds its value mutex here. Do not re-enter the pending
+    // graph via cpu_readonly/ensure_host_current while materializing it.
+    make_source_readable(scalar);
+    std::fill_n(dst, out.numel(), cpu_alias_unchecked(scalar).const_data_ptr<c10::BFloat16>()->x);
+    return;
+  }
   // FlatCat: each piece into its slice, a lazy piece straight from its
   // sources.  The slice must start, and the row span, whole H x W planes of
   // the piece (the planes write_virtual_into writes).
@@ -5229,7 +8590,28 @@ void set_lazy_out(at::Tensor& out, std::shared_ptr<XdnaVirtualValue> value) {
   auto* allocation = allocation_from_tensor(out);
   materialize_dependents(allocation);
   ++allocation->write_epoch;
+  retire_observed_device_value(allocation);
   set_virtual_value(out, std::move(value));
+}
+
+at::Tensor broadcast_flat_scalar_meta(const at::Tensor&, const at::Tensor& out) { return out; }
+
+// This write records the scalar as its value. A flush publishes it without
+// reading the scalar or filling the flat buffer. A real reader that needs
+// canonical host bytes materializes the unchanged BF16 bits on demand.
+at::Tensor broadcast_flat_scalar_xdna(const at::Tensor& scalar, const at::Tensor& target) {
+  TORCH_CHECK(is_xdna(scalar) && is_xdna(target) && scalar.dim() == 0 && target.dim() == 2 &&
+              scalar.scalar_type() == at::kBFloat16 && target.scalar_type() == at::kBFloat16 &&
+              !scalar.is_neg() && !scalar.is_conj() && !target.is_neg() && !target.is_conj() &&
+              target.storage_offset() == 0 && target.is_contiguous() &&
+              target.storage().nbytes() == size_t(target.numel()) * target.element_size() &&
+              !scalar.is_alias_of(target), "flat scalar broadcast requires a scalar and a whole BF16 destination");
+  auto value = std::make_shared<XdnaVirtualValue>();
+  value->composite = Composite::ScalarBroadcast;
+  value->operands.push_back(operand_of(scalar));
+  auto out = target;
+  set_lazy_out(out, std::move(value));
+  return out;
 }
 
 // out = self / other as a Fill value when self is one element expanded (every
@@ -5397,7 +8779,7 @@ at::Tensor rows_act_backward(const at::Tensor& grad, const at::Tensor& self, int
   const auto geom = rows_geom(self, *x->rows);
   const auto rg = rows_ref(*g->rows), rx = rows_ref(*x->rows), ro = rows_ref(*rows_of(out));
   xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
-  if (x->seg && !x->seg->scale.empty()) {
+  if (x->seg && x->seg->affine) {
     // The activation of a BatchNorm output: its backward comes next and reads
     // this gradient and the same rows; sum both here, in the same pass.
     auto stats = std::make_shared<XdnaChannelStats>();
@@ -5405,13 +8787,13 @@ at::Tensor rows_act_backward(const at::Tensor& grad, const at::Tensor& self, int
     stats->grad_dot.assign(size_t(self.size(1)), 0.0);
     stats->grad_source = x->rows->base;
     stats->count = double(self.size(0)) * double(self.size(2)) * double(self.size(3));
-    xdna_rows_act_backward_stats_bf16(&geom, &rg, &rx, &ro, opt_data(x->seg->scale), opt_data(x->seg->shift),
+    const auto [scale, shift] = affine_data(*x->seg);
+    xdna_rows_act_backward_stats_bf16(&geom, &rg, &rx, &ro, scale, shift,
                                       mode, slope, stats->grad_sum.data(), stats->grad_dot.data());
     attach_channel_stats(out, std::move(stats));
   } else {
-    xdna_rows_act_backward_bf16(&geom, &rg, &rx, &ro,
-                                x->seg ? opt_data(x->seg->scale) : nullptr,
-                                x->seg ? opt_data(x->seg->shift) : nullptr, mode, slope);
+    const auto [scale, shift] = x->seg ? affine_data(*x->seg) : std::pair<const float*, const float*>{};
+    xdna_rows_act_backward_bf16(&geom, &rg, &rx, &ro, scale, shift, mode, slope);
   }
   g_lazy_consumed.fetch_add(2, std::memory_order_relaxed);
   return out;
@@ -5467,9 +8849,8 @@ at::Tensor rows_add(const at::Tensor& self, const at::Tensor& other, const at::S
   auto out = new_rows_tensor(self.sizes(), *a->rows, &out_base);
   const auto geom = rows_geom(self, *a->rows);
   auto pw = [](const RowsOperand& o) {
-    return std::make_tuple(o.seg ? opt_data(o.seg->scale) : nullptr,
-                           o.seg ? opt_data(o.seg->shift) : nullptr,
-                           o.seg ? int(o.seg->act) : 0, o.seg ? o.seg->slope : 0.f);
+    const auto [scale, shift] = o.seg ? affine_data(*o.seg) : std::pair<const float*, const float*>{};
+    return std::make_tuple(scale, shift, o.seg ? int(o.seg->act) : 0, o.seg ? o.seg->slope : 0.f);
   };
   const auto [as, ash, aact, aslope] = pw(*a);
   const auto [bs, bsh, bact, bslope] = pw(*b);
@@ -5497,7 +8878,7 @@ std::optional<std::vector<XdnaLazySegment>> with_activation(
 // The next conv3x3w applies it while packing its input.  On a lazy input
 // without an activation (a BatchNorm output) the two compose into one value.
 at::Tensor lazy_activation(const at::Tensor& self, XdnaAct act, float slope) {
-  if (!lazy_pointwise_enabled() || !lazy_layout_ok(self)) return {};
+  if (!lazy_pointwise_enabled() || !lazy_source_layout_ok(self)) return {};
   std::vector<XdnaLazySegment> segments;
   if (virtual_value_of(self)) {
     auto base = consumable_value_of(self);
@@ -5523,35 +8904,44 @@ at::Tensor relu_xdna(const at::Tensor& self) {
   return at::native::call_fallback_fn<&xdna_cpu_fallback, at::_ops::relu>::call(self);
 }
 
-// In place on a lazy affine value (torchvision's BatchNorm -> ReLU(inplace=True)):
-// the activation joins the record, so the tensor stays lazy.
-at::Tensor& relu__xdna(at::Tensor& self) {
+// In-place activation shares the same saved-row ownership and epoch rules
+// for ReLU and leaky ReLU. False means the caller must use ordinary fallback.
+bool lazy_activation_inplace(at::Tensor& self, XdnaAct act, float slope) {
+  if (act == XdnaAct::Leaky) {
+    uint32_t bits;
+    std::memcpy(&bits, &slope, sizeof bits);
+    const uint32_t magnitude=bits&0x7fffffffu;
+    // Match the admitted prologue domain before touching self. The legacy
+    // max(y,s*y) implementation requires slope<=1; FP32 multiplication also
+    // excludes newly admitted non-BF16-exact subnormal slopes.
+    if (slope>1.f || magnitude>=0x7f800000u ||
+        ((bits&0xffffu)!=0 && magnitude<0x00800000u)) return false;
+  }
   if (lazy_pointwise_enabled()) {
     auto value = consumable_value_of(self);
     if (value && value->rows && value->composite == XdnaVirtualValue::Composite::None && lazy_layout_ok(self)) {
       // A conv / add output kept in rows: its record cannot read itself, so
-      // the rows move to a new tensor and self becomes ReLU of it (a
+      // the rows move to a new tensor and self becomes its activation (a
       // conv's prologue and the backward chain's mask then read the rows).
-      auto src = xdna_empty_like_layout(self);
-      if (src.is_contiguous() && src.sizes().equals(self.sizes())) {
-        auto rows_value = std::make_shared<XdnaVirtualValue>();
-        rows_value->rows = value->rows;
-        set_virtual_value(src, std::move(rows_value));
+      auto src = snapshot_ready_rows(self, value->rows);
+      if (src.defined()) {
         auto next = std::make_shared<XdnaVirtualValue>(*value);
         next->rows = nullptr;
         next->segments = {plain_segment(src)};
-        next->segments[0].act = XdnaAct::Relu;
+        next->segments[0].act = act;
+        next->segments[0].slope = slope;
         auto* allocation = allocation_from_tensor(self);
         {
           std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
           allocation->virtual_value = std::move(next);
         }
         ++allocation->write_epoch;
-        return self;
+        retire_observed_device_value(allocation);
+        return true;
       }
     }
     auto composed = value && !value->rows
-        ? with_activation(value->segments, XdnaAct::Relu, 0.f) : std::nullopt;
+        ? with_activation(value->segments, act, slope) : std::nullopt;
     if (composed) {
       auto next = std::make_shared<XdnaVirtualValue>(*value);
       next->segments = std::move(*composed);
@@ -5561,10 +8951,20 @@ at::Tensor& relu__xdna(at::Tensor& self) {
         allocation->virtual_value = std::move(next);
       }
       ++allocation->write_epoch;
-      return self;
+      retire_observed_device_value(allocation);
+      return true;
     }
   }
+  return false;
+}
+
+at::Tensor& relu__xdna(at::Tensor& self) {
+  if (lazy_activation_inplace(self, XdnaAct::Relu, 0.f)) return self;
   return at::native::call_fallback_fn<&xdna_cpu_fallback, at::_ops::relu_>::call(self);
+}
+at::Tensor& leaky_relu__xdna(at::Tensor& self, const at::Scalar& negative_slope) {
+  if (lazy_activation_inplace(self, XdnaAct::Leaky, negative_slope.to<float>())) return self;
+  return at::native::call_fallback_fn<&xdna_cpu_fallback, at::_ops::leaky_relu_>::call(self, negative_slope);
 }
 
 // relu's backward reads its result.  When that is a lazy ReLU value, the mask
@@ -5588,16 +8988,14 @@ at::Tensor threshold_backward_xdna(
       ensure_host_current(grad_output);
       auto out = xdna_empty_like_layout(self);
       TORCH_CHECK(out.is_contiguous(), "lazy threshold_backward expects a contiguous result");
-      const auto& x = seg->source;
-      make_source_readable(x);
+      const auto x=contiguous_segment_source(seg->source);
       xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
       xdna_relu_backward_pw_bf16(
           static_cast<const uint16_t*>(grad_output.const_data_ptr()),
           static_cast<const uint16_t*>(x.const_data_ptr()),
           static_cast<uint16_t*>(out.mutable_data_ptr()),
           int(x.size(0)), int(x.size(1)), long(x.size(2) * x.size(3)),
-          seg->scale.empty() ? nullptr : seg->scale.data(),
-          seg->shift.empty() ? nullptr : seg->shift.data());
+          affine_data(*seg).first, affine_data(*seg).second);
       g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
       mark_host_dirty(out);
       return out;
@@ -5617,8 +9015,78 @@ at::Tensor clone_xdna(const at::Tensor& self, std::optional<at::MemoryFormat> me
       auto out = xdna_empty_like_layout(self);
       if (out.is_contiguous()) {
         set_virtual_value(out, std::make_shared<XdnaVirtualValue>(*value));
+        copy_route("attached","clone shares immutable virtual owner");
         return out;
       }
+    }
+    // Clones of dense views (including rank-one fields and retain_grad's
+    // flatten views) preserve the original image recipe. Host cloning would
+    // unpack and discard its rows. Only whole contiguous reshapes qualify;
+    // the original image must still pass the exact consumable-view checks.
+    if (self.dim() != 4 && self.dim() >= 1 && self.scalar_type() == at::kBFloat16 &&
+        !self.is_neg() && !self.is_conj() && self.storage_offset() == 0 &&
+        size_t(self.numel()) * self.element_size() == self.storage().nbytes()) {
+      auto value = virtual_value_of(self);
+      if (value && value->rows && value->rows->npu && value->sizes.size() == 4 &&
+          value->storage_offset == 0 && value->dtype == self.dtype() &&
+          value->sizes[0] * value->sizes[1] * value->sizes[2] * value->sizes[3] == self.numel()) {
+        auto image = self.view(value->sizes);
+        if (auto source = consumable_value_of(image)) {
+          auto out = xdna_empty_like_layout(image);
+          set_virtual_value(out, std::make_shared<XdnaVirtualValue>(*source));
+          copy_route("attached","clone shares immutable image owner through whole reshape");
+          return out.view(self.sizes());
+        }
+      }
+    }
+    // Fields and registered raw dW live in stamped pending readers, not
+    // virtual_value. Record an identity read for the original write barrier
+    // to preserve through its declared private rows; cloning neither submits
+    // device work nor runs a CPU callback (including the raw computation).
+    const auto registered_raw = [&]() {
+      auto* allocation = xdna_allocation_of(self.storage().unsafeGetStorageImpl());
+      if (!allocation) return false;
+      std::shared_ptr<DeferredHostJob> reader;
+      {
+        std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+        reader = allocation->pending_host_write;
+      }
+      if (!reader) return false;
+      std::shared_ptr<const RawDwDeviceValue> raw;
+      {
+        std::lock_guard<std::mutex> lock(reader->m);
+        raw = std::dynamic_pointer_cast<const RawDwDeviceValue>(reader->value);
+      }
+      if (!raw || raw->gradient.values() != self.numel()) return false;
+      std::optional<uint64_t> producer;
+      {
+        std::lock_guard<std::mutex> lock(raw->computation->m);
+        const auto* known = std::get_if<deferred_jobs::Known>(&raw->computation->inputs);
+        if (!known || known->jobs.size() != 1) return false;
+        producer = known->jobs[0].producer;
+      }
+      return producer && adam_engine::bind_raw_dw_read(self, raw->gradient, *producer).has_value();
+    };
+    if (self.dim() >= 1 && self.numel() > 0 && self.scalar_type() == at::kBFloat16 &&
+        !self.is_neg() && !self.is_conj() && self.storage_offset() == 0 &&
+        size_t(self.numel()) == self.storage().nbytes() / self.element_size() &&
+        self.storage().nbytes() % self.element_size() == 0 &&
+        (adam_engine::whole_state_field_input(self) || registered_raw())) {
+      auto image = self;
+      if (self.dim() != 4) {
+        int64_t channels = self.size(self.dim() - 1);
+        if (self.dim() == 1) {
+          channels = std::min<int64_t>(channels, 128);
+          while (self.numel() % channels) --channels;
+        }
+        image = self.view({self.numel() / channels, channels, 1, 1});
+      }
+      auto out = xdna_empty_like_layout(image);
+      auto value = std::make_shared<XdnaVirtualValue>();
+      value->segments = {plain_segment(image)};
+      set_virtual_value(out, std::move(value));
+      copy_route("attached","clone registers state/raw dW identity reader");
+      return out.view(self.sizes());
     }
   }
   if (lazy_debug() && is_xdna(self)) {  // step 7 census: a clone through the host
@@ -5626,6 +9094,8 @@ at::Tensor clone_xdna(const at::Tensor& self, std::optional<at::MemoryFormat> me
     std::fprintf(stderr, "lazy clone %s on the host: %s\n", c10::str(self.sizes()).c_str(),
                  !self.is_contiguous() ? "not contiguous" : !v ? "no lazy value" : "not the value's view");
   }
+  copy_route("decline",!self.is_contiguous() ? "clone source is noncontiguous" :
+      !virtual_value_peek(self) ? "no compatible virtual clone owner" : "clone is not the exact virtual owner view");
   return at::native::clone(self, memory_format);
 }
 
@@ -5664,20 +9134,19 @@ at::Tensor leaky_relu_backward_xdna(
     // source, so it is never written.
     auto value = consumable_value_of(self);
     const auto* seg = single_segment(value.get());
-    if (seg && seg->act == XdnaAct::None && !seg->scale.empty() && self.is_contiguous()) {
+    if (seg && seg->act == XdnaAct::None && seg->affine && self.is_contiguous()) {
       ScopedMappedCpu mapped_phase("aten::leaky_relu_backward.lazy");
       ensure_host_current(grad_output);
       auto out = xdna_empty_like_layout(self);
       TORCH_CHECK(out.is_contiguous(), "lazy leaky_relu_backward expects a contiguous result");
-      const auto& x = seg->source;
-      make_source_readable(x);
+      const auto x=contiguous_segment_source(seg->source);
       xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
       xdna_leaky_backward_pw_bf16(
           static_cast<const uint16_t*>(grad_output.const_data_ptr()),
           static_cast<const uint16_t*>(x.const_data_ptr()),
           static_cast<uint16_t*>(out.mutable_data_ptr()),
           int(x.size(0)), int(x.size(1)), long(x.size(2) * x.size(3)),
-          seg->scale.data(), seg->shift.data(), negative_slope.to<float>());
+          affine_data(*seg).first, affine_data(*seg).second, negative_slope.to<float>());
       g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
       mark_host_dirty(out);
       return out;
@@ -5801,28 +9270,27 @@ void add_lazy_into(
   // its own dependents may stay lazy.
   const auto* sa = single_segment(v.self.get());
   const auto* sb = single_segment(v.other.get());
-  auto bytes = [](const at::Tensor& t, const XdnaLazySegment* seg) {
-    if (seg) make_source_readable(seg->source);
-    else sync_host(allocation_from_tensor(t));
-    return static_cast<const uint16_t*>((seg ? seg->source : t).const_data_ptr());
+  auto bytes = [](const at::Tensor& t, const XdnaLazySegment* seg) -> at::Tensor {
+    if (seg) return contiguous_segment_source(seg->source);
+    sync_host(allocation_from_tensor(t));
+    return t;
   };
-  const uint16_t* a = bytes(self, sa);
-  const uint16_t* b = bytes(other, sb);
+  const auto a=bytes(self,sa), b=bytes(other,sb);
   // out is written: values that read it are written first (in-place add).
   auto* out_allocation = allocation_from_tensor(out);
   materialize_dependents(out_allocation);
   sync_host(out_allocation);
   auto params = [](const XdnaLazySegment* seg) {
-    const bool affine = seg && !seg->scale.empty();
-    return std::make_tuple(affine ? seg->scale.data() : nullptr,
-                           affine ? seg->shift.data() : nullptr,
+    const auto [scale, shift] = seg ? affine_data(*seg) : std::pair<const float*, const float*>{};
+    return std::make_tuple(scale, shift,
                            seg ? int(seg->act) : 0, seg ? seg->slope : 0.f);
   };
   const auto [as, ash, aact, aslope] = params(sa);
   const auto [bs, bsh, bact, bslope] = params(sb);
   xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
   xdna_add_pw_bf16(
-      a, as, ash, aact, aslope, b, bs, bsh, bact, bslope,
+      static_cast<const uint16_t*>(a.const_data_ptr()), as, ash, aact, aslope,
+      static_cast<const uint16_t*>(b.const_data_ptr()), bs, bsh, bact, bslope,
       static_cast<uint16_t*>(out.mutable_data_ptr()),
       int(self.size(0)), int(self.size(1)), long(self.size(2) * self.size(3)));
   g_lazy_consumed.fetch_add(int(bool(v.self)) + int(bool(v.other)), std::memory_order_relaxed);
@@ -5836,6 +9304,7 @@ at::Tensor& add__xdna(at::Tensor& self, const at::Tensor& other, const at::Scala
     auto* allocation = allocation_from_tensor(self);
     materialize_dependents(allocation);
     ++allocation->write_epoch;
+    retire_observed_device_value(allocation);
     set_virtual_value(self, std::make_shared<XdnaVirtualValue>(*virtual_value_of(sum)));
     return self;
   }
@@ -5863,10 +9332,8 @@ at::Tensor add_tensor_xdna(
     }
   }
   ScopedMappedCpu mapped_phase("aten::add.Tensor");
-  ensure_host_current(self);
-  ensure_host_current(other);
-  auto self_cpu = cpu_alias(self);
-  auto other_cpu = cpu_alias(other);
+  auto self_cpu = cpu_readonly(self);
+  auto other_cpu = cpu_readonly(other);
 
   if (self.scalar_type() != other.scalar_type()) {
     return xdna_from_cpu(at::add(self_cpu, other_cpu, alpha));
@@ -5936,10 +9403,8 @@ at::Tensor& add_out_xdna(
   if (alpha.equal(1) && lazy_elementwise(kEwAdd, 0.f, self, other, out)) return out;
   ScopedMappedCpu mapped_phase("aten::add.out");
   prepare_out_xdna(out, {&self, &other});
-  ensure_host_current(self);
-  ensure_host_current(other);
-  auto self_cpu = cpu_alias(self);
-  auto other_cpu = cpu_alias(other);
+  auto self_cpu = cpu_readonly(self);
+  auto other_cpu = cpu_readonly(other);
   auto out_cpu = cpu_alias(out);
   at::add_out(out_cpu, self_cpu, other_cpu, alpha);
   mark_host_dirty(out);
@@ -5961,10 +9426,8 @@ at::Tensor& mul_out_xdna(
   }
   ScopedMappedCpu mapped_phase("aten::mul.out");
   prepare_out_xdna(out, {&self, &other});
-  ensure_host_current(self);
-  ensure_host_current(other);
-  auto self_cpu = cpu_alias(self);
-  auto other_cpu = cpu_alias(other);
+  auto self_cpu = cpu_readonly(self);
+  auto other_cpu = cpu_readonly(other);
   auto out_cpu = cpu_alias(out);
   at::_ops::mul_out::call(self_cpu, other_cpu, out_cpu);
   mark_host_dirty(out);
@@ -5978,10 +9441,8 @@ at::Tensor& div_out_xdna(
   if (lazy_fill_div(self, other, out)) return out;
   ScopedMappedCpu mapped_phase("aten::div.out");
   prepare_out_xdna(out, {&self, &other});
-  ensure_host_current(self);
-  ensure_host_current(other);
-  auto self_cpu = cpu_alias(self);
-  auto other_cpu = cpu_alias(other);
+  auto self_cpu = cpu_readonly(self);
+  auto other_cpu = cpu_readonly(other);
   auto out_cpu = cpu_alias(out);
   at::_ops::div_out::call(self_cpu, other_cpu, out_cpu);
   mark_host_dirty(out);
@@ -5993,8 +9454,7 @@ at::Tensor& sqrt_out_xdna(
     at::Tensor& out) {
   ScopedMappedCpu mapped_phase("aten::sqrt.out");
   prepare_out_xdna(out, {&self});
-  ensure_host_current(self);
-  auto self_cpu = cpu_alias(self);
+  auto self_cpu = cpu_readonly(self);
   auto out_cpu = cpu_alias(out);
   at::_ops::sqrt_out::call(self_cpu, out_cpu);
   mark_host_dirty(out);
@@ -6009,12 +9469,9 @@ at::Tensor& addcmul_out_xdna(
     at::Tensor& out) {
   ScopedMappedCpu mapped_phase("aten::addcmul.out");
   prepare_out_xdna(out, {&self, &tensor1, &tensor2});
-  ensure_host_current(self);
-  ensure_host_current(tensor1);
-  ensure_host_current(tensor2);
-  auto self_cpu = cpu_alias(self);
-  auto tensor1_cpu = cpu_alias(tensor1);
-  auto tensor2_cpu = cpu_alias(tensor2);
+  auto self_cpu = cpu_readonly(self);
+  auto tensor1_cpu = cpu_readonly(tensor1);
+  auto tensor2_cpu = cpu_readonly(tensor2);
   auto out_cpu = cpu_alias(out);
   at::_ops::addcmul_out::call(
       self_cpu, tensor1_cpu, tensor2_cpu, value, out_cpu);
@@ -6030,12 +9487,9 @@ at::Tensor& addcdiv_out_xdna(
     at::Tensor& out) {
   ScopedMappedCpu mapped_phase("aten::addcdiv.out");
   prepare_out_xdna(out, {&self, &tensor1, &tensor2});
-  ensure_host_current(self);
-  ensure_host_current(tensor1);
-  ensure_host_current(tensor2);
-  auto self_cpu = cpu_alias(self);
-  auto tensor1_cpu = cpu_alias(tensor1);
-  auto tensor2_cpu = cpu_alias(tensor2);
+  auto self_cpu = cpu_readonly(self);
+  auto tensor1_cpu = cpu_readonly(tensor1);
+  auto tensor2_cpu = cpu_readonly(tensor2);
   auto out_cpu = cpu_alias(out);
   at::_ops::addcdiv_out::call(
       self_cpu, tensor1_cpu, tensor2_cpu, value, out_cpu);
@@ -6050,10 +9504,8 @@ at::Tensor& lerp_scalar_out_xdna(
     at::Tensor& out) {
   ScopedMappedCpu mapped_phase("aten::lerp.Scalar_out");
   prepare_out_xdna(out, {&self, &end});
-  ensure_host_current(self);
-  ensure_host_current(end);
-  auto self_cpu = cpu_alias(self);
-  auto end_cpu = cpu_alias(end);
+  auto self_cpu = cpu_readonly(self);
+  auto end_cpu = cpu_readonly(end);
   auto out_cpu = cpu_alias(out);
   at::_ops::lerp_Scalar_out::call(self_cpu, end_cpu, weight, out_cpu);
   mark_host_dirty(out);
@@ -6091,6 +9543,18 @@ std::tuple<at::Tensor, at::Tensor> native_dropout_xdna(const at::Tensor& input, 
   return {at::mul(input, scaled), mask.to(input.device())};
 }
 
+// Its backward as recorded products too: torch's CPU kernel computes
+// grad * mask * scale, and (grad * mask.to(dtype)) * scale gives the same
+// bits (an exact 0 / 1 product keeping signs, then one rounding of the scalar
+// product; checked on torch 2.14.1 for scales 2, 1/0.9, 1/0.3, 1/0.7). The
+// planner keeps a scalar product it cannot round like torch on the host.
+at::Tensor native_dropout_backward_xdna(const at::Tensor& grad, const at::Tensor& mask, double scale) {
+  if (grad.scalar_type() != at::kBFloat16 || mask.scalar_type() != at::kBool || grad.sizes() != mask.sizes()) {
+    return at::native_dropout_backward(grad.cpu(), mask.cpu(), scale).to(grad.device());
+  }
+  return at::mul(at::mul(grad, mask.to(grad.scalar_type())), scale);
+}
+
 at::Tensor& sigmoid_out_xdna(
     const at::Tensor& self,
     at::Tensor& out) {
@@ -6112,10 +9576,8 @@ at::Tensor& sub_out_xdna(
   if (alpha.equal(1) && lazy_elementwise(kEwSub, 0.f, self, other, out)) return out;
   ScopedMappedCpu mapped_phase("aten::sub.out");
   prepare_out_xdna(out, {&self, &other});
-  ensure_host_current(self);
-  ensure_host_current(other);
-  auto self_cpu = cpu_alias(self);
-  auto other_cpu = cpu_alias(other);
+  auto self_cpu = cpu_readonly(self);
+  auto other_cpu = cpu_readonly(other);
   auto out_cpu = cpu_alias(out);
   at::_ops::sub_out::call(self_cpu, other_cpu, alpha, out_cpu);
   mark_host_dirty(out);
@@ -6169,6 +9631,37 @@ at::Tensor mse_loss_xdna(
       [&](at::Tensor& out, const at::Tensor& a, const at::Tensor& b) {
         at::_ops::mse_loss_out::call(a, b, reduction, out);
       });
+}
+
+at::Tensor log_softmax_xdna(const at::Tensor& self,int64_t dim,bool half_to_float) {
+  return at::native::call_fallback_fn<&xdna_cpu_fallback,at::_ops::_log_softmax>::call(self,dim,half_to_float);
+}
+at::Tensor log_softmax_backward_xdna(const at::Tensor& grad,const at::Tensor& output,int64_t dim,at::ScalarType dtype) {
+  return at::native::call_fallback_fn<&xdna_cpu_fallback,at::_ops::_log_softmax_backward_data>::call(grad,output,dim,dtype);
+}
+std::tuple<at::Tensor,at::Tensor> nll_forward_xdna(const at::Tensor& self,const at::Tensor& target,
+    const std::optional<at::Tensor>& weight,int64_t reduction,c10::SymInt ignore) {
+  return at::native::call_fallback_fn_symint<&xdna_cpu_fallback,at::_ops::nll_loss_forward>::call(self,target,weight,reduction,ignore);
+}
+at::Tensor nll_backward_xdna(const at::Tensor& grad,const at::Tensor& self,const at::Tensor& target,
+    const std::optional<at::Tensor>& weight,int64_t reduction,c10::SymInt ignore,const at::Tensor& total_weight) {
+  return at::native::call_fallback_fn_symint<&xdna_cpu_fallback,at::_ops::nll_loss_backward>::call(
+      grad,self,target,weight,reduction,ignore,total_weight);
+}
+
+// Retain the framework composite conversion when a cast is not selected.
+at::Tensor to_copy_xdna(const at::Tensor& self, std::optional<at::ScalarType> dtype,
+    std::optional<at::Layout> layout, std::optional<at::Device> device,
+    std::optional<bool> pin_memory, bool non_blocking, std::optional<at::MemoryFormat> memory_format) {
+  return at::native::_to_copy(self,dtype,layout,device,pin_memory,non_blocking,memory_format);
+}
+
+// Keep the backward as its own original graph event; unselected work falls back.
+at::Tensor mse_loss_backward_xdna(
+    const at::Tensor& gradient, const at::Tensor& self,
+    const at::Tensor& target, int64_t reduction) {
+  return at::native::call_fallback_fn<&xdna_cpu_fallback,at::_ops::mse_loss_backward>::call(
+      gradient,self,target,reduction);
 }
 
 at::Tensor smooth_l1_loss_xdna(
@@ -6410,6 +9903,7 @@ at::Tensor lazy_cat(const at::ITensorListRef& tensors, int64_t dim) {
   auto value = std::make_shared<XdnaVirtualValue>();
   value->segments = std::move(segments);
   set_virtual_value(out, std::move(value));
+  copy_route("attached","lazy channel cat segments");
   return out;
 }
 
@@ -6429,16 +9923,265 @@ at::Tensor sum_xdna(const at::Tensor& self, std::optional<at::ScalarType> dtype)
   return at::native::call_fallback_fn<&xdna_cpu_fallback, at::_ops::sum>::call(self, dtype);
 }
 
+at::Tensor adaptive_average_xdna(const at::Tensor& self,c10::SymIntArrayRef output_size) {
+  return at::native::call_fallback_fn_symint<&xdna_cpu_fallback,at::_ops::_adaptive_avg_pool2d>::call(self,output_size);
+}
+at::Tensor adaptive_average_backward_xdna(const at::Tensor& gradient,const at::Tensor& self) {
+  return at::native::call_fallback_fn<&xdna_cpu_fallback,at::_ops::_adaptive_avg_pool2d_backward>::call(gradient,self);
+}
+
 at::Tensor mean_xdna(const at::Tensor& self, std::optional<at::ScalarType> dtype) {
   if (auto out = fused_full_reduction(self, dtype, true)) return *out;
   return at::native::call_fallback_fn<&xdna_cpu_fallback, at::_ops::mean>::call(self, dtype);
 }
 
+bool try_device_cat(const at::ITensorListRef& tensors,const at::Tensor& out,int64_t dim) {
+  const auto decline=[](const char* why){copy_route("decline",why);return false;};
+  if(out.scalar_type()!=at::kBFloat16 || !out.is_contiguous() || !out.numel())return decline("cat output is not nonempty contiguous BF16");
+  constexpr uint64_t region=uint64_t(1)<<28;
+  constexpr size_t sources_per_stream=8;
+  struct Source {
+    at::Tensor tensor;
+    XdnaAllocation* allocation;
+    allocation_version::Stamp stamp;
+    std::shared_ptr<XdnaVirtualValue> value, rows;
+    at::Tensor base;
+    allocation_version::Stamp base_stamp;
+    std::optional<uint32_t> slope;
+    ShimBo* bo;
+    uint64_t offset,width,stride,bytes;
+  };
+  std::vector<Source> sources;
+  int64_t rows=1,inner=1;
+  for(int64_t d=0;d<dim;++d) rows=adam_layout::layout_product(rows,out.size(d));
+  for(int64_t d=dim+1;d<out.dim();++d) inner=adam_layout::layout_product(inner,out.size(d));
+  const uint64_t pitch=uint64_t(adam_layout::layout_product(adam_layout::layout_product(out.size(dim),inner),2));
+  if(!rows || !pitch || pitch>region)return decline("cat row geometry exceeds 256 MiB relocation window or is empty");
+  const auto dst_bytes=(uint64_t(out.numel())+1)/2*4;
+  auto* destination=allocation_from_tensor(out);
+  if(!destination || !destination->bo || dst_bytes>destination->bytes)return false;
+  for(const auto& t:tensors) {
+    if(!t.numel())continue;
+    if(!is_xdna(t) || t.scalar_type()!=at::kBFloat16 || !t.is_contiguous() || t.is_neg() || t.is_conj() ||
+       t.storage_offset()<0)return false;
+    auto* a=allocation_from_tensor(t);
+    if(!a || !a->bo || a==destination || a->bo==destination->bo || a->pending_value.load(std::memory_order_acquire))
+      return decline("cat input has no independent ready BO");
+    { std::lock_guard<std::mutex> lock(a->pending_mutex); if(a->pending_host_write)return decline("cat input has pending host write"); }
+    const auto width=uint64_t(t.numel()/rows)*2;
+    auto offset=uint64_t(t.storage_offset())*2, stride=width, bytes=uint64_t(a->bytes);
+    auto* owner=a->bo;
+    const auto value=virtual_value_of(t);
+    auto v=value;
+    auto base_tensor=t;
+    auto* base_allocation=a;
+    std::optional<uint32_t> slope;
+    if(value && cat_gather::owner(*value)==cat_gather::Owner::PendingTransform) {
+      const auto* seg=single_segment(value.get());
+      if(value->composite!=XdnaVirtualValue::Composite::None || !seg || seg->affine || seg->dx || seg->dy ||
+          seg->act!=XdnaAct::Leaky || !std::isfinite(seg->slope) || value->storage_offset || t.storage_offset() ||
+          t.sizes().vec()!=value->sizes || t.strides().vec()!=value->strides || !is_xdna(seg->source) ||
+          !seg->source.sizes().equals(t.sizes()) || !seg->source.is_contiguous() || seg->source.storage_offset() ||
+          seg->source.scalar_type()!=at::kBFloat16 || seg->source.is_neg() || seg->source.is_conj()) {
+        copy_route("decline",value->composite!=XdnaVirtualValue::Composite::None ? "cat input has a pending composite" :
+                              seg && seg->affine ? "cat input has a pending affine/BN segment" :
+                              "cat input is not a single same-view finite-slope LeakyReLU segment");
+        if(lazy_debug())std::fprintf(stderr,"lazy cat: host fallback: pending value is not a single same-view finite-slope LeakyReLU\n");
+        return false;
+      }
+      base_tensor=seg->source;
+      base_allocation=allocation_from_tensor(base_tensor);
+      if(!base_allocation || !base_allocation->bo || base_allocation->pending_value.load(std::memory_order_acquire))return false;
+      {std::lock_guard<std::mutex> lock(base_allocation->pending_mutex); if(base_allocation->pending_host_write)return false;}
+      TORCH_CHECK(base_allocation->write_epoch.load()==seg->source_epoch,"pending LeakyReLU cat source is stale");
+      v=virtual_value_peek(base_tensor);
+      offset=0;bytes=base_allocation->bytes;owner=base_allocation->bo;
+      uint32_t bits;
+      std::memcpy(&bits,&seg->slope,sizeof(bits));
+      slope=bits;
+    }
+    if(v) {
+      if(cat_gather::owner(*v)!=cat_gather::Owner::FinishedRows)return decline("cat base is not finished device rows");
+      const auto& r=v->rows;
+      if(dim!=1 || !r->npu || !r->npu->bo || !r->buffer || !r->base || !r->npu->ptr ||
+         v->storage_offset || t.storage_offset() || v->sizes.size()!=4 ||
+         v->sizes[0]!=rows || !v->dtype.Match<c10::BFloat16>() ||
+         r->strips!=1 || (r->row_stride!=64 && r->row_stride!=128))return false;
+      const auto c=v->sizes[1],h=v->sizes[2],w=v->sizes[3];
+      if(c<=0 || h<=0 || w<=0 || (h*w>1 && w%2) || uint64_t(c*h*w)!=width/2 ||
+          v->strides!=std::vector<int64_t>{c*h*w,h*w,w,1} || r->wp!=w+2 ||
+          r->rows!=rows*(h+2)*(w+2) ||
+          (c>r->row_stride && (h*w==1 || r->row_stride!=128 || r->block_stride/128<r->rows)) ||
+          (t.dim()!=2 && t.sizes().vec()!=v->sizes))return decline("cat raster grid, channel planes or whole-view geometry does not match");
+      const auto base=reinterpret_cast<uintptr_t>(r->base), root=reinterpret_cast<uintptr_t>(r->npu->ptr);
+      if(base<root || (base-root)%4)return false;
+      offset=base-root;stride=uint64_t(r->row_stride)*uint64_t((h+2)*(w+2))*2;bytes=r->npu->bytes;owner=r->npu->bo;
+      if(owner==destination->bo)return false;
+    }
+    if(!width || offset>=bytes || owner==destination->bo)return false;
+    if(!v || (v->sizes[2]==1 && v->sizes[3]==1))
+      if(width>bytes-offset || uint64_t(rows-1)>(bytes-offset-width)/stride)return false;
+    sources.push_back({t,a,allocation_stamp(*a),value,v,base_tensor,allocation_stamp(*base_allocation),slope,
+                       owner,offset,width,stride,bytes});
+  }
+  if(sources.empty())return decline("cat has no nonempty sources");
+  const auto service=program_compiler_service();
+  if(!service)return decline("cat has no program compiler service");
+  const auto& catalogue=program_stream::catalogue();
+  chain_exec::StreamList streams;
+  std::vector<chain_exec::Targets> targets;
+  uint64_t start=0;
+  const bool spatial=std::any_of(sources.begin(),sources.end(),[](const Source& s) {
+    return s.slope || (s.rows && (s.rows->sizes[2]!=1 || s.rows->sizes[3]!=1));
+  });
+  const bool aligned=!((pitch)%4) && std::all_of(sources.begin(),sources.end(),[](const Source& s) {
+    return !s.rows && s.stride==s.width && !((s.offset|s.width)%4);
+  });
+  if(spatial) {
+    // A channel band whose spatial innermost dimension is even owns whole
+    // output words. The two halves address consecutive raster pixels, not
+    // neighbouring channels. Each block has its own checked BO window.
+    if(pitch%4 || dst_bytes>region)return false;
+    for(const auto& s:sources) {
+      if(s.width%4)return false;
+      const auto add=[&](uint64_t base,int64_t words,int64_t lane_step,int64_t at,
+                         const std::vector<std::array<int64_t,3>>& axes)->bool {
+        if(base%4 || base>=s.bytes)return false;
+        uint64_t end=uint64_t(lane_step)+uint64_t(words-1)*2*uint64_t(lane_step);
+        for(const auto& axis:axes)end+=uint64_t(axis[0]-1)*uint64_t(axis[1]);
+        const auto extent=(end/2+1)*4;
+        if(extent>region || extent>s.bytes-base)return false;
+        std::string geometry=s.slope?"l,"+std::to_string(*s.slope):"a";
+        for(const int64_t v:{int64_t(extent/4),int64_t(extent/4),int64_t(dst_bytes/4),int64_t(0),lane_step,at})
+          geometry+=","+std::to_string(v);
+        for(const auto& axis:axes)
+          for(const auto v:{axis[0],axis[1],axis[1],axis[2]})geometry+=","+std::to_string(v);
+        for(const auto v:{words,2*lane_step,2*lane_step,int64_t(1)})geometry+=","+std::to_string(v);
+        auto key=geometry;  // submission key omits the compiler prefix
+        std::replace(key.begin(),key.end(),',','_');
+        streams.push_back({"halfword_copy",catalogue.submission_key("halfword_copy",key),"--halfword-copy "+geometry,{}});
+        targets.push_back({{0,{{s.bo,base}}},{1,{{s.bo,base}}},{2,{{destination->bo,0}}}});
+        return true;
+      };
+      if(s.rows && (s.rows->sizes[2]!=1 || s.rows->sizes[3]!=1)) {
+        const auto& r=*s.rows->rows;
+        const auto c=s.rows->sizes[1],h=s.rows->sizes[2],w=s.rows->sizes[3];
+        for(int64_t plane=0;plane*r.row_stride<c;++plane) {
+          const auto channels=std::min(r.row_stride,c-plane*r.row_stride);
+          const auto dest=int64_t(start/4)+plane*r.row_stride*h*w/2;
+          if(!add(s.offset+uint64_t(plane)*uint64_t(r.block_stride)*2,w/2,r.row_stride,dest,
+                 {{rows,int64_t(s.stride/2),int64_t(pitch/4)}, {channels,1,h*w/2}, {h,r.wp*r.row_stride,w/2}}))return false;
+        }
+      } else if(s.rows || !add(s.offset,int64_t(s.width/4),1,int64_t(start/4),
+                               {{rows,int64_t(s.stride/2),int64_t(pitch/4)}}))return false;
+      start+=s.width;
+    }
+  } else if(!aligned) {
+    // Partition each output row into full words. A crossing word reads
+    // directly from the two source owners; it never merges through output.
+    if(dst_bytes>region)return false;
+    const auto bind_source=[](const Source& s)->chain_exec::Target {return {s.bo,s.offset&~uint64_t(3)};};
+    const auto length=[rows](const Source& s)->int64_t {
+      const auto n=uint64_t(rows-1)*s.stride+s.width+s.offset%4;
+      return int64_t((n+3)&~uint64_t(3));
+    };
+    for(const auto& s:sources)
+      if(uint64_t(length(s))>region || uint64_t(length(s))>s.bytes-bind_source(s).off)return false;
+    const auto append=[&](const Source& a,const Source* b,int64_t x,int64_t y,int64_t at,
+                          int64_t count,int64_t words,int64_t ar,int64_t br,int64_t dr) {
+      std::string geometry="a";
+      for(int64_t v:{length(a)/4,b?length(*b)/4:1,int64_t(dst_bytes/4),x,y,at,count,ar,br,dr,
+                     words,int64_t(2),b?int64_t(2):0,int64_t(1)})geometry+=","+std::to_string(v);
+      auto key=geometry;  // submission key omits the compiler prefix
+      std::replace(key.begin(),key.end(),',','_');
+      streams.push_back({"halfword_copy",catalogue.submission_key("halfword_copy",key),"--halfword-copy "+geometry,{}});
+      chain_exec::Targets bound{{0,{bind_source(a)}},{2,{{destination->bo,0}}}};
+      if(b)bound[1]={bind_source(*b)};
+      targets.push_back(std::move(bound));
+    };
+    const auto row_pitch=int64_t(pitch/2);
+    const int64_t parity=(row_pitch&1)?2:1;
+    for(size_t i=0;i<sources.size();++i) {
+      const auto& s=sources[i];
+      const auto w=int64_t(s.width/2), sa=int64_t(s.offset%4/2), ss=int64_t(s.stride/2);
+      for(int64_t phase=0;phase<std::min(rows,parity);++phase) {
+        const auto da=int64_t(start/2)+phase*row_pitch;
+        const auto lead=da%2, tail=(da+w)%2;
+        const auto count=(rows-phase+parity-1)/parity;
+        if(w>lead+tail) {
+          const auto x=sa+phase*ss+lead;
+          append(s,&s,x,x+1,(da+lead)/2,count,(w-lead-tail)/2,parity*ss,parity*ss,parity*row_pitch/2);
+        }
+        if(tail) {
+          const bool crosses_row=i+1==sources.size();
+          const auto& next=crosses_row?sources.front():sources[i+1];
+          const auto ns=int64_t(next.stride/2), next_row=phase+int64_t(crosses_row);
+          const auto last=phase+(count-1)*parity;
+          const bool spare=crosses_row && last==rows-1;
+          if(count>int64_t(spare))
+            append(s,&next,sa+phase*ss+w-1,int64_t(next.offset%4/2)+next_row*ns,(da+w-1)/2,
+                   count-int64_t(spare),1,parity*ss,parity*ns,parity*row_pitch/2);
+          if(spare) append(s,nullptr,sa+last*ss+w-1,-1,(int64_t(start/2)+last*row_pitch+w-1)/2,1,1,0,0,0);
+        }
+      }
+      start+=s.width;
+    }
+  } else for(size_t first=0;first<sources.size();first+=sources_per_stream) {
+    const auto end=std::min(sources.size(),first+sources_per_stream);
+    const auto cap=region/pitch;
+    for(uint64_t r=0;r<uint64_t(rows);r+=cap) {
+      const auto n=std::min(cap,uint64_t(rows)-r);
+      std::string geometry="cat,"+std::to_string(n)+","+std::to_string(pitch)+","+std::to_string(start);
+      chain_exec::Targets binding{{2,{{destination->bo,r*pitch}}}};
+      for(size_t i=first;i<end;++i) {
+        const auto& src=sources[i];
+        geometry+=","+std::to_string(src.width);
+        binding[0].push_back({src.allocation->bo,src.offset+r*src.width});
+      }
+      const auto key="rowcopy_"+parameter_matrix::compact_key(geometry);
+      streams.push_back({"copy",catalogue.submission_key("copy",key),"--row-copy "+geometry,{}});
+      targets.push_back(std::move(binding));
+    }
+    for(size_t i=first;i<end;++i) start+=sources[i].width;
+  }
+  TORCH_CHECK(start==pitch,"compact cat bands differ from the output pitch");
+  const auto plan=service->prepare_images({catalogue.select(streams.front()).needs},catalogue);
+  const auto* ready=std::get_if<program_partition::Ready>(&plan.choice.result);
+  if(!ready || ready->programs.size()!=1)return false;
+  const auto& canonical=plan.choice.candidates.at(ready->programs.front()).identity;
+  const auto& image=plan.cached.at(canonical);
+  const auto& built=std::get<program_outcome::Image>(image.outcome.result);
+  const program_selection::Program selected{canonical,image,
+      program_kernel::Identity::compiled((image.directory/"program.xclbin").string(),image.outcome.source_identity,
+                                         image.outcome.request_identity,built.static_identity)};
+  auto* program=selected_chain_program(selected,streams);
+  for(const auto& source:sources) {
+    if(source.rows)flush_for_npu_read(*source.rows->rows->npu,"cat raster source");
+    else ensure_device_current(source.base);
+    auto* base=allocation_from_tensor(source.base);
+    TORCH_CHECK(base && allocation_matches(source.base_stamp,*base) && virtual_value_peek(source.base)==source.rows &&
+                allocation_from_tensor(source.tensor)==source.allocation && virtual_value_peek(source.tensor)==source.value &&
+                allocation_matches(source.stamp,*source.allocation),"cat source or pending transform changed before dispatch");
+  }
+  prepare_npu_output(out);
+  auto scratch=acquire_npu_out_fresh(4096);
+  chain_exec::submit(*program,streams,targets,scratch->bo,"npu_compact_cat");
+  copy_route("npu",aligned ? "copy (compact cat)" : "halfword_copy (word assembly)");
+  mark_device_dirty(out);
+  return true;
+}
+
 at::Tensor cat_xdna(
     const at::ITensorListRef& tensors,
     int64_t dim) {
-  if (auto out = lazy_cat(tensors, dim); out.defined()) return out;
-  ScopedMappedCpu mapped_phase("aten::cat");
+  // A directly fusible activation may materialize with the cat itself.
+  // All other pending transforms keep the existing attached-consumer route.
+  const bool try_leaky=std::any_of(tensors.begin(),tensors.end(),[](const at::Tensor& input) {
+    const auto value=virtual_value_peek(input);
+    const auto* s=single_segment(value.get());
+    return s && !s->affine && !s->dx && !s->dy && s->act==XdnaAct::Leaky && std::isfinite(s->slope);
+  });
+  if (!try_leaky) if (auto out = lazy_cat(tensors, dim); out.defined()) return out;
   TORCH_CHECK(tensors.size() > 0, "XDNA cat expects at least one tensor");
   const auto first = *tensors.begin();
   TORCH_CHECK(
@@ -6514,12 +10257,12 @@ at::Tensor cat_xdna(
   }
   // Flattened lazy NCHW values (x.clone().view(B, -1), as a perceptual loss
   // concatenates feature maps): a FlatCat value, its pieces read from their
-  // sources when it is reduced or written.  A piece is lazy only when its
-  // slice starts, and the output row spans, whole H x W planes of it (the
-  // planes write_composite_into writes).
+  // sources when it is reduced or observed. Mixed-plane batches retain an
+  // explicit checked partition; write_composite_into's plane optimization
+  // remains restricted, with its existing per-batch observer copy otherwise.
   if (fast_cat && ndim == 2 && dim == 1 && dtype == at::ScalarType::BFloat16) {
     const int64_t total = out.size(1);
-    auto lazy_flat = [&](const at::Tensor& t, int64_t off) -> std::shared_ptr<XdnaVirtualValue> {
+    auto lazy_flat = [&](const at::Tensor& t) -> std::shared_ptr<XdnaVirtualValue> {
       auto v = virtual_value_of(t);
       if (!v || v->sizes.size() != 4 || v->sizes[0] != t.size(0) || t.storage_offset() != v->storage_offset ||
           v->strides != std::vector<int64_t>{v->sizes[1] * v->sizes[2] * v->sizes[3], v->sizes[2] * v->sizes[3],
@@ -6528,31 +10271,41 @@ at::Tensor cat_xdna(
         return nullptr;
       }
       const int64_t hw = v->sizes[2] * v->sizes[3];
-      if (v->sizes[1] * hw != t.size(1) || total % hw != 0 || off % hw != 0) return nullptr;
+      if (v->sizes[1] * hw != t.size(1)) return nullptr;
       return v;
     };
     bool any = false;
-    int64_t off = 0;
-    for (const auto& t : tensors) {
-      any = any || lazy_flat(t, off) != nullptr;
-      off += t.size(1);
-    }
+    for (const auto& t : tensors) any = any || lazy_flat(t) != nullptr;
     if (any) {
       // Lazy: a reduction or elementwise chain reads the pieces (run_ew).
       auto value = std::make_shared<XdnaVirtualValue>();
       value->composite = Composite::FlatCat;
-      off = 0;
       for (const auto& t : tensors) {
-        auto v = lazy_flat(t, off);
-        off += t.size(1);
+        auto v = lazy_flat(t);
         auto piece = v ? t.as_strided(v->sizes, v->strides, v->storage_offset)
                        : t.view({t.size(0), t.size(1), 1, 1});
         value->operands.push_back(operand_of(piece));
       }
+      std::vector<std::array<int64_t,4>> shapes;
+      for(const auto& part:value->operands) {
+        const auto& shape=part.source;
+        shapes.push_back({shape.size(0),shape.size(1),shape.size(2),shape.size(3)});
+      }
+      const flat_composite::Layout layout{std::move(shapes)};
+      TORCH_CHECK(layout.batch==out.size(0) && layout.row==total,"flat cat partition differs from its logical root");
+      // Mixed-grid pieces need not start/end on each other's HW planes.
+      // The root carries explicit per-batch partitions. The CPU observer's
+      // existing non-plane copy remains the fallback, not an internal bridge.
       set_lazy_out(out, std::move(value));
+      copy_route("attached","flat cat composite");
       return out;
     }
   }
+  if(fast_cat && try_device_cat(tensors,out,dim))return out;
+  if (try_leaky) if (auto attached=lazy_cat(tensors,dim); attached.defined()) return attached;
+  ScopedMappedCpu mapped_phase("aten::cat");
+  copy_route("mapped_cpu",fast_cat ? "no standalone or attached cat route; see decline entries" :
+                                      "input or output is not contiguous");
   if (fast_cat) {
     std::vector<const char*> src;
     std::vector<int64_t> block_bytes;
@@ -6661,12 +10414,11 @@ std::tuple<at::Tensor, at::Tensor> max_pool2d_with_indices_xdna(
       const auto gi = rows_geom(self, *x->rows);
       const auto go = rows_geom(out, *rows_of(out));
       const auto rx = rows_ref(*x->rows), ry = rows_ref(*rows_of(out));
-      std::vector<float> scale = x->seg ? x->seg->scale : std::vector<float>{};
-      std::vector<float> shift = x->seg ? x->seg->shift : std::vector<float>{};
+      const auto [scale, shift] = x->seg ? affine_data(*x->seg) : std::pair<const float*, const float*>{};
       const int act = x->seg ? int(x->seg->act) : 0;
       const float slope = x->seg ? x->seg->slope : 0.f;
       xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
-      xdna_rows_maxpool2x2_bf16(&gi, &rx, opt_data(scale), opt_data(shift), act, slope, &go, 0, &ry,
+      xdna_rows_maxpool2x2_bf16(&gi, &rx, scale, shift, act, slope, &go, 0, &ry,
                                 nullptr, nullptr, nullptr);
       g_lazy_consumed.fetch_add(1, std::memory_order_relaxed);
       auto idx = empty_memory_format({c10::SymInt(B), c10::SymInt(C), c10::SymInt(H / 2), c10::SymInt(W / 2)},
@@ -6675,10 +10427,10 @@ std::tuple<at::Tensor, at::Tensor> max_pool2d_with_indices_xdna(
       auto* ip = static_cast<int64_t*>(cpu_alias_unchecked(idx).data_ptr());
       // The job keeps the input's rows and pointwise alive (immutable).
       auto job = std::make_shared<DeferredHostJob>(
-          [keep = x->keep, rows = x->rows, gi, go, rx, scale = std::move(scale), shift = std::move(shift),
-           act, slope, ip]() {
+          [keep = x->keep, rows = x->rows, affine = x->seg ? x->seg->affine : nullptr,
+           gi, go, rx, scale, shift, act, slope, ip]() {
             xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
-            xdna_rows_maxpool2x2_bf16(&gi, &rx, opt_data(scale), opt_data(shift), act, slope, &go, 1,
+            xdna_rows_maxpool2x2_bf16(&gi, &rx, scale, shift, act, slope, &go, 1,
                                       nullptr, ip, nullptr, nullptr);
           }, deferred_jobs::Known{});
       set_pending_host_write(idx, job);
@@ -6697,33 +10449,23 @@ at::Tensor max_pool2d_with_indices_backward_xdna(
     const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef kernel_size,
     at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation, bool ceil_mode,
     const at::Tensor& indices) {
-  if (maxpool2x2_args(kernel_size, stride, padding, dilation, ceil_mode)) {
-    auto x = maxpool_rows_input(self);
-    auto g = x ? rows_operand(grad_output) : std::nullopt;
-    if (x && g && !g->seg) {
-      ScopedMappedCpu mapped_phase("aten::max_pool2d_with_indices_backward.rows");
-      uint16_t* base = nullptr;
-      auto gi_t = new_rows_tensor(self.sizes(), *x->rows, &base);
-      const auto gi = rows_geom(self, *x->rows);
-      const auto go = rows_geom(grad_output, *g->rows);
-      const auto rx = rows_ref(*x->rows), rg = rows_ref(*g->rows), rd = rows_ref(*rows_of(gi_t));
-      xdna_conv_set_threads(std::max(1, g_host_threads.load(std::memory_order_relaxed)));
-      xdna_rows_maxpool2x2_bf16(&gi, &rx, x->seg ? opt_data(x->seg->scale) : nullptr,
-                                x->seg ? opt_data(x->seg->shift) : nullptr,
-                                x->seg ? int(x->seg->act) : 0, x->seg ? x->seg->slope : 0.f, &go, 2,
-                                nullptr, nullptr, &rg, &rd);
-      g_lazy_consumed.fetch_add(2, std::memory_order_relaxed);
-      return gi_t;
-    }
-  }
+  // No device index owner survived selection. Matched maxima may differ
+  // from supplied (or mutated) indices even for a nonoverlapping 2x2 pool.
   ScopedMappedCpu mapped_phase("aten::max_pool2d_with_indices_backward");
-  ensure_host_current(grad_output);
-  ensure_host_current(self);
-  ensure_host_current(indices);
+  const auto host_indices=cpu_readonly(indices);
+  if (host_indices.scalar_type()==at::kLong && self.dim()>=2 && host_indices.numel()) {
+    const auto flat=host_indices.contiguous();
+    const int64_t plane=self.size(-2)*self.size(-1);
+    const auto* p=flat.const_data_ptr<int64_t>();
+    // The CPU scatter checks only -1 and otherwise writes without a range check.
+    TORCH_CHECK(std::all_of(p,p+flat.numel(),[&](int64_t i){return i>=-1 && i<plane;}),
+                "max_pool backward index outside input plane, PyTorch behaviour undefined");
+  }
+  const auto host_grad=cpu_readonly(grad_output);
+  const auto host_self=cpu_readonly(self);
   AdoptHostAllocations adopt;
   return adopt_or_copy(at::_ops::max_pool2d_with_indices_backward::call(
-      cpu_alias(grad_output), cpu_alias(self), kernel_size, stride, padding, dilation, ceil_mode,
-      cpu_alias(indices)));
+      host_grad, host_self, kernel_size, stride, padding, dilation, ceil_mode,host_indices));
 }
 
 at::Tensor upsample_nearest2d_xdna(
@@ -6932,6 +10674,9 @@ at::ScalarType batch_norm_param_dtype(
 // Training BatchNorm2d on contiguous NCHW bf16: the statistics now (one read
 // pass, the region kernel's math), the output as a lazy affine value that the
 // next LeakyReLU and conv3x3w fold in.  nullopt: not eligible, run eagerly.
+std::optional<uint64_t> running_deferred_sequence();
+void read_deferred_bn_sums(XdnaChannelStats& stats, size_t channels);
+
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> lazy_batch_norm_training(
     const at::Tensor& input,
     const std::optional<at::Tensor>& weight,
@@ -6958,6 +10703,32 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> lazy_batch_norm_tr
   // A lazy input only when it is a conv output kept in rows with the
   // statistics its conv summed: the output then reads the rows (stage 4).
   auto stats = channel_stats_of(input);
+  const bool published_running = has_rm && has_rv && stats && stats->running_published_owner &&
+      stats->running_published_owner == running_deferred_sequence() &&
+      allocation_matches(stats->running_published_stamps[0], *allocation_from_tensor(*running_mean)) &&
+      allocation_matches(stats->running_published_stamps[1], *allocation_from_tensor(*running_var));
+  if (stats && (!has_rm || published_running) && stats->coef_owner && stats->coef_owner == running_deferred_sequence() &&
+      stats->exact_coef && stats->coef_saves[0].defined() && stats->coef_saves[1].defined() &&
+      !stats->coef_affine.empty() && rows_of(input)) {
+    auto out = xdna_empty_like_layout(input);
+    if (!out.is_contiguous()) return std::nullopt;
+    const size_t channels = size_t(input.size(1));
+    auto mean = std::move(stats->coef_saves[0]), invstd = std::move(stats->coef_saves[1]);
+    auto exact = std::make_shared<XdnaChannelStats>();
+    exact->exact_coef = stats->exact_coef;
+    exact->coef_invstd_stamp = allocation_stamp(*allocation_from_tensor(invstd));
+    attach_channel_stats(mean, std::move(exact));
+    auto value = std::make_shared<XdnaVirtualValue>();
+    value->segments.push_back(plain_segment(input));
+    value->segments[0].affine = std::make_shared<XdnaAffine>(
+        XdnaAffine::Device{stats->coef_affine, channels, stats->coef_width},
+        XdnaAffine::BatchNormSource{weight.value_or(at::Tensor{}), bias.value_or(at::Tensor{}), stats->coef_epilogues});
+    set_virtual_value(out, std::move(value));
+    g_bn_device_saved_pairs.fetch_add(1, std::memory_order_relaxed);
+    if (published_running) g_bn_device_running_updates.fetch_add(1, std::memory_order_relaxed);
+    return std::make_tuple(std::move(out), std::move(mean), std::move(invstd));
+  }
+  if (stats && stats->sum.empty() && !stats->deferred_sums.empty()) read_deferred_bn_sums(*stats, size_t(input.size(1)));
   if (stats && stats->sum.empty()) stats = nullptr;  // a gradient's sums, not the values'
   if (virtual_value_of(input) && !(rows_of(input) && stats)) return std::nullopt;
   auto out = xdna_empty_like_layout(input);
@@ -6970,8 +10741,8 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> lazy_batch_norm_tr
     ensure_host_current(*t);
     return static_cast<const uint16_t*>(t->const_data_ptr());
   };
-  const uint16_t* pw = bf16_in(weight);
-  const uint16_t* pb = bf16_in(bias);
+  // Weight and bias stay unread here (XdnaAffine): the running statistics
+  // are host buffers, the parameters the optimizer's.
   uint16_t* prm = has_rm ? const_cast<uint16_t*>(bf16_in(running_mean)) : nullptr;
   uint16_t* prv = has_rv ? const_cast<uint16_t*>(bf16_in(running_var)) : nullptr;
   std::vector<float> mean(C), invstd(C), var(C);
@@ -7034,18 +10805,39 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> lazy_batch_norm_tr
     attach_channel_stats(save_mean, std::move(exact));
   }
 
-  // ATen's affine: alpha = invstd * weight, beta = bias - mean * alpha, in fp32.
+  // The affine (alpha = invstd * weight, beta = bias - mean * alpha) folds
+  // only for a host reader. Its parameters' writes fold it first.
+  XdnaAffine::BatchNorm folded;
+  folded.mean = std::move(mean);
+  folded.invstd = std::move(invstd);
+  const auto parameter = [](const std::optional<at::Tensor>& t, at::Tensor& to,
+                            std::optional<allocation_version::Stamp>& version) {
+    if (!t.has_value() || !t->defined()) return;
+    to = *t;
+    version = allocation_stamp(*allocation_from_tensor(to));
+  };
+  parameter(weight, folded.weight, folded.weight_version);
+  parameter(bias, folded.bias, folded.bias_version);
+  std::shared_ptr<XdnaAffine> affine;
+  if (coef && !stats->coef_affine.empty()) {
+    // Retain this forward's actual affine, not mutable parameter fields. An
+    // optimizer write then needs no host fold to preserve a delayed reader.
+    affine = std::make_shared<XdnaAffine>(
+        XdnaAffine::Device{stats->coef_affine, size_t(C), stats->coef_width},
+        XdnaAffine::BatchNormSource{folded.weight, folded.bias, stats->coef_epilogues});
+  } else {
+    affine = std::make_shared<XdnaAffine>(std::move(folded), std::vector<bn_epilogue::Write>{});
+    for (const auto* t : {weight ? &*weight : nullptr, bias ? &*bias : nullptr}) {
+      if (!t || !t->defined()) continue;
+      auto* allocation = allocation_from_tensor(*t);
+      std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+      allocation->affine_readers.remove_if([](const auto& w) { return w.expired(); });
+      allocation->affine_readers.push_back(affine);
+    }
+  }
   auto value = std::make_shared<XdnaVirtualValue>();
   value->segments.push_back(plain_segment(input));
-  auto& seg = value->segments[0];
-  seg.scale.resize(C);
-  seg.shift.resize(C);
-  for (int64_t c = 0; c < C; ++c) {
-    const float w = pw ? float(c10::BFloat16(pw[c], c10::BFloat16::from_bits())) : 1.0f;
-    const float b = pb ? float(c10::BFloat16(pb[c], c10::BFloat16::from_bits())) : 0.0f;
-    seg.scale[c] = w * invstd[c];
-    seg.shift[c] = b - mean[c] * seg.scale[c];
-  }
+  value->segments[0].affine = std::move(affine);
   set_virtual_value(out, std::move(value));
   return std::make_tuple(out, save_mean, save_invstd);
 }
@@ -7408,28 +11200,23 @@ at::Tensor convolution_cpu_xdna(
 // the rows, as the 3x3 stem's lazy segments.  Its dW (a 1x1 dW: a matmul)
 // still runs on the CPU, as every 1x1 dW: the dense engine of the loss / fc
 // catalogue entry.
-std::pair<at::Tensor, at::Tensor> im2col_operands(const at::Tensor& input, const at::Tensor& weight,
-                                                  c10::SymIntArrayRef stride, c10::SymIntArrayRef padding) {
+at::Tensor im2col_input(const at::Tensor& input,int64_t K,
+                          c10::SymIntArrayRef stride,c10::SymIntArrayRef padding) {
   ScopedMappedCpu phase("aten::convolution.im2col");
   ensure_host_current(input);
-  ensure_host_current(weight);
-  const int64_t B = input.size(0), C = input.size(1), K = weight.size(2);
+  const int64_t B = input.size(0), C = input.size(1);
   const int64_t s0 = stride[0].expect_int(), s1 = stride[1].expect_int();
   const int64_t p0 = padding[0].expect_int(), p1 = padding[1].expect_int();
   const int64_t Ho = (input.size(2) + 2 * p0 - K) / s0 + 1, Wo = (input.size(3) + 2 * p1 - K) / s1 + 1;
-  // Inference tensors: the conv's weight cache keys on the tensor and is off
-  // for these, so a fresh one at a reused address cannot hit a stale encoding.
+  // Temporary transformed inputs must not inherit a tensor-address cache
+  // identity. Parameter data is prepared separately, only for a host consumer.
   c10::InferenceMode no_cache;
   auto cols = xdna_empty_like_shape({c10::SymInt(B), c10::SymInt(C * K * K), c10::SymInt(Ho), c10::SymInt(Wo)},
                                     input.scalar_type());
   cpu_alias(cols).view({B, C * K * K, Ho * Wo}).copy_(
       at::im2col(cpu_alias(input).contiguous(), {K, K}, {1, 1}, {p0, p1}, {s0, s1}));
   mark_host_dirty(cols);
-  auto w1 = xdna_empty_like_shape({c10::SymInt(weight.size(0)), c10::SymInt(C * K * K), c10::SymInt(1), c10::SymInt(1)},
-                                  weight.scalar_type());
-  cpu_alias(w1).copy_(cpu_alias(weight).reshape({weight.size(0), C * K * K, 1, 1}));
-  mark_host_dirty(w1);
-  return {cols, w1};
+  return cols;
 }
 
 
@@ -7510,7 +11297,7 @@ at::Tensor phase_channels(const at::Tensor& x) {
   ensure_host_current(x);
   const auto xc = cpu_alias(x).contiguous();
   const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
-  c10::InferenceMode no_cache;  // see im2col_operands
+  c10::InferenceMode no_cache;  // see im2col_input
   auto out = xdna_empty_like_shape({c10::SymInt(B), c10::SymInt(4 * C), c10::SymInt(H / 2), c10::SymInt(W / 2)},
                                    x.scalar_type());
   cpu_alias(out).copy_(xc.view({B, C, H / 2, 2, W / 2, 2}).permute({0, 3, 5, 1, 2, 4}).reshape({B, 4 * C, H / 2, W / 2}));
@@ -7521,18 +11308,14 @@ at::Tensor phase_channels(const at::Tensor& x) {
 // x's phase (0, 0) (B, C, ceil(H / 2), ceil(W / 2)): x[c] at (2 i, 2 j), all
 // a 1x1 stride-2 conv reads (a host tensor).
 at::Tensor phase00(const at::Tensor& x) {
-  ensure_host_current(x);
-  const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
-  c10::InferenceMode no_cache;  // see im2col_operands
-  auto out = xdna_empty_like_shape({c10::SymInt(B), c10::SymInt(C), c10::SymInt((H + 1) / 2), c10::SymInt((W + 1) / 2)},
-                                   x.scalar_type());
-  cpu_alias(out).copy_(cpu_alias(x).slice(2, 0, H, 2).slice(3, 0, W, 2));
-  mark_host_dirty(out);
-  return out;
+  // Operand packing snapshots this real view before registration returns.
+  // Keeping its strides also lets declared field conversion avoid a CPU copy.
+  c10::InferenceMode no_cache;
+  return x.slice(2,0,x.size(2),2).slice(3,0,x.size(3),2);
 }
 
-// The dW of a 1x1, 4x4 stride-2 (also transposed) or im2col conv on the NPU
-// dW program, as the 3x3 dW of operands transformed on the host: a 1x1 its
+// dW transforms use existing producer rows, real source views or host
+// compatibility operands before the native 3x3 computation: a 1x1 its
 // centre tap (stride 2: of its input's phase (0, 0), the only pixels it
 // reads: the 3x3 stride-2 dW would compute 4 phases x 9 taps for it); an
 // im2col conv the 1x1 dW of its im2col; a 4x4 stride 2 the 3x3 stride-1 dW of
@@ -7545,6 +11328,20 @@ at::Tensor phase00(const at::Tensor& x) {
 // nullopt (the caller's path) when the dW program would not take it.
 // TODO: the host phase split / im2col packs X (a phase / im2col run on the
 // NPU, or the dW reading the chain's rows); dB a host sum of dY.
+struct ConvBiasFallbackScope {
+  const DeferredNode* node;
+  std::function<at::Tensor()> call;
+  std::function<at::Tensor(Conv3x3wDwJob&, const at::Tensor&)> ordered_leg;
+};
+thread_local ConvBiasFallbackScope* conv_bias_fallback = nullptr;
+
+at::Tensor run_selected_conv_bias_fallback() {
+  if (!conv_bias_fallback || conv_bias_fallback->node != g_lazy_running) return {};
+  auto call = std::exchange(conv_bias_fallback->call, {});
+  TORCH_INTERNAL_ASSERT(call, "conv bias fallback consumed twice at one event");
+  return call();
+}
+
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& weight, c10::SymIntArrayRef stride,
     c10::SymIntArrayRef padding, c10::SymIntArrayRef dilation, bool transposed, c10::SymIntArrayRef output_padding,
@@ -7566,11 +11363,11 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
                                 : dw_operand_geometry::plan(request.input, request.gradient, request.weight, s, pd, transposed);
   if (!choices) return std::nullopt;
   auto selected = choices->primary;
+  Conv3x3wDwInputs published;
   at::Tensor x3, dy3;
   if (std::holds_alternative<Center>(selected.transform)) { x3 = input; dy3 = grad_output; }
   else if (std::holds_alternative<Phase00>(selected.transform)) {
-    // The forward's phase run rows of the input (phase (0, 0) first), read in
-    // place, else a host phase split.
+    // The forward's phase-(0,0) rows, else the original spatial read view.
     const auto pr = phase_rows_of(input);
     x3 = pr && pr->phase00.defined() && shape(pr->phase00) == selected.input ? pr->phase00 : phase00(input);
     dy3 = grad_output;
@@ -7579,11 +11376,13 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     // The publisher chooses whether reusable stem rows exist. Describing both
     // shapes does not run that publisher or make an absent tag mean no work.
     auto sr = stem_rows_of(input, K, s, pd);
-    if (sr && conv_direct_input(sr->rows) && conv3x3w_strips(sr->rows.size(3)).s == 1) {
+    auto rows=sr ? conv_direct_input(sr->rows) : nullptr;
+    if (rows && conv3x3w_strips(sr->rows.size(3)).s == 1) {
       if (!choices->stem || shape(sr->rows) != choices->stem->input) return std::nullopt;
       selected = *choices->stem;
       x3 = sr->rows;
-    } else x3 = im2col_operands(input, weight, stride, padding).first;
+      published.input=std::move(rows);
+    }
     dy3 = grad_output;
   } else if (std::holds_alternative<Phases>(selected.transform)) {
     // The forward's phase run rows of the input (its four phases as channels,
@@ -7594,8 +11393,6 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     } else if (pr && pr->phases.defined() && choices->padded && shape(pr->phases) == choices->padded->input) {
       selected = *choices->padded;
       x3 = pr->phases;
-    } else {
-      x3 = phase_channels(input);
     }
     dy3 = grad_output;
   }
@@ -7609,21 +11406,39 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     } else if (pr && pr->phases.defined() && choices->padded && shape(pr->phases) == choices->padded->input) {
       selected = *choices->padded;
       x3 = pr->phases;
-    } else {
-      x3 = phase_channels(grad_output);
     }
     dy3 = input;
   }
-  TORCH_CHECK(shape(x3) == selected.input && shape(dy3) == selected.gradient,
+  const auto input_type=x3.defined() ? x3.scalar_type() : (transposed ? grad_output : input).scalar_type();
+  if (input_type!=at::kBFloat16 || dy3.scalar_type()!=at::kBFloat16) return std::nullopt;
+  const Request effective{selected.input,selected.gradient,selected.weight,1,1,false};
+  const auto* declared=planned_dw_geometry(effective);
+  auto plan=declared ? std::optional<Conv3x3wDwPlan>{*declared} :
+      dw_stream::geometry(effective.input,effective.gradient,effective.weight,false,conv3x3w_strips);
+  if (!plan || !planned_dw_program()) return std::nullopt;
+  const auto fields=prepare_dw_field_inputs(*plan,std::move(published));
+  if (!fields.input && !x3.defined())
+    x3=std::holds_alternative<Columns>(selected.transform) ? im2col_input(input,K,stride,padding) :
+        phase_channels(transposed ? grad_output : input);
+  TORCH_CHECK((fields.input || shape(x3)==selected.input) && (fields.gradient || shape(dy3)==selected.gradient),
               "transformed dW operands do not match their declared geometry");
-  const auto& wshape = selected.weight;
-  auto w3 = xdna_empty_like_shape({c10::SymInt(wshape[0]), c10::SymInt(wshape[1]), c10::SymInt(wshape[2]), c10::SymInt(wshape[3])},
-                                 weight.scalar_type());
-  const std::vector<c10::SymInt> one = {1, 1}, zero = {0, 0};
-  auto plan = dw_slot->plan(x3, dy3, w3, one, one, one, false, zero, 1);
-  if (!plan || !planned_dw_program()) return std::nullopt;  // the inner dW runs on the step's chosen image
-  auto gw3 = std::get<1>(convolution_backward_overrideable_xdna(dy3, x3, w3, one, one, one, false, zero, 1,
-                                                                 {false, true, false}));
+  const DwOperands operands{dw_operand(x3,fields.input),dw_operand(dy3,fields.gradient)};
+  auto rows=dw_slot->prepare_row_inputs(*plan,operands);
+  dw_slot->describe_passes(*plan);
+  const auto& wshape=selected.weight;
+  auto gw3=xdna_empty_like_shape({c10::SymInt(wshape[0]),c10::SymInt(wshape[1]),c10::SymInt(wshape[2]),c10::SymInt(wshape[3])},
+                                weight.scalar_type());
+  auto captured=make_dw_job(*plan,operands,std::move(rows));
+  dw_slot->pack_operands(operands,*plan,*captured);
+  // Under TransposedPhases the kernel's second operand is the original X,
+  // not grad_output. It cannot provide this side result.
+  at::Tensor gb;
+  if (output_mask[2] && !transposed) gb = attach_dw_bias(*captured, grad_output.size(1));
+  if (output_mask[2] && transposed && conv_bias_fallback && conv_bias_fallback->node == g_lazy_running &&
+      conv_bias_fallback->ordered_leg)
+    gb = conv_bias_fallback->ordered_leg(*captured, grad_output);
+  register_raw_dw(gw3,static_cast<uint16_t*>(cpu_alias(gw3).data_ptr()),dw_slot.get(),*plan,captured,gb);
+  async_dw_maybe_kick();
   // The weight's dW from the 3x3 one (cpu tensors).
   const int64_t C = weight.size(1);  // a transposed conv's weight is (cin, cout, 4, 4): C = cout
   auto gw = xdna_empty_like_shape(weight.sym_sizes(), weight.scalar_type());
@@ -7653,9 +11468,22 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
         }
     }
   }, pending_dw_inputs(gw3));
+  if (std::holds_alternative<Center>(selected.transform) || std::holds_alternative<Phase00>(selected.transform))
+    register_flat_dw_read(gw3, job, dw_stream::FlatGradient(C, weight.size(0), dw_stream::CenterFlat{}));
+  else if (std::holds_alternative<Columns>(selected.transform))
+    register_flat_dw_read(gw3, job, dw_stream::FlatGradient(C, weight.size(0), dw_stream::ColumnFlat{K}));
+  else if (std::holds_alternative<StemRows>(selected.transform))
+    register_flat_dw_read(gw3, job, dw_stream::FlatGradient(C, weight.size(0), dw_stream::StemFlat{K, s, pd}));
+  else if (K == 4 && (std::holds_alternative<Phases>(selected.transform) ||
+                      std::holds_alternative<TransposedPhases>(selected.transform) ||
+                      std::holds_alternative<PaddedPhases>(selected.transform))) {
+    const auto* padded = std::get_if<PaddedPhases>(&selected.transform);
+    register_flat_dw_read(gw3, job, dw_stream::FlatGradient(C, weight.size(0),
+        dw_stream::FourTapFlat{padded ? padded->stride : C}));
+  }
   set_pending_host_write(gw, job);
-  at::Tensor gb;
-  if (output_mask[2]) {
+  if (output_mask[2] && !gb.defined()) gb = run_selected_conv_bias_fallback();
+  if (output_mask[2] && !gb.defined()) {
     // The bias is over the output channels of the conv (a transposed conv's
     // too): grad_output's.
     ensure_host_current(grad_output);
@@ -7699,14 +11527,20 @@ convolution_backward_overrideable_xdna(
   std::optional<Conv3x3wDwPlan> w3_dw_plan;
   std::shared_ptr<Conv3x3wPacked> w3_dy_packed;
   std::shared_ptr<Conv3x3wDwJob> w3_dw_job;
+  Conv3x3wDwInputs w3_dw_inputs;
   auto& w3_dw_slot = conv3x3w_dw_runtime_slot();
   if (output_mask[1] && npu_mode > 1 && w3_dw_slot) {
-    w3_dw_plan = w3_dw_slot->plan(
+    w3_dw_plan = w3_dw_slot->geometry(
         input, grad_output, weight, stride, padding, dilation, transposed,
         output_padding, groups);
     // Its streams run on the step's chosen image (lowered at first use); a
     // dW without a choice runs on the CPU (plan step 6: no fixed image).
     if (w3_dw_plan && !planned_dw_program()) w3_dw_plan.reset();
+    if (w3_dw_plan) {
+      w3_dw_inputs=prepare_dw_field_inputs(*w3_dw_plan);
+      w3_dw_inputs=w3_dw_slot->prepare_row_inputs(*w3_dw_plan,input,grad_output,w3_dw_inputs);
+      w3_dw_slot->describe_passes(*w3_dw_plan);
+    }
   }
 
   auto cpu_mask = output_mask;
@@ -7727,11 +11561,11 @@ convolution_backward_overrideable_xdna(
     // The job must not hold gw itself (gw's allocation owns the dW future queued
     // below: a cycle); gw's deleter also waits on it.  d_buf is filled in by the
     // dX run.
-    w3_dw_job = std::make_shared<Conv3x3wDwJob>();
-    w3_dw_job->producer = planned_deferred_producer("dw");
-    w3_dw_job->program = planned_dw_program();
-    if (w3_dw_job->producer) g_planned_dw_job_origins.fetch_add(1, std::memory_order_relaxed);
-    if (!w3_dw_plan->x_rs) w3_dw_job->x_buf = take_packed(input, w3_dw_plan->chunks);
+    w3_dw_job=make_dw_job(*w3_dw_plan,{input,grad_output},std::move(w3_dw_inputs));
+    if (output_mask[2]) {
+      gb = attach_dw_bias(*w3_dw_job, grad_output.size(1));
+      cpu_mask[2] = false;
+    }
     cpu_mask[1] = false;
   } else if (overlap_cpu_dw && have_npu_dx && output_mask[1]) {
     ensure_host_current(grad_output);
@@ -7836,27 +11670,23 @@ convolution_backward_overrideable_xdna(
   if (w3_dw_job) {
     // Snapshot X and dY now; only the NPU dispatch is deferred to the gradient's
     // first reader.
-    w3_dw_slot->pack_operands(input, grad_output, *w3_dw_plan, *w3_dw_job);
+    w3_dw_slot->pack_operands({dw_operand(input,w3_dw_job->x_rows),dw_operand(grad_output,w3_dw_job->d_rows)}, *w3_dw_plan, *w3_dw_job);
     auto* gw_ptr = static_cast<uint16_t*>(cpu_alias(gw).data_ptr());
     auto* rt = w3_dw_slot.get();
     if (auto* q = adam_engine::dw_target(weight, *w3_dw_plan, *rt)) {
-      // Plan step 5: the dW into the weight's optimizer state (G); the
-      // gradient tensor is filled from there only if something reads it.
-      auto into_state = std::make_shared<DeferredHostJob>([job = w3_dw_job, rt, plan = *w3_dw_plan, s = q->s]() {
-        rt->compute_state(s->bo, plan, *job);
-        *job = Conv3x3wDwJob();
+      // S feeds Adam directly. A separate immutable raw result owns saved G.
+      auto rows = std::make_shared<DeferredDwRows>();
+      auto into_state = std::make_shared<DeferredHostJob>([job = w3_dw_job, rt, plan = *w3_dw_plan, s = q->s, rows]() {
+        rt->compute_state(s, plan, job, rows);
       });
       into_state->inputs = deferred_jobs::Known{{{into_state->id, w3_dw_job->producer}}};
       into_state->ends_dw_epoch = false;  // its reader (g_read or the engine) ends it
-      // A saved gradient can outlive the parameter and its state-map entry.
-      // Keep its actual G buffer, not Param or the unrelated F/D/packing state.
-      auto read = std::make_shared<DeferredHostJob>([into_state, s = q->s, cin = q->cin, cout = q->cout, gw_ptr]() {
-        into_state->run_or_wait();
-        adam_engine::unpack_g(*s, cin, cout, gw_ptr);
-      }, into_state->inputs);
+      auto read = raw_dw_reader(into_state, rows, *w3_dw_plan, gw_ptr);
       set_pending_host_write(gw, read);
+      bind_dw_bias(gb, into_state);
       q->g_job = into_state;
       q->g_read = read;
+      q->g_rows = std::move(rows);
       q->g_rt = rt;
       q->g_plan = *w3_dw_plan;
       q->g_dw = w3_dw_job;
@@ -7870,15 +11700,15 @@ convolution_backward_overrideable_xdna(
       // Plan B4: batched with the step's other dWs (run_dw_batch).  The async
       // helper, when it starts one after the last dX, so starts the batch: it
       // overlaps the rest of backward.
-      auto host_job = std::make_shared<DeferredHostJob>([job = w3_dw_job, rt]() { run_dw_batch(rt, job.get()); });
-      host_job->inputs = deferred_jobs::Known{{{host_job->id, w3_dw_job->producer}}};
-      set_pending_host_write(gw, host_job);
-      register_pending_dw({host_job, rt, *w3_dw_plan, w3_dw_job, HostDwOutput{gw_ptr}});
-      if (async_dw_enabled()) DeferredJobLauncher::instance().add(host_job);
+      register_raw_dw(gw,gw_ptr,rt,*w3_dw_plan,w3_dw_job,gb);
     }
   }
   async_dw_maybe_kick();
 
+  if (cpu_mask[2]) {
+    gb = run_selected_conv_bias_fallback();
+    if (gb.defined()) cpu_mask[2] = false;
+  }
   if (cpu_mask[2] && !cpu_mask[0] && !cpu_mask[1] && grad_output.dim() == 4 && !transposed) {
     // Only the bias gradient is left (dX and dW on the NPU): the sum of dY
     // over N, H, W, as convolution_backward computes it, without making the
@@ -8165,7 +11995,7 @@ struct DeferredOutMeta {
 };
 
 
-struct ZeroWriteVersion {
+struct RowWriteVersion {
   struct Completed {
     c10::weak_intrusive_ptr<c10::StorageImpl> storage;
     allocation_version::Stamp allocation;
@@ -8175,19 +12005,51 @@ struct ZeroWriteVersion {
   step_graph::Argument argument;
   step_graph::Tensor view;
   std::optional<Completed> completed;
+  struct Zero {};
+  struct Rows { step_graph::Tensor part; };
+  using Basis = std::variant<Zero, Rows>;
+  Basis basis = Zero{};
+  const step_graph::Tensor& written_view() const {
+    const auto* rows = std::get_if<Rows>(&basis);
+    return rows ? rows->part : view;
+  }
 };
 
+struct PublishedWriteVersion {
+  size_t node;
+  uint64_t sequence;
+  step_graph::Output output;
+  step_graph::Tensor view;
+  RowWriteVersion::Completed completed;
+};
+struct BoundaryWriteVersion {
+  row_declarations::Boundary source;
+  step_graph::Tensor view;
+  RowWriteVersion::Completed completed;
+};
+using PreparedWriteVersion=std::variant<std::shared_ptr<const RowWriteVersion>,PublishedWriteVersion,BoundaryWriteVersion>;
+
 struct PreparedNodeResults {
-  struct Whole {};
-  struct ZeroBased {
-    std::shared_ptr<const ZeroWriteVersion> zero;
+  // Optional exact graph argument metadata for whole reshape writes. The
+  // destination itself remains weakly held by the original deferred node.
+  struct Whole {
+    std::optional<step_graph::Tensor> written;
+    std::optional<std::weak_ptr<const allocation_version::Identity>> allocation;
+  };
+  struct WriteBased {
+    PreparedWriteVersion previous;
     step_graph::Tensor part;
   };
-  using Scope = std::variant<Whole, ZeroBased>;
+  using Scope = std::variant<Whole, WriteBased>;
+  struct PreservedRows {
+    allocation_version::Stamp stamp;
+    at::Tensor snapshot;
+  };
   struct Rows {
     std::shared_ptr<XdnaVirtualValue> value;
     step_graph::Tensor view;
     Scope scope = Whole{};
+    std::optional<PreservedRows> preserved;
   };
   // Alias payloads own only completed row buffers, never the destination tensor
   // whose pending-writer list owns this node.
@@ -8202,10 +12064,14 @@ struct DeferredNode {
   c10::OperatorHandle op;
   std::vector<c10::IValue> inputs;                    // dropped once the node ran
   std::optional<PreparedNodeResults> prepared_results;
-  std::shared_ptr<ZeroWriteVersion> zero_write_version;
+  std::shared_ptr<RowWriteVersion> row_write_version;
   // Empty selections are authoritative. No recipe means no registered optimizer entry.
   std::optional<optimizer_execution::Invocation> optimizer;
   std::optional<dw_execution::Recipe> dw_recipe;
+  std::shared_ptr<DwInputPreparation> dw_inputs;
+  std::unordered_set<size_t> logical_bf16_outputs; // representation demand for this flush, not a cached BO
+  std::map<size_t, dw_logical::Publication<Conv3x3wPacked>> logical_bf16_values;
+  std::optional<flat_composite::Operation> composite_recipe;
   std::optional<std::string> deferred_engine;
   std::shared_ptr<const program_selection::Program> dw_program;  // whole-step choice for this node's dW
   // Output (out=) arguments, held weakly: their storage owns this node
@@ -8239,6 +12105,42 @@ struct DeferredNode {
   std::exception_ptr error;
 };
 
+const dw_logical::Publication<Conv3x3wPacked>* logical_dw_output(
+    const DeferredNode& producer, size_t event, size_t output, const at::Tensor& source) {
+  const auto found = producer.logical_bf16_values.find(output);
+  if (found == producer.logical_bf16_values.end() || !producer.done || producer.error || !is_xdna(source) ||
+      output >= producer.outputs.size()) return nullptr;
+  const auto root = producer.outputs[output].lock();
+  if (!root || source.storage().unsafeGetStorageImpl() != root.get()) return nullptr;
+  auto* allocation = xdna_allocation_of(root.get());
+  const auto& value = found->second;
+  return allocation && value.key.event == event && value.key.output == output &&
+         allocation_matches(value.stamp, *allocation) ? &value : nullptr;
+}
+
+bool copy_receipts_enabled() {
+  static const bool on = [] { const auto* v = std::getenv("XDNA_COPY_RECEIPTS"); return v && std::strcmp(v,"1")==0; }();
+  return on;
+}
+
+bool is_copy_site(const DeferredNode& n) {
+  const auto& name=n.op.schema().name();
+  return name=="aten::_copy_from" || name=="aten::_copy_from_and_resize" || name=="aten::copy_" ||
+         name=="aten::cat" || name=="aten::clone" || name=="aten::permute" || name=="aten::narrow" ||
+         name=="aten::slice" || name=="aten::view" || name=="aten::reshape" || name=="aten::_reshape_alias" ||
+         name=="aten::as_strided" || name=="aten::transpose";
+}
+
+thread_local bool copy_route_recorded=false;
+void copy_receipt(const DeferredNode* n,const char* route,const char* detail) {
+  if (!copy_receipts_enabled() || !n || !is_copy_site(*n)) return;
+  std::fprintf(stderr,"xdna_copy node=%llu op=%s.%s route=%s detail=%s\n",
+      static_cast<unsigned long long>(n->seq),n->op.schema().name().c_str(),
+      n->op.schema().overload_name().c_str(),route,detail);
+  if(n==g_lazy_running && std::strcmp(route,"decline")!=0)copy_route_recorded=true;
+}
+void copy_route(const char* route,const char* detail) { copy_receipt(g_lazy_running,route,detail); }
+
 std::optional<uint64_t> planned_deferred_producer(const char* engine) {
   if (!g_lazy_running || !g_lazy_running->deferred_engine || *g_lazy_running->deferred_engine != engine)
     return std::nullopt;
@@ -8247,6 +12149,10 @@ std::optional<uint64_t> planned_deferred_producer(const char* engine) {
 
 std::shared_ptr<const program_selection::Program> planned_dw_program() {
   return g_lazy_running ? g_lazy_running->dw_program : nullptr;
+}
+std::optional<uint64_t> running_deferred_sequence() {
+  if (g_lazy_running) return g_lazy_running->seq;
+  return std::nullopt;
 }
 
 const dw_operand_geometry::Choices* planned_dw_operands(const dw_operand_geometry::Request& request) {
@@ -8314,6 +12220,26 @@ void prune_readers(std::vector<std::weak_ptr<DeferredNode>>& readers) {
 // The deferred output `so` takes the computed result `r`: its buffer (with the
 // XdnaAllocation, so a local lazy value, kept rows or a pending dW move along)
 // when the layout matches and nothing else holds it, else a copy.
+bool adopt_virtual_output_strides(const at::Tensor& source, c10::IntArrayRef strides) {
+  if (!output_storage::same_element_offsets(source.sizes(), source.strides(), strides)) return false;
+  auto* allocation = xdna_allocation_of(source.storage().unsafeGetStorageImpl());
+  if (!allocation) return false;
+  std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+  if (const auto& value = allocation->virtual_value) {
+    if (source.sizes() != c10::IntArrayRef(value->sizes) || source.strides() != c10::IntArrayRef(value->strides) ||
+        source.storage_offset() != value->storage_offset || source.dtype() != value->dtype) return false;
+    // Other retained descriptions must keep their own original view metadata.
+    auto next = std::make_shared<XdnaVirtualValue>(*value);
+    next->strides.assign(strides.begin(), strides.end());
+    allocation->virtual_value = std::move(next);
+  }
+  allocation->host_rows_copy.reset();
+  return true;
+}
+
+at::Tensor tensor_on_storage(c10::intrusive_ptr<c10::StorageImpl> storage, at::IntArrayRef sizes,
+                             at::IntArrayRef strides, int64_t offset, at::ScalarType dtype, uint32_t version);
+
 void adopt_result(const c10::intrusive_ptr<c10::StorageImpl>& so, const DeferredOutMeta& meta,
                   at::Tensor r, const c10::OperatorHandle& op) {
   auto* marker = marker_of(so.get());
@@ -8327,13 +12253,18 @@ void adopt_result(const c10::intrusive_ptr<c10::StorageImpl>& so, const Deferred
               " (set XDNA_LAZY_GRAPH=0 for this workload)");
   LazyAccess access = std::move(marker->access);
   at::DataPtr old;
-  const bool movable = is_xdna(r) && r.storage_offset() == 0 &&
-      r.strides().equals(meta.strides) && !r.is_conj() && !r.is_neg() && r.use_count() == 1 &&
+  bool movable = is_xdna(r) && r.storage_offset() == 0 &&
+      !r.is_conj() && !r.is_neg() && r.use_count() == 1 &&
       r.storage().use_count() == 1 && xdna_allocation_of(r.storage().unsafeGetStorageImpl()) &&
       r.storage().nbytes() >= so->nbytes();
+  if (movable && !r.strides().equals(meta.strides))
+    movable = adopt_virtual_output_strides(r, meta.strides);
   if (movable) {
     auto* sr = r.storage().unsafeGetStorageImpl();
     const size_t nbytes = sr->nbytes();
+    // The dW bias DMA weak reference is to the BO owner in the allocation
+    // carried by this DataPtr, not to either StorageImpl. No retargeting or
+    // storage-context load can race with a batch acquiring its BO pin.
     at::DataPtr data = sr->set_data_ptr(at::DataPtr(nullptr, r.device()));
     sr->set_nbytes(0);
     old = so->set_data_ptr(std::move(data));
@@ -8347,7 +12278,7 @@ void adopt_result(const c10::intrusive_ptr<c10::StorageImpl>& so, const Deferred
       value = allocation->virtual_value;
     }
     if (value) {
-      for (const auto& seg : value->segments) {
+      for (const auto* parts : {&value->segments, &value->operands}) for (const auto& seg : *parts) {
         auto* src = allocation_from_tensor(seg.source);
         std::lock_guard<std::mutex> guard(src->virtual_mutex);
         src->dependents.push_back(c10::weak_intrusive_ptr<c10::StorageImpl>(so));
@@ -8355,12 +12286,16 @@ void adopt_result(const c10::intrusive_ptr<c10::StorageImpl>& so, const Deferred
     }
     g_lg_moved.fetch_add(1, std::memory_order_relaxed);
   } else {
+    if (lazy_debug())
+      std::fprintf(stderr, "lazy adopt copy %s: xdna=%d offset=%lld conj/neg=%d use=%ld storage_use=%ld alloc=%d bytes=%zu/%zu strides=%s/%s\n",
+                   op.schema().name().c_str(), int(is_xdna(r)), (long long)r.storage_offset(), int(r.is_conj() || r.is_neg()),
+                   long(r.use_count()), long(r.storage().use_count()),
+                   int(bool(xdna_allocation_of(r.storage().unsafeGetStorageImpl()))), size_t(r.storage().nbytes()),
+                   size_t(so->nbytes()), c10::str(r.strides()).c_str(), c10::str(c10::IntArrayRef(meta.strides)).c_str());
     old = so->set_data_ptr(g_xdna_allocator.allocate(so->nbytes()));
-    auto impl = c10::make_intrusive<c10::TensorImpl>(
-        c10::TensorImpl::VIEW, c10::Storage(so), c10::DispatchKeySet(c10::DispatchKey::PrivateUse1),
-        caffe2::TypeMeta::fromScalarType(meta.dtype));
-    impl->set_sizes_and_strides(meta.sizes, meta.strides);
-    at::Tensor(std::move(impl)).copy_(r);
+    // copy_ bumps the destination version. Use the same versioned storage
+    // wrapper as reconstructed write operands, not an inference-only VIEW.
+    tensor_on_storage(so, meta.sizes, meta.strides, 0, meta.dtype, 0).copy_(r);
     g_lg_copied.fetch_add(1, std::memory_order_relaxed);
   }
   xdna_allocation_of(so.get())->lazy_access = std::move(access);
@@ -8415,8 +12350,12 @@ bool node_arguments(const DeferredNode& n, torch::jit::Stack& stack) {
   return needed;
 }
 
-// Graph capture (lazy_graph_capture_begin/end, plan step 4): every node that
-// runs inside the window, described before it runs, as JSON for the planner.
+// Graph capture (lazy_graph_capture_begin/end, plan step 4): every node
+// recorded inside the window, in recording order, as JSON for the planner.
+// Recording order, not execution order: chains and event-time publication
+// finish nodes out of order, and a reader captured before its producer would
+// get another storage id than the producer's fresh output (the planner then
+// sees no producer stage).
 // A storage is identified by a small id; a fresh output always gets a new id
 // (a freed storage's address can be reused within the window).  Guarded by
 // lazy_graph_mutex() (nodes run under it).
@@ -8445,6 +12384,10 @@ void capture_ints(std::string& o, c10::IntArrayRef v) {
   o += ']';
 }
 
+namespace max_pool_stripe_exec {
+std::vector<int64_t> index_signature(const c10::StorageImpl* storage);
+}
+
 void capture_tensor(std::string& o, LazyCapture& c, const at::Tensor& t) {
   if (!t.defined()) {
     o += "null";
@@ -8455,7 +12398,25 @@ void capture_tensor(std::string& o, LazyCapture& c, const at::Tensor& t) {
   o += ",\"st\":";
   capture_ints(o, t.strides());
   o += ",\"o\":" + std::to_string(t.storage_offset()) + ",\"dt\":\"" + c10::toString(t.scalar_type()) +
-       "\",\"x\":" + (is_xdna(t) ? "1" : "0") + "}";
+       "\",\"x\":" + (is_xdna(t) ? "1" : "0");
+  const auto rows=is_xdna(t)?ready_row_root_shape(t.storage().unsafeGetStorageImpl()):std::vector<int64_t>{};
+  if(!rows.empty()){o+=",\"rr\":";capture_ints(o,rows);}
+  if (is_xdna(t) && t.scalar_type()==at::kLong) {
+    const auto pool=max_pool_stripe_exec::index_signature(t.storage().unsafeGetStorageImpl());
+    if(!pool.empty()){o+=",\"pool_stripe\":";capture_ints(o,pool);}
+  }
+  if (is_xdna(t) && t.scalar_type()==at::kBFloat16 && !adam_engine::field_root_metadata(t.storage().unsafeGetStorageImpl())) {
+    const auto dense=adam_engine::dense_weight_order_metadata(t.storage().unsafeGetStorageImpl());
+    if(!dense.empty()){o+=",\"dense_weight\":";capture_ints(o,dense);}
+  }
+  if(is_xdna(t) && t.scalar_type()==at::kBFloat16 && t.dim()==2) {
+    if(const auto bias=adam_engine::dense_forward_bias_metadata(t.storage().unsafeGetStorageImpl()))
+      o+=*bias ? ",\"dense_forward_bias\":true" : ",\"dense_forward_bias\":false";
+  }
+  if (rows.empty() && is_xdna(t) && t.scalar_type()==at::kBFloat16 && !t.is_neg() && !t.is_conj() &&
+      threshold_relu_mask_source(t.storage().unsafeGetStorageImpl(),t.sizes(),t.strides(),t.storage_offset()).defined())
+    o+=",\"relu_mask_rows\":true";
+  o+="}";
 }
 
 void capture_value(std::string& o, LazyCapture& c, const c10::IValue& iv) {
@@ -8479,7 +12440,11 @@ void capture_value(std::string& o, LazyCapture& c, const c10::IValue& iv) {
   } else if (iv.isDouble()) {
     char b[32];
     std::snprintf(b, sizeof b, "%.9g", iv.toDouble());
-    o += std::isfinite(iv.toDouble()) ? b : "null";
+    if (std::isfinite(iv.toDouble())) {
+      o += b;
+      // Keep integral-valued floats distinct from signed integers in JSON.
+      if (!std::strpbrk(b, ".eE")) o += ".0";
+    } else o += "null";
   } else if (iv.isIntList()) {
     capture_ints(o, iv.toIntVector());
   } else if (iv.isList()) {
@@ -8536,7 +12501,8 @@ void capture_node(const DeferredNode& n) {
   const auto& args = n.op.schema().arguments();
   bool first = true;
   for (size_t i = 0; i < args.size(); ++i) {
-    if (args[i].alias_info() && args[i].alias_info()->isWrite()) {
+    if ((args[i].alias_info() && args[i].alias_info()->isWrite()) ||
+        step_graph::batch_norm_running_write(n.op.schema().name(), i)) {
       o += (first ? "" : ",") + std::to_string(i);
       first = false;
     }
@@ -8572,13 +12538,13 @@ void execute_node(DeferredNode& n) {
     if (n.error) std::rethrow_exception(n.error);
     return;
   }
+  ScopedNativeSpan span("deferred.execute_node");
   torch::jit::Stack stack;
   try {
-    if (lazy_capture().on) capture_node(n);
     if (!node_arguments(n, stack)) {
       n.done = true;  // writes only into storages that died: dropped
       n.prepared_results.reset();
-      discard_zero_write_version(n);
+      discard_row_write_version(n);
       n.inputs.clear();
       n.after.clear();
       g_lg_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -8587,9 +12553,11 @@ void execute_node(DeferredNode& n) {
     LazyInside inside;
     struct Running {
       const DeferredNode* prev = g_lazy_running;
-      ~Running() { g_lazy_running = prev; }
+      bool recorded=copy_route_recorded;
+      ~Running() { g_lazy_running = prev; copy_route_recorded=recorded; }
     } running;
     g_lazy_running = &n;
+    copy_route_recorded=false;
     c10::impl::ForceDispatchKeyGuard keys(n.keys);
     c10::AutoGradMode grad(n.grad_mode);
     struct RestoreSettings {
@@ -8597,10 +12565,20 @@ void execute_node(DeferredNode& n) {
       ~RestoreSettings() { g_current_device = device; }
     } restore;
     g_current_device = n.device;
-    const auto zero_target = prepare_zero_write_version(n, stack);
-    if (n.optimizer) execute_planned_optimizer(n.op, &stack, *n.optimizer);
-    else if (n.prepared_results) publish_prepared_node_results(n, stack);
-    else n.op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), &stack);
+    const auto write_target = prepare_row_write_version(n, stack);
+    if (n.optimizer) {
+      ScopedNativeSpan call("deferred.optimizer");
+      execute_planned_optimizer(n.op, &stack, *n.optimizer);
+    } else if (n.prepared_results) {
+      ScopedNativeSpan call("deferred.publish_results");
+      copy_route("npu","prepared rows publication");
+      publish_prepared_node_results(n, stack);
+    } else {
+      ScopedNativeSpan call("deferred.redispatch");
+      n.op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), &stack);
+    }
+    ScopedNativeSpan publish("deferred.adopt_result");
+    if(!copy_route_recorded)copy_route("eager","ordinary private-use dispatch");
     TORCH_INTERNAL_ASSERT(stack.size() == n.out_meta.size(), "XDNA lazy graph: return count");
     for (size_t j = 0; j < stack.size(); ++j) {
       if (n.out_meta[j].alias_arg >= 0) continue;
@@ -8610,11 +12588,11 @@ void execute_node(DeferredNode& n) {
       stack[j] = c10::IValue();
       adopt_result(so, n.out_meta[j], std::move(r), n.op);
     }
-    complete_zero_write_version(n, zero_target);
+    complete_row_write_version(n, write_target);
   } catch (const std::exception& e) {
     n.done = true;
     n.prepared_results.reset();
-    discard_zero_write_version(n);
+    discard_row_write_version(n);
     n.inputs.clear();
     n.after.clear();
     try {
@@ -8642,17 +12620,32 @@ void execute_node(DeferredNode& n) {
 // prologue per source).  src links point at the stage that produced an
 // input; an input with no link comes from outside the chain.
 namespace forward_exec { struct Handler; }
+at::Tensor pixel_linear_weight_cpu(const at::Tensor& weight, const pixel_linear::Matrix& matrix) {
+  const auto& columns=matrix.columns();
+  const int64_t count=weight.size(0),width=columns.physical_columns()/columns.pixels();
+  auto expanded=at::zeros({count,columns.pixels(),width},weight.options());
+  expanded.narrow(2,0,columns.channels()).copy_(weight.reshape({count,columns.channels(),columns.pixels()}).permute({0,2,1}));
+  auto values=expanded.reshape({count,columns.physical_columns()});
+  if (!matrix.transpose()) return values.reshape({count,columns.physical_columns(),1,1});
+  auto result=at::zeros({columns.physical_columns(),count,3,3},weight.options());
+  result.select(3,1).select(2,1).copy_(values.transpose(0,1));
+  return result;
+}
+
 struct ChainStage {
   const forward_exec::Handler* handler = nullptr;
   size_t node = 0;          // index into the flush's order
   int src = -1, src2 = -1;  // stages feeding it (-1: a tensor from outside)
-  bool im2col = false;      // Conv: a 1x1 conv of its input's im2col (im2col_operands)
+  bool im2col = false;      // Conv: a 1x1 conv of its input's im2col (im2col_input)
   bool tconv = false;       // Conv: a 4x4 stride-2 transposed conv (step_plan::tconv_node)
   bool phase_rows = false;  // Conv: stride 2 reading the phase run's rows (step_plan::Stage::phase_rows)
   bool copy_input = false;  // Conv reading parts: also copies its input into zero-padded rows (Stage::copy_input)
   int64_t combine = 0;      // Add: its sources' operations (step_plan::Stage::combine)
   bool total = false;       // Mean: an fp32 sum's total (step_plan::Stage::total)
-  std::optional<channel_writes::Initialization> channel_init;
+  std::optional<row_initialization::Initialization> row_init;
+  std::array<std::optional<row_input_projection::Declaration>, 2> input_projections;
+  std::optional<window_stream::UnfoldPixels> pixel_unfold;
+  std::optional<pixel_linear::Matrix> pixel_matrix;
   unary_parameters::Outputs unary_outputs = unary_parameters::Outputs::Value;
   bool subtract = false;    // Add: a - b (step_plan::Stage::subtract)
   std::string scalar;       // Add: x op constant (step_plan::Stage::scalar)
@@ -8690,11 +12683,463 @@ ChainDryRun& chain_dry_run() {
 // Runs `root` and every recorded node it depends on, in record order.
 #include "step_planner.inc"
 
+#include "slice_sum_handoff.h"
 #include "chain_executor.inc"
+#include "norm_execution.inc"
+#include "composite_execution.inc"
+#include "tiled_pool_execution.inc"
+#include "max_pool_stripe_execution.inc"
+#include "tiled_pool_backward_execution.inc"
+#include "adaptive_pool_execution.inc"
+#include "float_loss_execution.inc"
+#include "bf16_mse_execution.inc"
+#include "threshold_backward_rows_execution.inc"
+#include "column_bias_execution.inc"
+#include "bn_running_execution.inc"
+#include "scalar_fold_execution.inc"
+#include "float_ce_execution.inc"
+#include "image_linear_execution.inc"
+#include "dense_linear_execution.inc"
 
-// Shared structural plans contain metadata only. Both captured flushes and
-// one-node calls retain a snapshot outside this lock. Arenas are separate
-// execution resources and are created only by repeated captured flushes.
+namespace adam_engine {
+std::optional<RowGradient> row_gradient_input(const at::Tensor& gradient) {
+  if(!gradient.defined() || gradient.device().type()!=kXdnaType ||
+     gradient.scalar_type()!=at::kBFloat16 || gradient.is_neg() || gradient.is_conj()) return std::nullopt;
+  auto* allocation=xdna_allocation_of(gradient.storage().unsafeGetStorageImpl());
+  if(!allocation || allocation->pending_value.load(std::memory_order_acquire)) return std::nullopt;
+  {
+    std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+    if(allocation->pending_host_write) return std::nullopt;
+  }
+  const auto stamp=allocation_stamp(*allocation);
+  std::shared_ptr<const XdnaConvRows> rows;
+  std::array<int64_t,4> sizes,strides;
+  int64_t root_offset=0;
+  {
+    std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+    const auto& value=allocation->virtual_value;
+    if(!value || !ready_row_value(*value) || value->dtype!=gradient.dtype() ||
+       value->sizes.size()!=4 || value->strides.size()!=4 || value->storage_offset<0) return std::nullopt;
+    rows=value->rows;root_offset=value->storage_offset;
+    std::copy(value->sizes.begin(),value->sizes.end(),sizes.begin());
+    std::copy(value->strides.begin(),value->strides.end(),strides.begin());
+  }
+  const auto layout=chain_exec::describe_row_storage(*rows);
+  if(!layout || !rows->npu->bo || !allocation_matches(stamp,*allocation) ||
+     allocation->pending_value.load(std::memory_order_acquire) || gradient.storage_offset()<root_offset) return std::nullopt;
+  try {
+    row_gradient_layout::Source source{sizes,*layout};
+    // The completed value supplies the root. Only canonical logical element
+    // offsets permit an alias's storage indices to address that root.
+    if(!state_field_view::View(source.values,0,sizes,strides).identity())return std::nullopt;
+    const state_field_view::View read{source.values,gradient.storage_offset()-root_offset,
+        gradient.sizes().vec(),gradient.strides().vec()};
+    std::optional<state_field_view::View> view;
+    if(!read.identity() || read.sizes!=std::vector<int64_t>(sizes.begin(),sizes.end()))view=read;
+    return RowGradient{std::move(rows),{std::move(source),std::move(view)},stamp};
+  } catch(const std::invalid_argument&) { return std::nullopt; }
+    catch(const std::overflow_error&) { return std::nullopt; }
+}
+} // namespace adam_engine
+
+bool completed_gradient_rows(const at::Tensor& tensor) {
+  return adam_engine::row_gradient_input(tensor).has_value();
+}
+
+struct DwInputPreparation {
+  enum class Role { Input, Gradient };
+  struct Operand {
+    Role role;
+    chain_exec::StateRowsRead read;
+    std::optional<state_field_mapping::Read> projection;
+    std::shared_ptr<const program_selection::Program> program;
+  };
+  std::vector<dw_stream::Plan> geometries;
+  std::vector<Operand> operands;
+  struct CompositeOperand {
+    Role role;
+    step_graph::Read read;
+    flat_composite::Layout layout;
+    size_t piece;
+    std::optional<chain_exec::RowProjection> projection;
+    std::shared_ptr<const program_selection::Program> program;
+  };
+  std::vector<CompositeOperand> composites;
+  struct RowOperand {
+    Role role;
+    step_graph::Read read;
+    window_inputs::RowStorage source,output;
+    row_copy::Plan copy;
+    std::shared_ptr<const program_selection::Program> program;
+    bool optional_copy=false;
+  };
+  std::vector<RowOperand> rows;
+};
+
+void declare_dw_input_formats(const dw_execution::Declaration& declaration,
+    const step_graph::Dataflow& flow, row_declarations::Table& values) {
+  const auto inputs = dw_execution::field_inputs(declaration.recipe);
+  if (!inputs || inputs->geometry.work.recipe.cochunks < 2 || inputs->geometry.work.recipe.strips != 1)
+    return;
+  const auto identity = inputs->order == dw_execution::FieldInputOrder::Transposed
+      ? declaration.inputs.input : declaration.inputs.gradient;
+  if (identity.reader < 0 || identity.operand < 0) return;
+  if (const auto* read = flow.read(size_t(identity.reader), size_t(identity.operand)); read && flow.output(*read))
+    values.accept_input(size_t(identity.reader), read->argument, row_declarations::Formats::Co128Affine);
+}
+
+std::shared_ptr<DwInputPreparation> describe_dw_field_inputs(const dw_execution::Declaration& declaration,
+    const step_graph::Dataflow& flow,const std::vector<std::shared_ptr<DeferredNode>>& order,
+    const row_declarations::Table& values) {
+  const auto inputs=dw_execution::field_inputs(declaration.recipe);
+  if (!inputs) return {};
+  const auto& native=inputs->geometry;
+  auto result=std::make_shared<DwInputPreparation>();result->geometries.push_back(native.work.recipe);
+  if (inputs->padded && inputs->padded->work.recipe.strips==1) result->geometries.push_back(inputs->padded->work.recipe);
+  if (inputs->stem && inputs->stem->work.recipe.strips==1) result->geometries.push_back(inputs->stem->work.recipe);
+  const auto append=[&](DwInputPreparation::Role role,gradient_source::Read identity) {
+    if (identity.reader<0 || size_t(identity.reader)>=order.size() || identity.operand<0) return;
+    const auto* read=flow.read(size_t(identity.reader),size_t(identity.operand));
+    if (!read) return;
+    torch::jit::Stack stack;
+    if (!node_arguments(*order[size_t(identity.reader)],stack)) return;
+    const auto& tensor=adam_engine::tensor_argument_at(read->argument,stack,0);
+    if (!tensor.defined() || tensor.dim()!=4) return;
+    const chain_exec::Grid grid(tensor.size(0),tensor.size(2),tensor.size(3));
+    if (role == DwInputPreparation::Role::Gradient && read->producer) {
+      if (const auto index = flow.output(*read)) {
+        const row_declarations::Output output{*read->producer, *index};
+        if (values.requires_co128(output)) {
+          TORCH_CHECK(values.accepted_output(output) != row_declarations::Formats::None,
+                      "dW co128-affine dY conflicts with another reader's format");
+          if (const auto* rows = row_declarations::primary_rows(values, flow, *read))
+            TORCH_CHECK(row_declarations::co128_affine(rows->value.rows, tensor.size(1)),
+                        "dW co128-affine dY conflicts with its producer's raster layout");
+        }
+      }
+    }
+    const auto append_rows=[&]() {
+      const auto& geometry=native.work.recipe;
+      if(geometry.real_cin%64 || geometry.cout%64 || !step_graph::contiguous(read->view) || read->view.offset)return false;
+      const bool input=role==DwInputPreparation::Role::Input;
+      if(input && !geometry.stride2) {
+        const auto* sampled=std::get_if<dw_execution::SampledInput>(&inputs->input_map);
+        if(!sampled || sampled->steps!=std::array<int64_t,4>{1,1,1,1} || geometry.cin!=geometry.real_cin)return false;
+      }
+      const int64_t factor=input && geometry.stride2?2:1;
+      if(read->view.sizes!=std::vector<int64_t>{geometry.batch,input?geometry.real_cin:geometry.cout,
+          factor*geometry.h,factor*geometry.w} || read->view.dtype!="BFloat16" || !read->view.xdna)return false;
+      std::optional<window_inputs::RowStorage> source;
+      if(const auto* declared=row_declarations::primary_rows(values,flow,*read)) {
+        if(row_declarations::same_view(declared->view,read->view))source=declared->value.rows;
+      } else if(!read->producer) {
+        if(auto ready=chain_exec::capture_row_storage(tensor.storage().unsafeGetStorageImpl()))
+          if(row_declarations::same_view(ready->view,read->view))source=chain_exec::describe_row_storage(ready->rows);
+      }
+      if(!source)return false;
+      const bool single=geometry.strips==1 && !geometry.stride2;
+      if(!single && !(geometry.stride2 && geometry.strips>1))return false;
+      auto copy=single?row_copy::dw_sanitize(geometry,input,*source):row_copy::dw_gather(geometry,input,*source);
+      result->rows.push_back({role,*read,*source,row_copy::dw_output(geometry,
+          input?geometry.cin:geometry.cout),std::move(copy),{},single});
+      return true;
+    };
+    if(native.work.recipe.strips>1) {append_rows();return;}
+    if (auto field=chain_exec::describe_state_rows_read(grid,flow,order,*read,tensor,chain_exec::StateRowsMode::Raw)) {
+      std::optional<state_field_mapping::Read> projection;
+      const auto* phases=std::get_if<dw_execution::PhaseInput>(&inputs->input_map);
+      const auto* sampled=std::get_if<dw_execution::SampledInput>(&inputs->input_map);
+      const auto* columns=std::get_if<dw_execution::ColumnInput>(&inputs->input_map);
+      if (role==DwInputPreparation::Role::Input && (phases || columns || sampled->steps!=std::array<int64_t,4>{1,1,1,1})) {
+        // Read authority stays original. Conversion independently maps into
+        // the effective dW input, without a synthetic phase-channel tensor.
+        const auto source=field->view ? *field->view : state_field_view::View(tensor.numel(),tensor.storage_offset(),
+            {tensor.size(0),tensor.size(1),tensor.size(2),tensor.size(3)},
+            {tensor.stride(0),tensor.stride(1),tensor.stride(2),tensor.stride(3)});
+        if (phases) projection=state_field_mapping::SpatialPhases(source,2,2,phases->channels);
+        else if (columns) projection=state_field_mapping::SpatialWindows(source,columns->kernel,columns->stride,columns->padding);
+        else projection=source.subsample(sampled->steps);
+        const auto& plan=native.work.recipe;
+        TORCH_CHECK(state_field_mapping::sizes(*projection)==dw_operand_geometry::Shape({plan.batch,plan.cin,plan.h,plan.w}),
+                    "dW field projection differs from its declared input");
+      }
+      result->operands.push_back({role,std::move(*field),std::move(projection),{}});
+    } else {
+      const auto* operation=read->producer && *read->producer<order.size() && order[*read->producer]->composite_recipe
+          ? &*order[*read->producer]->composite_recipe : nullptr;
+      const auto ready=operation?nullptr:completed_composite_root(tensor);
+      const auto* layout=operation?&operation->layout:ready?&ready->layout:nullptr;
+      const auto piece=layout?layout->piece(read->view):std::nullopt;
+      // Spatial remaps stay on their existing field path. A completed logical
+      // root authorizes exactly one explicit piece, never a guessed parent.
+      if(!piece) {append_rows();return;}
+      if(role==DwInputPreparation::Role::Input) {
+        const auto* sampled=std::get_if<dw_execution::SampledInput>(&inputs->input_map);
+        if(!sampled || sampled->steps!=std::array<int64_t,4>{1,1,1,1})return;
+      }
+      const auto& shape=layout->shapes[*piece];
+      const auto& geometry=native.work.recipe;
+      if(shape!=std::array<int64_t,4>{geometry.batch,role==DwInputPreparation::Role::Input?geometry.cin:geometry.cout,geometry.h,geometry.w})return;
+      step_graph::Tensor physical;physical.sizes.assign(shape.begin(),shape.end());
+      physical.strides={shape[1]*shape[2]*shape[3],shape[2]*shape[3],shape[3],1};
+      physical.dtype="BFloat16";
+      // This is private piece-buffer geometry (SID -1), not a view of the
+      // logical root allocation. Its read separately retains root identity.
+      std::optional<chain_exec::RowProjection> projection;
+      // Wide grids support direct rows, not the Materialize window kernel.
+      // No unsupported copy request may enter whole-step image selection.
+      if(grid.wp<=dw_stream::kMaxPackedWp)
+        projection=chain_exec::describe_projection({*read,std::move(physical),0,shape[1]},grid);
+      result->composites.push_back({role,*read,*layout,*piece,std::move(projection),{}});
+    }
+  };
+  const bool transposed=inputs->order==dw_execution::FieldInputOrder::Transposed;
+  append(DwInputPreparation::Role::Input,transposed ? declaration.inputs.gradient : declaration.inputs.input);
+  append(DwInputPreparation::Role::Gradient,transposed ? declaration.inputs.input : declaration.inputs.gradient);
+  return result->operands.empty() && result->composites.empty() && result->rows.empty() ? nullptr : result;
+}
+
+Conv3x3wDwInputs prepare_dw_field_inputs(const Conv3x3wDwPlan& geometry,Conv3x3wDwInputs published) {
+  Conv3x3wDwInputs result=std::move(published);
+  const auto preparation=g_lazy_running ? g_lazy_running->dw_inputs : nullptr;
+  if (!preparation) return result;
+  const bool matches=std::any_of(preparation->geometries.begin(),preparation->geometries.end(),[&](const auto& declared_geometry) {
+    return geometry.stride2==declared_geometry.stride2 && geometry.strips==declared_geometry.strips &&
+        geometry.strip_out==declared_geometry.strip_out && geometry.grid_w==declared_geometry.grid_w && geometry.batch==declared_geometry.batch &&
+        geometry.real_cin==declared_geometry.real_cin && geometry.cin==declared_geometry.cin && geometry.h==declared_geometry.h &&
+        geometry.w==declared_geometry.w && geometry.cout==declared_geometry.cout && geometry.wp==declared_geometry.wp && geometry.groups==declared_geometry.groups;
+  });
+  TORCH_CHECK(matches,"dW field preparation does not match its declared request");
+  const chain_exec::Grid grid(geometry.batch,geometry.h,geometry.w);
+  chain_exec::StreamList streams;
+  std::vector<std::unique_ptr<chain_exec::StateRowsInput>> values;
+  WeightUpdateOwners owners;
+  torch::jit::Stack original;
+  TORCH_CHECK(node_arguments(*g_lazy_running,original),"dW field conversion lost its original arguments");
+  for (const auto& operand:preparation->operands) {
+    // Published stem rows include real border pixels. Keep that captured format
+    // instead of substituting a zero-padded column map with the same shape.
+    if (operand.role==DwInputPreparation::Role::Input ? bool(result.input) : bool(result.gradient)) continue;
+    const auto& tensor=adam_engine::tensor_argument_at(operand.read.read.argument,original,0);
+    auto source=chain_exec::borrow_state_rows_read(operand.read,tensor);
+    if (!source) continue;
+    TORCH_CHECK(operand.program,"dW field input has no declared registration image");
+    const int64_t channels=operand.role==DwInputPreparation::Role::Input ? geometry.cin : geometry.cout;
+    auto mapping=operand.projection;
+    if (mapping)
+      if (const auto* phases=std::get_if<state_field_mapping::SpatialPhases>(&*mapping)) {
+        TORCH_CHECK(geometry.cin%4==0,"dW phase input has incomplete channel groups");
+        mapping=state_field_mapping::SpatialPhases(phases->source,2,2,geometry.cin/4);
+      }
+    auto value=std::make_unique<chain_exec::StateRowsInput>(std::move(*source),grid,channels,std::move(mapping));
+    value->lower(streams);owners.resize(streams.size(),operand.program);
+    auto rows=grid.row_value(value->rows,channels,0,true);
+    if (operand.role==DwInputPreparation::Role::Input) result.input=std::move(rows);
+    else result.gradient=std::move(rows);
+    values.push_back(std::move(value));
+  }
+  std::vector<std::pair<at::Tensor,allocation_version::Stamp>> row_versions;
+  std::vector<std::pair<std::shared_ptr<void>,std::shared_ptr<Conv3x3wPacked>>> row_buffers;
+  std::vector<chain_exec::Targets> row_targets;
+  chain_exec::StreamList row_streams;WeightUpdateOwners row_owners;
+  for(const auto& operand:preparation->rows) {
+    if(operand.optional_copy &&
+       (operand.role==DwInputPreparation::Role::Input ? bool(result.input) : bool(result.gradient)))continue;
+    TORCH_CHECK(operand.output.strips==geometry.strips && operand.output.wp==geometry.wp &&
+        operand.output.rows==geometry.batch*geometry.strips*(geometry.h+2)*geometry.wp,
+        "dW private strip geometry changed after declaration");
+    const auto& tensor=adam_engine::tensor_argument_at(operand.read.argument,original,0);
+    auto ready=chain_exec::capture_row_storage(tensor.storage().unsafeGetStorageImpl());
+    const auto storage=ready?chain_exec::describe_row_storage(ready->rows):std::nullopt;
+    TORCH_CHECK(ready && storage && !tensor.is_neg() && !tensor.is_conj() && tensor_view_matches(tensor,operand.read.view) &&
+        row_declarations::same_view(ready->view,operand.read.view) && row_copy::same(*storage,operand.source) &&
+        chain_exec::published_rows_current(tensor,*ready) && operand.program,"dW spatial gather lost its declared row source");
+    row_versions.emplace_back(tensor,ready->version);
+    if(operand.optional_copy) {
+      auto direct=conv_direct_input(tensor,true);
+      const int64_t channels=operand.role==DwInputPreparation::Role::Input?geometry.cin:geometry.cout;
+      if(direct && chain_exec::same_row_publication(*direct,ready->rows) &&
+          XdnaConv3x3wDwRuntime::describe_row_input(geometry,*direct,channels)) {
+        if(operand.role==DwInputPreparation::Role::Input)result.input=std::move(direct);else result.gradient=std::move(direct);
+        continue;
+      }
+    }
+    auto buffer=acquire_npu_out(operand.output.bytes);
+    std::memset(buffer->ptr,0,buffer->bytes);
+    TORCH_CHECK(shim_bo_sync_to_device(buffer->bo)==0,"dW private row initialization failed");
+    row_streams.push_back({"copy",program_stream::catalogue().submission_key("copy",operand.copy.copy_key()),operand.copy.copy_args()});row_owners.push_back(operand.program);
+    chain_exec::Targets targets;targets[0]={{ready->rows.npu->bo,0}};targets[2]={{buffer->bo,0}};
+    row_targets.push_back(std::move(targets));
+    auto rows=std::make_shared<XdnaConvRows>();const auto& layout=operand.output;
+    rows->buffer=buffer;rows->npu=buffer.get();rows->base=static_cast<const uint16_t*>(buffer->ptr)+layout.base;
+    rows->strips=layout.strips;rows->strip_out=geometry.strip_out;rows->wp=layout.wp;rows->rows=layout.rows;
+    rows->row_stride=layout.row_stride;rows->block_stride=layout.block_stride;rows->margin=layout.margin;
+    rows->zero_padding=true;rows->zero_channels=true;
+    if(operand.role==DwInputPreparation::Role::Input)result.input=rows;else result.gradient=rows;
+    row_buffers.emplace_back(ready->rows.buffer,std::move(buffer));
+  }
+  std::vector<chain_exec::RowProjection> composite_values;
+  std::vector<std::pair<at::Tensor,std::shared_ptr<const CompletedCompositeRoot>>> composite_sources;
+  for(const auto& operand:preparation->composites) {
+    if(operand.role==DwInputPreparation::Role::Input ? bool(result.input) : bool(result.gradient))continue;
+    const auto& tensor=adam_engine::tensor_argument_at(operand.read.argument,original,0);
+    auto root=completed_composite_root(tensor);
+    TORCH_CHECK(root && tensor_view_matches(tensor,operand.read.view) && root->layout.same(operand.layout) &&
+        root->layout.piece(operand.read.view)==std::optional<size_t>{operand.piece},"completed composite read/version changed");
+    const auto& piece=root->pieces.at(operand.piece);
+    const int64_t channels=operand.role==DwInputPreparation::Role::Input ? geometry.cin : geometry.cout;
+    composite_sources.emplace_back(tensor,root);
+    if(XdnaConv3x3wDwRuntime::describe_row_input(geometry,*piece,channels)) {
+      // Capture the exact private piece, never attach it as whole-root rows.
+      // The existing CapturedDwRows path rechecks and binds its real strides.
+      if(operand.role==DwInputPreparation::Role::Input)result.input=piece;else result.gradient=piece;
+      continue;
+    }
+    TORCH_CHECK(operand.projection,"completed composite piece has neither direct rows nor a supported copy prefix");
+    auto projection=*operand.projection;
+    projection.rows=grid.out(projection.output);
+    chain_exec::OutsideSource source;source.rs=root->pieces[operand.piece]->row_stride;
+    for(int64_t block=0;block<chain_exec::Grid::blocks(projection.read.channels);++block) {
+      auto target=grid.npu_rows(*root->pieces[operand.piece],projection.read.channels,0,block);
+      TORCH_CHECK(target,"completed composite piece does not match its declared dW grid");source.at.push_back(*target);
+    }
+    TORCH_CHECK(operand.program && chain_exec::bind_projection_input(projection,source),"composite row bridge has no selected source/program");
+    chain_exec::prepare_projection_packet(projection,grid);
+    chain_exec::lower_projection(projection,streams);owners.resize(streams.size(),operand.program);
+    // Materialize writes canonical 128-wide planes even for a narrow piece.
+    // Describe that private output, not the logical piece's 64-wide format.
+    auto rows=grid.row_value(projection.rows,projection.width(),128,true);rows->zero_channels=true;
+    if(operand.role==DwInputPreparation::Role::Input)result.input=std::move(rows);else result.gradient=std::move(rows);
+    composite_values.push_back(std::move(projection));
+  }
+  const size_t row_first=streams.size();
+  streams.insert(streams.end(),row_streams.begin(),row_streams.end());owners.insert(owners.end(),row_owners.begin(),row_owners.end());
+  step_schedule::Kernels declared;
+  for (const auto& operand:preparation->operands) declared.emplace_back(operand.read.needs,true);
+  for(const auto& operand:preparation->composites)
+    if(operand.projection)declared.emplace_back(operand.projection->tiles.front().work.needs,true);
+  for(const auto& operand:preparation->rows)declared.emplace_back(program_stream::catalogue().select("copy",std::nullopt).needs,operand.optional_copy);
+  program_stream::validate_schedule(declared,streams,program_stream::catalogue());
+  const auto recheck_composites=[&] {
+    for(const auto& [tensor,root]:composite_sources)
+      TORCH_CHECK(completed_composite_root(tensor)==root,"composite root changed during its private row registration");
+  };
+  const auto recheck_rows=[&] {
+    for(const auto& [tensor,version]:row_versions)
+      TORCH_CHECK(allocation_matches(version,*allocation_from_tensor(tensor)),"dW row source changed during its private preparation");
+  };
+  recheck_composites();recheck_rows();
+  if (streams.empty()) return result;
+  std::vector<chain_exec::Targets> targets(streams.size());
+  for(size_t i=0;i<row_targets.size();++i)targets.at(row_first+i)=std::move(row_targets[i]);
+  for (const auto& value:values) value->bind(targets);
+  for(const auto& value:composite_values)chain_exec::bind_projection_output(value,grid,targets);
+  // These private rows capture this source version at the original backward
+  // event. The job owns them until deferred dW finishes, not the mutable S.
+  ShimBo* base=!row_buffers.empty()?row_buffers.front().second->bo:values.empty()?composite_values.front().rows->bo:values.front()->rows->bo;
+  submit_weight_update(streams,targets,owners,base,"npu_conv3x3w.dw.field_rows");
+  recheck_rows();recheck_composites();
+  return result;
+}
+
+std::optional<at::Tensor> try_read_row_scalar(const at::Tensor& tensor) {
+  if(!tensor.defined() || !is_xdna(tensor) || tensor.scalar_type()!=at::kBFloat16 || tensor.numel()!=1 ||
+      tensor.storage().nbytes()<=tensor.element_size() || tensor.is_neg() || tensor.is_conj())return std::nullopt;
+  // This is the original scalar CPU read event. Raw lookup never resolves a
+  // future graph or changes the parent's live row value into a host image.
+  auto rows=chain_exec::capture_row_storage(tensor.storage().unsafeGetStorageImpl());
+  if(!rows)return std::nullopt;
+  const auto point=row_scalar_read::project(prepared_output_view(tensor),rows->view);
+  return point ? chain_exec::read_published_scalar(tensor,*point,*rows) : std::nullopt;
+}
+
+// Captured physical planning is separate from the logical plan: a boundary
+// can publish a different representation without changing its logical view.
+struct StepValueMetadata {
+  std::string bindings;
+  row_declarations::Table values;
+  step_schedule::Declarations schedule;
+  step_schedule::Positions positions;
+  std::vector<size_t> kernel_counts;
+  std::vector<chain_exec::ExecBase::RowRecipe> handoffs;
+  std::vector<chain_exec::SavedRequirements> saved;
+  std::map<size_t,DwInputPreparation> dw_inputs;
+  chain_exec::StepSelection selection;
+  bool assigned = false;
+};
+using PreparedExecutors = std::multimap<size_t, std::unique_ptr<chain_exec::ExecBase>>;
+
+std::string step_value_bindings(const std::vector<std::shared_ptr<DeferredNode>>& order,
+                                const PreparedExecutors& prepared) {
+  std::string key;
+  const auto number=[&](auto v){ key.append(reinterpret_cast<const char*>(&v),sizeof(v)); };
+  const auto dimensions=[&](const auto& dims){ number(dims.size());for(int64_t d:dims)number(d); };
+  const auto geometry=[&](const window_inputs::RowStorage& rows){
+    number(rows.strips);number(rows.wp);number(rows.rows);number(rows.row_stride);
+    number(rows.block_stride);number(rows.margin);number(rows.base);number(rows.bytes);
+  };
+  number(prepared.size());
+  for (const auto& [event,exec]:prepared) {
+    number(event);number(bool(exec));
+    if (exec) { const std::string_view name=typeid(*exec).name();number(name.size());key.append(name); }
+  }
+  // Inspect current owner metadata without resolving any producer or retaining
+  // any storage. Shapes, alias ids and modes themselves are in structure_key.
+  for (const auto& node:order) {
+    torch::jit::Stack args;
+    const bool live=node_arguments(*node,args);
+    number(live);
+    if (!live) continue;
+    for (const auto& iv:args) for_each_tensor(iv,[&](const at::Tensor& tensor){
+      number(tensor.defined());
+      if (!tensor.defined()) return;
+      number(tensor.is_neg());number(tensor.is_conj());
+      if (!is_xdna(tensor)) return;
+      auto* storage=tensor.storage().unsafeGetStorageImpl();
+      auto* allocation=xdna_allocation_of(storage);
+      number(bool(allocation));
+      if (!allocation) return;
+      number(tensor.storage().nbytes());number(allocation->bytes);number(bool(allocation->bo));
+      number(bool(allocation->pending_value.load(std::memory_order_acquire)));
+      { std::lock_guard<std::mutex> lock(allocation->pending_mutex);number(bool(allocation->pending_host_write)); }
+      { std::lock_guard<std::mutex> lock(allocation->virtual_mutex);number(bool(allocation->virtual_value)); }
+      const auto rows=chain_exec::capture_row_storage(storage);
+      number(bool(rows));
+      if (rows) {
+        dimensions(rows->view.sizes);dimensions(rows->view.strides);number(rows->view.offset);
+        number(rows->rows.zero_channels);
+        const auto layout=chain_exec::describe_row_storage(rows->rows);
+        number(bool(layout));if(layout)geometry(*layout);
+      }
+      const auto indices=tiled_pool_exec::completed_indices(tensor);
+      number(bool(indices));if(indices)geometry(indices->layout);
+      const auto composite=completed_composite_root(tensor);
+      number(bool(composite));
+      if (composite) { number(composite->layout.shapes.size());for(const auto& shape:composite->layout.shapes)dimensions(shape); }
+      const auto field=state_rows_operand(tensor);
+      number(bool(field));
+      if (field) {
+        number(field->field->values);number(size_t(field->field->field));
+        const auto* native=std::get_if<state_fields::Native>(&field->field->order);
+        number(bool(native));if(native){number(native->cin);number(native->cout);}
+        const auto* dense=std::get_if<state_fields::Dense>(&field->field->order);
+        number(bool(dense));if(dense){number(dense->k);number(dense->o);
+          number(dense->fold?dense->fold->channels():0);number(dense->fold?dense->fold->pixels():0);}
+        number(field->view.has_value());
+        if (const auto& view=field->view) {
+          number(view->root_values);number(view->offset);dimensions(view->sizes);dimensions(view->strides);
+        }
+        number(bool(field->transform));
+        if(field->transform){number(int(field->transform->act));number(field->transform->slope);}
+      }
+      number(bool(adam_engine::flat_parameter_input(tensor)));
+    });
+  }
+  return key;
+}
+
+// Shared structural plans contain metadata only. Arenas are separate
+// execution resources, selected on the first qualifying captured flush.
 std::atomic<uint64_t> g_step_plan_cache_hits{0}, g_step_plan_cache_misses{0};
 struct StepPlanCache {
   struct Entry {
@@ -8702,6 +13147,10 @@ struct StepPlanCache {
     std::shared_ptr<ReplayArena> arena;
     uint64_t flushes = 0, last = 0;
     std::shared_ptr<chain_exec::StepSelection> selection = std::make_shared<chain_exec::StepSelection>();
+    // Even when a declined executor prevents caching row recipes, image
+    // choice is reusable after exact comparison of the current kernel runs.
+    std::shared_ptr<chain_exec::StepSelection> flush_selection = std::make_shared<chain_exec::StepSelection>();
+    std::shared_ptr<std::shared_ptr<StepValueMetadata>> values = std::make_shared<std::shared_ptr<StepValueMetadata>>();
   };
   static constexpr size_t kPlans = 64, kArenas = 4;
   std::mutex mutex;
@@ -8709,15 +13158,19 @@ struct StepPlanCache {
   uint64_t clock = 0, revision = 0;
 
   // Call with mutex held. Build failures leave the previous cache intact.
-  Entry& get(const step_plan::Graph& graph) {
-    auto key = std::to_string(revision) + ":" + step_plan::structure_key(graph);
+  Entry& get(const step_plan::Graph& graph,const row_initialization::ReadyParents& ready_parents={},
+             std::shared_ptr<const step_graph::Dataflow> provenance={}) {
+    ScopedNativeSpan lookup("plan.cache_lookup");
+    auto key = std::to_string(revision) + ":" + step_plan::structure_key(graph,ready_parents);
     auto found = entries.find(key);
+    lookup.finish();
     if (found != entries.end()) {
       found->second.last = ++clock;
       g_step_plan_cache_hits.fetch_add(1, std::memory_order_relaxed);
       return found->second;
     }
-    auto plan = std::make_shared<const step_plan::Plan>(step_plan::plan_step(graph));
+    ScopedNativeSpan span("plan.cache_miss_build");
+    auto plan = std::make_shared<const step_plan::Plan>(step_plan::plan_step(graph,ready_parents,std::move(provenance)));
     if (entries.size() >= kPlans) {
       auto lru = entries.end();
       for (auto entry = entries.begin(); entry != entries.end(); ++entry)
@@ -8729,6 +13182,27 @@ struct StepPlanCache {
     auto& entry = entries.emplace(std::move(key), Entry{std::move(plan), nullptr, 0, ++clock}).first->second;
     g_step_plan_cache_misses.fetch_add(1, std::memory_order_relaxed);
     return entry;
+  }
+
+  // Call with mutex held. Recording starts with this qualifying flush, not
+  // the repeat. A nested invocation cannot rewind an already active arena.
+  std::shared_ptr<ReplayArena> acquire_arena(Entry& current) {
+    if (current.arena && current.arena->active.load()) return {};
+    ++current.flushes;
+    if (current.arena) return current.arena;
+    size_t count=0;
+    auto oldest=entries.end();
+    for(auto it=entries.begin();it!=entries.end();++it) {
+      if (!it->second.arena) continue;
+      ++count;
+      if (it->second.arena->active.load()) continue;
+      if (oldest==entries.end() || it->second.last<oldest->second.last) oldest=it;
+    }
+    if (count>=kArenas) {
+      if (oldest==entries.end()) return {};
+      oldest->second.arena.reset();
+    }
+    return current.arena=std::make_shared<ReplayArena>();
   }
 
   // Publication advances policy identity without deleting an active arena or
@@ -8797,17 +13271,24 @@ void run_lazy_result(DeferredNode& n, LazyResult kind) {
 // Chooses the images of a step's kernels, once per structure (reused while its
 // kernels' requirements stay the same). False when no verified image set
 // covers them: those kernels then run on the host.
-bool choose_step_images(const step_schedule::Kernels& kernels, chain_exec::StepSelection& selection) {
-  std::vector<program_partition::Requirement> requirements;
-  for (const auto& kernel : kernels) requirements.push_back(kernel.needs);
+bool choose_step_images(const step_schedule::KernelReferences& kernels, chain_exec::StepSelection& selection) {
+  auto runs = step_schedule::selection_runs(kernels);
+  const auto& requirements = runs.requirements;
+  const auto& lengths = runs.lengths;
   const auto same = [](const program_partition::Requirement& a, const program_partition::Requirement& b) {
     return a.profile == b.profile && a.capabilities == b.capabilities;
   };
   if (requirements.empty()) return false;
-  if (!std::equal(requirements.begin(), requirements.end(), selection.requirements.begin(), selection.requirements.end(), same)) {
-    // Decided once per structure. A failed compiler job is missing coverage, not a
-    // resource split: this structure's chains run on the host for this process.
+  if (selection.programs.empty() || runs.fingerprint != selection.requirements_fingerprint || lengths != selection.requirement_lengths ||
+      !std::equal(requirements.begin(), requirements.end(), selection.requirements.begin(), selection.requirements.end(), same)) {
+    if (lazy_debug())
+      std::fprintf(stderr, "lazy image selection: schedule=%zx kernels=%zu runs=%zu\n",
+                   runs.fingerprint, kernels.size(), requirements.size());
+    // A published image assignment is reusable. Failure is not a structural
+    // result and must not prevent a later flush from choosing available images.
     selection.requirements = requirements;
+    selection.requirement_lengths = lengths;
+    selection.requirements_fingerprint = runs.fingerprint;
     selection.programs.clear();
     const auto service = program_compiler_service();
     if (!service) return false;
@@ -8816,7 +13297,8 @@ bool choose_step_images(const step_schedule::Kernels& kernels, chain_exec::StepS
       const auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result);
       TORCH_CHECK(ready, "no verified program set covers this step");
       std::map<size_t, std::shared_ptr<const chain_exec::SelectedProgram>> chosen;
-      for (const size_t index : ready->programs) {
+      for (size_t entry = 0; entry < ready->programs.size(); ++entry) {
+        const size_t index = ready->programs[entry];
         auto& program = chosen[index];
         if (!program) {
           const auto& canonical = plan.choice.candidates.at(index).identity;
@@ -8826,7 +13308,7 @@ bool choose_step_images(const step_schedule::Kernels& kernels, chain_exec::StepS
               program_kernel::Identity::compiled((image.directory / "program.xclbin").string(), image.outcome.source_identity,
                                                  image.outcome.request_identity, built.static_identity)});
         }
-        selection.programs.push_back(program);
+        selection.programs.insert(selection.programs.end(), lengths[entry], program);
       }
     } catch (const std::exception& error) {
       selection.programs.clear();
@@ -8837,14 +13319,49 @@ bool choose_step_images(const step_schedule::Kernels& kernels, chain_exec::StepS
   return !selection.programs.empty();
 }
 
+void assign_dw_images(DwInputPreparation* inputs,step_schedule::ProducerPosition positions,
+                      const step_schedule::Producer& schedule,const chain_exec::StepSelection& selection,
+                      std::shared_ptr<const program_selection::Program>& deferred) {
+  if (!schedule.deferred.empty()) deferred=selection.programs.at(positions.deferred);
+  const size_t copies=inputs ? size_t(std::count_if(inputs->composites.begin(),inputs->composites.end(),
+      [](const auto& operand){return operand.projection.has_value();})) : 0;
+  TORCH_CHECK((inputs ? inputs->operands.size()+copies+inputs->rows.size() : 0)==schedule.registration.size(),
+              "dW input schedule differs from its declaration");
+  if (inputs) {
+    size_t position=positions.registration;
+    for(auto& operand:inputs->operands)operand.program=selection.programs.at(position++);
+    for(auto& operand:inputs->composites) {
+      operand.program.reset();
+      if(operand.projection)operand.program=selection.programs.at(position++);
+    }
+    for(auto& operand:inputs->rows)operand.program=selection.programs.at(position++);
+  }
+}
 // An optimizer step's images at its schedule position: one per packed
 // parameter (deferred_schedule order), then the flat arena's.
-void assign_optimizer_images(optimizer_execution::Invocation& optimizer, size_t position, size_t count,
-                             const chain_exec::StepSelection& selection) {
-  TORCH_CHECK(optimizer.parameters.size() + !optimizer.flat.empty() == count, "optimizer schedule does not match its plan");
+void assign_optimizer_images(optimizer_execution::Invocation& optimizer, step_schedule::OptimizerPosition positions,
+                             const step_schedule::Optimizer& schedule, const chain_exec::StepSelection& selection) {
+  const size_t gradients=size_t(!optimizer.parameters.empty() || !optimizer.flat.empty());
+  const size_t position = positions.update+gradients, count = schedule.update.size();
+  TORCH_CHECK(schedule.before_claims.size() == (gradients ? 2 : 0), "optimizer needs preservation and state-input prefix declarations");
+  const bool parameter_packing=optimizer.has_parameter_packing();
+  const size_t dense=optimizer.dense.empty()?0:2;
+  const size_t native_conv=!optimizer.parameters.empty(), resident_four=optimizer.has_resident_four();
+  TORCH_CHECK(gradients+optimizer.parameters.size() + !optimizer.flat.empty() + parameter_packing + native_conv + resident_four + dense == count,
+              "optimizer schedule does not match its plan");
+  optimizer.gradient_program=gradients ? selection.programs.at(positions.update) : nullptr;
+  optimizer.preservation_program = gradients ? selection.programs.at(positions.before_claims) : nullptr;
+  optimizer.state_input_program = gradients ? selection.programs.at(positions.before_claims+1) : nullptr;
   const size_t packed = optimizer.parameters.size();
   optimizer.programs.assign(selection.programs.begin() + position, selection.programs.begin() + position + packed);
   if (!optimizer.flat.empty()) optimizer.flat_program = selection.programs.at(position + packed);
+  if(parameter_packing) optimizer.parameter_pack_program=selection.programs.at(position+packed+size_t(!optimizer.flat.empty()));
+  if(native_conv)optimizer.conv_update_program=selection.programs.at(positions.update+count-dense-resident_four-1);
+  if(resident_four)optimizer.conv4_update_program=selection.programs.at(positions.update+count-dense-1);
+  if(dense) {
+    optimizer.dense_ingress_program=selection.programs.at(positions.update+count-2);
+    optimizer.dense_update_program=selection.programs.at(positions.update+count-1);
+  }
 }
 
 // Chooses this structure's programs from its declared kernels, before any graph
@@ -8852,15 +13369,33 @@ void assign_optimizer_images(optimizer_execution::Invocation& optimizer, size_t 
 template <class Order>
 void select_step_programs(const execution_pipeline::Timeline& timeline, const step_schedule::Declarations& schedule,
                           std::multimap<size_t, std::unique_ptr<chain_exec::ExecBase>>& prepared,
-                          chain_exec::StepSelection& selection, Order& order) {
-  step_schedule::Positions positions;
-  const auto kernels = step_schedule::compose(timeline, schedule, &positions);
-  if (!choose_step_images(kernels, selection)) return;
+                          chain_exec::StepSelection& selection, Order& order, StepValueMetadata* metadata=nullptr,
+                          chain_exec::StepSelection* previous_flush=nullptr) {
+  step_schedule::Positions local_positions;
+  auto& positions=metadata ? metadata->positions : local_positions;
+  bool assigned=metadata && metadata->assigned && !selection.programs.empty();
+  if (!assigned) {
+    positions={};
+    const auto kernels=step_schedule::compose_references(timeline, schedule, &positions);
+    auto& candidate = previous_flush ? *previous_flush : selection;
+    assigned=choose_step_images(kernels, candidate);
+    if (assigned && previous_flush) selection = candidate;
+    if(metadata)metadata->assigned=assigned;
+  }
+  if (!assigned) {
+    if(lazy_debug())for(const auto& [start,execution]:prepared)
+      if(const auto* loss=dynamic_cast<const float_loss_exec::Exec*>(execution.get());
+          loss && loss->operation.mode==float_loss_plan::Mode::LogSigmoid)
+        std::fprintf(stderr,"lazy Float #%lu mode=%u whole-step image selection failed\n",
+            (unsigned long)order.at(loss->node)->seq,unsigned(loss->operation.mode));
+    return;
+  }
   size_t next = 0;
   for (auto& [start, execution] : prepared) {
     if (!execution) continue;
-    const size_t first = positions.submissions.at(next++);
-    const size_t count = execution->declared_kernels().size();
+    const size_t first = positions.submissions.at(next);
+    const size_t count = metadata ? metadata->kernel_counts.at(next) : execution->declared_kernels().size();
+    ++next;
     if (!count) continue;
     execution->selected_kernels.assign(selection.programs.begin() + first, selection.programs.begin() + first + count);
     const auto& program = selection.programs.at(first);
@@ -8869,16 +13404,17 @@ void select_step_programs(const execution_pipeline::Timeline& timeline, const st
       chain_exec::g_split_submissions.fetch_add(1, std::memory_order_relaxed);
   }
   for (const auto& [node, position] : positions.producers)
-    if (!schedule.producers.at(node).empty()) order[node]->dw_program = selection.programs.at(position);
+    assign_dw_images(order[node]->dw_inputs.get(),position,schedule.producers.at(node),selection,order[node]->dw_program);
   for (const auto& [node, position] : positions.optimizers) {
     auto& optimizer = order[node]->optimizer;
     TORCH_CHECK(optimizer, "optimizer schedule does not match its plan");
-    assign_optimizer_images(*optimizer, position, schedule.optimizers.at(node).size(), selection);
+    assign_optimizer_images(*optimizer, position, schedule.optimizers.at(node), selection);
   }
 }
 
 // Several roots at once (a full flush): one order, so chains across them match.
 void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
+  ScopedNativeSpan gather("plan.collect_graph");
   std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
   std::vector<std::shared_ptr<DeferredNode>> order, todo;
   std::unordered_set<DeferredNode*> seen;
@@ -8913,10 +13449,15 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   }
   std::sort(order.begin(), order.end(),
             [](const auto& a, const auto& b) { return a->seq < b->seq; });
+  gather.finish();
   if (order.empty()) return;
   for (const auto& node : order) {
     node->optimizer.reset();
     node->dw_recipe.reset();
+    node->dw_inputs.reset();
+    node->logical_bf16_outputs.clear();
+    node->logical_bf16_values.clear();
+    node->composite_recipe.reset();
     node->deferred_engine.reset();
     node->dw_program.reset();
   }
@@ -8926,8 +13467,25 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // everything it reads before that); their conv and add nodes are then done.
   std::multimap<size_t, ForwardChain> chains;
   std::multimap<size_t, BackwardChain> bchains;
+  std::vector<size_t> scalar_norms;
+  flat_composite::Operations composite_operations;
+  std::map<size_t,max_pool_plan::Operation> stripe_pools;
+  std::map<size_t,step_graph::Read> tiled_pools;
+  std::map<size_t,std::array<step_graph::Read,3>> tiled_pool_backwards;
+  std::map<size_t,adaptive_pool::SweepPlan> adaptive_pools;
+  std::map<size_t,adaptive_pool::SweepPlan> adaptive_float_pools;
+  std::map<size_t,float_loss_plan::Operation> float_losses;
+  std::map<size_t,bf16_mse_plan::Operation> bf16_mse_operations;
+  std::vector<size_t> threshold_backward_rows;
+  std::vector<size_t> conv_biases;
+  std::vector<size_t> bn_running_updates;
+  std::map<size_t,scalar_fold_plan::Operation> scalar_folds;
+  std::map<size_t,float_ce_plan::Operation> float_ce_operations;
+  std::map<size_t,image_linear::Plan> image_linears;
+  std::map<size_t,dense_linear::Logical> dense_linears;
+  std::map<size_t,dense_linear::Backward> dense_backwards;
+  std::map<size_t,dense_linear_exec::AddPlan> dense_adds;
   auto& cache = step_plan_cache();
-  auto* replays = &cache.entries;
   // Cache lifetime is not execution lifetime. Even an active flush can
   // release an older completed submission when the instruction heap is full.
   // A record's mutex, not the arena's active count, protects in-flight BOs.
@@ -8952,39 +13510,72 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   bool has_plan = false;
   std::shared_ptr<const execution_pipeline::Timeline> timeline;
   std::shared_ptr<const step_graph::Dataflow> provenance;
-  step_schedule::Declarations schedule;
-  std::shared_ptr<chain_exec::StepSelection> selection;
+  std::shared_ptr<const std::vector<dw_execution::Declaration>> dw_declarations;
+  std::shared_ptr<const step_plan::Plan> shape_plan;
+  std::shared_ptr<std::shared_ptr<StepValueMetadata>> value_slot;
+  std::shared_ptr<chain_exec::StepSelection> flush_selection;
   auto packing = std::make_shared<parameter_layout::Demands>();
   std::map<std::string, std::vector<std::pair<size_t,uint64_t>>> batch_scope;
   if (chain_dry_run().on || chain_exec_enabled()) {
     ScopedMappedCpu plan_phase("npu_chain.plan");
-    std::lock_guard<std::mutex> replays_lock(cache.mutex);
-    has_plan = chain_exec_enabled();
+    ScopedNativeSpan build_graph("plan.graph_metadata");
     const auto g = step_plan::graph_of(order);
-    auto& entry = cache.get(g);
+    build_graph.finish();
+    ScopedNativeSpan describe("plan.ready_boundaries");
+    chain_exec::ReadyCopyTargets boundaries;
+    std::unique_lock<std::mutex> replays_lock(cache.mutex,std::defer_lock);
+    for (;;) {
+      replays_lock.lock();
+      const auto revision=cache.revision;
+      const auto writes=step_plan::catalogue().value_writes;
+      replays_lock.unlock();
+      boundaries=chain_exec::describe_ready_copy_targets(g,order,writes);
+      replays_lock.lock();
+      if (revision==cache.revision) break;
+      replays_lock.unlock();
+    }
+    describe.finish();
+    has_plan = chain_exec_enabled();
+    auto& entry = cache.get(g,boundaries.parents,boundaries.provenance);
     // Only a flush with submissions needs an arena (the small flushes of host
     // reads would push the step's out).
-    const bool runs = std::any_of(entry.plan->subs.begin(), entry.plan->subs.end(),
-                                  [](const step_plan::Submission& sub) { return !sub.stages.empty(); });
-    if (chain_exec_enabled() && runs && ++entry.flushes >= 2) {
-      if (!entry.arena) {
-        size_t n = 0;
-        auto lru = replays->end();
-        for (auto j = replays->begin(); j != replays->end(); ++j) {
-          if (!j->second.arena) continue;
-          ++n;
-          if (j->second.arena->active.load() > 0) continue;  // an outer flush runs on it
-          if (lru == replays->end() || j->second.last < lru->second.last) lru = j;
-        }
-        if (n >= StepPlanCache::kArenas && lru != replays->end()) lru->second.arena.reset();
-        entry.arena = std::make_shared<ReplayArena>();
-      }
-      arena = entry.arena;
-    }
+    const bool runs = !entry.plan->optimizer_steps.empty() || !entry.plan->dw_declarations.empty() ||
+        std::any_of(entry.plan->subs.begin(), entry.plan->subs.end(),
+                    [](const step_plan::Submission& sub) { return !sub.stages.empty(); });
+    if (has_plan && runs) arena=cache.acquire_arena(entry);
     const auto& plan = *entry.plan;
+    if(!has_plan && lazy_debug())for(const auto& [node,operation]:plan.float_losses)
+      if(operation.mode==float_loss_plan::Mode::LogSigmoid)
+        std::fprintf(stderr,"lazy Float #%lu mode=%u executor skipped: chain disabled\n",
+            (unsigned long)order.at(node)->seq,unsigned(operation.mode));
     if (has_plan) {
       timeline = plan.timeline;
       provenance = plan.dataflow;
+      scalar_norms=plan.scalar_norms;
+      composite_operations=plan.composite_operations;
+      tiled_pools=plan.tiled_pools;
+      tiled_pool_backwards=plan.tiled_pool_backwards;
+      stripe_pools=plan.stripe_pools;
+      adaptive_pools=plan.adaptive_pools;
+      adaptive_float_pools=plan.adaptive_float_pools;
+      float_losses=plan.float_losses;
+      if(lazy_debug())for(size_t node=0;node<order.size();++node)
+        if(const auto* input=step_plan::T(g[node],0); input && input->dtype=="Float" &&
+            order[node]->op.schema().name()=="aten::log_sigmoid_forward" && !float_losses.count(node))
+          std::fprintf(stderr,"lazy Float #%lu mode=%u planner did not admit: %s\n",
+              (unsigned long)order[node]->seq,unsigned(float_loss_plan::Mode::LogSigmoid),plan.placement.at(node).c_str());
+      bf16_mse_operations=plan.bf16_mse_operations;
+      threshold_backward_rows=plan.threshold_backward_rows;
+      conv_biases=plan.conv_biases;
+      bn_running_updates=plan.bn_running_updates;
+      scalar_folds=plan.scalar_folds;
+      float_ce_operations=plan.float_ce_operations;
+      image_linears=plan.image_linears;
+      dense_linears=plan.dense_linears;
+      dense_backwards=plan.dense_backwards;
+      dense_adds=plan.dense_adds;
+      for(const auto& [node,recipe]:composite_operations)order.at(node)->composite_recipe=recipe;
+      dw_declarations={entry.plan,&plan.dw_declarations};
       for (const auto& producer : plan.deferred_producers) {
         order[size_t(producer.node)]->deferred_engine = producer.engine;
         batch_scope[producer.engine].push_back({size_t(producer.node), order[size_t(producer.node)]->seq});
@@ -8995,14 +13586,17 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
             [&](size_t producer) { return order.at(producer)->seq; }, packing, optimizer_execution::Origin::Captured);
       }
       for (const auto& dw : plan.dw_declarations) order[size_t(dw.node)]->dw_recipe = dw.recipe;
-      schedule = step_plan::deferred_schedule(plan);
-      selection = entry.selection;
+      shape_plan = entry.plan;
+      value_slot = entry.values;
+      flush_selection = entry.flush_selection;
     }
     for (const auto& sub : plan.subs) {
       if (sub.stages.empty()) continue;
       if (chain_dry_run().on) chain_dry_run().found.push_back(step_plan::describe_submission(g, plan, sub));
       if (lazy_debug()) {
-        std::fprintf(stderr, "lazy plan: %s %s\n", sub.executor.c_str(), step_plan::describe_submission(g, plan, sub).c_str());
+        const auto rss = execution_pipeline::parent_rss();
+        std::fprintf(stderr, "lazy plan: %s %s RssAnon=%lld kB\n", sub.executor.c_str(),
+                     step_plan::describe_submission(g, plan, sub).c_str(), rss.anon_kb);
       }
       // In-place node handlers execute at the same graph event, under the
       // node's dispatch/error context, not through the per-op fallback hook.
@@ -9041,37 +13635,192 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   // Multiple submissions may share an event. Keep preparation insertion order,
   // and release each owner before the next submission. lazy outlives them.
   std::multimap<size_t, std::unique_ptr<chain_exec::ExecBase>> prepared;
+  // Snapshot actual host-produced storage versions at each graph event.
+  // A producer may publish several outputs in different representations.
+  std::vector<std::unordered_set<int64_t>> fell_back(order.size());
+  std::vector<uint8_t> dw_geometry_declined(order.size(), 0);
+  if(has_plan && in_chain && lazy_debug())
+    for(const auto& [node,operation]:float_losses)
+      if(operation.mode==float_loss_plan::Mode::LogSigmoid)
+        std::fprintf(stderr,"lazy Float #%lu mode=%u executor skipped: nested chain\n",
+            (unsigned long)order.at(node)->seq,unsigned(operation.mode));
   if (has_plan && !in_chain) {
+    // Debug memory receipt for whole-step preparation phases.
+    const auto rss_phase = [](const char* phase) {
+      if (!lazy_debug()) return;
+      const auto rss = execution_pipeline::parent_rss();
+      std::fprintf(stderr, "lazy prepare phase %s RssAnon=%lld kB\n", phase, rss.anon_kb);
+    };
+    rss_phase("start");
     // No graph node, pending writer, input pack or hardware context load may
     // run while constructing forward/backward geometry/output declarations.
     for (auto& [start, chain] : chains)
       prepared.emplace(start, prepare_forward_chain(std::move(chain), order, provenance));
+    rss_phase("forward chains");
     for (auto& [start, chain] : bchains)
       prepared.emplace(start, prepare_backward_chain(std::move(chain), order, lazy, provenance));
+    rss_phase("backward chains");
+    for(const auto node:scalar_norms) {
+      const auto* read=provenance->read(node,0);
+      const auto output=read?provenance->output(*read):std::nullopt;
+      if(read && read->producer && output && *read->producer<node) {
+        const auto producer=*read->producer;
+        const auto& origin=*order.at(producer);
+        const auto* lowering=step_plan::catalogue().find(origin.op.schema().name()+"."+origin.op.schema().overload_name());
+        const auto dense=dense_backwards.find(producer);
+        const bool dense_weight=dense!=dense_backwards.end() && dense->second.need_weight && *output==0;
+        const bool conv_weight=origin.dw_recipe && lowering && !lowering->deferred_batch.empty() &&
+            lowering->deferred_output==output;
+        const auto* root=provenance->output_write(*read);
+        if((dense_weight || conv_weight) && root && logical_norm_read::range(read->view,root->view))
+          logical_norm_read::demand(order,producer,*output);
+      }
+      prepared.emplace(node,norm_exec::prepare(node,order,provenance));
+    }
+    for(const auto& [node,recipe]:composite_operations)
+      prepared.emplace(node,composite_exec::prepare(recipe,order,provenance));
+    for(const auto& [node,pool]:stripe_pools)
+      prepared.emplace(node,max_pool_stripe_exec::prepare(node,pool,order,provenance));
+    for(const auto& [node,read]:tiled_pools)
+      prepared.emplace(node,tiled_pool_exec::prepare(node,read,order,provenance));
+    for(const auto& [node,reads]:tiled_pool_backwards)
+      prepared.emplace(node,tiled_pool_backward_exec::prepare(node,reads,
+          reads[2].producer && tiled_pools.count(*reads[2].producer),order,provenance));
+    for(const auto& [node,operation]:adaptive_pools)
+      prepared.emplace(node,adaptive_pool_exec::prepare(node,operation,order,provenance));
+    for(const auto& [node,operation]:adaptive_float_pools)
+      prepared.emplace(node,adaptive_float_pool_exec::prepare(node,operation,order,provenance));
+    for(const auto& [node,operation]:float_losses) {
+      auto execution=float_loss_exec::prepare(node,operation,order,provenance);
+      if(!execution && operation.mode==float_loss_plan::Mode::LogSigmoid && lazy_debug())
+        std::fprintf(stderr,"lazy Float #%lu mode=%u executor unavailable: enabled=%d\n",
+            (unsigned long)order.at(node)->seq,unsigned(operation.mode),int(chain_exec::execution_enabled(float_loss_exec::contract)));
+      prepared.emplace(node,std::move(execution));
+    }
+    rss_phase("norm/composite/pool/float-loss");
+    for(const auto node:threshold_backward_rows)
+      prepared.emplace(node,threshold_backward_rows_exec::prepare(node,order,provenance));
+    for(const auto& [node,operation]:bf16_mse_operations)
+      prepared.emplace(node,bf16_mse_exec::prepare(node,operation,order,provenance));
+    for(const auto node:conv_biases)
+      prepared.emplace(node,column_bias_exec::prepare(node,order,provenance));
+    rss_phase("mse/conv-bias");
+    for(const auto node:bn_running_updates)
+      prepared.emplace(node,bn_running_exec::prepare(node,order,provenance));
+    for(const auto& [node,operation]:scalar_folds)
+      prepared.emplace(node,scalar_fold_exec::prepare(node,operation,order,provenance));
+    for(const auto& [node,operation]:float_ce_operations)
+      prepared.emplace(node,float_ce_exec::prepare(node,operation,order,provenance));
+    for(const auto& [node,operation]:image_linears)
+      prepared.emplace(node,image_linear_exec::prepare(node,operation,order,provenance));
+    for(const auto& [node,operation]:dense_linears)
+      prepared.emplace(node,dense_linear_exec::prepare(node,operation,order,provenance));
+    for(const auto& [node,operation]:dense_backwards)
+      prepared.emplace(node,dense_linear_exec::prepare(node,operation,order,provenance));
+    for(const auto& [node,operation]:dense_adds)
+      prepared.emplace(node,dense_linear_exec::prepare(node,operation,order,provenance));
+    rss_phase("bn/scalar/ce/image-linear");
+    for (const auto& [start, execution] : prepared) {
+      if (execution) execution->host_producers = &fell_back;
+    }
     // Declarations have no device owners. Build the global table only after
     // every local producer layout exists, before planning row handoffs.
     ScopedMappedCpu values_phase("npu_chain.value_metadata");
-    row_declarations::Table values;
-    for (const auto& [start, execution] : prepared)
-      if (execution) {
-        execution->packing = packing;
-        execution->declare_values(values);
+    auto bindings=step_value_bindings(order,prepared);
+    auto metadata=*value_slot;
+    const bool hit=metadata && metadata->bindings==bindings;
+    for (auto& [event,execution]:prepared) if (execution) execution->packing=packing;
+    if (hit) {
+      size_t ordinal=0;
+      for (auto& [event,execution]:prepared) {
+        const auto& recipe=metadata->handoffs.at(ordinal++);
+        if (execution && recipe) { recipe(*execution);execution->rebind_row_versions(); }
       }
-    for (const auto& [start, execution] : prepared)
-      if (execution) execution->plan_row_handoffs(values);
-    for (const auto& [start, execution] : prepared)
-      if (execution) schedule.submissions.emplace(start, execution->declared_kernels());
+      for (const auto& [node,inputs]:metadata->dw_inputs)
+        order.at(node)->dw_inputs=std::make_shared<DwInputPreparation>(inputs);
+    } else {
+      metadata=std::make_shared<StepValueMetadata>();
+      metadata->bindings=std::move(bindings);
+      metadata->schedule=step_plan::deferred_schedule(*shape_plan);
+      auto& values=metadata->values;
+      auto& schedule=metadata->schedule;
+      bool cacheable=true;
+      for (const auto& [event,execution]:prepared) if (execution) execution->declare_input_formats(values);
+      if (dw_declarations) for (const auto& declaration : *dw_declarations)
+        declare_dw_input_formats(declaration,*provenance,values);
+      values.resolve_consumers(*provenance);
+      for (const auto& [event,execution]:prepared) if (execution) execution->declare_values(values);
+      for (auto& [event,execution]:prepared) {
+        if (!execution) continue;
+        try {
+          execution->plan_row_handoffs(values);
+        } catch (const std::invalid_argument& error) {
+          execution->skip(error.what());
+          execution.reset();
+          cacheable=false;
+        }
+      }
+      rss_phase("declare values/row handoffs");
+      for (const auto& [event,execution]:prepared) if (execution) {
+        auto kernels=execution->declared_kernels();
+        if (const auto* column = dynamic_cast<const column_bias_exec::Exec*>(execution.get());
+            column && column->ordered_dw && column->recipe) {
+          auto& dw = schedule.producers.at(event).deferred;
+          TORCH_CHECK(!dw.empty(), "ordered transposed bias has no dW stage");
+          dw.front().needs.capabilities.insert(kernels.front().needs.capabilities.begin(),
+                                               kernels.front().needs.capabilities.end());
+        }
+        metadata->kernel_counts.push_back(kernels.size());
+        if (kernels.empty()) cacheable=false;  // do not freeze a declined operand/executor
+        schedule.submissions.emplace(event,std::move(kernels));
+      }
+      rss_phase("declared kernels");
+      if (dw_declarations) for (const auto& declaration:*dw_declarations) {
+        std::shared_ptr<DwInputPreparation> inputs;
+        try {
+          inputs=describe_dw_field_inputs(declaration,*provenance,order,values);
+        } catch (const std::invalid_argument& error) {
+          dw_geometry_declined.at(size_t(declaration.node)) = 1;
+          cacheable=false;
+          if (lazy_debug()) std::fprintf(stderr, "lazy dW input geometry declined: %s\n", error.what());
+          continue;
+        }
+        if (!inputs) continue;
+        const auto node=size_t(declaration.node);
+        auto& producer=schedule.producers.at(node);
+        for (const auto& operand:inputs->operands) producer.registration.emplace_back(operand.read.needs,true);
+        for(const auto& operand:inputs->composites)
+          if(operand.projection)producer.registration.emplace_back(operand.projection->tiles.front().work.needs,true);
+        for(const auto& operand:inputs->rows)producer.registration.emplace_back(program_stream::catalogue().select("copy",std::nullopt).needs,operand.optional_copy);
+        if (cacheable) metadata->dw_inputs.emplace(node,*inputs);
+        order.at(node)->dw_inputs=std::move(inputs);
+      }
+      rss_phase("dW inputs");
+      if (cacheable) {
+        size_t consumer=0;
+        for (auto& [event,execution]:prepared) {
+          metadata->handoffs.push_back(execution ? execution->snapshot_row_recipe() : chain_exec::ExecBase::RowRecipe{});
+          metadata->saved.push_back(execution ? execution->describe_saved_requirements(consumer,event) : chain_exec::SavedRequirements{});
+          if(execution)execution->rebind_row_versions();
+          ++consumer;
+        }
+        *value_slot=metadata;
+      }
+    }
     if (timeline) {
       {
         auto& log = chain_exec::submission_log();
         std::lock_guard<std::mutex> lock(log.mutex);
-        if (log.lowered_on) log.schedules.push_back(step_schedule::compose(*timeline, schedule));
+        if (log.lowered_on) log.schedules.push_back(step_schedule::compose(*timeline, metadata->schedule));
       }
-      select_step_programs(*timeline, schedule, prepared, *selection, order);
+      ScopedNativeSpan span("plan.select_images");
+      select_step_programs(*timeline,metadata->schedule,prepared,metadata->selection,order,metadata.get(),flush_selection.get());
     }
-    size_t consumer = 0;
-    for (const auto& [start, execution] : prepared) {
-      if (execution) execution->connect_saved_sources(saved_sources, consumer, start);
+    rss_phase("program selection");
+    size_t consumer=0;
+    for (const auto& [event,execution]:prepared) {
+      if (execution) execution->connect_saved_sources(saved_sources,consumer,event,
+          metadata->saved.empty() ? nullptr : &metadata->saved.at(consumer));
       ++consumer;
     }
   }
@@ -9081,15 +13830,116 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
     explicit PlanStart(bool on) { g_dw_start_by_plan = on; }
     ~PlanStart() { g_dw_start_by_plan = was; }
   } plan_start(has_plan);
+  const auto column_bias_for = [](size_t event, const auto& owner) -> column_bias_exec::Exec* {
+    auto* column = dynamic_cast<column_bias_exec::Exec*>(owner.get());
+    TORCH_INTERNAL_ASSERT(!column || (column->node == event && column->read_event == event));
+    return column;
+  };
   auto execute_planned_node = [&](size_t i) {
+    ScopedNativeSpan span("deferred.planned_node");
+    if (const auto& preparation = order[i]->dw_inputs) {
+      const auto host = [&](const step_graph::Read& read) {
+        return read.producer && fell_back.at(*read.producer).count(read.view.sid);
+      };
+      bool blocked = dw_geometry_declined[i];
+      for (const auto& operand : preparation->rows) blocked = blocked || host(operand.read);
+      for (const auto& operand : preparation->composites) blocked = blocked || host(operand.read);
+      for (const auto& operand : preparation->operands) blocked = blocked || host(operand.read.read);
+      if (blocked) { order[i]->dw_program.reset(); order[i]->dw_inputs.reset(); }
+    } else if (dw_geometry_declined[i]) order[i]->dw_program.reset();
+    std::vector<std::pair<int64_t, c10::weak_intrusive_ptr<c10::StorageImpl>>> observed_writes;
+    if (provenance && !order[i]->done) {
+      torch::jit::Stack arguments;
+      if (node_arguments(*order[i], arguments))
+        for (const auto& write : provenance->writes.at(i)) {
+          const auto* arg = std::get_if<step_graph::Argument>(&write.origin);
+          if (const auto* alias = std::get_if<step_graph::AliasedOutput>(&write.origin)) arg = &alias->argument;
+          if (!arg) continue;
+          const auto& tensor = adam_engine::tensor_argument_at(*arg, arguments, 0);
+          if (tensor.defined() && is_xdna(tensor))
+            observed_writes.emplace_back(write.view.sid, tensor.storage().getWeakStorageImpl());
+        }
+    }
+    std::vector<std::pair<row_declarations::Written, chain_exec::WrittenSource>> written_sources;
+    if (provenance)
+      for (const auto& write : provenance->writes.at(i)) {
+        const row_declarations::Written key{i, write.view.sid};
+        if (!saved_sources.wanted(key) || saved_sources.find(key) ||
+            std::any_of(written_sources.begin(), written_sources.end(), [&](const auto& source) { return source.first.sid == key.sid; })) continue;
+        if (auto source = chain_exec::prepare_written_source(*order[i], write)) written_sources.emplace_back(key, std::move(*source));
+      }
+    // The eager max-pool implementation always computes values on the host,
+    // including its mapped-row path. That path may write into an NPU BO, so
+    // the presence of rows->npu alone does not identify its producer outcome.
+    const bool eager_host_pool = !order[i]->done && !order[i]->prepared_results && !lazy.count(i) &&
+        order[i]->op.schema().name()=="aten::max_pool2d_with_indices";
+    auto fallback = execution_pipeline::find_submission_at(prepared, i,
+        [&](const auto& owner) { return column_bias_for(i, owner) != nullptr; });
+    ConvBiasFallbackScope local_bias{order[i].get(),{}, {}};
+    if (fallback != prepared.end()) {
+      if (auto* column = column_bias_for(i, fallback->second)) {
+        if (column->ordered_dw)
+          local_bias.ordered_leg = [column](auto& job, const auto& original) {
+            return column->attach_ordered_leg(job, original);
+          };
+        local_bias.call = [&,column] {
+          at::Tensor result;
+          column->returned = &result;
+          TORCH_CHECK(chain_exec::run_prepared(fallback->second) && result.defined(),
+                      "XDNA missing coverage: selected conv bias fallback cannot read original dY");
+          return result;
+        };
+      }
+    }
+    {
+    struct RestoreBiasScope {
+      ConvBiasFallbackScope* previous;
+      ~RestoreBiasScope() { conv_bias_fallback=previous; }
+    } restore_bias{std::exchange(conv_bias_fallback,local_bias.call?&local_bias:nullptr)};
     if (auto it = lazy.find(i); it != lazy.end() && !order[i]->done) {
+      copy_receipt(order[i].get(),"attached","planned lazy result");
       run_lazy_result(*order[i], it->second);
     } else {
+      if (copy_receipts_enabled() && !order[i]->done && shape_plan && is_copy_site(*order[i])) {
+        const auto& why=shape_plan->placement.at(i);
+        if (why.starts_with("host:"))copy_receipt(order[i].get(),"planner_decline",why.c_str());
+      }
       execute_node(*order[i]);
     }
-    if (saved_sources.wanted({i, 0})) {
-      if (auto value = chain_exec::capture_saved_source(*order[i])) saved_sources.publish({i, 0}, std::move(*value));
     }
+    // An actual dW claim bypasses the callable. Release the unused saved
+    // dY reader at the same event, not at the end of the entire flush.
+    if (fallback != prepared.end()) prepared.erase(fallback);
+    if (provenance) {
+      for (const auto& write : provenance->writes.at(i))
+        if (const auto* output = std::get_if<step_graph::Output>(&write.origin))
+          if (output->index < order[i]->outputs.size())
+            observed_writes.emplace_back(write.view.sid, order[i]->outputs[output->index]);
+      for (const auto& [sid, weak] : observed_writes) {
+        const auto storage = weak.lock();
+        auto* allocation = storage ? xdna_allocation_of(storage.get()) : nullptr;
+        if (!allocation) continue;
+        bool pending_host;
+        { std::lock_guard<std::mutex> lock(allocation->pending_mutex); pending_host = bool(allocation->pending_host_write); }
+        bool virtual_value, host_rows;
+        { std::lock_guard<std::mutex> lock(allocation->virtual_mutex);
+          const auto& value = allocation->virtual_value;
+          virtual_value = bool(value);
+          host_rows = value && value->rows && !value->rows->npu; }
+        if (eager_host_pool || pending_host || allocation->pending_value.load(std::memory_order_acquire) || host_rows ||
+            (allocation->coherency == XdnaCoherency::HostDirty && !virtual_value))
+          fell_back[i].insert(sid);
+      }
+    }
+    for (size_t index = 0; index < order[i]->outputs.size(); ++index) {
+      const row_declarations::Output output{i, index};
+      if (saved_sources.wanted(output)) {
+        if (auto value = chain_exec::capture_saved_source(*order[i],index)) saved_sources.publish(output, std::move(*value));
+      }
+    }
+    for (const auto& [written, source] : written_sources)
+      if (auto rows = chain_exec::capture_written_source(*order[i], source))
+        saved_sources.publish(written, chain_exec::SavedSource{std::move(*rows)});
   };
   if (!timeline) {
     for (size_t i = 0; i < order.size(); ++i) execute_planned_node(i);
@@ -9098,6 +13948,9 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   for (const auto& event : *timeline) {
     if (const auto* prepared_event = std::get_if<execution_pipeline::Prepared>(&event)) {
       const size_t i = prepared_event->node;
+      // A backward chain can share this event. Only the column-bias entry
+      // waits for the original node to supply its one-shot result slot.
+      const auto reserved = [&](const auto& owner) { return column_bias_for(i, owner) != nullptr; };
       if (chain_exec_enabled() && !in_chain) {
         in_chain = true;
         struct Reset {
@@ -9107,9 +13960,15 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
         // its producer if pending (the planner put those before the chain),
         // never writers recorded later (the optimizer's update of a weight).
         LazyInside inside;
-        execution_pipeline::run_submissions_at(prepared, i, chain_exec::run_prepared);
+        execution_pipeline::run_submissions_at(prepared, i, chain_exec::run_prepared, reserved);
       } else {
-        execution_pipeline::run_submissions_at(prepared, i, [](auto& execution) { execution.reset(); });
+        execution_pipeline::run_submissions_at(prepared, i, [&](auto& execution) {
+          if(lazy_debug())if(const auto* loss=dynamic_cast<const float_loss_exec::Exec*>(execution.get());
+              loss && loss->operation.mode==float_loss_plan::Mode::LogSigmoid)
+            std::fprintf(stderr,"lazy Float #%lu mode=%u executor skipped: chain_enabled=%d in_chain=%d\n",
+                (unsigned long)order.at(loss->node)->seq,unsigned(loss->operation.mode),int(chain_exec_enabled()),int(in_chain));
+          execution.reset();
+        }, reserved);
       }
     } else if (const auto* node = std::get_if<execution_pipeline::Node>(&event)) {
       execute_planned_node(node->node);
@@ -9320,6 +14179,7 @@ void resolve_for_access(const at::Tensor& t, bool write, const c10::OperatorHand
 struct LazyOpInfo {
   const char* ineligible = nullptr;  // why the op never defers (nullptr: it may)
   std::vector<uint8_t> arg_write;    // written in place (`a!`, or known hidden writes)
+  std::vector<uint8_t> arg_read_write; // written arguments also explicitly read
   std::vector<uint8_t> arg_out;      // written without being read (out=)
   std::vector<uint8_t> arg_view;     // `a`: aliased by a view return, not read
   std::vector<int> ret_alias;        // per return: the written argument it is, or -1
@@ -9354,6 +14214,7 @@ std::unique_ptr<LazyOpInfo> make_lazy_op_info(const c10::OperatorHandle& op) {
   const auto& args = schema.arguments();
   const std::string& name = schema.name();
   info->arg_write.assign(args.size(), 0);
+  info->arg_read_write.assign(args.size(), 0);
   info->arg_out.assign(args.size(), 0);
   info->arg_view.assign(args.size(), 0);
   for (size_t i = 0; i < args.size(); ++i) {
@@ -9366,7 +14227,9 @@ std::unique_ptr<LazyOpInfo> make_lazy_op_info(const c10::OperatorHandle& op) {
   if (name == "aten::_unsafe_view") info->arg_view[0] = 1;
   // Writes without an annotation: BatchNorm's running statistics, and the
   // destination of _copy_from (which it also returns).
-  if (name == "aten::native_batch_norm") info->arg_write[3] = info->arg_write[4] = 1;
+  for (size_t i = 0; i < args.size(); ++i)
+    if (step_graph::batch_norm_running_write(name, i))
+      info->arg_write[i] = info->arg_read_write[i] = 1;
   const bool copy_from = name == "aten::_copy_from";
   if (copy_from) info->arg_write[1] = info->arg_out[1] = 1;
   info->shape_stable = name == "aten::convolution_overrideable" ||
@@ -9383,7 +14246,12 @@ std::unique_ptr<LazyOpInfo> make_lazy_op_info(const c10::OperatorHandle& op) {
   }
   for (const auto& ret : schema.returns()) {
     int alias_arg = -1;
-    if (ret.type()->kind() != c10::TypeKind::TensorType) {
+    const auto optional = ret.type()->cast<c10::OptionalType>();
+    // Fresh optional Tensor slots use the same positional Meta/marker ABI.
+    // An absent slot remains None; reject aliasing and other optional types.
+    const bool fresh_optional_tensor = optional && !ret.alias_info() &&
+        optional->getElementType()->kind() == c10::TypeKind::TensorType;
+    if (ret.type()->kind() != c10::TypeKind::TensorType && !fresh_optional_tensor) {
       refuse("returns");
     } else if (copy_from) {
       alias_arg = 1;
@@ -9553,15 +14421,15 @@ std::optional<std::vector<DeferredOutMeta>> declared_out_metas(const c10::Operat
                                                                const torch::jit::Stack& stack, size_t base,
                                                                const torch::jit::Stack* meta_returns) {
   const std::string name = op.schema().name() + "." + op.schema().overload_name();
-  if (!step_plan::catalogue().find(name)) return std::nullopt;
+  if (name != "aten::clone." && !step_plan::catalogue().find(name) && !step_plan::catalogue().value_views.count(name)) return std::nullopt;
   // A written argument sharing storage with another one (out= overlapping an
   // input): the eager run makes the op's own overlap checks (torch raises).
-  // A wrapped number (a Python scalar as a tensor): the meta copy loses the
-  // flag, so its type promotion differs (x + 1e-6 gave double): learn.
+  // CPU scalars stay unchanged in lazy_meta_arg. Only device-number copies
+  // still lose their wrapped-number flag when converted to meta tensors.
   const size_t n_args = stack.size() - base;
   for (size_t i = 0; i < n_args; ++i)
     if (stack[base + i].isTensor() && stack[base + i].toTensor().defined() &&
-        stack[base + i].toTensor().unsafeGetTensorImpl()->is_wrapped_number())
+        is_xdna(stack[base + i].toTensor()) && stack[base + i].toTensor().unsafeGetTensorImpl()->is_wrapped_number())
       return std::nullopt;
   for (size_t i = 0; i < n_args; ++i) {
     if (!info.arg_write[i] || !stack[base + i].isTensor()) continue;
@@ -9581,7 +14449,47 @@ std::optional<std::vector<DeferredOutMeta>> declared_out_metas(const c10::Operat
   };
   auto arg = [&](size_t i) -> const c10::IValue& { return stack[base + i]; };
   std::vector<DeferredOutMeta> metas;
-  if (name == "aten::convolution_overrideable.") {
+  if (name == "aten::clone.") {
+    const auto& schema = op.schema();
+    if (n_args != 2 || schema.arguments().size() != 2 || schema.returns().size() != 1 ||
+        schema.returns()[0].type()->kind() != c10::TypeKind::TensorType ||
+        info.ret_alias != std::vector<int>{-1} || !arg(0).isTensor() ||
+        !(arg(1).isNone() || (arg(1).isInt() &&
+          (arg(1).toInt() == int64_t(at::MemoryFormat::Preserve) ||
+           arg(1).toInt() == int64_t(at::MemoryFormat::Contiguous))))) return std::nullopt;
+    const auto& input = arg(0).toTensor();
+    if (!input.defined() || !is_xdna(input) || input.scalar_type() != at::kBFloat16 ||
+        input.layout() != c10::kStrided || !input.is_contiguous() || input.is_neg() || input.is_conj() ||
+        input.storage_offset() != 0 || input.dim() != 2) return std::nullopt;
+    for (const auto size : input.sizes()) if (size <= 0) return std::nullopt;
+    const auto strides = c10::contiguous_strides(input.sizes());
+    if (!input.strides().equals(strides)) return std::nullopt;
+    const auto bytes = input.storage().nbytes();
+    if (bytes % sizeof(uint16_t) || size_t(input.numel()) != bytes / sizeof(uint16_t)) return std::nullopt;
+    metas.push_back(fresh(input));
+  } else if (name == "aten::_copy_from.") {
+    const auto& schema = op.schema();
+    if (n_args != 3 || schema.arguments().size() != 3 || schema.returns().size() != 1 ||
+        schema.returns()[0].type()->kind() != c10::TypeKind::TensorType ||
+        info.ret_alias != std::vector<int>{1} || !arg(0).isTensor() || !arg(1).isTensor())
+      return std::nullopt;
+    const auto& source = arg(0).toTensor();
+    const auto& target = arg(1).toTensor();
+    auto whole = [](const at::Tensor& t) {
+      if (!t.defined() || !is_xdna(t) || t.scalar_type() != at::kBFloat16 ||
+          t.layout() != c10::kStrided || !t.is_contiguous() || t.is_neg() || t.is_conj() ||
+          t.storage_offset() != 0 || t.dim() == 0) return false;
+      for (const auto size : t.sizes()) if (size <= 0) return false;
+      const auto bytes = t.storage().nbytes();
+      return bytes % sizeof(uint16_t) == 0 && size_t(t.numel()) == bytes / sizeof(uint16_t);
+    };
+    if (!whole(source) || !whole(target) || source.sizes() != target.sizes() || source.is_alias_of(target))
+      return std::nullopt;
+    auto m = fresh(target);
+    m.strides = target.strides().vec();
+    m.alias_arg = 1;
+    return std::vector<DeferredOutMeta>{std::move(m)};
+  } else if (name == "aten::convolution_overrideable.") {
     const auto& x = arg(0).toTensor();
     const auto& w = arg(1).toTensor();
     const auto out = at::convolution(at::empty(x.sizes(), x.options().device(c10::kMeta)),
@@ -9760,6 +14668,7 @@ c10::IValue lazy_snapshot(const c10::IValue& iv) {
 // Records op(stack args) and replaces the arguments with its returns.
 // Returns deferred == false, with the stack untouched, if the op must run now.
 LazyDecision lazy_try_defer(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
+  ScopedNativeSpan span("lazy.capture");
   using State = LazyOpInfo::Entry::State;
   LazyDecision decision;
   auto& info = lazy_op_info(op);
@@ -9841,7 +14750,7 @@ LazyDecision lazy_try_defer(const c10::OperatorHandle& op, torch::jit::Stack* st
     };
     // Reads first: they wait for the pending writers.
     for (size_t i = 0; i < n; ++i) {
-      if (info.arg_write[i] || info.arg_view[i]) continue;
+      if ((info.arg_write[i] && !info.arg_read_write[i]) || info.arg_view[i]) continue;
       for_each_tensor(node->inputs[i], [&](const at::Tensor& t) {
         if (!is_xdna(t)) return;
         if (auto* access = lazy_access_of(t.storage().unsafeGetStorageImpl())) {
@@ -9875,8 +14784,12 @@ LazyDecision lazy_try_defer(const c10::OperatorHandle& op, torch::jit::Stack* st
       continue;
     }
     if (!m.defined) {
+      const auto slot = node->outputs.size();
       node->outputs.emplace_back(c10::intrusive_ptr<c10::StorageImpl>());
-      stack->emplace_back(at::Tensor());
+      if (op.schema().returns().at(slot).type()->kind() == c10::TypeKind::OptionalType)
+        stack->emplace_back();  // preserve a genuine None for unboxed Tensor?
+      else
+        stack->emplace_back(at::Tensor());
       continue;
     }
     const auto item = c10::elementSize(m.dtype);
@@ -9915,6 +14828,10 @@ LazyDecision lazy_try_defer(const c10::OperatorHandle& op, torch::jit::Stack* st
     });
     node->weak_writes.push_back(std::move(ww));
     node->inputs[i] = c10::IValue();
+  }
+  if (lazy_capture().on) {
+    std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+    if (lazy_capture().on) capture_node(*node);
   }
   if (lazy_debug()) std::fprintf(stderr, "lazy record #%lu %s.%s after=%zu\n", (unsigned long)node->seq, op.schema().name().c_str(), op.schema().overload_name().c_str(), node->after.size());
   g_lg_recorded.fetch_add(1, std::memory_order_relaxed);
@@ -10040,7 +14957,8 @@ void lazy_prepare_eager(const c10::OperatorHandle& op, const torch::jit::Stack& 
 c10::OperatorHandle lazy_find_op(const char* qualified) {
   std::string s(qualified);
   const auto dot = s.find('.');
-  const std::string name = "aten::" + s.substr(0, dot);
+  const std::string base = s.substr(0, dot);
+  const std::string name = base.find("::") == std::string::npos ? "aten::" + base : base;
   const std::string overload = dot == std::string::npos ? "" : s.substr(dot + 1);
   return c10::Dispatcher::singleton().findSchemaOrThrow(name.c_str(), overload.c_str());
 }
@@ -10060,7 +14978,13 @@ std::vector<at::Tensor> lazy_returns_of(const R& r) {
     return {r};
   } else if constexpr (c10::guts::is_instantiation_of<std::tuple, std::decay_t<R>>::value) {
     std::vector<at::Tensor> out;
-    std::apply([&](const auto&... t) { (out.push_back(t), ...); }, r);
+    const auto append = [&](const auto& t) {
+      if constexpr (std::is_same_v<std::decay_t<decltype(t)>, std::optional<at::Tensor>>)
+        out.push_back(t.value_or(at::Tensor{}));
+      else
+        out.push_back(t);
+    };
+    std::apply([&](const auto&... t) { (append(t), ...); }, r);
     return out;
   } else {
     return {};
@@ -10068,6 +14992,36 @@ std::vector<at::Tensor> lazy_returns_of(const R& r) {
 }
 
 #include "flat_parts.inc"
+#include "dense_views.inc"
+#include "pixel_views.inc"
+#include "pixel_linear.inc"
+#include "image_linear.inc"
+
+static dense_linear::Logical dense_linear_op(const at::Tensor& input,const at::Tensor& weight,
+    const std::optional<at::Tensor>& bias,const at::Tensor& root,c10::IntArrayRef shape,int64_t direction,bool folded) {
+  TORCH_CHECK(weight.dim()==2 && root.sizes()==weight.sizes(), "dense Linear requires an [O,K] coefficient root");
+  dense_linear::Logical op(shape.vec(), weight.size(1), weight.size(0), direction, bool(bias), folded);
+  TORCH_CHECK(input.sizes()==c10::IntArrayRef(op.input_shape()), "dense Linear input differs from its original shape");
+  if (bias) TORCH_CHECK(bias->dim()==1 && bias->size(0)==weight.size(0), "invalid dense Linear bias");
+  return op;
+}
+static at::Tensor dense_linear_meta(const at::Tensor& input,const at::Tensor& other,const std::optional<at::Tensor>& bias,
+    const at::Tensor& root,c10::IntArrayRef shape,int64_t dir,bool folded) {
+  const auto op=dense_linear_op(input,other,bias,root,shape,dir,folded);
+  return at::empty(op.output_shape(),input.options().device(at::kMeta));
+}
+static at::Tensor dense_linear_xdna(const at::Tensor& input,const at::Tensor& other,const std::optional<at::Tensor>& bias,
+    const at::Tensor& root,c10::IntArrayRef shape,int64_t dir,bool folded) {
+  const auto op=dense_linear_op(input,other,bias,root,shape,dir,folded);
+  ScopedMappedCpu phase("dense_linear.cpu_mapped");
+  ensure_host_current(input); ensure_host_current(other); if(bias)ensure_host_current(*bias);
+  const auto left=cpu_alias(input).reshape({op.batch,dir?op.weight.o:op.weight.k});
+  const auto right=cpu_alias(other);
+  const auto value=dir?at::matmul(left,right):bias?at::addmm(cpu_alias(*bias),left,right.transpose(0,1)):
+      at::matmul(left,right.transpose(0,1));
+  return adopt_or_copy(value.reshape(op.output_shape()));
+}
+#include "dense_backward_op.inc"
 
 // The argument a deferred in-place or out= kernel returns by reference.
 template <class Ret, class... Args>
@@ -10105,7 +15059,12 @@ struct LazyKernel<Name, Fn> {
     static const c10::OperatorHandle op = lazy_find_op(Name.s);
     static const std::string name = flat_parts::op_name(op);
     auto stack = c10::impl::boxArgs<Args...>(args...);
+    if constexpr (std::is_reference_v<Ret>) {
+      if (divide_expanded_pixels(name, stack))
+        return lazy_alias_return<Ret>(lazy_op_info(op).ret_alias.at(0), args...);
+    }
     bool substituted = false;
+    std::optional<std::vector<int64_t>> dense_shape;
     {
       // Plan step 4(e): ops of flat values recorded per part (flat_parts.inc).
       std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
@@ -10120,6 +15079,10 @@ struct LazyKernel<Name, Fn> {
             return *mean;
       }
       substituted = flat_parts::substitute_parts(info, stack, 0);
+      if (!substituted) {
+        dense_shape = dense_views::substitute(name, stack, 0);
+        substituted = dense_shape.has_value();
+      }
     }
     if (substituted) {
       // Run on the parts (this kernel again: it records or runs them eagerly).
@@ -10127,6 +15090,7 @@ struct LazyKernel<Name, Fn> {
       if constexpr (std::is_reference_v<Ret>) {
         return lazy_alias_return<Ret>(lazy_op_info(op).ret_alias.at(0), args...);
       } else {
+        if (dense_shape) dense_views::restore(stack, 0, *dense_shape);
         return c10::impl::PopResult<Ret>::call(stack);
       }
     }
@@ -10179,6 +15143,21 @@ struct LazyKernel<Name, Fn> {
   }
 };
 
+// Keep same-device dtype conversions as their original fresh-result events.
+// Cross-device transfers retain the composite implementation and its boundary
+// semantics rather than manufacturing an XDNA lazy output for a CPU result.
+at::Tensor lazy_to_copy_xdna(const at::Tensor& self, std::optional<at::ScalarType> dtype,
+    std::optional<at::Layout> layout, std::optional<at::Device> device,
+    std::optional<bool> pin_memory, bool non_blocking, std::optional<at::MemoryFormat> memory_format) {
+  const bool pair=dtype && ((self.scalar_type()==at::kBFloat16 && *dtype==at::kFloat) ||
+                            (self.scalar_type()==at::kFloat && *dtype==at::kBFloat16));
+  const bool same_device=!device || (device->type()==self.device().type() &&
+      (!device->has_index() || device->index()==self.device().index()));
+  if(pair && same_device)
+    return LazyKernel<"_to_copy", &to_copy_xdna>::call(self,dtype,layout,device,pin_memory,non_blocking,memory_format);
+  return to_copy_xdna(self,dtype,layout,device,pin_memory,non_blocking,memory_format);
+}
+
 } // namespace
 
 REGISTER_ALLOCATOR(c10::DeviceType::PrivateUse1, &g_xdna_allocator)
@@ -10187,6 +15166,40 @@ C10_REGISTER_GUARD_IMPL(PrivateUse1, XdnaGuardImpl)
 // Kernels behind the lazy graph interceptor (factories and pure view kernels
 // stay direct: they never read or write data).
 #define XDNA_LAZY_FN(name, fn) TORCH_FN((LazyKernel<name, &fn>::call))
+
+TORCH_LIBRARY(xdna, m) {
+  m.def("_fold_pixels(Tensor self) -> Tensor");
+  m.def("_pixel_linear(Tensor input, Tensor weight, Tensor? bias, int channels, int pixels, bool transpose=False) -> Tensor");
+  m.def("_dense_linear(Tensor input, Tensor other, Tensor? bias, Tensor weight_root, int[] input_shape, int direction, bool folded=False) -> Tensor");
+  m.def("_image_linear(Tensor input, Tensor? other, Tensor? bias, int[] image_shape, int outputs, int direction) -> Tensor");
+  m.def("_pixel_weight_gradient(Tensor gradient, Tensor input, Tensor weight, int channels, int pixels) -> Tensor");
+  m.def("_dense_linear_backward(Tensor input, Tensor grad_output, Tensor weight, int[] image_shape, bool need_weight, bool need_bias) -> (Tensor?, Tensor?)");
+  m.def("_unfold_pixels(Tensor self, int channels, int height, int width) -> Tensor");
+  m.def("_broadcast_pixels.out(Tensor self, int height, int width, *, Tensor(a!) out) -> Tensor(a!)");
+  m.def("_broadcast_flat_scalar(Tensor scalar, Tensor(a!) out) -> Tensor(a!)");
+}
+TORCH_LIBRARY_IMPL(xdna, Meta, m) {
+  m.impl("_fold_pixels", TORCH_FN(fold_pixels_meta));
+  m.impl("_pixel_linear", TORCH_FN(pixel_linear_meta));
+  m.impl("_dense_linear", TORCH_FN(dense_linear_meta));
+  m.impl("_image_linear", TORCH_FN(image_linear_meta));
+  m.impl("_pixel_weight_gradient", TORCH_FN(pixel_weight_gradient_meta));
+  m.impl("_dense_linear_backward", TORCH_FN(dense_linear_backward_meta));
+  m.impl("_unfold_pixels", TORCH_FN(unfold_pixels_meta));
+  m.impl("_broadcast_pixels.out", TORCH_FN(broadcast_pixels_meta));
+  m.impl("_broadcast_flat_scalar", TORCH_FN(broadcast_flat_scalar_meta));
+}
+TORCH_LIBRARY_IMPL(xdna, PrivateUse1, m) {
+  m.impl("_fold_pixels", XDNA_LAZY_FN("xdna::_fold_pixels", fold_pixels_xdna));
+  m.impl("_pixel_linear", XDNA_LAZY_FN("xdna::_pixel_linear", pixel_linear_xdna));
+  m.impl("_dense_linear", XDNA_LAZY_FN("xdna::_dense_linear", dense_linear_xdna));
+  m.impl("_image_linear", XDNA_LAZY_FN("xdna::_image_linear", image_linear_xdna));
+  m.impl("_pixel_weight_gradient", XDNA_LAZY_FN("xdna::_pixel_weight_gradient", pixel_weight_gradient_xdna));
+  m.impl("_dense_linear_backward", XDNA_LAZY_FN("xdna::_dense_linear_backward", dense_linear_backward_xdna));
+  m.impl("_unfold_pixels", XDNA_LAZY_FN("xdna::_unfold_pixels", unfold_pixels_xdna));
+  m.impl("_broadcast_pixels.out", XDNA_LAZY_FN("xdna::_broadcast_pixels.out", broadcast_pixels_xdna));
+  m.impl("_broadcast_flat_scalar", XDNA_LAZY_FN("xdna::_broadcast_flat_scalar", broadcast_flat_scalar_xdna));
+}
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("empty.memory_format", TORCH_FN(empty_memory_format));
@@ -10210,6 +15223,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("_conj", TORCH_FN(conj_xdna));
   m.impl("_neg_view", TORCH_FN(neg_view_xdna));
   m.impl("leaky_relu", XDNA_LAZY_FN("leaky_relu", leaky_relu_xdna));
+  m.impl("leaky_relu_", XDNA_LAZY_FN("leaky_relu_", leaky_relu__xdna));
   m.impl("leaky_relu_backward", XDNA_LAZY_FN("leaky_relu_backward", leaky_relu_backward_xdna));
   m.impl("add.Tensor", XDNA_LAZY_FN("add.Tensor", add_tensor_xdna));
   m.impl("add_.Tensor", XDNA_LAZY_FN("add_.Tensor", add__xdna));
@@ -10227,8 +15241,16 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("sigmoid.out", XDNA_LAZY_FN("sigmoid.out", sigmoid_out_xdna));
   m.impl("abs", TORCH_FN(abs_xdna));
   m.impl("native_dropout", TORCH_FN(native_dropout_xdna));
+  m.impl("native_dropout_backward", TORCH_FN(native_dropout_backward_xdna));
   m.impl("sub.out", XDNA_LAZY_FN("sub.out", sub_out_xdna));
+  m.impl("_log_softmax", XDNA_LAZY_FN("_log_softmax", log_softmax_xdna));
+  m.impl("_log_softmax_backward_data", XDNA_LAZY_FN("_log_softmax_backward_data", log_softmax_backward_xdna));
+  m.impl("nll_loss_forward", XDNA_LAZY_FN("nll_loss_forward", nll_forward_xdna));
+  m.impl("nll_loss_backward", XDNA_LAZY_FN("nll_loss_backward", nll_backward_xdna));
   m.impl("mse_loss", XDNA_LAZY_FN("mse_loss", mse_loss_xdna));
+  m.impl("mse_loss_backward", XDNA_LAZY_FN("mse_loss_backward", mse_loss_backward_xdna));
+  m.impl("_adaptive_avg_pool2d", XDNA_LAZY_FN("_adaptive_avg_pool2d", adaptive_average_xdna));
+  m.impl("_adaptive_avg_pool2d_backward", XDNA_LAZY_FN("_adaptive_avg_pool2d_backward", adaptive_average_backward_xdna));
   m.impl("smooth_l1_loss", XDNA_LAZY_FN("smooth_l1_loss", smooth_l1_loss_xdna));
   m.impl("addmm.out", XDNA_LAZY_FN("addmm.out", addmm_out_xdna));
   m.impl("bmm.out", XDNA_LAZY_FN("bmm.out", bmm_out_xdna));
@@ -10237,6 +15259,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("pow.Tensor_Scalar_out", XDNA_LAZY_FN("pow.Tensor_Scalar_out", pow_scalar_out_xdna));
   m.impl("sum", XDNA_LAZY_FN("sum", sum_xdna));
   m.impl("mean", XDNA_LAZY_FN("mean", mean_xdna));
+  m.impl("mean.dim", TORCH_FN(mean_dim_xdna));
   m.impl("upsample_nearest2d", XDNA_LAZY_FN("upsample_nearest2d", upsample_nearest2d_xdna));
   m.impl("max_pool2d_with_indices", XDNA_LAZY_FN("max_pool2d_with_indices", max_pool2d_with_indices_xdna));
   m.impl("max_pool2d_with_indices_backward",
@@ -10244,6 +15267,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("native_batch_norm", XDNA_LAZY_FN("native_batch_norm", native_batch_norm_xdna));
   m.impl("native_batch_norm_backward", XDNA_LAZY_FN("native_batch_norm_backward", native_batch_norm_backward_xdna));
   m.impl("upsample_nearest2d_backward", XDNA_LAZY_FN("upsample_nearest2d_backward", upsample_nearest2d_backward_xdna));
+  m.impl("_to_copy", TORCH_FN(lazy_to_copy_xdna));
   m.impl("_copy_from", XDNA_LAZY_FN("_copy_from", copy_from));
   m.impl("_copy_from_and_resize", XDNA_LAZY_FN("_copy_from_and_resize", copy_from_and_resize));
   m.impl("convolution_overrideable", XDNA_LAZY_FN("convolution_overrideable", convolution_overrideable_xdna));
@@ -10338,34 +15362,43 @@ bool zero_copy_cpu_fallback(
   // non-owning aliases, and they are restored if the CPU kernel throws.
   std::vector<c10::IValue> originals(stack->begin() + base, stack->end());
   std::vector<std::pair<at::Tensor, at::Tensor>> written;  // {cpu, xdna}
-  for (size_t i = 0; i < n; ++i) {
-    auto& iv = (*stack)[base + i];
-    const auto* alias = args[i].alias_info();
-    const bool is_write = alias && alias->isWrite();
-    if (iv.isTensor()) {
-      const auto t = iv.toTensor();
-      if (!t.defined() || t.device().type() != kXdnaType) continue;
-      auto cpu = cpu_alias(t);
-      if (is_write) written.emplace_back(cpu, t);
-      iv = c10::IValue(cpu);
-    } else if (iv.isTensorList()) {
-      auto list = iv.toTensorList();
-      c10::List<at::Tensor> cpu_list;
-      cpu_list.reserve(list.size());
-      for (const at::Tensor t : list) {
-        if (t.defined() && t.device().type() == kXdnaType) {
-          auto cpu = cpu_alias(t);
-          if (is_write) written.emplace_back(cpu, t);
-          cpu_list.push_back(cpu);
-        } else {
-          cpu_list.push_back(t);
-        }
-      }
-      iv = c10::IValue(cpu_list);
-    }
-  }
-
   try {
+    for (size_t i = 0; i < n; ++i) {
+      auto& iv = (*stack)[base + i];
+      const auto* alias = args[i].alias_info();
+      const bool is_write = alias && alias->isWrite();
+      if (iv.isTensor()) {
+        const auto t = iv.toTensor();
+        if (!t.defined() || t.device().type() != kXdnaType) continue;
+        auto cpu = is_write ? cpu_alias(t) : cpu_readonly(t);
+        if (is_write) written.emplace_back(cpu, t);
+        iv = c10::IValue(cpu);
+      } else if (iv.isTensorList()) {
+        auto list = iv.toTensorList();
+        c10::List<at::Tensor> cpu_list;
+        cpu_list.reserve(list.size());
+        const bool linear_gradient=i==1 && n==15 && originals[13].isNone() && originals[14].isNone() &&
+            (schema.name()=="aten::_fused_adam_" || schema.name()=="aten::_fused_adamw_");
+        size_t element=0;
+        for (const at::Tensor t : list) {
+          auto cpu=t;
+          if (t.defined() && t.device().type() == kXdnaType) {
+            cpu = is_write ? cpu_alias(t) : cpu_readonly(t);
+            if (is_write) written.emplace_back(cpu, t);
+          }
+          // The schema marks G mutable for unscaling. With both optional
+          // controls absent it is read-only, but Torch 2.14 walks it linearly
+          // for canonical P. Track the original alias and normalize only the
+          // CPU read, never the device gradient handoff.
+          if(linear_gradient && cpu.defined() && !cpu.is_contiguous() &&
+             originals[0].toTensorList().get(element).is_contiguous())cpu=cpu.contiguous();
+          cpu_list.push_back(cpu);
+          ++element;
+        }
+        iv = c10::IValue(cpu_list);
+      }
+    }
+
     AdoptHostAllocations adopt;
     op.redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::CPU), stack);
   } catch (const c10::Error& e) {
@@ -10376,6 +15409,10 @@ bool zero_copy_cpu_fallback(
     // is final: retrying would run the op twice (RNG draws, partial writes).
     if (std::strstr(e.what(), "not resizable") == nullptr) throw;
     return false;
+  } catch (...) {
+    stack->resize(base);
+    stack->insert(stack->end(), originals.begin(), originals.end());
+    throw;
   }
 
   for (const auto& [cpu, xdna] : written) {
@@ -10438,8 +15475,41 @@ void run_cpu_fallback(
     const char* raw = std::getenv("XDNA_ZERO_COPY_FALLBACK");
     return raw == nullptr || std::strcmp(raw, "0") != 0;
   }();
-  if (zero_copy && zero_copy_cpu_fallback(op, stack)) return;
-  at::native::cpu_fallback(op, stack, false, c10::DispatchKey::CPU);
+  if (!determinism_fixture::payload()) {
+    if (zero_copy && zero_copy_cpu_fallback(op, stack)) return;
+    at::native::cpu_fallback(op, stack, false, c10::DispatchKey::CPU);
+    return;
+  }
+  const auto& schema = op.schema();
+  const auto n = schema.arguments().size();
+  const auto base = stack->size() - n;
+  std::vector<std::pair<size_t, c10::IValue>> written;
+  for (size_t i = 0; i < n; ++i) {
+    const auto* alias = schema.arguments()[i].alias_info();
+    if (alias && alias->isWrite()) written.emplace_back(i, stack->at(base + i));
+  }
+  const bool mapped = zero_copy && zero_copy_cpu_fallback(op, stack);
+  if (!mapped) at::native::cpu_fallback(op, stack, false, c10::DispatchKey::CPU);
+  const auto key = schema.name() + "." + schema.overload_name();
+  std::fprintf(stderr, "DET fallback %s %s\n", key.c_str(), mapped ? "mapped" : "copy");
+  auto trace_value = [&](auto&& self, const std::string& slot, const c10::IValue& iv) -> void {
+    if (iv.isTensor() && iv.toTensor().defined()) {
+      const auto t = iv.toTensor();
+      const auto host = (t.device().type() == kXdnaType ? cpu_readonly(t) : t).contiguous();
+      const auto label = c10::str(key, " ", slot, " ", host.scalar_type(), " ", host.sizes());
+      determinism_fixture::emit("cpu", label, host.const_data_ptr(), host.nbytes(), true);
+    } else if (iv.isList() || iv.isTuple()) {
+      size_t i = 0;
+      if (iv.isList()) for (const auto& item : iv.toListRef()) self(self, slot + "/" + std::to_string(i++), item);
+      else for (const auto& item : iv.toTupleRef().elements()) self(self, slot + "/" + std::to_string(i++), item);
+    } else {
+      const auto scalar = c10::str(iv.tagKind(), ":", iv);
+      determinism_fixture::emit("cpu", key + " " + slot, scalar.data(), scalar.size(), true);
+    }
+  };
+  for (size_t i = base; i < stack->size(); ++i)
+    trace_value(trace_value, "return/" + std::to_string(i - base), stack->at(i));
+  for (const auto& [i, value] : written) trace_value(trace_value, "write/" + std::to_string(i), value);
 }
 
 void xdna_cpu_fallback_run(const c10::OperatorHandle& op, torch::jit::Stack* stack);
@@ -10469,6 +15539,7 @@ void xdna_cpu_fallback(
       lazy_learn(*lazy, returns, op.schema().name());
     }
   } learn{lazy, op, stack};
+  copy_route("eager","boxed CPU fallback");
   xdna_cpu_fallback_run(op, stack);
   learn.report();
 }
@@ -10508,19 +15579,62 @@ bool execute_single_optimizer(const c10::OperatorHandle& op, torch::jit::Stack* 
     std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
     const auto schedule = step_plan::deferred_schedule(*plan);
     step_schedule::Positions positions;
-    const auto kernels = step_schedule::compose(*plan->timeline, schedule, &positions);
+    const auto kernels = step_schedule::compose_references(*plan->timeline, schedule, &positions);
     if (choose_step_images(kernels, *selection))
       for (const auto& [node, position] : positions.optimizers)
-        assign_optimizer_images(invocation, position, schedule.optimizers.at(node).size(), *selection);
+        assign_optimizer_images(invocation, position, schedule.optimizers.at(node), *selection);
   }
   execute_planned_optimizer(op, stack, invocation);
+  return true;
+}
+
+// Eager calls are one-node instances of the same catalogue plan and prepared
+// executor. A captured node never starts a second independent norm schedule.
+bool execute_single_scalar_norm(const c10::OperatorHandle& op,torch::jit::Stack* stack) {
+  const auto* lowering=step_plan::catalogue().find(op.schema().name()+"."+op.schema().overload_name());
+  if(g_lazy_running || !lowering || lowering->check!="scalar_norm")return false;
+  const size_t count=op.schema().arguments().size();
+  TORCH_CHECK(stack->size()>=count,"one-node norm has an invalid argument stack");
+  const auto first=stack->size()-count;
+  step_plan::GraphEncoder encoder;
+  auto encoded=encoder.node(op);
+  auto node=std::make_shared<DeferredNode>(op);
+  for(size_t i=0;i<count;++i) {
+    encoded.args.push_back(encoder.value((*stack)[first+i]));
+    node->inputs.push_back((*stack)[first+i]);
+  }
+  node->out_meta.push_back({count==6?5:-1,true,{},{},at::kBFloat16});
+  std::shared_ptr<const step_plan::Plan> plan;
+  std::shared_ptr<chain_exec::StepSelection> selection;
+  {
+    auto& cache=step_plan_cache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto& entry=cache.get({std::move(encoded)});
+    plan=entry.plan;selection=entry.selection;
+  }
+  if(plan->scalar_norms!=std::vector<size_t>{0})return false;
+  std::vector<std::shared_ptr<DeferredNode>> order{node};
+  std::multimap<size_t,std::unique_ptr<chain_exec::ExecBase>> prepared;
+  auto execution=norm_exec::prepare(0,order,plan->dataflow);
+  if(!execution)return false;
+  auto schedule=step_plan::deferred_schedule(*plan);
+  schedule.submissions.emplace(0,execution->declared_kernels());
+  prepared.emplace(0,std::move(execution));
+  select_step_programs(*plan->timeline,schedule,prepared,*selection,order);
+  if(prepared.begin()->second->selected_kernels.empty())return false;
+  chain_exec::SavedSources sources;
+  prepared.begin()->second->connect_saved_sources(sources,0,0);
+  auto output=count==6?node->inputs.at(5).toTensor():xdna_empty_like_shape({},at::kBFloat16);
+  if(count==5)node->outputs.push_back(output.storage().getWeakStorageImpl());
+  if(!chain_exec::run_prepared(prepared.begin()->second))return false;
+  stack->resize(first);stack->emplace_back(std::move(output));
   return true;
 }
 
 void xdna_cpu_fallback_run(
     const c10::OperatorHandle& op,
     torch::jit::Stack* stack) {
-  if (execute_single_optimizer(op, stack)) return;
+  if (execute_single_optimizer(op, stack) || execute_single_scalar_norm(op,stack)) return;
   sync_host_threads();
   run_profiled_cpu_fallback(op, stack);
 }
@@ -10539,6 +15653,17 @@ void run_profiled_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack*
     const char* prev;
     ~RestorePhase() { g_mapped_phase = prev; }
   } restore_phase{prev_phase};
+  if (lazy_debug()) {  // step 7 census: which ops still compute on the host, and on what
+    std::string shapes;
+    const size_t n = op.schema().arguments().size();
+    for (size_t i = stack->size() >= n ? stack->size() - n : 0; i < stack->size(); ++i)
+      if ((*stack)[i].isTensor() && (*stack)[i].toTensor().defined())
+        shapes += " " + c10::str((*stack)[i].toTensor().sizes());
+    const auto rss = execution_pipeline::parent_rss();
+    std::fprintf(stderr, "lazy cpu fallback %s.%s%s%s RssAnon=%lld kB\n", op.schema().name().c_str(),
+                 op.schema().overload_name().c_str(), shapes.c_str(), g_lazy_running ? " (inside a node)" : "",
+                 rss.anon_kb);
+  }
   if (!profile_fallbacks()) {
     run_cpu_fallback(op, stack);
     return;
@@ -10551,6 +15676,7 @@ void run_profiled_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack*
   const auto t0 = std::chrono::steady_clock::now();
   run_cpu_fallback(op, stack);
   const auto t1 = std::chrono::steady_clock::now();
+  if (profile_timeline()) record_native_span("deferred.cpu_fallback", t0, t1);
   const uint64_t ns = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
   std::lock_guard<std::mutex> guard(fallback_stats_mutex());
@@ -10621,6 +15747,67 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   if (!at::isPrivateUse1HooksRegistered()) {
     at::RegisterPrivateUse1HooksInterface(&g_xdna_hooks);
   }
+  m.def("_compact_image_root", [](const at::Tensor& tensor) -> std::vector<int64_t> {
+    if (!is_xdna(tensor) || tensor.scalar_type()!=at::kBFloat16 || tensor.dim()!=2 ||
+        tensor.storage_offset() || !tensor.is_contiguous() || tensor.is_neg() || tensor.is_conj()) return {};
+    std::lock_guard<std::recursive_mutex> lock(lazy_graph_mutex());
+    const std::vector<int64_t> shape{tensor.size(0),tensor.size(1),1,1};
+    if (size_t(tensor.numel())!=tensor.storage().nbytes()/sizeof(uint16_t) || tensor.storage().nbytes()%sizeof(uint16_t)) return {};
+    const auto compact_writer=[&](const at::Tensor& value)->const DeferredNode* {
+      auto* storage=value.storage().unsafeGetStorageImpl();
+      const auto* access=lazy_access_of(storage);
+      if(access && !access->writers.empty()) {
+        if(access->writers.size()!=1 || !access->writers.front() || access->writers.front()->done)return nullptr;
+        const auto& writer=*access->writers.front();
+        if(writer.out_meta.size()!=1 || writer.out_meta[0].alias_arg<0)return nullptr;
+        const auto alias=size_t(writer.out_meta[0].alias_arg);
+        for(const auto& write:writer.weak_writes) {
+          if(write.arg!=alias || write.list || write.views.size()!=1)continue;
+          const auto& target=write.views.front();
+          step_graph::Tensor view;view.sizes=target.sizes;view.strides=target.strides;
+          return target.defined && target.storage.lock().get()==storage && target.offset==0 &&
+              target.dtype==at::kBFloat16 && target.sizes==shape && step_graph::contiguous(view) ? &writer : nullptr;
+        }
+        return nullptr;
+      }
+      const auto* marker=marker_of(storage);
+      if(!marker || !marker->node || marker->node->done)return nullptr;
+      const auto& node=*marker->node;
+      for(size_t i=0;i<node.outputs.size();++i) {
+        const auto owner=node.outputs[i].lock();
+        if(owner.get()!=storage)continue;
+        const auto& meta=node.out_meta.at(i);
+        step_graph::Tensor view;view.sizes=meta.sizes;view.strides=meta.strides;
+        return meta.defined && meta.alias_arg<0 && meta.dtype==at::kBFloat16 &&
+            meta.sizes==shape && step_graph::contiguous(view) ? &node : nullptr;
+      }
+      return nullptr;
+    };
+    // Follow exact recorded equal-shape values, including an out= result's
+    // weak destination. This is logical lineage only, not row readiness.
+    // Stop on an existing separate completion; don't turn an ordinary local
+    // convolution/prologue chain into a standalone contraction.
+    const auto* writer=compact_writer(tensor);
+    if(!writer)return {};
+    const auto& catalogue=step_plan::catalogue();
+    std::vector<const DeferredNode*> pending{writer};
+    std::unordered_set<const DeferredNode*> seen{writer};
+    for(size_t i=0;i<pending.size();++i) {
+      const auto& node=*pending[i];
+      const auto* lowering=catalogue.find(flat_parts::op_name(node.op));
+      if(!lowering)continue;
+      if(lowering->stages.empty() && !lowering->completed_inputs.empty())return shape;
+      for(auto argument:lowering->value_dependencies) {
+        if(argument>=node.inputs.size() || !node.inputs[argument].isTensor())continue;
+        const auto& input=node.inputs[argument].toTensor();
+        if(!input.defined() || !is_xdna(input) || input.sizes()!=c10::IntArrayRef(shape) || !input.is_contiguous() ||
+            input.scalar_type()!=at::kBFloat16 || input.storage_offset() || input.is_neg() || input.is_conj())continue;
+        const auto* source=compact_writer(input);
+        if(source && source->seq<node.seq && seen.insert(source).second)pending.push_back(source);
+      }
+    }
+    return {};
+  });
   m.def("device_count", []() { return 1; });
   m.def("current_device", []() { return static_cast<int>(g_current_device); });
   m.def("set_device", [](int index) {
@@ -10880,6 +16067,59 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     log.on = on;
     return std::exchange(log.entries, {});
   });
+  // Count actual stream runs without retaining keys, arguments or bindings.
+  m.def("count_program_streams", [](bool on) {
+    auto& log = chain_exec::submission_log();
+    std::lock_guard<std::mutex> lock(log.mutex);
+    log.count_on = on;
+    return std::exchange(log.stream_counts, {});
+  });
+  m.def("record_bn_rows", [](bool on) {
+    chain_exec::observe_bn_rows = on;
+    pybind11::list result;
+    for (auto& row : std::exchange(chain_exec::observed_bn_rows, {})) {
+      result.append(pybind11::make_tuple(row.sequence, row.input_storage, row.dx_storage,
+                                        std::move(row.x), std::move(row.dy), std::move(row.dx)));
+    }
+    return result;
+  });
+  m.def("trace_determinism_state", [](const std::string& name, const std::array<at::Tensor, 3>& tensors) {
+    TORCH_CHECK(determinism_fixture::payload(), "determinism fixture tracing is not enabled");
+    using namespace adam_engine;
+    for (size_t r = 0; r < tensors.size(); ++r) {
+      const auto label = name + " " + "PMV"[r];
+      const auto state = state_field_owner(tensors[r]);
+      if (!state) {
+        const auto value = cpu_readonly(tensors[r]).contiguous();
+        determinism_fixture::emit("state_host", label, value.const_data_ptr(), value.nbytes(), true);
+        continue;
+      }
+      TORCH_CHECK(shim_bo_sync_from_device(state->state->bo) == 0, "cannot sync fixture state field");
+      const auto* src = static_cast<const uint16_t*>(state->state->ptr);
+      std::vector<uint16_t> logical(state->values);
+      const auto copy = [&](int64_t base, int64_t lane, int64_t w) {
+        logical[w] = src[state->first * kInObj + base + (2 + size_t(state->field)) * kChunk + lane];
+      };
+      if (const auto* native = std::get_if<NativeStateOrder>(&state->order)) for_each_value(native->cin, native->cout, copy);
+      else if (const auto* dense = std::get_if<DenseStateOrder>(&state->order)) state_fields::for_each_dense_value(*dense, 0, copy);
+      else for_each_flat_value(0, state->values, copy);
+      determinism_fixture::emit("state", label, logical.data(), logical.size() * sizeof(uint16_t), true);
+      if (r != 0) continue;
+      if (state->dense_packs) {
+        const auto& packs = *state->dense_packs;
+        if (packs.forward) determinism_fixture::buffer("pack", name + " F/dense", packs.forward->bo);
+        if (packs.dx) determinism_fixture::buffer("pack", name + " D/dense", packs.dx->bo);
+      }
+      size_t pack_no = 0;
+      for (const auto& pack : state->parameter_packs) if (pack && pack->ready)
+        determinism_fixture::buffer("pack", name + (pack->layout.transpose ? " D/" : " F/") +
+                                    std::to_string(pack_no++), pack->result->bo);
+      if (const auto* native = find_param(tensors[0]); native && packed_current(*native, tensors[0])) {
+        if (native->f) determinism_fixture::buffer("pack", name + " F/native", native->f->bo);
+        if (native->d) determinism_fixture::buffer("pack", name + " D/native", native->d->bo);
+      }
+    }
+  });
   // The actual lowered schedule, including pre-runs, for cold program planning.
   // Convert after taking the records out of the execution log. No graph or
   // runtime lock is held while Python objects are constructed.
@@ -10917,7 +16157,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::dict stream;
         stream["family"] = entry.family;
         stream["key"] = entry.key;
-        stream["arguments"] = entry.arguments;
+        stream["arguments"] = entry.compiler_arguments();
         py::dict selectors;
         if (entry.selectors)
           for (size_t i = 0; i < program_stream::kWindowFields.size(); ++i)
@@ -10949,12 +16189,31 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("npu_mode", []() { return g_npu_mode.load(); });
   m.def("conv3x3w_configured", []() { return g_conv_engines.load(); });
   m.def("reset_mapped_cpu_stats", []() {
+    { std::lock_guard<std::mutex> guard(execution_pipeline::cost_mutex);
+      execution_pipeline::costs.clear(); }
     std::lock_guard<std::mutex> guard(mapped_cpu_stats_mutex());
     mapped_cpu_stats_map().clear();
      auto& c = lazy_graph_counts();
     std::lock_guard<std::mutex> lazy_guard(c.m);
     c.eager.clear();
     c.flush.clear();
+  });
+  m.def("executor_cost_stats", []() {
+    std::lock_guard<std::mutex> guard(execution_pipeline::cost_mutex);
+    py::dict out;
+    for (const auto& [name, cost] : execution_pipeline::costs) {
+      py::dict item;
+      item["executions"] = cost.executions;
+      item["submissions"] = cost.submissions;
+      item["actions"] = cost.actions;
+      item["dispatch_pieces"] = cost.dispatch_pieces;
+      item["instruction_bytes"] = cost.instruction_bytes;
+      item["replayed_pieces"] = cost.replayed_pieces;
+      item["replay_misses"] = cost.replay_misses;
+      item["replays"] = cost.replays;
+      out[py::str(name)] = std::move(item);
+    }
+    return out;
   });
   m.def("async_dw_stats", []() {
     py::dict out;
@@ -11017,15 +16276,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     pybind11::dict out;
     out["cached_bytes"] = pybind11::int_(cache.cached_bytes);
     out["max_cached_bytes"] = pybind11::int_(cache.max_cached_bytes);
+    out["packed_idle_bytes"] = pybind11::int_(packed_buffers().bytes());
+    out["max_packed_idle_bytes"] = pybind11::int_(packed_buffers().limit());
+    out["dense_update_idle_bytes"] = pybind11::int_(dense_update_buffers().bytes());
+    out["max_dense_update_idle_bytes"] = pybind11::int_(dense_update_buffers().limit());
+    out["instruction_template_bytes"] = pybind11::int_(instruction_templates().bytes());
     out["fresh_allocations"] = pybind11::int_(cache.fresh_allocations);
     out["reuses"] = pybind11::int_(cache.reuses);
     // Lazy pointwise values: created, applied by a consumer without writing
     // them, and written because something else read them.
     out["lazy_created"] = pybind11::int_(g_lazy_created.load());
+    out["pool_index_host_decodes"] = pybind11::int_(g_pool_index_host_decodes.load());
     out["lazy_consumed"] = pybind11::int_(g_lazy_consumed.load());
     out["lazy_materialized"] = pybind11::int_(g_lazy_materialized.load());
     out["bn_stats_reused"] = pybind11::int_(g_bn_stats_reused.load());
+    out["bn_device_parameter_gradients"] = pybind11::int_(g_bn_device_parameter_gradients.load());
+    out["bn_device_saved_pairs"] = pybind11::int_(g_bn_device_saved_pairs.load());
+    out["bn_device_exact_handoffs"] = pybind11::int_(g_bn_device_exact_handoffs.load());
+    out["bn_device_running_updates"] = pybind11::int_(g_bn_device_running_updates.load());
     out["lazy_graph_mean_stages"] = pybind11::int_(g_mean_stages.load());
+    out["lazy_graph_scalar_folds"] = pybind11::int_(g_scalar_folds.load());
     out["lazy_graph_phase_rows"] = pybind11::int_(g_phase_rows_attached.load());
     out["lazy_graph_input_copies"] = pybind11::int_(g_input_copies.load());
     out["lazy_graph_isolated_scalar_reads"] = pybind11::int_(g_isolated_scalar_reads.load());
@@ -11061,10 +16331,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     out["lazy_graph_chain_replays"] = pybind11::int_(g_chain_replays.load());
     out["npu_adam_params"] = pybind11::int_(g_npu_adam_params.load());
     out["npu_adam_g_state"] = pybind11::int_(g_npu_adam_g_state.load());
+    out["streamed_instruction_submissions"] = pybind11::int_(chain_exec::g_streamed_instruction_submissions.load());
     out["npu_adam_f_reads"] = pybind11::int_(g_npu_adam_f_reads.load());
     out["npu_adam_d_reads"] = pybind11::int_(g_npu_adam_d_reads.load());
     out["npu_adam_host_fills"] = pybind11::int_(g_npu_adam_host_fills.load());
+    out["dense_pack_rebuilds"] = pybind11::int_(dense_linear_exec::dense_pack_rebuilds.load());
+    out["conv4_adam_published_packs"] = pybind11::int_(adam_engine::g_conv4_adam_published_packs.load());
+    out["conv4_adam_legacy_packs"] = pybind11::int_(adam_engine::g_conv4_adam_legacy_packs.load());
+    out["coefficient_fields_device"] = pybind11::int_(g_coefficient_fields_device.load());
+    out["bn_epilogue_device"] = pybind11::int_(bn_epilogue::g_device_objects.load());
+    out["bn_affine_folds"] = pybind11::int_(g_bn_affine_folds.load());
+    out["coefficient_field_streams"] = pybind11::int_(g_coefficient_field_streams.load());
+    out["parameter_bias_streams"] = pybind11::int_(g_parameter_bias_streams.load());
     out["npu_adam_flat_params"] = pybind11::int_(adam_engine::g_npu_adam_flat_params.load());
+    out["npu_adam_flat_arena_allocations"] = pybind11::int_(adam_engine::g_npu_adam_flat_arena_allocations.load());
     {
       std::lock_guard<std::mutex> lock(g_switch_mutex);
       for (const auto& [k, n] : g_switches) out[pybind11::str("npu_switch:" + k)] = pybind11::int_(n);
@@ -11098,6 +16378,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     namespace py = pybind11;
     TORCH_CHECK(d["schema"].cast<int>() == 2, "XDNA planner catalogue: unknown schema");
     step_plan::Catalogue c;
+    const auto argument_roles=[](py::handle values) {
+      TORCH_CHECK(py::isinstance<py::tuple>(values) || py::isinstance<py::list>(values),
+                  "XDNA planner catalogue: argument roles need a list");
+      std::vector<size_t> result;
+      std::set<size_t> seen;
+      for(const auto value:py::reinterpret_borrow<py::iterable>(values)) {
+        TORCH_CHECK(py::isinstance<py::int_>(value) && !py::isinstance<py::bool_>(value),
+                    "XDNA planner catalogue: argument role needs integer index");
+        const auto index=value.cast<int64_t>();
+        TORCH_CHECK(index>=0 && index<=std::numeric_limits<int>::max() && seen.insert(size_t(index)).second,
+                    "XDNA planner catalogue: invalid or duplicate argument role");
+        result.push_back(size_t(index));
+      }
+      return result;
+    };
+    if(d.contains("value_dependencies")) {
+      TORCH_CHECK(py::isinstance<py::dict>(d["value_dependencies"]),"XDNA planner catalogue: value dependency table");
+      for(const auto& [op,arguments]:d["value_dependencies"].cast<py::dict>()) {
+        TORCH_CHECK(py::isinstance<py::str>(op) && !op.cast<std::string>().empty(),
+                    "XDNA planner catalogue: value dependency operation name");
+        c.value_dependencies.emplace(op.cast<std::string>(),argument_roles(arguments));
+      }
+    }
     for (const auto& [name, p] : d["profiles"].cast<py::dict>()) {
       const auto pd = p.cast<py::dict>();
       c.image_of[name.cast<std::string>()] = pd.contains("image") ? pd["image"].cast<std::string>() : "";
@@ -11226,6 +16529,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           const auto source = argument("source"), target = argument("target");
           TORCH_CHECK(source.index != target.index, "XDNA value writes: duplicate arguments");
           c.value_writes.emplace(name, channel_writes::Copy{source, target});
+        } else if (kind == "fill") {
+          TORCH_CHECK((fields == std::set<std::string>{"kind", "target", "scalar"}), "XDNA value writes: fill fields");
+          const auto target = argument("target"), scalar = argument("scalar");
+          TORCH_CHECK(target.index != scalar.index, "XDNA value writes: duplicate arguments");
+          c.value_writes.emplace(name, channel_writes::Fill{target, scalar});
         } else TORCH_CHECK(false, "XDNA value writes: unknown kind ", kind);
       }
     }
@@ -11234,6 +16542,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       l.name = e["name"].cast<std::string>();
       l.check = e["check"].cast<std::string>();
       l.executor = e["executor"].cast<std::string>();
+      if(e.contains("completed_inputs")) l.completed_inputs=argument_roles(e["completed_inputs"]);
+      if(e.contains("value_dependencies")) l.value_dependencies=argument_roles(e["value_dependencies"]);
+      if(e.contains("completed_predicate")) {
+        l.completed_predicate=e["completed_predicate"].cast<std::string>();
+        TORCH_CHECK(l.completed_predicate.empty() || l.completed_predicate=="scalar_combine" || l.completed_predicate=="dw_gradient",
+                    "XDNA planner catalogue: unknown completed-input predicate");
+      }
       if (e.contains("deferred_batch")) {
         l.deferred_batch = e["deferred_batch"].cast<std::string>();
         TORCH_CHECK(deferred_batch_starters().count(l.deferred_batch),
@@ -11245,10 +16560,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         TORCH_CHECK(output >= 0 && output <= std::numeric_limits<int>::max(), "XDNA planner catalogue: invalid deferred output index");
         l.deferred_output = size_t(output);
       } else TORCH_CHECK(!e.contains("deferred_output"), "XDNA planner catalogue: deferred output requires a batch");
+      if (e.contains("coefficient_fields")) {
+        std::set<size_t> seen;
+        for (const auto& field : e["coefficient_fields"]) {
+          TORCH_CHECK(py::isinstance<py::int_>(field) && !py::isinstance<py::bool_>(field),
+                      "XDNA planner catalogue: coefficient fields need integer argument indices");
+          const auto index = field.cast<int64_t>();
+          TORCH_CHECK(index >= 0 && index <= std::numeric_limits<int>::max() && seen.insert(size_t(index)).second,
+                      "XDNA planner catalogue: invalid coefficient field index");
+          l.coefficient_fields.push_back(size_t(index));
+        }
+        TORCH_CHECK(!l.coefficient_fields.empty(), "XDNA planner catalogue: empty coefficient fields");
+      }
       TORCH_CHECK(step_plan::kChecks.count(l.check), "XDNA planner catalogue: ", l.name, ": unknown check ", l.check);
       // The executors are native code: a catalogue names only these.
-      TORCH_CHECK((l.executor == "fwd" || l.executor == "bwd" || l.executor == "weight_update") &&
-                      c.profile_of.count(l.executor),
+      TORCH_CHECK((l.executor == "fwd" || l.executor == "bwd" || l.executor == "weight_update" ||
+                   l.executor == "gradient_norm" || l.executor == "adaptive_pool" || l.executor == "image_linear" || l.executor == "dense_linear" || l.executor == "float_loss" || l.executor == "float_ce") && c.profile_of.count(l.executor),
                   "XDNA planner catalogue: ", l.name, ": executor");
       for (const auto& s : e["stages"]) l.stages.push_back(s.cast<std::string>());
       if (e.contains("link")) {
@@ -11354,7 +16681,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "program_coordination_bindings.inc"
   m.def("plan_step_graph", [](const pybind11::list& nodes) {
     auto g = step_plan::graph_of(nodes);
-    return step_plan::describe(g, step_plan::plan_step(g));
+    return step_plan::describe(g, step_plan::plan_captured_step(g));
   });
   // Plan step 4 (c) debug: the forward chains flushes match, without running them.
   m.def("lazy_chain_dry_run", [](bool on) {

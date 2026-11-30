@@ -25,12 +25,16 @@ class EngineSpec:
 # The backwards (8, 16, 32) also read the stream's saved window.
 # abs and sgn are exact bit functions (an L1 loss and its backward).
 UNARY_OUTPUTS = {"tanh": 1, "sigmoid": 2, "clamp": 4, "tanh_backward": 8, "sigmoid_backward": 16, "clamp_backward": 32,
-                 "abs": 64, "sgn": 128, "channel_sum": 256, "log_sigmoid": 512, "channel_layout": 1024}
+                 "abs": 64, "sgn": 128, "channel_sum": 256, "log_sigmoid": 512, "channel_layout": 1024, "log_sigmoid_backward": 2048}
 OUTPUTS = tuple(UNARY_OUTPUTS)
 
 ENGINES = {
     "conv": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("zero_kernel_bf16", "matmul_window"),
                        ("prologue", "stats", "epilogue", *OUTPUTS)),
+    "dense": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE,
+                        ("dense_window_zero", "dense_window_mac", "dense_window_narrow")),
+    "fold_worker": EngineSpec(ChunkKind.COPY, ChunkKind.COPY, ("dense_sample_fold",)),
+    "sample_stream": EngineSpec(ChunkKind.COPY, ChunkKind.COPY, ("dense_sample_stream",)),
     # max_mask zeroes the output rows at padding pixels (dW reads them).
     "max": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("zero_kernel_bf16", "matmul_window", "max_mask"),
                       ("prologue",), "max"),
@@ -38,7 +42,7 @@ ENGINES = {
     # reduction (mean), per 128-channel block (one or two planes). Their own fragment
     # (reduce): an image with sums and conv statistics but no mean keeps its
     # code (a whole-step image had 48 bytes left).
-    "sum": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", "reduce", *OUTPUTS, "divide")),
+    "sum": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", "reduce", *OUTPUTS, "divide", "bn_dx", "bn_bias")),
     "materialize": EngineSpec(ChunkKind.WINDOW, ChunkKind.TILE, ("materialize_half",), ("prologue", *OUTPUTS, "divide")),
     # The sum loop with a per-source operation (multiply) and channel
     # broadcast. Its kernel also runs plain sums and materializations (zero
@@ -57,9 +61,12 @@ FRAGMENT_KERNELS = {
     "reduce": ("epilogue_begin", "epilogue_emit", "stats_group", "stats_begin"),
     "epilogue": ("epilogue_begin", "epilogue_emit", "epilogue_half"),
     **{name: ("window_output_control", "unary_export_part") for name in OUTPUTS},
+    "log_sigmoid_backward": ("window_output_control", "unary_export_part", "unary_export_saved_input"),
     # divide: the prologue's exact x / c mode (an fp32 reciprocal as three bf16
     # pieces, conv3x3w_kernel.cc PRO_DIV), compiled only where a stage divides.
     "divide": ("prologue_begin", "prologue_window"),
+    "bn_dx": ("bn_dx_tile",),
+    "bn_bias": ("epilogue_begin", "epilogue_emit"),
 }
 
 
@@ -67,6 +74,9 @@ FRAGMENT_KERNELS = {
 # their own engine instead of inheriting the consuming graph stage's needs.
 WINDOW_STREAM_MODES = (
     {"engine": "copy", "any": ("merge", "split", "fold", "unfold")},
+    {"engine": "dense", "any": ("dense",)},
+    {"engine": "fold_worker", "any": ("fold_worker",)},
+    {"engine": "sample_stream", "any": ("sample_stream",)},
     {"engine": "coef", "any": ("coef",)},
     {"engine": "phase", "any": ("phase",)},
     {"engine": "pool", "any": ("pool",)},
@@ -79,7 +89,7 @@ WINDOW_STREAM_MODES = (
 # A unary selector names an operation the stream's tag-7 packets may request
 # (conv3x3w.stream_schedule exports), so the image must compile its fragment.
 WINDOW_STREAM_ATTACHMENTS = {"prologue": "prologue", "stats": "stats", "reduce": "reduce", "epilogue": "epilogue",
-                             **{name: name for name in UNARY_OUTPUTS}, "divide": "divide"}
+                             **{name: name for name in UNARY_OUTPUTS}, "divide": "divide", "bn_dx": "bn_dx", "bn_bias": "bn_bias"}
 WINDOW_STREAM_FIELDS = tuple(dict.fromkeys((*[field for mode in WINDOW_STREAM_MODES for field in mode["any"]],
                                           *WINDOW_STREAM_ATTACHMENTS.values())))
 

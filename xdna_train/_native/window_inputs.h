@@ -13,6 +13,13 @@
 
 namespace window_inputs {
 
+inline int64_t padded_channels(int64_t channels) {
+  if(channels<=64) return 64;
+  if(channels>std::numeric_limits<int64_t>::max()-127)
+    throw std::overflow_error("window channel padding overflow");
+  return (channels+127)/128*128;
+}
+
 struct StageRows {
   size_t stage;
   int64_t block;

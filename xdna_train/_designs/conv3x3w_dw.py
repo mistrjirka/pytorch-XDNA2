@@ -127,13 +127,12 @@ def conv3x3w_dw(
 ):
     # A group reads rows up to 2048 + 2 * wp + 2 of its GROUP_ROWS.
     assert 3 <= wp <= (GROUP_ROWS - GROUP_OUT_ROWS - 2) // 2 and groups >= 1
-    # Shim strides hold < 2^20 32-bit words: when an operand's group stride
-    # (packed: all its chunks' rows) is beyond that, a fill task covers one
-    # group (its outer stride unused: 0), e.g. a stride-2 dW of 256 -> 512
-    # channels (16 phase chunks).
+    # This standalone IRON design cannot replay an overflowing group stride.
     x_gs = GROUP_OUT_ROWS * x_rs if x_rs else chunks * GROUP_ROWS * K_STEP
     d_gs = GROUP_OUT_ROWS * d_rs if d_rs else cochunks * GROUP_ROWS * K_STEP
-    per_task = MAX_ITER if max(x_gs, d_gs) // 2 < (1 << 20) else 1
+    if max(x_gs, d_gs) // 2 >= (1 << 20):
+        raise ValueError('standalone dW group stride exceeds the 20-bit word stride')
+    per_task = MAX_ITER
 
     X_l2_ty = np.ndarray[(WIN, K_STEP), np.dtype[bfloat16]]
     D_l2_ty = np.ndarray[(STEP, CO_ROW), np.dtype[bfloat16]]

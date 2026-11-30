@@ -14,12 +14,18 @@ from unary_fragments import export_kernel_specs
 
 class UnaryExportsTest(unittest.TestCase):
     def test_kernel_contract_validation(self):
-        for mask in range(2048):
-            spec, = export_kernel_specs(mask, core_word=28, window_rows=198)
+        for mask in range(4096):
+            specs = export_kernel_specs(mask, core_word=28, window_rows=198)
+            spec = specs[0]
+            self.assertEqual(len(specs),2 if mask & 2048 else 1)
+            if mask & 2048:
+                self.assertEqual(specs[1].symbol,'unary_export_saved_input')
+                self.assertIn('-DUNARY_SAVED_INPUT_ONLY',specs[1].flags)
+                self.assertNotIn('-DUNARY_SAVED_INPUT_ONLY',spec.flags)
             self.assertIn(f"-DUNARY_EXPORT_MASK={mask}", spec.flags)
             self.assertEqual(spec.arguments[1], "a")  # the saved window
             self.assertEqual(spec.arguments[4], "rtp")
-        for field, value in (("mask", -1), ("mask", 2048), ("mask", True), ("core_word", 63), ("core_word", -1),
+        for field, value in (("mask", -1), ("mask", 4096), ("mask", True), ("core_word", 63), ("core_word", -1),
                              ("window_rows", 1)):
             args = dict(mask=7, core_word=28, window_rows=198)
             args[field] = value
@@ -253,6 +259,14 @@ void packets() {
   for (size_t half=0;half<2;++half) assert(object[half*wire::half_words+wire::saved_word]==1);
   rejects([&] { write(object.data(),object.size(),wide,7,{{SigmoidBackward{},0,96}}); });
   rejects([&] { write(object.data(),object.size(),wide,63,{{ClampBackward{Lower{0},4},0,96}}); });
+  // Two saved inputs cannot share the single-window backward interpretation.
+  rejects([&] { write(object.data(),object.size(),wide,2047,{{LogSigmoidBackward{},0,96}}); });
+  rejects([&] { write(object.data(),object.size(),wide,2064,{{LogSigmoidBackward{},0,96},{SigmoidBackward{},0,96}}); });
+  const auto prefix_before=object;
+  write(object.data(),object.size(),wide,2048,{{Copy{},0,96},{LogSigmoidBackward{},0,96}});
+  assert(wire::read(object.data(),1).mode==wire::Mode::LogSigmoidBackward);
+  for(size_t half=0;half<2;++half)assert(object[half*wire::half_words+wire::saved_word]==2);
+  for(size_t word=0;word<wire::records_word;++word)assert(object[word]==prefix_before[word]);
   // abs and sgn: bits 6 and 7, needed in the compiled set.
   assert(encode({Abs{},0,1},64,64).mode==wire::Mode::Abs && encode({Sgn{},0,1},64,128).mode==wire::Mode::Sgn);
   rejects([&] { encode({Sgn{},0,1},64,127); });
@@ -287,6 +301,16 @@ void packets() {
   rejects([&] { write(object.data(),object.size(),wide,1024,{{ChannelPlace{127},0,2}}); });
   rejects([&] { write(object.data(),object.size(),narrow,1024,{{ChannelPlace{63},0,2}}); });
   rejects([&] { write(object.data(),object.size(),wide,2048,{{ChannelZero{},0,96}}); });
+  // Exact scalar bits, not fp32 bounds or an arithmetic multiply by one.
+  for (unsigned bits=0;bits<65536;++bits) {
+    write(object.data(),object.size(),wide,1024,{{ConstantFill{uint16_t(bits)},0,3}});
+    const auto filled=wire::read(object.data(),0);
+    assert(filled.mode==wire::Mode::ConstantFill && filled.lower==bits && filled.first==0 &&
+           filled.channels==3 && !filled.upper && !filled.present);
+  }
+  for (size_t half=0;half<2;++half) assert(object[half*wire::half_words+wire::saved_word]==0);
+  rejects([&] { write(object.data(),object.size(),wide,1023,{{ConstantFill{0x8000},0,3}}); });
+  rejects([&] { write(object.data(),object.size(),wide,1024,{{ConstantFill{1},1,3}}); });
   object[wire::header_word]=0;
   rejects([&] { write(object.data(),object.size(),wide,7,exports); });
 }

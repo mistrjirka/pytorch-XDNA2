@@ -66,7 +66,9 @@ def placements(heads, norm_out=False, norm_first=False, kernel=3, plan_too=False
     with xdna_train.lazy_graph_capture() as nodes:
         step()
     plan = _C.plan_step_graph(nodes)
-    forward = [s.split("#")[0] for s in plan["submissions"][0]["stages"]]
+    # The backward seed's constant fill (a layout stage) has no inputs and
+    # joins the first submission; it is not part of the head being checked.
+    forward = [s.split("#")[0] for s in plan["submissions"][0]["stages"] if not s.startswith("layout#")]
     where = {op: w for _, op, w in plan["placement"]
              if op in ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out", "aten::native_batch_norm.",
                        "aten::abs.out", "aten::sgn.out",
@@ -140,11 +142,17 @@ check("pow, neg and mean join the forward submission",
       any(op == "aten::mean." and w.endswith(" mean") for op, w in loss), str(loss))
 # abs and sgn (an L1 loss): torch's abs resizes an empty output, which the
 # lazy graph never records; the backend's abs must hand abs.out a sized one.
-forward, where, _ = placements([lambda o: o.abs(), lambda o: torch.sgn(o)])
-# (abs's backward, grad * sgn(o), adds a third sgn export.)
-check("abs and sgn export from the head conv", forward[-4:] == ["conv", "unary", "unary", "unary"] and
-      where.get("aten::abs.out", "").endswith(" unary") and where.get("aten::sgn.out", "").endswith(" unary"),
-      str((forward, where)))
+forward, where, _, plan = placements([lambda o: o.abs(), lambda o: torch.sgn(o)], plan_too=True)
+signs = [w for _, op, w in plan["placement"] if op == "aten::sgn.out"]
+check("abs and sgn export from the head conv", forward[-3:] == ["conv", "unary", "unary"] and
+      where.get("aten::abs.out", "").endswith(" unary") and signs and signs[0].endswith(" unary"),
+      str((forward, where, signs)))
+# abs's backward (grad * sgn(o)) records its sgn after the backward starts:
+# the planner (record order) sees o in an earlier submission, where no export
+# tile exists. TODO(coverage): a unary of finished rows from another
+# submission as a materialize-copy export; until then this sgn is host work.
+check("abs's backward sgn names its host reason", len(signs) == 2 and
+      signs[1] == "host: unary: input in another submission", str(signs))
 forward, where, _ = placements([clamp_all])
 check("a clamp of the whole conv output exports too", forward[-2:] == ["conv", "unary"], str((forward, where)))
 _, _, why = placements([tanh_rgb, sigmoid_mask, clamp_all, lambda o: torch.tanh(o[:, 1:2])])

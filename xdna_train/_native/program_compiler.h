@@ -78,8 +78,12 @@ inline std::optional<program_coordination::Cached> completed(const Job& job) {
   auto cache = program_coordination::load_cache(job.compiler.root, job.compiler.source, job.catalogue, proposals);
   const auto found = cache.find(job.request);
   if (found == cache.end()) return std::nullopt;
-  if (stream && std::holds_alternative<program_outcome::Image>(found->second.outcome.result) &&
-      !std::filesystem::is_regular_file(found->second.directory / (job.catalogue.compiler_key(*stream) + ".bin"))) return std::nullopt;
+  if (stream && std::holds_alternative<program_outcome::Image>(found->second.outcome.result)) {
+    const auto key = job.catalogue.compiler_key(*stream);
+    if (!std::filesystem::is_regular_file(found->second.directory / (key + ".bin")) ||
+        (stream->family == "conv4_adam" && !std::filesystem::is_regular_file(found->second.directory / (key + ".controls"))))
+      return std::nullopt;
+  }
   return found->second;
 }
 
@@ -95,7 +99,7 @@ inline program_coordination::Cached compile(const Job& job) {
       throw std::invalid_argument("invalid compiler stream key");
     job.catalogue.select(*seed);
     family = seed->family;
-    std::istringstream arguments(seed->arguments);
+    std::istringstream arguments(seed->compiler_arguments());
     std::string flag, value;
     while (arguments >> flag) {
       if (flag.size() < 3 || flag.substr(0, 2) != "--" || !(arguments >> value) || value.substr(0, 2) == "--")
@@ -137,7 +141,19 @@ inline program_coordination::Cached compile(const Job& job) {
   // signal or ordinary error cannot become a partition boundary.
   if (!WIFEXITED(child.status) || !result ||
       (!child.success() && !std::holds_alternative<program_partition::Rejected>(result->outcome.result)))
-    throw std::runtime_error("program compiler failed or published no checked result. See " + std::string(name.data()));
+  {
+    std::string reason = WIFSIGNALED(child.status) ? "child killed by signal " + std::to_string(WTERMSIG(child.status)) :
+        WIFEXITED(child.status) ? "child exit " + std::to_string(WEXITSTATUS(child.status)) :
+        "unexpected child wait status " + std::to_string(child.status);
+    if (!result) {
+      reason += "; cache did not accept a result for request " + job.request;
+      if (const auto* stream = std::get_if<program_stream::Stream>(&job.work))
+        reason += "; expected stream " + job.catalogue.compiler_key(*stream) + ".bin";
+    } else reason += "; verified outcome does not permit this child status";
+    const auto line = "native validation: " + reason + "\n";
+    (void)::write(descriptor,line.data(),line.size());
+    throw std::runtime_error("program compiler failed: " + reason + ". See " + std::string(name.data()));
+  }
   return *result;
 }
 
@@ -152,19 +168,11 @@ struct Observer {
 class Service {
  public:
   using Compile = std::function<program_coordination::Cached(const Job&)>;
-  using Future = std::shared_future<program_coordination::Cached>;
 
   program_coordination::Plan prepare(const program_stream::StreamList& streams,
                                      const program_stream::Catalogue& catalogue,
                                      const std::vector<bool>& cuts = {}) {
-    catalogue.validate();
-    std::vector<program_partition::Requirement> requirements;
-    for (const auto& stream : streams) {
-      if (stream.key.empty() || stream.arguments.empty())
-        throw std::invalid_argument("a lowered stream needs its compiler key and arguments");
-      requirements.push_back(catalogue.select(stream).needs);
-    }
-    auto plan = prepare_images(requirements, catalogue, cuts);
+    auto plan = prepare_proposals(program_coordination::propose(streams, catalogue, cuts), catalogue);
     if (auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result)) {
       std::vector<std::pair<std::string, program_stream::Stream>> selected;
       for (size_t i = 0; i < streams.size(); ++i)
@@ -196,8 +204,13 @@ class Service {
   program_coordination::Plan prepare_images(const std::vector<program_partition::Requirement>& requirements,
                                             const program_stream::Catalogue& catalogue,
                                             const std::vector<bool>& cuts = {}) {
+    return prepare_proposals(program_coordination::propose_requirements(requirements, catalogue, cuts), catalogue);
+  }
+
+  program_coordination::Plan prepare_proposals(program_coordination::Proposals proposals,
+                                               const program_stream::Catalogue& catalogue) {
     for (;;) {
-      auto plan = program_coordination::coordinate_requirements(requirements, catalogue, compiler_.root, compiler_.source, cuts);
+      auto plan = program_coordination::coordinate(proposals, catalogue, compiler_.root, compiler_.source);
       if (plan.builds.empty()) return plan;
       std::vector<std::pair<Job, Future>> jobs;
       for (const auto& build : plan.builds) {
@@ -223,9 +236,12 @@ class Service {
 
  private:
   using Key = std::tuple<std::string, std::string, std::string, std::string>;
+  using Future = std::shared_future<void>;
+  using Jobs = std::map<Key, Future>;
   struct Pending {
     Job job;
-    std::promise<program_coordination::Cached> promise;
+    std::promise<void> promise;
+    Jobs::iterator entry;
   };
   Compiler compiler_;
   Compile compile_;
@@ -233,7 +249,10 @@ class Service {
   std::mutex mutex_;
   std::condition_variable ready_;
   std::deque<Pending> pending_;
-  std::map<Key, Future> results_;
+  // Keep failed attempts and completed stream jobs (so a missing stream is
+  // reported, not silently rebuilt). Only the status is retained; callers
+  // still check disk for independently validated artifacts before requesting.
+  Jobs jobs_;
   std::vector<std::thread> workers_;
   bool stopping_ = false;
   size_t max_workers_;
@@ -246,23 +265,23 @@ class Service {
 
   Future request(Job job) {
     const auto* stream = std::get_if<program_stream::Stream>(&job.work);
-    const Key key{job.request, stream ? stream->family : "", stream ? stream->key : "", stream ? stream->arguments : ""};
+    Key key{job.request, stream ? stream->family : "", stream ? stream->key : "", stream ? stream->compiler_arguments() : ""};
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopping_) throw std::logic_error("compiler queue is stopping");
-    const auto known = results_.find(key);
-    if (known != results_.end()) return known->second;
-    std::promise<program_coordination::Cached> promise;
+    const auto known = jobs_.find(key);
+    if (known != jobs_.end()) return known->second;
+    std::promise<void> promise;
     auto result = promise.get_future().share();
-    results_.emplace(key, result);
-    try { pending_.push_back({std::move(job), std::move(promise)}); }
-    catch (...) { results_.erase(key); throw; }
+    const auto entry = jobs_.emplace(std::move(key), result).first;
+    try { pending_.push_back({std::move(job), std::move(promise), entry}); }
+    catch (...) { jobs_.erase(entry); throw; }
     // Warm caches need no worker threads. Grow only as real jobs arrive.
     try {
       if (workers_.size() < max_workers_) workers_.emplace_back([this] { work(); });
       if (observer_.queued) observer_.queued();
     } catch (...) {
       pending_.pop_back();
-      results_.erase(key);
+      jobs_.erase(entry);
       throw;
     }
     ready_.notify_one();
@@ -280,8 +299,13 @@ class Service {
           : std::holds_alternative<program_partition::Rejected>(value->outcome.result) ? Completion::Conflict : Completion::Ready;
       try { if (observer_.completed) observer_.completed(outcome); }
       catch (...) { if (!failure) failure = std::current_exception(); }
+      std::lock_guard<std::mutex> lock(mutex_);
       if (failure) pending->promise.set_exception(failure);
-      else pending->promise.set_value(std::move(*value));
+      else {
+        pending->promise.set_value();
+        // Successful image jobs are revalidated from disk and may be rebuilt.
+        if (std::holds_alternative<Image>(pending->job.work)) jobs_.erase(pending->entry);
+      }
     }
   }
   std::optional<Pending> take() {

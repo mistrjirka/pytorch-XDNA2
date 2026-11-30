@@ -20,12 +20,14 @@ class ExecutionPipelineTest(unittest.TestCase):
 #include <memory>
 #include <algorithm>
 struct Execution {
+  struct Contract { const char* what = "test contract"; } contract;
+  std::vector<int> stream;
   std::vector<int> events;
   int failure = -1;
   bool throw_dispatch = false;
   bool step(int event) { events.push_back(event); return failure != event; }
   bool prepare_data() { return step(0); }
-  void lower() { step(1); }
+  void lower() { step(1); stream.push_back(42); }
   bool load_programs() { return step(2); }
   bool run_prerequisites() { return step(3); }
   bool host_objects() { return step(4); }
@@ -108,6 +110,24 @@ int main() {
     events.push_back(local->id());
   });
   assert(prepared.empty() && (events == std::vector<int>{1,101,2,102,3,103}));
+  // A regular chain and a node-owned fallback may share the event key.
+  prepared.emplace(9, std::make_unique<Owned>(7, events));
+  auto reserved=prepared.emplace(9, std::make_unique<Owned>(8, events));
+  const auto is_reserved=[&](const auto& owner) { return owner.get()==reserved->second.get(); };
+  assert(execution_pipeline::find_submission_at(prepared,9,is_reserved)==reserved);
+  execution_pipeline::run_submissions_at(prepared,9,disabled,is_reserved);
+  assert(prepared.size()==1 && prepared.find(9)==reserved && events.back()==107);
+  int callbacks=0;
+  auto callback=[&] {
+    auto found=execution_pipeline::find_submission_at(prepared,9,is_reserved);
+    if(found==prepared.end()) return;
+    ++callbacks;
+    disabled(found->second);
+    prepared.erase(found);
+  };
+  callback(); callback();
+  assert(callbacks==1 && prepared.empty() && events.back()==108);
+  events.resize(6);
   prepared.emplace(6, std::make_unique<Owned>(4, events));
   prepared.emplace(6, std::make_unique<Owned>(5, events));
   caught = false;
@@ -128,8 +148,16 @@ int main() {
             built = subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(root / "xdna_train/_native"),
                                     str(cpp), "-o", str(binary)], capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
-            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            env = dict(os.environ)
+            env.pop('XDNA_LAZY_GRAPH_DEBUG', None)
+            run = subprocess.run([str(binary)], capture_output=True, text=True, env=env)
             self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertNotIn('RssAnon=', run.stderr)
+            env['XDNA_LAZY_GRAPH_DEBUG'] = '1'
+            run = subprocess.run([str(binary)], capture_output=True, text=True, env=env)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertRegex(run.stderr, r'executor test contract before prepare_data streams=0 RssAnon=\d+ kB RssShmem=\d+ kB')
+            self.assertRegex(run.stderr, r'executor test contract enter load_programs streams=1 RssAnon=\d+ kB RssShmem=\d+ kB')
 
 
 if __name__ == "__main__":

@@ -30,9 +30,28 @@ class PlannerCatalogueTest(unittest.TestCase):
             self.assertIn(entry["check"], listed["kChecks"])
             self.assertLessEqual({f["source"] for f in entry.get("gradient_forms", ())}, listed["kGradientSources"])
         for check in listed["kChecks"]:
-            self.assertIn(f'check == "{check}"', native)
+            self.assertRegex(native, rf'\bcheck\s*==\s*"{re.escape(check)}"')
         for source in listed["kGradientSources"]:
-            self.assertIn(f'source == "{source}"', native)
+            self.assertRegex(native, rf'\bsource\s*==\s*"{re.escape(source)}"')
+
+    def test_completed_value_roles_are_catalogue_data(self):
+        entry=next(e for e in pc.LOWERINGS if e['name']=='activation')
+        renamed=dict(entry,name='new_loss',ops=('test::new_loss.',))
+        entries=tuple(renamed if e is entry else e for e in pc.LOWERINGS)
+        with unittest.mock.patch.object(pc,'LOWERINGS',entries):
+            actual=next(e for e in pc.catalogue()['lowerings'] if e['name']=='new_loss')
+            self.assertEqual(actual['completed_inputs'],(0,))
+            self.assertEqual(actual['value_dependencies'],(0,))
+        for field in ('completed_inputs','value_dependencies'):
+            for bad in ((True,),(-1,),(0,0),('0',),None):
+                entries=(dict(pc.LOWERINGS[0],**{field:bad}),*pc.LOWERINGS[1:])
+                with self.subTest(field=field,bad=bad), unittest.mock.patch.object(pc,'LOWERINGS',entries), self.assertRaises(ValueError):
+                    pc.catalogue()
+        entries=(dict(pc.LOWERINGS[0],completed_predicate='invented'),*pc.LOWERINGS[1:])
+        with unittest.mock.patch.object(pc,'LOWERINGS',entries),self.assertRaises(ValueError):
+            pc.catalogue()
+        with unittest.mock.patch.object(pc,'VALUE_DEPENDENCIES',{'renamed_clone':(0,)}):
+            self.assertEqual(pc.catalogue()['value_dependencies'],{'renamed_clone':[0]})
 
     def test_an_op_with_two_lowerings_is_rejected(self):
         twice = (*pc.LOWERINGS, dict(pc.LOWERINGS[0], name="again"))
@@ -45,6 +64,37 @@ class PlannerCatalogueTest(unittest.TestCase):
             with self.subTest(field=field), unittest.mock.patch.object(pc, "LOWERINGS", bad), \
                     self.assertRaisesRegex(ValueError, reason):
                 pc.catalogue()
+
+    def test_actual_native_executor_inventory_accepts_every_configured_executor(self):
+        import subprocess
+        root=Path(__file__).resolve().parents[1]
+        native=(root/'xdna_train/_native/torch_xdna_device.cpp').read_text()
+        start=native.index('TORCH_CHECK((l.executor ==')+len('TORCH_CHECK(')
+        end=native.index(',\n                  "XDNA planner catalogue:',start)
+        expression=native[start:end]
+        # Compile the REAL registration predicate, not a second Python list.
+        # Missing profiles and invented executors must still be rejected.
+        names=','.join(json.dumps(name) for name in pc.EXECUTORS)
+        code='''
+#include <cassert>
+#include <map>
+#include <string>
+bool accepts(const std::string& name,bool configured){
+ struct {std::string executor;}l{name};
+ struct {std::map<std::string,std::string>profile_of;}c;
+ if(configured)c.profile_of.emplace(name,"shared");
+ return '''+expression+''';
+}
+int main(){for(const std::string name:{'''+names+'''}){
+ assert(accepts(name,true));assert(!accepts(name,false));
+ }assert(!accepts("unimplemented_executor",true));}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            cpp=Path(directory)/'executor.cpp';binary=cpp.with_suffix('');cpp.write_text(code)
+            built=subprocess.run(['c++','-std=c++17',str(cpp),'-o',str(binary)],capture_output=True,text=True)
+            self.assertEqual(built.returncode,0,built.stderr)
+            ran=subprocess.run([str(binary)],capture_output=True,text=True)
+            self.assertEqual(ran.returncode,0,ran.stderr)
 
     def test_executor_of_an_unknown_profile_is_rejected(self):
         bad = dict(pc.EXECUTORS, fwd={"profile": "missing"})
@@ -124,6 +174,10 @@ class PlannerCatalogueTest(unittest.TestCase):
                      {"test::write": {"kind": "zero", "target": 2**31}},
                      {"test::write": {"kind": "copy", "source": 0, "target": 0}},
                      {"test::write": {"kind": "copy", "source": 0}},
+                     {"test::write": {"kind": "fill", "target": 0}},
+                     {"test::write": {"kind": "fill", "target": 0, "scalar": 0}},
+                     {"test::write": {"kind": "fill", "target": 0, "scalar": True}},
+                     {"test::write": {"kind": "fill", "target": 0, "scalar": 2**31}},
                      {"test::write": {"kind": "zero", "target": 0, "extra": 1}})
         for rules in malformed:
             with self.subTest(rules=rules), unittest.mock.patch.object(pc, "VALUE_WRITES", rules), \
@@ -134,6 +188,10 @@ class PlannerCatalogueTest(unittest.TestCase):
         self.assertEqual(pc.VALUE_WRITES["aten::zero_."]["target"], 0)
         with unittest.mock.patch.object(pc, "VALUE_WRITES", {"test::new-copy": {"kind": "copy", "source": 2, "target": 4}}):
             self.assertEqual(pc.catalogue()["value_writes"]["test::new-copy"]["target"], 4)
+        with unittest.mock.patch.object(pc, "VALUE_WRITES", {"test::new-fill": {"kind": "fill", "target": 2, "scalar": 4}}):
+            exported = pc.catalogue()["value_writes"]
+            exported["test::new-fill"]["scalar"] = 9
+            self.assertEqual(pc.VALUE_WRITES["test::new-fill"]["scalar"], 4)
 
     def test_deferred_output_needs_a_batch_and_valid_index(self):
         for output in (None, True, -1, 2**31, "1"):

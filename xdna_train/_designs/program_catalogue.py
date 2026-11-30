@@ -28,6 +28,24 @@ IMAGE_ENGINES = {
     "window": ImageEngineSpec("conv3x3w", "window_engine", ""),
     "dw": ImageEngineSpec("conv3x3w_dw", "dw_engine", "dw_", "dw:"),
     "state": ImageEngineSpec("adam", "optimizer_engine", "adam_", "adam:"),
+    "dense_adam": ImageEngineSpec("dense_adam", "dense_optimizer_engine", "dense_adam_", "dense_adam:"),
+    "conv_adam": ImageEngineSpec("conv_adam", "conv_optimizer_engine", "conv_adam_", "conv_adam:"),
+    "conv4_adam": ImageEngineSpec("conv4_adam", "conv4_optimizer_engine", "conv4_adam_", "conv4_adam:"),
+    "parameter_pack": ImageEngineSpec("parameter_pack", "parameter_pack_engine", "parameter_pack_", "parameter_pack:"),
+    "copy": ImageEngineSpec("copy", "copy_engine", "copy_", "copy:"),
+    "halfword_copy": ImageEngineSpec("halfword_copy", "halfword_copy_engine", "halfword_copy_", "halfword_copy:"),
+    "adaptive_pool": ImageEngineSpec("adaptive_pool", "adaptive_pool_engine", "adaptive_pool_", "adaptive_pool:"),
+    "adaptive_sweep": ImageEngineSpec("adaptive_sweep", "adaptive_sweep_engine", "adaptive_sweep_", "adaptive_sweep:"),
+    "max_pool_stripe": ImageEngineSpec("max_pool_stripe", "max_pool_stripe_engine", "max_pool_stripe_", "max_pool_stripe:"),
+    "float_loss": ImageEngineSpec("float_loss", "float_loss_engine", "float_loss_", "float_loss:"),
+    "float_mean": ImageEngineSpec("float_mean", "float_mean_engine", "float_mean_", "float_mean:"),
+    "float_reduce": ImageEngineSpec("float_reduce", "float_reduce_engine", "float_reduce_", "float_reduce:"),
+    "float_elementwise": ImageEngineSpec("float_elementwise", "float_elementwise_engine", "float_elementwise_", "float_elementwise:"),
+    "float_sigmoid": ImageEngineSpec("float_sigmoid", "float_sigmoid_engine", "float_sigmoid_", "float_sigmoid:"),
+    "float_bn": ImageEngineSpec("float_bn", "float_bn_engine", "float_bn_", "float_bn:"),
+    "float_ce": ImageEngineSpec("float_ce", "float_ce_engine", "float_ce_", "float_ce:"),
+    "float_ce_log": ImageEngineSpec("float_ce_log", "float_ce_log_engine", "float_ce_log_", "float_ce_log:"),
+    "float_ce_nll": ImageEngineSpec("float_ce_nll", "float_ce_nll_engine", "float_ce_nll_", "float_ce_nll:"),
 }
 
 
@@ -57,7 +75,169 @@ class OptimizerRequest:
         return {"engine": self.name}
 
 
-EngineRequest = WindowRequest | DwRequest | OptimizerRequest
+@dataclass(frozen=True)
+class DenseOptimizerRequest(OptimizerRequest):
+    name = 'dense_adam'
+
+
+@dataclass(frozen=True)
+class ConvOptimizerRequest(OptimizerRequest):
+    name = 'conv_adam'
+
+
+@dataclass(frozen=True)
+class Conv4OptimizerRequest(OptimizerRequest):
+    name = 'conv4_adam'
+
+
+@dataclass(frozen=True)
+class ParameterPackRequest:
+    name = "parameter_pack"
+    fragment_order = ('bias', 'pack')
+    fragments: tuple[str, ...] = ('pack',)
+
+    def __post_init__(self):
+        if not self.fragments or self.fragments != tuple(f for f in self.fragment_order if f in self.fragments):
+            raise ValueError('invalid ParameterPack handler fragments')
+
+    def require(self, fragment):
+        if fragment not in self.fragments:
+            raise ValueError(f'{self.name} image lacks handler {fragment}')
+
+    def to_dict(self):
+        return {"engine": self.name, "fragments": list(self.fragments)}
+
+
+@dataclass(frozen=True)
+class AdaptivePoolRequest:
+    name = "adaptive_pool"
+    def to_dict(self):
+        return {"engine":self.name}
+
+
+@dataclass(frozen=True)
+class FloatLossRequest:
+    name = "float_loss"
+    # The legacy widen fragment is for the isolated raw A/B fixtures.
+    fragment_order = ('frame', 'add', 'threshold', 'bias', 'legacy_widen')
+    fragments: tuple[str, ...] = ('frame',)
+
+    def __post_init__(self):
+        if not self.fragments or self.fragments != tuple(f for f in self.fragment_order if f in self.fragments):
+            raise ValueError('invalid FloatLoss handler fragments')
+
+    def to_dict(self):
+        return {'engine':self.name,'fragments':list(self.fragments)} if self.name=='float_loss' else {'engine':self.name}
+
+    def require(self, fragment):
+        if fragment not in self.fragments:raise ValueError(f'{self.name} image lacks handler {fragment}')
+
+
+@dataclass(frozen=True)
+class FloatElementwiseRequest:
+    name = "float_elementwise"
+    def to_dict(self):
+        return {"engine": self.name}
+
+
+@dataclass(frozen=True)
+class FloatSigmoidRequest:
+    name = "float_sigmoid"
+    def to_dict(self):
+        return {"engine": self.name}
+
+
+@dataclass(frozen=True)
+class FloatBNRequest:
+    name = "float_bn"
+    def to_dict(self):
+        return {"engine": self.name}
+
+
+@dataclass(frozen=True)
+class FloatCERequest:
+    name = "float_ce"
+    def to_dict(self):
+        return {"engine": self.name}
+
+
+@dataclass(frozen=True)
+class CopyRequest:
+    name = "copy"
+
+    def to_dict(self):
+        return {"engine": self.name}
+
+
+@dataclass(frozen=True)
+class HalfwordCopyRequest(CopyRequest):
+    name = "halfword_copy"
+
+
+@dataclass(frozen=True)
+class FloatReduceRequest:
+    name = "float_reduce"
+    fragment_order = ('bf16','bf16_map','blocked','blocked_map','edge','float','map','norm','stats','relu','cast')
+    fragments: tuple[str, ...] = fragment_order[:-1]
+
+    def __post_init__(self):
+        if not self.fragments or self.fragments != tuple(f for f in self.fragment_order if f in self.fragments):
+            raise ValueError('invalid FloatReduce handler fragments')
+
+    def to_dict(self): return {'engine': self.name, 'fragments': list(self.fragments)}
+
+    def require(self, fragment):
+        if fragment not in self.fragments:
+            raise ValueError(f'{self.name} image lacks handler {fragment}')
+
+
+@dataclass(frozen=True)
+class FloatCELogRequest(FloatCERequest):
+    name = "float_ce_log"
+    fragments: tuple[str, ...] = ('rows','sweeps')
+
+    def __post_init__(self):
+        if not self.fragments or self.fragments != tuple(f for f in ('rows','sweeps') if f in self.fragments):
+            raise ValueError('invalid log-softmax handler fragments')
+
+    def to_dict(self): return {'engine': self.name, 'fragments': list(self.fragments)}
+
+    def require(self, fragment):
+        if fragment not in self.fragments:
+            raise ValueError(f'{self.name} image lacks handler {fragment}')
+
+@dataclass(frozen=True)
+class FloatCENllRequest(FloatCERequest):
+    name = "float_ce_nll"
+    fragments: tuple[str, ...] = ('fitted', 'indexed')
+
+    def __post_init__(self):
+        if not self.fragments or self.fragments != tuple(f for f in ('fitted','indexed') if f in self.fragments):
+            raise ValueError('invalid NLL handler fragments')
+
+    def to_dict(self):
+        return {'engine': self.name, 'fragments': list(self.fragments)}
+
+    def require(self, fragment):
+        if fragment not in self.fragments:
+            raise ValueError(f'{self.name} image lacks handler {fragment}')
+
+@dataclass(frozen=True)
+class AdaptiveSweepRequest(AdaptivePoolRequest):
+    name = 'adaptive_sweep'
+
+
+@dataclass(frozen=True)
+class MaxPoolStripeRequest(AdaptivePoolRequest):
+    name = 'max_pool_stripe'
+
+
+@dataclass(frozen=True)
+class FloatMeanRequest(FloatLossRequest):
+    name = 'float_mean'
+
+
+EngineRequest = CopyRequest | WindowRequest | DwRequest | OptimizerRequest | ParameterPackRequest | AdaptivePoolRequest | FloatLossRequest | FloatElementwiseRequest | FloatSigmoidRequest | FloatBNRequest | FloatCERequest | FloatReduceRequest
 
 
 def _object(value, keys, label):
@@ -80,11 +260,51 @@ def parse_engine(value):
         obj = _object(value, ("engine", "engines", "fragments"), "window request")
         return WindowRequest(ProgramSelection(_names(obj["engines"], "window engines"),
                                               _names(obj["fragments"], "window fragments")))
+    if name in ('float_ce_nll','float_ce_log','float_reduce','float_loss','parameter_pack') and 'fragments' in value:
+        obj=_object(value,('engine','fragments'),'row engine request')
+        cls={'float_ce_nll':FloatCENllRequest,'float_ce_log':FloatCELogRequest,'float_reduce':FloatReduceRequest,'float_loss':FloatLossRequest,'parameter_pack':ParameterPackRequest}[name]
+        return cls(_names(obj['fragments'],'row handler fragments'))
     _object(value, ("engine",), "engine request")
     if name == "dw":
         return DwRequest()
     if name == "state":
         return OptimizerRequest()
+    if name == 'dense_adam':
+        return DenseOptimizerRequest()
+    if name == 'conv_adam':
+        return ConvOptimizerRequest()
+    if name == 'conv4_adam':
+        return Conv4OptimizerRequest()
+    if name == "parameter_pack":
+        return ParameterPackRequest()
+    if name == "copy":
+        return CopyRequest()
+    if name == "halfword_copy":
+        return HalfwordCopyRequest()
+    if name == "adaptive_sweep":
+        return AdaptiveSweepRequest()
+    if name == "max_pool_stripe":
+        return MaxPoolStripeRequest()
+    if name == "adaptive_pool":
+        return AdaptivePoolRequest()
+    if name == 'float_mean':
+        return FloatMeanRequest()
+    if name == "float_loss":
+        return FloatLossRequest()
+    if name == "float_reduce":
+        return FloatReduceRequest()
+    if name == "float_elementwise":
+        return FloatElementwiseRequest()
+    if name == "float_sigmoid":
+        return FloatSigmoidRequest()
+    if name == "float_bn":
+        return FloatBNRequest()
+    if name == "float_ce_log":
+        return FloatCELogRequest()
+    if name == "float_ce_nll":
+        return FloatCENllRequest()
+    if name == "float_ce":
+        return FloatCERequest()
     raise ValueError(f"unknown image engine: {name!r}")
 
 
@@ -94,7 +314,7 @@ class ProgramRequest:
 
     def __post_init__(self):
         if (not isinstance(self.engines, tuple) or not self.engines or
-                any(not isinstance(e, (WindowRequest, DwRequest, OptimizerRequest)) for e in self.engines)):
+                any(not isinstance(e, (CopyRequest, WindowRequest, DwRequest, OptimizerRequest, ParameterPackRequest, AdaptivePoolRequest, FloatLossRequest, FloatElementwiseRequest, FloatSigmoidRequest, FloatBNRequest, FloatCERequest, FloatReduceRequest)) for e in self.engines)):
             raise ValueError("program request needs engine variants")
         if len({e.name for e in self.engines}) != len(self.engines):
             raise ValueError("program request engines must be unique")

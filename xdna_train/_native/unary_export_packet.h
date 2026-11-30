@@ -12,16 +12,19 @@ inline constexpr size_t records_word = 256;
 inline constexpr size_t record_words = 6;
 inline constexpr size_t max_records = (header_word - records_word) / record_words;
 inline constexpr uint32_t tag = 7;
-// Header word: 1 when the stage sends one saved window per tile (Xe), which
-// the backward modes read. The controller acquires it after the packet.
+// Number of saved windows after the packet. Two windows preserve the original
+// input predicate before reading the actual log-sigmoid buffer. Its predicate
+// scratch occupies only the unused prefix of this leased local B object.
 inline constexpr size_t saved_word = header_word + 14;
+inline constexpr size_t saved_predicates_word = 0;
 
 // The backward modes read the saved value at the tile's position: tanh and
 // sigmoid their forward output, clamp its forward input.
 // Abs and Sgn are exact bit functions (an L1 loss and its backward).
 enum class Mode : uint32_t { Copy = 0, Tanh = 1, Sigmoid = 2, Clamp = 3, TanhBackward = 4, SigmoidBackward = 5,
                              ClampBackward = 6, Abs = 7, Sgn = 8, ChannelSum = 9, LogSigmoid = 10, LogSigmoidBuffer = 11,
-                             ChannelPlace = 12, ChannelZero = 13 };
+                             ChannelPlace = 12, ChannelZero = 13, ConstantFill = 14, LogSigmoidBackward = 15, ChannelSpan = 16,
+                             ChannelReplace = 17, ChannelKeep = 18 };
 struct Record {
   Mode mode;
   uint32_t first, channels, lower, upper, present;

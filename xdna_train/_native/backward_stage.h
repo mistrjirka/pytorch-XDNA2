@@ -16,9 +16,12 @@ struct Linear {};
 // unary export of the identity pass instead of the legacy epilogue.
 enum class Derivative { Tanh, Sigmoid };
 struct Unary { Derivative derivative; };
+// input names the original x. The independently versioned buffer is required,
+// not an alternative saved output or permission to recompute exp(-abs(x)).
+struct LogSigmoid { gradient_source::Read buffer; };
 struct Plan {
   gradient_source::Read input;
-  std::variant<Relu, Leaky, Linear, Unary> operation;
+  std::variant<Relu, Leaky, Linear, Unary, LogSigmoid> operation;
 
   gradient_source::Read read() const {
     if (input.reader < 0 || input.operand < 0) throw std::invalid_argument("invalid backward mask read");
@@ -26,6 +29,16 @@ struct Plan {
   }
   bool relu() const { return std::holds_alternative<Relu>(operation); }
   const Unary* unary() const { return std::get_if<Unary>(&operation); }
+  const LogSigmoid* log_sigmoid() const { return std::get_if<LogSigmoid>(&operation); }
+  bool tagged() const { return unary() || log_sigmoid(); }
+  std::optional<gradient_source::Read> buffer_read() const {
+    if (const auto* saved=log_sigmoid()) {
+      if (saved->buffer.reader<0 || saved->buffer.operand<0)
+        throw std::invalid_argument("invalid log-sigmoid buffer read");
+      return saved->buffer;
+    }
+    return std::nullopt;
+  }
   float slope() const {
     if (const auto* leaky = std::get_if<Leaky>(&operation)) return leaky->slope;
     return relu() ? 0.f : 1.f;
@@ -51,6 +64,13 @@ struct Plan {
   std::vector<gradient_source::Read> tensors;
   std::optional<size_t> gradient;
 
+  const Identity* finished_identity() const {
+    const auto* window=std::get_if<Window>(&recipe);
+    if (!window || window->size()!=1) return nullptr;
+    const auto* identity=std::get_if<Identity>(&window->front());
+    return identity && (std::holds_alternative<Tensor>(identity->source) ||
+                        std::holds_alternative<StageRows>(identity->source)) ? identity : nullptr;
+  }
   const Upsample* upsample_stage() const { return std::get_if<Upsample>(&recipe); }
   const gradient_source::UpsampleSplit* upsample() const {
     if (const auto* stage = upsample_stage()) return &stage->input;

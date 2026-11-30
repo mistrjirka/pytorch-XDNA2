@@ -24,6 +24,14 @@ inline int64_t layout_sum(int64_t a, int64_t b) {
     throw std::overflow_error("adam layout sum overflow");
   return a + b;
 }
+// The native controller queues depth-two finite slot rings. Each BD repeats
+// at most 256 times, and the input also carries one scalar-parameter frame.
+// Larger states use the existing windowed flat Adam engine and device packer.
+constexpr int64_t kNativeMaxChunks = kCores * 512;
+inline bool native_state_supported(int64_t cin,int64_t cout) {
+  return cin>0 && cout>0 && cin%128==0 && cout%128==0 &&
+      cout/128 <= (kNativeMaxChunks-1)/72/(cin/64);
+}
 inline int64_t state_chunks(int64_t cin, int64_t cout) {
   const int64_t real = layout_product(layout_product(cout / 128, cin / 64), 72);
   return layout_product(layout_sum(real, kCores) / kCores, kCores);

@@ -33,7 +33,7 @@ static xrt::hw_context::cfg_param_type qos_cfg(int qos_priority) {
 
 struct ShimDevice { xrt::device dev; };
 struct ShimKernel { xrt::hw_context ctx; xrt::kernel kern; };
-struct ShimBo     { xrt::bo bo; };
+struct ShimBo     { xrt::bo bo; size_t instruction_bytes = 0; bool instruction = false; };
 // `args` participates in ownership of the argument BOs: set_arg records only a device address
 // and a bo_id set, so neither XRT nor the driver keeps them alive for the run's lifetime.
 struct ShimRun    { xrt::run run; std::vector<xrt::bo> args; std::string label; };
@@ -233,6 +233,14 @@ static void wait_deadline(xrt::run& run, const std::string& what) {
 }
 
 static thread_local std::string g_err;
+static thread_local const char* g_kernel_load_stage = "none";
+static std::atomic<size_t> g_instruction_bo_count{0}, g_instruction_bo_bytes{0};
+
+const char* shim_kernel_load_stage(void) { return g_kernel_load_stage; }
+void shim_instruction_bo_stats(size_t* count, size_t* bytes) {
+  *count = g_instruction_bo_count.load(std::memory_order_relaxed);
+  *bytes = g_instruction_bo_bytes.load(std::memory_order_relaxed);
+}
 static void set_err(const char* s) { g_err = s ? s : "null"; }
 
 const char* shim_last_error(void) { return g_err.c_str(); }
@@ -256,13 +264,17 @@ void shim_device_close(ShimDevice* d) { release_unless_poisoned(d); }
 ShimKernel* shim_kernel_load(ShimDevice* d, const char* xclbin_path, const char* kernel_name,
                              int qos_priority) {
   GUARD_PTR(
+    g_kernel_load_stage = "xclbin";
     xrt::xclbin xb(std::string(xclbin_path ? xclbin_path : ""));
+    g_kernel_load_stage = "register_xclbin";
     auto uuid = d->dev.register_xclbin(xb);
     // QOS_PRIORITY_NONE keeps the exact old 2-arg ctor (no cfg_param overload involved at all),
     // so an empty/default caller is byte-identical to before QoS existed.
+    g_kernel_load_stage = "hw_context";
     xrt::hw_context ctx = (qos_priority == QOS_PRIORITY_NONE)
                              ? xrt::hw_context(d->dev, uuid)
                              : xrt::hw_context(d->dev, uuid, qos_cfg(qos_priority));
+    g_kernel_load_stage = "kernel";
     std::string name = (kernel_name && kernel_name[0])
                          ? std::string(kernel_name)
                          : xb.get_kernels().front().get_name();
@@ -285,7 +297,14 @@ static xrt::bo::flags to_flags(int f) {
 }
 
 ShimBo* shim_bo_alloc(ShimDevice* d, ShimKernel* /*k*/, size_t nbytes, int flag, int group_id) {
-  GUARD_PTR( return new ShimBo{ xrt::bo(d->dev, nbytes, to_flags(flag), group_id) }; )
+  GUARD_PTR(
+    auto* result = new ShimBo{ xrt::bo(d->dev, nbytes, to_flags(flag), group_id), flag == 1 ? nbytes : 0, flag == 1 };
+    if (flag == 1) {
+      g_instruction_bo_count.fetch_add(1, std::memory_order_relaxed);
+      g_instruction_bo_bytes.fetch_add(nbytes, std::memory_order_relaxed);
+    }
+    return result;
+  )
 }
 // Sub-buffer view: a device-side [offset, offset+size) window of `parent`, sharing its memory
 // (XRT-native xrt::bo(parent, size, offset)). Lets a kernel read/write a slice of a larger BO with
@@ -293,7 +312,14 @@ ShimBo* shim_bo_alloc(ShimDevice* d, ShimKernel* /*k*/, size_t nbytes, int flag,
 ShimBo* shim_bo_subbuffer(ShimBo* parent, size_t size, size_t offset) {
   GUARD_PTR( return new ShimBo{ xrt::bo(parent->bo, size, offset) }; )
 }
-void shim_bo_free(ShimBo* b) { release_unless_poisoned(b); }
+void shim_bo_free(ShimBo* b) {
+  if (!b || g_poisoned.load()) return;
+  if (b->instruction) {
+    g_instruction_bo_count.fetch_sub(1, std::memory_order_relaxed);
+    g_instruction_bo_bytes.fetch_sub(b->instruction_bytes, std::memory_order_relaxed);
+  }
+  delete b;
+}
 uint64_t shim_bo_address(ShimBo* b) {
   try { return b->bo.address(); } catch (const std::exception& e) { set_err(e.what()); return 0; }
 }

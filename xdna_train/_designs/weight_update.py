@@ -50,7 +50,8 @@ CORE_PLAN = plan_stage_storage((
     StageStorage("dw", (FrameStorage("in", (WIN, K_STEP), T.BF16, 2),
                         FrameStorage("second", (STEP, CO_ROW), T.BF16, 2),
                         FrameStorage("out", (ACC,), T.F32),
-                        FrameStorage("scratch", (4 * STEP,), T.BFP8)), 0xC00),
+                        FrameStorage("scratch", (4 * STEP,), T.BFP8),
+                        FrameStorage("bias_sum", (CO_ROW,), T.F32)), 0xC00),
     StageStorage("state", (FrameStorage("in", (IN_OBJ,), T.BF16, 2),
                            FrameStorage("out", (OUT_OBJ,), T.BF16, 2),
                            FrameStorage("params", (PRM,), T.F32)), 0x2000)), persistent_bytes=64)
@@ -73,6 +74,11 @@ D_CORE_DIMS = ((STEP, 16), (CO_ROW // 8, STEP * 16), (16, 1))
 def dy_slice(row):
     """Core row q's 32 output channels: chunk q // 2, channels 32 (q % 2)."""
     return (row // 2) * STEP * K_STEP * 2 + (row % 2) * CO_ROW * 2, ((STEP, K_STEP * 2), (CO_ROW * 2, 1)), STEP * CO_ROW * 2
+
+
+def dy_interleaved_slice(row):
+    """Physical co128 row; select the quarter without copying the dY BO."""
+    return row * CO_ROW * 2, ((STEP, 2*K_STEP*2), (CO_ROW*2, 1)), STEP*CO_ROW*2
 
 
 def array_type(n, dtype):
@@ -128,6 +134,195 @@ def emit_image():
     return array, kernels
 
 
+def map_layout(layout, depth=None):
+    """Alias the legacy arena while using compact 16-row map slots."""
+    from dataclasses import replace
+    from dw_flat_output import MAP_STEP
+
+    return replace(layout, frames=tuple(replace(p, frame=replace(
+        p.frame, depth=p.frame.depth if depth is None else depth,
+        shape=(MAP_STEP, K_STEP) if p.frame.name == 'in' else
+        (2, MAP_STEP, K_STEP) if len(p.frame.shape) == 3 else (MAP_STEP, CO_ROW)))
+        if p.frame.name in ('in', 'second') else p for p in layout.frames))
+
+
+def dw_map_sequence(array, dma, x, d, out, schedule, *, core_layout, memory_layout, complete_wave, bias=None):
+    from aie.dialects.aie import DMAChannelDir as D
+    from aie.dialects.aiex import npu_write32
+    from broadcast_split_dataflow import INPUT_PARTS, lock_value_address
+    from dw_flat_output import MAP_GROUP, MAP_STEP
+
+    step_count = schedule.steps_per_group
+    depth=1 if step_count<MAP_GROUP//MAP_STEP else 2
+    cd, md = map_layout(core_layout,depth), map_layout(memory_layout,depth)
+    xdims = ((MAP_STEP, 16), (K_STEP // 8, MAP_STEP * 16), (16, 1))
+    ddims = ((MAP_STEP, 16), (CO_ROW // 8, MAP_STEP * 16), (16, 1))
+
+    def d_slice(row):
+        return ((row // 2) * MAP_STEP * K_STEP * 2 + (row % 2) * CO_ROW * 2,
+                ((MAP_STEP, K_STEP * 2), (CO_ROW * 2, 1)), MAP_STEP * CO_ROW * 2)
+
+    # G narrows once in the core and leaves just the prefix of each output
+    # slot. Keep the legacy frame offsets and per-row placement unchanged.
+    tile_bytes = K_STEP * CO_ROW * 2
+    if schedule.iterated:
+        from dw_flat_output import MAP_ITER
+
+        limit=min(MAP_ITER,4*256*depth//step_count)
+        phases={}
+        ci_chunks=schedule.output.ci_chunks
+        first=min(DW_COLS,ci_chunks) if bias is not None else 0
+        remaining=ci_chunks-first
+        # A complete four-port stripe avoids opening idle/tail ports when
+        # it fits one standing input-ring epoch. Keep six ports for larger
+        # slabs so narrowing does not add drain epochs.
+        pitch=4 if 0 < remaining <= 4*limit and remaining%4==0 else DW_COLS
+
+        def add(co, start, end, ports, with_bias):
+            widths=tuple(max(0,(end-start+ports-1-c)//ports) if c<ports else 0
+                         for c in range(DW_COLS))
+            phases.setdefault((with_bias,tuple(bool(n) for n in widths)),[]).append((co,start,ports,widths))
+
+        # One sweep per 128 Co lanes (four hardware rows × CO_ROW),
+        # then ceil(Ci chunks / (ports × limit)) ring-limited stripes.
+        for co in range(schedule.output.co_blocks):
+            if first:
+                add(co,0,first,DW_COLS,True)
+            span=pitch*limit
+            for begin in range(first,ci_chunks,span):
+                add(co,begin,min(begin+span,ci_chunks),pitch,False)
+        for (with_bias,active),waves in phases.items():
+            totals=[sum(widths[c] for _,_,_,widths in waves) for c in range(DW_COLS)]
+            output_depth(array,1)
+            for c in range(DW_COLS):
+                for lid in (0,10):
+                    npu_write32(address=lock_value_address(c,1,lid),value=depth*INPUT_PARTS)
+                for r in range(4):
+                    npu_write32(address=lock_value_address(c,r+2,0),value=depth)
+                    npu_write32(address=lock_value_address(c,r+2,2),value=depth)
+            start_dispatch(array,lambda c,r: (0,0,totals[c],step_count,int(with_bias and c==0),0)
+                           if c<DW_COLS else (0,)*6)
+            inp=[[] for _ in active]; out_rings=[[] for _ in active]; mo=md.frame('out'); co_frame=cd.frame('out')
+            from dma_program import DmaLocks
+            for c,enabled in enumerate(active):
+                if not enabled:continue
+                cores,mem=array.cores[c],array.memory[c]
+                ml=mem.locks
+                inp[c]=input_rings(dma,cores,mem,md,split=False,input_dims=xdims,
+                                   second_dims=ddims,second_slices=d_slice,core_layout=cd)
+                nbytes=tile_bytes+(64 if with_bias and c==0 else 0)
+                sends=[]
+                for row,core in enumerate(cores):
+                    oe,of=core.locks[4:6]; free,full=ml[2+2*row:4+2*row]
+                    # Match memory_outputs' ordinary per-row slot offsets.
+                    off=mo.offset+row*(mo.frame.frame_bytes//4)
+                    out_rings[c].append(dma.configure_ring(core.tile,D.MM2S,0,[frame(core.arena,nbytes,co_frame.offset,DmaLocks(of,oe))]))
+                    out_rings[c].append(dma.configure_ring(mem.tile,D.S2MM,row,[frame(mem.arena,nbytes,off,DmaLocks(free,full))]))
+                    sends.append(frame(mem.arena,nbytes,off,DmaLocks(full,free)))
+                out_rings[c].append(dma.configure_ring(mem.tile,D.MM2S,1,sends))
+            from dma_program import ResidentDmaWave
+            # Different repeat counts need different iteration fields. Group
+            # independent coefficient destinations by exact shim template.
+            templates={}
+            for wave in waves:
+                co,ci,pitch,widths=wave
+                from dense_state_order import panel
+                _,width=panel(co*128,schedule.output.co_blocks*128,schedule.output.panel) if schedule.output.panel else (0,128)
+                templates.setdefault((pitch,widths,width),[]).append(wave)
+            resident=ResidentDmaWave(dma)
+            counts=[0]*DW_COLS
+            for co,ci,pitch,widths in (wave for run in templates.values() for wave in run):  # 4×256 ring passes per port
+                tasks,drains=[],[]
+                for c,n in enumerate(widths):
+                    if not n:continue
+                    for ring in inp[c]:dma.queue_ring(ring,n*step_count//depth)
+                    for ring in out_rings[c]:dma.queue_ring(ring,n)
+                    shim=array.shims[c]
+                    for ch,(buf,(at,nvals,dims)) in enumerate(zip((x,d),schedule.input_run(co,ci+c,n,pitch))):
+                        tasks.append((shim,D.MM2S,ch,(frame(buf,nvals,at,dims=dims),),n-1,False))
+                    at,dims=schedule.output.drain_run(co,ci+c,n,pitch)
+                    if with_bias and c==0:
+                        stride=schedule.output.chunk_stride
+                        sinks=[f for row in range(4) for f in (
+                            frame(out,2048,at+row*2*stride,dims=((2,stride),(1024,1))),frame(bias,32,co*128+row*32))]
+                    else:
+                        sinks=[frame(out,8192,at,dims=dims)]
+                    drains.append((shim,D.S2MM,0,tuple(sinks),n-1,True))
+                    counts[c]+=n
+                resident.launch((*drains,*tasks),range(len(drains)))
+                for c in range(DW_COLS):
+                    for ring in inp[c]:dma.ring_progress(ring,counts[c]*step_count//depth)
+                    for ring in out_rings[c]:dma.ring_progress(ring,counts[c])
+            resident.finish()
+            complete_wave(tuple(r for bank in (inp,out_rings) for channel in bank for r in channel))
+            # Restore the regular input credits for other dW handlers that
+            # share this arena and still use the two-slot rings.
+            if depth==1:
+                for c in range(DW_COLS):
+                    for lid in (0,10):
+                        npu_write32(address=lock_value_address(c,1,lid),value=2*INPUT_PARTS)
+                    for r in range(4):
+                        npu_write32(address=lock_value_address(c,r+2,0),value=2)
+                        npu_write32(address=lock_value_address(c,r+2,2),value=2)
+        return
+    # No spare axis when group occupies iteration: one coefficient slab
+    # per physical port (the counted axes encode dY half, step and payload).
+    # Sweep ceil(Ci chunks / DW_COLS) stripes per 128-lane Co block.
+    for co, ci, count in schedule.waves(bias=bias is not None):
+        sum_bias = bias is not None and ci == 0
+        valid = [schedule.column_passes(ci, count, c) for c in range(DW_COLS)]
+        output_depth(array, 1)
+        for column in range(DW_COLS):
+            npu_write32(address=lock_value_address(column, 1, 10), value=2 * INPUT_PARTS)
+        start_dispatch(array, lambda c, r: (0, 0, valid[c], schedule.groups * step_count, int(sum_bias and c == 0), 0)
+                       if c < DW_COLS else (0, 0, 0, 0, 0, 0))
+        rings, upstream, drains = [], [], []
+        for column, n in enumerate(valid):
+            if not n:
+                continue
+            cores, memory, shim = array.cores[column], array.memory[column], array.shims[column]
+            column_rings = input_rings(dma, cores, memory, md, split=False, input_dims=xdims,
+                                       second_dims=ddims, second_slices=d_slice, core_layout=cd)
+            rings.extend((ring, n) for ring in column_rings)
+            extra = 64 if sum_bias and column == 0 else 0
+            upstream += core_outputs(dma, cores, cd, n, output_bytes=tile_bytes + extra)
+            upstream += memory_outputs(dma, memory, md, n, output_bytes=tile_bytes + extra)
+            at, dims = schedule.output.drain(co, ci, column, n)
+            if extra:
+                # Column 0, first ci only: interleave one G row (two
+                # coefficient chunks) and one 32-channel bias quarter.
+                stride = schedule.output.chunk_stride
+                sinks = [f for row in range(4) for f in (
+                    frame(out, 2048, at + row * 2 * stride, dims=((2, stride), (1024, 1))),
+                    frame(bias, 32, co * 128 + row * 32))]
+            else:
+                sinks = [frame(out, 8 * 1024, at, dims=dims)]
+            drains.append(dma.configure(shim, D.S2MM, 0, sinks, repeat_count=n - 1, issue_token=True))
+        dma.start(*upstream, *drains)
+        from dma_program import ResidentDmaWave
+        resident=ResidentDmaWave(dma)
+        assert all(n<=1 for n in valid)
+        for group,count,strides in schedule.group_waves():  # shim iteration and input-ring queue bounds
+            for ring,_ in rings:
+                dma.queue_ring(ring,count*step_count//2)
+            tasks=[]
+            for column,n in enumerate(valid):  # fixed hardware ports
+                if not n:
+                    continue
+                inputs=schedule.group_inputs(co,ci,column,group,count,strides)
+                for channel,(buffer,(at,length,dims)) in enumerate(zip((x,d),inputs,strict=True)):
+                    tasks.append((array.shims[column],D.MM2S,channel,
+                                  (frame(buffer,length,at,dims=dims),),count-1,True))
+            resident.launch(tasks,range(len(tasks)))
+            for ring,_ in rings:
+                dma.ring_progress(ring,max((group+count)*step_count-5,0)//2)
+        resident.finish()
+        dma.retire_drained(upstream + [ring for ring, _ in rings] + drains, drains)
+        # One completion token per core per dispatch. Consume it before the
+        # next wave updates the RTPs; a shim drain alone is not that fence.
+        complete_wave(())
+
+
 def chunk_offset(chunk, rs, bs):
     """Element offset of a 64-channel chunk in direct rows: chunks fill a row of
     rs channels; with bs > 0 the rows are 128-channel blocks bs elements apart
@@ -137,24 +332,71 @@ def chunk_offset(chunk, rs, bs):
 
 
 def dw_sequence(array, dma, x, d, cc, *, groups, wp, chunks, cochunks, ci_pass, co_pass, x_rs, d_rs, s2, g_state,
-                x_elems, d_elems, c_elems, x_bs=0, d_bs=0, core_layout=None, memory_layout=None):
+                x_elems, d_elems, c_elems, x_bs=0, d_bs=0, core_layout=None, memory_layout=None,
+                bias=None):
     from aie.dialects.aie import DMAChannelDir as D
+    from aie.dialects.aiex import npu_write32
+    from broadcast_split_dataflow import INPUT_PARTS, lock_value_address
 
     steps = groups * SPG
     nch = chunks // 4 if s2 else chunks
-    output_depth(array, 1)
-    start_dispatch(array, lambda column, row: (int(column < DW_COLS), steps, 0, 0, 0, 0))
-    # A dW pass can read thousands of steps: its input side runs as standing rings
-    # (two slots: a ring pass is two steps), one queue entry per group.
     cd = core_layout if core_layout is not None else CORE_PLAN.stage("dw")
     md = memory_layout if memory_layout is not None else MEMORY_PLAN.stage("dw")
-    rings, upstream = [], []
+    output_depth(array, 1)
+    # DMA-only copies leave this shared input's free count in whole slots
+    # (2). dW acquires four row parts per frame, so restore its own drained
+    # depth before dispatch. Otherwise an unfold -> dW transition deadlocks.
     for column in range(DW_COLS):
-        rings += _dw_rings(dma, array, column, cd, md)
+        npu_write32(address=lock_value_address(column, 1, 10),
+                    value=md.frame("second").frame.depth * INPUT_PARTS)
+    start_dispatch(array, lambda column, row: (int(column < DW_COLS), steps, 0, 0,
+                                                  int(bias is not None and column == 0), 0))
+    # A dW pass can read thousands of steps: its input side runs as standing rings
+    # (two slots: a ring pass is two steps), one queue entry per group.
+    rings, upstream = [], []
+    # One useful co64 plane can be streamed directly; the two inactive
+    # core rows read the same plane from the memtile, not another shim BD.
+    single = cochunks == 1
+    # An existing 128-lane publisher already stores both co64 chunks of
+    # this pass beside one another. Read that row as-is; distribute the
+    # quarters in the memtile instead of interleaving chunks in the shim.
+    co128 = (cochunks > 1 and d_rs >= 2*K_STEP and
+             (2*co_pass+2 <= cochunks or d_rs == 2*K_STEP) and
+             (not d_bs or d_rs % (2*K_STEP) == 0) and
+             (d_bs or (2*co_pass+2)*K_STEP <= d_rs))
+    affine_dy = single or co128
+    x_group_stride = GROUP_OUT_ROWS*x_rs if x_rs else chunks*GROUP_ROWS*K_STEP
+    dy_group_stride = GROUP_OUT_ROWS*d_rs if d_rs else cochunks*GROUP_ROWS*K_STEP
+    group_stride_ok = (affine_dy and x_group_stride//2 < (1<<20) and
+                       dy_group_stride//2 < (1<<20))
+    passes = SPG // 2  # two input slots per one standing-ring pass
+    groups_per_entry = 256 // passes  # queue repeat field: 0..255
+    shim_group_limit = dw_layout.MAX_ITER  # six-bit BD iteration field
+
+    def group_waves():
+        g = 0
+        while g < groups:
+            # The terminal source token proves all but MARGIN input steps
+            # are consumed. Those remaining steps can hold one ring entry
+            # at the boundary. First wave has all four entries; following
+            # waves have three. Another queued shim task does not add ring
+            # credits, and splitting off a boundary feed costs another BD.
+            entries = 3 if g else 4
+            limit = min(shim_group_limit, entries * groups_per_entry) if group_stride_ok else 1
+            ng = min(limit,groups-g)
+            yield g,ng
+            g += ng
+    second = md
+    if single:
+        from dataclasses import replace
+        second = replace(md, frames=tuple(replace(f, frame=replace(f.frame,shape=(STEP,K_STEP)))
+                         if f.frame.name=='second' else f for f in md.frames))
+    for column in range(DW_COLS):
+        rings += _dw_rings(dma, array, column, cd, second, single=single, co128=co128)
         upstream += core_outputs(dma, array.cores[column], cd, 1) + memory_outputs(dma, array.memory[column], md, 1)
     dma.start(*upstream)
 
-    def x_frame(column, g):
+    def x_frame(column, g, ng):
         if s2:
             phase, dy = dw_layout.S2_COLS[column]
             chunk = phase * (chunks // 4) + ci_pass
@@ -164,9 +406,20 @@ def dw_sequence(array, dma, x, d, cc, *, groups, wp, chunks, cochunks, ci_pass, 
         rs = x_rs or K_STEP
         base = ((g * GROUP_OUT_ROWS + dy * wp) * x_rs + chunk_offset(chunk, x_rs, x_bs) if x_rs else
                 (g * chunks + chunk) * GROUP_ROWS * K_STEP + dy * wp * K_STEP)
-        return frame(x, SPG * WIN * K_STEP, base, dims=((SPG, STEP * rs), (WIN, rs), (K_STEP, 1)))
+        dims=((SPG, STEP * rs), (WIN, rs), (K_STEP, 1))
+        if ng>1: dims=((ng,x_group_stride),*dims)
+        return frame(x, SPG * WIN * K_STEP, base, dims=dims)
 
-    def d_frame(g):
+    def d_frame(g, ng):
+        if affine_dy:
+            lanes=2*K_STEP if co128 else K_STEP
+            rs = d_rs or K_STEP
+            base = g*dy_group_stride + (wp+1)*rs + chunk_offset(2*co_pass, d_rs, d_bs) if d_rs else (g*GROUP_ROWS+wp+1)*rs
+            # Flatten steps within a group without a counted channel axis.
+            # 512 little groups avoid a 2,048-count inner BD dimension.
+            dims=((GROUP_OUT_ROWS//4,4*rs),(4,rs),(lanes,1))
+            if ng>1: dims=((ng,dy_group_stride),*dims)
+            return frame(d,GROUP_OUT_ROWS*lanes,base,dims=dims)
         first = 2 * co_pass
         rs = d_rs or K_STEP
         # A missing second chunk is read one row later instead: its rows are
@@ -181,25 +434,22 @@ def dw_sequence(array, dma, x, d, cc, *, groups, wp, chunks, cochunks, ci_pass, 
     # shim read of step j proves the core and memory-tile inputs finished
     # step j - MARGIN: data waits only in their two-slot rings and one frame
     # in transit. Ring entries of older groups then leave the queues.
-    margin, passes = 5, SPG // 2
-    in_flight = []
-    for g in range(groups):
-        if len(in_flight) == 2:
-            dma.retire_sources(in_flight.pop(0))
-            proven = max((g - 1) * SPG - margin, 0) // 2
+    from dma_program import ResidentDmaWave
+    margin = 5
+    resident = ResidentDmaWave(dma)
+    for g,ng in group_waves():
+        if g:
+            proven = max(g*SPG-margin, 0)//2
             for ring in rings:
                 dma.ring_progress(ring, proven)
         for ring in rings:
-            dma.queue_ring(ring, passes)
-        tasks = []
+            dma.queue_ring(ring, passes*ng)
+        specs = []
         for column in range(DW_COLS):
-            tasks.append(dma.configure(array.shims[column], D.MM2S, 0, [x_frame(column, g)], issue_token=True))
-            tasks.append(dma.configure(array.shims[column], D.MM2S, 1, [d_frame(g)], repeat_count=SPG - 1,
-                                       issue_token=True))
-        dma.start(*tasks)
-        in_flight.append(tasks)
-    for tasks in in_flight:
-        dma.retire_sources(tasks)
+            specs.append((array.shims[column], D.MM2S, 0, (x_frame(column,g,ng),), ng-1, True))
+            specs.append((array.shims[column], D.MM2S, 1, (d_frame(g,ng),), ng-1 if affine_dy else SPG-1, True))
+        resident.launch(specs, range(len(specs)))
+    resident.finish()
 
     drains = []
     if g_state and s2:
@@ -238,11 +488,32 @@ def dw_sequence(array, dma, x, d, cc, *, groups, wp, chunks, cochunks, ci_pass, 
     dma.retire_drained(upstream + rings + drains, drains)
 
 
-def _dw_rings(dma, array, column, cd, md):
+def dw_conv_bias_sequence(array, dma, bias, *, core_layout, memory_layout):
+    """Drain the attached bias quarter from each row of column 0.
+
+    Run *after* all primary G drains and optional tees: the worker reuses
+    its released G slot for the bias prefix, but the memory tile retains G
+    until this second (64-byte-per-row) transfer starts.
+    """
+    from aie.dialects.aie import DMAChannelDir as D
+
+    nbytes = CO_ROW * 2
+    upstream = core_outputs(dma, array.cores[0], core_layout, 1, output_bytes=nbytes)
+    upstream += memory_outputs(dma, array.memory[0], memory_layout, 1, output_bytes=nbytes)
+    # The shared bias/completion port is byte-addressed; keep the full
+    # four-core BF16 payload at region 0, not the completion region.
+    drain = dma.configure(array.shims[0], D.S2MM, 0, [frame(bias, 4 * nbytes)], issue_token=True)
+    dma.start(*upstream, drain)
+    dma.retire_drained(upstream + [drain], [drain])
+
+
+def _dw_rings(dma, array, column, cd, md, *, single=False, co128=False):
     """A dW column's input rings: X and the row's dY slice into each core,
     the memory tile's X and dY fills and its broadcast-then-slices send."""
     return input_rings(dma, array.cores[column], array.memory[column], md, split=False, input_dims=X_CORE_DIMS,
-                       second_dims=D_CORE_DIMS, second_slices=dy_slice, core_layout=cd)
+                       second_dims=D_CORE_DIMS,
+                       second_slices=dy_interleaved_slice if co128 else (lambda row:dy_slice(row%2)) if single else dy_slice,
+                       core_layout=cd)
 
 
 def adam_sequence(array, dma, s, p, o, f, d, *, chunks, cin, cout, f_obs, d_obs, d_slot, f_s2, d_s2,
@@ -269,6 +540,7 @@ def adam_sequence(array, dma, s, p, o, f, d, *, chunks, cin, cout, f_obs, d_obs,
     dma.start(*sources)
     # At most two round blocks in flight per shim channel (queue depth 4).
     blocks = []
+    # ceil(rounds / MAX_ITER): 64 shim iterations per block.
     for r0 in range(0, rounds, MAX_ITER):
         nr = min(MAX_ITER, rounds - r0)
         if len(blocks) == 2:
@@ -290,12 +562,10 @@ def adam_sequence(array, dma, s, p, o, f, d, *, chunks, cin, cout, f_obs, d_obs,
         dma.retire_drained(*block)
     dma.retire_drained(upstream + sources + last_tasks, last_drains)
 
-    # Packs: per step, each row's half object goes straight to its slot in F
-    # or D (a padded row to scratch). The core sends only the 4608 used bytes.
-    # TODO: one fill per column for rows with affine chunks would keep two
-    # steps in flight (the old staging path did); measure before adding it.
+    # Two pack directions. Each column retains up to two eight-BD
+    # templates (full and padded), filling at most its 16 shim BDs.
     P0 = 2 * CHUNK
-    for kind, target in (("fwd", f), ("dx", d)):
+    for kind, target, port in (("fwd", f, 3), ("dx", d, 4)):
         columns = [c for c in range(8) if col_steps[kind][c]]
         if not columns:
             continue
@@ -306,31 +576,58 @@ def adam_sequence(array, dma, s, p, o, f, d, *, chunks, cin, cout, f_obs, d_obs,
             upstream += memory_transfers(dma, array.memory[column], ms, col_steps[kind][column],
                                          col_steps[kind][column], split=True, output_bytes=HALF)
         dma.start(*upstream)
-        steps = []
+        templates = {}
+        model = getattr(dma, 'resident_cost', None)
+        # One round per ceil(groups / 8 columns); each group is two halves
+        # of one or nine kernel taps. Each push visits four worker rows.
         for gi in range(max(len(groups[kind][c]) for c in columns)):
             active = [c for c in columns if gi < len(groups[kind][c])]
-            nt = groups[kind][active[0]][gi]["nt"]  # one scheme per kind
-            steps += [(gi, active, h, j) for h in range(2) for j in range(nt)]
-        for index, (gi, active, h, j) in enumerate(steps):
-            tasks, step_drains = [], []
-            for column in active:
-                grp = groups[kind][column][gi]
-                for b, _ in grp["rows"]:
-                    start = 0 if b is None else (b + grp["offs"][h][j]) * IN_OBJ
-                    tasks.append(dma.configure(array.shims[column], D.MM2S, 0, [frame(
-                        s, 5 * CHUNK, start + P0, dims=((5, IN_OBJ), (CHUNK, 1)))]))
-                writes = [frame(target, HALF, addr + h * HALF + j * OBJ) if b is not None
-                          else frame(p, HALF // 2, scratch) for b, addr in grp["rows"]]
-                drain = dma.configure(array.shims[column], D.S2MM, 0, writes, issue_token=True)
-                tasks.append(drain)
-                step_drains.append(drain)
-            dma.start(*tasks)
-            # One step in flight: four row fills fill a shim queue. The last
-            # step's drains also prove the stage's core and memory-tile chains.
-            if index + 1 < len(steps):
-                dma.retire_drained(tasks, step_drains)
-            else:
-                dma.retire_drained(upstream + tasks, step_drains)
+            nt = groups[kind][active[0]][gi]["nt"]
+            for half in range(2):  # two halves of a packed object
+                for tap in range(nt):  # one tap or the nine 3x3 taps
+                    drains = []
+                    for column in active:  # at most eight independent shims
+                        grp = groups[kind][column][gi]
+                        rows = grp['rows']
+                        padded = tuple(b is None for b, _ in rows)
+                        key = column,padded
+                        # Four source row descriptors and four sink descriptors.
+                        reads = tuple(P0 if b is None else (b+grp['offs'][half][tap])*IN_OBJ+P0 for b,_ in rows)
+                        writes = tuple(2*scratch if b is None else addr+half*HALF+tap*OBJ for b,addr in rows)
+                        bindings = (tuple((0,2*at) for at in reads),
+                                    tuple((1 if pad else port,at) for pad,at in zip(padded,writes,strict=True)))
+                        if model is not None:
+                            model['waves'] += 1
+                        if key not in templates:
+                            shim = array.shims[column]
+                            source = dma.configure(shim,D.MM2S,0,[frame(s,5*CHUNK,at,dims=((5,IN_OBJ),(CHUNK,1))) for at in reads])
+                            sink = dma.configure(shim,D.S2MM,0,[frame(p,HALF//2,scratch) if pad else frame(target,HALF,at)
+                                                for pad,at in zip(padded,writes,strict=True)],issue_token=True)
+                            tasks = source,sink
+                            dma.start(*tasks)
+                            if model is not None:
+                                model['templates'] += 1
+                        else:
+                            tasks,old = templates[key]
+                            patches = tuple(tuple(None if a==b else b for a,b in zip(prev,new,strict=True))
+                                            for prev,new in zip(old,bindings,strict=True))
+                            if model is not None:
+                                model['refills'] += 1
+                                model['patches'] += sum(x is not None for chain in patches for x in chain)
+                                model['task_pushes'] += 2
+                                model['refill_syncs'] += 1
+                            if getattr(dma,'probe_fixed',False):
+                                templates[key] = tasks,bindings
+                                continue
+                            dma.replay_shim_chain(tasks[0],patches[0])
+                            dma.replay_shim_chain(tasks[1],patches[1])
+                        templates[key] = tasks,bindings
+                        drains.append(tasks[1])
+                    # A terminal token proves both chains complete before any
+                    # address patch; all active columns start before we wait.
+                    for sink in drains:  # at most eight terminal channels
+                        dma.sync_shim_token(sink)
+        dma.free_synced(upstream + [task for pair,_ in templates.values() for task in pair])
 
 
 class RawProgram:

@@ -1,0 +1,121 @@
+"""Run the matched five-zoo A/B/B/A batch inside one serial NPU scope."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output',type=Path)
+    parser.add_argument('config',type=Path,help='pinned A/B native, design and CPU reference identities')
+    parser.add_argument('--unmatched',action='append',default=[],help='model with a known missing A cache asset')
+    parser.add_argument('--b-only',action='store_true',help='capture one B arm against the saved references')
+    args=parser.parse_args()
+    args.output.mkdir(parents=True,exist_ok=True)
+    config=json.loads(args.config.read_text())
+    tests=Path(__file__).resolve().parent
+    py=sys.executable
+    summary={}
+    parity={}
+    unmatched={m:'known missing A cache asset' for m in args.unmatched}
+    def save():
+        (args.output/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+        (args.output/'unmatched.json').write_text(json.dumps(unmatched,indent=2)+'\n')
+        (args.output/'parity.json').write_text(json.dumps(parity,indent=2)+'\n')
+    def model_checks(path,check_step):
+        checked={}
+        for step in (1,check_step):
+            values=json.loads((path/f'checks-{step}.json').read_text())
+            checked[str(step)]={key:value for key,value in values.items() if not value[0]}
+        return checked
+    def median_row(timings):
+        return {k:statistics.median(timings[i][k] for i in (6,7,8))
+                for k in ('wall_ms','cpu_ms','dispatch_ms','dispatches')}
+    for arm in (('B1',) if args.b_only else ('A1','B1','B2','A2')):
+        build=config[arm[0]]
+        summary[arm]={}
+        parity[arm]={}
+        for model,reference in config['models'].items():
+            if model in unmatched and arm!='B1': continue
+            out=args.output/arm/model
+            library=Path(build['native']).resolve(strict=True)
+            identity=dict(native=library.stem,design=build['design'])
+            if (out/'timings.json').is_file():
+                assert json.loads((out/'identity.json').read_text())==identity
+                timings={int(i):data for i,data in json.loads((out/'timings.json').read_text()).items()}
+                assert set(timings)==set(range(1,9))
+                summary[arm][model]=median_row(timings)
+                parity[arm][model]=model_checks(out,reference['check_step'])
+                save()
+                print('BATCH_REUSE',arm,model,flush=True)
+                continue
+            out.mkdir(parents=True)
+            print('BATCH_ARM',arm,model,flush=True)
+            env=dict(os.environ, XDNA_LAZY_GRAPH_DEBUG='1', TORCH_DEVICE_BACKEND_AUTOLOAD='0',
+                     MAIN7_NATIVE_LIBRARY=str(library),EXPECTED_NATIVE=library.stem)
+            if 'pythonpath' in build:
+                # Pinned-identity arm with its own source tree (e.g. pre-fusion
+                # snapshot): honest native fingerprint, no comparison override.
+                env['PYTHONPATH']=build['pythonpath']
+            else:
+                env['MAIN7_COMPARISON_SOURCE_NATIVE']=Path(config['B']['native']).stem
+            step=reference['check_step']
+            if model=='vgg11_128': env['XDNA_STREAMING_LINEAR']='1'
+            command=[py,str(tests/'_main7_cached_native.py'),str(tests/'run_style_direct_abba.py'),
+                     str(out),reference['directory'],'--model',model,'--check-step',str(step),
+                     '--steps','8','--direct']
+            if arm.startswith('A'):
+                command+=['--pinned-design',build['design']]
+            pending=[]
+            timings={}
+            with (out/'run.log').open('w') as log, subprocess.Popen(command,env=env,stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,text=True) as child:
+                for line in child.stdout:
+                    log.write(line)
+                    print(line,end='',flush=True)
+                    if arm.startswith('A') and (out/'unexpected-compiler-request').exists():
+                        child.terminate()
+                        break
+                    if line.startswith('STYLE_BEGIN '):
+                        pending=[]
+                    elif line.startswith('lazy dispatch '):
+                        pending.append(float(line.split()[3]))
+                    elif line.startswith('STYLE_END '):
+                        _,index,wall,loss,cpu=line.split()
+                        timings[int(index)]=dict(wall_ms=float(wall)*1000,cpu_ms=float(cpu)*1000,
+                            dispatch_ms=sum(pending),dispatches=len(pending),
+                            loss=float(loss) if math.isfinite(float(loss)) else str(loss))
+                rc=child.wait()
+            if arm.startswith('A') and (out/'unexpected-compiler-request').exists():
+                unmatched[model]=f'missing A cache asset: {out}/run.log'
+                save()
+                print('BATCH_UNMATCHED',model,unmatched[model],flush=True)
+                continue
+            if rc and not (args.b_only and rc==1 and set(timings)==set(range(1,9)) and
+                           all((out/f'checks-{i}.json').is_file() for i in (1,step))):
+                raise RuntimeError(f'{arm} {model} failed before capture completed: {out}/run.log')
+            actual=json.loads((out/'identity.json').read_text())
+            assert actual==identity,(arm,model,actual)
+            assert set(timings)==set(range(1,9)) and all(timings[i]['dispatches'] for i in (6,7,8)),(arm,model,timings)
+            (out/'timings.json').write_text(json.dumps(timings,indent=2)+'\n')
+            summary[arm][model]=median_row(timings)
+            parity[arm][model]=model_checks(out,step)
+            nonfinite=[i for i,data in timings.items() if isinstance(data['loss'],str)]
+            if nonfinite: parity[arm][model]['nonfinite_steps']=nonfinite
+            save()
+            if rc and not any(parity[arm][model].values()):
+                raise RuntimeError(f'{arm} {model} exited {rc} with no recorded parity failure: {out}/run.log')
+    for model in config['models']:
+        print('BATCH_MEDIANS',model,'unmatched' if model in unmatched else 'matched',
+              {a:summary[a][model] for a in summary if model in summary[a]},flush=True)
+    if any(any(checks.values()) for arm in parity.values() for checks in arm.values()):
+        raise SystemExit(1)
+
+
+if __name__=='__main__':
+    main()

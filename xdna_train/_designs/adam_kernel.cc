@@ -103,11 +103,15 @@ static inline vi shift_right_lanes(vi x, vi s) {
 static inline vi magnitude(vi b) { return aie::sub(b, aie::upshift(aie::downshift(b, 15), 15)); }
 
 // q[0] = the exponent bytes, q[1 + l] = the mantissas of value l (int16 lanes).
-static inline void quantize16(const aie::vector<int16_t, 16> *rows, int16_t (*q)[16]) {
+// Shared by native-state, flat and bias packing. Only pointers cross the
+// call; the vector temporaries stay within the quantizer.
+static inline __attribute__((noinline)) void quantize16(const aie::vector<int16_t, 16> *rows, int16_t (*q)[16]) {
   vi emax = ibcast(0);
+  #pragma clang loop unroll(disable)
   for (int l = 0; l < 8; ++l) emax = aie::max(emax, aie::downshift(magnitude(widen(rows[l])), 7));
   aie::store_v(q[0], narrow(emax));
   const vi emax1 = aie::add(emax, ibcast(1));
+  #pragma clang loop unroll(disable)
   for (int l = 0; l < 8; ++l) {
     const vi b = widen(rows[l]);
     const vi a = magnitude(b);
@@ -136,6 +140,31 @@ extern "C" {
 //     k8 = 4 rl + co blk.
 // in holds a 5th chunk's worth of filler (the Adam stage's object size).
 // Each ExternalFunction compiles this file on its own: one function each.
+#ifdef CONV4_PACK_ONLY
+// Four slices provide 16 independent exponent groups. The map addresses
+// rounded P in a column-local slab, never the DDR Adam record.
+void pack_resident_four(const bfloat16* in, bfloat16* out, int slab_words, int slices) {
+  const auto* p = reinterpret_cast<const int16_t*>(in);
+  const auto* map = reinterpret_cast<const uint16_t*>(in) + slab_words;
+  auto* bytes = reinterpret_cast<uint8_t*>(out);
+  alignas(64) int16_t lanes[8][16], q[9][16];
+  for (int base = 0; base < slices; base += 4) {
+    const int count = slices - base < 4 ? slices - base : 4;
+    for (int l = 0; l < 8; ++l)
+      for (int j = 0; j < 16; ++j) {
+        const int s = j / 4;
+        const uint16_t at = s < count ? map[(base + s) * 32 + 4 * l + j % 4] : 0xffff;
+        lanes[l][j] = at == 0xffff ? 0 : p[at];
+      }
+    aie::vector<int16_t,16> rows[8];
+    for (int l = 0; l < 8; ++l) rows[l] = aie::load_v<16>(lanes[l]);
+    quantize16(rows, q);
+    for (int j = 0; j < 4 * count; ++j)
+      for (int k = 0; k < 9; ++k) bytes[(4 * base + j) * 9 + k] = uint8_t(q[k][j]);
+  }
+}
+#endif
+
 #ifdef PACK_ONLY
 void pack_half(const bfloat16 *__restrict in, bfloat16 *__restrict out, int32_t mode) {
   const int16_t *v = reinterpret_cast<const int16_t *>(in);
@@ -154,16 +183,28 @@ void pack_half(const bfloat16 *__restrict in, bfloat16 *__restrict out, int32_t 
         const int16_t *c = v + ((n16 >> 1) * 2 + (k8 >> 2)) * 1024 + (kb * 4 + nb) * 64;
         b0 = aie::load_v<64>(c);
         b1 = aie::load_v<64>(c + 64);
-      } else {  // chunk (rl = k8 / 4, h = n16 / 2), [nb ci blk][kb co blk]
+      } else if (mode == 1) {  // chunk (rl = k8 / 4, h = n16 / 2), [nb ci blk][kb co blk]
         const int16_t *c = v + ((k8 >> 2) * 2 + (n16 >> 1)) * 1024 + (nb * 4 + kb) * 64;
         b0 = aie::transpose(aie::load_v<64>(c), 8, 8);
         b1 = aie::transpose(aie::load_v<64>(c + 256), 8, 8);
       }
-      // Rows through memory: Peano miscompiles aie::concat of two 8-lane
-      // int16 halves (both halves become the second; seen on hardware).
-      for (int l = 0; l < 8; ++l) {
-        aie::store_v(t[l], b0.extract<8>(l));
-        aie::store_v(t[l] + 8, b1.extract<8>(l));
+      if (mode >= 2) {
+        // Bias uses only k=0; the dense worker supplies the matching ones.
+        // Do not read the aligned envelope's extra BF16 lane, even if nonzero.
+        const int valid = mode - 2;
+        for (int j = 0; j < 16; ++j) {
+          const int n = n16 * 16 + j;
+          t[0][j] = k8 == 0 && n < valid ? v[n] : 0;
+        }
+        for (int l = 1; l < 8; ++l)
+          aie::store_v(t[l], aie::zeros<int16_t, 16>());
+      } else {
+        // Rows through memory: Peano miscompiles aie::concat of two 8-lane
+        // int16 halves (both halves become the second; seen on hardware).
+        for (int l = 0; l < 8; ++l) {
+          aie::store_v(t[l], b0.extract<8>(l));
+          aie::store_v(t[l] + 8, b1.extract<8>(l));
+        }
       }
       aie::vector<int16_t, 16> rows[8];
       for (int l = 0; l < 8; ++l) rows[l] = aie::load_v<16>(t[l]);
@@ -180,13 +221,14 @@ void pack_half(const bfloat16 *__restrict in, bfloat16 *__restrict out, int32_t 
 #ifdef PARAMS_ONLY
 // The step's scalars from the first object of the dispatch (adam.py).
 void adam_params(const bfloat16 *__restrict in, float *__restrict prm) {
-  const float *f = reinterpret_cast<const float *>(in);
-  for (int i = 0; i < 8; ++i) prm[i] = f[i];
+  // Both objects start on a 32-byte boundary. A vector copy keeps the
+  // scalar encodings untouched, including -0 and NaN payloads.
+  aie::store_v(prm, aie::load_v<8>(reinterpret_cast<const float *>(in)));
 }
 
 #endif
 
-#ifdef ADAM_ONLY
+#if defined(ADAM_ONLY) || defined(DENSE_ADAM_ONLY) || defined(CONV_ADAM_ONLY)
 // 32 lanes match the fp32 multiply emulation, which always works on 32 lanes
 // (aie_api muls_per_mul): a 16-lane loop wasted half of every multiply.
 // No in-loop branches: on 32-lane vectors they make wide PHIs, and Peano's
@@ -227,31 +269,96 @@ static inline vf32 recip32(vf32 x) {
   for (int it = 0; it < 4; ++it) y = mul32(y, aie::sub(bc32(2.f), mul32(x, y)));
   return y;
 }
-void adam_chunk(const bfloat16 *__restrict in, bfloat16 *__restrict out, const float *__restrict prm) {
-  const vf32 nstep = bc32(prm[PRM_NSTEP]), ibc2 = bc32(prm[PRM_IBC2]), eps = bc32(prm[PRM_EPS]);
+// Store the unrounded FP32 intermediates at the call boundary. The two
+// phases never keep live vector registers in the caller.
+#ifdef DENSE_ADAM_ONLY
+#define ADAM_PHASE inline __attribute__((always_inline))
+using gradient_lane = bfloat16;
+#else
+#define ADAM_PHASE __attribute__((noinline))
+using gradient_lane = float;
+#endif
+static ADAM_PHASE void adam_moments(const gradient_lane *g, const bfloat16 *s,
+                                   bfloat16 *out, const float *prm, float *tile) {
   const vf32 c1 = bc32(prm[PRM_C1]), b2 = bc32(prm[PRM_B2]), c2 = bc32(prm[PRM_C2]);
   const vf32 wd = bc32(prm[PRM_WD]), decay = bc32(prm[PRM_DECAY]);
-  const vf32 tiny = bc32(1e-30f);
   // Lane masks, not branches: selecting keeps the untouched value bit-exact
   // (multiplying by 1 or adding 0 would not, for infinities and -0).
   const auto l2 = aie::neq(ibc32(prm[PRM_WD] != 0.f), ibc32(0));
   const auto decoupled = aie::neq(ibc32(prm[PRM_DECAY] != 1.f), ibc32(0));
-  const float *g = reinterpret_cast<const float *>(in);
-  const bfloat16 *s = in + 2 * kChunk;
+#ifdef DENSE_ADAM_ONLY
+  vf32 gv = load32(g);
+#else
+  vf32 gv = round32(aie::load_v<32>(g));
+#endif
+  vf32 p = load32(s), m = load32(s + kChunk), v = load32(s + 2 * kChunk);
+  p = aie::select(p, mul32(p, decay), decoupled);
+  gv = aie::select(gv, aie::add(gv, mul32(p, wd)), l2);
+  m = aie::add(m, mul32(c1, aie::sub(gv, m)));
+  v = aie::add(mul32(v, b2), mul32(mul32(c2, gv), gv));
+  aie::store_v(tile, p);
+  aie::store_v(tile + 32, m);
+  aie::store_v(tile + 64, v);
+  store32(out + kChunk, m);
+  store32(out + 2 * kChunk, v);
+}
+
+static ADAM_PHASE void adam_parameter(bfloat16 *out, const float *prm, const float *tile) {
+  const auto v = aie::load_v<32>(tile + 64);
+  const auto den = aie::add(mul32(mul32(v, rsqrt32(aie::max(v, bc32(1e-30f)))),
+                                  bc32(prm[PRM_IBC2])), bc32(prm[PRM_EPS]));
+  const auto update = mul32(mul32(bc32(prm[PRM_NSTEP]), aie::load_v<32>(tile + 32)), recip32(den));
+  store32(out, aie::add(aie::load_v<32>(tile), update));
+}
+
+#ifdef DENSE_ADAM_ONLY
+// One writable quad holds four [P | M | V | compact G] records. As each
+// record is consumed, write its rounded P into the leading four chunks for
+// pack_half. Except for slot zero's P, all destinations precede the record
+// being read, so no still-live PMV/G lanes are overwritten.
+void adam_chunk_g16(bfloat16 *__restrict quad, bfloat16 *__restrict out,
+                    const float *__restrict prm, int slot) {
+  alignas(64) float tile[96];
+  const auto *s = quad + slot * (4 * kChunk);
+  const auto *g = s + 3 * kChunk;
+  auto *packed_p = quad + slot * kChunk;
+  #pragma clang loop unroll(disable)
   for (int i = 0; i < kChunk; i += 32) {
-    vf32 gv = round32(aie::load_v<32>(g + i));
-    vf32 p = load32(s + i), m = load32(s + kChunk + i), v = load32(s + 2 * kChunk + i);
-    p = aie::select(p, mul32(p, decay), decoupled);
-    gv = aie::select(gv, aie::add(gv, mul32(p, wd)), l2);
-    m = aie::add(m, mul32(c1, aie::sub(gv, m)));
-    v = aie::add(mul32(v, b2), mul32(mul32(c2, gv), gv));
-    const vf32 den = aie::add(mul32(mul32(v, rsqrt32(aie::max(v, tiny))), ibc2), eps);
-    p = aie::add(p, mul32(mul32(nstep, m), recip32(den)));
-    store32(out + i, p);
-    store32(out + kChunk + i, m);
-    store32(out + 2 * kChunk + i, v);
+    adam_moments(g + i, s + i, out + i, prm, tile);
+    adam_parameter(out + i, prm, tile);
+    aie::store_v(packed_p + i, aie::load_v<32>(out + i));
   }
 }
+#elif defined(CONV_ADAM_ONLY)
+// Native convolution uses the unchanged [FP32 G | BF16 P/M/V] record.
+// Retain only rounded P in the already-consumed prefix of the local quad.
+void adam_chunk_g32(bfloat16 *__restrict quad, bfloat16 *__restrict out,
+                    const float *__restrict prm, int slot) {
+  alignas(64) float tile[96];
+  const auto* record=quad+slot*(5*kChunk);
+  const auto* g=reinterpret_cast<const float*>(record);
+  const auto* state=record+2*kChunk;
+  auto* packed_p=quad+slot*kChunk;
+  #pragma clang loop unroll(disable)
+  for (int i=0;i<kChunk;i+=32) {
+    adam_moments(g+i,state+i,out+i,prm,tile);
+    adam_parameter(out+i,prm,tile);
+    aie::store_v(packed_p+i,aie::load_v<32>(out+i));
+  }
+}
+#else
+void adam_chunk(const bfloat16 *__restrict in, bfloat16 *__restrict out, const float *__restrict prm) {
+  alignas(64) float tile[96];
+  const float *g = reinterpret_cast<const float *>(in);
+  const bfloat16 *s = in + 2 * kChunk;
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < kChunk; i += 32) {
+    adam_moments(g + i, s + i, out + i, prm, tile);
+    adam_parameter(out + i, prm, tile);
+  }
+}
+#endif
+#undef ADAM_PHASE
 
 #endif
 }  // extern "C"

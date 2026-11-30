@@ -22,12 +22,20 @@ class OptimizerStatesTest(unittest.TestCase):
         start = native.index("void follow_parameter_layout(")
         state = native[start:native.index("// Consumers declare packing", start)]
         start = native.index("void apply_layout_demand(")
-        packing = native[start:native.index("// The gradient tensor [cout][cin][3][3] bf16 from G", start)]
+        packing = native[start:native.index("void request_layout(", start)]
+        for marker in ("void request_layout(const at::Tensor& weight, const parameter_layout::Packing& packing)",
+                       "void request_layout(const at::Tensor& weight, const parameter_layout::Request& request)",
+                       "std::optional<parameter_layout::Demand> boundary_layout(",
+                       "std::string state_selection_key(const at::Tensor& tensor) {",
+                       "bool packed_current("):
+            start = native.index(marker)
+            packing += native[start:native.index("\n}\n", start) + len("\n}\n")]
         start = native.index("std::shared_ptr<const allocation_version::Identity> allocation_identity(")
         versions = native[start:native.index("// Prerequisite inspection", start)]
         source = r'''
 #include "parameter_layout.h"
 #include "allocation_version.h"
+#include "step_graph.h"
 #include <atomic>
 #include <cassert>
 #include <memory>
@@ -43,6 +51,8 @@ struct IntArrayRef {
   const int64_t* data;size_t count;
   template<class T> explicit IntArrayRef(const T& values):data(values.data()),count(values.size()){}
   bool operator==(const IntArrayRef& b) const{return count==b.count && std::equal(data,data+count,b.data);}
+  const int64_t* begin() const{return data;}
+  const int64_t* end() const{return data+count;}
 };
 const char* toString(int){return "BFloat16";}
 }
@@ -53,6 +63,9 @@ struct XdnaAllocation {
 };
 std::unordered_map<c10::StorageImpl*,XdnaAllocation*> allocations;
 XdnaAllocation* xdna_allocation_of(c10::StorageImpl* storage){auto it=allocations.find(storage);return it==allocations.end()?nullptr:it->second;}
+// No extracted code or test body ever stores a StateFieldValue, so a field
+// root can never resolve here (matching the real lookup on these inputs).
+std::optional<step_graph::FieldRoot> field_root_metadata(const c10::StorageImpl*) { return std::nullopt; }
 
 namespace at {
 struct Storage {
@@ -92,7 +105,7 @@ struct Param {
   uint64_t f_epoch=0;
   std::shared_ptr<Conv3x3wPacked> s,p,f,d;
   std::vector<std::shared_ptr<Conv3x3wPacked>> f_views,d_views;
-  std::string key,args;
+  std::string key,args,selection_key;
   std::array<std::optional<allocation_version::Stamp>,3> pmv;
 };
 std::atomic<uint64_t> g_planned_optimizer_state_requests{0};
@@ -100,6 +113,7 @@ std::vector<std::weak_ptr<Conv3x3wPacked>> allocated;
 bool fail_layout=false;size_t layout_calls=0;
 std::shared_ptr<Conv3x3wPacked> own_buffer(size_t bytes){auto b=std::make_shared<Conv3x3wPacked>();b->bytes=bytes;allocated.push_back(b);return b;}
 std::array<int64_t,4> stride2_tap_counts(){return {1,2,2,4};}
+std::string state_selection_key(const at::Tensor& tensor);
 ''' + allocate + r'''
 void apply_layout(Param& q,const StateLayout& layout){
   if(fail_layout)throw std::runtime_error("layout failed");++layout_calls;allocate_layout(q,layout);
@@ -219,7 +233,7 @@ int main(){
   XdnaAllocation memory;allocations[boundary_p.value.identity]=&memory;
   step_graph::Value value;value.kind=step_graph::Value::Tensor_;
   value.t.sid=100;value.t.sizes={128,128,3,3};value.t.strides={1152,9,3,1};value.t.dtype="BFloat16";
-  step_graph::Graph graph(1);graph[0].args={{},value};const auto flow=step_graph::trace(graph);
+  step_graph::Graph graph(1);graph[0].args={step_graph::Value{},value};const auto flow=step_graph::trace(graph);
   const auto forward=parameter_layout::forward(flow,{0,1},true,true,false);
   count=allocated.size();request_layout(boundary_p,forward);
   assert(!find_param(boundary_p) && allocated.size()==count && parameter_states(boundary_p).states.empty());

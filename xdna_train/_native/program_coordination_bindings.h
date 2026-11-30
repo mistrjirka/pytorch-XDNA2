@@ -117,7 +117,7 @@ inline pybind11::dict describe(const program_coordination::Plan& plan, const pro
     if (streams) {
       job["seed"] = build.seed;
       job["family"] = streams->at(build.seed).family;
-      job["arguments"] = streams->at(build.seed).arguments;
+      job["arguments"] = streams->at(build.seed).compiler_arguments();
     } else {
       job["stage"] = build.seed;
     }

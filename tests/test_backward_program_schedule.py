@@ -1,5 +1,6 @@
 """Backward metadata must predict every emitted kernel before source preparation."""
 import os
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -7,7 +8,8 @@ import tempfile
 import unittest
 
 from cpp_program_catalogue import catalogue_setup
-from xdna_train._designs.program_catalogue import catalogue
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'xdna_train/_designs'))
+from program_catalogue import catalogue
 
 
 class BackwardProgramScheduleTest(unittest.TestCase):
@@ -23,7 +25,7 @@ class BackwardProgramScheduleTest(unittest.TestCase):
             return native[at:native.index(stop, at)]
 
         records = section("  using MatrixRecipe =", "  std::vector<window_inputs::Inputs> inputs")
-        methods = section("  void declare_window_program_stages(", "  void declare_upsample_geometry_streams(")
+        methods = section("  void declare_window_program_stages(", "  WindowStream describe_upsample_geometry(")
         source = r'''
 #include "program_stream.h"
 #include "window_stream.h"
@@ -32,6 +34,12 @@ class BackwardProgramScheduleTest(unittest.TestCase):
 using StreamList=program_stream::StreamList;
 using Need=program_partition::Requirement;
 struct Grid {static int64_t blocks(int64_t c){return (c+127)/128;}};
+// Mirrors bn_gradient_plan::supported_saved_channels (its header chain pulls
+// in torch, which this probe must not include); the probe never links the
+// native one, it only needs the same admission predicate.
+namespace bn_gradient_plan { inline bool supported_saved_channels(int64_t channels) {
+  return channels>0 && channels<=128 && !(channels&1);
+} }
 using WindowStream=window_stream::Descriptor;
 struct Exec;
 struct Handler {void(Exec::*declare_program_stages)(size_t)=nullptr;};
@@ -42,9 +50,22 @@ struct Exec {
   struct Stage {InputPlan input_plan;};
   std::vector<Stage>S{1};
   std::vector<int64_t>cw{128};
+  std::vector<int64_t>cw_r{0};  // never set here; narrow packs stay off
+  std::vector<std::vector<int>>bn_narrows{1};  // never populated here; per-narrow packs are constant
   std::vector<const Handler*>stage_handlers{1};
   std::vector<StreamList>geometry_streams{1};
   std::vector<program_stream::ScheduledKernel>program_stages;
+  struct ProjectionTile {program_stream::Required<window_stream::Materialize>work;};
+  struct Projection {std::vector<ProjectionTile> tiles;};
+  struct SavedProjection {Projection format;};
+  struct SavedProjections {std::optional<SavedProjection>gradient,input,buffer;};
+  std::vector<SavedProjections>saved_projections{1};
+  struct StateRowsRead {Need needs;};
+  struct StateRowsSource {StateRowsRead declaration;};
+  std::vector<std::vector<StateRowsSource>>field_rows_sources{1};
+  std::vector<std::vector<int>>canonical_rows_sources{1};  // never populated here; one copy stage per source
+  struct RawRowsSource {StateRowsRead declaration;};
+  std::vector<std::vector<std::pair<int,RawRowsSource>>>raw_rows_sources{1};
 ''' + records + methods + r'''
 };
 program_stream::Stream stream(const std::string& mode,bool pro=false,bool epi=false){
@@ -76,37 +97,42 @@ SETUP
   const auto main=stream("",true,true),dx=stream(""),select=stream("",true,true),sum=stream("",true),merge=stream("merge"),split_stream=stream("split"),coef=stream("coef"),materialize=stream("mat");
   for(int64_t channels:{64,128,256,512}){
     Exec e;e.cw[0]=channels;e.stage_handlers[0]=&window;e.matrix_recipes[0]=matrix(main);
-    const int blocks=Grid::blocks(channels);check(e,StreamList(blocks,main));
+    const int blocks=Grid::blocks(channels);check(e,StreamList(1,main));
     // Attached computed/finished upsample prefixes run once, not per main block.
     for(bool computed:{false,true}){
       e.upsample_recipes[0]=Exec::UpsampleRecipe{computed?std::optional{tap(dx)}:std::nullopt,split(),blocks};
       StreamList actual;if(computed)actual.push_back(dx);actual.push_back(split_stream);
-      actual.insert(actual.end(),blocks,main);check(e,actual);
+      actual.push_back(main);check(e,actual);
     }
     e.upsample_recipes[0].reset();
-    e.transposed_splits[0]=split();StreamList transposed{split_stream};transposed.insert(transposed.end(),blocks,main);check(e,transposed);e.transposed_splits[0].reset();
+    e.transposed_splits[0]=split();StreamList transposed{split_stream,main};check(e,transposed);e.transposed_splits[0].reset();
     {  // the dY's phases for the dW: the phase run in the split's place
       WindowStream d;d.groups=1;d.wp=18;d.chunks=2;d.in_cin=128;d.phase=16;
       e.transposed_phases[0]=program_stream::Required<WindowStream>{d,c.select("conv3x3w",d.selectors()).needs};
-      StreamList run{{"conv3x3w",d.key(),d.args(),d.selectors()}};run.insert(run.end(),blocks,main);
+      StreamList run{{"conv3x3w",d.key(),d.args(),d.selectors()}};run.push_back(main);
       check(e,run);
       StreamList lost{split_stream};lost.insert(lost.end(),blocks,main);
       bool rejected=false;try{program_stream::validate_schedule(e.program_stages,lost,c);}catch(const std::invalid_argument&){rejected=true;}assert(rejected);
       e.transposed_phases[0].reset();
     }
     auto phase=tap(sum);e.phase_recipes[0]=Exec::PhaseRecipe{{phase,phase,phase,phase},merge,blocks};
-    StreamList phased;for(int b=0;b<blocks;++b){phased.insert(phased.end(),4,sum);phased.push_back(merge);}phased.insert(phased.end(),blocks,main);check(e,phased);e.phase_recipes[0].reset();
+    // One replayed template per phase plus the merge, then one main stream:
+    // each replayed wave moves identical bytes to identical addresses as the
+    // per-block streams it replaces.
+    StreamList phased;for(int b=0;b<4;++b){phased.push_back(sum);}phased.push_back(merge);phased.push_back(main);check(e,phased);e.phase_recipes[0].reset();
     for(int selections:{4,9}){
       std::vector<decltype(tap(sum))> sums;if(selections==9)sums.assign(3,tap(sum));
-      e.pool_recipes[0]=Exec::PoolRecipe{tap(select),selections,sums,merge};
-      StreamList pooled(selections,select);if(selections==9)pooled.insert(pooled.end(),3,sum);pooled.push_back(merge);pooled.insert(pooled.end(),blocks,main);check(e,pooled);
+      e.pool_recipes[0]=Exec::PoolRecipe{tap(select),selections,sums,merge,1};
+      // One replayed select/sum set and merge, then one main stream.
+      StreamList pooled(selections,select);if(selections==9)pooled.insert(pooled.end(),3,sum);pooled.push_back(merge);pooled.push_back(main);check(e,pooled);
     }
     e.pool_recipes[0].reset();e.stage_handlers[0]=&bn;e.geometry_streams[0]={coef,materialize};
-    StreamList reduced;for(int b=0;b<blocks;++b){reduced.push_back(coef);reduced.push_back(materialize);}check(e,reduced);
+    // One replayed coef template and one replayed sum, not per-block streams.
+    StreamList reduced{coef,materialize};check(e,reduced);
     e.stage_handlers[0]=&up;e.S[0].input_plan.standalone=true;e.geometry_streams[0]={sum};
     for(bool computed:{false,true}){
       e.upsample_recipes[0]=Exec::UpsampleRecipe{computed?std::optional{tap(dx)}:std::nullopt,split(),blocks};
-      StreamList expanded;for(int b=0;b<blocks;++b){if(computed)expanded.push_back(dx);expanded.push_back(split_stream);expanded.push_back(sum);}check(e,expanded);
+      StreamList expanded;if(computed)expanded.push_back(dx);expanded.push_back(split_stream);expanded.push_back(sum);check(e,expanded);
     }
   }
   Exec e;e.stage_handlers[0]=&bn;e.geometry_streams[0]={coef,materialize};check(e,{coef,materialize});
@@ -115,6 +141,34 @@ SETUP
   }
   e.program_stages[0].needs.profile="foreign";bool rejected=false;try{program_stream::validate_schedule(e.program_stages,{coef,materialize},c);}catch(const std::invalid_argument&){rejected=true;}assert(rejected);
   e.stage_handlers[0]=&missing;rejected=false;try{e.declare_program_schedule();}catch(const std::runtime_error&){rejected=true;}assert(rejected);
+  Exec projected;projected.stage_handlers[0]=&window;projected.matrix_recipes[0]=matrix(main);
+  window_stream::Exports exports;exports.count=1;exports.channel_layout=true;
+  auto projection=window_stream::require_program(window_stream::Materialize{1,18,1,exports},c);
+  const auto descriptor=window_stream::describe(projection.recipe,{64,1});
+  projected.saved_projections[0].input=Exec::SavedProjection{{{{projection}}}};
+  check(projected,{{"conv3x3w",descriptor.key(),descriptor.args(),descriptor.selectors()},main});
+  projected.saved_projections[0].buffer=Exec::SavedProjection{{{{projection}}}};
+  check(projected,{{"conv3x3w",descriptor.key(),descriptor.args(),descriptor.selectors()},
+                   {"conv3x3w",descriptor.key(),descriptor.args(),descriptor.selectors()},main});
+  projected.saved_projections[0].gradient=Exec::SavedProjection{{{{projection}}}};
+  check(projected,{{"conv3x3w",descriptor.key(),descriptor.args(),descriptor.selectors()},
+                   {"conv3x3w",descriptor.key(),descriptor.args(),descriptor.selectors()},
+                   {"conv3x3w",descriptor.key(),descriptor.args(),descriptor.selectors()},main});
+  projected.saved_projections[0].gradient->format.tiles.push_back({projection});
+  // The gradient's two identical tiles replay as one stream, not two.
+  check(projected,{{"conv3x3w",descriptor.key(),descriptor.args(),descriptor.selectors()},
+                   {"conv3x3w",descriptor.key(),descriptor.args(),descriptor.selectors()},
+                   {"conv3x3w",descriptor.key(),descriptor.args(),descriptor.selectors()},main});
+  // Projection stages are optional (they cover a variable replay count), so
+  // an absent projection is not caught; a missing exact main stage still is.
+  bool lost_main=false;try{program_stream::validate_schedule(projected.program_stages,{},c);}
+    catch(const std::invalid_argument&){lost_main=true;}assert(lost_main);
+  Exec fields;fields.stage_handlers[0]=&window;fields.matrix_recipes[0]=matrix(main);
+  fields.field_rows_sources[0].push_back(Exec::StateRowsSource{{c.select("parameter_pack",std::nullopt).needs}});
+  const program_stream::Stream field{"parameter_pack","rows","real field phases",{}};
+  check(fields,{field,field,field,main});check(fields,{main});
+  bool late=false;try{program_stream::validate_schedule(fields.program_stages,{main,field},c);}
+    catch(const std::invalid_argument&){late=true;}assert(late);
   Exec empty;empty.n_st=0;check(empty,{});
 }
 '''.replace("SETUP", catalogue_setup(catalogue(), "c"))

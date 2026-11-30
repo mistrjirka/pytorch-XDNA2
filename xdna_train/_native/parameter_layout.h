@@ -1,6 +1,7 @@
 #pragma once
 
 #include "adam_layout.h"
+#include "parameter_matrix.h"
 #include "gradient_sources.h"
 #include "step_graph.h"
 #include <map>
@@ -9,8 +10,8 @@
 #include <variant>
 
 namespace parameter_layout {
-struct Forward { int64_t stride2; };
-struct Dx { int64_t slot, stride2; };
+struct Forward { int64_t stride2; parameter_matrix::Projection projection=parameter_matrix::Original{}; };
+struct Dx { int64_t slot, stride2; parameter_matrix::Projection projection=parameter_matrix::Original{}; };
 using Packing = std::variant<Forward, Dx>;
 struct Request {
   gradient_source::Read weight;
@@ -37,7 +38,20 @@ inline adam_layout::StateLayout requested_state_layout(const adam_layout::StateL
       demand.dx ? demand.dx->stride2 : initial.d_s2, taps);
 }
 
+inline bool linear_matrix_view(const step_graph::Tensor& view) {
+  return view.xdna && view.dtype == "BFloat16" && view.offset == 0 && view.sizes.size() == 2 &&
+      view.strides.size() == 2 && view.sizes[0] > 0 && view.sizes[1] > 0 &&
+      view.strides[0] == view.sizes[1] && view.strides[1] == 1;
+}
+inline step_graph::Tensor pointwise_weight_view(step_graph::Tensor view) {
+  if (!linear_matrix_view(view)) throw std::invalid_argument("weight is not a canonical Linear matrix");
+  view.sizes.insert(view.sizes.end(), {1, 1});
+  view.strides.insert(view.strides.end(), {1, 1});
+  return view;
+}
 inline bool same_boundary_view(const step_graph::Tensor& a, const step_graph::Tensor& b) {
+  if (linear_matrix_view(a)) return same_boundary_view(pointwise_weight_view(a), b);
+  if (linear_matrix_view(b)) return same_boundary_view(a, pointwise_weight_view(b));
   return std::tie(a.sizes, a.strides, a.offset, a.dtype, a.xdna) == std::tie(b.sizes, b.strides, b.offset, b.dtype, b.xdna);
 }
 struct Boundary {
@@ -72,8 +86,21 @@ struct ValueLess {
 class Demands {
   std::map<step_graph::Read, Demand, ValueLess> values;
 public:
-  void record(const Request& request) { values[request.value].require(request.packing); }
+  void record(const Request& request) {
+    if (linear_matrix_view(request.value.view)) {
+      auto value = request.value;
+      value.view = pointwise_weight_view(value.view);
+      values[value].require(request.packing);
+    } else values[request.value].require(request.packing);
+  }
   const Demand* find(const step_graph::Read& value) const {
+    // Normalize only the proven [N,K] -> [N,K,1,1] coefficient reshape.
+    // The original full read stays on Request, and writer/SID remain in the key.
+    if (linear_matrix_view(value.view)) {
+      auto pointwise = value;
+      pointwise.view = pointwise_weight_view(pointwise.view);
+      return find(pointwise);
+    }
     const auto found = values.find(value);
     return found == values.end() ? nullptr : &found->second;
   }

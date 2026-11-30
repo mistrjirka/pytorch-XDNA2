@@ -16,9 +16,9 @@ def program_requirement(request: dict) -> dict:
         name = engine["engine"]
         if name == "window":
             capabilities.extend("window/engine/" + op for op in engine["engines"])
-            capabilities.extend("window/fragment/" + fragment for fragment in engine["fragments"])
         else:
             capabilities.append(name)
+        capabilities.extend(f"{name}/fragment/{fragment}" for fragment in engine.get("fragments", ()))
     return {"profile": value["target"] + "/" + value["profile"], "capabilities": sorted(capabilities)}
 
 

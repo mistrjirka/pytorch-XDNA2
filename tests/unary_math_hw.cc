@@ -3,7 +3,10 @@
 #ifndef UNARY_MASK
 #define UNARY_MASK 63
 #endif
-static_assert(UNARY_MASK > 0 && UNARY_MASK < 64);
+static_assert(UNARY_MASK > 0 && UNARY_MASK < 128);
+#if UNARY_MASK & 64
+#include "log_sigmoid_backward.h"
+#endif
 
 extern "C" void unary_chunk(const bfloat16 *input, const bfloat16 *object,
                             bfloat16 *output) {
@@ -35,6 +38,14 @@ extern "C" void unary_chunk(const bfloat16 *input, const bfloat16 *object,
                 header[0] == 3 ? unary_math::Backward::Tanh
                                : unary_math::Backward::Sigmoid,
                 x + first, saved + first, y + first);
+#if UNARY_MASK & 64
+        if (header[0] == 6) {
+          alignas(64) uint16_t negative[16];
+          for(int lane=0;lane<16;++lane)
+            negative[lane]=unary_log_sigmoid::negative_input(saved[first+lane]);
+          unary_log_sigmoid::backward(x+first,negative,saved+1024+first,y+first);
+        }
+#endif
         if constexpr (UNARY_MASK & 32)
           if (header[0] == 5)
             for (int lane = 0; lane < 16; ++lane)

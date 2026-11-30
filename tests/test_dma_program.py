@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train/_designs"))
-from dma_program import DmaCapacityError, DmaFrame, DmaLocks, ProgramDma
+from dma_program import DmaCapacityError, DmaFrame, DmaLocks, ProgramDma, ResidentDmaWave
 from dma_resources import DmaChannel, DmaDirection
 
 
@@ -36,7 +36,7 @@ class DmaProgramTest(unittest.TestCase):
         self.aiex.bds = bds
         self.aiex.dma_configure_task = Mock(side_effect=lambda *a, **kw: object())
         self.events = []
-        for name in ("dma_start_task", "npu_write32", "dma_await_task", "dma_free_task"):
+        for name in ("dma_start_task", "npu_write32", "npu_maskwrite32", "dma_await_task", "dma_free_task", "npu_sync", "npu_address_patch"):
             def record(*args, _name=name, **kwargs):
                 self.events.append(_name)
             setattr(self.aiex, name, Mock(side_effect=record))
@@ -72,6 +72,145 @@ class DmaProgramTest(unittest.TestCase):
         self.assertEqual(self.events[-2:], ["dma_await_task", "dma_free_task"])
         self.assertEqual(dma.resources.reserve(channel, 1).descriptors, (32,))
 
+    def test_chain_replay_addresses_and_mm2s_sync(self):
+        dma = ProgramDma()
+        source = dma.configure(tile(0), NativeDirection.MM2S, 1,
+                               (DmaFrame(object(), 16), DmaFrame(object(), 16)), issue_token=True)
+        dma.start(source)
+        dma.sync_shim_token(source)
+        self.aiex.npu_sync.assert_called_once_with(column=0,row=0,direction=1,channel=1,column_num=1,row_num=1)
+        with self.assertRaises(ValueError):
+            dma.replay_shim_chain(source, ((3,64),))
+        with self.assertRaises(ValueError):
+            dma.replay_shim_chain(source, ((3,64),(1,2)))
+        self.aiex.npu_address_patch.assert_not_called()
+        dma.replay_shim_chain(source, ((3,64),(1,128)), repeat_count=63)
+        self.assertEqual([c.kwargs for c in self.aiex.npu_address_patch.call_args_list],
+                         [dict(addr=0x1D004,arg_idx=3,arg_plus=64),dict(addr=0x1D024,arg_idx=1,arg_plus=128)])
+        self.aiex.npu_write32.assert_called_once_with(address=0x1D21C,value=(63<<16)|(1<<31))
+        dma.sync_shim_token(source)
+        dma.free_synced((source,))
+        self.assertFalse(dma.resources._leases)
+
+    def test_resident_replay_uses_runtime_port_and_rejects_foreign_buffer(self):
+        dtype = types.SimpleNamespace(element_type='bf16')
+        source, unused, target, foreign = (Mock(type=dtype) for _ in range(4))
+        block = types.SimpleNamespace(arguments=(source, unused, target), owner=types.SimpleNamespace(
+            operation=types.SimpleNamespace(name='aie.runtime_sequence')))
+        ir = types.ModuleType('aie.ir')
+        ir.InsertionPoint = types.SimpleNamespace(current=types.SimpleNamespace(block=block))
+        with patch.dict(sys.modules, {'aie.ir': ir}):
+            wave = ResidentDmaWave(ProgramDma())
+
+        def replay(buffer, offset):
+            wave.launch(((tile(0), NativeDirection.S2MM, 0, (DmaFrame(buffer, 16, offset),), 0, True),), (0,))
+
+        with self.assertRaisesRegex(ValueError, 'not a declared runtime_sequence argument'):
+            replay(foreign, 0)
+        self.aiex.dma_configure_task.assert_not_called()
+        replay(target, 0)
+        replay(target, 32)
+        self.aiex.dma_configure_task.assert_called_once()
+        self.aiex.npu_address_patch.assert_called_once_with(addr=0x1D004, arg_idx=2, arg_plus=64)
+        wave.finish()
+
+    def test_remapped_reconfiguration_is_opt_in_and_precedes_start(self):
+        buf = Mock(type=types.SimpleNamespace(element_type='bf16'))
+        dma = ProgramDma()
+        dma.resident_sequence_arguments = (buf,)
+        wave = ResidentDmaWave(dma)
+        def specs(length):
+            return ((tile(0), NativeDirection.S2MM, 0, (DmaFrame(buf, length),), 0, True),)
+        remap = lambda port, offset: (5 + port, (1 << 28) + offset)
+        with self.assertRaisesRegex(ValueError, 'previously fenced shim template'):
+            wave.launch(specs(16), (0,), remap=remap, remap_on_config=True)
+        self.aiex.dma_configure_task.assert_not_called()
+        wave.launch(specs(16), (0,), synchronize=False)
+        with self.assertRaisesRegex(ValueError, 'no terminal fence'):
+            wave.launch(specs(32), (0,), remap=remap, remap_on_config=True)
+        self.aiex.npu_address_patch.assert_not_called()
+        wave.fence()
+        with self.assertRaisesRegex(ValueError, 'preconfigured matching template'):
+            wave.launch(specs(32), (0,), remap=remap)
+        self.aiex.npu_address_patch.assert_not_called()
+        self.events.clear()
+        wave.launch(specs(32), (0,), remap=remap, remap_on_config=True)
+        self.aiex.npu_address_patch.assert_called_once_with(addr=0x1D004, arg_idx=5, arg_plus=1 << 28)
+        self.assertEqual(self.events, ['dma_free_task', 'npu_address_patch', 'dma_start_task', 'npu_sync'])
+        with self.assertRaisesRegex(ValueError, 'requires a remap'):
+            wave.launch(specs(32), (0,), remap_on_config=True)
+        wave.finish()
+
+    def test_remapped_reconfiguration_rejects_an_unfenced_tokenless_wave(self):
+        buf = Mock(type=types.SimpleNamespace(element_type='bf16'))
+        dma = ProgramDma()
+        dma.resident_sequence_arguments = (buf,)
+        wave = ResidentDmaWave(dma)
+        wave.launch(((tile(0), NativeDirection.MM2S, 0, (DmaFrame(buf, 16),), 0, False),), ())
+        with self.assertRaisesRegex(ValueError, 'previously fenced shim template'):
+            wave.launch(((tile(0), NativeDirection.MM2S, 0, (DmaFrame(buf, 32),), 0, False),), (),
+                        remap=lambda port, offset: (5 + port, offset), remap_on_config=True)
+        self.aiex.npu_address_patch.assert_not_called()
+        wave.finish()
+
+    def test_resident_length_update_requires_exact_task_fence(self):
+        buf = Mock(type=types.SimpleNamespace(element_type='ui8'))
+        block = types.SimpleNamespace(arguments=(buf,), owner=types.SimpleNamespace(
+            operation=types.SimpleNamespace(name='aie.runtime_sequence')))
+        ir = types.ModuleType('aie.ir')
+        ir.InsertionPoint = types.SimpleNamespace(current=types.SimpleNamespace(block=block))
+        with patch.dict(sys.modules, {'aie.ir': ir}):
+            wave = ResidentDmaWave(ProgramDma())
+        events = Mock()
+        events.attach_mock(self.aiex.npu_sync, 'sync')
+        events.attach_mock(self.aiex.npu_write32, 'write')
+        def launch(length, wait):
+            wave.launch(((tile(0),NativeDirection.MM2S,1,(DmaFrame(buf,length),),0,True),),
+                        (0,),synchronize=wait,update_linear_lengths=True)
+        launch(16,False)
+        with self.assertRaisesRegex(ValueError,'no terminal fence'):
+            launch(32,True)
+        self.aiex.npu_write32.assert_not_called()
+        with self.assertRaisesRegex(ValueError,'exact shim task'):
+            wave._update_fields(((8,),))
+        self.aiex.npu_write32.assert_not_called()
+        wave.fence()
+        launch(32,True)
+        self.assertEqual([event[0] for event in events.mock_calls], ['sync','write','write','sync'])
+        self.assertEqual(events.mock_calls[1].kwargs,dict(address=0x1D000,value=8))
+        self.assertEqual(events.mock_calls[0].kwargs['channel'],1)
+        launch(32,True)
+        self.assertEqual(self.aiex.npu_write32.call_count,3)  # unchanged length: push only
+        self.aiex.dma_configure_task.assert_called_once()
+        wave.finish()
+
+    def test_resident_chain_end_requires_exact_task_fence(self):
+        buf = Mock(type=types.SimpleNamespace(element_type='ui8'))
+        block = types.SimpleNamespace(arguments=(buf,), owner=types.SimpleNamespace(
+            operation=types.SimpleNamespace(name='aie.runtime_sequence')))
+        ir = types.ModuleType('aie.ir')
+        ir.InsertionPoint = types.SimpleNamespace(current=types.SimpleNamespace(block=block))
+        with patch.dict(sys.modules, {'aie.ir': ir}):
+            wave = ResidentDmaWave(ProgramDma())
+        def launch(count, wait):
+            frames=tuple(DmaFrame(buf,16,16*i) for i in range(count))
+            wave.launch(((tile(0),NativeDirection.MM2S,1,frames,0,True),),(0,),
+                        synchronize=wait,update_linear_lengths=True,linear_bank=4)
+        launch(2,False)
+        self.assertEqual(self.events[:2], ['npu_maskwrite32','dma_start_task'])
+        self.aiex.npu_maskwrite32.assert_called_once_with(address=0x1D03C,mask=0x1f<<26,value=0)
+        with self.assertRaisesRegex(ValueError,'exact shim task'):
+            wave._update_fields(((4,4,4,4),),(1,))
+        self.assertEqual(self.aiex.npu_maskwrite32.call_count,1)
+        wave.fence()
+        launch(1,True)
+        self.assertEqual(self.events[2:],['npu_sync','npu_maskwrite32','npu_maskwrite32','npu_write32','npu_sync'])
+        self.assertEqual(self.aiex.npu_maskwrite32.call_args.kwargs,dict(address=0x1D01C,mask=0x1f<<26,value=0))
+        launch(4,True)
+        self.assertEqual(self.aiex.dma_configure_task.call_count,1)
+        self.assertEqual(self.aie.dma_bd.call_count,4)
+        wave.finish()
+
     def test_sources_retire_only_awaited_shim_inputs(self):
         dma = ProgramDma()
         read = dma.configure(tile(0), NativeDirection.MM2S, 0, (DmaFrame(object(), 16),), issue_token=True)
@@ -106,6 +245,23 @@ class DmaProgramTest(unittest.TestCase):
         dma.start(out)
         dma.retire_drained((ring, out), (out,))
         self.assertEqual(dma.resources.reserve(ring.lease.channel, 2).descriptors, ring.lease.descriptors)
+
+    def test_object_broadcast_claim_requires_fence_for_sender_and_peers(self):
+        dma=ProgramDma()
+        frame=(DmaFrame(object(),16),)
+        for owner in ('float_ce_log','dense_window','float_ce_nll'):
+            dma.begin_object_route(owner)
+            sender=dma.configure(tile(1),NativeDirection.MM2S,2,frame)
+            peer=dma.configure(tile(2),NativeDirection.S2MM,1,frame)
+            dst=dma.configure(tile(0),NativeDirection.S2MM,0,frame,issue_token=True)
+            dma.start(sender,peer,dst)
+            with self.assertRaisesRegex(ValueError,'route overlap'):
+                dma.begin_object_route('other stage')
+            with self.assertRaisesRegex(ValueError,'not fenced'):
+                dma.end_object_route(owner)
+            dma.retire_drained((sender,peer,dst),(dst,))
+            dma.end_object_route(owner)
+        self.assertEqual(self.events.count('dma_await_task'),3)
 
     def test_invalid_drains_cannot_release_live_reservations(self):
         dma = ProgramDma()

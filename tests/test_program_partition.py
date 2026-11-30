@@ -30,6 +30,18 @@ int main() {
   assert((split.programs == std::vector<size_t>{1, 2, 2}));
   assert((split.switches == std::vector<size_t>{0, 1}));
   assert(split.conflicts.size() == 2 && split.conflicts[0].required == 18048);
+  // A rejected joint image is not a host placement. Use a measured/verified
+  // capacity fact here; the compiler's reporting of that fact is separate.
+  const std::string epi = "window/fragment/epilogue", stripe = "max_pool_stripe";
+  std::vector<Stage> pool_step{{{"shared", {epi}}}, {{"shared", {stripe}}}};
+  std::vector<Candidate> pool_images{
+    {"combined", {"shared", {epi, stripe}}, Rejected{Resource::MemoryTileData, 554752, 524288}},
+    {"epilogue", {"shared", {epi}}, Verified{}},
+    {"stripe", {"shared", {stripe}}, Verified{}}};
+  auto pool_split=std::get<Ready>(choose_programs(pool_step, pool_images));
+  assert((pool_split.programs == std::vector<size_t>{1,2}));
+  assert((pool_split.switches == std::vector<size_t>{0,1}));
+  assert(pool_split.conflicts.size()==2 && pool_split.conflicts.front().resource==Resource::MemoryTileData);
   auto absent_proof = images;
   absent_proof.erase(absent_proof.begin());
   assert(std::holds_alternative<NeedsComposition>(choose_programs(step, absent_proof)));

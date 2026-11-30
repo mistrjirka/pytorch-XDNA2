@@ -8,7 +8,7 @@ from dma_program import DmaLocks
 from split_transfers import frame
 
 
-def worker_completion(dma, array, core_layout, memory_layout, done, destination, offset, *, element_bytes):
+def worker_completion_specs(array, core_layout, memory_layout, done, destination, offset, *, element_bytes):
     from aie.dialects.aie import DMAChannelDir as D
 
     if element_bytes not in (1, 2, 4):
@@ -27,17 +27,24 @@ def worker_completion(dma, array, core_layout, memory_layout, done, destination,
         row_bytes = memory_out.frame.frame_bytes // len(cores)
         for row, binding in enumerate(cores):
             lock = done[column, row]
-            tasks.append(dma.configure(binding.tile, D.MM2S, 0, [
-                frame(binding.arena, 4, core_out.offset, DmaLocks(lock, lock, 1, 0))]))
-            tasks.append(dma.configure(memory.tile, D.S2MM, row, [
+            tasks.append((binding.tile, D.MM2S, 0, (
+                frame(binding.arena, 4, core_out.offset, DmaLocks(lock, lock, 1, 0)),), 0, False))
+            tasks.append((memory.tile, D.S2MM, row, (
                 frame(memory.arena, 4, memory_out.offset + row * row_bytes,
-                      DmaLocks(ml[2 + 2 * row], ml[3 + 2 * row]))]))
-        tasks.append(dma.configure(memory.tile, D.MM2S, 1, [
+                      DmaLocks(ml[2 + 2 * row], ml[3 + 2 * row])),), 0, False))
+        tasks.append((memory.tile, D.MM2S, 1, tuple(
             frame(memory.arena, 4, memory_out.offset + row * row_bytes,
-                  DmaLocks(ml[3 + 2 * row], ml[2 + 2 * row])) for row in range(len(cores))]))
-        drain = dma.configure(array.shims[column], D.S2MM, 0, [
-            frame(destination, len(cores) * 4 // element_bytes, offset + preceding * 4 // element_bytes)], issue_token=True)
-        tasks.append(drain)
-        drains.append(drain)
+                  DmaLocks(ml[3 + 2 * row], ml[2 + 2 * row])) for row in range(len(cores))), 0, False))
+        drains.append(len(tasks))
+        tasks.append((array.shims[column], D.S2MM, 0, (
+            frame(destination, len(cores) * 4 // element_bytes, offset + preceding * 4 // element_bytes),), 0, True))
         preceding += len(cores)
     return tasks, drains
+
+
+def worker_completion(dma, array, core_layout, memory_layout, done, destination, offset, *, element_bytes):
+    specs, terminal = worker_completion_specs(array, core_layout, memory_layout, done, destination, offset,
+                                               element_bytes=element_bytes)
+    tasks = [dma.configure(tile, direction, channel, frames, repeat_count=repeat, issue_token=token)
+             for tile, direction, channel, frames, repeat, token in specs]
+    return tasks, [tasks[i] for i in terminal]

@@ -32,15 +32,15 @@ class WindowOutputTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.folder.cleanup()
 
-    def fixture(self,tag,*,attached=1,dot=0,legacy=True,saved=0):
+    def fixture(self,tag,*,attached=1,dot=0,legacy=True,saved=0,preserve=False):
         events=[];packet=(ctypes.c_uint32*2304)();packet[775]=tag;packet[776]=2;packet[782]=saved
         control=[99]*5
         class Port:
-            def __init__(self,name):self.name=name;self.arena=name+'-arena';self.placement=name+'-frame'
+            def __init__(self,name):self.name=name;self.arena=name+'-arena';self.placement=name+'-frame';self.frame=0
             def acquire(self,count):events.append((self.name,'acquire',count));return packet if self.name=='objects' else self.name
-            def release(self,count):events.append((self.name,'release',count))
+            def release(self,count):events.append((self.name,'release',count));self.frame+=count
             def wait(self):events.append((self.name,'wait'))
-            def current(self):return ('view',self.name)
+            def current(self):return ('view',self.name,self.frame) if preserve else ('view',self.name)
         ports=SimpleNamespace(windows=Port('saved'),objects=Port('objects'),tiles=Port('tile'),rtp='rtp',
                               field=lambda name:{'EPI':attached,'EPID':dot}[name])
         def decode(parameters,destination):
@@ -54,13 +54,17 @@ class WindowOutputTest(unittest.TestCase):
         old=SimpleNamespace(_halves=lambda saved,parameters,tile,phase:events.append(('legacy',saved,phase)),
                             drain=lambda count:events.append(('drain',count))) if legacy else None
         stats=SimpleNamespace(apply=lambda tile:events.append(('stats',tile)))
+        def preserve_input(window,parameters):
+            self.assertIs(parameters,packet)
+            events.append(('preserve',window))
         wrapper=TileOutputs(ports,Port('part'),decode,export,control,
-                            lambda count:events.append(('recycle',count)),old,stats)
+                            lambda count:events.append(('recycle',count)),old,stats,
+                            preserve_input if preserve else None)
         return wrapper,control,events
 
     def run_controller(self,wrapper):
         modules={
-            'aie.dialects.arith':SimpleNamespace(index_cast=lambda kind,value:value,subi=lambda a,b:a-b),
+            'aie.dialects.arith':SimpleNamespace(index_cast=lambda kind,value:value,subi=lambda a,b:a-b,shrui=lambda a,b:a>>b),
             'aie.extras.dialects.arith':SimpleNamespace(constant=lambda value:value),
             'aie.ir':SimpleNamespace(IntegerType=SimpleNamespace(get_signless=lambda bits:bits)),
             'aie.iron.controlflow':SimpleNamespace(range_=range),
@@ -99,6 +103,25 @@ class WindowOutputTest(unittest.TestCase):
         self.assertLess(events.index(exports[-1]),events.index(('saved','release',1)))
         self.assertNotIn(('tile','release',1),events)
         self.assertEqual(control,[0,1,2,1,1])
+
+    def test_two_saved_windows_release_input_before_buffer_and_keep_packet_lease(self):
+        wrapper,control,events=self.fixture(7,saved=2,legacy=False,preserve=True)
+        self.run_controller(wrapper)
+        ordered=[e for e in events if e[0] in ('decode','saved','preserve','export','recycle','objects')]
+        self.assertEqual(ordered[:5],[('objects','acquire',1),('decode',),('saved','wait'),
+                                      ('preserve',('view','saved',0)),('saved','release',1)])
+        self.assertEqual(ordered[5],('saved','wait'))
+        exports=[e for e in ordered if e[0]=='export']
+        self.assertEqual(exports,[('export',0,output,ordinal,('view','saved',1))
+                                  for output in range(2) for ordinal in range(16)])
+        self.assertEqual(ordered[-3:],[('saved','release',1),('recycle',1),('objects','release',1)])
+        self.assertEqual(control,[0,1,2,1,2])
+        for saved in (0,1):
+            wrapper,_,events=self.fixture(7,saved=saved,legacy=False,preserve=True)
+            self.run_controller(wrapper)
+            self.assertFalse(any(e[0]=='preserve' for e in events))
+            self.assertEqual(events.count(('saved','wait')),saved)
+            self.assertEqual(events.count(('saved','release',1)),saved)
 
     def test_legacy_decodes_before_saved_and_keeps_dot_and_drain(self):
         for dot in (0,1):

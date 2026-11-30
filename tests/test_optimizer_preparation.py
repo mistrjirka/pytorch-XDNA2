@@ -15,7 +15,7 @@ class OptimizerPreparationTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
         start = native.index("const at::Tensor& tensor_argument_at(")
-        paths = native[start:native.index("\n// G is also a saved tensor value", start)]
+        paths = native[start:native.index("\nbool prepare_state_gradient(", start)] + '\n'
         start = native.index("optimizer_execution::BoundInvocation prepare_optimizer(")
         prepare = native[start:native.index("\n// _fused_adam_ /", start)]
         start = native.index("struct OptimizerNodeHandler {")
@@ -24,6 +24,7 @@ class OptimizerPreparationTest(unittest.TestCase):
 #include "optimizer_execution.h"
 #include <atomic>
 #include <cassert>
+#include <functional>
 #include <string>
 std::vector<int> events;
 namespace at {
@@ -69,12 +70,17 @@ void ensure_host_current(const at::Tensor& tensor){events.push_back(20+tensor.id
 void bind_pending_dw_inputs(std::shared_ptr<const deferred_batches::Bound> bound){
   events.push_back(30);if(fail_bind)throw std::runtime_error("bind");bound_inputs=std::move(bound);
 }
-void materialize_dependents(int allocation){
+using SavedValueFactory=std::function<at::Tensor(const at::Tensor&)>;
+enum class ReadPreservation { AllReaders, DeviceOnly };
+void materialize_dependents(int allocation,const SavedValueFactory&,ReadPreservation mode){
+  if(mode==ReadPreservation::DeviceOnly){assert(!bound_inputs);events.push_back(100+allocation);return;}
   events.push_back(40+allocation);assert(bound_inputs);
   if(fail_read)throw std::runtime_error("read");
   if(allocation==1)saved_value=source_value;
 }
+namespace program_selection {struct Program {};}
 namespace adam_engine {
+at::Tensor snapshot_state_field(const at::Tensor&,const std::shared_ptr<const program_selection::Program>&){return {};}
 ''' + paths + prepare + r'''
 bool run_fused(const c10::OperatorHandle&,torch::jit::Stack* stack,const optimizer_execution::BoundInvocation& bound){
   events.push_back(50);assert(bound_inputs==bound.dw && saved_value==7);
@@ -123,6 +129,11 @@ int main(){
     assert(bound_inputs->classify(2,99)==(declared?D::Later:D::Unrequested));
   }
   // Coverage, exact paths and state identities must reject before any effects.
+  reset();engine_available=true;
+  recipe.preservation_program=std::make_shared<const program_selection::Program>();
+  auto preserving=stack();execute_planned_optimizer(op,&preserving,recipe);
+  assert((events==std::vector<int>{1,101,105,107,13,14,24,30,41,45,47,50}));
+  recipe.preservation_program.reset();
   const auto initial=adam_layout::initial_state_layout(128,128,{1,2,2,4});
   auto read=[](size_t arg,size_t at){return step_graph::Read{{},{arg,{at}},std::nullopt};};
   const optimizer_execution::ParameterRequest parameter{0,{initial,{"test-profile",{"state"}}},{read(0,0),read(2,0),read(3,0)}};
@@ -147,7 +158,7 @@ int main(){
     assert(threw && source_value==7 && saved_value==-1);
     assert(std::find(events.begin(),events.end(),50)==events.end() && std::find(events.begin(),events.end(),60)==events.end());
   }
-  assert(g_planned_optimizer_executions==4);
+  assert(g_planned_optimizer_executions==5);
   bool threw=false;try{optimizer_execution::BoundInvocation bad{recipe,nullptr};}catch(const std::invalid_argument&){threw=true;}
   assert(threw);
 }

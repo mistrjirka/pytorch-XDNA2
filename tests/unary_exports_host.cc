@@ -34,6 +34,18 @@ extern "C" int unary_export_encode(uint32_t* object, size_t words, const uint32_
         case 13:
           if (r[3] || r[4] || r[5]) throw std::invalid_argument("invalid channel zero fields");
           operation = ChannelZero{}; break;
+        case 14:
+          if (r[3] > UINT16_MAX || r[4] || r[5]) throw std::invalid_argument("invalid constant fill fields");
+          operation = ConstantFill{uint16_t(r[3])}; break;
+        case 16:
+          if (r[4] || r[5]) throw std::invalid_argument("invalid channel span fields");
+          operation = ChannelSpan{r[3]}; break;
+        case 17:
+          if (r[5]) throw std::invalid_argument("invalid channel replacement fields");
+          operation = ChannelReplace{r[3],r[4]}; break;
+        case 18:
+          if (r[3] || r[5]) throw std::invalid_argument("invalid channel keep fields");
+          operation = ChannelKeep{r[4]}; break;
         default: throw std::invalid_argument("unknown fixture export operation");
       }
       exports.push_back({std::move(operation), r[1], r[2]});

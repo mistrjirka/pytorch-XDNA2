@@ -15,7 +15,7 @@ class OptimizerReadsTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
         begin = native.index("const at::Tensor& tensor_argument_at(")
-        preserve = native[begin:native.index("\n// G is also a saved tensor value", begin)]
+        preserve = native[begin:native.index("\nbool prepare_state_gradient(", begin)]
         source = r'''
 #include "optimizer_execution.h"
 #include <array>
@@ -55,7 +55,9 @@ namespace torch::jit {using Stack=std::vector<c10::IValue>;}
 #define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("invalid planned path");}while(false)
 bool gradient_claimed=false,fail_read=false;
 Allocation* allocation_from_tensor(const at::Tensor& tensor){return tensor.allocation;}
-void materialize_dependents(Allocation* allocation){
+using SavedValueFactory=std::function<at::Tensor(const at::Tensor&)>;
+enum class ReadPreservation { AllReaders, DeviceOnly };
+void materialize_dependents(Allocation* allocation,const SavedValueFactory&,ReadPreservation){
   auto deps=std::move(allocation->dependents);
   for(const auto& weak:deps)if(auto saved=weak.lock()){
     assert(!gradient_claimed && allocation->pending);

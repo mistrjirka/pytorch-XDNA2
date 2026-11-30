@@ -33,8 +33,7 @@ FRAGMENTS = ("stats", "coef", "epilogue", "phase", "pool", "max")
 # it, whether that stage must share the submission, the label of its
 # reasons (the planner then links and places it generically), and optionally
 # the argument whose grid it runs on, a second optional argument (arg2:
-# either operand may come from outside, at least one from a stage) and its
-# own reason texts.
+# either or both operands may be boundary inputs) and its own reason texts.
 LOWERINGS = (
     {"name": "convolution", "ops": ("aten::convolution_overrideable.",), "stages": ("conv",), "executor": "fwd",
      "needs": (), "check": "convolution"},
@@ -42,10 +41,15 @@ LOWERINGS = (
     # check reports which).
     {"name": "max_pool", "ops": ("aten::max_pool2d_with_indices.",), "stages": ("pool",), "executor": "fwd",
      "needs": (), "check": "max_pool"},
+    {"name": "max_pool_backward", "ops": ("aten::max_pool2d_with_indices_backward.",), "stages": ("epi",),
+     "executor": "bwd", "needs": (), "check": "max_pool_backward"},
     # Its statistics are the producing conv's epilogue: that conv must be in
     # the same submission.
     {"name": "batch_norm", "ops": ("aten::native_batch_norm.",), "stages": ("bn",), "executor": "fwd",
      "needs": ("stats", "coef"), "check": "batch_norm",
+     # Weight and bias reach the coef stage as optimizer-written fields of
+     # its parameter objects (parameter_pack Field), not through the host.
+     "coefficient_fields": (1, 2),
      "link": {"arg": 0, "producers": ("conv",), "local": True, "label": "BN"}},
     # tanh / sigmoid / clamp of a conv's output or of a channel range of it:
     # a tagged export of that conv's stream (conv3x3w exports), placed beside
@@ -54,23 +58,54 @@ LOWERINGS = (
     {"name": "unary", "ops": ("aten::tanh.out", "aten::sigmoid.out", "aten::clamp.out", "aten::abs.out", "aten::sgn.out",
                                 "aten::log_sigmoid_forward."),
      "stages": ("unary",),
-     "executor": "fwd", "needs": (), "check": "unary"},
+     "executor": "fwd", "needs": (), "check": "unary", "completed_inputs": (0,) },
     # Per-pixel channel reduction is a tile export, not spatial statistics.
     {"name": "channel_sum", "ops": ("aten::sum.IntList_out",), "stages": ("unary",),
-     "executor": "fwd", "needs": (), "check": "channel_sum"},
+     "executor": "fwd", "needs": (), "check": "channel_sum", "completed_inputs": (0,) },
     {"name": "channel_init", "ops": ("aten::_copy_from.",), "stages": ("layout",),
-     "executor": "fwd", "needs": (), "check": "channel_init"},
+     "executor": "fwd", "needs": (), "check": "channel_init", "value_dependencies": (0,)},
+    {"name": "float_cast", "ops": ("aten::_to_copy.",), "stages": (),
+     "executor": "float_loss", "needs": (), "check": "float_cast", "completed_inputs": (0,), "value_dependencies": (0,)},
+    {"name": "float_log_softmax", "ops": ("aten::_log_softmax.", "aten::_log_softmax_backward_data."), "stages": (),
+     "executor": "float_ce", "needs": (), "check": "float_log_softmax", "completed_inputs": (0, 1)},
+    {"name": "float_nll", "ops": ("aten::nll_loss_forward.", "aten::nll_loss_backward."), "stages": (),
+     "executor": "float_ce", "needs": (), "check": "float_nll", "completed_inputs": (0, 1, 2, 3, 6)},
+    {"name": "float_mse", "ops": ("aten::mse_loss.", "aten::mse_loss_backward."), "stages": (),
+     "executor": "float_loss", "needs": (), "check": "float_mse", "completed_inputs": (0, 1, 2)},
+    {"name": "pixel_weight_gradient", "ops": ("xdna::_pixel_weight_gradient.",), "stages": ("dw",),
+     "executor": "weight_update", "needs": (), "check": "pixel_weight_gradient",
+     "deferred_batch": "dw", "deferred_output": 0},
+    {"name": "pixel_linear", "ops": ("xdna::_pixel_linear.",), "stages": ("conv",),
+     "executor": "fwd", "needs": (), "check": "pixel_linear"},
+    {"name": "dense_linear", "ops": ("xdna::_dense_linear.", "xdna::_dense_linear_backward."), "stages": (),
+     "executor": "dense_linear", "needs": (), "check": "dense_linear", "completed_inputs": (0, 1, 2, 3)},
+    {"name": "image_linear", "ops": ("xdna::_image_linear.",), "stages": (),
+     "executor": "image_linear", "needs": (), "check": "image_linear", "completed_inputs": (0, 1, 2)},
+
+    {"name": "fold_pixels", "ops": ("xdna::_fold_pixels.",), "stages": ("fold",),
+     "executor": "fwd", "needs": (), "check": "fold_pixels"},
+    {"name": "broadcast_pixels", "ops": ("xdna::_broadcast_pixels.out",), "stages": ("broadcast",),
+     "executor": "fwd", "needs": (), "check": "broadcast_pixels"},
+    {"name": "unfold_pixels", "ops": ("xdna::_unfold_pixels.",), "stages": ("broadcast",),
+     "executor": "fwd", "needs": (), "check": "unfold_pixels"},
+    {"name": "constant_init", "ops": ("aten::fill_.Scalar", "aten::zero_."), "stages": ("layout",),
+     "executor": "fwd", "needs": (), "check": "constant_init"},
     # A sum/combine producer collects the mean's statistics in its own tile.
     # Unary exports need a following reduction pass over their published rows,
     # because exports and statistics cannot share that producer's output tile.
     # sum(x, dtype=float32): the same sums, published as the fp32 total (a
     # flat perceptual loss's per-part sums, flat_parts.inc).
+    {"name": "adaptive_average", "ops": ("aten::_adaptive_avg_pool2d.", "aten::_adaptive_avg_pool2d_backward."),
+     "stages": (), "executor": "adaptive_pool", "needs": (), "check": "adaptive_average", "completed_inputs": (0,)},
+    {"name": "gradient_l2_norm", "ops": ("aten::linalg_vector_norm.", "aten::linalg_vector_norm.out"), "stages": (),
+     "executor": "gradient_norm", "needs": (), "check": "scalar_norm", "completed_inputs": (0,)},
     {"name": "mean", "ops": ("aten::mean.", "aten::sum."), "stages": ("mean",), "executor": "fwd", "needs": ("stats",),
-     "check": "mean", "link": {"arg": 0, "producers": ("add", "unary"), "local": True, "label": "mean"}},
+     "check": "mean", "completed_inputs": (0,), "link": {"arg": 0, "producers": ("add", "unary"), "local": True, "label": "mean"}},
     # The consumer's prologue applies it: its input is a stage's output. When a
     # dW reads it as X, an add stage (a copy through the activation) writes it.
     {"name": "activation", "ops": ("aten::leaky_relu.", "aten::relu.", "aten::leaky_relu_.", "aten::relu_."),
      "stages": ("act", "add"), "executor": "fwd", "needs": (), "check": "activation",
+     "completed_inputs": (0,), "value_dependencies": (0,),
      "link": {"arg": 0, "producers": ("conv", "bn", "add"), "local": True, "label": "act"}},
     # An activation backward is an epilogue of the stage that made its
     # gradient. gradient_forms: per sum of gradient terms (the planner's
@@ -103,18 +138,28 @@ LOWERINGS = (
          {"terms": ("outside", "outside"), "source": "add"},
      ),
      "outside_terms": ("rows", "stage")},
+    # Only an actual dense dX tile can replace the finished gradient here.
+    # Identity sums would requantize BF16 operands. Finished sums instead use
+    # the exact materialize producer, with both saved reads retained.
+    {"name": "log_sigmoid_backward", "ops": ("aten::log_sigmoid_backward.", "aten::log_sigmoid_backward.grad_input"),
+     "stages": ("epi",), "executor": "bwd", "needs": (), "check": "activation_backward",
+     "gradient_forms": (
+         {"terms": ("dx",), "source": "dx"},
+         {"terms": ("dx_outside",), "source": "dx_outside"},
+     ), "outside_terms": ()},
     # A second BatchNorm backward of one gradient adds an identity pass with
     # the epilogue (an "epi" stage) before its own stage.
     # Its sums come from the act-backward epilogue that made its gradient
     # (same submission); it runs on the grid of its input z (argument 1).
     {"name": "batch_norm_backward", "ops": ("aten::native_batch_norm_backward.",), "stages": ("bnb", "epi"), "executor": "bwd",
      "needs": ("coef",), "check": "batch_norm_backward",
+     "coefficient_fields": (2,),
      "link": {"arg": 0, "producers": ("epi",), "local": True, "label": "BN backward", "grid_arg": 1,
               "why_producer": "gradient not from an NPU act-backward epilogue",
               "why_place": "its gradient in another submission"}},
     # A forward residual add, or a backward skip sum no activation backward
-    # takes. The forward add reads its operands from forward stages or from
-    # outside, at least one from a stage (the link is the forward add's).
+    # takes. The forward add can open on boundary operands. Exact read versions
+    # and mutation barriers decide when it can join later NPU consumers.
     # A product of two such operands is the same stage with a combine
     # operation (the combine engine), a 1-channel operand broadcast; a
     # difference negates its second operand's prologue; an operation with a
@@ -123,8 +168,8 @@ LOWERINGS = (
                             "aten::sub.Tensor", "aten::sub.out", "aten::div.Tensor", "aten::div.out",
                             "aten::pow.Tensor_Scalar", "aten::pow.Tensor_Scalar_out", "aten::neg.", "aten::neg.out"),
      "stages": ("add", "sum"), "executor": "fwd",
-     "needs": (), "check": "add",
-     "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool", "unary", "dx", "epi", "layout"), "local": False,
+     "needs": (), "check": "add", "completed_predicate": "scalar_combine", "value_dependencies": (0, 1),
+     "link": {"arg": 0, "arg2": 1, "producers": ("conv", "bn", "act", "add", "pool", "unary", "dx", "epi", "layout", "broadcast"), "local": False,
               "label": "add",
               "why_producer": "no NPU forward input", "why_place": "inputs not ready"}},
     # Upsample and conv backward stages only when a cat's backward reads
@@ -132,7 +177,8 @@ LOWERINGS = (
     {"name": "upsample_backward", "ops": ("aten::upsample_nearest2d_backward.",), "stages": ("up",), "executor": "bwd",
      "needs": (), "check": "upsample_backward"},
     {"name": "convolution_backward", "ops": ("aten::convolution_backward_overrideable.",), "stages": ("dx",),
-     "executor": "bwd", "needs": (), "check": "convolution_backward", "deferred_batch": "dw", "deferred_output": 1},
+     "executor": "bwd", "needs": (), "check": "convolution_backward", "deferred_batch": "dw", "deferred_output": 1,
+     "completed_predicate": "dw_gradient"},
     # The optimizer step of the parameters the engine steps, with the dW of
     # each one a conv backward of the step made: one weight-update
     # submission after every dX (the weight_update program: dW, Adam, packs).
@@ -140,7 +186,7 @@ LOWERINGS = (
      "executor": "weight_update", "needs": (), "check": "optimizer"},
 )
 
-STAGE_KINDS = ("conv", "bn", "act", "add", "pool", "unary", "mean", "layout", "epi", "bnb", "sum", "dx", "up", "dw", "opt")
+STAGE_KINDS = ("conv", "bn", "act", "add", "pool", "unary", "mean", "layout", "fold", "broadcast", "epi", "bnb", "sum", "dx", "up", "dw", "opt")
 
 # Data-path profiles. A program's static configuration (FIFOs, routes, DMA
 # channels) belongs to one profile; submissions of two profiles cannot share a
@@ -160,6 +206,12 @@ PROFILES = {
 EXECUTORS = {
     "fwd": {"profile": "window"},
     "bwd": {"profile": "window"},
+    "gradient_norm": {"profile": "shared"},
+    "adaptive_pool": {"profile": "shared"},
+    "float_loss": {"profile": "shared"},
+    "float_ce": {"profile": "shared"},
+    "image_linear": {"profile": "shared"},
+    "dense_linear": {"profile": "shared"},
     "weight_update": {"profile": "shared", "consumes_batches": ("dw",), "node_handler": "optimizer.adam"},
 }
 
@@ -167,7 +219,7 @@ EXECUTORS = {
 # and family-specific state adapters still need the unified stage protocol.
 STAGE_HANDLERS = {"fwd": {"conv": "window.conv", "bn": "window.coef", "act": "window.affine",
                           "add": "window.sum", "pool": "window.max", "unary": "window.unary",
-                          "mean": "window.mean", "layout": "window.channel_layout"},
+                          "mean": "window.mean", "layout": "window.channel_layout", "fold": "window.fold", "broadcast": "window.broadcast"},
                   "bwd": {"epi": "window.epilogue", "bnb": "window.backward_coef", "sum": "window.gradient_sum",
                           "dx": "window.dx", "up": "window.upsample"}}
 
@@ -178,6 +230,8 @@ STAGE_READS = {
     "bn": ({"argument": 1}, {"argument": 2}),
     "act": (),
     "add": ({"argument": 0, "link": 0}, {"argument": 1, "link": 1}),
+    "fold": ({"argument": 0},),
+    "broadcast": ({"argument": 0},),
     "pool": ({"argument": 0},),
     "unary": ({"argument": 0, "link": 0},),
     "mean": ({"argument": 0, "link": 0},),
@@ -192,11 +246,16 @@ VALUE_VIEWS = {
     "aten::upsample_nearest2d.": {"kind": "nearest2x", "input": 0, "size": 1, "scales": [2, 3]},
 }
 
+# Read dependencies of logical aliases with no engine lowering. Dependencies
+# carry exact read versions; they do not authorize a layout change or execution.
+VALUE_DEPENDENCIES = {"aten::clone.": (0,)}
+
 # Mutation semantics describe logical values. They do not authorize placement
 # or removal of the original write events.
 VALUE_WRITES = {
     "aten::zero_.": {"kind": "zero", "target": 0},
     "aten::_copy_from.": {"kind": "copy", "source": 0, "target": 1},
+    "aten::fill_.Scalar": {"kind": "fill", "target": 0, "scalar": 1},
 }
 
 # In-place ops whose written self a later reader takes as the stage's output.
@@ -210,6 +269,14 @@ def shared_image(family: str) -> tuple[str, str]:
         if family in profile.get("families", {}):
             return profile["image"], profile["families"][family]
     return "", ""
+
+
+def _argument_roles(arguments, label):
+    if (not isinstance(arguments, (tuple, list)) or
+            any(type(a) is not int or not 0 <= a <= 2**31-1 for a in arguments) or
+            len(set(arguments)) != len(arguments)):
+        raise ValueError(f"{label}: expected distinct nonnegative argument indices")
+    return list(arguments)
 
 
 def catalogue() -> dict:
@@ -229,6 +296,15 @@ def catalogue() -> dict:
                 raise ValueError(f"{entry['name']}: deferred output needs a nonnegative integer index")
         elif "deferred_output" in entry:
             raise ValueError(f"{entry['name']}: deferred output requires a deferred batch")
+        if "coefficient_fields" in entry:
+            fields = entry["coefficient_fields"]
+            if (not isinstance(fields, tuple) or not fields or len(set(fields)) != len(fields) or
+                    any(type(f) is not int or not 0 <= f <= 2**31 - 1 for f in fields)):
+                raise ValueError(f"{entry['name']}: coefficient fields need distinct nonnegative argument indices")
+        for role in ("completed_inputs", "value_dependencies"):
+            _argument_roles(entry.get(role, ()), f"{entry['name']}: {role}")
+        if entry.get("completed_predicate", "") not in ("", "scalar_combine", "dw_gradient"):
+            raise ValueError(f"{entry['name']}: unknown completed-input predicate")
         if entry["executor"] not in EXECUTORS:
             raise ValueError(f"{entry['name']}: unknown executor {entry['executor']}")
         if unknown_kinds := set(entry["stages"]) - set(STAGE_KINDS):
@@ -299,6 +375,14 @@ def catalogue() -> dict:
         if "scales" in view:
             value_views[op]["scales"] = list(view["scales"])
 
+    value_dependencies = {}
+    if not isinstance(VALUE_DEPENDENCIES, dict):
+        raise ValueError('value dependencies must be an operation table')
+    for op, arguments in VALUE_DEPENDENCIES.items():
+        if not isinstance(op, str) or not op:
+            raise ValueError('value dependency needs an operation name')
+        value_dependencies[op] = _argument_roles(arguments, 'value dependencies')
+
     value_writes = {}
     if not isinstance(VALUE_WRITES, dict):
         raise ValueError("value writes must be an operation table")
@@ -309,6 +393,8 @@ def catalogue() -> dict:
             arguments = [rule["target"]]
         elif rule.get("kind") == "copy" and set(rule) == {"kind", "source", "target"}:
             arguments = [rule["source"], rule["target"]]
+        elif rule.get("kind") == "fill" and set(rule) == {"kind", "target", "scalar"}:
+            arguments = [rule["target"], rule["scalar"]]
         else:
             raise ValueError("unknown or malformed value write")
         if (any(type(argument) is not int or not 0 <= argument <= 2**31 - 1 for argument in arguments) or
@@ -316,7 +402,7 @@ def catalogue() -> dict:
             raise ValueError("value write needs distinct nonnegative integer arguments")
         value_writes[op] = dict(rule)
 
-    return {"schema": 2, "value_views": value_views, "value_writes": value_writes, "programs": program_data, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
+    return {"schema": 2, "value_views": value_views, "value_dependencies": value_dependencies, "value_writes": value_writes, "programs": program_data, "fragments": list(FRAGMENTS), "lowerings": [dict(e) for e in LOWERINGS],
             "in_place_outputs": list(IN_PLACE_OUTPUTS), "profiles": {k: dict(v) for k, v in PROFILES.items()},
             "executors": {k: dict(v) for k, v in EXECUTORS.items()},
             "stage_handlers": {k: dict(v) for k, v in STAGE_HANDLERS.items()}, "stage_reads": stage_reads}
@@ -329,7 +415,7 @@ def catalogue_json() -> str:
 def merge_program_requests(requests: list[dict]) -> dict:
     """Canonical engine union. Shapes and scalar parameters stay in stage streams."""
     from ._designs.engine_catalogue import ENGINES, FRAGMENT_KERNELS
-    from ._designs.program_catalogue import IMAGE_ENGINES, ProgramRequest
+    from ._designs.program_catalogue import IMAGE_ENGINES, ProgramRequest, parse_engine
 
     if not requests:
         raise ValueError("a program union needs at least one request")
@@ -339,6 +425,14 @@ def merge_program_requests(requests: list[dict]) -> dict:
         request = ProgramRequest.from_dict(value).to_dict()
         for engine in request["engines"]:
             name = engine["engine"]
+            if name != "window" and name in merged and "fragments" in engine:
+                previous = merged[name]["fragments"]
+                variant = parse_engine(engine)
+                supported = getattr(variant, "fragment_order", None)
+                if supported is None:
+                    supported = parse_engine({"engine": name}).fragments
+                required = set(previous) | set(engine["fragments"])
+                engine = {**engine, "fragments": [f for f in supported if f in required]}
             merged[name] = engine
             if name == "window":
                 operations.update(engine["engines"])

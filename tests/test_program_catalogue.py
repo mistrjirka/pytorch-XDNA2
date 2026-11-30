@@ -2,6 +2,7 @@
 from pathlib import Path
 import copy
 import json
+import subprocess
 import sys
 import unittest
 
@@ -26,6 +27,162 @@ class ProgramRequestTest(unittest.TestCase):
         self.assertEqual(contract["completion"], {"argument": 4, "region_bytes": 1 << 28, "bytes": 128})
         contract["completion"]["bytes"] = 1
         self.assertEqual(request.stream_contract["completion"]["bytes"], 128)
+
+    def test_float_sigmoid_family_has_own_key_and_stream(self):
+        from program_catalogue import FloatSigmoidRequest, FloatElementwiseRequest
+        from float_loss import FloatSigmoid, FloatElementwise
+        from program_streams import create_program_stream
+        self.assertEqual(FloatSigmoid(2048).key, 'float_sigmoid_n2048')
+        self.assertEqual(FloatElementwise(2048).key, 'float_elementwise_n2048')
+        request = ProgramRequest((FloatSigmoidRequest(),))
+        request = ProgramRequest.from_dict(request.to_dict())
+        stream = create_program_stream(request, 'float_sigmoid', {'tasks': 2048})
+        self.assertEqual(stream.key, 'float_sigmoid_n2048')
+        scalar = create_program_stream(
+            ProgramRequest.from_dict(ProgramRequest((FloatElementwiseRequest(),)).to_dict()),
+            'float_elementwise', {'tasks': 1})
+        self.assertEqual(scalar.key, 'float_elementwise_n1')
+
+    def test_split_float_families_are_separate_declared_engines(self):
+        from program_catalogue import FloatLossRequest, FloatElementwiseRequest, FloatSigmoidRequest, FloatBNRequest
+        from float_loss import FloatLoss, FloatElementwise, FloatSigmoid, FloatBN
+        request = ProgramRequest((FloatLossRequest(), FloatElementwiseRequest(), FloatSigmoidRequest(), FloatBNRequest()))
+        self.assertEqual(ProgramRequest.from_dict(request.to_dict()), request)
+        for family, spec in (("float_loss", FloatLoss), ("float_elementwise", FloatElementwise),
+                             ("float_sigmoid", FloatSigmoid), ("float_bn", FloatBN)):
+            self.assertEqual(request.engine_for(family).name, family)
+            self.assertEqual(spec(16).key, family + "_n16")
+            self.assertEqual(catalogue()["engines"][family]["submission_prefix"], family + ":")
+
+    def test_float_transport_and_reduction_capability_cover_only_their_streams(self):
+        from program_catalogue import FloatLossRequest, FloatReduceRequest, FloatMeanRequest
+        from program_streams import create_program_stream
+        transport, reduce = FloatLossRequest(('frame', 'add', 'threshold', 'bias', 'legacy_widen')), FloatReduceRequest()
+        for engine, options in (
+            (transport, dict(tasks=1)), (transport, dict(bf16_adam_widen=1024)),
+            (transport, dict(bf16_threshold_backward='2x1x2048x2048x2048')), (transport, dict(bf16_add=67)),
+            (transport, dict(bf16_column_sum='1x64x1x1x3x9x64x0x0')),
+            (FloatMeanRequest(), dict(reduce_mean=257)), (reduce, dict(loss_reduce='257,1,0')),
+            (reduce, dict(loss_reduce='257,3,0')),
+        ):
+            with self.subTest(engine=engine.name, options=options):
+                other = reduce if engine is transport else transport
+                for request in (ProgramRequest((engine,)), ProgramRequest(tuple(dict.fromkeys((transport, reduce, engine))))):
+                    request = ProgramRequest.from_dict(request.to_dict())
+                    stream = create_program_stream(request, engine.name, options)
+                    self.assertTrue(stream.key.startswith(engine.name + '_'))
+                with self.assertRaises(ValueError):
+                    create_program_stream(ProgramRequest((other,)), engine.name, options)
+                with self.assertRaises(ValueError):
+                    create_program_stream(ProgramRequest((other,)), other.name, options)
+
+    def test_retired_dw_compact_is_not_a_production_fragment_or_stream(self):
+        from program_catalogue import FloatLossRequest
+        from program_streams import create_program_stream
+        with self.assertRaisesRegex(ValueError, 'invalid FloatLoss handler fragments'):
+            FloatLossRequest(('compact',))
+        with self.assertRaisesRegex(ValueError, 'exactly one stream mode'):
+            create_program_stream(ProgramRequest((FloatLossRequest(),)),
+                                  'float_loss', {'dw_compact': '513x1'})
+
+    def test_adaptive_sweep_needs_no_legacy_frame_handler(self):
+        from program_catalogue import AdaptivePoolRequest, AdaptiveSweepRequest
+        from program_streams import create_program_stream
+        sweep, legacy = AdaptiveSweepRequest(), AdaptivePoolRequest()
+        options = dict(sweep='1x1x4x4x7x7x2x1x0x16x4x16x0x28x4x28')
+        for modes in ((sweep,), (sweep,legacy)):
+            request = ProgramRequest.from_dict(ProgramRequest(modes).to_dict())
+            self.assertTrue(create_program_stream(request,sweep.name,options).key.startswith('adaptive_sweep_s'))
+        with self.assertRaises(ValueError):
+            create_program_stream(ProgramRequest((legacy,)),sweep.name,options)
+        with self.assertRaises(ValueError):
+            create_program_stream(ProgramRequest((sweep,)),legacy.name,dict(tasks=1))
+
+    def test_ce_variants_match_only_their_required_capability(self):
+        from program_catalogue import FloatCERequest, FloatCELogRequest, FloatCENllRequest
+        from program_streams import create_program_stream
+        legacy, log, nll = FloatCERequest(), FloatCELogRequest(), FloatCENllRequest()
+        modes = (legacy, log, nll)
+        for engine, options, suffix in (
+            (legacy, dict(tasks=1), 'n1'),
+            (log, dict(log_softmax_rows='32x100x1'), 'rows32x100x1'),
+            (log, dict(log_softmax_sweeps='33x16385x0x1'), 'sweeps33x16385x0x1'),
+            (nll, dict(nll_rows='32x100x9x-100'), 'nll32x100x9x-100'),
+        ):
+            with self.subTest(engine=engine.name, options=options):
+                for requested in ((engine,), modes):
+                    request = ProgramRequest.from_dict(ProgramRequest(requested).to_dict())
+                    stream = create_program_stream(request, engine.name, options)
+                    fmt = catalogue()['engines'][engine.name]
+                    self.assertEqual(stream.key, fmt['prefix'] + suffix)
+                for other in modes:
+                    if other is engine:
+                        continue
+                    with self.assertRaises(ValueError):
+                        create_program_stream(ProgramRequest((other,)), engine.name, options)
+                    with self.assertRaises(ValueError):
+                        create_program_stream(ProgramRequest((other,)), other.name, options)
+
+    def test_selected_row_handlers_are_required_and_change_identity(self):
+        from program_catalogue import FloatReduceRequest, FloatLossRequest, FloatCELogRequest, FloatCENllRequest
+        from program_streams import create_program_stream
+        for factory, fields in (
+                (FloatCENllRequest,(('fitted',{'nll_rows':'32x100x9x-100'}),
+                                     ('indexed',{'nll_indexed':'2500x12289x5x-100'}))),
+                (FloatCELogRequest,(('rows',{'log_softmax_rows':'32x100x1'}),
+                                     ('sweeps',{'log_softmax_sweeps':'33x16385x0x1'}))),
+                (FloatLossRequest,(('frame',{'tasks':1}),('add',{'bf16_add':8193}))),
+                (FloatReduceRequest,tuple((handler,{'loss_reduce':f'8192,{mode},0'}) for handler,mode in
+                                           (('bf16',5),('map',12),('float',1),('norm',3),('relu',16))))):
+            identities=set()
+            for selected,options in fields:
+                request=ProgramRequest.from_dict(ProgramRequest((factory((selected,)),)).to_dict())
+                identities.add(request.identity)
+                self.assertTrue(create_program_stream(request,factory.name,options).key)
+                for other,unused in fields:
+                    if selected!=other:
+                        with self.assertRaisesRegex(ValueError,'lacks handler'):
+                            create_program_stream(request,factory.name,unused)
+            self.assertEqual(len(identities),len(fields))
+
+    def test_row_handler_unions_and_cold_candidate_capabilities(self):
+        # Load the real planner catalogue without executing xdna_train/__init__.py.
+        source = r'''
+from pathlib import Path
+import sys
+from types import ModuleType
+package = ModuleType('host_catalogue_probe')
+package.__path__ = [sys.argv[1]]
+sys.modules[package.__name__] = package
+from host_catalogue_probe.planner_catalogue import merge_program_requests
+from host_catalogue_probe._designs.program_catalogue import (
+    ProgramRequest, FloatReduceRequest, FloatLossRequest, FloatCELogRequest, FloatCENllRequest, ParameterPackRequest,
+)
+from host_catalogue_probe._designs.program_outcome import load_program_candidate
+from tempfile import TemporaryDirectory
+
+for cls, fragments in (
+    (FloatReduceRequest, ('bf16', 'bf16_map', 'blocked', 'blocked_map', 'edge', 'float', 'map', 'relu', 'cast')),
+    (ParameterPackRequest, ('bias', 'pack')),
+    (FloatLossRequest, ('frame', 'add', 'threshold', 'bias')),
+    (FloatCELogRequest, ('rows', 'sweeps')),
+    (FloatCENllRequest, ('fitted', 'indexed')),
+):
+    requests = [ProgramRequest((cls((fragment,)),)).to_dict() for fragment in fragments]
+    expected = ProgramRequest((cls(fragments),)).to_dict()
+    assert merge_program_requests(requests) == expected
+    assert merge_program_requests(requests[::-1] + requests[:1]) == expected
+    assert merge_program_requests(requests[:1]) == requests[0]
+    with TemporaryDirectory() as cache:
+        for value in (requests[0], expected):
+            candidate = load_program_candidate(cache, '0' * 16, value)
+            selected = value['engines'][0]['fragments']
+            assert candidate['capabilities'] == sorted([cls.name] + [f'{cls.name}/fragment/{f}' for f in selected])
+            assert candidate['outcome'] == {'status': 'unbuilt'}
+            assert candidate['identity'].endswith(ProgramRequest.from_dict(value).identity)
+'''
+        native_package = Path(__file__).resolve().parents[1] / 'xdna_train'
+        subprocess.run([sys.executable, '-c', source, str(native_package)], check=True)
 
     def test_program_variants_and_dispatch_order_have_separate_caches(self):
         base = self.request.identity

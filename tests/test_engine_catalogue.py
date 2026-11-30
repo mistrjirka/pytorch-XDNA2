@@ -1,4 +1,5 @@
 """Dependency and resource-contract checks without IRON or NPU hardware."""
+import ast
 import copy
 import json
 from pathlib import Path
@@ -38,6 +39,16 @@ class EngineCatalogueTest(unittest.TestCase):
         for bad in ({}, {**fields, "foreign": 1}, dict(fields, phase=-1), dict(fields, phase="16")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 window_stream_requirements(bad)
+
+    def test_window_schedule_supplies_every_selected_image_field(self):
+        # Read the real producer without importing its compiler dependencies.
+        source = Path(__file__).resolve().parents[1] / 'xdna_train/_designs/conv3x3w.py'
+        schedule = next(node for node in ast.parse(source.read_text()).body
+                        if isinstance(node, ast.FunctionDef) and node.name == 'stream_schedule')
+        call, = (node for node in ast.walk(schedule) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == 'window_stream_requirements')
+        keys = [ast.literal_eval(key) for key in call.args[0].keys]
+        self.assertCountEqual(keys, WINDOW_STREAM_FIELDS)
 
     def test_sum_has_no_conv_code(self):
         selection = select_window_program("sum", "base")

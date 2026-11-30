@@ -9,6 +9,14 @@
 #include <vector>
 
 namespace deferred_jobs {
+// A result's typed storage is separate from scheduling prerequisites. Readers
+// inherit Inputs only. A conversion must explicitly describe its own value.
+struct DeviceValue {
+  virtual ~DeviceValue() = default;
+  // A successful host copy need not invalidate an independently stamped
+  // device representation. Computation results still retire by default.
+  virtual bool retain_after_host_read() const noexcept { return false; }
+};
 struct Opaque {};
 struct Job { uint64_t id; std::optional<uint64_t> producer; };
 struct Known { std::vector<Job> jobs; };

@@ -8,6 +8,40 @@ import unittest
 
 
 class ProgramKernelTest(unittest.TestCase):
+    def test_failed_load_diagnostics_preserve_retry_error(self):
+        compiler = shutil.which(os.environ.get("CXX", "c++"))
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        source = r'''
+#include "program_kernel.h"
+#include <cassert>
+#include <string>
+struct ShimKernel {};
+int main() {
+  int failures=0;
+  program_kernel::Cache cache([&](const auto& key) -> program_kernel::Lease {
+    if (key.image == "bad") throw std::runtime_error(++failures == 1 ? "first error" : "second error");
+    return std::make_shared<ShimKernel>();
+  });
+  auto active=cache.acquire(program_kernel::Identity::compatibility("active"));
+  cache.acquire(program_kernel::Identity::compatibility("idle"));
+  try { cache.acquire(program_kernel::Identity::compatibility("bad")); assert(false); }
+  catch (const std::exception& error) { assert(std::string(error.what()) == "second error"); }
+  assert(failures == 2 && active);
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / "diagnostics.cpp", Path(folder) / "diagnostics"
+            cpp.write_text(source)
+            root = Path(__file__).resolve().parents[1]
+            subprocess.run([compiler, "-std=c++17", "-pthread", "-I", str(root / "xdna_train/_native"),
+                            str(cpp), "-o", str(binary)], check=True, capture_output=True, text=True)
+            env = dict(os.environ, XDNA_LAZY_GRAPH_DEBUG="1")
+            run = subprocess.run([str(binary)], check=True, capture_output=True, text=True, env=env)
+            self.assertIn("cached=2 leased=1: first error", run.stderr)
+            self.assertIn("retired=1 retry=yes", run.stderr)
+            self.assertIn("retry failure image=bad: second error", run.stderr)
+
     def test_context_identity_leases_concurrency_and_failed_loads(self):
         compiler = shutil.which(os.environ.get("CXX", "c++"))
         if compiler is None:
@@ -86,6 +120,29 @@ int main() {
     try { limited.acquire(Identity::compiled("d", "s", "r", "x")); }
     catch (const std::runtime_error&) { full = true; }
     assert(full && held == 2);
+  }
+  // These Strix receipts hit firmware pressure on the next miss with 15
+  // cached contexts. Leave a slot before invoking the loader, preserving
+  // both a leased context and the most recently reused idle context.
+  {
+    std::atomic<int> held{0};
+    int failed_loads=0;
+    program_kernel::Cache bounded([&](const program_kernel::Identity&) {
+      if (held >= 15) {
+        ++failed_loads;
+        throw std::runtime_error("no free hardware context");
+      }
+      return std::make_shared<ShimKernel>(held);
+    });
+    const auto entry = [](int i) { return Identity::compatibility(std::to_string(i)); };
+    auto leased = bounded.acquire(entry(0));
+    std::vector<std::weak_ptr<ShimKernel>> idle;
+    for (int i=1; i<15; ++i) idle.push_back(bounded.acquire(entry(i)));
+    assert(bounded.acquire(entry(1)) == idle[0].lock());  // refresh oldest idle
+    auto newest = bounded.acquire(entry(15));
+    assert(newest && held == 15 && failed_loads == 0);
+    assert(!idle[0].expired() && idle[1].expired() && !idle[2].expired());
+    assert(bounded.acquire(entry(0)) == leased);
   }
   // A dispatch lease owns its context even after the cache itself is gone.
   program_kernel::Lease retained;

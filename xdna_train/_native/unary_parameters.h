@@ -27,23 +27,36 @@ struct Sgn {};
 struct ChannelSum {};
 struct LogSigmoid {};
 struct LogSigmoidBuffer {};
+struct LogSigmoidBackward {};
 // Placement copies source bits into a destination range and zeroes all other
 // lanes. Zero exports a separate initialization value without reading bits.
 struct ChannelPlace { uint32_t destination; };
+struct ChannelSpan { uint32_t next_channels; };
+struct ChannelReplace { uint32_t destination, previous_channels; };
+struct ChannelKeep { uint32_t previous_channels; };
 struct ChannelZero {};
+struct ConstantFill { uint16_t bits; };
 enum class Outputs { Value, ValueAndBuffer };
 inline size_t output_count(Outputs outputs) { return outputs == Outputs::ValueAndBuffer ? 2 : 1; }
 using Operation = std::variant<Copy, Tanh, Sigmoid, Clamp, TanhBackward, SigmoidBackward, ClampBackward, Abs, Sgn, ChannelSum,
-                               LogSigmoid, LogSigmoidBuffer, ChannelPlace, ChannelZero>;
+                               LogSigmoid, LogSigmoidBuffer, ChannelPlace, ChannelZero, ConstantFill, LogSigmoidBackward, ChannelSpan,
+                               ChannelReplace, ChannelKeep>;
 // Compiled operation bits (engine_catalogue.UNARY_OUTPUTS). Both log-sigmoid
 // forward outputs share their arithmetic and compiled fragment.
-inline constexpr unsigned kAllOperations = 2047;
+inline constexpr unsigned kAllOperations = 4095;
 struct Export { Operation operation; uint32_t first, channels; };
 
 inline unary_export_packet::Record encode(const Export& value, unsigned width, unsigned mask) {
   using namespace unary_export_packet;
-  if ((width != 64 && width != 128) || mask > kAllOperations || !value.channels ||
-      value.first >= width || value.channels > width - value.first)
+  const auto* span = std::get_if<ChannelSpan>(&value.operation);
+  const auto* replace = std::get_if<ChannelReplace>(&value.operation);
+  const auto* keep = std::get_if<ChannelKeep>(&value.operation);
+  if ((width != 64 && width != 128) || mask > kAllOperations ||
+      (keep ? width != 128 || value.first || value.channels : !value.channels) ||
+      (replace && width != 128) ||
+      value.first >= width || (span ? width != 128 || !span->next_channels || span->next_channels > 128 ||
+          value.channels > 128 || value.first + value.channels <= 128 ||
+          value.channels > 128 + span->next_channels - value.first : value.channels > width - value.first))
     throw std::invalid_argument("invalid unary export columns");
   Record result{Mode::Copy, value.first, value.channels, 0, 0, 0};
   unsigned required = 0;
@@ -72,18 +85,37 @@ inline unary_export_packet::Record encode(const Export& value, unsigned width, u
   else if (std::holds_alternative<ChannelSum>(value.operation)) { result.mode = Mode::ChannelSum; required = 256; }
   else if (std::holds_alternative<LogSigmoid>(value.operation)) { result.mode = Mode::LogSigmoid; required = 512; }
   else if (std::holds_alternative<LogSigmoidBuffer>(value.operation)) { result.mode = Mode::LogSigmoidBuffer; required = 512; }
+  else if (std::holds_alternative<LogSigmoidBackward>(value.operation)) { result.mode = Mode::LogSigmoidBackward; required = 2048; }
+  else if (span) { result.mode = Mode::ChannelSpan; result.lower = span->next_channels; required = 1024; }
+  else if (replace) {
+    if (!replace->previous_channels || replace->previous_channels > width ||
+        replace->destination >= replace->previous_channels || value.channels > replace->previous_channels - replace->destination)
+      throw std::invalid_argument("channel replacement exceeds its destination tile");
+    result.mode = Mode::ChannelReplace; result.lower = replace->destination;
+    result.upper = replace->previous_channels; required = 1024;
+  } else if (keep) {
+    if (!keep->previous_channels || keep->previous_channels > width)
+      throw std::invalid_argument("channel keep exceeds its destination tile");
+    result.mode = Mode::ChannelKeep; result.upper = keep->previous_channels; required = 1024;
+  }
   else if (const auto* place = std::get_if<ChannelPlace>(&value.operation)) {
     if (place->destination >= width || value.channels > width - place->destination)
       throw std::invalid_argument("channel placement exceeds its destination tile");
     result.mode = Mode::ChannelPlace; result.lower = place->destination; required = 1024;
   } else if (std::holds_alternative<ChannelZero>(value.operation)) { result.mode = Mode::ChannelZero; required = 1024; }
+  else if (const auto* fill = std::get_if<ConstantFill>(&value.operation)) {
+    if (value.first) throw std::invalid_argument("constant fill has no source channel offset");
+    result.mode = Mode::ConstantFill; result.lower = fill->bits; required = 1024;
+  }
   if (required & ~mask) throw std::invalid_argument("unary export is absent from the compiled operation set");
   return result;
 }
 
-inline bool reads_saved(unary_export_packet::Mode mode) {
+inline unsigned saved_windows(unary_export_packet::Mode mode) {
   using unary_export_packet::Mode;
-  return mode == Mode::TanhBackward || mode == Mode::SigmoidBackward || mode == Mode::ClampBackward;
+  if (mode == Mode::LogSigmoidBackward) return 2;
+  return mode == Mode::ChannelSpan || mode == Mode::ChannelReplace || mode == Mode::ChannelKeep ||
+      mode == Mode::TanhBackward || mode == Mode::SigmoidBackward || mode == Mode::ClampBackward;
 }
 
 inline void write(uint32_t* object, size_t words, const unary_export_packet::TileShape& shape, unsigned mask,
@@ -105,13 +137,16 @@ inline void write(uint32_t* object, size_t words, const unary_export_packet::Til
   if (!channels) throw std::invalid_argument("unary export has no source channels");
   std::vector<Record> records;
   records.reserve(exports.size());
-  bool saved = false;
+  unsigned saved = 0;
   for (const auto& value : exports) {
     records.push_back(encode(value, width, mask));
-    // Only the backward modes read a saved window. Not an order test: Abs and
-    // Sgn come after them, and a saved flag without its window stalls the core.
-    saved |= reads_saved(records.back().mode);
-    if (value.first >= channels || value.channels > channels - value.first)
+    const unsigned windows=saved_windows(records.back().mode);
+    if (saved && windows && saved!=windows)
+      throw std::invalid_argument("unary exports require incompatible saved windows");
+    if (windows) saved=windows;
+    const auto* span = std::get_if<ChannelSpan>(&value.operation);
+    const uint32_t source_channels = channels + (span ? span->next_channels : 0);
+    if ((span && channels != 128) || value.first >= source_channels || value.channels > source_channels - value.first)
       throw std::invalid_argument("unary export exceeds its logical source");
   }
   // Complete validation before touching the parameter object. Keep geometry,
@@ -124,7 +159,7 @@ inline void write(uint32_t* object, size_t words, const unary_export_packet::Til
   for (size_t half = 0; half < 2; ++half) {
     object[half * half_words + header_word + 7] = tag;
     object[half * half_words + header_word + 8] = uint32_t(exports.size());
-    object[saved_word + half * half_words] = saved ? 1 : 0;  // the tile's saved window
+    object[saved_word + half * half_words] = saved;
     const std::array<uint32_t, 5> geometry{shape.columns, shape.group_rows, shape.half_rows,
                                            shape.core_scale, shape.tiles_per_group};
     for (size_t j = 0; j < geometry.size(); ++j) object[half * half_words + header_word + 9 + j] = geometry[j];

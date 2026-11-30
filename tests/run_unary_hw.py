@@ -27,7 +27,8 @@ def put(buffer, array):
 words = np.fromfile(artifact / 'program.bin', dtype=np.uint32)
 instruction = allocate(words.nbytes, True)
 put(instruction, words)
-x, obj, output, dummy = allocate(2048), allocate(2112), allocate(2048), allocate(4096)
+object_values = 2080 if mask & 64 else 1056
+x, obj, output, dummy = allocate(2048), allocate(object_values*2), allocate(2048), allocate(4096)
 failures = []
 
 def ordered(bits):
@@ -41,12 +42,14 @@ for case in cases:
     maximum = 0
     examples = []
     for first in range(0, len(inputs), 1024):
-        block = np.zeros(1056, np.uint16)
+        block = np.zeros(object_values, np.uint16)
         header = block[:32].view(np.uint32)
         header[:5] = [case['mode'], case['rows'], case['channels'], case['lower_bits'], case['upper_bits']]
         header[5] = case.get('inclusive', 0)
         header[6] = case.get('present', 3)
-        block[32:] = saved[first:first+1024]
+        block[32:1056] = saved[first:first+1024]
+        if case['mode'] == 6:
+            block[1056:2080] = data[prefix+'_buffer'][first:first+1024]
         put(x, inputs[first:first+1024])
         put(obj, block)
         put(output, np.full(1024, 0x7fc1, np.uint16))
@@ -63,6 +66,12 @@ for case in cases:
         got_inf = (got & 0x7fff) == 0x7f80
         distance = np.abs(ordered(got)-ordered(want))
         bad = (want_nan != got_nan) | ((~want_nan) & ((want_inf != got_inf) | (distance > 1)))
+        if case['mode'] == 6:
+            bad |= ((want & 0x7fff) == 0) & (got != want)
+            x.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
+            obj.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
+            assert bytes(x.read(2048,0)) == inputs[first:first+1024].tobytes(), 'gradient input changed'
+            assert bytes(obj.read(object_values*2,0)) == block.tobytes(), 'saved input or buffer changed'
         if case['mode'] == 0:
             zero_input = (inputs[first:first+1024] & 0x7fff) == 0
             bad |= zero_input & (got != want)

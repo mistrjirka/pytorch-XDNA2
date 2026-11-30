@@ -23,6 +23,7 @@ class InstructionCacheTest(unittest.TestCase):
                            check=True, capture_output=True, text=True, timeout=60)
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=10)
             self.assertIn("concurrent eviction OK", result.stdout)
+            self.assertIn("bounded piece replay OK", result.stdout)
 
 
 if __name__ == "__main__":

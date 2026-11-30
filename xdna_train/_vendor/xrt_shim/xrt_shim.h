@@ -160,6 +160,10 @@ int              shim_elf_resident_write(ShimElfResident*, size_t offset, const 
 /* Sync the scratchpad to device, start the bound run, wait for completion. 0 on success. */
 int              shim_elf_resident_dispatch(ShimElfResident*);
 
+/* Diagnostics: stage of this thread's last kernel load and application-owned
+ * flag-1 BO totals (individual atomic snapshots, not driver heap usage). */
+const char* shim_kernel_load_stage(void);
+void shim_instruction_bo_stats(size_t* count, size_t* bytes);
 const char* shim_last_error(void);
 
 #ifdef __cplusplus

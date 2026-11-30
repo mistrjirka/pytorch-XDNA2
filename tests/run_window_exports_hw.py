@@ -13,6 +13,7 @@ import pyxrt
 
 repo = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(repo / 'tests'))
+from generic_streams import COMPLETION_ARGUMENT, COMPLETION_BYTES
 from unary_exports_support import encode_exports, load_host
 
 image_dir, host_dir, out = (Path(a) for a in sys.argv[1:4])
@@ -113,7 +114,7 @@ for case in sorted({r['case'] for r in cases}):
     inputs[case] = (xs, w)
 
 instr = allocate(max(np.fromfile(image_dir / (r['key'] + '.bin'), np.uint32).nbytes for r in cases), True)
-marker = allocate(4096)
+marker = allocate(COMPLETION_BYTES)
 results = {}
 for record in cases:
     xs, w = inputs[record['case']]
@@ -125,7 +126,7 @@ for record in cases:
         size = elements * (9 if key[0] == 'b' else 2)
         buffers[key] = allocate(size + 4096)
         targets[4 * argument + region] = buffers[key].address()
-    targets[4 * 4 + 1] = marker.address()  # completion marker: S region 1 (program_catalogue STREAM_ABI)
+    targets[4 * COMPLETION_ARGUMENT + 1] = marker.address()  # completion marker: S region 1 (program_catalogue STREAM_ABI)
     patched = words.copy()
     patches = binder.window_exports_relocate(patched.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(patched),
                                              marker.address(), targets.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)))
@@ -140,7 +141,7 @@ for record in cases:
                 put(bo, w[:record['extents']['b0'] * 9])
             else:
                 put(bo, np.full((record['extents'][key] + 2048), GUARD, np.uint16))
-        put(marker, np.full(2048, GUARD, np.uint16))
+        put(marker, np.full(COMPLETION_BYTES // 2, GUARD, np.uint16))
         state = kernel(3, instr, len(patched), marker, marker, marker, marker, marker).wait(10000)
         if state != pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
             raise RuntimeError(f"{record['key']}: device state {state}")

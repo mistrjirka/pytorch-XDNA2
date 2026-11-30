@@ -7,6 +7,7 @@
 
 #include "aie_kernel_utils.h"
 #include <aie_api/aie.hpp>
+#include "bn_affine_packet.h"
 
 template <typename T, int M, int N>
 void zero_vectorized(T *__restrict c) {
@@ -15,6 +16,86 @@ void zero_vectorized(T *__restrict c) {
   const aie::vector<T, r> zeros = aie::zeros<T, r>();
   const T *__restrict c_end = c + M * N;
   for (; c < c_end; c += r) aie::store_v(c, zeros);
+}
+
+// Header word 3 retains its BF16 slope and flags (bit 0 ReLU, bit 1
+// divide). Bit 2 opts into an exact FP32 scalar in word 7. Old/manual
+// headers have this bit clear and retain their original arithmetic.
+// Keep the FP32 emulation in one body per object, including callers with a
+// 16-lane tail. The multiply and all masks are lane-local.
+inline __attribute__((noinline)) void exact_slope(bfloat16 *lanes, const int32_t *hdr,
+                                                   unsigned count, bool activate,
+                                                   const uint32_t *pad = nullptr,
+                                                   bfloat16 pad_value = bfloat16(0.0f)) {
+  constexpr unsigned N = 16;
+  float slope;
+  __builtin_memcpy(&slope, hdr + 7, 4);
+  const uint16_t minus_zero_bits = 0x8000u;
+  bfloat16 minus_zero;
+  __builtin_memcpy(&minus_zero, &minus_zero_bits, 2);
+  #pragma clang loop unroll(disable)
+  for (unsigned i = 0; i < count; i += N) {
+    const auto x = aie::load_v<N>(lanes + i);
+    aie::accum<accfloat, N> input;
+    input.from_vector(x);
+    // Round the product in FP32 before the final BF16 RNE conversion, as
+    // torch's BF16 leaky-ReLU does; never round the scalar to BF16.
+    const auto product = aie::mul(input.to_vector<float>(),
+                                  aie::broadcast<float, N>(slope)).to_vector<float>();
+    aie::accum<accfloat, N> result;
+    result.from_vector(product);
+    auto out = result.to_vector<bfloat16>();
+    // AIE accumulators can discard a zero product's sign, including when
+    // a nonzero product rounds to BF16 zero. Restore it from the operands.
+    const auto zero = aie::eq(out, aie::zeros<bfloat16, N>());
+    auto negative = aie::lt(aie::vector_cast<int16_t>(x), aie::zeros<int16_t, N>());
+    if (hdr[7] < 0) negative = ~negative;
+    const auto signed_zero = aie::select(aie::zeros<bfloat16, N>(),
+                                        aie::broadcast<bfloat16, N>(minus_zero), negative);
+    out = aie::select(out, signed_zero, zero);
+    if (activate) out = aie::select(out, x, aie::gt(x, aie::zeros<bfloat16, N>()));
+    if (pad) {
+      const unsigned row = i / 8;
+      const uint32_t bits = pad[row >> 5] >> (row & 31);
+      const uint32_t mask = ((0u - (bits & 1)) & 0x00ffu) |
+                            ((0u - ((bits >> 1) & 1)) & 0xff00u);
+      out = aie::select(out, aie::broadcast<bfloat16, N>(pad_value), aie::mask<N>::from_uint32(mask));
+    }
+    aie::store_v(lanes + i, out);
+  }
+}
+
+template <unsigned N>
+static inline aie::vector<bfloat16, N> exact_slope_vector(const aie::vector<bfloat16, N> &x,
+                                                         const int32_t *hdr, bool activate) {
+  static_assert(N % 16 == 0);
+  alignas(64) bfloat16 lanes[N];
+  aie::store_v(lanes, x);
+  exact_slope(lanes, hdr, N, activate);
+  return aie::load_v<N>(lanes);
+}
+
+static inline bfloat16 legacy_slope(const int32_t *hdr) {
+  const uint16_t bits = uint32_t(hdr[3]) >> 16;
+  bfloat16 slope;
+  __builtin_memcpy(&slope, &bits, 2);
+  return slope;
+}
+
+template <unsigned N>
+static inline aie::vector<bfloat16, N> slope_activation(aie::vector<bfloat16, N> y,
+                                                       const int32_t *hdr,
+                                                       const aie::vector<bfloat16, N> &x,
+                                                       const aie::vector<bfloat16, N> &scale,
+                                                       const aie::vector<float, N> &shift) {
+  // An activation-copy has identity affine parameters. Do not lose -0 in
+  // x * 1 + 0 before applying its scalar activation.
+  if (hdr[3] & 4) {
+    y = aie::select(y, x, aie::eq(scale, aie::broadcast<bfloat16, N>(1.0f)) &
+                         aie::eq(shift, aie::zeros<float, N>()));
+    return exact_slope_vector(y, hdr, true);
+  }
+  return aie::max(y, aie::mul(y, legacy_slope(hdr)).template to_vector<bfloat16>());
 }
 
 // Window variant: A is read straight out of a per-core input window held in
@@ -38,10 +119,10 @@ void zero_vectorized(T *__restrict c) {
 // (1152 B) took the stack's spare (see the stack size in conv3x3w.py).
 // nb: output blocks (8 per half; 16 = both halves).
 template <unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s,
-          unsigned t, unsigned win_r>
+          unsigned t, unsigned win_r, typename Output, bool ones_capable = false>
 void matmul_window_scratch(const bfloat16 *__restrict pWin,
                            const bfp16ebs8 *__restrict pB,
-                           bfloat16 *__restrict pC, unsigned nb) {
+                           Output *__restrict pC, unsigned nb, bool ones = false) {
   constexpr unsigned sizeC = r * t;
   constexpr unsigned blk_stride = win_r * 8;
   alignas(64) static uint8_t scratch_bytes[2 * colA * 72];
@@ -56,10 +137,19 @@ void matmul_window_scratch(const bfloat16 *__restrict pWin,
       // (three block streams in one loop crash Peano: "immediate operand
       // value -48 is not a multiple of 64").
       for (unsigned i = 0; i < colA; ++i) {
-        const auto A0 = aie::load_unaligned_v<64>(pA1, 8); pA1 += blk_stride;
-        const auto A1 = aie::load_unaligned_v<64>(pA2, 8); pA2 += blk_stride;
-        aie::accum<accfloat, 64> a0; a0 = A0;
-        aie::accum<accfloat, 64> a1; a1 = A1;
+        aie::accum<accfloat, 64> a0, a1;
+        if (ones_capable && ones) {
+          // The bias coefficient object is sparse in k=0. Generate its
+          // ones chunk rather than interrupting the repeating X DMA.
+          const auto mask = aie::mask<64>::from_uint32(0x01010101u, 0x01010101u);
+          const auto zero = aie::zeros<bfloat16, 64>();
+          const auto x = i == 0 ? aie::select(zero, aie::broadcast<bfloat16, 64>(1.0f), mask) : zero;
+          a0 = x;
+          a1 = x;
+        } else {
+          a0 = aie::load_unaligned_v<64>(pA1, 8); pA1 += blk_stride;
+          a1 = aie::load_unaligned_v<64>(pA2, 8); pA2 += blk_stride;
+        }
         out.push(aie::block_vector<bfp16ebs8, 64>(::to_v64bfp16ebs8(a0)));
         out.push(aie::block_vector<bfp16ebs8, 64>(::to_v64bfp16ebs8(a1)));
       }
@@ -68,8 +158,8 @@ void matmul_window_scratch(const bfloat16 *__restrict pWin,
     for (unsigned jj = 0; jj < nb; jj += 2) {
       // Weight block jj; output half jj / colB, block jj % colB of that half.
       const unsigned h = jj / colB, j = jj % colB;
-      bfloat16 *__restrict pC1 = pC + h * (rowA * colB * sizeC) + (z * colB + j) * sizeC;
-      bfloat16 *__restrict pC2 = pC1 + colB * sizeC;
+      Output *__restrict pC1 = pC + h * (rowA * colB * sizeC) + (z * colB + j) * sizeC;
+      Output *__restrict pC2 = pC1 + colB * sizeC;
       aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sA(scratch);
       aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pBstream(pB);
       pBstream.seek(jj * colA);
@@ -104,10 +194,10 @@ void matmul_window_scratch(const bfloat16 *__restrict pWin,
         c10 = mac_8x8_8x8T(A1b3, B03, c10);
         c11 = mac_8x8_8x8T(A1b3, B13, c11);
       }
-      aie::store_v(pC1, c00.template to_vector<bfloat16>());
-      aie::store_v(pC1 + sizeC, c01.template to_vector<bfloat16>());
-      aie::store_v(pC2, c10.template to_vector<bfloat16>());
-      aie::store_v(pC2 + sizeC, c11.template to_vector<bfloat16>());
+      aie::store_v(pC1, c00.template to_vector<Output>());
+      aie::store_v(pC1 + sizeC, c01.template to_vector<Output>());
+      aie::store_v(pC2, c10.template to_vector<Output>());
+      aie::store_v(pC2 + sizeC, c11.template to_vector<Output>());
     }
   }
 }
@@ -123,6 +213,56 @@ extern "C" {
 #define DIM_N 64
 #endif
 
+
+#ifdef DENSE_WINDOW_ONLY
+// A dense tile uses the same 16 KiB C allocation as conv: 32x128 FP32
+// instead of 64x128 BF16. One iteration is one (out block, sample group).
+static constexpr unsigned dense_rows = 32, dense_outputs = 128;
+static constexpr unsigned dense_values = dense_rows * dense_outputs;
+
+#ifdef DENSE_ZERO
+void dense_window_zero(bfloat16 *__restrict raw) {
+  zero_vectorized<float, dense_rows, dense_outputs>(reinterpret_cast<float *>(raw));
+}
+#endif
+
+#ifdef DENSE_MAC
+void dense_window_mac(const bfloat16 *__restrict a, const bfp16ebs8 *__restrict b,
+                      bfloat16 *__restrict raw, int32_t ones) {
+  const auto saved = aie::swap_rounding(aie::rounding_mode::conv_even);
+  matmul_window_scratch<4, 8, 8, 8, 8, 8, dense_rows, float, true>(a, b, reinterpret_cast<float *>(raw), 16, ones != 0);
+  aie::set_rounding(saved);
+}
+#endif
+
+#ifdef DENSE_NARROW
+// C is compressed in place in increasing order; staging each complete
+// vector before its store prevents overwriting a subsequent FP32 load.
+// The DMA reuses the usual 8x8 C block swizzle for the 32-row slab.
+void dense_window_narrow(bfloat16 *out, int32_t valid_rows) {
+  const auto saved = aie::swap_rounding(aie::rounding_mode::conv_even);
+  const auto *c = reinterpret_cast<const float *>(out);
+  const auto zeros = aie::zeros<bfloat16, 32>();
+  for (unsigned i = 0; i < dense_values; i += 32) {
+    const aie::accum<accfloat, 32> a(aie::load_v<32>(c + i));
+    auto values = a.template to_vector<bfloat16>();
+    // [half][row8][co8][row lane][co lane]. Mask padded sample rows,
+    // including a bias-only result and non-finite products on padding.
+    if (valid_rows < int32_t(dense_rows)) {
+      const auto row = int32_t((i % (dense_values / 2)) / 512 * 8 + i % 64 / 8);
+      const auto n = valid_rows - row;
+      if (n <= 0) values = zeros;
+      else if (n < 4) {
+        const auto mask = aie::mask<32>::from_uint32((uint32_t{1} << (n * 8)) - 1);
+        values = aie::select(zeros, values, mask);
+      }
+    }
+    aie::store_v(out + i, values);
+  }
+  aie::set_rounding(saved);
+}
+#endif
+#endif
 
 #ifdef WINDOW_ONLY
 #ifndef WIN_R
@@ -203,7 +343,7 @@ extern "C" void max_mask(bfloat16 *__restrict pC, const int32_t *__restrict rtp,
   if (rtp[RTP_MODE] != 3 || wp == 0) return;
   const int32_t ip = state[5], m_total = state[6], hp = ip / wp;
   int32_t q = state[7] + state[3] * rtp[RTP_PSTEP] + rtp[RTP_CORE] + wp + 1;
-  const int32_t t = q % ip;
+  const int32_t t = q - (q / ip) * ip;
   int32_t y = t / wp, x = t - y * wp;
   uint32_t valid[2] = {0, 0};
   for (int m = 0; m < 64; ++m, ++q) {
@@ -237,8 +377,9 @@ extern "C" void max_mask(bfloat16 *__restrict pC, const int32_t *__restrict rtp,
 // converts nothing itself): per 8-channel block i, bf16 scale[64] at
 // i*64 elements and float shift[64] at byte 1024 + i*256, each its 8 channels
 // repeated for 8 rows; int32 hdr[8] at byte 3072 = {wp, image rows (H+2)*wp,
-// m_total, slope bits, enable, row0, pad}.  pad: the bf16 bits padding rows
-// get (0; a max pool's -inf), read only in programs with the max fragment
+// m_total, BF16 slope/flags, enable, row0, pad, FP32 slope}. Word 3 bit 2
+// enables word 7; otherwise the upper 16 bits of word 3 are the slope.
+// pad: the bf16 bits padding rows get (0; a max pool's -inf), read only in programs with the max fragment
 // (PRO_PAD: elsewhere every pad is 0).  A row's place in the padded grid
 // follows from the dispatch's first grid row (row0: a conv split into pieces
 // runs each as its own dispatch over the same stream), the core's first row
@@ -308,7 +449,13 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
   const int32_t group = state[0];
   if (++state[1] == rtp[RTP_PWIN]) {
     state[1] = 0;
+#ifdef RTP_BLOCK_GROUPS
+    // Plain block replay walks the same raster for every output block.
+    // This RTP word is zero outside block replay for convolution/sums.
+    state[0] = group + 1 == rtp[RTP_BLOCK_GROUPS] ? 0 : group + 1;
+#else
     state[0] = group + 1;
+#endif
   }
 #ifdef PRO_PAD
   // Max programs: this window's group and grid for max_mask, which zeroes
@@ -332,8 +479,8 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
     const int32_t wp = hdr[0], ip = hdr[1], m_total = hdr[2], hp = ip / wp;
     const int end = (sg + 1) * (WIN_R / nseg);
     int32_t q = hdr[5] + group * rtp[RTP_PSTEP] + rtp[RTP_CORE] + sg * rtp[RTP_SEG];
-    const int32_t t = q % ip;
-    int32_t y = t / wp, x = t - (t / wp) * wp;
+    const int32_t t = q - (q / ip) * ip;
+    int32_t y = t / wp, x = t - y * wp;
     int r = sg * (WIN_R / nseg);
     while (r < end) {
       int run;
@@ -362,19 +509,15 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
     }
   }
   const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
-  // slope as bf16 bits: the upper half of the float (host rounds it).
-  const uint16_t slope16 = static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
-  bfloat16 slope;
-  __builtin_memcpy(&slope, &slope16, 2);
   constexpr int full = WIN_R / 8 * 8;
 #ifdef PRO_PAD
   bfloat16 padv;
   const uint16_t pad16 = static_cast<uint16_t>(hdr[6]);
   __builtin_memcpy(&padv, &pad16, 2);
-  const aie::vector<bfloat16, 64> zeros = aie::broadcast<bfloat16, 64>(padv);
 #else
-  const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
+  const bfloat16 padv = 0.0f;
 #endif
+  const aie::vector<bfloat16, 64> zeros = aie::broadcast<bfloat16, 64>(padv);
   // Windows start on 32-byte boundaries, WIN_R is even and every stored
   // row starts at an even row index. Understating that alignment makes the
   // SDK preserve/write the next 32 bytes, racing DMA into the adjacent B slot.
@@ -407,6 +550,8 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
     return;
   }
 #endif
+  const bool exact = hdr[3] & 4;
+  const bfloat16 slope = legacy_slope(hdr);
   for (int i = 0; i < 8; ++i) {
     const aie::vector<bfloat16, 64> vsc = aie::load_v<64>(scb + i * 64);
     const aie::vector<float, 64> vsh = aie::load_v<64>(shb + i * 64);
@@ -417,23 +562,38 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
       aie::accum<accfloat, 64> acc;
       acc.from_vector(vsh);
       acc = aie::mac(acc, x, vsc);
-      const auto y = acc.template to_vector<bfloat16>();
-      const auto a = aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
-      const uint32_t bits = (pad[r >> 5] >> (r & 31)) & 0xFFu;
-      const auto m = aie::mask<64>::from_uint32(kSpread4[bits & 15], kSpread4[bits >> 4]);
-      aie::store_unaligned_v(p + r * 8, aie::select(a, zeros, m), 16);
+      auto y = acc.template to_vector<bfloat16>();
+      if (exact) {
+        y = aie::select(y, x, aie::eq(vsc, aie::broadcast<bfloat16, 64>(1.0f)) &
+                             aie::eq(vsh, aie::zeros<float, 64>()));
+      } else {
+        y = aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
+        const uint32_t bits = (pad[r >> 5] >> (r & 31)) & 0xFFu;
+        const auto m = aie::mask<64>::from_uint32(kSpread4[bits & 15], kSpread4[bits >> 4]);
+        y = aie::select(y, zeros, m);
+      }
+      aie::store_unaligned_v(p + r * 8, y, 16);
     }
     for (int r = full; r < WIN_R; r += 2) {
       const auto x = aie::load_unaligned_v<16>(p + r * 8, 8);
       aie::accum<accfloat, 16> acc;
       acc.from_vector(vsh.template extract<16>(0));
       acc = aie::mac(acc, x, vsc.template extract<16>(0));
-      const auto y = acc.template to_vector<bfloat16>();
-      const auto a = aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
-      const uint32_t bits = (pad[r >> 5] >> (r & 31)) & 0x3u;
-      const auto m = aie::mask<16>::from_uint32(kSpread4[bits] & 0xFFFFu);
-      aie::store_unaligned_v(p + r * 8, aie::select(a, zeros.template extract<16>(0), m), 16);
+      auto y = acc.template to_vector<bfloat16>();
+      if (exact) {
+        y = aie::select(y, x, aie::eq(vsc.template extract<16>(0), aie::broadcast<bfloat16, 16>(1.0f)) &
+                             aie::eq(vsh.template extract<16>(0), aie::zeros<float, 16>()));
+      } else {
+        y = aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
+        const uint32_t bits = (pad[r >> 5] >> (r & 31)) & 0x3u;
+        const auto m = aie::mask<16>::from_uint32(kSpread4[bits] & 0xFFFFu);
+        y = aie::select(y, zeros.template extract<16>(0), m);
+      }
+      aie::store_unaligned_v(p + r * 8, y, 16);
     }
+    // No affine vectors are live across this call. In exact mode this also
+    // applies padding after activation, preserving custom pad and -0 bits.
+    if (exact) exact_slope(p, hdr, WIN_R * 8, true, pad, padv);
   }
   aie::set_rounding(saved_rounding);
 }
@@ -452,7 +612,9 @@ void prologue_window(bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
 // bits[2], -, float sums[2][128] (g, then g*x)}.  C row r is padded pixel
 // r + wp + 1.  pS holds per half (at hf * 4096) the prologue's parameter
 // layout: bf16 scale and float shift per 8-channel block, int32 hdr[8] at
-// byte 3072 = {wp, (H+2)*wp, m_total, slope bits, -, row0, eq}.
+// byte 3072 = {wp, (H+2)*wp, m_total, BF16 slope/flags, -, row0, eq,
+// FP32 slope}. Word 3 bit 2 enables word 7; legacy slopes use word 3's
+// upper 16 bits. Word 3 bit 0 retains the ReLU backward mask.
 // eq != 0 (the max pool backward's select): g = z == 0 ? dz : 0, x being
 // the pool's index rows and shift -p for phase p (scale 1).
 // The stored g is 0 at padding positions (outside the valid map), so a
@@ -505,7 +667,7 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
     const int32_t grp = phase ? est[0] - 2 + hf : est[0];
     const int32_t wp = hdr[0], ip = hdr[1], m_total = hdr[2], hp = ip / wp;
     int32_t q = hdr[5] + grp * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
-    const int32_t t = q % ip;
+    const int32_t t = q - (q / ip) * ip;
     int32_t y = t / wp, x = t - y * wp;
     valid[0] = valid[1] = 0;
     for (int m = 0; m < 64; ++m, ++q) {
@@ -519,10 +681,9 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
   }
   if (!phase && (hf == 1 || narrow)) est[0] += 1;
   const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
-  // Phase 1: slope 1 keeps g as it is (the loop rewrites the same values).
-  const uint16_t slope16 = phase ? uint16_t(0x3F80u) : static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
-  bfloat16 slope;
-  __builtin_memcpy(&slope, &slope16, 2);
+  // Phase 1 retains the legacy multiply-by-one arithmetic.
+  const bfloat16 slope = phase ? bfloat16(1.0f) : legacy_slope(hdr);
+  const bool exact = !phase && (hdr[3] & 4);
   const bool sum_g = phase == 0, sum_gx = phase != 0 || rtp[RTP_EPID] == 0;
   const auto eqm = aie::mask<64>::from_uint32(hdr[6] ? ~0u : 0u, hdr[6] ? ~0u : 0u);
   const bool relu = !phase && (hdr[3] & 1);
@@ -533,7 +694,17 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
   bfloat16 *__restrict c = pC + hf * DIM_M * DIM_N;
   float *__restrict sums = reinterpret_cast<float *>(est + 4);
   const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
+  alignas(64) bfloat16 exact_products[DIM_M * 8];
   for (int j = 0; j < 8; ++j) {
+    // Exact products are independent of the affine predicate and sums.
+    // Stage one channel block before those vectors are live.
+    if (exact) {
+      #pragma clang loop unroll(disable)
+      for (int zb = 0; zb < DIM_M / 8; ++zb)
+        aie::store_v(exact_products + zb * 64,
+                     aie::load_v<64>(c + (zb * (DIM_N / 8) + j) * 64));
+      exact_slope(exact_products, hdr, DIM_M * 8, false);
+    }
     const aie::vector<bfloat16, 64> vsc = aie::load_v<64>(scb + j * 64);
     const aie::vector<float, 64> vsh = aie::load_v<64>(shb + j * 64);
     const bfloat16 *__restrict px = win + j * WIN_R * 8 + row0 * 8;
@@ -547,7 +718,9 @@ void epilogue_half(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict p
       const auto z = acc.template to_vector<bfloat16>();
       bfloat16 *__restrict pc = c + (zb * (DIM_N / 8) + j) * 64;
       const auto dz = aie::load_v<64>(pc);
-      const auto ds = aie::select(aie::mul(dz, slope).template to_vector<bfloat16>(), zeros, relum);
+      const auto product = exact ? aie::load_v<64>(exact_products + zb * 64)
+                                 : aie::mul(dz, slope).template to_vector<bfloat16>();
+      const auto ds = aie::select(product, zeros, relum);
       const auto zi = aie::vector_cast<int16_t>(z);
       const auto above = aie::gt(zi, izero);  // z > 0 or a positive NaN
       const auto positive = above & ~aie::gt(zi, pinf);
@@ -609,6 +782,66 @@ void materialize_half(const bfloat16 *__restrict win, bfloat16 *__restrict pC, i
       }
   }
   aie::set_rounding(rm);
+}
+#endif
+
+#ifdef BN_DX_ONLY
+// C first holds unmodified BF16 dy; the second source supplies z with one
+// existing B object of FP32 statistics. Only the final dx store is narrowed.
+void bn_dx_tile(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict packet,
+                bfloat16 *__restrict tile, const int32_t *__restrict rtp,
+                int32_t ordinal, int32_t source, int32_t *__restrict est, int32_t collect) {
+  const int32_t r0 = rtp[RTP_MATR];
+  if (source == 0) {
+    for (unsigned half = 0; half < 2; ++half)
+      for (unsigned z = 0; z < 8; ++z)
+        for (unsigned j = 0; j < 8; ++j) {
+          auto w = aie::load_unaligned_v<64>(win + j * WIN_R * 8 + (r0 + half * DIM_M) * 8 + z * 64, 8);
+          aie::store_v(tile + half * DIM_M * DIM_N + (z * 8 + j) * 64, w);
+        }
+    return;
+  }
+  const auto* bytes = reinterpret_cast<const char*>(packet);
+  const auto* hdr = reinterpret_cast<const int32_t*>(bytes + bn_affine_packet::dx_geometry_byte);
+  const auto* coeff = reinterpret_cast<const float*>(bytes);
+  const int32_t wp = hdr[0], ip = hdr[1], hp = ip / wp;
+  int32_t q = hdr[5] + ordinal / (rtp[RTP_PWIN] / 2) * rtp[RTP_PSTEP] + rtp[RTP_CORE] + r0;
+  const int32_t pos = q % ip;
+  int32_t y = pos / wp, x = pos % wp;
+  bool valid[2 * DIM_M];
+  for (unsigned r = 0; r < 2 * DIM_M; ++r, ++q) {
+    valid[r] = q < hdr[2] && y > 0 && y < hp - 1 && x > 0 && x < wp - 1;
+    if (++x == wp) { x = 0; if (++y == hp) y = 0; }
+  }
+  const auto round = aie::get_rounding();
+  aie::set_rounding(aie::rounding_mode::conv_even);
+  for (unsigned j = 0; j < 8; ++j) {
+    const auto* p = coeff + j * 8;
+    const auto scale = aie::load_v<8>(p), mean_g = aie::load_v<8>(p + 64), mean_z = aie::load_v<8>(p + 128);
+    const auto invstd = aie::load_v<8>(p + 192), dot = aie::load_v<8>(p + 256);
+    float* sum = collect ? reinterpret_cast<float*>(est + 4 + (ordinal % (rtp[RTP_PWIN] / 2))*64 + j*8) : nullptr;
+    auto subtotal = collect ? aie::load_unaligned_v<8>(sum) : aie::zeros<float,8>();
+    for (unsigned half = 0; half < 2; ++half)
+      for (unsigned z = 0; z < 8; ++z)
+        for (unsigned row = 0; row < 8; ++row) {
+          const unsigned r = half * DIM_M + z * 8 + row;
+          auto* out = tile + half * DIM_M * DIM_N + (z * 8 + j) * 64 + row * 8;
+          if (!valid[r]) {
+            aie::store_v(out, aie::zeros<bfloat16, 8>());
+            continue;
+          }
+          const auto dy = aie::accum<accfloat, 8>(aie::load_v<8>(out)).to_vector<float>();
+          const auto zf = aie::accum<accfloat, 8>(aie::load_v<8>(win + j * WIN_R * 8 + (r0 + r) * 8)).to_vector<float>();
+          const auto xhat = aie::mul(aie::sub(zf, mean_z), invstd).to_vector<float>();
+          const auto correction = aie::mul(xhat, dot).to_vector<float>();
+          const auto centered = aie::sub(aie::sub(dy, mean_g), correction);
+          const auto dx = aie::mul(scale, centered);
+          if (collect) subtotal = aie::add(subtotal, dx.to_vector<float>());
+          aie::store_v(out, dx.to_vector<bfloat16>());
+        }
+    if (collect) aie::store_unaligned_v(sum, subtotal);
+  }
+  aie::set_rounding(round);
 }
 #endif
 
@@ -688,8 +921,10 @@ void combine_half(const bfloat16 *__restrict win, bfloat16 *__restrict pC, int32
 // from the unit's base row (phase_base, as conv3x3w.py computes it), each
 // call copying the positions window w holds; after the last one the
 // prologue (B object: bf16 scale, float shift per 8-channel block; header
-// {wp, (H+2) wp, m_total, slope bits, enable} at byte 3072) applies to the
-// real positions.  Copies are integer moves: no float until the vector
+// {wp, (H+2) wp, m_total, BF16 slope/flags, enable, row0, pad, FP32 slope}
+// at byte 3072) applies to the real positions. Word 3 bit 2 enables word 7;
+// otherwise the upper 16 bits of word 3 are the slope.
+// Copies are integer moves: no float until the vector
 // affine.
 static constexpr uint32_t kSpread4p[16] = {
     0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu, 0x00FF0000u, 0x00FF00FFu,
@@ -745,9 +980,6 @@ void phase_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, 
   const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
   const bfloat16 *__restrict scb = reinterpret_cast<const bfloat16 *>(base_p);
   const float *__restrict shb = reinterpret_cast<const float *>(base_p + 1024);
-  const uint16_t slope16 = static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
-  bfloat16 slope;
-  __builtin_memcpy(&slope, &slope16, 2);
   const aie::vector<bfloat16, 64> zeros = aie::zeros<bfloat16, 64>();
   PNOUNROLL for (int32_t j = 0; j < 8; ++j) {
     const aie::vector<bfloat16, 64> vsc = aie::load_v<64>(scb + j * 64);
@@ -760,7 +992,7 @@ void phase_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, 
       acc.from_vector(vsh);
       acc = aie::mac(acc, x, vsc);
       const auto y = acc.template to_vector<bfloat16>();
-      const auto av = aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
+      const auto av = slope_activation(y, hdr, x, vsc, vsh);
       const uint32_t bits = (valid[z >> 2] >> ((z & 3) * 8)) & 0xFFu;
       const auto mk = aie::mask<64>::from_uint32(kSpread4p[bits & 15], kSpread4p[bits >> 4]);
       aie::store_v(p, aie::select(zeros, av, mk));
@@ -807,7 +1039,15 @@ void pool_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, b
   const int32_t wp = hdr[0], ip = hdr[1], nb = hdr[2] / ip;
   const int32_t hh = (ip / wp - 2) / 2, wph = (wp - 2) / 2 + 2, per = (hh + 2) * wph;
   const int32_t S = 2 * wp * (WIN_R / (2 * wp));
-  const int32_t q0 = (state[2] * 32 + rtp[RTP_CORE] / 64) * 64;
+  const int32_t batches = -rtp[RTP_QCH];
+  const bool raster = batches > 0;
+  int32_t q0 = (state[2] * 32 + rtp[RTP_CORE] / 64) * 64;
+  const bool suffix = raster && state[2] / batches >= (hh + 33) / 32;
+  if (raster && !suffix) {
+    const int32_t band = state[2] / batches, b = state[2] % batches;
+    const int32_t y = (band * 32 < hh + 2 - 32 ? band * 32 : hh + 2 - 32) + rtp[RTP_CORE] / 64;
+    q0 = b * per + y * wph;
+  }
   int32_t b0 = q0 / per, yh0 = (q0 - b0 * per) / wph, xh0 = q0 - b0 * per - yh0 * wph;
   // The unit's base: the row of its first real position.
   int32_t base = 0;
@@ -827,11 +1067,12 @@ void pool_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, b
       }
     }
   }
+  if (raster) {
+    const int32_t start = (2 * yh0 - 1) * wp;
+    base = b0 * ip + (start < 0 ? 0 : start > ip - WIN_R ? ip - WIN_R : start);
+  }
   const int32_t lo = base + w * S;
   const auto saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
-  const uint16_t slope16 = static_cast<uint16_t>(static_cast<uint32_t>(hdr[3]) >> 16);
-  bfloat16 slope;
-  __builtin_memcpy(&slope, &slope16, 2);
   const bool on = hdr[4] != 0;
   const aie::vector<bfloat16, 16> i0 = aie::zeros<bfloat16, 16>();
   const aie::vector<bfloat16, 16> i1 = aie::broadcast<bfloat16, 16>(1.0f);
@@ -840,7 +1081,7 @@ void pool_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, b
   int32_t b = b0, yh = yh0, xh = xh0;
   PNOUNROLL for (int32_t m = 0; m < 64; ++m) {
     bfloat16 *__restrict orow = pC + (m / 8) * 512 + (m % 8) * 8;
-    const bool real = b < nb && yh != 0 && yh != hh + 1 && xh != 0 && xh != wph - 1;
+    const bool real = !suffix && (!raster || m < wph) && b < nb && yh != 0 && yh != hh + 1 && xh != 0 && xh != wph - 1;
     const int32_t p = b * ip + (2 * yh - 1) * wp + 2 * xh - 1 - lo;
     if (real && p >= 0 && p < S) {
       PNOUNROLL for (int32_t j = 0; j < 8; ++j) {
@@ -854,7 +1095,7 @@ void pool_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, b
           acc.from_vector(vsh);
           acc = aie::mac(acc, x, vsc);
           const auto y = acc.template to_vector<bfloat16>();
-          return aie::max(y, aie::mul(y, slope).template to_vector<bfloat16>());
+          return slope_activation(y, hdr, x, vsc, vsh);
         };
         const auto va = act(r0), vb = act(r0 + 8), vc = act(r0 + wp * 8), vd = act(r0 + wp * 8 + 8);
         const auto mx = aie::max(aie::max(va, vc), aie::max(vb, vd));
@@ -952,11 +1193,13 @@ void stats_group(const bfloat16 *__restrict pC, const int32_t *__restrict rtp,
 #ifdef SUM_STATS
       const int32_t tile = est[0] >> h;
       plane = tile & two;
-      int32_t q = geo[3] + (tile >> two) * rtp[RTP_PSTEP] + (est[0] & h) * 64 + rtp[RTP_CORE] + wp + 1;
+      // A shifted sum already includes its pixel origin in RTP_CORE.
+      const int32_t first_row = h ? rtp[RTP_MATR] : wp + 1;
+      int32_t q = geo[3] + (tile >> two) * rtp[RTP_PSTEP] + (est[0] & h) * 64 + rtp[RTP_CORE] + first_row;
 #else
       int32_t q = geo[3] + est[0] * GROUP_OUT + rtp[RTP_CORE] + wp + 1;
 #endif
-      const int32_t t = q % ip;
+      const int32_t t = q - (q / ip) * ip;
       int32_t y = t / wp, x = t - y * wp;
       valid[0] = valid[1] = 0;
       for (int m = 0; m < 64; ++m, ++q) {
@@ -1045,9 +1288,9 @@ __attribute__((noinline)) static void put_obj(uint16_t *__restrict o, unsigned b
                                               uint32_t u, uint32_t v) {
   const uint32_t sb = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
   NOUNROLL for (unsigned r = 0; r < 8; ++r) {
-    const unsigned fi = (ch / 8) * 64 + r * 8 + ch % 8;  // [j][r][t] of the 8-row tiles
+    const unsigned fi = bn_affine_packet::coefficient_word(ch, r);
     put_e(o, base + fi, sb);
-    put_w(o, base + 512 + 2 * fi, v);
+    put_w(o, base + bn_affine_packet::shift_bytes / 2 + 2 * fi, v);
   }
 }
 __attribute__((noinline)) static void copy16(uint32_t *__restrict d, const uint32_t *__restrict s) {
@@ -1127,19 +1370,26 @@ __attribute__((noinline)) static void bn_forward(uint32_t (*__restrict io)[16], 
   copy16(io[4], io[9]);
   copy16(io[5], io[3]);
 }
-__attribute__((noinline)) static void bn_backward(uint32_t (*__restrict io)[16], const float *__restrict par) {
+__attribute__((noinline)) static void bn_backward(uint32_t (*__restrict io)[16], const float *__restrict par,
+                                                  bool stable) {
   vfill(io[8], par[0]);
   vop(io[9], io[2], io[4], kMul);    // A = gamma invstd
   vop(io[10], io[0], io[8], kMul);   // mean(g)
   vop(io[11], io[1], io[8], kMul);   // mean(g x)
   vop(io[8], io[3], io[10], kMul);
   vop(io[11], io[11], io[8], kSub);  // d = mean(g x) - mean mean(g)
+  vop(io[8], io[3], io[0], kMul);
+  vop(io[8], io[1], io[8], kSub);
+  vop(io[6], io[4], io[8], kMul);    // unchanged dgamma
+  if (stable) {
+    // Retain FP32 scale, mean(g), mean(x), invstd and mean(g xhat).
+    vop(io[11], io[11], io[4], kMul);
+    copy16(io[7], io[0]);
+    return;
+  }
   vop(io[8], io[4], io[4], kMul);
   vop(io[11], io[8], io[11], kMul);
   vop(io[11], io[9], io[11], kMul);  // -Bx = A invstd^2 d
-  vop(io[8], io[3], io[0], kMul);
-  vop(io[8], io[1], io[8], kSub);
-  vop(io[6], io[4], io[8], kMul);    // dgamma = invstd (sum(g x) - mean sum(g))
   vround(io[9], io[9]);
   vround(io[11], io[11]);
   vop(io[8], io[9], io[10], kMul);   // A mean(g)
@@ -1173,6 +1423,7 @@ void coef_chunk(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
   // calling __modsi3).
   alignas(64) uint32_t io[12][16];
   uint32_t *__restrict t1 = io[8], *__restrict t2 = io[9];
+  const bool bias_fold = rtp[RTP_COMB] == (2 << 16);
   NOUNROLL for (unsigned q = 0; q < 4; ++q) {  // channels 16 q + l, l < 16
     aie::accum<accfloat, 16> s1 = aie::zeros<accfloat, 16>(), s2 = aie::zeros<accfloat, 16>();
     NOUNROLL for (unsigned p = 0; p < 32; ++p) {
@@ -1185,8 +1436,21 @@ void coef_chunk(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
         t1[l] = uint32_t(w16[i1]) | (uint32_t(w16[i1 + 1]) << 16);
         t2[l] = uint32_t(w16[i2]) | (uint32_t(w16[i2 + 1]) << 16);
       }
+      // In the bias tail each of the 32 partial vectors is visited once,
+      // in ascending column, then row order, before a single BF16 store.
       s1 = aie::add(s1, ldf(t1));
-      s2 = aie::add(s2, ldf(t2));
+      if (!bias_fold) s2 = aie::add(s2, ldf(t2));
+    }
+    if (bias_fold) {
+      const auto rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
+      alignas(32) uint16_t narrowed[16];
+      aie::store_v(narrowed, aie::vector_cast<uint16_t>(s1.to_vector<bfloat16>()));
+      aie::set_rounding(rounding);
+      // C is a tiled window until the output DMA transposes it. Write the
+      // stream positions with the same mapping as the coefficient objects.
+      NOUNROLL for (unsigned lane = 0; lane < 16; ++lane)
+        put_e(o, 16*q + lane, narrowed[lane]);
+      continue;
     }
     stf(io[0], s1.template to_vector<float>());
     stf(io[1], s2.template to_vector<float>());
@@ -1194,17 +1458,24 @@ void coef_chunk(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS,
     copy16(io[3], aux + 16 * q);  // forward beta, backward mean
     copy16(io[4], aux + 64 + 16 * q);
     if (bwd)
-      bn_backward(io, par);
+      bn_backward(io, par, bwd == bn_affine_packet::stable_backward);
     else
       bn_forward(io, par);
     NOUNROLL for (unsigned l = 0; l < 16; ++l) {
       const unsigned ch = 16 * q + l;
-      put_obj(o, 0, ch, io[2][l], io[3][l]);
-      put_obj(o, 2048, ch, io[4][l], io[5][l]);
+      if (bwd == bn_affine_packet::stable_backward) {
+        const unsigned fields[bn_affine_packet::dx_fields] = {9, 10, 3, 4, 11};
+        NOUNROLL for (unsigned field = 0; field < bn_affine_packet::dx_fields; ++field)
+          put_w(o, 2048 + 2 * (64 * field + ch), io[fields[field]][l]);
+      } else {
+        put_obj(o, 0, ch, io[2][l], io[3][l]);
+        put_obj(o, 2048, ch, io[4][l], io[5][l]);
+      }
       put_w(o, 4096 + 2 * ch, io[6][l]);
       put_w(o, 4224 + 2 * ch, io[7][l]);
     }
   }
+  if (bias_fold) return;
   NOUNROLL for (unsigned i = 0; i < 16; ++i) {
     const uint32_t v = (i & 1) ? hdr[i / 2] >> 16 : hdr[i / 2] & 0xFFFFu;
     put_e(o, 1536 + i, v);

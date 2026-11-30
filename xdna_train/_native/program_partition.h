@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -58,7 +59,39 @@ struct NeedsComposition {
 struct Infeasible {};
 using Result = std::variant<Ready, NeedsBuild, NeedsComposition, Infeasible>;
 
-inline bool covers(const Candidate& candidate, const Stage& stage) {
+// Intern stage requirements: even an alternating schedule stores only an ID
+// and cut bit per position, never a string/set object per position.
+struct CompactStages {
+  struct View { const Requirement& needs; bool cut_before; };
+  std::vector<Requirement> requirements;
+  std::vector<size_t> ids;
+  std::vector<bool> cuts;
+  std::map<std::pair<std::string, std::set<std::string>>, size_t> interned;
+  size_t intern(const Requirement& needs) {
+    auto [it, inserted] = interned.try_emplace({needs.profile, needs.capabilities}, requirements.size());
+    if (inserted) requirements.push_back(needs);
+    return it->second;
+  }
+  void push_back(const Requirement& needs, bool cut) {
+    ids.push_back(intern(needs));
+    cuts.push_back(cut);
+  }
+  size_t size() const { return ids.size(); }
+  bool empty() const { return ids.empty(); }
+  View operator[](size_t i) const { return {requirements[ids[i]], cuts[i]}; }
+  struct Iterator {
+    const CompactStages* owner;
+    size_t index;
+    View operator*() const { return (*owner)[index]; }
+    Iterator& operator++() { ++index; return *this; }
+    bool operator!=(const Iterator& other) const { return index != other.index; }
+  };
+  Iterator begin() const { return {this, 0}; }
+  Iterator end() const { return {this, size()}; }
+};
+
+template <class StageLike>
+inline bool covers(const Candidate& candidate, const StageLike& stage) {
   return candidate.provides.profile == stage.needs.profile &&
          std::includes(candidate.provides.capabilities.begin(), candidate.provides.capabilities.end(),
                        stage.needs.capabilities.begin(), stage.needs.capabilities.end());
@@ -68,7 +101,8 @@ inline bool covers(const Candidate& candidate, const Stage& stage) {
 // Unknown candidates are optimistic proposals, never executable programs. If
 // the best proposal needs a build, the caller must obtain compiler facts and
 // call again. A host flush alone does not force a different program.
-inline Result choose_programs(const std::vector<Stage>& stages, const std::vector<Candidate>& candidates) {
+template <class Stages>
+inline Result choose_programs(const Stages& stages, const std::vector<Candidate>& candidates) {
   const size_t n = stages.size(), m = candidates.size();
   if (!n) return Ready{};
   std::set<std::string> identities;
@@ -91,33 +125,34 @@ inline Result choose_programs(const std::vector<Stage>& stages, const std::vecto
   const Score unreachable{infinity, infinity};
   Score optimum = unreachable;
   std::vector<size_t> assignment;
-  std::vector<std::vector<bool>> allowed(n, std::vector<bool>(m));
+  std::vector<uint8_t> allowed(n * m);
   for (size_t i = 0; i < n; ++i)
     for (size_t j = 0; j < m; ++j)
-      allowed[i][j] = !std::holds_alternative<Rejected>(candidates[j].outcome) && covers(candidates[j], stages[i]);
+      allowed[i * m + j] = !std::holds_alternative<Rejected>(candidates[j].outcome) && covers(candidates[j], stages[i]);
 
+  std::vector<size_t> parent(n * m, m);
+  std::vector<Score> previous(m), next(m);
   for (size_t first = 0; first < m; ++first) {
-    if (!allowed[0][first]) continue;
-    std::vector<Score> previous(m, unreachable);
+    if (!allowed[first]) continue;
+    std::fill(previous.begin(), previous.end(), unreachable);
     previous[first] = {0, size_t(std::holds_alternative<Unbuilt>(candidates[first].outcome))};
-    std::vector<std::vector<size_t>> parent(n, std::vector<size_t>(m, m));
     for (size_t i = 1; i < n; ++i) {
       auto best = std::min_element(previous.begin(), previous.end());
       const size_t best_index = size_t(best - previous.begin());
-      std::vector<Score> next(m, unreachable);
+      std::fill(next.begin(), next.end(), unreachable);
       for (size_t j = 0; j < m; ++j) {
-        if (!allowed[i][j]) continue;
+        if (!allowed[i * m + j]) continue;
         next[j] = previous[j];
-        parent[i][j] = j;
+        parent[i * m + j] = j;
         if (stages[i].cut_before && *best != unreachable) {
           Score switched{best->first + 1, best->second + size_t(std::holds_alternative<Unbuilt>(candidates[j].outcome))};
           if (switched < next[j]) {
             next[j] = switched;
-            parent[i][j] = best_index;
+            parent[i * m + j] = best_index;
           }
         }
       }
-      previous = std::move(next);
+      previous.swap(next);
     }
     for (size_t last = 0; last < m; ++last) {
       if (previous[last] == unreachable || (last != first && !stages[0].cut_before)) continue;
@@ -127,7 +162,7 @@ inline Result choose_programs(const std::vector<Stage>& stages, const std::vecto
       optimum = score;
       assignment.resize(n);
       assignment.back() = last;
-      for (size_t i = n - 1; i; --i) assignment[i - 1] = parent[i][assignment[i]];
+      for (size_t i = n - 1; i; --i) assignment[i - 1] = parent[i * m + assignment[i]];
     }
   }
   if (assignment.empty()) return Infeasible{};
@@ -161,6 +196,9 @@ inline Result choose_programs(const std::vector<Stage>& stages, const std::vecto
   if (!pending.empty()) return NeedsBuild{{pending.begin(), pending.end()}};
   if (!compositions.empty()) return NeedsComposition{{compositions.begin(), compositions.end()}};
   return ready;
+}
+inline Result choose_programs(const std::vector<Stage>& stages, const std::vector<Candidate>& candidates) {
+  return choose_programs<std::vector<Stage>>(stages, candidates);
 }
 
 }  // namespace program_partition

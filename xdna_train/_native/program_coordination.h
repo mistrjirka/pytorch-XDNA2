@@ -15,7 +15,10 @@ struct Request {
   size_t seed;  // First covered requirement, also the real stream index in the stream API.
 };
 struct Proposals {
-  std::vector<pp::Stage> stages;
+  pp::CompactStages stages;
+  // Each retained position represents this many original entries. The first
+  // index is also used to restore request seeds and switch positions.
+  std::vector<size_t> offsets, lengths;
   std::map<std::string, Request> requests;
 };
 struct Choice {
@@ -27,45 +30,133 @@ struct Cached {
   program_outcome::Outcome outcome;
 };
 
-inline Proposals propose_requirements(const std::vector<pp::Requirement>& requirements,
-                                      const program_stream::Catalogue& catalogue, const std::vector<bool>& cuts = {}) {
+template <class Requirements>
+inline Proposals propose_requirements_impl(const Requirements& requirements,
+                                           const program_stream::Catalogue& catalogue, const std::vector<bool>& cuts) {
   catalogue.validate();
   if (!cuts.empty() && cuts.size() != requirements.size()) throw std::invalid_argument("requirement cut count differs from schedule");
   Proposals result;
-  std::map<std::string, Request> primitives;
-  for (size_t i = 0; i < requirements.size(); ++i) {
-    auto needs = requirements[i];
-    const auto canonical = catalogue.request_json(needs);
-    result.stages.push_back({needs, cuts.empty() || cuts[i]});
-    primitives.emplace(canonical, Request{std::move(needs), i});
-  }
-  // Engine requirements, not layer count or shapes, bound the closure. A
-  // verified image can serve non-adjacent submissions across a host flush.
-  for (const auto& [identity, primitive] : primitives) {
-    std::vector<Request> additions{primitive};
-    for (const auto& [other, request] : result.requests) {
-      auto combined = request;
-      combined.needs.capabilities.insert(primitive.needs.capabilities.begin(), primitive.needs.capabilities.end());
-      additions.push_back(std::move(combined));
+  // Keep the first and last permitted interior cuts. The DP's transition
+  // is idempotent after the first, but the last is also needed to preserve a
+  // forbidden-cut block that joins this run to the following requirement.
+  for (size_t i = 0; i < requirements.size();) {
+    const auto& current = requirements[i];
+    size_t end = i + 1;
+    while (end < requirements.size()) {
+      const auto& next = requirements[end];
+      if (current.profile != next.profile || current.capabilities != next.capabilities) break;
+      ++end;
     }
-    for (auto& request : additions) {
-      const auto key = catalogue.request_json(request.needs);
-      result.requests.emplace(key, std::move(request));
+    size_t first = end, last = end;
+    for (size_t j = i + 1; j < end; ++j) if (cuts.empty() || cuts[j]) {
+      if (first == end) first = j;
+      last = j;
+    }
+    const auto append = [&](size_t position, size_t next) {
+      result.stages.push_back(current, cuts.empty() || cuts[position]);
+      result.offsets.push_back(position);
+      result.lengths.push_back(next - position);
+    };
+    append(i, first);
+    if (first != end) {
+      append(first, last == first ? end : last);
+      if (last != first) append(last, end);
+    }
+    i = end;
+  }
+  const size_t n = result.stages.size();
+  for (size_t i = 0; i < n; ++i) {
+    const auto& needs = result.stages[i].needs;
+    result.requests.emplace(catalogue.request_json(needs), Request{needs, i});
+  }
+  // Propose only the unions choose() can ask about: each stage, and every
+  // cyclic run of whole blocks (stages joined by forbidden cuts), which
+  // includes the whole union. Unions of built images that serve
+  // non-adjacent submissions are added on demand by coordinate().
+  // The former closure of all requirement unions grew as 2^requirements and
+  // never finished planning lab04 (many distinct export/layout fragments).
+  pp::CompactStages blocks;
+  std::vector<size_t> block_first;
+  for (size_t start = 0; start < n; ++start) {
+    if (!result.stages[start].cut_before) continue;
+    auto block = result.stages[start].needs;
+    bool one_profile = true;
+    for (size_t next = (start + 1) % n; !result.stages[next].cut_before; next = (next + 1) % n) {
+      one_profile = one_profile && result.stages[next].needs.profile == block.profile;
+      block.capabilities.insert(result.stages[next].needs.capabilities.begin(), result.stages[next].needs.capabilities.end());
+    }
+    if (one_profile) { blocks.push_back(block, true); block_first.push_back(start); }
+  }
+  std::set<std::pair<std::string, std::set<std::string>>> seen;
+  if (n) {  // The whole union, also when no stage allows a cut.
+    auto whole = result.stages[0].needs;
+    bool one_profile = true;
+    for (const auto& stage : result.stages) {
+      one_profile = one_profile && stage.needs.profile == whole.profile;
+      whole.capabilities.insert(stage.needs.capabilities.begin(), stage.needs.capabilities.end());
+    }
+    if (one_profile && seen.insert({whole.profile, whole.capabilities}).second)
+      result.requests.emplace(catalogue.request_json(whole), Request{whole, 0});
+  }
+  // Walk the doubled ring backwards, retaining only the shortest prefix
+  // for each distinct union. Extending an unchanged union cannot create a
+  // new proposal, even after prepending another block. This avoids scanning
+  // every pair of positions in long schedules of small repeated stages.
+  using Prefix = std::pair<size_t, std::set<std::string>>;
+  const auto count = blocks.size();
+  // Repeated prefix states share one copy of their capability sets; positions
+  // store only an ID, including for long alternating schedules.
+  std::vector<std::vector<Prefix>> states(1);
+  std::map<std::vector<Prefix>, size_t> interned;
+  interned.emplace(states.front(), 0);
+  std::vector<size_t> prefixes(count);
+  size_t wrap = 0;
+  for (size_t i = 2 * count; i-- > 0;) {
+    const auto& needs = blocks[i % count].needs;
+    const auto& next = states[i + 1 < count ? prefixes[i + 1] : wrap];
+    std::vector<Prefix> current{{1, needs.capabilities}};
+    if (needs.profile == blocks[(i + 1) % count].needs.profile) {
+      for (const auto& prefix : next) {
+        if (prefix.first >= count) break;
+        auto combined = prefix.second;
+        combined.insert(needs.capabilities.begin(), needs.capabilities.end());
+        if (combined != current.back().second)
+          current.push_back({prefix.first + 1, std::move(combined)});
+      }
+    }
+    auto [where, inserted] = interned.try_emplace(current, states.size());
+    if (inserted) states.push_back(std::move(current));
+    if (i < count) prefixes[i] = where->second;
+    else wrap = where->second;
+  }
+  for (size_t start = 0; start < count; ++start) {
+    for (const auto& prefix : states[prefixes[start]]) {
+      pp::Requirement run{blocks[start].needs.profile, prefix.second};
+      if (!seen.insert({run.profile, run.capabilities}).second) continue;
+      result.requests.emplace(catalogue.request_json(run), Request{run, block_first[start]});
     }
   }
+  for (auto& [canonical, request] : result.requests) request.seed = result.offsets[request.seed];
   return result;
+}
+
+inline Proposals propose_requirements(const std::vector<pp::Requirement>& requirements,
+                                      const program_stream::Catalogue& catalogue, const std::vector<bool>& cuts = {}) {
+  return propose_requirements_impl(requirements, catalogue, cuts);
 }
 
 inline Proposals propose(const program_stream::StreamList& streams, const program_stream::Catalogue& catalogue,
                          const std::vector<bool>& cuts = {}) {
-  catalogue.validate();
-  std::vector<pp::Requirement> requirements;
-  for (const auto& stream : streams) {
-    if (stream.key.empty() || stream.arguments.empty())
+  for (const auto& stream : streams)
+    if (stream.key.empty() || stream.compiler_arguments().empty())
       throw std::invalid_argument("a lowered stream needs its compiler key and arguments");
-    requirements.push_back(catalogue.select(stream).needs);
-  }
-  return propose_requirements(requirements, catalogue, cuts);
+  struct Requirements {
+    const program_stream::StreamList& streams;
+    const program_stream::Catalogue& catalogue;
+    size_t size() const { return streams.size(); }
+    pp::Requirement operator[](size_t index) const { return catalogue.select(streams[index]).needs; }
+  };
+  return propose_requirements_impl(Requirements{streams, catalogue}, catalogue, cuts);
 }
 
 // The proposal closure holds every union of stage requirements, so it grows
@@ -86,7 +177,7 @@ inline std::optional<pp::Rejected> rejected_subset(const pp::Candidate& candidat
   return std::nullopt;
 }
 
-inline Choice choose(const Proposals& proposals, const Facts& facts) {
+inline Choice choose_compact(const Proposals& proposals, const Facts& facts) {
   std::vector<pp::Candidate> all, candidates;
   for (const auto& [identity, request] : proposals.requests) {
     auto found = facts.find(identity);
@@ -95,8 +186,8 @@ inline Choice choose(const Proposals& proposals, const Facts& facts) {
   std::vector<std::set<size_t>> coverage;
   for (auto& candidate : all) {
     std::set<size_t> covered;
-    for (size_t i = 0; i < proposals.stages.size(); ++i)
-      if (pp::covers(candidate, proposals.stages[i])) covered.insert(i);
+    for (size_t i = 0; i < proposals.stages.requirements.size(); ++i)
+      if (pp::covers(candidate, pp::Stage{proposals.stages.requirements[i], true})) covered.insert(i);
     if (std::holds_alternative<pp::Unbuilt>(candidate.outcome))
       if (auto rejected = rejected_subset(candidate, all)) candidate.outcome = *rejected;
     candidates.push_back(candidate);
@@ -209,7 +300,7 @@ inline Choice choose(const Proposals& proposals, const Facts& facts) {
   }
   // Stages joined by a forbidden cut form one block. A rejected block makes
   // every plan infeasible; greedy runs grow block by block.
-  std::vector<pp::Requirement> blocks;
+  pp::CompactStages blocks;
   for (size_t start = 0; start < n; ++start) {
     if (!stages[start].cut_before) continue;
     auto block = stages[start].needs;
@@ -218,22 +309,65 @@ inline Choice choose(const Proposals& proposals, const Facts& facts) {
       block.capabilities.insert(stages[next].needs.capabilities.begin(), stages[next].needs.capabilities.end());
     }
     if (fit(block, probes) == Fit::No) return {candidates, pp::Infeasible{}};
-    blocks.push_back(std::move(block));
+    blocks.push_back(block, true);
   }
   if (!probes.empty()) return needs_build();
-  for (size_t start = 0; start < blocks.size(); ++start) {
-    auto run = blocks[start];
-    for (size_t step = 1; step < blocks.size(); ++step) {
-      const auto& next = blocks[(start + step) % blocks.size()];
+  // Greedy continuation is determined by the next block and the current
+  // union. Cache the distance to its first unknown fit, independently of
+  // the starting cut. A repeated state is a cycle with no unknown fit.
+  struct Continuation { size_t distance; size_t probe; };
+  const size_t count = blocks.size();
+  // Continuation states carry only interned requirement IDs per position;
+  // capability sets are shared across repeated states.
+  pp::CompactStages continuation_needs;
+  std::map<std::pair<size_t, size_t>, Continuation> continuations;
+  std::vector<Continuation*> path;
+  for (size_t start = 0; start < count; ++start) {
+    auto run = blocks[start].needs;
+    size_t next_index = (start + 1) % count;
+    Continuation tail{count, 0};
+    path.clear();
+    for (;;) {
+      const size_t need_id = continuation_needs.intern(run);
+      auto [where, inserted] = continuations.try_emplace(
+          std::make_pair(next_index, need_id), Continuation{count, 0});
+      if (!inserted) {
+        tail = where->second;
+        break;
+      }
+      path.push_back(&where->second);
+      const auto& next = blocks[next_index].needs;
       auto merged = run;
       merged.capabilities.insert(next.capabilities.begin(), next.capabilities.end());
-      const auto merged_fit = next.profile == run.profile ? fit(merged, probes) : Fit::No;
-      if (merged_fit == Fit::Unknown) break;
+      std::set<size_t> first_probe;
+      const auto merged_fit = next.profile == run.profile ? fit(merged, first_probe) : Fit::No;
+      if (merged_fit == Fit::Unknown) {
+        tail = {0, *first_probe.begin()};
+        break;
+      }
       run = merged_fit == Fit::Yes ? std::move(merged) : next;
+      next_index = (next_index + 1) % count;
     }
+    for (auto it = path.rbegin(); it != path.rend(); ++it) {
+      if (tail.distance < count) ++tail.distance;
+      **it = tail;
+    }
+    if (tail.distance < count) probes.insert(tail.probe);
   }
   if (!probes.empty()) return needs_build();
   return over_built();
+}
+
+inline Choice choose(const Proposals& proposals, const Facts& facts) {
+  auto choice = choose_compact(proposals, facts);
+  if (auto* ready = std::get_if<pp::Ready>(&choice.result)) {
+    std::vector<size_t> expanded;
+    for (size_t i = 0; i < ready->programs.size(); ++i)
+      expanded.insert(expanded.end(), proposals.lengths[i], ready->programs[i]);
+    ready->programs = std::move(expanded);
+    for (auto& position : ready->switches) position = proposals.offsets[position];
+  }
+  return choice;
 }
 
 inline std::map<std::string, Cached> load_cache(const std::filesystem::path& root, const std::string& source,
@@ -261,7 +395,7 @@ inline std::map<std::string, Cached> load_cache(const std::filesystem::path& roo
       throw std::invalid_argument("duplicate compiler result for one canonical program request");
     // A known compatible image may contain engines this graph does not need.
     // Reuse it at equal switch cost rather than rebuilding a smaller image.
-    proposals.requests.emplace(canonical, Request{std::move(needs), seed});
+    proposals.requests.emplace(canonical, Request{std::move(needs), proposals.offsets[seed]});
   }
   return result;
 }

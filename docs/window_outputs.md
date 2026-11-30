@@ -105,6 +105,57 @@ the packet and the dispatch times out.
     allocation.
 - A failed image choice runs that structure's chains on the host.
 
+### Log-sigmoid backward
+
+- The catalogue accepts fresh and `grad_input` results. The plan retains
+  original input argument 1 and actual saved buffer argument 2 as distinct
+  reads. An altered buffer is valid input, not permission to recompute it.
+- `log_sigmoid_backward` uses export bit 2048 and mode 15. Its export suffix
+  includes `G` within `_zN...`. `_qS` names the input stride and `_QB` names
+  the independent buffer stride, in BF16 elements. Both use argument 3,
+  virtual regions 0 and 1.
+- The packet declares two saved windows. With B held, preserve the first
+  window's sign predicates in B's first 1024 local bytes, release A, then
+  acquire the real buffer window. Export records start at word 256, outside
+  that scratch range. Release B only after every export. Modes with zero or
+  one saved window keep their existing protocol. Mixed one/two-window
+  derivative packets reject before writing.
+- A finished gradient uses the materialize producer, with no BFP16 identity
+  requantization. Its physical output rows are 128-wide even for narrow
+  logical results. A real dense dX producer can host the derivative directly.
+- Original-input and buffer slices reuse the common channel-projection pass.
+  Each read retains its own full parent, writer, allocation stamp and channel
+  range. The bounded publication store holds the parent until the consumer
+  finishes. DMA reads the aligned parent, never an odd channel offset.
+  Projection prefixes remain distinct even when both slices share storage.
+- Finished log-sigmoid gradient slices reuse that projection lifecycle too.
+  The gradient prefix precedes the two saved-value prefixes. Its compact rows
+  bind directly as a materialize input, without a graph tensor or host sync.
+  `gradient1` checks three different channel slices of one parent, exact
+  derivatives and only one external-image pack.
+- Ready inputs from an earlier flush use `Boundary{reader,argument}`,
+  not a fabricated graph writer. Metadata reads only the ready raw sidecar and
+  retains full parent geometry plus a weak allocation stamp. The bounded store
+  captures that exact version before graph effects and releases its buffer at
+  the last consumer. A changed version, missing parent or pending value rejects.
+  Forward elementwise declarations distinguish a known graph-parent range from
+  an external read awaiting real parent metadata. They never infer parent
+  extent from the partial view. Both executor families share the ready-parent
+  parser and bounded capture. Unknown external layouts keep named fallback.
+- Fresh value/buffer results declare separate output roles with the same row
+  geometry. Bounded capture uses the requested result index, never output 0
+  as a substitute. `secondary1` projects a slice of the actual forward buffer
+  while gradient and original-input slices come from its convolution parent.
+  Whole forward consumers retain the same explicit output reference. A host
+  reader may drop the live sidecar, but not the requested saved rows.
+  `secondary_whole` checks exact later arithmetic with no buffer repack.
+- `tests/run_log_sigmoid_backward_hw.py` covers fresh C3, aliased C65,
+  fused dX C64, original C1-of-C4, two distinct C1 slices of one parent, and
+  real forward-buffer autograd. Derivative bits are exact. The all-worker
+  protocol fixture also covers independent 64/128 and 256/128 saved strides.
+  External inputs without ready raw parent rows and complete saved
+  version/dependency authority remain unfinished.
+
 ### Backwards
 
 - `tanh_backward.grad_input` and `sigmoid_backward.grad_input` take the
@@ -224,6 +275,13 @@ engine boundary. This proof does not establish new graph coverage or a
 performance result.
 
 ## Channel placement records
+
+`ChannelSpan` mode 16 copies a range of at most 128 channels across two
+adjacent physical blocks. Materialize supplies the first block. The existing
+saved-window port supplies the next block. The renderer selects integer bits
+from one source or the other, including NaN payloads and signed zero. It does
+not sum partial values. The packet validates both logical extents before any
+write and requests one saved window. Two-saved derivatives cannot share it.
 
 The `channel_layout` attachment selects bit 1024 and stream suffix `P`.
 `ChannelPlace` uses mode 12: the normal source range plus a destination channel

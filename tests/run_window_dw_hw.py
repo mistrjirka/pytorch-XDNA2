@@ -17,6 +17,7 @@ import pyxrt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xdna_train/_designs"))
 import conv3x3w_host as h
+from generic_streams import COMPLETION_ARGUMENT, COMPLETION_BYTES, STREAM_ABI
 from run_conv3x3w_dw_hw import unpack_pass
 
 
@@ -118,13 +119,13 @@ def get(bo, count, dtype):
 
 x, b, y = allocate(x_elements * 2), allocate(sizes[1]), allocate(y_elements * 2)
 gradient = allocate(layout["dw_elements"][2] * 4)
-stats, markers = allocate(sizes[4]), allocate(128)
+stats, markers = allocate(sizes[4]), allocate(COMPLETION_BYTES)
 for bo, size in ((x, x_elements * 2), (b, sizes[1]), (y, y_elements * 2),
-                 (gradient, layout["dw_elements"][2] * 4), (stats, sizes[4]), (markers, 128)):
+                 (gradient, layout["dw_elements"][2] * 4), (stats, sizes[4]), (markers, COMPLETION_BYTES)):
     put(bo, np.zeros(size, np.uint8))
 base = x
 window_targets = {0: [(x, 0)], 1: [(b, 0)], 2: [(y, 0)], 3: [(gradient, 0)],
-                  4: [(stats, 0), (markers, 0)]}
+                  COMPLETION_ARGUMENT: [(stats, 0), (markers, 0)]}
 reference_targets = {**window_targets, 2: [(y, margin * rs * 2)]}
 window_words = bind_stream(np.fromfile(args.artifact / "window-reference.bin", np.uint32), reference_targets, base)
 prefix = bind_stream(np.fromfile(args.artifact / "window-prefix.bin", np.uint32), window_targets, base)
@@ -134,7 +135,7 @@ dw_words = bind_stream(np.fromfile(args.artifact / "dw.bin", np.uint32), window_
 def dispatch(owner, words):
     instructions = allocate(words.nbytes, True, owner)
     put(instructions, words)
-    state = owner(3, instructions, len(words), *([base] * 5)).wait(20000)
+    state = owner(3, instructions, len(words), *([base] * STREAM_ABI["arguments"])).wait(20000)
     if state != pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
         raise RuntimeError(f"mixed stream failed: {state}")
 

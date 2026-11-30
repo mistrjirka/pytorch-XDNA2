@@ -59,6 +59,30 @@ Options
 - BO type: [INF] all BOs are cached shmem pages mapped through the IOMMU; I found no BO-type dependence of NPU DMA bandwidth. Large contiguous allocations and 2 MB hugepages could reduce IOMMU TLB misses, but I found no measurement (see amd/xdna-driver#1399 on xrtBOAllocUserPTR cost scaling with 4K pages, https://github.com/amd/xdna-driver/issues/1399).
 - AMD guidance found: programming_guide/section-2/section-2d/DMATasks.md (burst_length, task chains), the GEMM paper above. No official bandwidth table found.
 
+### Measured 2026-11-26
+
+Ryzen AI 9 365, `/dev/accel/accel0`, amdxdna 0.10.0, pinned AIE toolchain `9a51d1dd76956aa7`. The [builder](../../tests/build_dma_bandwidth_hw.py) uses two 64 KiB memtile slots per lane and no AIE cores. Read drains into those slots, write streams initialized slots to DDR, and copy passes each slot from ingress to egress using locks. Each lane has a separate shim DMA channel and DDR range. Strided copy uses the same stride on both sides.
+
+Each large dispatch moves 64 MiB of useful payload per active direction; the holes don't count toward GB/s. Each result is the median of five warm host submit-to-completion timings, excluding BO setup, sync and verification. Copy counts bytes once (double the copy rate for aggregate logical read + write traffic). These are endpoint payload rates, not measurements of off-chip bus traffic.
+
+The runner resets the output payload to a sentinel before every dispatch. It checks every copy output word against random input, every write output word against the initialized memtile pattern, and every destination stride gap against the sentinel, including on the warm-up. The read-only variant waits for the MM2S completion token on each channel and has no data readback. Raw samples, generated MLIR and amdxdna journal excerpts are in `~/.cache/torch-xdna2/gates/dma-bandwidth-20261126/`.
+
+Each entry is **read / write / copy** in decimal GB/s. Column labels are columns × DMA channels per column (MM2S for read, S2MM for write, both directions for copy).
+
+| Run (B) | Stride (B) | 1×1 | 1×2 | 2×1 | 2×2 | 4×1 | 4×2 | 8×1 | 8×2 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Contiguous | — | 12.83 / 12.72 / 12.61 | 22.01 / 25.55 / 22.36 | 22.86 / 22.65 / 20.24 | 43.62 / 41.71 / 26.72 | 40.86 / 37.73 / 29.78 | 45.82 / 44.34 / 31.73 | 46.83 / 44.78 / 28.87 | 47.30 / 44.92 / 24.91 |
+| 8 | 256 | 1.06 / 1.79 / 0.85 | 1.06 / 1.86 / 0.88 | 1.89 / 1.95 / 1.42 | 1.94 / 1.92 / 1.31 | 3.04 / 1.84 / 1.59 | 2.45 / 2.22 / 1.64 | 4.22 / 2.53 / 1.79 | 4.70 / 2.15 / 1.75 |
+| 16 | 256 | 2.12 / 3.62 / 1.79 | 2.11 / 4.08 / 1.76 | 3.98 / 3.89 / 2.79 | 3.70 / 3.75 / 2.39 | 5.01 / 4.18 / 3.16 | 5.31 / 4.12 / 3.28 | 7.93 / 5.11 / 3.36 | 9.42 / 4.36 / 3.57 |
+| 32 | 256 | 4.12 / 7.13 / 3.58 | 4.14 / 8.21 / 3.45 | 7.32 / 8.05 / 5.55 | 6.58 / 7.70 / 5.09 | 11.38 / 8.25 / 6.66 | 10.46 / 9.44 / 6.71 | 17.19 / 10.96 / 7.07 | 15.79 / 9.61 / 6.68 |
+| 64 | 256 | 7.88 / 10.18 / 6.68 | 8.00 / 15.21 / 6.28 | 14.84 / 15.62 / 10.55 | 12.26 / 16.57 / 9.17 | 22.13 / 17.41 / 12.78 | 17.84 / 17.12 / 12.41 | 26.81 / 18.73 / 15.14 | 30.90 / 17.79 / 14.20 |
+| 128 | 256 | 13.08 / 13.57 / 11.67 | 13.62 / 21.12 / 11.44 | 22.38 / 21.63 / 18.74 | 22.90 / 28.32 / 16.36 | 29.82 / 32.86 / 21.23 | 28.85 / 32.35 / 19.45 | 43.34 / 33.80 / 20.14 | 43.57 / 31.19 / 20.83 |
+| 256 | 512 | 13.28 / 13.57 / 11.24 | 21.23 / 21.00 / 14.89 | 21.31 / 23.46 / 15.43 | 28.42 / 31.24 / 18.50 | 29.41 / 34.95 / 18.80 | 40.26 / 33.30 / 17.72 | 42.02 / 33.39 / 18.98 | 38.74 / 31.11 / 18.45 |
+| 512 | 1024 | 12.59 / 13.63 / 11.65 | 23.03 / 22.94 / 16.55 | 23.37 / 25.97 / 17.22 | 35.78 / 33.22 / 19.79 | 37.18 / 36.16 / 18.25 | 40.08 / 34.49 / 19.63 | 43.27 / 35.65 / 19.12 | 43.06 / 29.82 / 18.48 |
+| 4096 | 8192 | 12.53 / 13.59 / 11.28 | 22.06 / 25.33 / 20.31 | 21.88 / 25.44 / 17.99 | 37.55 / 40.70 / 25.15 | 30.66 / 38.93 / 28.29 | 44.89 / 35.32 / 25.92 | 38.84 / 35.35 / 26.55 | 38.07 / 33.33 / 24.89 |
+
+The 1 MiB contiguous copy at 1×1 took 265.16 µs (3.95 GB/s); 64 MiB at the same geometry took 5.320 ms. A two-point fit of time versus size gives a **185 µs fixed-cost estimate**, not an isolated launch measurement. All 216 large cases and the small case completed without new amdxdna kernel lines. The highest contiguous rates were 47.30 GB/s read and 44.92 GB/s write (8×2), and 31.73 GB/s copy (4×2).
+
 ## 4. Dispatch overhead
 
 - [DOC] Driver submission path: by default every single exec buffer is wrapped as a one-command command list (`force_cmdlist = true`, D/aie2_ctx.c:28-30, 501-503); ERT_CMD_CHAIN goes to aie2_cmdlist_multi_execbuf (D/aie2_ctx.c:499). That is the in-kernel batching mechanism.

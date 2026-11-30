@@ -47,7 +47,9 @@ x = bf(np.round(rng.standard_normal((B, C, H, W)).astype(np.float32) * 4) / 4)
 sc = bf((rng.standard_normal(C) * 0.3 + 1).astype(np.float32))
 sh = (rng.standard_normal(C) * 0.3).astype(np.float32)
 z = bf(x * sc[None, :, None, None] + sh[None, :, None, None])
-z = np.maximum(z, bf(z * bf(np.float32(SLOPE))))
+# The prologue applies the slope as an exact FP32 scalar (header flag set by
+# prologue_object), rounding only the product to BF16, as torch does.
+z = np.maximum(z, bf(z * np.float32(SLOPE)))
 
 
 def pro_object(height, width):

@@ -38,7 +38,7 @@ def frame_view(arena, placement: FramePlacement, slot=0):
 
 
 class ArenaPort:
-    def __init__(self, arena, placement: FramePlacement, acquire_lock, release_lock, cursor, cursor_index):
+    def __init__(self, arena, placement: FramePlacement, acquire_lock, release_lock, cursor, cursor_index, *, depth=None):
         validate_arena_frame(arena, placement)
         if placement.frame.frame_bytes % 4 or placement.frame.frame_bytes < 4:
             raise ValueError("DMA frames must contain a whole number of 32-bit words")
@@ -49,6 +49,7 @@ class ArenaPort:
         self.arena, self.placement = arena, placement
         self.acquire_lock, self.release_lock = acquire_lock, release_lock
         self.cursor, self.cursor_index = cursor, cursor_index
+        self.depth = placement.frame.depth if depth is None else depth
 
     def reset(self):
         self.cursor[self.cursor_index] = 0
@@ -79,6 +80,6 @@ class ArenaPort:
         # Compare and reset, not `% depth`: Peano lowers the remainder to a
         # __modsi3 call at every release site, and core code is the limit.
         following = self.cursor[self.cursor_index] + 1
-        self.cursor[self.cursor_index] = select(following < self.placement.frame.depth, following,
+        self.cursor[self.cursor_index] = select(following < self.depth, following,
                                                 constant(0, IntegerType.get_signless(32)))
         use_lock(self.release_lock, LockAction.Release, value=1)

@@ -61,7 +61,9 @@ got = get(ob, out_rows * 4 * C * 2).reshape(out_rows, 4 * C)[:m_half]
 
 # Reference: act(bf16(x * bf16(scale) + shift)) per phase, standard half grid.
 z = bf(x * bf(sc)[None, :, None, None] + sh[None, :, None, None])
-z = np.maximum(z, bf(z * bf(np.float32(SLOPE))))
+# The prologue applies the slope as an exact FP32 scalar (header flag set by
+# prologue_object), rounding only the product to BF16, as torch does.
+z = np.maximum(z, bf(z * np.float32(SLOPE)))
 ref = np.zeros((B, Hh + 2, wph, 4 * C), np.uint16)
 for a in range(2):
     for b in range(2):

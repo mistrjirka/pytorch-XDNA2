@@ -4,7 +4,7 @@ from core_stages import CoreStage
 
 
 def declare_adam_kernels(source, types, include):
-    flags = ("-I{include}",)
+    flags = ("-Oz", "-I{include}",)
     specs = (
         KernelSpec("adam_chunk", ("state", "output", "params"), flags + ("-DADAM_ONLY",)),
         KernelSpec("adam_params", ("state", "params"), flags + ("-DPARAMS_ONLY",)),
@@ -37,7 +37,23 @@ def emit_adam(in_state, out_state, step, load_params, params, rounds):
         out_state.release(1)
 
 
-def emit_pack(in_state, out_state, pack, forward_rounds, backward_rounds):
+# RTP word 2: explicit shared-image dispatch without an Adam scalar frame.
+PACK_ONLY = -4
+
+
+def emit_shared_adam(in_state, out_state, step, load_params, params, rounds, dispatch_kind):
+    from aie.dialects import arith, scf
+    from aie.ir import InsertionPoint, IntegerType
+
+    # Legacy updates own a scalar frame even when their round count is zero.
+    pack_only = arith.constant(IntegerType.get_signless(32), PACK_ONLY)
+    update = scf.IfOp(arith.cmpi(arith.CmpIPredicate.ne, dispatch_kind, pack_only))
+    with InsertionPoint(update.then_block):
+        emit_adam(in_state, out_state, step, load_params, params, rounds)
+        scf.yield_([])
+
+
+def emit_pack(in_state, out_state, pack, forward_rounds, backward_rounds, *, forward_mode=0):
     from aie.iron.controlflow import range_
 
     # The runtime drains all updated state before supplying pack inputs.
@@ -45,7 +61,7 @@ def emit_pack(in_state, out_state, pack, forward_rounds, backward_rounds):
     for _ in range_(forward_rounds):
         state = in_state.acquire(1)
         output = out_state.acquire(1)
-        pack(state, output, 0)
+        pack(state, output, forward_mode)
         in_state.release(1)
         out_state.release(1)
     for _ in range_(backward_rounds):

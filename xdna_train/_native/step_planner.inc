@@ -4,6 +4,9 @@
 // main file defines before the #include.
 
 // programs.  Pure: no NPU calls.
+#include "captured_row_parents.h"
+#include "threshold_backward_rows.h"
+#include "max_pool_stripe_plan.h"
 
 // ---------------------------------------------------------------------------
 // Plan step 4: the step planner (NPU_Execution_Architecture_v3 section 4).
@@ -45,6 +48,15 @@ struct Lowering {
   std::string name, check, executor;
   std::string deferred_batch;
   std::optional<size_t> deferred_output;
+  // Arguments the stage reads as optimizer-written coefficient fields (a
+  // BatchNorm's weight and bias): their optimizer step declares the packing
+  // engine that writes the fields (adam_engine coefficient objects).
+  std::vector<size_t> coefficient_fields;
+  // Consumer format requirements and lazy-result dependencies are catalogue
+  // roles, not op-name matching. Conditional roles reuse the lowering's own
+  // accepted operand selection (currently scalar-affine combine).
+  std::vector<size_t> completed_inputs, value_dependencies;
+  std::string completed_predicate;
   std::vector<std::string> stages;
   // Act backward: per sorted gradient-term sum its source, and the terms that
   // may be read as finished tensors ("outside") when their form is not listed.
@@ -54,7 +66,8 @@ struct Lowering {
   // from a stage of one of link_producers (kinds), which must be in the same
   // submission when link_local; label names it in the reasons.  link_arg < 0:
   // the check links the stage itself.  link_arg2 >= 0: a second argument
-  // (src2); then either may come from outside, but at least one from a stage.
+  // (src2). Either or both may be boundary inputs. Placement validates their
+  // read versions and availability before the submission can run.
   int link_arg = -1, link_arg2 = -1, grid_arg = -1;  // grid_arg: the tensor whose grid it runs on (default link_arg)
   std::vector<std::string> link_producers;
   bool link_local = false;
@@ -71,6 +84,7 @@ struct Catalogue {
   std::map<std::string, std::string> node_handlers;
   std::map<std::string, std::map<std::string, std::string>> stage_handlers;
   value_views::Catalogue value_views;
+  std::map<std::string,std::vector<size_t>> value_dependencies;
   channel_writes::Catalogue value_writes;
   std::map<std::string, std::vector<stage_reads::Rule>> read_rules;
   const std::string& profile(const std::string& executor) const { return profile_of.at(executor); }
@@ -98,7 +112,7 @@ unsigned fragment_bit(const std::string& name) {
   TORCH_CHECK(false, "XDNA planner catalogue: unknown fragment ", name);
 }
 // Checks and gradient sources the planner implements (the catalogue names them).
-const std::unordered_set<std::string> kChecks = {"convolution", "max_pool", "batch_norm", "activation", "unary", "channel_sum", "channel_init", "mean",
+const std::unordered_set<std::string> kChecks = {"dense_linear", "convolution", "pixel_linear", "pixel_weight_gradient", "max_pool", "max_pool_backward", "batch_norm", "activation", "unary", "channel_sum", "channel_init", "constant_init", "fold_pixels", "broadcast_pixels", "unfold_pixels", "mean", "scalar_norm", "adaptive_average", "image_linear", "float_mse", "float_cast", "float_log_softmax", "float_nll",
                                                  "activation_backward", "batch_norm_backward", "add",
                                                  "upsample_backward", "convolution_backward", "optimizer"};
 const std::unordered_set<std::string> kGradientSources = {"slice", "dx", "dx_outside", "up", "skip", "dx2", "dxt", "dx2_pair",
@@ -125,8 +139,8 @@ using step_graph::contiguous;
 // after every dX of the step.
 // Unary: tanh / sigmoid / clamp as an export of the conv stage that makes its
 // input (src; c0: its first channel of that conv's output).
-enum class Kind { Conv, Bn, Act, Add, Pool, Unary, Mean, Layout, Epi, BnB, Sum, Dx, Up, Dw, Opt };
-constexpr const char* kKindNames[] = {"conv", "bn", "act", "add", "pool", "unary", "mean", "layout", "epi", "bnb", "sum", "dx", "up",
+enum class Kind { Conv, Bn, Act, Add, Pool, Unary, Mean, Layout, Fold, Broadcast, Epi, BnB, Sum, Dx, Up, Dw, Opt };
+constexpr const char* kKindNames[] = {"conv", "bn", "act", "add", "pool", "unary", "mean", "layout", "fold", "broadcast", "epi", "bnb", "sum", "dx", "up",
                                       "dw", "opt"};
 // FromEpi: a second BatchNorm backward of an Epi stage's gradient (resnet's
 // downsample: bn2 and the shortcut's BatchNorm read the same g): an identity
@@ -195,7 +209,10 @@ struct Stage {
   // Add: its sources' operations (conv3x3w combine, byte j for argument j:
   // bits 0-1 0 add / 1 multiply, bits 2-5 a channel broadcast count); 0 a sum.
   bool total = false;  // Mean of aten::sum (fp32): the channel sums' total, not divided
-  std::optional<channel_writes::Initialization> channel_init;
+  std::optional<row_initialization::Initialization> row_init;
+  std::array<std::optional<row_input_projection::Declaration>, 2> input_projections;
+  std::optional<window_stream::UnfoldPixels> pixel_unfold;
+  std::optional<pixel_linear::Matrix> pixel_matrix;
   unary_parameters::Outputs unary_outputs = unary_parameters::Outputs::Value;
   int64_t combine = 0;
   bool subtract = false;  // Add: a - b, source 1's prologue negated (exact: -b, then one rounding)
@@ -260,6 +277,7 @@ struct OptimizerStep {
   std::vector<step_graph::Argument> writes;
   std::vector<optimizer_execution::Gradient> gradients;
   std::vector<optimizer_execution::FlatRequest> flat;
+  std::vector<optimizer_execution::DenseRequest> dense;
 };
 // Bind graph-local versions once for either captured replay or a one-node
 // plan. Sequence lookup is explicit and never runs tensor/graph input work.
@@ -273,6 +291,7 @@ optimizer_execution::Invocation bind_optimizer(const OptimizerStep& step, const 
     for (auto* read : {&parameter.inputs.parameter, &parameter.inputs.first_moment, &parameter.inputs.second_moment})
       if (read->producer) read->producer = sequence(*read->producer);
   invocation.flat = step.flat;
+  invocation.dense = step.dense;
   for (auto& parameter : invocation.flat)
     for (auto* read : {&parameter.inputs.parameter, &parameter.inputs.first_moment, &parameter.inputs.second_moment})
       if (read->producer) read->producer = sequence(*read->producer);
@@ -302,6 +321,24 @@ struct Plan {
   std::vector<BatchStart> batch_starts;
   std::vector<DeferredProducer> deferred_producers;
   std::vector<OptimizerStep> optimizer_steps;
+  std::vector<size_t> scalar_norms; // registered scalar reductions at their own read event
+  flat_composite::Operations composite_operations;
+  std::map<size_t,max_pool_plan::Operation> stripe_pools;
+  std::map<size_t,step_graph::Read> tiled_pools;
+  std::map<size_t,std::array<step_graph::Read,3>> tiled_pool_backwards;
+  std::map<size_t,adaptive_pool::SweepPlan> adaptive_pools;
+  std::map<size_t,adaptive_pool::SweepPlan> adaptive_float_pools;
+  std::map<size_t,float_loss_plan::Operation> float_losses;
+  std::vector<size_t> threshold_backward_rows;
+  std::map<size_t,bf16_mse_plan::Operation> bf16_mse_operations;
+  std::vector<size_t> conv_biases;
+  std::vector<size_t> bn_running_updates;
+  std::map<size_t,scalar_fold_plan::Operation> scalar_folds;
+  std::map<size_t,float_ce_plan::Operation> float_ce_operations;
+  std::map<size_t,image_linear::Plan> image_linears;
+  std::map<size_t,dense_linear::Logical> dense_linears;
+  std::map<size_t,dense_linear::Backward> dense_backwards;
+  std::map<size_t,std::pair<optimizer_execution::DenseGradient::Add,dense_linear::WeightLayout>> dense_adds;
   std::vector<dw_execution::Declaration> dw_declarations;
   std::vector<std::string> placement;  // per node
   std::vector<int> dropped;            // openers of submissions without an engine (plan_step reruns)
@@ -318,9 +355,11 @@ inline step_schedule::Declarations deferred_schedule(const Plan& plan) {
     if (const auto* native = std::get_if<dw_execution::Native>(&candidate)) add(kernels, native->work.needs);
   };
   for (const auto& dw : plan.dw_declarations) {
-    auto& kernels = declared.producers[size_t(dw.node)];
+    auto& kernels = declared.producers[size_t(dw.node)].deferred;
     if (const auto* native = std::get_if<dw_execution::Native>(&dw.recipe)) {
       add(kernels, native->work.needs);
+    } else if (const auto* pixel=std::get_if<dw_execution::Pixel>(&dw.recipe)) {
+      add(kernels,pixel->work.needs);
     } else {
       const auto& transformed = std::get<dw_execution::Transformed>(dw.recipe);
       geometry(kernels, transformed.primary);
@@ -329,11 +368,36 @@ inline step_schedule::Declarations deferred_schedule(const Plan& plan) {
     }
   }
   for (const auto& step : plan.optimizer_steps) {
-    auto& kernels = declared.optimizers[size_t(step.node)];
+    auto& optimizer = declared.optimizers[size_t(step.node)];
+    auto& kernels = optimizer.update;
+    // Old device fields must be copied before preparation can claim dW.
+    // This is potential layout work, not authority for an uncomputed value.
+    if (!step.parameters.empty()) add(optimizer.before_claims, step.parameters.front().initial.needs);
+    else if (!step.flat.empty()) add(optimizer.before_claims, program_stream::catalogue().select("adam", std::nullopt).needs);
+    // Capture incoming P/M/V fields in private destination order before any
+    // state preparation or producer claim can overwrite a shared source.
+    if (!step.parameters.empty() || !step.flat.empty())
+      add(optimizer.before_claims,program_stream::catalogue().select("parameter_pack",std::nullopt).needs);
+    if (!step.parameters.empty() || !step.flat.empty())
+      add(kernels,program_stream::catalogue().select("parameter_pack",std::nullopt).needs);
     for (const auto& parameter : step.parameters) add(kernels, parameter.initial.needs);
     // The flat arena runs the same Adam stage (its windows differ only in
     // stream arguments).
     if (!step.flat.empty()) add(kernels, program_stream::catalogue().select("adam", std::nullopt).needs);
+    const auto pack=std::find_if(step.flat.begin(),step.flat.end(),[](const auto& parameter){return parameter.packing.has_value();});
+    const auto field=std::find_if(step.flat.begin(),step.flat.end(),[](const auto& parameter){return parameter.fields.has_value();});
+    if(std::any_of(step.parameters.begin(),step.parameters.end(),optimizer_execution::native_pack_supported))
+      add(kernels,program_stream::catalogue().select("parameter_pack",std::nullopt).needs);
+    else if(pack!=step.flat.end()) add(kernels,pack->packing->needs);
+    else if(field!=step.flat.end()) add(kernels,*field->fields);
+    if(!step.parameters.empty())
+      add(kernels,program_stream::catalogue().select("conv_adam",std::nullopt).needs);
+    if(std::any_of(step.flat.begin(),step.flat.end(),optimizer_execution::resident_four_request))
+      add(kernels,program_stream::catalogue().select("conv4_adam",std::nullopt).needs);
+    if(!step.dense.empty()) {
+      add(kernels,program_stream::catalogue().select("adam",std::nullopt).needs);
+      add(kernels,program_stream::catalogue().select("dense_adam",std::nullopt).needs);
+    }
   }
   return declared;
 }
@@ -443,7 +507,11 @@ bool channel_view(const Tensor* t) {
 // (Grid::blocks; the stride-2 stages take one block only).
 // Other counts are padded (Grid::pad: zero channels up to 64 / 128 / blocks).
 bool single_block(int64_t c) { return c >= 1 && c <= 128; }
-bool width_ok(int64_t c) { return c >= 1 && (c <= 128 || (c + 127) / 128 * 128 <= 512); }
+// The widest handoff: dense layers (a Linear as a 1x1 conv over 1x1 images)
+// carry thousands of channels; convs read them in parts of <= 8 chunks.
+// TODO(D1): VGG's 25088-wide classifier input; revisit with its census.
+constexpr int64_t kMaxStageChannels = instruction_binding::kMaxWindowChannels;
+bool width_ok(int64_t c) { return c >= 1 && (c <= 128 || (c + 127) / 128 * 128 <= kMaxStageChannels); }
 bool per_channel(const Tensor* t, int64_t c) {
   return t && t->sizes.size() == 1 && t->sizes[0] == c && t->dtype == "BFloat16" && t->xdna;
 }
@@ -458,7 +526,7 @@ std::string grid_of(const Tensor& t) {
 }
 
 // A KxK conv of few input channels (a stem): a 1x1 conv of its im2col at
-// the output grid (im2col_operands), input from outside.
+// the output grid (im2col_input), input from outside.
 bool im2col_node(const Node& n) {
   const auto *x = T(n, 0), *w = T(n, 1);
   if (!x || !w || x->dtype != "BFloat16" || w->dtype != "BFloat16" || x->sizes.size() != 4 || w->sizes.size() != 4 ||
@@ -553,6 +621,7 @@ bool tconv_bwd_ok(const Node& n) {
 // computes (FromDx2: 4 phase convs on dY's grid, the merge, an identity conv
 // with the epilogue).  The merge moves each phase in MERGE_OBJ (256) element
 // objects.
+bool split_fits(int64_t b,int64_t h,int64_t w,int64_t c);
 bool conv_bwd_s2_ok(const Node& n) {
   if (n.op != "aten::convolution_backward_overrideable." || n.args.size() < 10) return false;
   const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
@@ -564,7 +633,9 @@ bool conv_bwd_s2_ok(const Node& n) {
          (w->sizes[2] == 3 || w->sizes[2] == 1 || w->sizes[2] == 4) && w->dtype == "BFloat16" && ints_are(n.args[3], 2) &&
          ints_are(n.args[4], w->sizes[2] == 1 ? 0 : 1) && ints_are(n.args[5], 1) &&
          num(n.args[6]) == 0 && num(n.args[8]) == 1 && n.args[9].kind == Value::Bools && !n.args[9].bools.empty() &&
-         n.args[9].bools[0] && g->sizes[0] * g->sizes[2] * g->sizes[3] * x->sizes[1] % 256 == 0;
+         // Phase streams and merge transfer padded64/128-channel blocks,
+         // not the logical channel count of a narrow tensor.
+         n.args[9].bools[0] && split_fits(x->sizes[0],x->sizes[2],x->sizes[3],x->sizes[1]);
 }
 // A stride-2 dX the phase convs compute alone (FromDx2): a 1x1 only as
 // the shortcut beside a 3x3 (s2_dx_pair), the phase weights take its
@@ -617,16 +688,26 @@ bool split_fits(int64_t b, int64_t h, int64_t w, int64_t c) {
 // Why the pool stage does not take max pool node n ("" when it does); *max:
 // whether it runs as the max mode (else the 2x2 pool run, conv3x3w --pool,
 // on its own program).
-// TODO(step 5): 4x4 / other windows (tap tables), widths past 96 (segment
-// windows), C > 128 (per block: the split's --out-rs, a stream per chunk).
+// A stride-2 max mode reads the split's half grid: one window row wide
+// (conv3x3w MAX_WIDTH) even when the input grid is wider (vgg11_128's 128).
+bool half_grid_fits(int64_t width) { return width % 2 == 0 && width / 2 <= kConv3x3wMaxWidth; }
+// Several 128-channel blocks: the split moves each block and the max mode
+// runs one stream per 64-channel chunk, so every block must be whole.
+bool pool_blocks_ok(int64_t c) { return single_block(c) || c % 128 == 0; }
+// TODO(step 5): 4x4 / other windows (tap tables), stride-1 widths past 96
+// (segment windows); revisit with a network that has them.
 std::string pool_reason(const Node& n, bool* max = nullptr) {
   const auto* x = T(n, 0);
   const auto ps = pool_shape(n.args);
   if (!ps || !max_mode_shape(*ps)) return "pool: window";
   if (!whole(x) || x->sizes[2] % 2 || x->sizes[3] % 2) return "pool: input not a whole even NPU grid";
-  if (x->sizes[3] > 96) return "pool: width " + std::to_string(x->sizes[3]);
-  if (!single_block(x->sizes[1])) return "pool: channels " + std::to_string(x->sizes[1]);
   const bool by_max = ps->s == 1 || split_fits(x->sizes[0], x->sizes[2], x->sizes[3], x->sizes[1]);
+  // The pool run (its own program) holds the full-grid window: W <= 96.
+  const bool split_max = by_max && ps->s == 2;
+  if (x->sizes[3] > 96 && !(split_max && half_grid_fits(x->sizes[3])))
+    return "pool: width " + std::to_string(x->sizes[3]);
+  if (!(by_max ? pool_blocks_ok(x->sizes[1]) : single_block(x->sizes[1])))
+    return "pool: channels " + std::to_string(x->sizes[1]);
   if (!by_max && ps->k != 2) return "pool: sizes the split cannot move";
   if (max) *max = by_max;
   return "";
@@ -657,9 +738,15 @@ bool up_bwd_ok(const Node& n) {
 bool pool_bwd_ok(const Node& n) {
   if (n.op != "aten::max_pool2d_with_indices_backward." || n.args.size() < 8) return false;
   const auto *gy = T(n, 0), *x = T(n, 1);
-  return grid_ok(gy) && grid_ok(x) && single_block(x->sizes[1]) && gy->sizes[1] == x->sizes[1] &&
+  // The selects run on the half grid and the merge writes the full one, so
+  // the full grid may be wide. 2x2: per 128-channel block its selects and
+  // merge. TODO(step 5): 3x3 (pool3) over several blocks; its sums and
+  // selects bind one block (bind_pool3). Revisit with such a network.
+  const bool k2 = ints_are(n.args[2], 2);
+  return grid_ok(gy) && grid_ok(x) && (single_block(x->sizes[1]) || (k2 && x->sizes[1] % 128 == 0)) &&
+         gy->sizes[1] == x->sizes[1] &&
          x->sizes[0] == gy->sizes[0] && x->sizes[2] == 2 * gy->sizes[2] && x->sizes[3] == 2 * gy->sizes[3] &&
-         x->sizes[3] <= 96 && ints_are(n.args[5], 1) && num(n.args[6]) == 0 &&
+         (x->sizes[3] <= 96 || half_grid_fits(x->sizes[3])) && ints_are(n.args[5], 1) && num(n.args[6]) == 0 &&
          ((ints_are(n.args[2], 2) && (n.args[3].ints.empty() || ints_are(n.args[3], 2)) && ints_are(n.args[4], 0)) ||
           (ints_are(n.args[2], 3) && ints_are(n.args[3], 2) && ints_are(n.args[4], 1)));
 }
@@ -667,28 +754,156 @@ bool pool_bwd_ok(const Node& n) {
 // A parameter the optimizer engine steps (adam_engine::eligible, with the
 // graph's metadata): a bf16 3x3 conv weight of multiples of 128 channels,
 // its gradient and moments of the same shape, all whole NPU tensors.
+bool optimizer_writable(const Tensor& t) {
+  if(!t.xdna || t.dtype!="BFloat16")return false;
+  if(!t.field_root)return contiguous(t) && t.offset==0;
+  try {
+    const state_field_view::View view{t.field_root->values,t.offset,t.sizes,t.strides};
+    view.check_one_to_one();
+    return true;
+  } catch(const std::invalid_argument&) {return false;}
+    catch(const std::overflow_error&) {return false;}
+}
 bool optimizer_param_ok(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v) {
-  auto ok = [&](const Tensor& t) {
-    return t.xdna && t.dtype == "BFloat16" && contiguous(t) && t.offset == 0 && t.sizes == p.sizes;
-  };
-  return ok(p) && ok(g) && ok(m) && ok(v) && p.sizes.size() == 4 && p.sizes[2] == 3 && p.sizes[3] == 3 &&
-         p.sizes[0] % 128 == 0 && p.sizes[1] % 128 == 0;
+  auto ok = [&](const Tensor& t) {return optimizer_writable(t) && t.sizes==p.sizes;};
+  // Exact G views remain declared candidates. Runtime must bind a finished
+  // physical reader before noncontiguous G can bypass canonical host packing.
+  const bool gradient=g.xdna && g.dtype=="BFloat16" && g.sizes==p.sizes;
+  return ok(p) && gradient && ok(m) && ok(v) && p.sizes.size() == 4 && p.sizes[2] == 3 && p.sizes[3] == 3 &&
+         adam_layout::native_state_supported(p.sizes[1],p.sizes[0]);
 }
 // A parameter of the flat arena: plain bf16 XDNA tensors of one shape.
 bool optimizer_flat_ok(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v) {
-  auto ok = [&](const Tensor& t) {
-    return t.xdna && t.dtype == "BFloat16" && contiguous(t) && t.offset == 0 && t.sizes == p.sizes;
-  };
+  auto ok = [&](const Tensor& t) {return optimizer_writable(t) && t.sizes==p.sizes;};
+  if(!ok(p) || !ok(m) || !ok(v) || !g.xdna || g.dtype!="BFloat16" || g.sizes!=p.sizes) return false;
   int64_t values = 1;
-  for (int64_t size : p.sizes) values *= size;
-  return values > 0 && ok(p) && ok(g) && ok(m) && ok(v);
+  for (int64_t size : p.sizes) {
+    if(size<=0 || values>std::numeric_limits<int64_t>::max()/size) return false;
+    values*=size;
+  }
+  return values>0;
 }
 
-Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step_graph::Dataflow& dataflow) {
+bool optimizer_plain(const Node& node) {
+  return node.args.size() >= 15 && !num(node.args[11]) && !num(node.args[12]) &&
+         node.args[13].kind == Value::None && node.args[14].kind == Value::None;
+}
+
+bool activation_slope_exact(const Node& node) {
+  if(node.op.rfind("aten::leaky_relu",0)!=0) return true;
+  if(node.args.size()<2 || (node.args[1].kind!=Value::Scalar && node.args[1].kind!=Value::Bool)) return false;
+  const float slope=float(num(node.args[1]));
+  uint32_t bits;
+  std::memcpy(&bits,&slope,sizeof bits);
+  // The prologue carries non-BF16-exact slopes as FP32. Its multiplier
+  // flushes FP32 subnormals: retain the legacy BF16-exact domain, but do not
+  // newly claim exactness for non-BF16-exact subnormal scalars.
+  const uint32_t magnitude=bits&0x7fffffffu;
+  return magnitude<0x7f800000u && ((bits&0xffffu)==0 || magnitude>=0x00800000u);
+}
+
+// A consumer requiring a value, rather than a prologue, must have a completed
+// producer. Exact list reads keep mutations and shared-storage views distinct.
+std::set<size_t> optimizer_gradient_writers(const Graph& graph,const step_graph::Dataflow& flow) {
+  std::set<size_t> writers;
+  for(size_t node=0;node<graph.size();++node) {
+    const auto& op=graph[node];
+    const auto* lowering=catalogue().find(op.op);
+    if(!lowering || lowering->check!="optimizer" || !optimizer_plain(op)) continue;
+    if(std::any_of(op.args.begin(),op.args.begin()+4,[](const auto& value){return value.kind!=Value::List;})) continue;
+    const size_t count=std::min({op.args[0].list.size(),op.args[1].list.size(),op.args[2].list.size(),op.args[3].list.size()});
+    for(size_t parameter=0;parameter<count;++parameter) {
+      const auto at=[&](size_t argument)->const Value&{return op.args[argument].list[parameter];};
+      if(at(0).kind!=Value::Tensor_ || at(1).kind!=Value::Tensor_ ||
+         at(2).kind!=Value::Tensor_ || at(3).kind!=Value::Tensor_) continue;
+      if(!optimizer_param_ok(at(0).t,at(1).t,at(2).t,at(3).t) &&
+         !optimizer_flat_ok(at(0).t,at(1).t,at(2).t,at(3).t)) continue;
+      const auto* read=flow.read(node,1,{parameter});
+      if(read && read->producer) writers.insert(*read->producer);
+    }
+  }
+  return writers;
+}
+
+// Concrete consumers need the values of their expression inputs, not a
+// flattened transform of their leaves. Follow recorded reads backwards, so
+// aliases, list elements and mutations retain the version read at each event.
+// This only demands materialization; each producer's ordinary lowering still
+// decides support (unknown operations are not made into executable recipes).
+std::set<size_t> expression_writers(const Graph& graph,const step_graph::Dataflow& flow,
+                                    const std::set<size_t>& required={}) {
+  auto writers=optimizer_gradient_writers(graph,flow);
+  writers.insert(required.begin(),required.end());
+  std::vector<size_t> pending(writers.begin(),writers.end());
+  auto demand=[&](const step_graph::Read& read) {
+    if(read.producer && writers.insert(*read.producer).second) pending.push_back(*read.producer);
+  };
+  const auto inputs=[&](size_t node,const std::vector<size_t>& arguments) {
+    for(const auto& read:flow.reads.at(node))
+      if(std::find(arguments.begin(),arguments.end(),read.argument.index)!=arguments.end()) demand(read);
+  };
+  for(size_t node=0;node<graph.size();++node)
+    if(const auto* lowering=catalogue().find(graph[node].op)) {
+      inputs(node,lowering->completed_inputs);
+      // Conditional dW gradient completion is resolved after placement:
+      // requesting dX alone does not prove publication of its input sum.
+    }
+  for(size_t next=0;next<pending.size();++next) {
+    const size_t node=pending[next];
+    const auto& op=graph.at(node);
+    if(const auto* lowering=catalogue().find(op.op)) inputs(node,lowering->value_dependencies);
+    if(const auto alias=catalogue().value_dependencies.find(op.op); alias!=catalogue().value_dependencies.end())
+      inputs(node,alias->second);
+    if(const auto view=catalogue().value_views.find(op.op); view!=catalogue().value_views.end())
+      inputs(node,{std::visit([](const auto& rule){return rule.input;},view->second)});
+    // Concrete catalogue stages publish results already; do not force copies
+    // of their legal input prologues merely because their result is demanded.
+  }
+  return writers;
+}
+
+Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step_graph::Dataflow& dataflow,
+               const row_initialization::ReadyParents& ready_parents,std::set<size_t>& required) {
   Plan p;
   const int nn = int(g.size());
+  const auto demanded_writers=expression_writers(g,dataflow,required);
+  required=demanded_writers;
   p.placement.assign(size_t(nn), "");
   const auto& reads = dataflow.reads;
+  std::map<int64_t,std::vector<dense_linear::WeightLayout>> dense_uses;
+  std::map<int64_t,std::array<size_t,2>> dense_bias_votes;
+  for(size_t event=0;event<g.size();++event) {
+    const auto& node=g[event];
+    const bool backward=node.op=="xdna::_dense_linear_backward.";
+    if(!backward && node.op!="xdna::_dense_linear.")continue;
+    const auto* root=dataflow.read(event,backward?2:3);
+    if(!root || root->view.sid<0 || root->view.sizes.size()!=2)continue;
+    const auto s=backward?3u:4u;
+    if(node.args.size()<=(backward?3u:6u) || node.args[s].kind!=Value::Ints)continue;
+    const bool folded=backward?!node.args[s].ints.empty():node.args[6].b;
+    try {
+      dense_uses[root->view.sid].emplace_back(root->view.sizes[1],root->view.sizes[0],
+          dense_linear::Logical::projection(node.args[s].ints,folded));
+      if(!backward && node.args[5].kind==Value::Scalar && node.args[5].num==0)
+        ++dense_bias_votes[root->view.sid][dataflow.read(event,2) != nullptr];
+    } catch(const std::invalid_argument&) {} catch(const std::overflow_error&) {}
+  }
+  // A compact weight's cached Dense P order from an earlier flush's consumer.
+  const auto cached_dense=[](const Tensor& root)->std::optional<dense_linear::WeightLayout> {
+    const auto& d=root.dense_weight_order;
+    if(d.size()!=4 || root.sizes.size()!=2 || d[0]!=root.sizes[1] || d[1]!=root.sizes[0])return std::nullopt;
+    std::optional<pixel_columns::Layout> fold;
+    if(d[2] || d[3])fold.emplace(d[2],d[3]);
+    return dense_linear::WeightLayout(d[0],d[1],fold);
+  };
+  const auto dense_order=[&](const Tensor& root,const dense_linear::WeightLayout& requested) {
+    if(root.field_root && root.field_root->dense_k)
+      return std::get<state_fields::Dense>(state_field_reads::root_order(*root.field_root));
+    const auto found=dense_uses.find(root.sid);
+    if(found!=dense_uses.end() && !found->second.empty())return dense_linear::canonical_weight(found->second);
+    if(const auto cached=cached_dense(root))return *cached;
+    return requested;
+  };
   const auto& writes = dataflow.writes;
   const auto& fresh = dataflow.fresh;
   auto tensors = [](const Value& value, auto&& visit) {
@@ -757,11 +972,29 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     std::vector<gradient_source::Read> r;
     for (int argument : stage_reads::external_arguments(catalogue().read_rules.at(kKindNames[int(st.kind)]), {st.src, st.src2}))
       r.push_back({st.node, argument});
-    if (st.mask) r.push_back(st.mask->read());
-    if (st.channel_init) {
-      const auto& init = *st.channel_init;
-      if (st.src < 0) r.push_back({st.node, int(init.copy.source.index)});
-      r.push_back({int(init.value.zero), int(init.zero.target.index)});
+    if (st.mask) {
+      r.push_back(st.mask->read());
+      if (const auto buffer=st.mask->buffer_read()) r.push_back(*buffer);
+    }
+    if (st.row_init) {
+      if (const auto* recipe = std::get_if<row_initialization::Copy>(&*st.row_init)) {
+        const auto& init=recipe->write;
+        if (st.src < 0) r.push_back({st.node, int(init.copy.source.index)});
+        // Nonzero bases and later assignments read the completed predecessor.
+        // A first zero-based copy needs only its zero version, not zero pixels.
+        // Whole overwrites need no old pixels, but their destination allocation
+        // must exist before whole-storage preflight, just as for constant fills.
+        if (init.reads_previous_rows() || init.whole_target()) r.push_back({st.node,int(init.copy.target.index)});
+      } else {
+        const auto& fill=std::get<row_initialization::Constant>(*st.row_init);
+        // Preflight needs the preceding writer's real allocation, not its
+        // pixels. A fresh deferred target cannot be checked at that writer's
+        // submission start. Keep this storage dependency until allocation
+        // promises can replace the live whole-storage check.
+        r.push_back({st.node,int(fill.target.argument.index)});
+        if (const auto* uniform=std::get_if<row_initialization::UniformOperands>(&fill.scalar))
+          for (const auto& input:uniform->inputs) r.push_back({st.node,int(input.argument.index)});
+      }
     }
     for (const auto& read : gradient_source::external_reads(st.gradient_inputs, st.extras))
       r.push_back(read);
@@ -807,6 +1040,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           if (r->view.pending) return false;
           continue;
         }
+        const auto* producer=catalogue().find(g[size_t(r->writer())].op);
+        if (producer && producer->deferred_output && dataflow.output(*r)==producer->deferred_output) {
+          // A deferred result is registered at its original node event, not
+          // when an earlier submission publishes another output (such as dX).
+          // A consumer prefix may bind it only after that registration.
+          if (r->writer()>=at) return false;
+          continue;
+        }
         const int ps = stage_of[size_t(r->writer())];
         if (ps >= 0 && p.stages[size_t(ps)].sub == own) return false;  // an unlinked read of its own submission
         if (ps >= 0 ? p.subs[size_t(p.stages[size_t(ps)].sub)].start >= at : r->writer() >= at) return false;
@@ -820,6 +1061,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         if (l < 0 || p.stages[size_t(l)].sub != k) return false;
       const Stage e = local_to(k);
       if (!ready_at(e, sub.start, k)) return false;
+      // Initializers publish at their original node events. A later direct
+      // alias result must not publish first and then be overwritten by them.
+      for (int earlier : sub.stages) {
+        const auto& initialization = p.stages[size_t(earlier)].row_init;
+        if (!initialization) continue;
+        const int64_t storage = row_initialization::view(*initialization).sid;
+        for (const auto& write : writes[size_t(st.node)])
+          if (write.view.sid == storage) return false;
+      }
       // No other node between the start and this stage writes what it reads,
       // or what it writes: an out= target (Normalize's sub_ into the clone
       // recorded just before it) publishes at the submission's results, so a
@@ -828,13 +1078,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       std::unordered_set<int64_t> rd;
       for (const auto& read : outside_reads(e))
         if (const auto* r = dataflow.read(size_t(read.reader), size_t(read.operand))) rd.insert(r->view.sid);
-      for (const auto& write : writes[size_t(st.node)]) rd.insert(write.view.sid);
+      // Act is a logical prologue only: it has no output allocation or
+      // results publication in the executor, and its alias mutation still
+      // executes at the original node event. A clone creating that target
+      // before the event therefore is not an early-publication conflict.
+      // Materialized activation copies are Add stages and keep this barrier.
+      if (st.kind != Kind::Act)
+        for (const auto& write : writes[size_t(st.node)]) rd.insert(write.view.sid);
       for (int i = sub.start; i < st.node; ++i) {
         if (stage_of[size_t(i)] >= 0) continue;
-        // This stage computes separate immutable zero/copy values and stages
-        // BOTH writes at their original events. The owned zero is not a
-        // premature mutation of the buffer this GPU submission reads.
-        if (st.channel_init && size_t(i) == st.channel_init->value.zero) continue;
         for (const auto& write : writes[size_t(i)])
           if (rd.count(write.view.sid)) return false;
       }
@@ -956,7 +1208,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           if (tconv_bwd_ok(cn)) return out.terms.push_back({"dxt", r, operand});
         }
         if (out0 && up_bwd_ok(cn)) return out.terms.push_back({"up", r, operand});
-        if (pool_bwd_ok(cn) && !cn.out.empty() && cn.out[0] && cn.out[0]->sid == t->sid) return out.terms.push_back({"pool", r, operand});
+        if (!p.stripe_pools.count(size_t(c)) && pool_bwd_ok(cn) && !cn.out.empty() && cn.out[0] && cn.out[0]->sid == t->sid)
+          return out.terms.push_back({"pool", r, operand});
         if (k == int(Kind::Epi)) return out.terms.push_back({"stage", r, operand});
         out.terms.push_back({"outside", r, operand});
       };
@@ -1219,7 +1472,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       bool reads = false;
       for (const auto& arg : g[size_t(j)].args)
         tensors(arg, [&](const Tensor& t) { reads = reads || (t.sid == o[0]->sid && producer_of(j, &t) == i); });
-      if (reads && fusing.count(g[size_t(j)].op)) return false;
+      const auto* lowering=catalogue().find(g[size_t(j)].op);
+      if (reads && (fusing.count(g[size_t(j)].op) || (lowering && lowering->check=="activation_backward"))) return false;
     }
     return true;
   };
@@ -1247,10 +1501,18 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         if (k >= 0 && kind == kKindNames[k]) return true;
       return false;
     };
-    st.src = from(i, T(n, size_t(low.link_arg)));
+    const auto source_stage = [&](int argument) {
+      if (argument >= 0 && size_t(argument) < st.input_projections.size())
+        if (const auto& projected = st.input_projections[size_t(argument)]) {
+          const auto& read=row_input_projection::read_value(*projected);
+          return read.producer ? stage_of.at(*read.producer) : -1;
+        }
+      return from(i, T(n, size_t(argument)));
+    };
+    st.src = source_stage(low.link_arg);
     if (low.link_arg2 >= 0) {
-      st.src2 = from(i, T(n, size_t(low.link_arg2)));
-      if ((st.src >= 0 || st.src2 >= 0) && (st.src < 0 || allowed(st.src)) && (st.src2 < 0 || allowed(st.src2))) return "";
+      st.src2 = source_stage(low.link_arg2);
+      if ((st.src < 0 || allowed(st.src)) && (st.src2 < 0 || allowed(st.src2))) return "";
     } else if (allowed(st.src)) {
       return "";
     }
@@ -1269,6 +1531,26 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     if (s) *s = k;
     if (k < 0) return low.label + ": " + (low.why_place.empty() ? "input in another submission" : low.why_place);
     return "";
+  };
+  auto projected_input = [&](size_t reader,size_t argument,bool include_prefix=false) -> std::optional<row_input_projection::Declaration> {
+    const auto* tensor=T(g[reader],argument);
+    const auto* read=dataflow.read(reader,argument);
+    if (!tensor || !read) return std::nullopt;
+    // Batch1 prefixes can be contiguous while still naming only part of a
+    // larger parent. Copy snapshots must retain that parent's exact read role.
+    if (grid_ok(tensor) && (!include_prefix || tensor->strides[0]==tensor->sizes[1]*tensor->strides[1]))
+      return std::nullopt;
+    if (!read->producer) {
+      if (!read->view.pending && channel_slice(tensor)>=0) return row_input_projection::ExternalRead{*read};
+      return std::nullopt;
+    }
+    const int producer=stage_of.at(*read->producer);
+    if (producer<0) return std::nullopt;
+    const auto& source=p.stages[size_t(producer)];
+    const auto* output=dataflow.output_write(*read);
+    const auto* parent=source.row_init ? &row_initialization::view(*source.row_init) : output ? &output->view : nullptr;
+    auto projected=parent ? row_input_projection::project_read(dataflow,reader,argument,*parent) : std::nullopt;
+    return projected ? std::optional<row_input_projection::Declaration>{std::move(*projected)} : std::nullopt;
   };
   // A value that is one number repeated: a 0-d tensor, a stride-0 expand of
   // one element, or the result (as node i read it) of an elementwise op of
@@ -1310,7 +1592,456 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     std::string why;
     const Lowering* low = cat.find(n.op);
     const std::string check = low ? low->check : "";
+    if(n.op=="aten::relu_." && n.out_alias==std::vector<int>{0} && n.args.size()==1) {
+      if(const auto* read=dataflow.read(size_t(i),0);read && read->producer) {
+        const auto dense=p.dense_linears.find(*read->producer);
+        if(dense!=p.dense_linears.end() && dataflow.output(*read)==std::optional<size_t>(0))
+          if(auto op=float_loss_plan::dense_relu(read->view,dense->second)) {
+            p.float_losses.emplace(size_t(i),std::move(*op));
+            p.placement[size_t(i)]="completed compact BF16 ReLU";
+            continue;
+          }
+      }
+    }
+    if (check=="activation_backward" && n.op=="aten::threshold_backward." && n.args.size()==3 &&
+        n.args[2].kind==Value::Scalar && num(n.args[2])==0 && n.out.size()==1 && n.out[0] &&
+        n.out_alias==std::vector<int>{-1}) {
+      const auto* grad=dataflow.read(size_t(i),0);
+      const auto* saved=dataflow.read(size_t(i),1);
+      if (grad && saved && grid_ok(&grad->view) && whole(&saved->view) && whole(&*n.out[0]) &&
+          grad->view.sizes==saved->view.sizes && grad->view.sizes==n.out[0]->sizes &&
+          threshold_backward_rows::ready_mask(*saved)) {
+        bool direct=false;
+        if (grad->producer) {
+          const auto writer=*grad->producer;
+          const int stage=stage_of.at(writer);
+          if (stage>=0 && p.stages[size_t(stage)].kind==Kind::Broadcast &&
+              g[writer].op=="xdna::_broadcast_pixels.out")
+            direct=threshold_backward_rows::direct_gradient(dataflow,*grad,3);
+          else if (p.tiled_pool_backwards.count(writer) ||
+                   (p.stripe_pools.count(writer) && p.stripe_pools.at(writer).backward))
+            direct=threshold_backward_rows::direct_gradient(dataflow,*grad,std::nullopt);
+        }
+        const bool finished=direct || threshold_backward_rows::finished_gradient(g,dataflow,*grad,
+            [&](size_t writer)->const Tensor* {
+              const int stage=stage_of.at(writer);
+              if (stage<0) return nullptr;
+              const auto& init=p.stages[size_t(stage)].row_init;
+              return init ? &row_initialization::view(*init) : nullptr;
+            });
+        const auto& shape=grad->view.sizes;
+        // Match the bounded worker raster before choosing this dedicated
+        // standalone engine. Do not displace fused dX/gradient forms.
+        if (finished && shape[0]>0 && shape[2]>0 && shape[3]>0 &&
+            shape[0]<=8192 && shape[2]<=8192 && shape[3]<=8192 &&
+            threshold_backward_rows::plane_frames(shape[0]*(shape[2]+2)*(shape[3]+2),shape[1]<=64?64:128)) {
+          p.threshold_backward_rows.push_back(size_t(i));
+          p.placement[size_t(i)]="rows: BF16 threshold backward";
+          continue;
+        }
+      }
+    }
+    // Original Float loss events use the same bounded device frame as MSE.
+    // Do not intercept BF16 events, which retain their existing row recipes.
+    if (T(n,0) && T(n,0)->dtype=="Float" &&
+        (n.op=="aten::sub.out" || n.op=="aten::mul.out" || n.op=="aten::div.out" ||
+         n.op=="aten::abs.out" || n.op=="aten::sgn.out" || n.op=="aten::sigmoid.out" ||
+         n.op=="aten::mean." || n.op=="aten::fill_.Scalar" || n.op=="aten::log_sigmoid_forward.")) {
+      using namespace float_loss_plan;
+      std::string reason="Float loss event requires bounded whole operands and output";
+      try {
+        Operation operation{};
+        const bool mean=n.op=="aten::mean.", fill=n.op=="aten::fill_.Scalar", log=n.op=="aten::log_sigmoid_forward.";
+        const bool sub=n.op=="aten::sub.out", mul=n.op=="aten::mul.out", div=n.op=="aten::div.out";
+        operation.mode=mean?Mode::Mean:fill?Mode::Fill:log?Mode::LogSigmoid:sub?Mode::Sub:mul?Mode::Mul:
+          div?Mode::DivCount:n.op=="aten::abs.out"?Mode::Abs:n.op=="aten::sgn.out"?Mode::Sign:Mode::Sigmoid;
+        const bool fresh=mean || log;
+        operation.output_argument=fill?0:sub?3:(mul || div)?2:1;
+        const auto* output=fresh?(n.out.size()>0 && n.out[0]?&*n.out[0]:nullptr):T(n,operation.output_argument);
+        if(!output || !float_device_layout::whole_bytes(*output) || n.out.empty() ||
+            n.out_alias.size()!=n.out.size() || n.out_alias[0]!=(fresh?-1:int(operation.output_argument)))
+          throw std::invalid_argument(reason);
+        const auto* source=T(n,0);
+        const auto bytes=mean?float_device_layout::whole_bytes(*source):float_device_layout::whole_bytes(*output);
+        if(!bytes || !*bytes || (mean && !output->sizes.empty()))
+          throw std::invalid_argument(reason);
+        operation.count=*bytes/4;
+        if(log && (n.out.size()!=2 || n.out_alias[1]!=-1 ||
+            (n.out[1] && (!float_device_layout::whole_bytes(*n.out[1]) || n.out[1]->sizes!=output->sizes))))
+          throw std::invalid_argument(reason);
+        if(sub && (n.args.size()!=4 || num(n.args[2])!=1))throw std::invalid_argument(reason);
+        if(fill) {
+          if(n.args.size()!=2 || n.args[1].kind!=Value::Scalar)throw std::invalid_argument(reason);
+          const float scalar=float(num(n.args[1]));std::memcpy(&operation.literal,&scalar,sizeof scalar);
+        } else {
+          const size_t inputs=(sub || mul)?2:1;
+          for(size_t arg=0;arg<inputs;++arg) {
+            const auto* value=T(n,arg);
+            if(!value || !value->xdna || value->dtype!="Float" || value->offset || !dataflow.read(size_t(i),arg))
+              throw std::invalid_argument(reason);
+            const bool scalar=value->sizes.empty() || (!value->strides.empty() &&
+              std::all_of(value->strides.begin(),value->strides.end(),[](int64_t stride){return stride==0;}));
+            if(!scalar && (!float_device_layout::whole_bytes(*value) || *float_device_layout::whole_bytes(*value)!=*bytes))
+              throw std::invalid_argument(reason);
+            operation.arguments.push_back(arg);operation.scalar_inputs.push_back(scalar);
+          }
+        }
+        const bool stream_map=(operation.mode==Mode::Abs || operation.mode==Mode::Sign || sub || mul) &&
+            std::none_of(operation.scalar_inputs.begin(),operation.scalar_inputs.end(),[](bool scalar){return scalar;});
+        if(operation.count>(mean?size_t(UINT32_MAX):stream_map?size_t(INT32_MAX):values*4096))
+          throw std::invalid_argument(reason);
+        if(div && (n.args.size()!=3 || !T(n,1) || T(n,1)->xdna || T(n,1)->dtype!="Long" || !T(n,1)->sizes.empty()))
+          throw std::invalid_argument(reason);
+        p.float_losses.emplace(size_t(i),std::move(operation));reason.clear();
+      } catch(const std::invalid_argument& error) {reason=error.what();}
+      p.placement[size_t(i)]=reason.empty()?"completed Float loss event":"host: "+reason;
+      continue;
+    }
+    if(check=="float_log_softmax" || check=="float_nll") {
+      using namespace float_ce_plan;
+      std::string reason="CE requires bounded contiguous rank-two rows and checked operands";
+      try {
+        const bool log=check=="float_log_softmax";
+        const bool back=log?n.op=="aten::_log_softmax_backward_data.":n.op=="aten::nll_loss_backward.";
+        const size_t input_index=back?1:0;
+        const auto* input=T(n,input_index);
+        const auto whole=[](const Tensor* t,const std::string& dtype) {
+          if(!t || !t->xdna || t->dtype!=dtype || t->offset!=0 || !contiguous(*t))return false;
+          size_t count=1;
+          for(const auto n:t->sizes){if(n<=0 || size_t(n)>size_t(1<<28)/count)return false;count*=size_t(n);}
+          return count<=size_t(1<<28)/(dtype=="Float"?4:2);
+        };
+        if(!input || (input->dtype!="Float" && input->dtype!="BFloat16") || !whole(input,input->dtype) || input->sizes.size()!=2 ||
+            input->sizes[0]<=0 || input->sizes[1]<=0 ||
+            !dataflow.read(size_t(i),input_index))throw std::invalid_argument(reason);
+        const size_t rows=size_t(input->sizes[0]),classes=size_t(input->sizes[1]);
+        Operation operation{log?(back?Mode::LogSoftmaxBackward:Mode::LogSoftmax):
+            (back?Mode::NllBackward:Mode::NllForward),rows,classes};
+        operation.bf16=input->dtype=="BFloat16";
+        if((operation.bf16 && classes%2) || (log && (rows>4096 || classes>classes_per_frame) && !direct_log_softmax(operation)))
+          throw std::invalid_argument(reason);
+        const auto output_ok=[&](size_t index,const std::vector<int64_t>& sizes) {
+          return index<n.out.size() && n.out[index] && whole(&*n.out[index],input->dtype) &&
+              n.out[index]->sizes==sizes && index<n.out_alias.size() && n.out_alias[index]<0;
+        };
+        if(log) {
+          const size_t dim=back?2:1;
+          if(n.args.size()!=(back?4:3) || n.args[dim].kind!=Value::Scalar ||
+              (num(n.args[dim])!=1 && num(n.args[dim])!=-1) ||
+              (!back && (n.args[2].kind!=Value::Bool || n.args[2].b)) || !output_ok(0,input->sizes))
+            throw std::invalid_argument(reason);
+          if(back) {
+            const auto* grad=T(n,0);const auto* source=dataflow.read(size_t(i),1);
+            if(!grad || !whole(grad,input->dtype) || grad->sizes!=input->sizes ||
+                n.args[3].kind!=Value::Scalar || num(n.args[3])!=int(operation.bf16?at::ScalarType::BFloat16:at::ScalarType::Float) ||
+                !dataflow.read(size_t(i),0) || !source || !source->producer ||
+                !p.float_ce_operations.count(*source->producer) ||
+                p.float_ce_operations.at(*source->producer).mode!=Mode::LogSoftmax)
+              throw std::invalid_argument(reason);
+          }
+        } else {
+          const size_t label=back?2:1,weight=back?3:2,red=back?4:3,ignore=back?5:4;
+          if(n.args.size()!=(back?7:5) || !T(n,label) || !T(n,label)->xdna || T(n,label)->dtype!="Long" ||
+              T(n,label)->offset!=0 || !contiguous(*T(n,label)) || T(n,label)->sizes!=std::vector<int64_t>{int64_t(rows)} ||
+              !dataflow.read(size_t(i),label) || n.args[red].kind!=Value::Scalar ||
+              n.args[ignore].kind!=Value::Scalar)throw std::invalid_argument(reason);
+          const auto r=num(n.args[red]);
+          const auto k=n.args[ignore].scalar_int;
+          if(r<0 || r>2 || r!=std::floor(r) || !k)throw std::invalid_argument(reason);
+          operation.reduction=Reduction(int(r));operation.ignore=*k;
+          if(operation.bf16 && (operation.reduction==Reduction::None || n.args[weight].kind!=Value::None))
+            throw std::invalid_argument(reason);
+          if(const auto* w=T(n,weight)) {
+            if(!float_device_layout::whole_bytes(*w) || w->sizes!=std::vector<int64_t>{int64_t(classes)} ||
+                !dataflow.read(size_t(i),weight))throw std::invalid_argument(reason);
+            operation.weighted=true;
+          } else if(n.args[weight].kind!=Value::None)throw std::invalid_argument(reason);
+          const auto expected=back?input->sizes:(operation.reduction==Reduction::None?std::vector<int64_t>{int64_t(rows)}:std::vector<int64_t>{});
+          if(!output_ok(0,expected) || (!back && !output_ok(1,{})))throw std::invalid_argument(reason);
+          if(back) {
+            const auto* grad=T(n,0);const auto* total=T(n,6);
+            const auto grad_shape=operation.reduction==Reduction::None?std::vector<int64_t>{int64_t(rows)}:std::vector<int64_t>{};
+            if(!grad || !total || !whole(grad,input->dtype) || !whole(total,input->dtype) ||
+                grad->sizes!=grad_shape || !total->sizes.empty() || !dataflow.read(size_t(i),0) || !dataflow.read(size_t(i),6))
+              throw std::invalid_argument(reason);
+            operation.literal_gradient_producer=float_scalar_literal::producer(g,dataflow,cat.value_writes,*dataflow.read(size_t(i),0));
+          }
+        }
+        if(!log && !direct_nll(operation))throw std::invalid_argument("NLL weight table or row exceeds direct NLL coverage");
+        p.float_ce_operations.emplace(size_t(i),operation);reason.clear();
+      } catch(const std::invalid_argument& error){reason=error.what();}
+      p.placement[size_t(i)]=reason.empty()?"completed Float CE":"host: "+reason;
+      continue;
+    }
+    // Rank-zero arithmetic of whole device scalars (scalar_fold_plan.h). Only
+    // operations whose tensor operands are all rank zero come here; they had
+    // no image engine before either.
+    if(check=="add" && (n.op=="aten::add.Tensor" || n.op=="aten::div.Tensor" || n.op=="aten::div.out") &&
+        T(n,0) && T(n,0)->xdna && T(n,0)->sizes.empty() && n.args.size()>=2 &&
+        (n.args[1].kind==Value::Scalar || (T(n,1) && T(n,1)->sizes.empty()))) {
+      using namespace scalar_fold_plan;
+      std::string reason="scalar fold requires whole FP32 operands for a sum, or an exact integer divisor and a BF16 quotient";
+      const auto whole=[](const Tensor* t,const char* dtype) {
+        return t && t->xdna && t->dtype==dtype && t->sizes.empty() && t->offset==0;
+      };
+      const bool add=n.op=="aten::add.Tensor",out=n.op=="aten::div.out";
+      const auto* result=out?(n.args.size()==3?T(n,2):nullptr):(n.out.size()==1 && n.out[0]?&*n.out[0]:nullptr);
+      const auto* read0=dataflow.read(size_t(i),0);
+      std::optional<Operation> operation;
+      if(add && n.args.size()==3 && num(n.args[2])==1.0 && whole(T(n,0),"Float") && whole(T(n,1),"Float") &&
+          whole(result,"Float") && (n.out_alias.empty() || n.out_alias[0]<0) && read0 && dataflow.read(size_t(i),1)) {
+        operation=Operation{scalar_fold_plan::Kind::Add};
+      } else if(!add && (whole(T(n,0),"Float") || whole(T(n,0),"BFloat16")) && whole(result,"BFloat16") &&
+          read0 && n.out_alias.size()==1 && n.out_alias[0]==(out?2:-1) &&
+          (n.args[1].kind==Value::Scalar ? exact_divisor(num(n.args[1])).has_value() : !T(n,1)->xdna)) {
+        operation=Operation{scalar_fold_plan::Kind::Divide,T(n,0)->dtype=="BFloat16"};
+        if(n.args[1].kind==Value::Scalar)operation->divisor=exact_divisor(num(n.args[1]));
+        operation->literal_producer=float_scalar_literal::producer(g,dataflow,cat.value_writes,*read0);
+      }
+      if(operation) {
+        for(size_t argument=0;argument<(add?2u:1u);++argument)
+          if(const auto* read=dataflow.read(size_t(i),argument);read && read->producer && read->producer!=operation->literal_producer)
+            required.insert(*read->producer);
+        p.scalar_folds.emplace(size_t(i),*operation);reason.clear();
+      }
+      p.placement[size_t(i)]=reason.empty()?"completed scalar fold":"host: "+reason;
+      continue;
+    }
+    if(check=="float_mse" && T(n,n.op=="aten::mse_loss_backward."?1:0) &&
+        T(n,n.op=="aten::mse_loss_backward."?1:0)->dtype=="BFloat16") {
+      std::string reason="BF16 MSE requires whole NCHW mean rows and an exact divisor";
+      const bool back=n.op=="aten::mse_loss_backward.";
+      const size_t self=back?1:0,other=back?2:1,red=back?3:2;
+      const auto* x=T(n,self);const auto* y=T(n,other);
+      const auto whole=[](const Tensor* t) {
+        return t && t->xdna && t->dtype=="BFloat16" && t->offset==0 && contiguous(*t) &&
+            std::all_of(t->sizes.begin(),t->sizes.end(),[](int64_t d){return d>0;});
+      };
+      if(n.args.size()==red+1 && n.args[red].kind==Value::Scalar && num(n.args[red])==1 &&
+          whole(x) && whole(y) && x->sizes.size()==4 && x->sizes==y->sizes &&
+          (back || x->sizes[1]<=4096) && x->sizes[1]<(1<<24) && n.out.size()==1 && n.out[0] && whole(&*n.out[0]) &&
+          n.out_alias.size()==1 && n.out_alias[0]<0 && dataflow.read(size_t(i),self) && dataflow.read(size_t(i),other) &&
+          n.out[0]->sizes==(back?x->sizes:std::vector<int64_t>{})) {
+        try {
+          const auto& s=x->sizes;
+          const auto count=adam_layout::layout_product(adam_layout::layout_product(s[0],s[1]),adam_layout::layout_product(s[2],s[3]));
+          if(count>(1<<24))throw std::invalid_argument(reason);
+          std::optional<size_t> literal;
+          if(back) {
+            const auto* seed=T(n,0);const auto* read=dataflow.read(size_t(i),0);
+            if(!whole(seed) || !seed->sizes.empty() || !read)throw std::invalid_argument(reason);
+            literal=float_scalar_literal::producer(g,dataflow,cat.value_writes,*read);
+          }
+          p.bf16_mse_operations.emplace(size_t(i),bf16_mse_plan::Operation{{s[0],s[1],s[2],s[3]},back,literal});
+          reason.clear();
+        } catch(const std::invalid_argument& error){reason=error.what();}
+          catch(const std::overflow_error& error){reason=error.what();}
+      }
+      p.placement[size_t(i)]=reason.empty()?"completed BF16 MSE":"host: "+reason;
+      continue;
+    }
+    if (check == "float_mse") {
+      using namespace float_loss_plan;
+      std::string reason="Float MSE requires equal whole contiguous operands and supported reduction";
+      try {
+        const bool back=n.op=="aten::mse_loss_backward.";
+        const size_t self=back?1:0,other=back?2:1,red=back?3:2;
+        if(n.args.size()!=red+1 || n.args[red].kind!=Value::Scalar || !T(n,self) || !T(n,other) ||
+            !float_device_layout::whole_bytes(*T(n,self)) || !float_device_layout::whole_bytes(*T(n,other)) ||
+            T(n,self)->sizes!=T(n,other)->sizes || !dataflow.read(size_t(i),self) || !dataflow.read(size_t(i),other) ||
+            n.out.size()!=1 || !n.out[0] || !float_device_layout::whole_bytes(*n.out[0]) ||
+            (!n.out_alias.empty() && n.out_alias[0]>=0))throw std::invalid_argument(reason);
+        const double r=num(n.args[red]);
+        if(r<0 || r>2 || r!=std::floor(r))throw std::invalid_argument(reason);
+        const auto reduction=Reduction(int(r));
+        const auto bytes=*float_device_layout::whole_bytes(*T(n,self));
+        const size_t count=bytes/4;
+        if(count>size_t(INT32_MAX))throw std::invalid_argument("Float MSE exceeds the signed i32 streaming count ABI");
+        const auto expected=(!back && reduction!=Reduction::None)?std::vector<int64_t>{}:T(n,self)->sizes;
+        if(n.out[0]->sizes!=expected)throw std::invalid_argument(reason);
+        std::optional<size_t> literal_gradient;
+        if(back) {
+          const auto* grad=T(n,0);
+          if(!grad || !float_device_layout::whole_bytes(*grad) || !dataflow.read(size_t(i),0) ||
+              grad->sizes!=(reduction==Reduction::None?T(n,self)->sizes:std::vector<int64_t>{}))
+            throw std::invalid_argument(reason);
+          literal_gradient=float_scalar_literal::producer(g,dataflow,cat.value_writes,*dataflow.read(size_t(i),0));
+        }
+        p.float_losses.emplace(size_t(i),Operation{back?Mode::Backward:Mode::Forward,reduction,count,{},literal_gradient});
+        reason.clear();
+      } catch(const std::invalid_argument& error){reason=error.what();}
+      p.placement[size_t(i)]=reason.empty()?"completed Float MSE":"host: "+reason;
+      continue;
+    }
+    if(check=="float_cast" || (check=="channel_init" && T(n,0) && T(n,1) && T(n,0)->dtype!=T(n,1)->dtype &&
+        ((T(n,0)->dtype=="BFloat16" && T(n,1)->dtype=="Float") ||
+         (T(n,0)->dtype=="Float" && T(n,1)->dtype=="BFloat16")))) {
+      using namespace float_loss_plan;
+      std::string reason="Float cast requires whole contiguous views and a bounded device layout";
+      const bool fresh=check=="float_cast";
+      const auto* source=T(n,0);const auto* target=fresh?(n.out.size()==1 && n.out[0]?&*n.out[0]:nullptr):T(n,1);
+      const auto canonical=[](const Tensor* t){return t && t->xdna && t->offset==0 && contiguous(*t) &&
+          std::all_of(t->sizes.begin(),t->sizes.end(),[](int64_t d){return d>0;});};
+      if(canonical(source) && canonical(target) && source->sizes==target->sizes && source->sid!=target->sid &&
+          ((source->dtype=="BFloat16" && target->dtype=="Float") ||
+           (source->dtype=="Float" && target->dtype=="BFloat16")) &&
+          n.out_alias.size()==1 && n.out_alias[0]==(fresh?-1:1) && dataflow.read(size_t(i),0)) {
+        const auto* value=source->dtype=="Float"?source:target;
+        const auto& s=source->sizes;
+        const bool direct_raster=fresh && s.size()==4 && s[1]==3;
+        if(auto bytes=float_device_layout::whole_bytes(*value);bytes &&
+            (*bytes/4<=values*4096 || (direct_raster && *bytes/4<=size_t(INT32_MAX)/128))) {
+          const bool image=s.size()==4;
+          const bool flat=!image;
+          const bool scalar_narrow=s.empty() && source->dtype=="Float";
+          if(!flat || scalar_narrow || (!s.empty() && fresh && (source->dtype=="BFloat16" || (*bytes/4)%2==0))) {
+            std::array<int64_t,4> shape{};
+            if(image)shape={s[0],s[1],s[2],s[3]};
+            p.float_losses.emplace(size_t(i),Operation{source->dtype=="Float"?Mode::Narrow:Mode::Widen,
+                Reduction::None,*bytes/4,shape,std::nullopt,flat});
+            reason.clear();
+          }
+        }
+      }
+      p.placement[size_t(i)]=reason.empty()?"completed Float cast":"host: "+reason;
+      continue;
+    }
+    if (check == "dense_linear") {
+      try {
+        if(n.op=="xdna::_dense_linear_backward.") {
+          const auto* x=T(n,0);const auto* dy=T(n,1);const auto* w=T(n,2);
+          if(n.args.size()!=6 || !x || !dy || !w || !x->xdna || !dy->xdna || !w->xdna ||
+             x->dtype!="BFloat16" || dy->dtype!="BFloat16" || w->dtype!="BFloat16" ||
+             x->offset || dy->offset || w->offset || !contiguous(*x) || !contiguous(*dy) || !contiguous(*w) ||
+             w->sizes.size()!=2 || n.args[3].kind!=Value::Ints || n.args[4].kind!=Value::Bool || n.args[5].kind!=Value::Bool)
+            throw std::invalid_argument("invalid dense backward views");
+          const bool folded=!n.args[3].ints.empty();
+          dense_linear::Logical op(folded?n.args[3].ints:x->sizes,w->sizes[1],w->sizes[0],0,false,folded);
+          if(op.batch<=0 || x->sizes!=op.shape || dy->sizes!=op.result || (!n.args[4].b && !n.args[5].b))
+            throw std::invalid_argument("invalid dense backward logical shape");
+          op.selected=dense_order(*w,op.weight);
+          p.dense_backwards.emplace(size_t(i),dense_linear::Backward{std::move(op),n.args[4].b,n.args[5].b});
+          p.placement[size_t(i)]="dense Linear paired backward original event";
+          continue;
+        }
+        const auto whole=[](const Tensor* t) {
+          return t && t->sid>=0 && t->xdna && t->dtype=="BFloat16" && t->offset==0 && contiguous(*t);
+        };
+        const auto* x=T(n,0); const auto* w=T(n,1); const auto* b=T(n,2); const auto* root=T(n,3);
+        if(n.args.size()!=7 || !whole(x) || !whole(w) || !whole(root) || w->sid!=root->sid || w->sizes!=root->sizes ||
+           w->sizes.size()!=2 || n.args[4].kind!=Value::Ints || n.args[5].kind!=Value::Scalar ||
+           (n.args[5].num!=0 && n.args[5].num!=1) || n.args[6].kind!=Value::Bool ||
+           (b && (!whole(b) || b->sizes!=std::vector<int64_t>{w->sizes[0]})))
+          throw std::invalid_argument("unsupported dense Linear operand views");
+        dense_linear::Logical op(n.args[4].ints,w->sizes[1],w->sizes[0],int64_t(n.args[5].num),b!=nullptr,n.args[6].b);
+        if(op.batch<=0 || x->sizes!=op.input_shape() || n.out.size()!=1 || !n.out[0] || n.out[0]->sizes!=op.output_shape())
+          throw std::invalid_argument("dense Linear logical shape mismatch or empty stage");
+        op.selected=dense_order(*root,op.weight);
+        p.dense_linears.emplace(size_t(i),std::move(op));
+        p.placement[size_t(i)]="dense Linear original event";
+      } catch(const std::invalid_argument& e) {p.placement[size_t(i)]=std::string("host: ")+e.what();}
+        catch(const std::overflow_error& e) {p.placement[size_t(i)]=std::string("host: ")+e.what();}
+      continue;
+    }
+    if (check == "image_linear") {
+      std::string reason="image Linear: outside canonical logical image-root contract";
+      try {
+        const auto canonical=[](const Tensor* t) {
+          return t && t->xdna && t->dtype=="BFloat16" && t->offset==0 && contiguous(*t) &&
+              std::all_of(t->sizes.begin(),t->sizes.end(),[](int64_t n){return n>0;});
+        };
+        if(n.args.size()!=6 || n.args[3].kind!=Value::Ints || n.args[3].ints.size()!=4 ||
+            n.args[4].kind!=Value::Scalar || n.args[5].kind!=Value::Scalar || !canonical(T(n,0)) ||
+            n.out.size()!=1 || !canonical(n.out[0]?&*n.out[0]:nullptr))throw std::invalid_argument(reason);
+        const auto outputs=num(n.args[4]),direction=num(n.args[5]);
+        if(outputs<1 || outputs>INT32_MAX || outputs!=std::floor(outputs) || direction<0 || direction>3 || direction!=std::floor(direction))
+          throw std::invalid_argument(reason);
+        const auto& s=n.args[3].ints;
+        image_linear::Plan operation{{{s[0],s[1],s[2],s[3]},int64_t(outputs)},image_linear::Direction(int64_t(direction)),T(n,2)!=nullptr};
+        const std::vector<int64_t> image{s[0],s[1],s[2],s[3]},compact{s[0],int64_t(outputs),1,1};
+        if(T(n,0)->sizes!=(direction==0?image:compact))throw std::invalid_argument(reason);
+        if(direction<3) {
+          const auto* other=T(n,1);const auto expected=direction==2?image:
+              std::vector<int64_t>{int64_t(outputs),operation.root.columns.logical_columns()};
+          if(!canonical(other) || other->sizes!=expected)throw std::invalid_argument(reason);
+        } else if(n.args[1].kind!=Value::None)throw std::invalid_argument(reason);
+        if(const auto* bias=T(n,2);bias && (!canonical(bias) || direction!=0 || bias->sizes!=std::vector<int64_t>{int64_t(outputs)}))
+          throw std::invalid_argument(reason);
+        const auto expected=direction==0?compact:direction==1?image:direction==2?
+            std::vector<int64_t>{int64_t(outputs),operation.root.columns.logical_columns()}:std::vector<int64_t>{int64_t(outputs)};
+        if(n.out[0]->sizes!=expected || !dataflow.read(size_t(i),0) ||
+            (direction<3 && !dataflow.read(size_t(i),1)) || (operation.bias && !dataflow.read(size_t(i),2)) ||
+            (!n.out_alias.empty() && n.out_alias[0]>=0))throw std::invalid_argument(reason);
+        p.image_linears.emplace(size_t(i),std::move(operation));reason.clear();
+      } catch(const std::invalid_argument& error){reason=error.what();}
+        catch(const std::overflow_error& error){reason=error.what();}
+      p.placement[size_t(i)]=reason.empty()?"completed image Linear":reason;
+      continue;
+    }
+    if (check == "adaptive_average") {
+      const bool back=n.op=="aten::_adaptive_avg_pool2d_backward.";
+      const auto* x=T(n,back?1:0);const auto* dy=back?T(n,0):nullptr;
+      const bool is_float=x && x->dtype=="Float";
+      const auto canonical=[is_float](const Tensor* t) {
+        if(!t || t->sizes.size()!=4 ||
+           (is_float ? !float_device_layout::whole_bytes(*t) : !whole(t)) ||
+           std::any_of(t->sizes.begin(),t->sizes.end(),[](int64_t n){return n<=0 || n>INT32_MAX;}))return false;
+        return t->strides==std::vector<int64_t>{t->sizes[1]*t->sizes[2]*t->sizes[3],
+            t->sizes[2]*t->sizes[3],t->sizes[3],1};
+      };
+      // Distinguish degenerate channels-last strides too: ATen's backward
+      // channels-last path has different division/rounding boundaries.
+      std::string reason="adaptive average: canonical whole NCHW grids of one supported dtype required";
+      if(canonical(x) && (!back || canonical(dy)) &&
+          !n.out.empty() && n.out[0] && canonical(&*n.out[0]) &&
+          (n.out_alias.empty() || n.out_alias[0]<0) && dataflow.read(size_t(i),0)) {
+        try {
+          const auto& target=back?dy->sizes:n.out[0]->sizes;
+          if(target[0]!=x->sizes[0] || target[1]!=x->sizes[1] ||
+             (back && n.out[0]->sizes!=x->sizes) ||
+             (!back && (n.args.size()!=2 || n.args[1].ints!=std::vector<int64_t>{target[2],target[3]})))
+            throw std::invalid_argument("adaptive average output geometry mismatch");
+          const std::array<int64_t,4> shape{x->sizes[0],x->sizes[1],x->sizes[2],x->sizes[3]};
+          auto& operations=is_float?p.adaptive_float_pools:p.adaptive_pools;
+          operations.emplace(size_t(i),adaptive_pool::SweepPlan(shape,target[2],target[3],back));
+          reason.clear();
+        } catch(const std::invalid_argument& error){reason=error.what();}
+          catch(const std::overflow_error& error){reason=error.what();}
+      }
+      p.placement[size_t(i)]=reason.empty()?"completed adaptive average":("host: "+reason);
+      continue;
+    }
+    if (check=="scalar_norm") {
+      const auto* input=T(n,0);
+      const auto* output=n.args.size()==6?T(n,5):nullptr;
+      if(input && input->xdna && input->dtype=="BFloat16" &&
+         (n.args.size()==5 || (n.args.size()==6 && output && output->xdna && output->dtype=="BFloat16" &&
+          output->sizes.empty() && output->strides.empty() && output->offset==0)) &&
+         n.args[1].kind==Value::Scalar && num(n.args[1])==2 && n.args[2].kind==Value::None &&
+         n.args[3].kind==Value::Bool && !n.args[3].b && n.args[4].kind==Value::None) {
+        p.scalar_norms.push_back(size_t(i));
+        p.placement[size_t(i)]="gradient_norm: default BF16 L2 scalar";
+      } else p.placement[size_t(i)]="host: scalar norm arguments outside default BF16 L2";
+      continue;
+    }
+    auto uniform_rows = check == "add" ? row_initialization::declare_uniform(g, dataflow, size_t(i)) : std::nullopt;
+    if (uniform_rows && !grid_ok(&uniform_rows->target.view)) uniform_rows.reset();
     // Dropping a dX stage does not erase its requested weight gradient.
+    if (check == "pixel_weight_gradient" && n.args.size()==5 && whole(T(n,0)) && whole(T(n,1)) && whole(T(n,2))) {
+      auto dimension=[&](size_t index) {
+        const double value=num(n.args[index]);
+        return n.args[index].kind==Value::Scalar && value>=1 && value<=kMaxStageChannels && value==std::floor(value)
+            ? int64_t(value) : int64_t(0);
+      };
+      const auto channels=dimension(3),pixels=dimension(4);
+      if (channels && pixels) {
+        const auto shape=[](const Tensor& tensor){return dw_stream::Shape{tensor.sizes[0],tensor.sizes[1],tensor.sizes[2],tensor.sizes[3]};};
+        const dw_operand_geometry::Request request{shape(*T(n,1)),shape(*T(n,0)),shape(*T(n,2)),1,0,false};
+        if (auto pixel=dw_execution::declare_pixel(request,pixel_columns::Layout(channels,pixels),conv3x3w_strips,
+                                                  program_stream::catalogue()))
+          p.dw_declarations.push_back({i,gradient_source::dx_operands(i),std::move(*pixel)});
+      }
+    }
     if (check == "convolution_backward") {
       if (auto native = native_dw_geometry(n))
         p.dw_declarations.push_back({i, gradient_source::dx_operands(i), std::move(*native)});
@@ -1335,7 +2066,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         st.kind = Kind::Conv;
         // A stride-2 conv runs in its output grid's submission; its input is
         // read (by the phase run) from outside it.  An im2col conv reads its
-        // input from the host (im2col_operands): an outside input (the image:
+        // input from the host (im2col_input): an outside input (the image:
         // far fewer channels than the native taps read), or a kernel the
         // native taps do not have.
         st.im2col = im2col_node(n) && (from(i, T(n, 0)) < 0 || !native_conv_reason(n).empty());
@@ -1357,22 +2088,94 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         // transposed: the double one).
         if (why.empty() && place(st, "fwd", grid_of(*n.out[0]), {}, low->needs) < 0) why = "conv: input not ready for a submission";
       }
+    } else if (check == "pixel_weight_gradient") {
+      why="pixel weight gradient: deferred dW";
     } else if (check == "max_pool") {
       bool by_max = false;
       why = pool_reason(n, &by_max);
-      if (why.empty()) {
+      const auto shape=pool_shape(n.args);
+      const auto* input=T(n,0);
+      const bool adaptive_next = size_t(i)+1<g.size() &&
+          g[size_t(i)+1].op=="aten::_adaptive_avg_pool2d." &&
+          dataflow.read(size_t(i)+1,0) && dataflow.read(size_t(i)+1,0)->producer==size_t(i);
+      const bool wide_tiled = input && input->sizes.size()==4 && input->sizes[3]>96 &&
+          (input->sizes[1]==64 || input->sizes[1]==128);
+      // The terminal half-grid has no following convolution to supply geometry.
+      const bool terminal_tiled = why.empty() && adaptive_next && input && input->sizes[1]==512;
+      const auto stripe=max_pool_plan::describe(n,false);
+      const bool split_max=by_max && shape && shape->s==2;
+      // Replace split-max's per-block streams by one stripe: at the event
+      // the executor borrows completed rows or feeds a compact NCHW BO.
+      const auto* pool_read=dataflow.read(size_t(i),0);
+      if ((split_max || wide_tiled || terminal_tiled || !why.empty()) && stripe && pool_read && max_pool_plan::fits(*stripe) &&
+          (max_pool_plan::candidate_raster(pool_read,false) || (!pool_read->view.pending && max_pool_plan::compact_forward(*stripe)))) {
+        p.stripe_pools.emplace(size_t(i),*stripe);
+        p.placement[size_t(i)]="completed max pool stripe";why.clear();
+      } else if(((!why.empty() && wide_tiled) || terminal_tiled) && shape && input && shape->k==2 && shape->s==2 && shape->p==0 &&
+          whole(input) && input->sizes[2]%2==0 && input->sizes[3]%2==0 && dataflow.read(size_t(i),0)) {
+        p.tiled_pools.emplace(size_t(i),*dataflow.read(size_t(i),0));
+        p.placement[size_t(i)]="completed tiled pool";why.clear();
+      } else if (split_max) {
+        why = "pool: split-max retired; stripe needs supported geometry and completed rows or a word-aligned compact NCHW allocation";
+      } else if (why.empty()) {
         st.kind = Kind::Pool;
         if (place(st, "fwd", grid_of(*n.out[0]), {}, low->needs | (by_max ? fragment_bit("max") : 0u)) < 0) {
           why = "pool: input not ready for a submission";
         }
+      } else if (stripe && !max_pool_plan::fits(*stripe)) {
+        why = "pool: stripe exceeds core/row limits or has no vertical input; general tap sweep not implemented";
+      } else if (stripe && !max_pool_plan::candidate_raster(dataflow.read(size_t(i),0),false)) {
+        why = "pool: stripe source is not a resident whole BF16 raster";
+      }
+    } else if(check=="max_pool_backward") {
+      const auto* gradient=T(n,0);const auto* input=T(n,1);const auto* indices=T(n,7);
+      why="pool backward: outside whole BF16 stripe and tiled index contracts";
+      const auto stripe=max_pool_plan::describe(n,true);
+      const auto* owner_read=dataflow.read(size_t(i),7);
+      const auto matching_owner=[&] {
+        if (!stripe || !owner_read) return false;
+        const auto signature=stripe->signature();
+        if (!owner_read->producer)
+          return !owner_read->view.pending && owner_read->view.pool_stripe_signature==
+              std::vector<int64_t>(signature.begin(),signature.end());
+        const auto owner=p.stripe_pools.find(*owner_read->producer);
+        const auto* write=dataflow.output_write(*owner_read);
+        const auto* output=write ? std::get_if<step_graph::Output>(&write->origin) : nullptr;
+        return owner!=p.stripe_pools.end() && !owner->second.backward && output && output->index==1 &&
+            owner->second.signature()==signature;
+      };
+      if (stripe && max_pool_plan::fits(*stripe) && matching_owner()) {
+        p.stripe_pools.emplace(size_t(i),*stripe);
+        p.placement[size_t(i)]="completed max pool stripe backward";why.clear();
+      } else if(!pool_bwd_ok(n) && n.args.size()>=8 && whole(gradient) && whole(input) && indices &&
+          (input->sizes[1]==64 || input->sizes[1]==128) && input->sizes[3]>96 &&
+          input->sizes[0]==gradient->sizes[0] && input->sizes[1]==gradient->sizes[1] &&
+          input->sizes[2]==2*gradient->sizes[2] && input->sizes[3]==2*gradient->sizes[3] &&
+          indices->xdna && indices->dtype=="Long" && indices->sizes==gradient->sizes && indices->offset==0 && contiguous(*indices) &&
+          ints_are(n.args[2],2) && (n.args[3].ints.empty() || ints_are(n.args[3],2)) && ints_are(n.args[4],0) &&
+          ints_are(n.args[5],1) && num(n.args[6])==0 && !n.out.empty() && n.out[0] &&
+          whole(&*n.out[0]) && n.out[0]->sizes==input->sizes && (n.out_alias.empty() || n.out_alias[0]<0)) {
+        const auto* dy=dataflow.read(size_t(i),0);const auto* x=dataflow.read(size_t(i),1);const auto* ix=dataflow.read(size_t(i),7);
+        if(dy && x && ix && (ix->producer?p.tiled_pools.count(*ix->producer)!=0:!ix->view.pending)) {
+          p.tiled_pool_backwards.emplace(size_t(i),std::array<step_graph::Read,3>{*dy,*x,*ix});
+          p.placement[size_t(i)]="completed tiled pool backward";why.clear();
+        }
+      }
+      if (!why.empty() && stripe) {
+        if (!matching_owner())
+          why="pool backward: no matching stamped stripe indices; arbitrary-index stable scatter not implemented";
+        else if (!max_pool_plan::fits(*stripe))
+          why="pool backward: stripe exceeds core/row limits; general tap sweep not implemented";
       }
     } else if (check == "batch_norm") {
       const bool train = n.args.size() >= 8 && num(n.args[5]) != 0;
       st.kind = Kind::Bn;
       if (!train) why = "BN: eval mode";
       else if (const int64_t c = T(n, 0) ? T(n, 0)->sizes[1] : 0;
-               !per_channel(T(n, 1), c) || !per_channel(T(n, 2), c) || !per_channel(T(n, 3), c) ||
-               !per_channel(T(n, 4), c)) {
+               !per_channel(T(n, 1), c) || !per_channel(T(n, 2), c) ||
+               // The runtime accepts a pair of running statistics or neither.
+               ((n.args[3].kind != Value::None || n.args[4].kind != Value::None) &&
+                (!per_channel(T(n, 3), c) || !per_channel(T(n, 4), c)))) {
         why = "BN: parameters not bf16 per channel";
       } else if (why = linked(st, *low, n); why.empty() && p.stages[size_t(st.src)].tconv) {
         why = "BN: of a transposed conv";  // TODO: stats over the merged rows
@@ -1380,6 +2183,81 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         why = "BN: its conv has unary exports";  // exports and statistics are exclusive per stream
       }
       if (why.empty()) why = place_linked(st, *low, n);
+    } else if (check == "pixel_linear") {
+      st.kind=Kind::Conv;
+      const auto* input=T(n,0);const auto* weight=T(n,1);
+      if (!whole(input) || !whole(weight) || n.args.size()!=6 || n.out.size()!=1 || !n.out[0])
+        why="pixel Linear: needs whole BF16 compact input and original weights";
+      else {
+        try {
+          auto dimension=[&](size_t index) {
+            const double value=num(n.args[index]);
+            if (n.args[index].kind!=Value::Scalar || value<1 || value>kMaxStageChannels || value!=std::floor(value))
+              throw std::invalid_argument("invalid pixel dimension");
+            return int64_t(value);
+          };
+          if (n.args[5].kind!=Value::Bool) throw std::invalid_argument("invalid pixel matrix direction");
+          const bool direction=n.args[5].b;
+          st.pixel_matrix.emplace(dw_stream::Shape{weight->sizes[0],weight->sizes[1],weight->sizes[2],weight->sizes[3]},
+              pixel_columns::Layout(dimension(3),dimension(4)),
+              direction?pixel_linear::Direction::Transpose:pixel_linear::Direction::Forward);
+          const auto expected=st.pixel_matrix->output_shape({input->sizes[0],input->sizes[1],input->sizes[2],input->sizes[3]});
+          if (n.out[0]->sizes!=std::vector<int64_t>(expected.begin(),expected.end()))
+            throw std::invalid_argument("invalid pixel matrix output");
+        } catch (const std::invalid_argument& error) { why=std::string("pixel Linear: ")+error.what(); }
+      }
+      if (why.empty()) {
+        st.src=from(i,input);
+        if (place(st,low->executor,grid_of(*n.out[0]),{},low->needs)<0) why="pixel Linear: input not ready";
+      }
+    } else if (check == "fold_pixels") {
+      st.kind = Kind::Fold;
+      const auto* x = T(n, 0);
+      if (!whole(x) || !window_stream::spatial_channels(x->sizes[0], x->sizes[1], x->sizes[2], x->sizes[3], kMaxStageChannels)) {
+        why = "pixel fold: unsupported grid, channel chunks or DMA extent";
+      } else if (n.out.size() != 1 || !n.out[0] || n.out[0]->sizes != std::vector<int64_t>{
+                     x->sizes[0], window_stream::folded_channels(x->sizes[1], x->sizes[2], x->sizes[3]), 1, 1}) {
+        why = "pixel fold: invalid output geometry";
+      } else if (place(st, low->executor, grid_of(*n.out[0]), {}, low->needs) < 0) {
+        why = "pixel fold: input not ready";
+      }
+    } else if (check == "unfold_pixels") {
+      st.kind = Kind::Broadcast;
+      const auto* x = T(n, 0);
+      auto dimension = [&](size_t argument, int64_t maximum) {
+        if (n.args.size() <= argument || n.args[argument].kind != Value::Scalar) return int64_t(0);
+        const double value = num(n.args[argument]);
+        return value >= 1 && value <= maximum && std::floor(value) == value ? int64_t(value) : int64_t(0);
+      };
+      const int64_t channels = dimension(1, kMaxStageChannels), height = dimension(2, 64), width = dimension(3, kMaxStageChannels);
+      const auto padded = whole(x) ? window_stream::spatial_channels(x->sizes[0], channels, height, width, kMaxStageChannels)
+                                   : std::nullopt;
+      if (!padded || x->sizes[2] != 1 || x->sizes[3] != 1 || x->sizes[1] != *padded * height * width ||
+          n.out.size() != 1 || !n.out[0] || n.out[0]->sizes != std::vector<int64_t>{x->sizes[0], channels, height, width}) {
+        why = "inverse pixel fold: unsupported source or output geometry";
+      } else {
+        const int64_t stride = channels <= 64 ? 64 : 128;
+        st.pixel_unfold.emplace(window_stream::PixelCopyGeometry{x->sizes[0], height, width, stride / 64, stride}, channels);
+        if (place(st, low->executor, grid_of(*n.out[0]), {}, low->needs) < 0)
+          why = "inverse pixel fold: input not ready";
+      }
+    } else if (check == "broadcast_pixels") {
+      st.kind = Kind::Broadcast;
+      const auto* x = T(n, 0);
+      const auto* out = T(n, 3);
+      const auto extent = [&](size_t argument, int64_t limit) {
+        if (n.args.size() <= argument || n.args[argument].kind != Value::Scalar) return int64_t(0);
+        const double value = num(n.args[argument]);
+        return value >= 1 && value <= limit && std::floor(value) == value ? int64_t(value) : int64_t(0);
+      };
+      const int64_t height = extent(1, 64), width = extent(2, kMaxStageChannels);
+      if (!whole(x) || x->sizes[2] != 1 || x->sizes[3] != 1 ||
+          !window_stream::spatial_channels(x->sizes[0], x->sizes[1], height, width, kMaxStageChannels) || !whole(out) ||
+          out->sizes != std::vector<int64_t>{x->sizes[0], x->sizes[1], height, width}) {
+        why = "pixel broadcast: unsupported grid, channels or destination";
+      } else if (place(st, low->executor, grid_of(*out), {}, low->needs) < 0) {
+        why = "pixel broadcast: input not ready";
+      }
     } else if (check == "mean") {
       st.kind = Kind::Mean;
       const auto* x = T(n, 0);
@@ -1392,6 +2270,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         // Any width: the sum stream sums per 128-channel block (reduce over
         // one or two planes), the executor adds the blocks' sums.
         why = "mean: input not a bf16 grid";
+      } else if (!st.total && x->sizes[0] * x->sizes[1] * x->sizes[2] * x->sizes[3] > (int64_t(1) << 24)) {
+        why = "mean: count exceeds the device fold's exact FP32 division";
       } else if (why = linked(st, *low, n); why.empty()) {
         const int src = st.src;
         if (exports_of(src)) {
@@ -1405,44 +2285,91 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         }
       }
     } else if (check == "channel_init") {
-      auto described = channel_writes::initialize_copy(g, dataflow, cat.value_writes, size_t(i));
+      auto described = row_initialization::declare_copy(g, dataflow, cat.value_writes, size_t(i),ready_parents);
       if (const auto* unsupported = std::get_if<channel_writes::Unsupported>(&described)) {
         why = "channel initialization: " + unsupported->reason;
       } else {
-        auto init = std::get<channel_writes::Initialization>(std::move(described));
-        const auto& source = init.value.assignments[0].source;
-        const auto& zero_node = g[init.value.zero];
-        bool source_changes = false;
-        for (size_t later = size_t(i) + 1; later < g.size(); ++later)
-          for (const auto& write : dataflow.writes[later]) source_changes |= write.view.sid == source.view.sid;
+        auto init = std::get<row_initialization::CopyWrite>(std::move(described));
+        const auto& source = init.value.assignments.back().source;
         const auto alias = [](const Node& node, size_t argument) {
           return node.out_alias.size() == 1 && node.out_alias[0] >= 0 && size_t(node.out_alias[0]) == argument;
         };
+        bool predecessor_ready=true,predecessor_roles=true;
+        if (!init.whole_target() && !init.ready_target()) {
+          const auto& previous=init.preserved();
+          const size_t root=std::visit([](const auto& origin){return origin.node;},previous.root);
+          const int root_stage=stage_of.at(root);
+          const auto* root_constant=root_stage>=0 && p.stages[size_t(root_stage)].row_init
+              ? std::get_if<row_initialization::Constant>(&*p.stages[size_t(root_stage)].row_init) : nullptr;
+          const auto* root_copy=root_stage>=0 && p.stages[size_t(root_stage)].row_init
+              ? std::get_if<row_initialization::Copy>(&*p.stages[size_t(root_stage)].row_init) : nullptr;
+          const bool root_ready=std::holds_alternative<row_initialization::OutputRoot>(previous.root) ? root_stage>=0 :
+              (root_constant && channel_writes::same_view(root_constant->target.view,init.value.view) &&
+               (!std::holds_alternative<row_initialization::ZeroRoot>(previous.root) ||
+                std::holds_alternative<row_initialization::ZeroScalar>(root_constant->scalar))) ||
+              (std::holds_alternative<row_initialization::WrittenRoot>(previous.root) && root_copy &&
+               root_copy->write.ready_target() && channel_writes::same_view(root_copy->write.value.view,init.value.view));
+          const int basis_stage=stage_of.at(previous.basis.node);
+          const auto* basis_copy=basis_stage>=0 && p.stages[size_t(basis_stage)].row_init
+              ? std::get_if<row_initialization::Copy>(&*p.stages[size_t(basis_stage)].row_init) : nullptr;
+          predecessor_ready=root_ready && (previous.basis.node==root || (basis_copy &&
+              !basis_copy->write.value.assignments.empty() && basis_copy->write.value.assignments.back().node==previous.basis.node &&
+              channel_writes::same_view(basis_copy->write.value.view,init.value.view)));
+          predecessor_roles=!root_constant || (root_constant->target.argument.elements.empty() &&
+              alias(g[root],root_constant->target.argument.index));
+        }
+        bool source_changes = false;
+        for (size_t later = size_t(i) + 1; later < g.size(); ++later)
+          for (const auto& write : dataflow.writes[later]) source_changes |= write.view.sid == source.view.sid;
+        st.input_projections[0]=projected_input(size_t(i),init.copy.source.index,true);
         if (init.copy.source.index != 0 || !init.copy.source.elements.empty() || !init.copy.target.elements.empty() ||
-            !init.zero.target.elements.empty() || !alias(n, init.copy.target.index) || !alias(zero_node, init.zero.target.index)) {
+            !alias(n, init.copy.target.index) || !predecessor_roles) {
           // TODO: nested/list return roles need an event sink with exact paths.
           why = "channel initialization: unsupported tensor argument or return roles";
-        } else if (!whole(&source.view) || init.value.view.offset != 0 || init.value.view.sizes[1] > 128 ||
-                   source.view.sizes[1] > 128 ||
+        } else if ((!st.input_projections[0] &&
+                    (!whole(init.value.assignments.back().source_geometry ? &*init.value.assignments.back().source_geometry : &source.view) ||
+                     !grid_ok(init.value.assignments.back().source_geometry ? &*init.value.assignments.back().source_geometry : &source.view))) ||
+                   init.value.view.offset != 0 || !grid_ok(&init.value.view) ||
                    init.value.view.strides[0] != init.value.view.sizes[1] * init.value.view.strides[1]) {
-          // Private result tensors use canonical logical strides, including
-          // singleton batches. TODO: support their other strides and add a
-          // multiple-block replace/layout mover when those inputs are needed.
-          why = "channel initialization: needs canonical whole parent rows and one output tile";
-        } else if (source_changes) {
-          // Compatibility source lookup can resolve pending writers. Until
-          // device snapshots bind the exact read, never request newer bytes.
-          why = "channel initialization: source changes and needs a saved device version";
-        } else if ((source.producer && *source.producer >= init.value.zero) || (!source.producer && source.view.pending)) {
-          // A later source needs its own zero producer before the copy pass.
-          why = "channel initialization: source is not available before zero";
+          // A projected read retains its full parent. Private outputs still
+          // require canonical whole-parent strides, including singleton batches.
+          why = "channel initialization: needs canonical whole source and parent rows";
+        } else if (!predecessor_ready) {
+          why = "channel initialization: predecessor has no declared row producer";
+        } else if (!source.producer && source.view.pending) {
+          why = "channel initialization: source is pending outside this graph";
         } else {
           st.kind = Kind::Layout;
-          st.src = from(i, T(n, init.copy.source.index));
-          st.result_recipe.before_inputs.push_back({int(init.value.zero), LazyResult::Op});
-          st.channel_init = std::move(init);
-          if (place(st, low->executor, grid_of(st.channel_init->value.view), {}, low->needs) < 0)
+          st.src = st.input_projections[0] ? -1 : from(i, T(n, init.copy.source.index));
+          const bool snapshot=source_changes || st.input_projections[0].has_value();
+          st.row_init = row_initialization::Copy{std::move(init),snapshot
+              ? row_initialization::CopySourceContract{row_initialization::SnapshotRequired{}}
+              : row_initialization::CopySourceContract{row_initialization::DirectCompatibility{}}};
+          if (place(st, low->executor, grid_of(row_initialization::view(*st.row_init)), {}, low->needs) < 0)
             why = "channel initialization: operands are not ready";
+        }
+      }
+    } else if (check == "constant_init") {
+      const auto operation = cat.value_writes.find(n.op);
+      const auto* fill = operation == cat.value_writes.end() ? nullptr : std::get_if<channel_writes::Fill>(&operation->second);
+      const auto* zero = operation == cat.value_writes.end() ? nullptr : std::get_if<channel_writes::Zero>(&operation->second);
+      if (!fill && !zero) {
+        why = "constant initialization: missing catalogue constant semantics";
+      } else {
+        auto declaration = fill ? row_initialization::declare_constant(g, dataflow, size_t(i), fill->target, fill->scalar)
+                                : row_initialization::declare_zero(g, dataflow, size_t(i), zero->target);
+        if (const auto* unsupported = std::get_if<channel_writes::Unsupported>(&declaration)) {
+          why = "constant initialization: " + unsupported->reason;
+        } else {
+          auto constant = std::get<row_initialization::Constant>(std::move(declaration));
+          if (!grid_ok(constant.geometry ? &*constant.geometry : &constant.target.view)) {
+            why = "constant initialization: unsupported output grid";
+          } else {
+            st.kind = Kind::Layout;
+            st.row_init = std::move(constant);
+            if (place(st, low->executor, grid_of(row_initialization::view(*st.row_init)), {}, low->needs) < 0)
+              why = "constant initialization: target dependencies are not ready";
+          }
         }
       }
     } else if (check == "unary" || check == "channel_sum") {
@@ -1460,6 +2387,13 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // torch.clamp needs at least one bound; a Tensor bound is another overload.
       const bool bounded = n.op != "aten::clamp.out" ||
           (n.args.size() >= 3 && (n.args[1].kind != Value::None || n.args[2].kind != Value::None));
+      const auto* unary_out=T(n,1);
+      const auto* conv_weight=T(cn,1);
+      const bool compact_sigmoid = conv && conv->kind==Kind::Conv && conv->tconv &&
+          conv_weight && conv_weight->sizes.size()==4 && conv_weight->sizes[2]==4 && conv_weight->sizes[3]==4 &&
+          n.op=="aten::sigmoid.out" && whole(x) && x->sizes.size()==4 && whole(unary_out) &&
+          unary_out->sizes==x->sizes && unary_out->dtype==x->dtype && unary_out->sid!=x->sid &&
+          x->sizes[1]==3 && x->sizes[2]==128 && x->sizes[3]==128;
       const bool log_sigmoid = n.op == "aten::log_sigmoid_forward.";
       const auto valid_log_output = [&](size_t output) {
         return x && output < n.out.size() && n.out[output] && whole(&*n.out[output]) &&
@@ -1485,9 +2419,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         why = "channel sum: needs channel axis, keepdim and input dtype";
       } else if (!x || x->dtype != "BFloat16" || st.c0 < 0) {
         why = "unary: input not a bf16 channel range";
-      } else if (!conv || (conv->kind == Kind::Add ? x->sizes.size() != 4 || x->sizes[1] > 64
+      } else if (!compact_sigmoid && (!conv || (conv->kind == Kind::Add ? x->sizes.size() != 4 || x->sizes[1] > 64
                            : conv->kind != Kind::Conv || conv->im2col || conv->tconv || stride2(cn) ||
-                             (T(cn, 1)->sizes[2] != 3 && T(cn, 1)->sizes[2] != 1))) {
+                             (T(cn, 1)->sizes[2] != 3 && T(cn, 1)->sizes[2] != 1)))) {
         // A 1x1 (pad 0) is the same window conv with only its centre tap, on
         // the same output grid: lab04's output head. A sum or combine stage
         // exports from its one 64-channel plane (lab04's clamp of the blend).
@@ -1507,8 +2441,27 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // In place too: a consumer then reads the act's input storage, last
       // written by this node (from()).
       st.kind = Kind::Act;
+      const auto* input=dataflow.read(size_t(i),0);
+      const auto* input_lowering=input && input->producer ? cat.find(g[*input->producer].op) : nullptr;
+      const bool deferred_input=input_lowering && input_lowering->deferred_output &&
+          dataflow.output(*input)==input_lowering->deferred_output &&
+          std::find(low->completed_inputs.begin(),low->completed_inputs.end(),size_t(0))!=low->completed_inputs.end() &&
+          std::any_of(p.dw_declarations.begin(),p.dw_declarations.end(),[&](const auto& declaration) {
+            return size_t(declaration.node)==*input->producer;
+          });
       if (n.op.rfind("aten::leaky_relu", 0) == 0 && num(n.args[1]) > 1.0) why = "act: slope > 1";
-      else if (why = linked(st, *low, n); why.empty()) why = place_linked(st, *low, n);
+      else if((demanded_writers.count(size_t(i)) || deferred_input) && grid_ok(T(n,0)) && activation_slope_exact(n)) {
+        // Reuse the existing copy engine at the activation's original event.
+        // Every consumer reads real completed rows, including another
+        // activation: each original BF16 rounding remains a separate pass.
+        // No future buffer or callback after dW jobs have been claimed.
+        st.kind=Kind::Add;
+        st.scalar="act";
+        st.combine=int64_t(1)<<8;
+        st.src=from(i,T(n,0));
+        if(place(st,low->executor,grid_of(*T(n,0)),{},low->needs)<0)
+          why="act: gradient source not ready for a submission";
+      } else if (why = linked(st, *low, n); why.empty()) why = place_linked(st, *low, n);
       // A dW reads it as X: the stage writes it instead (a copy: the sum
       // engine's act(prologue) times ones), as zero-padded rows the dW reads
       // in place. Otherwise the act stays its consumers' prologue and the dW
@@ -1525,22 +2478,29 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       const auto *gt = T(n, 0), *x = T(n, 1);
       st.kind = Kind::Epi;
       st.result_recipe.publication = backward_results::EpilogueRows{};
-      st.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
+      // Finished gradients may carry unwritten padding (for example a DMA
+      // broadcast). Mask it in the prologue instead of packing on the host.
+      st.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}}, true);
       const bool relu = n.op == "aten::threshold_backward.";
       // tanh / sigmoid backward read the saved output (argument 1) like a
       // ReLU's result; their derivative is a tagged unary export.
       const bool tanh = n.op == "aten::tanh_backward.grad_input", sigmoid = n.op == "aten::sigmoid_backward.grad_input";
+      const bool log_sigmoid = n.op == "aten::log_sigmoid_backward." || n.op == "aten::log_sigmoid_backward.grad_input";
       using backward_mask::Derivative;
-      const auto mask_plan = tanh || sigmoid
+      const auto mask_plan = log_sigmoid
+          ? backward_mask::Plan{{i,1},backward_mask::LogSigmoid{{i,2}}}
+          : tanh || sigmoid
           ? backward_mask::Plan{{i, 1}, backward_mask::Unary{tanh ? Derivative::Tanh : Derivative::Sigmoid}}
           : relu ? backward_mask::Plan{{i, 1}, backward_mask::Relu{}}
                  : backward_mask::Plan{{i, 1}, backward_mask::Leaky{float(num(n.args[2]))}};
       st.mask = mask_plan;
       // Every stage this check builds for the node publishes the same way.
-      const backward_results::Publication publication = tanh || sigmoid
+      const backward_results::Publication publication = log_sigmoid && n.op == "aten::log_sigmoid_backward."
+          ? backward_results::Publication{backward_results::Rows{}}
+          : tanh || sigmoid || log_sigmoid
           ? backward_results::Publication{backward_results::OutRows{}}
           : backward_results::Publication{backward_results::EpilogueRows{}};
-      if (tanh || sigmoid) {
+      if (tanh || sigmoid || log_sigmoid) {
         st.result_recipe.publication = publication;
       } else if (relu ? num(n.args[2]) != 0 : num(n.args[3]) != 0 || num(n.args[2]) > 1.0) {
         why = "act backward: result form / slope / threshold";
@@ -1549,9 +2509,39 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // (FromDx, FromUp only).
       const int64_t gc0 = whole(gt) ? 0 : channel_slice(gt);
       const bool sliced = gc0 > 0 || !whole(gt);
-      if (why.empty() && (gc0 < 0 || (sliced ? !single_block(gt->sizes[1]) : !grid_ok(gt)) || !x ||
+      bool projected_gradient = false, field_gradient = false;
+      if (sliced) {
+        const auto* read = dataflow.read(size_t(i), 0);
+        if (log_sigmoid) {
+          const auto* output = read ? dataflow.output_write(*read) : nullptr;
+          const int producer = read && read->producer ? stage_of.at(*read->producer) : -1;
+          // Ready external parents resolve from their real row metadata in the
+          // handoff pass, never from a slice's strides or an invented output 0.
+          projected_gradient = read && !read->producer && !read->view.pending;
+          if (producer >= 0) {
+            const auto& source = p.stages[size_t(producer)];
+            const auto* parent = source.row_init ? &row_initialization::view(*source.row_init) : output ? &output->view : nullptr;
+            projected_gradient = parent && row_input_projection::project_read(dataflow, size_t(i), 0, *parent).has_value();
+          }
+        }
+        if (!projected_gradient && read && read->producer) {
+          const auto writer=std::find_if(p.optimizer_steps.begin(),p.optimizer_steps.end(),[&](const auto& step) {
+            return size_t(step.node)==*read->producer;
+          });
+          // The full selected state write supplies authority, not a guessed
+          // row parent or a dense-gradient fusion of the strided read.
+          field_gradient=writer!=p.optimizer_steps.end() && state_field_reads::declared_view(dataflow,*writer,*read).has_value();
+          projected_gradient=field_gradient;
+        }
+      }
+      if (why.empty() && ((gc0 < 0 && !field_gradient) || (sliced ? !(single_block(gt->sizes[1]) || (projected_gradient && width_ok(gt->sizes[1]))) : !grid_ok(gt)) || !x ||
                           x->sizes != gt->sizes || x->dtype != "BFloat16")) {
         why = "act backward: not a 64 / 128-ch grid";
+      }
+      if (why.empty() && log_sigmoid) {
+        const auto* buffer=T(n,2);
+        if (!buffer || buffer->dtype!="BFloat16" || buffer->sizes!=x->sizes)
+          why="log-sigmoid backward: saved buffer is not a matching BF16 grid";
       }
       if (why.empty()) {
         std::vector<int> local;
@@ -1587,10 +2577,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
                        // gradient (unet: the skip's cat slice).
                        auto fresh_of = [&](int r, const Tensor* t) {
                          const int c = producer_of(r, t);
-                         return c >= 0 && pool_bwd_ok(g[size_t(c)]) && !g[size_t(c)].out.empty() && g[size_t(c)].out[0] &&
+                         return c >= 0 && !p.stripe_pools.count(size_t(c)) && pool_bwd_ok(g[size_t(c)]) && !g[size_t(c)].out.empty() && g[size_t(c)].out[0] &&
                                 g[size_t(c)].out[0]->sid == t->sid ? c : -1;
                        };
-                       if (dx_of_pg && pool_bwd_ok(g[size_t(pg)])) {
+                       if (dx_of_pg && !p.stripe_pools.count(size_t(pg)) && pool_bwd_ok(g[size_t(pg)])) {
                          st.conv = pg;
                          st.result_recipe.sources = {{pg, LazyResult::PoolDx}};
                          return true;
@@ -1769,8 +2759,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         // dX with the finished terms as extra identity sources (skip
         // connections in any add order); a sum of finished terms only, one of
         // them a stage's rows, an identity sum of them.
-        bool matched = false;
-        if (form == low->forms.end() && !sliced) {
+        // An unaligned slice is a finished value. Its declared projection
+        // must run before materialize, not enter a dense/BFP16 gradient fusion.
+        bool matched = projected_gradient;
+        if (projected_gradient) st.legacy_gradient = "out";
+        if (form == low->forms.end() && !sliced && !log_sigmoid) {
           const auto& recs = gradient.terms;
           const auto& adds = gradient.adds;
           int dx = -1, finished = 0, local_rows = 0;
@@ -1839,7 +2832,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           form = low->forms.find(key);
         }
         if (!matched) matched = form != low->forms.end() && match_at(i, gt, form->second);
-        if (!matched && form == low->forms.end() && !sliced) {
+        if (!matched && form == low->forms.end() && !sliced && !log_sigmoid) {
           std::vector<std::pair<int, int>> peeled;
           int r = i;
           const Tensor* t = gt;
@@ -1908,7 +2901,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           o.result_recipe.publication = publication;
           o.node = i;
           o.gradient = st.gradient;
-          o.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}});
+          o.gradient_inputs = gradient_source::identity({gradient_source::Read{i, 0}}, true);
           o.mask = mask_plan;
           if (place(o, "bwd", grid_of(*gt), {}, low->needs) < 0) why = "act backward: gradient not ready";
         } else if (s < 0) {
@@ -1925,7 +2918,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       if (n.args.size() < 10 || num(n.args[7]) == 0) why = "BN backward: eval mode";
       else if (!grid_ok(z) || !per_channel(T(n, 2), z->sizes[1])) why = "BN backward: not a 64 / 128-ch bf16 grid";
       else if (why = linked(st, *low, n); !why.empty()) {
-      } else if (const auto& e = p.stages[size_t(st.src)]; e.mask && e.mask->unary()) {
+      } else if (const auto& e = p.stages[size_t(st.src)]; e.mask && e.mask->tagged()) {
         why = "BN backward: of a unary backward";  // its tagged exports carry no statistic sums
       } else if (p.stages[size_t(st.src)].consumer >= 0 &&
                  [&] {
@@ -1945,9 +2938,23 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       } else if (int s = -1; (why = place_linked(st, *low, n, &s)).empty()) {
         p.stages[size_t(st.src)].consumer = s;
       }
+    } else if (uniform_rows) {
+      st.kind = Kind::Layout;
+      st.row_init = std::move(*uniform_rows);
+      if (place(st, low->executor, grid_of(row_initialization::view(*st.row_init)), {}, cat.stage_needs("layout")) < 0)
+        why = "uniform rows: scalar operands are not ready";
     } else if (check == "add" && n.op == "aten::add_.Tensor" && !grid_ok(T(n, 0))) {
       why = no_engine(n);  // an in-place add of anything but a stage grid (BatchNorm's counter)
     } else if (check == "add") {
+      const auto* composite_read0=dataflow.read(size_t(i),0);
+      const auto* composite_read1=dataflow.read(size_t(i),1);
+      const auto composite0=composite_read0?flat_composite::operand(g,dataflow,*composite_read0,cat.value_views,p.composite_operations):std::nullopt;
+      const auto composite1=composite_read1?flat_composite::operand(g,dataflow,*composite_read1,cat.value_views,p.composite_operations):std::nullopt;
+      const bool composite=composite0 && composite1 && composite0->layout.same(composite1->layout) &&
+          !n.out.empty() && n.out[0] && composite0->layout.whole(*n.out[0]) &&
+          (n.out_alias.empty() || n.out_alias[0]<0);
+      for (size_t argument : {size_t(0), size_t(1)})
+        st.input_projections[argument]=projected_input(size_t(i),argument);
       // Forward residual add (in place too: torchvision's out += identity,
       // a reader of its self then links to it in from()), or a backward
       // skip sum no act backward takes.
@@ -1955,34 +2962,41 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       sk.node = i;
       // Written snapshots are finished values. Keep their ordinary BF16 add:
       // an identity-gradient sum would requantize them through BFP16.
-      bool written_sum = false;
+      // Explicit completed-value consumers need original-event Combine,
+      // not a promise that some backward reader will take this sum.
+      bool written_sum = demanded_writers.count(size_t(i))!=0;
       if (unit_sum(n))
         for (size_t argument : {size_t(0), size_t(1)}) {
-          const int producer = from(i, T(n, argument));
-          written_sum = written_sum || (producer >= 0 && p.stages[size_t(producer)].channel_init.has_value());
+          const auto& projection = st.input_projections[argument];
+          const auto projected_writer = projection ? row_input_projection::read_value(*projection).producer : std::nullopt;
+          const int producer = projection ? (projected_writer ? stage_of.at(*projected_writer) : -1) : from(i, T(n, argument));
+          written_sum = written_sum || (producer >= 0 && p.stages[size_t(producer)].row_init.has_value());
         }
       // TODO: an in-place skip sum as its own stage (its rows written back
       // into self); revisit when a graph leaves one to the host.
-      if (!written_sum && n.op == "aten::add.Tensor" && skip_add(i, sk) && !read_by_act_bwd(i)) {
+      if (!composite && !written_sum && n.op == "aten::add.Tensor" && skip_add(i, sk) && !read_by_act_bwd(i)) {
         sk.kind = Kind::Sum;
         sk.result_recipe.publication = backward_results::Rows{};
         if (place(sk, "bwd", grid_of(*T(n, 0)), {sk.dz, sk.skip}, low->needs) < 0) {
           why = "skip add: operands in another submission";
         }
-      } else if (!written_sum && skip_add(i, sk) && read_by_act_bwd(i)) {
+      } else if (!composite && !written_sum && skip_add(i, sk) && read_by_act_bwd(i)) {
         why = "";  // the act backward that reads it takes it (FromSkip)
-      } else if (std::vector<int> locals; !written_sum && conv_dy_sum(i, sk, locals)) {
+      } else if (std::vector<int> locals; !composite && !written_sum && conv_dy_sum(i, sk, locals)) {
         // A gradient sum of finished terms that only conv backwards read as
         // their dY (lab04: the first VGG conv's dY, the clone's part
         // gradient plus the relu path's): an identity sum stage (a linear
         // epilogue of its extras); the add runs on the host only if read.
         if (place(sk, "bwd", grid_of(*T(n, 0)), locals, cat.stage_needs("epi")) < 0)
           why = "gradient sum: terms in another submission";
-      } else if (!written_sum && backward_gradient_sum(i)) {
+      } else if (!composite && !written_sum && backward_gradient_sum(i)) {
         // A gradient sum its backward reader takes (skip sum, extra).
         why = "add: a gradient sum its backward reader takes";
       } else {
         const auto *a = T(n, 0), *b = T(n, 1);
+        const auto grid = [&](size_t argument) {
+          return composite || grid_ok(T(n, argument)) || st.input_projections[argument].has_value();
+        };
         st.kind = Kind::Add;
         // A product (the combine engine): exact like torch (one rounding of
         // the exact fp32 product). A 1-channel operand broadcasts into the
@@ -2009,29 +3023,32 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         };
         // A [1, C, 1, 1] constant is a 4-D grid too: it is the constant
         // whenever its shape differs from the tensor operand's.
-        const auto other = [&](const Tensor* c, const Tensor* x) { return !grid_ok(c) || c->sizes != x->sizes; };
+        const auto other = [&](const Tensor* c, const Tensor* x) { return !grid(c == a ? 0 : 1) || c->sizes != x->sizes; };
         // pow(x, 2) is x * x (torch squares in float: one rounding of the
         // exact product), pow(x, 1) a copy and -x exact: the affine path
         // with no constant operand ("square" reads x twice).
         const bool power = n.op.rfind("aten::pow.Tensor_Scalar", 0) == 0, negation = n.op.rfind("aten::neg", 0) == 0;
-        if (power && grid_ok(a) && n.args.size() >= 2 && (num(n.args[1]) == 2.0 || num(n.args[1]) == 1.0))
+        if (power && grid(0) && n.args.size() >= 2 && (num(n.args[1]) == 2.0 || num(n.args[1]) == 1.0))
           st.scalar = num(n.args[1]) == 2.0 ? "square" : "copy";
-        else if (negation && grid_ok(a))
+        else if (negation && grid(0))
           st.scalar = "neg";
         else if (power || negation)
           why = power ? "pow: input not a whole bf16 NPU grid or an exponent other than 1 and 2"
                       : "neg: input not a whole bf16 NPU grid";
-        else if (grid_ok(a) && constant(1, a) && other(b, a) && (product || difference || quotient || n.op == "aten::add.Tensor"))
+        else if (grid(0) && constant(1, a) && other(b, a) && (product || difference || quotient || n.op == "aten::add.Tensor"))
           st.scalar = product ? "mul" : difference ? "sub" : quotient ? "div" : "add";
-        else if (difference && grid_ok(b) && constant(0, b) && other(a, b))
+        else if (difference && grid(1) && constant(0, b) && other(a, b))
           st.scalar = "rsub";
-        else if ((product || n.op == "aten::add.Tensor") && grid_ok(b) && constant(0, b) && other(a, b))
+        else if ((product || n.op == "aten::add.Tensor") && grid(1) && constant(0, b) && other(a, b))
           st.scalar = product ? "mul" : "add";  // c * x, c + x: the tensor is argument 1
         if (!st.scalar.empty() && st.scalar != "square" && st.scalar != "copy" && st.scalar != "neg") {
-          st.scalar_tensor = st.scalar == "rsub" || (constant(0, b) && grid_ok(b) && !(grid_ok(a) && constant(1, a))) ? 1 : 0;
+          st.scalar_tensor = st.scalar == "rsub" || (constant(0, b) && grid(1) && !(grid(0) && constant(1, a))) ? 1 : 0;
           const auto& c = n.args[size_t(1 - st.scalar_tensor)];
           st.uniform_constant = c.kind == Value::Tensor_ && !c.t.sizes.empty() && uniform(i, &c.t, 0);
         }
+        if (!st.scalar.empty()) st.input_projections[size_t(1 - st.scalar_tensor)].reset();
+        if (!n.out_alias.empty() && n.out_alias[0] >= 0 && !whole(T(n, size_t(n.out_alias[0]))))
+          why = "add: needs a whole BF16 output destination";
         const auto broadcast = [&](const Tensor* one, const Tensor* many) {
           return one && many && one->sizes.size() == 4 && same_grid(*one, *many) && one->sizes[1] == 1 &&
                  many->sizes[1] > 1 && many->sizes[1] <= 8;
@@ -2039,14 +3056,22 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         if (!why.empty()) {
         } else if (!st.scalar.empty()) {
           st.combine = int64_t(1) << 8;  // x's affine prologue times source 1 (ones, or x for a square)
+          // Reuse this lowering's selected scalar operand and alpha guard.
+          // The catalogue predicate requests its previous rounded value even
+          // when that value is an external pending expression, not a link.
+          const bool alpha_ok=product || quotient || power || negation ||
+              (n.args.size()>=3 && num(n.args[2])==1.0);
+          if(alpha_ok && low->completed_predicate=="scalar_combine")
+            if(const auto* read=dataflow.read(size_t(i),size_t(st.scalar_tensor)); read && read->producer)
+              required.insert(*read->producer);
           // The constant is no stage: only the tensor operand links.
-          if (!product && !quotient && !power && !negation && (n.args.size() < 3 || num(n.args[2]) != 1.0)) {
+          if (!alpha_ok) {
             why = st.scalar + ": alpha";
           } else if (why = linked(st, *low, n); why.empty()) {
             const int tensor_stage = st.scalar_tensor ? st.src2 : st.src;
             if (tensor_stage >= 0 && (p.stages[size_t(tensor_stage)].kind == Kind::Bn ||
                                       p.stages[size_t(tensor_stage)].kind == Kind::Act))
-              why = st.scalar + ": operand a pending BatchNorm / activation";  // no affine of act(z)
+              why = st.scalar + ": operand a pending BatchNorm / activation";
             else if (!st.scalar_tensor)
               why = place_linked(st, *low, n);
             else if (place(st, low->executor, grid_of(*b), {}, low->needs) < 0)  // argument 0 is the constant
@@ -2061,7 +3086,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         } else if ((product || difference) && (!a || !b)) {
           // TODO: a materialize prologue (x * c, c - x: one rounding like torch).
           why = product ? "mul: a scalar operand" : "sub: a scalar operand";
-        } else if (!grid_ok(a) || !grid_ok(b)) {
+        } else if (!grid(0) || !grid(1)) {
           why = product ? "mul: operands not whole bf16 NPU grids"
                 : difference ? "sub: operands not whole bf16 NPU grids"
                              : "add: not two 64 / 128-ch (blocks) grids";
@@ -2076,19 +3101,26 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             if (broadcast(b, a)) st.combine |= a->sizes[1] << 10;
           }
           st.subtract = difference;
-          why = linked(st, *low, n);
+          if(composite) {
+            // Operation/alpha/shape eligibility above is shared with ordinary
+            // Combine lowering. Only its completed-value storage is piecewise.
+            p.composite_operations.emplace(size_t(i),flat_composite::Operation{size_t(i),composite0->layout,
+                {composite0->sources,composite1->sources},{*composite_read0,*composite_read1},difference?int64_t(2)<<8:st.combine,false});
+            p.placement[size_t(i)]="completed composite combine";
+          }
+          why = composite ? std::string{} : linked(st, *low, n);
           // The negation folds into source 1's prologue only without a pending
           // BatchNorm or activation there (-act(z) is no affine of z). With
           // one, or an outside subtrahend (its lazy value may carry one the
           // plan cannot see), the combine engine subtracts (operation 2), one
           // rounding too.
-          if (why.empty() && difference &&
+          if (!composite && why.empty() && difference &&
               (st.src2 < 0 || p.stages[size_t(st.src2)].kind == Kind::Bn ||
                p.stages[size_t(st.src2)].kind == Kind::Act)) {
             st.subtract = false;
             st.combine = int64_t(2) << 8;
           }
-          if (why.empty()) why = place_linked(st, *low, n);
+          if (!composite && why.empty()) why = place_linked(st, *low, n);
         }
       }
     } else if (check == "upsample_backward") {
@@ -2155,10 +3187,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         // one-node plan when nothing else joins; the pool backward's epilogue
         // reads them as a finished tensor (prepare_pool), the host the
         // slices. An act backward reading the whole dX fuses it instead
-        // (dx_outside). TODO(step 6): a stride-2 dX of a finished dY (a lone
-        // stride-2 conv backward) still runs per op: stride-2 dX exists only
-        // inside an act-backward epilogue (FromDx2); a standalone phase Dx
-        // stage is needed before the per-op conv runtime goes.
+        // (dx_outside). Phase and transposed gradients retain their own
+        // input recipes below.
         st.kind = Kind::Dx;
         st.result_recipe.publication = backward_results::DxRows{};
         st.result_recipe.sources = {{i, LazyResult::DwOnly}};
@@ -2177,8 +3207,19 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         st.legacy_gradient = "dx2";
         st.gradient_inputs = phase_inputs(i);
         st.mask = backward_mask::Plan{{i, 1}, backward_mask::Linear{}};
-        st.result_recipe.sources = {{i, LazyResult::ConvDx}};
+        // The original node still owns dW/dB. Publishing no rows here would
+        // compute device dX, then replace it with a deferred CPU recomputation.
+        st.result_recipe.publication = backward_results::DxRows{};
+        st.result_recipe.sources = {{i, LazyResult::DwOnly}};
         if (place(st, "bwd", grid_of(*T(n, 1)), {}, low->needs | kEpilogue) >= 0) why = "";
+      } else if (tconv_bwd_ok(n) && dz_of(i) < 0 && whole(T(n, 0)) && dx_unfused(i)) {
+        st.kind = Kind::Dx;
+        st.conv = i;
+        st.legacy_gradient = "dxt";
+        st.gradient_inputs = gradient_source::TransposedSplit{gradient_source::dx_operands(i),transposed_dw_phases(n)};
+        st.result_recipe.publication = backward_results::DxRows{};
+        st.result_recipe.sources = {{i, LazyResult::DwOnly}};
+        if (place(st, "bwd", grid_of(*T(n, 1)), {}, low->needs) >= 0) why = "";
       }
     } else if (check == "optimizer") {
       // _fused_adam_ / _fused_adamw_: self, grads, exp_avgs, exp_avg_sqs,
@@ -2188,40 +3229,91 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // this graph made (the host-stepped ones' too: run_dw_batch joins them),
       // then the optimizer step of the engine's parameters.  The other
       // parameters take the host optimizer.
-      const bool plain = n.args.size() >= 15 && !num(n.args[11]) && !num(n.args[12]) &&
-                         n.args[13].kind == Value::None && n.args[14].kind == Value::None;
+      const bool plain = optimizer_plain(n);
       std::vector<int> dws;
       std::vector<optimizer_execution::ParameterRequest> parameters;
       std::vector<optimizer_execution::Gradient> gradients;
       std::vector<optimizer_execution::FlatRequest> flat;
+      std::vector<optimizer_execution::DenseRequest> dense;
       for (size_t k = 0; plain && k < n.args[0].list.size(); ++k) {
         auto at = [&](size_t a) -> const Value& { return n.args[a].list[k]; };
         if (n.args[1].list.size() <= k || n.args[2].list.size() <= k || n.args[3].list.size() <= k) break;
         if (at(1).kind != Value::Tensor_) continue;
+        // Every optimizer argument needs its original gradient read, even
+        // when Dense owns the update and bypasses flat/native admission.
+        const step_graph::Argument read{1, {k}};
+        const auto& source = gradients.emplace_back(optimizer_execution::Gradient{k, read,
+            optimizer_execution::gradient_source(dataflow, size_t(i), read, [&](size_t producer) {
+              const auto* lowering = cat.find(g[producer].op);
+              return lowering && lowering->deferred_batch == "dw" ? lowering->deferred_output : std::optional<size_t>{};
+            })}).source;
+        const auto* parameter=dataflow.read(size_t(i),0,{k});
+        const auto* m=dataflow.read(size_t(i),2,{k});
+        const auto* v=dataflow.read(size_t(i),3,{k});
+        bool dense_root=parameter && ((parameter->view.field_root && parameter->view.field_root->dense_k) || dense_uses.count(parameter->view.sid));
+        if(parameter && !dense_root) {
+          try { dense_root=bool(cached_dense(parameter->view)); }
+          catch(const std::invalid_argument&) {} catch(const std::overflow_error&) {}
+        }
+        if(dense_root && m && v && parameter->view.sizes.size()==2) {
+          try {
+            const auto state=dense_order(parameter->view,dense_linear::WeightLayout(parameter->view.sizes[1],parameter->view.sizes[0]));
+            std::vector<dense_linear::RootPlan::Term> terms;
+            for(const auto& [event,op]:p.dense_backwards) {
+              const auto* weight=dataflow.read(event,2);
+              if(op.need_weight && weight && weight->view.sid==parameter->view.sid && weight->producer==parameter->producer)
+                terms.push_back({event,op.forward.weight});
+            }
+            const auto votes=dense_bias_votes[parameter->view.sid];
+            optimizer_execution::DenseUpdate update{{*parameter,*m,*v},dense_linear::RootPlan({state},terms,state),
+                (votes[0] || votes[1]) ? votes[1]>=votes[0] : parameter->view.dense_forward_bias.value_or(false)};
+            auto gradient=optimizer_execution::dense_gradient(update,g,dataflow,size_t(i),{1,{k}});
+            for(const auto& add:gradient.adds) p.dense_adds.try_emplace(add.event,add,state);
+            dense.push_back({k,std::move(update),std::move(gradient)});
+          } catch(const std::invalid_argument&) {} catch(const std::overflow_error&) {}
+          if(!dense.empty() && dense.back().index==k)
+            dense.back().update.validate_packs(instruction_binding::kRegion);
+          continue;
+        }
         if (at(0).kind == Value::Tensor_ && at(2).kind == Value::Tensor_ && at(3).kind == Value::Tensor_ &&
             optimizer_param_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
           parameters.push_back(optimizer_execution::state_request(k, optimizer_execution::require_state(adam_layout::initial_state_layout(
               at(0).t.sizes[1], at(0).t.sizes[0], adam_engine::stride2_tap_counts()), program_stream::catalogue()),
               dataflow, size_t(i), {0, {k}}, {2, {k}}, {3, {k}}));
         }
-        const step_graph::Argument read{1, {k}};
-        auto source = optimizer_execution::gradient_source(dataflow, size_t(i), read, [&](size_t producer) {
-          const auto* lowering = cat.find(g[producer].op);
-          return lowering && lowering->deferred_batch == "dw" ? lowering->deferred_output : std::optional<size_t>{};
-        });
-        if (const auto* dw = std::get_if<optimizer_execution::DwGradient>(&source)) dws.push_back(int(dw->producer));
-        // TODO: a flat parameter whose gradient is a dW of this submission (a
-        // 1x1 / 4x4 weight) needs that dW to write G in flat order; it takes
-        // the host optimizer until then (revisit when a model's such weight
-        // dominates the host step).
-        else if ((parameters.empty() || parameters.back().index != k) && at(0).kind == Value::Tensor_ &&
-                 at(2).kind == Value::Tensor_ && at(3).kind == Value::Tensor_ &&
-                 optimizer_flat_ok(at(0).t, at(1).t, at(2).t, at(3).t))
+        bool flat_source = true;
+        if (const auto* dw = std::get_if<optimizer_execution::DwGradient>(&source)) {
+          dws.push_back(int(dw->producer));
+          flat_source = false;
+          if (at(0).kind == Value::Tensor_) {
+            const auto& sizes = at(0).t.sizes;
+            if (const auto shape=parameter_pack::original_shape(sizes.size(),[&](size_t d){return sizes[d];})) {
+              const dw_stream::Shape weight{shape->cout,shape->cin,shape->kernel,shape->kernel};
+              for (const auto& declared : p.dw_declarations)
+                if (declared.node == int(dw->producer) && dw_execution::flat_output(declared.recipe, weight))
+                  flat_source = true;
+            }
+          }
+        }
+        // TODO: other inverse transforms and already-completed raw gradients
+        // need declared device transfers, not a host bridge.
+        if (flat_source && (parameters.empty() || parameters.back().index != k) && at(0).kind == Value::Tensor_ &&
+            at(2).kind == Value::Tensor_ && at(3).kind == Value::Tensor_ &&
+            optimizer_flat_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
           flat.push_back(optimizer_execution::flat_request(k, dataflow, size_t(i), {0, {k}}, {2, {k}}, {3, {k}}));
-        gradients.push_back({k, read, std::move(source)});
+          // A stage of this graph reads the parameter as a coefficient field:
+          // the step can write it there. Without that reader no field exists
+          // and the packing engine is not declared for it.
+          const int64_t sid = at(0).t.sid;
+          for (size_t r = 0; sid >= 0 && !flat.back().fields && r < g.size(); ++r)
+            if (const auto* reader = cat.find(g[r].op))
+              for (size_t a : reader->coefficient_fields)
+                if (a < g[r].args.size() && g[r].args[a].kind == Value::Tensor_ && g[r].args[a].t.sid == sid)
+                  flat.back().fields = program_stream::catalogue().select("parameter_pack", std::nullopt).needs;
+        }
       }
-      const auto stepped = parameters.size() + flat.size();
-      if (plain) p.optimizer_steps.push_back({i, parameters, {}, cat.node_handlers.at(low->executor), dataflow.written_arguments(size_t(i)), std::move(gradients), std::move(flat)});
+      const auto stepped = parameters.size() + flat.size() + dense.size();
+      if (plain) p.optimizer_steps.push_back({i, parameters, {}, cat.node_handlers.at(low->executor), dataflow.written_arguments(size_t(i)), std::move(gradients), std::move(flat), std::move(dense)});
       if (!plain) why = "optimizer: amsgrad / maximize / grad scaling";
       else if (!stepped) why = "optimizer: no parameter the engine steps";
       if (plain && (stepped || !dws.empty())) {
@@ -2250,14 +3342,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     if (stage_of[size_t(i)] < 0 && !why.empty()) p.placement[size_t(i)] = "host: " + why;
   }
 
-  // A submission without an engine runs nothing worth a dispatch: its nodes
-  // go back to per-op execution; so does one of a single stage, which the
-  // per-op path runs the same, unless that stage is a conv's dX with the act
-  // backward as its epilogue (no BatchNorm to chain with, e.g. the
-  // autoencoder's stride-2 layers, each on its own grid): per op that act
-  // backward is a host pass, and a 4x4 dX has no per-op NPU path; nor do a
-  // transposed, 4x4 or im2col conv (the autoencoder's last layer, alone
-  // before the host sigmoid).
+  // Drop view-only submissions, not supported engines merely because they
+  // have one stage. Their real kernel work must stay on the NPU.
   for (size_t k = 0; k < p.subs.size(); ++k) {
     auto& sub = p.subs[k];
     if (!cat.by_fragments(sub.executor) || sub.stages.empty()) continue;  // an image's own submission (the optimizer)
@@ -2267,26 +3353,20 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       const auto kd = st.kind;
       const bool dx = !gradient_source::identity_only(st.gradient_inputs);
       const bool cpu_per_op = kd == Kind::Conv && (st.tconv || st.im2col || T(g[size_t(st.node)], 1)->sizes[2] == 4);
-      // A tanh / sigmoid backward computes its derivative on the NPU (an
-      // export), unlike an identity epilogue the per-op path runs the same.
-      const bool unary = st.mask && st.mask->unary();
-      // An elementwise stage reading a stage's rows (from an earlier
-      // submission: lab04's backward after the host finished a uniform):
-      // per op the host would unpack those rows first; on the NPU its rows
-      // feed the next stage. One of host tensors only stays on the host
-      // (an NPU pass would only add a pack and an unpack).
-      const auto& pn = g[size_t(st.node)];
-      const bool product = kd == Kind::Add && [&] {
-        for (size_t a : {size_t(0), size_t(1)}) {
-          const auto* t = a < pn.args.size() ? T(pn, a) : nullptr;
-          const int pr = t ? producer_of(st.node, t) : -1;
-          if (pr >= 0 && stage_of[size_t(pr)] >= 0 && !p.stages[size_t(stage_of[size_t(pr)])].dropped) return true;
-        }
-        return false;
-      }();
-      engine = engine || kd == Kind::Conv || kd == Kind::BnB || kd == Kind::Layout || dx || unary || product;
+      // An identity matrix with an activation-gradient epilogue is real NPU
+      // work too. Dropping it because its matrix is an identity forced a
+      // full-tensor host pass between a broadcast gradient and dW.
+      const bool epilogue = kd == Kind::Epi;
+      // A supported elementwise stage may open at a boundary input. Keeping
+      // it on the host would force preprocessing and its next NPU consumer
+      // through another host pass. Readiness still comes from exact reads.
+      const bool product = kd == Kind::Add;
+      // A max pool is NPU work too (its max-mode streams), even when only the
+      // host reads its result (vgg's last pool before the adaptive average).
+      const bool pool = kd == Kind::Pool;
+      engine = engine || kd == Kind::Conv || kd == Kind::BnB || kd == Kind::Layout || kd == Kind::Fold || kd == Kind::Broadcast || dx || epilogue || product || pool;
       // A lone conv is a one-node plan (step 6: the per-op conv path goes).
-      lone_ok = lone_ok || dx || cpu_per_op || unary || product || kd == Kind::Conv || kd == Kind::Layout;
+      lone_ok = lone_ok || dx || cpu_per_op || epilogue || product || pool || kd == Kind::Conv || kd == Kind::Layout || kd == Kind::Fold || kd == Kind::Broadcast;
     }
     if (engine && (sub.stages.size() >= 2 || lone_ok)) continue;
     // Only the stage that opened the submission is banned: the others joined
@@ -2347,15 +3427,52 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
   return p;
 }
 
+// A folded gradient can serve dW only if its original output is actually
+// published after the submission fence. NoNode/deferred Add effects prove
+// computation for another reader, not the rounded original logical value.
+void demand_deferred_gradient_values(const Graph& graph,const step_graph::Dataflow& flow,
+    const Plan& plan,std::set<size_t>& required) {
+  for(size_t node=0;node<graph.size();++node) {
+    const auto* lowering=catalogue().find(graph[node].op);const auto& args=graph[node].args;
+    if(!lowering || lowering->completed_predicate!="dw_gradient" || args.size()<=9 ||
+        args[9].kind!=Value::Bools || args[9].bools.size()!=3 || !args[9].bools[1])continue;
+    const auto* read=flow.read(node,0);if(!read || !read->producer)continue;
+    const auto output=flow.output(*read);const auto* original=flow.output_write(*read);
+    const bool published=output==std::optional<size_t>{0} && original &&
+        std::any_of(plan.stages.begin(),plan.stages.end(),[&](const Stage& stage) {
+          // Rows is the existing original-node finish_node contract, not a
+          // fused dX/epilogue row or an arbitrary similarly shaped buffer.
+          return !stage.dropped && stage.node==int(*read->producer) && stage.sub>=0 &&
+              size_t(stage.sub)<plan.subs.size() &&
+              std::find(plan.subs[size_t(stage.sub)].stages.begin(),plan.subs[size_t(stage.sub)].stages.end(),
+                  int(&stage-plan.stages.data()))!=plan.subs[size_t(stage.sub)].stages.end() &&
+              std::holds_alternative<backward_results::Rows>(stage.results.publication) &&
+              !graph[*read->producer].out.empty() && graph[*read->producer].out[0] &&
+              (graph[*read->producer].out_alias.empty() || graph[*read->producer].out_alias[0]<0) &&
+              row_declarations::same_view(original->view,*graph[*read->producer].out[0]);
+        });
+    if(!published)required.insert(*read->producer);
+  }
+}
+
 // Placements of later stages may rely on a stage that turns out alone in its
 // submission (its node then runs per op, later than the submission start
 // they assumed): plan again without the openers of those submissions until
 // nothing is dropped. Each pass bans one node per dropped submission.
-Plan plan_step(const Graph& g) {
-  auto dataflow = step_graph::trace(g);
+Plan plan_step(const Graph& g,const row_initialization::ReadyParents& ready_parents={},
+               std::shared_ptr<const step_graph::Dataflow> provenance={}) {
+  if (!provenance) provenance=std::make_shared<const step_graph::Dataflow>(step_graph::trace(g));
+  const auto& dataflow=*provenance;
   std::unordered_set<int> banned;
+  auto required=expression_writers(g,dataflow);
   for (;;) {
-    Plan p = plan_pass(g, banned, dataflow);
+    const auto previous=required.size();
+    Plan p = plan_pass(g, banned, dataflow,ready_parents,required);
+    demand_deferred_gradient_values(g,dataflow,p,required);
+    // Conditional consumer contracts can discover a required completion only
+    // after their ordinary lowering selects its actual operand. Resolve the
+    // monotone demand closure before accepting placements or banning stages.
+    if(required.size()!=previous) continue;
     if (p.dropped.empty()) {
       p.deferred_producers = plan_deferred_producers(g);
       for (auto& step : p.optimizer_steps) {
@@ -2373,7 +3490,46 @@ Plan plan_step(const Graph& g) {
         }
       }
       p.batch_starts = plan_batch_starts(p.deferred_producers, p.subs);
-      std::vector<size_t> before;
+      // Attached dW owns bias for a compatible declaration. Otherwise
+      // schedule the streaming column reduction on original dY, before
+      // executing this same backward event's remaining masked results.
+      for (size_t i = 0; i < g.size(); ++i) {
+        const auto& n = g[i];
+        if (n.op != "aten::convolution_backward_overrideable." || n.args.size() <= 9 ||
+            n.args[9].kind != Value::Bools || n.args[9].bools.size() != 3 || !n.args[9].bools[2] ||
+            n.out.size() < 3 || !n.out[2] || !dataflow.read(i, 0)) continue;
+        const auto* dy = T(n, 0);
+        const auto& db = *n.out[2];
+        if (!dy || !dy->xdna || dy->dtype != "BFloat16" || dy->sizes.size() != 4 ||
+            !db.xdna || db.dtype != "BFloat16" || db.sizes != std::vector<int64_t>{dy->sizes[1]} ||
+            db.offset != 0 || !contiguous(db)) continue;
+        // Reserve a conditional fallback; the actual dW claim is only
+        // known when the original backward event binds its operands.
+        p.conv_biases.push_back(i);
+      }
+      for (const auto& stage : p.stages) {
+        if (stage.dropped || stage.kind != Kind::Bn || stage.node < 0) continue;
+        const size_t node = size_t(stage.node);
+        if (T(g[node], 3) && T(g[node], 4)) p.bn_running_updates.push_back(node);
+      }
+      std::vector<size_t> before=p.scalar_norms;
+      for (const auto node:p.bn_running_updates) before.push_back(node);
+      for (const auto node:p.conv_biases) before.push_back(node);
+      for(const auto& [node,operation]:p.composite_operations)before.push_back(node);
+      for(const auto& [node,pool]:p.stripe_pools)before.push_back(node);
+      for(const auto& [node,read]:p.tiled_pools)before.push_back(node);
+      for(const auto& [node,reads]:p.tiled_pool_backwards)before.push_back(node);
+      for(const auto& [node,operation]:p.adaptive_pools)before.push_back(node);
+      for(const auto& [node,operation]:p.adaptive_float_pools)before.push_back(node);
+      for(const auto& [node,operation]:p.float_losses)before.push_back(node);
+      for(const auto node:p.threshold_backward_rows)before.push_back(node);
+      for(const auto& [node,operation]:p.bf16_mse_operations)before.push_back(node);
+      for(const auto& [node,operation]:p.scalar_folds)before.push_back(node);
+      for(const auto& [node,operation]:p.float_ce_operations)before.push_back(node);
+      for(const auto& [node,operation]:p.image_linears)before.push_back(node);
+      for(const auto& [node,operation]:p.dense_linears)before.push_back(node);
+      for(const auto& [node,operation]:p.dense_backwards)before.push_back(node);
+      for(const auto& [node,operation]:p.dense_adds)before.push_back(node);
       for (const auto& sub : p.subs)
         if (!sub.stages.empty() && catalogue().stage_handlers.count(sub.executor)) before.push_back(size_t(sub.start));
       std::vector<execution_pipeline::Batch> after;
@@ -2427,7 +3583,7 @@ Plan plan_step(const Graph& g) {
         if (!std::holds_alternative<value_views::Direct>(projected.value)) p.value_parts.push_back(std::move(projected));
       }
       p.channel_reads = channel_writes::project(g, dataflow, catalogue().value_writes);
-      p.dataflow = std::make_shared<const step_graph::Dataflow>(std::move(dataflow));
+      p.dataflow = std::move(provenance);
       return p;
     }
     banned.insert(p.dropped.begin(), p.dropped.end());
@@ -2439,7 +3595,7 @@ namespace step_plan {
 // A graph's structure (everything plan_step reads: ops, argument values,
 // tensor ids and metadata, writes, outputs; not the record's seq), the
 // replay key.
-std::string structure_key(const Graph& g) {
+std::string structure_key(const Graph& g,const row_initialization::ReadyParents& ready_parents={}) {
   std::string k;
   std::function<void(const Value&)> val = [&](const Value& v) {
     k += char('A' + int(v.kind));
@@ -2451,12 +3607,34 @@ std::string structure_key(const Graph& g) {
         for (auto e : t.sizes) k += "," + std::to_string(e);
         k += "/";
         for (auto e : t.strides) k += "," + std::to_string(e);
+        if(!t.row_root_shape.empty()) {
+          k+="R";for(auto size:t.row_root_shape)k+=","+std::to_string(size);
+        }
+        if(t.ready_relu_mask) k+="M";
+        if(!t.pool_stripe_signature.empty()) {
+          k+="P";for(auto extent:t.pool_stripe_signature)k+=","+std::to_string(extent);
+        }
+        if(!t.dense_weight_order.empty()) {
+          k+="D";for(auto extent:t.dense_weight_order)k+=","+std::to_string(extent);
+        }
+        if(t.dense_forward_bias) k+=*t.dense_forward_bias ? "J1" : "J0";
+        if(t.field_root) {
+          const auto& root=*t.field_root;
+          k+="F"+std::to_string(root.values)+","+std::to_string(root.field)+","+std::to_string(root.cin)+","+std::to_string(root.cout)+
+              ","+std::to_string(root.dense_k)+","+std::to_string(root.dense_o)+","+std::to_string(root.dense_c)+","+std::to_string(root.dense_pixels);
+        }
         break;
       }
       case Value::Scalar: {
-        char buf[32];
-        std::snprintf(buf, sizeof buf, "%.17g", v.num);
-        k += buf;
+        if(v.scalar_int) {
+          k += 'i';
+          k += std::to_string(*v.scalar_int);
+        } else {
+          char buf[32];
+          std::snprintf(buf, sizeof buf, "%.17g", v.num);
+          k += 'f';
+          k += buf;
+        }
         break;
       }
       case Value::Bool: k += v.b ? "1" : "0"; break;
@@ -2491,6 +3669,14 @@ std::string structure_key(const Graph& g) {
     }
     k += ")\n";
   }
+  if (!ready_parents.empty()) {
+    k += "ready-parents\n";
+    for (const auto& [read,parent]:ready_parents) {
+      k += std::to_string(read.node)+":"+std::to_string(read.argument)+":";
+      Value value;value.kind=Value::Tensor_;value.t=parent;
+      val(value);
+    }
+  }
   return k;
 }
 }  // namespace step_plan
@@ -2518,6 +3704,15 @@ struct GraphEncoder {
     v.t.dtype = c10::toString(dtype);
     v.t.xdna = xdna;
     v.t.pending = marker_of(const_cast<c10::StorageImpl*>(st)) != nullptr;
+    if(xdna) {
+      v.t.field_root=adam_engine::field_root_metadata(st);
+      if (dtype==at::kBFloat16 && !v.t.field_root) v.t.dense_weight_order=adam_engine::dense_weight_order_metadata(st);
+      if (dtype==at::kBFloat16 && sizes.size()==2) v.t.dense_forward_bias=adam_engine::dense_forward_bias_metadata(st);
+      v.t.row_root_shape=ready_row_root_shape(st);
+      if (dtype==at::kLong) v.t.pool_stripe_signature=max_pool_stripe_exec::index_signature(st);
+      if (dtype==at::kBFloat16 && v.t.row_root_shape.empty())
+        v.t.ready_relu_mask=threshold_relu_mask_source(st,sizes,strides,offset).defined();
+    }
     return v;
   }
   Value value(const c10::IValue& iv) {
@@ -2543,9 +3738,11 @@ struct GraphEncoder {
     } else if (iv.isBool()) {
       v.kind = Value::Bool;
       v.b = iv.toBool();
-    } else if (iv.isInt() || iv.isDouble() || iv.isScalar()) {
+    } else if (iv.isInt()) {
+      return Value::integer(iv.toInt());
+    } else if (iv.isDouble() || iv.isScalar()) {
       v.kind = Value::Scalar;
-      v.num = iv.isInt() ? double(iv.toInt()) : iv.isDouble() ? iv.toDouble() : iv.toScalar().toDouble();
+      v.num = iv.isDouble() ? iv.toDouble() : iv.toScalar().toDouble();
     }
     return v;
   }
@@ -2555,7 +3752,8 @@ struct GraphEncoder {
     result.op = op.schema().name() + "." + op.schema().overload_name();
     const auto& args = op.schema().arguments();
     for (size_t i = 0; i < args.size(); ++i)
-      if (args[i].alias_info() && args[i].alias_info()->isWrite()) result.writes.push_back(int(i));
+      if ((args[i].alias_info() && args[i].alias_info()->isWrite()) ||
+          step_graph::batch_norm_running_write(op.schema().name(), i)) result.writes.push_back(int(i));
     return result;
   }
 };
@@ -2617,7 +3815,9 @@ Graph graph_of(const pybind11::list& nodes) {
     if (py::isinstance<py::bool_>(h)) {
       v.kind = Value::Bool;
       v.b = h.cast<bool>();
-    } else if (py::isinstance<py::int_>(h) || py::isinstance<py::float_>(h)) {
+    } else if (py::isinstance<py::int_>(h)) {
+      return Value::integer(h.cast<int64_t>());
+    } else if (py::isinstance<py::float_>(h)) {
       v.kind = Value::Scalar;
       v.num = h.cast<double>();
     } else if (py::isinstance<py::dict>(h)) {
@@ -2629,6 +3829,11 @@ Graph graph_of(const pybind11::list& nodes) {
       v.t.strides = d["st"].cast<std::vector<int64_t>>();
       v.t.offset = d.contains("o") ? d["o"].cast<int64_t>() : 0;
       v.t.dtype = d["dt"].cast<std::string>();
+      if(d.contains("rr"))v.t.row_root_shape=d["rr"].cast<std::vector<int64_t>>();
+      if(d.contains("relu_mask_rows"))v.t.ready_relu_mask=d["relu_mask_rows"].cast<bool>();
+      if(d.contains("pool_stripe"))v.t.pool_stripe_signature=d["pool_stripe"].cast<std::vector<int64_t>>();
+      if(d.contains("dense_weight"))v.t.dense_weight_order=d["dense_weight"].cast<std::vector<int64_t>>();
+      if(d.contains("dense_forward_bias"))v.t.dense_forward_bias=d["dense_forward_bias"].cast<bool>();
       v.t.xdna = !d.contains("x") || d["x"].cast<int>() != 0;
     } else if (py::isinstance<py::list>(h)) {
       auto l = h.cast<py::list>();
@@ -2681,6 +3886,12 @@ Graph graph_of(const pybind11::list& nodes) {
     g.push_back(std::move(n));
   }
   return g;
+}
+
+Plan plan_captured_step(const Graph& g) {
+  auto provenance=std::make_shared<const step_graph::Dataflow>(step_graph::trace(g));
+  const auto parents=captured_row_parents::whole_copy_sources(g,*provenance,catalogue().value_writes);
+  return plan_step(g,parents,std::move(provenance));
 }
 
 // The plan as Python objects: per node its placement; per submission its
@@ -2759,9 +3970,14 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     }
     action["parameters"] = parameters;
     action["initial_states"] = initial_states;
-    py::list flat;
-    for (const auto& parameter : step.flat) flat.append(parameter.index);
+    py::list flat, flat_fields;
+    for (const auto& parameter : step.flat) {
+      flat.append(parameter.index);
+      if (parameter.fields) flat_fields.append(parameter.index);
+    }
     action["flat"] = flat;
+    // Additive: flat parameters whose step may write coefficient fields.
+    if (!flat_fields.empty()) action["flat_fields"] = flat_fields;
     py::dict batches;
     for (const auto& [engine, producers] : step.batches) {
       py::list nodes;
@@ -2846,6 +4062,25 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
       d["gradient_adds"] = adds;
     }
     if (!x.extras.empty()) d["extras"] = int64_t(x.extras.size());
+    py::list projections;
+    for (size_t argument = 0; argument < x.input_projections.size(); ++argument) {
+      const auto& input = x.input_projections[argument];
+      if (!input) continue;
+      py::dict projection;
+      projection["argument"] = argument;
+      projection["producer"] = seq(row_input_projection::read_value(*input).writer());
+      if (const auto* known=std::get_if<row_input_projection::Read>(&*input)) {
+        projection["parent_shape"] = known->parent.sizes;
+        projection["parent_stride"] = known->parent.strides;
+        projection["parent_offset"] = known->parent.offset;
+        projection["first"] = known->first;
+        projection["channels"] = known->channels;
+      } else {
+        projection["boundary"] = true;
+      }
+      projections.append(projection);
+    }
+    if (projections.size()) d["input_projections"] = projections;
     stages.append(d);
   }
   const auto describe_read = [&](size_t reader, const step_graph::Read& read) {
@@ -2859,6 +4094,17 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     value["stride"] = read.view.strides;
     value["offset"] = read.view.offset;
     value["dtype"] = read.view.dtype;
+    if(read.view.field_root) {
+      const auto& root=*read.view.field_root;
+      py::dict field;
+      field["values"]=root.values;field["field"]=root.field;
+      field["cin"]=root.cin;field["cout"]=root.cout;
+      if(root.dense_k) {
+        field["dense_k"]=root.dense_k; field["dense_o"]=root.dense_o;
+        field["dense_c"]=root.dense_c; field["dense_pixels"]=root.dense_pixels;
+      }
+      value["field_root"]=field;
+    }
     return value;
   };
   py::list value_reads;
@@ -2925,7 +4171,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     value["weight"] = plan.weight;
     return value;
   };
-  auto scalar_geometry = [](const dw_execution::Native& native) {
+  auto scalar_geometry = [](const auto& native) {
     const auto& geometry = native.work.recipe;
     const auto& source = native.request;
     py::dict value, request, numeric, needs;
@@ -2949,8 +4195,19 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     unsupported["status"] = "unsupported";
     return unsupported;
   };
-  py::list native_dws, transformed_geometries;
+  py::list native_dws, transformed_geometries, pixel_dws;
   for (const auto& dw : p.dw_declarations) {
+    if (const auto* pixel=std::get_if<dw_execution::Pixel>(&dw.recipe)) {
+      auto value=scalar_geometry(*pixel);
+      value["node"]=g[size_t(dw.node)].seq;
+      value["channels"]=pixel->columns.channels();value["pixels"]=pixel->columns.pixels();
+      py::list reads;
+      for (const auto& read:{dw.inputs.gradient,dw.inputs.input,dw.inputs.weight}) {
+        py::dict input;input["reader"]=g[size_t(read.reader)].seq;input["operand"]=read.operand;reads.append(input);
+      }
+      value["reads"]=reads;pixel_dws.append(value);
+      continue;
+    }
     const auto* candidates = std::get_if<dw_execution::Transformed>(&dw.recipe);
     const auto* transformed = candidates ? &candidates->operands : nullptr;
     const auto* native = std::get_if<dw_execution::Native>(&dw.recipe);
@@ -2991,6 +4248,7 @@ pybind11::dict describe(const Graph& g, const Plan& p) {
     else native_dws.append(value);
   }
   out["dw_operands"] = dw_operands;
+  if (pixel_dws.size()) out["pixel_dw_geometry"]=pixel_dws;
   out["native_dw_geometry"] = native_dws;
   out["transformed_dw_geometry"] = transformed_geometries;
   out["optimizer_steps"] = optimizers;

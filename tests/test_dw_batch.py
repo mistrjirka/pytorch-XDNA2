@@ -19,16 +19,21 @@ class DwBatchTest(unittest.TestCase):
             start = native.index(begin)
             return native[start:native.index(end, start)]
 
-        outputs = section("struct HostDwOutput {", "struct PendingDws {")
+        outputs = section("class DeferredDwRows {", "struct PendingDws {")
         batch = section("struct DwBatch {", "// Planned consumers")
         claims = section("DwBatch claim_pending_dws(", "// TODO(npu-dma): the first dW")
-        emission = section("void add_dw_batch(", "// A reader needs one registered dW.")
-        submission = section("using WeightUpdateOwners =", "void XdnaConv3x3wDwRuntime::compute_state(")
+        emission = section("void raw_pass_entries(", "// A reader needs one registered dW.")
+        submission = section("using WeightUpdateOwners =", "// Plan B4: the step's dW")
         reader = section("void run_dw_batch(XdnaConv3x3wDwRuntime* rt, const Conv3x3wDwJob* own) {",
-                         "// ---- Optimizer engine")
+                         "void register_raw_dw(")
+        registration = section("void register_raw_dw(", "// ---- Optimizer engine")
         state_claim = section("bool claim_state_dw(", "struct ParameterStates {")
         source = r'''
 #include "deferred_batches.h"
+#include "deferred_jobs.h"
+#include "dw_stream.h"
+#include "adam_layout.h"
+#include <functional>
 #include <atomic>
 #include <cassert>
 #include <cstring>
@@ -44,11 +49,12 @@ class DwBatchTest(unittest.TestCase):
 #include <vector>
 struct ShimBo {int syncs=0;bool fail=false;};
 struct Conv3x3wPacked {
-  ShimBo handle;ShimBo* bo=&handle;void* ptr;
+  ShimBo handle;ShimBo* bo=&handle;void* ptr;uint64_t bytes;
   std::vector<uint32_t> data;
-  explicit Conv3x3wPacked(size_t bytes):data((bytes+3)/4){ptr=data.data();}
+  explicit Conv3x3wPacked(size_t n):bytes(n),data((n+3)/4){ptr=data.data();}
 };
-int allocations=0,unpacks=0,remaps=0,copy_failure=-1,unpack_failure=-1;
+int allocations=0,unpacks=0,remaps=0,copy_failure=-1,unpack_failure=-1,flat_emits=0;
+ShimBo* last_flat_state=nullptr;uint64_t last_flat_offset=0;
 bool dispatch_failure=false,check_registry_unlocked=false;
 std::vector<std::string> events;
 std::mutex* registry_mutex=nullptr;
@@ -62,11 +68,11 @@ int shim_bo_sync_from_device(ShimBo* b){++b->syncs;return b->fail ? -1 : 0;}
 const char* shim_last_error(){return "fixture sync failure";}
 struct ScopedMappedCpu {explicit ScopedMappedCpu(const char*){}};
 #define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("fixture sync failure");}while(false)
-struct Conv3x3wDwPlan {
-  int tag=0;int64_t cin=1,cout=1;bool stride2=false;
+struct Conv3x3wDwPlan : dw_stream::Plan {
+  int tag=0;
   std::vector<int> passes;
-  Conv3x3wDwPlan()=default;
-  Conv3x3wDwPlan(const Conv3x3wDwPlan& p):tag(p.tag),cin(p.cin),cout(p.cout),stride2(p.stride2),passes(p.passes){
+  Conv3x3wDwPlan(){cin=cout=real_cin=chunks=cochunks=1;}
+  Conv3x3wDwPlan(const Conv3x3wDwPlan& p):dw_stream::Plan(p),tag(p.tag),passes(p.passes){
     if(copy_failure==tag)throw std::runtime_error("fixture plan copy failure");
   }
   Conv3x3wDwPlan(Conv3x3wDwPlan&&) noexcept=default;
@@ -86,10 +92,22 @@ struct DeferredHostJob {
   State state=State::Pending;
   std::mutex m;std::exception_ptr err;uint64_t id=next_id++;
   int completions=0;
+  std::function<void()> fn;
+  deferred_jobs::Inputs inputs=deferred_jobs::Opaque{};
+  std::shared_ptr<const deferred_jobs::DeviceValue> value;
+  explicit DeferredHostJob(std::function<void()> work={}):fn(std::move(work)){}
   bool claim(){std::lock_guard<std::mutex> lock(m);if(state!=State::Pending)return false;state=State::Running;return true;}
+  void run_or_wait(){
+    if(claim()){
+      std::exception_ptr failure;
+      try{if(fn)fn();}catch(...){failure=std::current_exception();}
+      fn=nullptr;complete_claimed(failure);
+    }
+    assert(state==State::Done);if(err)std::rethrow_exception(err);
+  }
   void complete_claimed(std::exception_ptr failure){
     if(check_registry_unlocked)assert(other_can_lock(*registry_mutex));
-    assert(state==State::Running);state=State::Done;err=failure;++completions;
+    assert(state==State::Running);value.reset();state=State::Done;err=failure;++completions;
   }
 };
 struct ChainProgram {std::optional<int> program=1;};
@@ -99,6 +117,7 @@ void submit(ChainProgram&,const StreamList&,std::vector<Targets>&,ShimBo*,const 
   events.push_back("submit");if(dispatch_failure)throw std::runtime_error("fixture dispatch failure");
 }
 }
+class DeferredDwRows;
 struct XdnaConv3x3wDwRuntime {
   static constexpr size_t kPassBytes=16;
   std::mutex mutex;
@@ -109,15 +128,20 @@ struct XdnaConv3x3wDwRuntime {
     if(fail_emit)throw std::runtime_error("fixture emission failure");
     for(size_t i=0;i<p.passes.size();++i){stream.push_back(p.tag);targets.push_back(off+i*kPassBytes);}
   }
+  void flat_pass_entries(chain_exec::StreamList& stream,std::vector<uint64_t>& targets,
+                         ShimBo* raw,uint64_t off,const Conv3x3wDwPlan& p,const Conv3x3wDwJob& job,
+                         const dw_stream::FlatGradient&,ShimBo* state,uint64_t state_offset){
+    ++flat_emits;last_flat_state=state;last_flat_offset=state_offset;
+    pass_entries(stream,targets,raw,off,p,job);
+  }
   void state_pass_entries(chain_exec::StreamList& stream,std::vector<uint64_t>& targets,
-                          ShimBo*,const Conv3x3wDwPlan& p,const Conv3x3wDwJob&){
-    assert(!other_can_lock(mutex));events.push_back("state"+std::to_string(p.tag));
+                          ShimBo*,const Conv3x3wDwPlan& p,const Conv3x3wDwJob&,ShimBo* raw=nullptr,uint64_t offset=0){
+    assert(!other_can_lock(mutex) && raw);events.push_back("state"+std::to_string(p.tag));
     if(fail_emit)throw std::runtime_error("fixture emission failure");
-    for(size_t i=0;i<p.passes.size();++i){stream.push_back(p.tag);targets.push_back(0);}
+    for(size_t i=0;i<p.passes.size();++i){stream.push_back(p.tag);targets.push_back(offset+i*kPassBytes);}
   }
-  void compute_state(ShimBo*,const Conv3x3wDwPlan& p,const Conv3x3wDwJob&){
-    assert(other_can_lock(mutex));events.push_back("separate"+std::to_string(p.tag));
-  }
+  void compute_state(std::shared_ptr<Conv3x3wPacked>,const Conv3x3wDwPlan&,
+                     std::shared_ptr<Conv3x3wDwJob>,std::shared_ptr<DeferredDwRows>);
   static void unpack_pass(uint16_t* output,const Conv3x3wDwPlan& p,size_t,const float*){
     ++unpacks;if(unpack_failure==p.tag)throw std::runtime_error("fixture unpack failure");output[0]=p.tag;
   }
@@ -139,11 +163,27 @@ void mark_drain_starts(const DwBatch&){}
 bool drain_start_lost(const DwBatch&){return false;}
 template<class... A> void host_pass_entries(A&&...){}
 ''' + emission + reader + r'''
+namespace at {struct Tensor {mutable std::shared_ptr<DeferredHostJob> pending;};}
+bool fail_publication=false,async_enabled=false;
+void set_pending_host_write(const at::Tensor& target,const std::shared_ptr<DeferredHostJob>& reader){
+  events.push_back("publish");if(fail_publication)throw std::runtime_error("publication failure");target.pending=reader;
+}
+void register_pending_dw(PendingDw entry){
+  events.push_back("register");entry.producer=entry.dw->producer;pending_dws().v.push_back(std::move(entry));
+}
+bool async_dw_enabled(){return async_enabled;}
+struct DeferredJobLauncher {
+  std::vector<std::shared_ptr<DeferredHostJob>> jobs;
+  static DeferredJobLauncher& instance(){static DeferredJobLauncher value;return value;}
+  void add(std::shared_ptr<DeferredHostJob> job){events.push_back("launch");jobs.push_back(std::move(job));}
+};
+''' + registration + r'''
 struct Param {
   XdnaConv3x3wDwRuntime* g_rt=nullptr;
   Conv3x3wDwPlan g_plan;
   std::shared_ptr<Conv3x3wDwJob> g_dw;
   std::shared_ptr<DeferredHostJob> g_job;
+  std::shared_ptr<DeferredDwRows> g_rows;
   std::shared_ptr<Conv3x3wPacked> s;
 };
 ''' + state_claim + r'''
@@ -179,9 +219,11 @@ int main(){
     auto state=std::make_shared<Conv3x3wPacked>(8);
     std::weak_ptr<Conv3x3wPacked> weak=state;
     DwBatch work;
-    work.items.push_back(item(10,HostDwOutput{&first},2));
-    work.items.push_back(item(20,StateDwOutput{state}));
-    work.items.push_back(item(30,HostDwOutput{&last}));work.items.back().e.plan.stride2=true;
+    auto first_rows=std::make_shared<DeferredDwRows>(),last_rows=std::make_shared<DeferredDwRows>();
+    work.items.push_back(item(10,RawDwOutput{first_rows},2));
+    work.items.push_back(item(20,StateDwOutput{state,std::make_shared<DeferredDwRows>()}));
+    work.items.push_back(item(30,RawDwOutput{last_rows}));work.items.back().e.plan.stride2=true;
+    auto first_plan=work.items.front().e.plan,last_plan=work.items.back().e.plan;
     std::vector<std::shared_ptr<DeferredHostJob>> jobs;
     std::vector<std::weak_ptr<int>> operands;
     for(auto& i:work.items){jobs.push_back(i.job);operands.push_back(i.e.dw->operand);}
@@ -193,38 +235,124 @@ int main(){
     try{
       add_dw_batch(work,streams,targets,owners);
       assert((streams==std::vector<int>{10,10,20,30}));
-      assert((targets==std::vector<uint64_t>{0,16,0,32}));
+      assert((targets==std::vector<uint64_t>{0,16,32,48}));
       assert((events==std::vector<std::string>{"host10","state20","host30"}));
-      assert(allocations-old_alloc==1 && work.c->data.size()*4==48);
+      assert(allocations-old_alloc==1 && work.c->data.size()*4==64);
       if(failure==2)throw std::runtime_error("fixture submit failure");
       if(failure==3)work.c->handle.fail=true;
       if(failure==4)unpack_failure=10;
       if(failure==5)unpack_failure=30;
     }catch(...){error=std::current_exception();}
     auto result=finish_dw_batch(work,error);
-    assert(bool(result)==bool(failure));
+    assert(bool(result)==(failure>=1 && failure<=3));
     for(auto& job:jobs)assert(job->state==DeferredHostJob::State::Done && job->completions==1 && job->err==result);
     for(auto& operand:operands)assert(operand.expired());
-    if(!failure)assert(first==10 && last==130 && unpacks-old_unpack==3 && remaps-old_remap==1);
-    if(failure<=3 && failure)assert(unpacks==old_unpack);
+    assert(first==0 && last==0 && unpacks==old_unpack && remaps==old_remap);
+    std::weak_ptr<Conv3x3wPacked> raw_owner=work.c;
+    work.items.clear();work.c.reset();assert(weak.expired());
+    if(!result){
+      assert(!raw_owner.expired() && first_rows->rows().offset==0 && last_rows->rows().offset==48);
+      bool read_failed=false;
+      try{read_dw_output(&first,first_plan,*first_rows);read_dw_output(&last,last_plan,*last_rows);}
+      catch(const std::runtime_error&){read_failed=true;}
+      assert(read_failed==(failure>=4));
+      for(auto& job:jobs)assert(!job->err); // A host-read error is not a failed device computation.
+      if(!failure)assert(first==10 && last==130 && unpacks-old_unpack==3 && remaps-old_remap==1);
+      first_rows.reset();assert(!raw_owner.expired());last_rows.reset();assert(raw_owner.expired());
+    }else{
+      bool unpublished=false;try{first_rows->rows();}catch(const std::runtime_error&){unpublished=true;}
+      assert(unpublished && raw_owner.expired());
+    }
     runtime.fail_emit=false;unpack_failure=-1;
-    work.items.clear();assert(weak.expired());
   }
-  // State-only work allocates no C tile and never synchronizes/unpacks G on the host.
+  // The actual reader keeps raw rows alive, inherits computation identity,
+  // and does not convert until a host asks. Dropping it cannot write a dead tensor.
+  for(int failure=0;failure<3;++failure){
+    auto rows=std::make_shared<DeferredDwRows>();
+    auto buffer=std::make_shared<Conv3x3wPacked>(16);
+    std::weak_ptr<Conv3x3wPacked> weak=buffer;
+    auto computation=std::make_shared<DeferredHostJob>([rows,buffer,failure]{
+      if(failure==1)throw std::runtime_error("fixture compute failure");
+      rows->publish(buffer,0,1);
+    });
+    computation->inputs=deferred_jobs::Known{{{computation->id,0}}};
+    Conv3x3wDwPlan plan;plan.tag=94;plan.passes={0};
+    uint16_t destination=0;
+    auto reader=raw_dw_reader(computation,rows,plan,&destination);
+    const auto& inputs=std::get<deferred_jobs::Known>(reader->inputs).jobs;
+    assert(inputs.size()==1 && inputs[0].id==computation->id && inputs[0].producer==0);
+    buffer.reset();
+    if(failure==2){
+      auto* dead=new uint16_t(0);
+      auto dropped=raw_dw_reader(computation,rows,plan,dead);
+      dropped.reset();delete dead;
+    }
+    if(failure!=1)computation->run_or_wait();
+    assert(destination==0 && !weak.expired());
+    rows.reset();
+    if(failure==1){
+      // Failed computation has no rows. The host reader must propagate it,
+      // not attempt conversion or synthesize an empty gradient.
+      bool failed=false;try{reader->run_or_wait();}catch(const std::runtime_error&){failed=true;}
+      assert(failed && destination==0 && reader->err);
+    }else{
+      reader->run_or_wait();assert(destination==94 && !reader->err);
+    }
+    assert(weak.expired());
+  }
+  // A failed computation before publication is propagated through the reader.
+  {
+    auto rows=std::make_shared<DeferredDwRows>();
+    auto computation=std::make_shared<DeferredHostJob>([]{throw std::runtime_error("compute failed");});
+    Conv3x3wDwPlan plan;plan.passes={0};uint16_t value=123;
+    auto reader=raw_dw_reader(computation,rows,plan,&value);
+    for(int i=0;i<2;++i){bool failed=false;try{reader->run_or_wait();}catch(const std::runtime_error&){failed=true;}
+      assert(failed && value==123 && computation->completions==1);}
+  }
+  // Reject malformed publication for the whole batch before exposing any rows.
+  {
+    auto rows=std::make_shared<DeferredDwRows>();DwBatch work;
+    work.items.push_back(item(95,RawDwOutput{rows}));
+    work.items.push_back(item(96,RawDwOutput{nullptr}));
+    chain_exec::StreamList streams;std::vector<uint64_t> targets;WeightUpdateOwners owners;
+    bool rejected=false;
+    try{add_dw_batch(work,streams,targets,owners);}catch(const std::runtime_error&){rejected=true;}
+    assert(rejected && !work.c);
+    assert(finish_dw_batch(work,std::make_exception_ptr(std::runtime_error("missing owner"))));
+    bool unpublished=false;try{rows->rows();}catch(const std::runtime_error&){unpublished=true;}
+    assert(unpublished);
+  }
+  // Both original emission and first-drain replay retain the same tee target.
+  // The result owns raw C only, not the optimizer state after batch completion.
+  {
+    DwBatch work;auto rows=std::make_shared<DeferredDwRows>();
+    auto state=std::make_shared<Conv3x3wPacked>(3*adam_layout::kInObj*2);
+    std::weak_ptr<Conv3x3wPacked> weak=state;auto* target=state->bo;
+    work.items.push_back(item(97,RawDwOutput{rows,DwFlatTarget{state,adam_layout::kInObj*2,dw_stream::FlatGradient(1,1)}}));
+    state.reset();int before=flat_emits;
+    chain_exec::StreamList streams;std::vector<uint64_t> targets;WeightUpdateOwners owners;
+    add_dw_batch(work,streams,targets,owners);
+    assert(flat_emits==before+1 && last_flat_state==target && last_flat_offset==adam_layout::kInObj*2);
+    host_pass_entries(work,streams,targets,owners);
+    assert(flat_emits==before+2 && !weak.expired());
+    assert(!finish_dw_batch(work,nullptr));
+    work.items.clear();work.c.reset();assert(weak.expired() && rows->rows().buffer);
+  }
+  // State-only work retains immutable raw rows without converting G on the host.
   {
     DwBatch state_work;auto state=std::make_shared<Conv3x3wPacked>(8);
-    state_work.items.push_back(item(41,StateDwOutput{state}));
-    state_work.items.push_back(item(42,StateDwOutput{state},1,&foreign));
+    state_work.items.push_back(item(41,StateDwOutput{state,std::make_shared<DeferredDwRows>()}));
+    state_work.items.push_back(item(42,StateDwOutput{state,std::make_shared<DeferredDwRows>()},1,&foreign));
     int old_alloc=allocations,old_unpack=unpacks;events.clear();
     chain_exec::StreamList streams;std::vector<uint64_t> targets;WeightUpdateOwners owners;
     add_dw_batch(state_work,streams,targets,owners);
     // Every job has a chosen image, so a second runtime's job joins too.
     assert((events==std::vector<std::string>{"state41","state42"}) && (streams==std::vector<int>{41,42}));
-    assert(!state_work.c && allocations==old_alloc && !finish_dw_batch(state_work,nullptr));
+    assert(state_work.c && allocations==old_alloc+1 && !finish_dw_batch(state_work,nullptr));
     assert(unpacks==old_unpack && state->handle.syncs==0);
     // Every stream records its job's choice.
     auto image=std::make_shared<program_selection::Program>();
-    DwBatch chosen;chosen.items.push_back(item(43,StateDwOutput{state},1,&foreign));
+    DwBatch chosen;chosen.items.push_back(item(43,StateDwOutput{state,std::make_shared<DeferredDwRows>()},1,&foreign));
     chosen.items.back().e.dw->program=image;
     chain_exec::StreamList more;std::vector<uint64_t> more_targets;WeightUpdateOwners more_owners;events.clear();
     add_dw_batch(chosen,more,more_targets,more_owners);
@@ -237,6 +365,7 @@ int main(){
     q->s=std::make_shared<Conv3x3wPacked>(8);std::weak_ptr<Conv3x3wPacked> weak=q->s;
     q->g_dw=std::make_shared<Conv3x3wDwJob>();q->g_dw->operand=std::make_shared<int>(1);
     q->g_job=std::make_shared<DeferredHostJob>();auto job=q->g_job;
+    q->g_rows=std::make_shared<DeferredDwRows>();
     DwBatch work;
     copy_failure=51;bool rejected=false;
     try{claim_state_dw(work,*q);}catch(const std::runtime_error&){rejected=true;}
@@ -247,9 +376,25 @@ int main(){
     add_dw_batch(work,streams,targets,owners);assert(!finish_dw_batch(work,nullptr));
     assert(job->completions==1);work.items.clear();assert(weak.expired());
   }
+  // Direct saved readers use the same emission/publication/error path as optimizer claims.
+  for(int failure=0;failure<3;++failure){
+    auto state=std::make_shared<Conv3x3wPacked>(8);
+    std::weak_ptr<Conv3x3wPacked> weak_state=state;
+    auto rows=std::make_shared<DeferredDwRows>();
+    auto job=std::make_shared<Conv3x3wDwJob>();job->program=chosen_image;job->operand=std::make_shared<int>(1);
+    Conv3x3wDwPlan plan;plan.tag=52;plan.passes={0};
+    runtime.fail_emit=failure==1;dispatch_failure=failure==2;
+    bool rejected=false;int old_unpack=unpacks;
+    try{runtime.compute_state(state,plan,job,rows);}catch(const std::runtime_error&){rejected=true;}
+    assert(rejected==(failure!=0) && !job->operand && unpacks==old_unpack && other_can_lock(runtime.mutex));
+    state.reset();assert(weak_state.expired());
+    bool published=true;try{rows->rows();}catch(const std::runtime_error&){published=false;}
+    assert(published==(failure==0));
+    runtime.fail_emit=dispatch_failure=false;
+  }
   // A later allocating plan copy cannot leave earlier claimed host work Running.
   {
-    auto a=item(61,HostDwOutput{nullptr}),b=item(62,HostDwOutput{nullptr});
+    auto a=item(61,RawDwOutput{nullptr}),b=item(62,RawDwOutput{nullptr});
     a.job->state=b.job->state=DeferredHostJob::State::Pending;
     pending_dws().v={a.e,b.e};registry_mutex=&pending_dws().m;
     check_registry_unlocked=true;copy_failure=62;bool failed=false;
@@ -261,13 +406,15 @@ int main(){
   // An unbound reader owns only itself, on success and on every failure path.
   for(int failure=0;failure<4;++failure){
     uint16_t a=0,b=0;
-    auto own=item(81,HostDwOutput{&a}),other=item(82,HostDwOutput{&b});
+    auto own_rows=std::make_shared<DeferredDwRows>(),other_rows=std::make_shared<DeferredDwRows>();
+    auto own=item(81,RawDwOutput{own_rows}),other=item(82,RawDwOutput{other_rows});
+    auto plan=own.e.plan;
     other.job->state=DeferredHostJob::State::Pending;
     auto dw=own.e.dw;pending_dws().v={own.e,other.e};
     runtime.fail_emit=failure==1;
     dispatch_failure=failure==2;unpack_failure=failure==3?81:-1;
     bool failed=false;
-    try{run_dw_batch(&runtime,dw.get());}catch(const std::runtime_error&){failed=true;}
+    try{run_dw_batch(&runtime,dw.get());read_dw_output(&a,plan,*own_rows);}catch(const std::runtime_error&){failed=true;}
     assert(failed==(failure!=0));
     assert(other.job->state==DeferredHostJob::State::Pending && !other.job->completions && other.e.dw->operand);
     assert(own.job->state==DeferredHostJob::State::Running && !own.job->completions);
@@ -278,15 +425,43 @@ int main(){
   // A dispatch failure finishes the other jobs, but the direct caller owns its completion.
   {
     uint16_t a=0,b=0;
-    auto own=item(71,HostDwOutput{&a}),other=item(72,HostDwOutput{&b});
+    auto own_rows=std::make_shared<DeferredDwRows>(),other_rows=std::make_shared<DeferredDwRows>();
+    auto own=item(71,RawDwOutput{own_rows}),other=item(72,RawDwOutput{other_rows});
+    auto plan=own.e.plan;
     other.job->state=DeferredHostJob::State::Pending;
     auto dw=own.e.dw;
     dw->batch=std::make_shared<const deferred_batches::Bound>(deferred_batches::Demand({0},{0}),std::vector<uint64_t>{});
     pending_dws().v={own.e,other.e};dispatch_failure=true;bool failed=false;
-    try{run_dw_batch(&runtime,dw.get());}catch(const std::runtime_error&){failed=true;}
+    try{run_dw_batch(&runtime,dw.get());read_dw_output(&a,plan,*own_rows);}catch(const std::runtime_error&){failed=true;}
     assert(failed && other.job->state==DeferredHostJob::State::Done && other.job->err);
     assert(own.job->state==DeferredHostJob::State::Running && !own.job->completions && !dw->operand);
     assert(pending_dws().v.empty());dispatch_failure=false;
+  }
+  // Registration publishes the reader before exposing work to the launcher.
+  // The captured operands outlive the caller, not the completed computation.
+  for(bool launch:{false,true}) {
+    at::Tensor gradient;uint16_t destination=0;
+    Conv3x3wDwPlan plan;plan.tag=91;plan.passes={0};
+    auto job=std::make_shared<Conv3x3wDwJob>();job->producer=0;job->program=chosen_image;
+    job->operand=std::make_shared<int>(7);std::weak_ptr<int> operand=job->operand;
+    async_enabled=launch;events.clear();
+    register_raw_dw(gradient,&destination,&runtime,plan,job);
+    assert((events==(launch ? std::vector<std::string>{"publish","register","launch"} :
+                             std::vector<std::string>{"publish","register"})));
+    const auto& inputs=std::get<deferred_jobs::Known>(gradient.pending->inputs).jobs;
+    assert(inputs.size()==1 && inputs[0].producer==0 && destination==0);
+    assert(pending_dws().v.size()==1 && pending_dws().v[0].producer==0);
+    job.reset();assert(!operand.expired());
+    gradient.pending->run_or_wait();assert(destination==91 && operand.expired() && pending_dws().v.empty());
+    DeferredJobLauncher::instance().jobs.clear();async_enabled=false;
+  }
+  {
+    at::Tensor gradient;uint16_t destination=0;Conv3x3wDwPlan plan;plan.passes={0};
+    auto job=std::make_shared<Conv3x3wDwJob>();job->program=chosen_image;
+    fail_publication=true;events.clear();bool failed=false;
+    try{register_raw_dw(gradient,&destination,&runtime,plan,job);}catch(const std::runtime_error&){failed=true;}
+    assert(failed && !gradient.pending && pending_dws().v.empty() && DeferredJobLauncher::instance().jobs.empty());
+    assert((events==std::vector<std::string>{"publish"}) && destination==0);fail_publication=false;
   }
 }
 '''

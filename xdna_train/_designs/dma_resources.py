@@ -117,6 +117,9 @@ class DmaResources:
         self._leases[id(lease)] = lease
         return lease
 
+    def reserved_channels(self):
+        return (lease.channel for lease in self._leases.values())
+
     def _require_owned(self, leases):
         if len({id(lease) for lease in leases}) != len(leases):
             raise ValueError("duplicate DMA reservation")
@@ -137,6 +140,16 @@ class DmaResources:
 
     def _occupied(self, channel):
         return self._active_on[channel] + self._entries[channel]
+
+    def park_synced(self, leases):
+        """A terminal fence completed these tasks; keep their descriptor banks."""
+        self._require_owned(leases)
+        if any(id(lease) not in self._active for lease in leases):
+            raise ValueError('only an active, fenced DMA task can be parked')
+        for lease in leases:
+            self._active.remove(id(lease))
+            self._active_on[lease.channel]-=1
+            self._standing.add(id(lease))
 
     def stand(self, lease):
         """Mark a configured ring as startable many times."""

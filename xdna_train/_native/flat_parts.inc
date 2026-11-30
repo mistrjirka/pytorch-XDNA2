@@ -220,14 +220,56 @@ bool split_elementwise(const c10::OperatorHandle& op, torch::jit::Stack& stack, 
     if (out.numel() < 2 || !out.is_contiguous() ||
         std::none_of(operands.begin(), operands.end(), [](const auto& o) { return o.second == Operand::Uniform; }))
       return false;
+    // An expanded seed of the original image shape does not need a second
+    // scalar op for flat-part bookkeeping. Keep this write on its original
+    // operands for the catalogue's uniform row initializer. Registered
+    // uniform operands requiring substitution and true flat parts are not
+    // covered by this early exit.
+    if (out.dim() == 4 && out.storage_offset() == 0 && !out.is_neg() && !out.is_conj()) {
+      bool expanded = false;
+      const bool direct = std::all_of(operands.begin(), operands.end(), [&](const auto& operand) {
+        const auto& [i, kind] = operand;
+        if (kind == Operand::Number) return true;
+        const auto t = stack[i].toTensor();
+        if (t.is_alias_of(out) || t.is_neg() || t.is_conj()) return false;
+        if (t.dim() == 0) return true;
+        if (t.sizes() != out.sizes() || !std::all_of(t.strides().begin(), t.strides().end(),
+                                                     [](int64_t stride) { return stride == 0; })) return false;
+        expanded = true;
+        return true;
+      });
+      if (direct && expanded) return false;
+    }
+    // For a 2-D expanded bf16 dividend and a CPU integer scalar, the
+    // rank-zero division has the same promotion and rounding as the original
+    // division. Record a real destination write from that immutable result;
+    // uniform-aware readers use the scalar, while other readers execute the
+    // deferred broadcast copy. Restrict this to a whole, non-aliased output.
+    bool broadcast_write = false;
+    if (op_name(op) == "aten::div.out" && n == 3 && out.dim() == 2 &&
+        out.storage_offset() == 0 && !out.is_neg() && !out.is_conj() &&
+        out.storage().nbytes() == out.numel() * out.element_size() &&
+        stack[base].isTensor() && stack[base + 1].isTensor()) {
+      const auto self = stack[base].toTensor();
+      const auto other = stack[base + 1].toTensor();
+      broadcast_write = bf16_xdna(self) && self.sizes() == out.sizes() &&
+          !self.is_alias_of(out) && !self.is_neg() && !self.is_conj() &&
+          std::all_of(self.strides().begin(), self.strides().end(), [](int64_t s) { return s == 0; }) &&
+          cpu_scalar(other) && other.scalar_type() == at::kLong;
+    }
     torch::jit::Stack scalar(stack.begin() + base, stack.end());
     for (const auto& [i, kind] : operands)
       if (kind == Operand::Uniform) scalar[i - base] = uniform_values[i - base];
     scalar.back() = at::empty({}, out.options());
     const auto value = scalar.back().toTensor();
     op.callBoxed(scalar);
+    if (broadcast_write) {
+      static const auto broadcast = c10::Dispatcher::singleton().findSchemaOrThrow("xdna::_broadcast_flat_scalar", "");
+      torch::jit::Stack args{value, out};
+      broadcast.callBoxed(args);
+    }
     uniforms()[out.storage().unsafeGetStorageImpl()] = Uniform{out.storage().getWeakStorageImpl(), value};
-    return false;
+    return broadcast_write;
   }
   if (out.dim() != 2 || out.size(0) != layout->B || out.size(1) != layout->N || !out.is_contiguous()) return false;
   const Flat parts_layout = *layout;  // the registry may rehash below
@@ -265,7 +307,10 @@ bool split_elementwise(const c10::OperatorHandle& op, torch::jit::Stack& stack, 
 
 // mean() of a flat value: the parts' fp32 sums, added, divided by the count
 // and rounded to bf16 once (torch's bf16 mean accumulates in fp32 too; only
-// the summation order differs).
+// the summation order differs). The division writes its BF16 out= directly:
+// torch computes it in FP32 (a wrapped-number divisor does not promote) and
+// rounds once on the store, the same value as an FP32 quotient cast to BF16,
+// without an FP32 quotient that only a cast reads.
 std::optional<at::Tensor> split_mean(const at::Tensor& self, std::optional<at::ScalarType> dtype) {
   if (dtype) return std::nullopt;
   const auto* f = flat_of(self);
@@ -276,7 +321,11 @@ std::optional<at::Tensor> split_mean(const at::Tensor& self, std::optional<at::S
     auto sum = at::sum(part, at::ScalarType::Float);
     total = total.defined() ? at::add(total, sum) : sum;
   }
-  return at::div(total, static_cast<double>(self.numel())).to(at::ScalarType::BFloat16);
+  auto count = at::scalar_tensor(static_cast<double>(self.numel()), at::TensorOptions().dtype(at::kDouble));
+  count.unsafeGetTensorImpl()->set_wrapped_number(true);
+  auto result = at::empty({}, total.options().dtype(at::ScalarType::BFloat16));
+  at::div_out(result, total, count);
+  return result;
 }
 
 }  // namespace flat_parts
@@ -314,6 +363,24 @@ at::Tensor& cat_out_xdna(const at::ITensorListRef& tensors, int64_t dim, at::Ten
       set_lazy_out(out, std::move(value));
       return out;
     }
+  }
+  // A standalone fully overwritten flat allocation has no old payload
+  // to preserve. Keep the existing lazy FlatCat above when its registered
+  // consumers can read pieces, otherwise drain directly into out.
+  if (flat && !out.storage_offset() && !out.is_neg() && !out.is_conj() && !virtual_value_peek(out) &&
+      out.storage().nbytes()==uint64_t(out.numel())*sizeof(uint16_t)) {
+    auto* allocation=allocation_from_tensor(out);
+    auto width=out.size(1);
+    bool exact=allocation && !allocation->pending_value.load(std::memory_order_acquire);
+    if (exact) {
+      std::lock_guard<std::mutex> lock(allocation->pending_mutex);
+      exact=!allocation->pending_host_write;
+    }
+    for(const auto& input:list) {
+      if(input.size(1)>width || input.storage().is_alias_of(out.storage())) {exact=false;break;}
+      width-=input.size(1);
+    }
+    if(exact && !width && try_device_cat(tensors,out,1))return out;
   }
   auto result = cat_xdna(tensors, dim);
   auto value = composite_value(result, Composite::FlatCat);

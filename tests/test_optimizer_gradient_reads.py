@@ -16,8 +16,17 @@ class OptimizerGradientReadsTest(unittest.TestCase):
         native = (root / "xdna_train/_native/torch_xdna_device.cpp").read_text()
         start = native.index("struct DeferredHostJob {")
         job = native[start:native.index("// Runs registered DeferredHostJobs", start)]
-        start = native.index("bool prepare_state_gradient(")
-        prepare = native[start:native.index("\n// A step of parameter q", start)]
+        def balanced(name):
+            start = native.index(name)
+            depth, i = 0, native.index('{\n', start)
+            for j in range(i, len(native)):
+                if native[j] == '{': depth += 1
+                elif native[j] == '}':
+                    depth -= 1
+                    if not depth: return native[start:j + 1]
+            raise ValueError('unbalanced braces for ' + name)
+        preserve = balanced('void preserve_state_gradient(')
+        prepare = balanced('bool prepare_state_gradient(')
         source = r'''
 #include "optimizer_execution.h"
 #include "allocation_version.h"
@@ -30,6 +39,10 @@ class OptimizerGradientReadsTest(unittest.TestCase):
 std::atomic<uint64_t> g_deferred_job_ids{0};
 struct LazyInside {};
 ''' + job + r'''
+struct RawDwDeviceValue : deferred_jobs::DeviceValue {
+  std::shared_ptr<DeferredHostJob> computation;
+  explicit RawDwDeviceValue(std::shared_ptr<DeferredHostJob> job):computation(std::move(job)){}
+};
 struct Allocation {std::shared_ptr<const allocation_version::Identity> identity;uint64_t epoch=7;};
 namespace at {struct Tensor {Allocation* allocation;};}
 Allocation* allocation_from_tensor(const at::Tensor& tensor){return tensor.allocation;}
@@ -43,7 +56,7 @@ struct Param {
 bool claimed=false,read_failure=false;
 int actual_reads=0;
 void ensure_host_current(const at::Tensor&){assert(!claimed);++actual_reads;}
-''' + prepare + r'''
+''' + preserve + prepare + r'''
 int main(){
   const auto identity=std::make_shared<const allocation_version::Identity>();
   Allocation old{identity},replaced{std::make_shared<const allocation_version::Identity>()};
@@ -82,8 +95,29 @@ int main(){
     assert(fills==(mode==5?0:1) && base_runs==(mode==5?0:1));
     q.g_read->run_or_wait();assert(fills==(mode==5?0:1)); // Done/dropped jobs never refill from new G.
   }
+  // Native snapshots finish only computation. A later genuine read uses old immutable G.
+  for(bool fail:{false,true}){
+    claimed=false;actual_reads=0;
+    int G=17,saved=-1,computations=0,fills=0;
+    Param q;
+    auto base=std::make_shared<DeferredHostJob>([&]{
+      assert(!claimed);++computations;if(fail)throw std::runtime_error("snapshot failed");
+    });
+    q.g_read=std::make_shared<DeferredHostJob>([&,base]{base->run_or_wait();saved=17;++fills;});
+    q.g_read->value=std::make_shared<const RawDwDeviceValue>(base);
+    bool rejected=false;
+    try{prepare_state_gradient(q,at::Tensor{&old},external);}catch(const std::runtime_error&){rejected=true;}
+    assert(rejected==fail && computations==1 && fills==0 && saved==-1 && G==17);
+    if(fail){assert(actual_reads==0);continue;}
+    assert(actual_reads==1 && q.g_read->state==DeferredHostJob::State::Pending);
+    claimed=true;G=99;
+    q.g_read->run_or_wait();assert(saved==17 && fills==1 && computations==1);
+  }
   Param fresh;at::Tensor gradient{&old};claimed=false;actual_reads=0;
   assert(!prepare_state_gradient(fresh,gradient,external) && actual_reads==1);
+  actual_reads=0;
+  auto device_input=std::make_shared<const RawDwDeviceValue>(std::make_shared<DeferredHostJob>([]{}));
+  assert(!prepare_state_gradient(fresh,gradient,external,device_input) && actual_reads==0);
 }
 '''
         with tempfile.TemporaryDirectory() as folder:

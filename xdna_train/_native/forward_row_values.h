@@ -15,6 +15,8 @@ struct Value {
   window_inputs::RowStorage rows;
   size_t blocks;
   std::variant<Identity, Coefficients, Activation, ActivatedCoefficients> transform;
+  // Several results of one producer can have identical geometry but different bits.
+  size_t output = 0;
 };
 struct InputLayout {
   int64_t row_stride = 0;

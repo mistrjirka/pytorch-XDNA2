@@ -227,7 +227,15 @@ void synthetic() {
   assert(init.value.zero==1 && init.value.view.sizes[1]==4 && init.value.assignments.size()==1);
   assert(init.value.assignments[0].target.sizes[1]==3 && init.value.assignments[0].source.producer==0);
   assert(same_argument(init.zero.target,{0,{}}) && same_argument(init.copy.target,{1,{}}));
-  assert(std::holds_alternative<Unsupported>(initialize_copy(declared.graph,declared_flow,catalogue,4)));
+  init=std::get<Initialization>(initialize_copy(declared.graph,declared_flow,catalogue,4));
+  assert(init.value.assignments.size()==2 && init.value.assignments.back().node==4);
+  assert(init.basis.node==2 && same_argument(init.basis.target.argument,{1,{}}));
+  assert(init.basis.target.view.sizes[1]==3 && init.value.observers.size()==1);
+  auto replacement=declared.graph;replacement[4].args[1]=image(20,1,6,4);
+  init=std::get<Initialization>(initialize_copy(replacement,trace(replacement),catalogue,4));
+  assert(init.value.assignments.back().first==1 && init.basis.node==2);
+  auto opaque_basis=declared.graph;opaque_basis[2].op="test::unknown_writer";
+  assert(std::holds_alternative<Unsupported>(initialize_copy(opaque_basis,trace(opaque_basis),catalogue,4)));
   assert(std::holds_alternative<Unsupported>(initialize_copy(short_graph,short_flow,catalogue,99)));
   auto wrong_trace=short_flow; wrong_trace.reads.pop_back();
   assert(std::holds_alternative<Unsupported>(initialize_copy(short_graph,wrong_trace,catalogue,2)));

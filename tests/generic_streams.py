@@ -22,7 +22,8 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "xdna_train" / "_designs")]
-from engine_catalogue import ENGINES, FRAGMENT_KERNELS, ProgramSelection, window_stream_requirements  # noqa: E402
+from engine_catalogue import (  # noqa: E402
+    ENGINES, FRAGMENT_KERNELS, WINDOW_STREAM_FIELDS, ProgramSelection, window_stream_requirements)
 from program_catalogue import STREAM_ABI, ProgramRequest, WindowRequest  # noqa: E402
 from xdna_tools.design_sources import program_source_identity  # noqa: E402
 from xdna_tools.toolchain import cache_root, managed_python  # noqa: E402
@@ -39,12 +40,12 @@ def default_root():
 def stream_needs(options):
     """(engine, fragments) of one stream, as conv3x3w.stream_schedule derives
     them: statistics of a sum are the reduce fragment, of a conv the stats one."""
-    selectors = {name: int(options.get(name, 0)) for name in (
-        "merge", "split", "fold", "unfold", "coef", "phase", "pool", "combine", "add", "mat", "maxp", "prologue",
-        "epilogue", "tanh", "sigmoid", "clamp", "tanh_backward", "sigmoid_backward", "clamp_backward", "abs", "sgn", "divide", "channel_sum", "log_sigmoid", "channel_layout")}
+    # The catalogue owns the selector set; stats/reduce are derived below.
+    selectors = {name: int(options.get(name, 0)) for name in WINDOW_STREAM_FIELDS if name not in ("stats", "reduce")}
     stats = int(options.get("stats", 0))
     selectors["stats"] = stats if not selectors["add"] else 0
-    selectors["reduce"] = stats if selectors["add"] else 0
+    selectors["reduce"] = stats if selectors["add"] and not selectors["bn_dx"] else 0
+    selectors["bn_bias"] = stats if selectors["bn_dx"] else 0
     return window_stream_requirements(selectors)
 
 

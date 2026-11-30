@@ -17,6 +17,7 @@ from xdna_train.device import _C
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--capture-only', type=Path)
 parser.add_argument('--head-only', action='store_true')
+parser.add_argument('--linear-head',action='store_true')
 parser.add_argument('--records', type=Path)
 args = parser.parse_args()
 torch.manual_seed(17)
@@ -64,6 +65,13 @@ train_x = x.detach().requires_grad_(True)
 
 
 def head_backward():
+    if args.linear_head:
+        with torch.no_grad():
+            a,b,_,_,gradient,_=assemble()
+            dx,dw,_=torch.ops.aten.convolution_backward.default(gradient,x,head.weight,None,
+                [1,1],[0,0],[1,1],False,[0,0],1,[True,True,False])
+            xdna_train.synchronize()
+        return {'rgb':a,'mask':b,'head':gradient},dx,dw
     head.zero_grad(set_to_none=True)
     train_x.grad = None
     gradient = {}
@@ -97,13 +105,13 @@ with torch.no_grad():
         captures[key] = graph
         plan = _C.plan_step_graph(graph)
         layouts = [stage for stage in plan['stages'] if stage['kind'] == 'layout']
-        assert len(layouts) == 2, (key, plan['placement'])
+        assert len(layouts) == 4, (key, plan['placement'])
 head_backward()
 with xdna_train.lazy_graph_capture() as graph:
     head_backward()
 captures['head_backward'] = graph
 head_plan = _C.plan_step_graph(graph)
-assert sum(stage['kind'] == 'layout' for stage in head_plan['stages']) == 2
+assert sum(stage['kind'] == 'layout' for stage in head_plan['stages']) == 4
 copy_storages = {node['args'][1]['s'] for node in graph if node['op'] == 'aten::_copy_from.'}
 assembled = [node for node in graph if node['op'] == 'aten::add.Tensor' and
              isinstance(node['args'][0], dict) and isinstance(node['args'][1], dict) and
@@ -128,13 +136,9 @@ else:
                 records = _C.record_program_streams(False)
             streams = [stream for record in records for stream in record['streams']]
             placed = [stream for stream in streams if stream.get('selectors', {}).get('channel_layout')]
-            assert len(placed) == 2, ('expected two actual layout producers', derivative, observer, records)
-            if derivative:
-                assert any(stream['selectors'].get('mat') and '--exports 2' in stream['arguments']
-                           for stream in placed), placed
-            else:
-                assert all(not stream['selectors'].get('mat') and '--exports 3' in stream['arguments']
-                           for stream in placed), placed
+            assert len(placed) == 4, ('expected independent zero and copy producers', derivative, observer, records)
+            assert all('--exports 1' in stream['arguments'] if stream['selectors'].get('mat')
+                       else '--exports 2' in stream['arguments'] for stream in placed),placed
             packs = row_packs() - packs_before
             assert packs == 1 + int(derivative), ('unexpected internal row pack', derivative, observer, packs)
             assert host_zeros() == zeros_before, ('assembly zero ran on host', derivative, observer)
@@ -154,7 +158,7 @@ else:
     try:
         gradient, dx, dw = head_backward()
         # Two existing host loss gradients plus the image, not assembled C4 rows.
-        assert row_packs() - packs_before == 3, ('unexpected head row pack', row_packs() - packs_before)
+        assert row_packs() - packs_before == (1 if args.linear_head else 3), ('unexpected head row pack', row_packs() - packs_before)
         assert host_zeros() == zeros_before, 'head gradient zero ran on host'
         # Without an optimizer, the gradient reader finishes deferred dW.
         actual_dw = dw.cpu()
@@ -163,7 +167,7 @@ else:
         if args.records is not None:
             args.records.write_text(json.dumps(records, indent=1))
     streams = [stream for record in records for stream in record['streams']]
-    assert sum(bool(stream.get('selectors', {}).get('channel_layout')) for stream in streams) == 2, records
+    assert sum(bool(stream.get('selectors', {}).get('channel_layout')) for stream in streams) == 4, records
     assert any(record['phase'] == 'npu_chain.bwd' for record in records), records
     weight_streams = [stream for stream in streams if stream['family'] == 'conv3x3w_dw']
     assert weight_streams and all('--d-rs 64' in stream['arguments'] for stream in weight_streams), records

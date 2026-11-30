@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""One synchronized zoo arm with passive capture and strict gradient checks."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+os.environ.setdefault('TORCH_DEVICE_BACKEND_AUTOLOAD', '0')
+os.environ.setdefault('XDNA_LAZY_GRAPH', '1')
+
+import torch
+from capture_zoo_numerics import capture_unet_step, model_zoo
+from npu_tolerance import within
+from zoo_fixture import vgg_fixture_identity, zoo_adam_lr
+
+
+def reference(root, platform, step):
+    folder = root / platform / f'step-{step}'
+    events = json.loads((folder / 'index.json').read_text())
+    return {e['name']: torch.load(folder / f'{e["slots"][0][1]:05}.pt', weights_only=True)
+            for e in events if e['kind'] in ('gradient', 'loss')}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('references', type=Path)
+    parser.add_argument('--direct', action='store_true')
+    parser.add_argument('--model',choices=model_zoo.MODELS,default='style_net')
+    parser.add_argument('--check-step', type=int, default=5)
+    parser.add_argument('--steps',type=int,help='continue with unchecked steady steps')
+    parser.add_argument('--pinned-design',help='load existing compiler assets for this identity only')
+    args = parser.parse_args()
+    total=args.steps or args.check_step
+    if total<args.check_step: parser.error('steps must include the check step')
+    args.output.mkdir(parents=True, exist_ok=True)
+    if args.model == 'vgg11_128':
+        fixture = vgg_fixture_identity()
+        for backend in ('cpu_bf16', 'cpu_fp32'):
+            receipt = args.references / backend / 'fixture.json'
+            if not receipt.is_file() or json.loads(receipt.read_text()) != fixture:
+                parser.error(f'VGG reference fixture mismatch: {receipt}; expected {fixture}')
+        (args.output / 'fixture.json').write_text(json.dumps(fixture) + '\n')
+    torch.set_num_threads(4)
+    torch.manual_seed(0)
+    model, batch, loss_fn = model_zoo.MODELS[args.model]()
+    for module in model.modules():
+        if isinstance(module, torch.nn.Dropout):
+            module.p = 0
+    import xdna_train
+    from xdna_train.device import _C
+    from xdna_tools.design_sources import program_source_identity
+    xdna_train.register_xdna_device()
+    xdna_train.set_npu_mode(2)
+    design = program_source_identity(Path(__file__).resolve().parents[1] / 'xdna_train/_designs')
+    if args.pinned_design:
+        from xdna_tools.toolchain import cache_root
+        design=args.pinned_design
+        programs=cache_root()/'programs'
+        if not (programs/design).is_dir(): raise RuntimeError(f'missing pinned program assets: {design}')
+        receipt=args.output/'unexpected-compiler-request'
+        deny='from pathlib import Path; import sys; Path(sys.argv[1]).touch(); sys.exit(1)'
+        _C.configure_program_compiler(str(programs),design,[sys.executable,'-c',deny,str(receipt)])
+    (args.output / 'identity.json').write_text(json.dumps(dict(native=_C.__name__, design=design)) + '\n')
+    model.to('xdna', torch.bfloat16)
+    x, y = (v.to('xdna', torch.bfloat16 if v.is_floating_point() else v.dtype)
+            for v in batch(torch.Generator().manual_seed(0)))
+    optimizer = torch.optim.Adam(model.parameters(), zoo_adam_lr(args.model))
+    any_failed = False
+    # Same opt-in native timeline as capture_model_crossings.py. Keep it off
+    # for unprofiled timing arms; use the same setting for compared arms.
+    profile_spans = os.getenv('XDNA_PROFILE_MAPPED_CPU', '').startswith('2')
+    for step in range(1,total+1):
+        checked = step in (1, args.check_step)
+        capture_bn=checked and args.model=='unet'
+        observed = {}
+        hooks = []
+        if checked and not capture_bn:
+            for name, module in model.named_modules():
+                hooks.append(module.register_forward_hook(observe(name, observed)))
+            _C.record_program_streams(True)
+        xdna_train.synchronize()
+        print(f'STYLE_BEGIN {step}', flush=True)
+        if profile_spans and not checked:
+            xdna_train.reset_mapped_cpu_stats()
+            _C.reset_fallback_stats()
+            _C.mapped_cpu_timeline()
+            start_ns = time.monotonic_ns()
+        start = time.perf_counter()
+        cpu_start=time.process_time()
+        optimizer.zero_grad(set_to_none=True)
+        if capture_bn:
+            loss=capture_unet_step(model,x,y,loss_fn,optimizer,args.output/f'step-{step}')
+        else:
+            loss = loss_fn(model(x).float(), y.float() if y.is_floating_point() else y)
+            loss.backward()
+            # Include the deferred optimizer and scalar item in the timing.
+            optimizer.step()
+        if profile_spans and not checked:
+            item_start_ns = time.monotonic_ns()
+        value = loss.item()
+        if profile_spans and not checked:
+            sync_start_ns = time.monotonic_ns()
+        xdna_train.synchronize()
+        elapsed = time.perf_counter() - start
+        cpu_elapsed = time.process_time() - cpu_start
+        if profile_spans and not checked:
+            end_ns = time.monotonic_ns()
+            record = dict(start_ns=start_ns, item_start_ns=item_start_ns,
+                          sync_start_ns=sync_start_ns, end_ns=end_ns,
+                          wall_s=(end_ns - start_ns) / 1e9, cpu_s=cpu_elapsed,
+                          native_spans=_C.mapped_cpu_timeline(),
+                          fallbacks=dict(_C.fallback_stats()),
+                          executor_cost=xdna_train.executor_cost_stats())
+            (args.output / f'host-timeline-{step}.json').write_text(json.dumps(record) + '\n')
+        if args.pinned_design and receipt.exists():
+            raise RuntimeError(f'pinned design {design} requested a missing program asset')
+        print(f'STYLE_END {step} {elapsed:.9f} {value:.9f} {cpu_elapsed:.9f}', flush=True)
+        if not checked:
+            continue
+        if capture_bn:
+            tapped=torch.load(args.output/f'step-{step}'/'values.pt',weights_only=True)
+            tensors=dict(tapped['gradients'],loss=tapped['loss'])
+            stream=json.loads((args.output/f'step-{step}'/'streams.json').read_text())
+        else:
+            stream = _C.record_program_streams(False)
+            for hook in hooks:
+                hook.remove()
+            tensors = {name: p.grad.detach().cpu() for name, p in model.named_parameters() if p.grad is not None}
+            tensors['loss'] = loss.detach().cpu()
+            torch.save(dict(values=tensors, module={name: t.detach().cpu() for name, t in observed.items()}, streams=stream),
+                       args.output / f'step-{step}.pt')
+        expected_key = 'float_elementwise:div_out_155520'
+        present = any(s['key'] == expected_key for job in stream for s in job['streams'])
+        if args.model == 'style_net':
+            assert present == args.direct, f'step {step} {expected_key} present={present}'
+        bf16, fp32 = (reference(args.references, name, step) for name in ('cpu_bf16', 'cpu_fp32'))
+        assert tensors.keys() == bf16.keys() == fp32.keys()
+        checks = {key: within(tensors[key], bf16[key], fp32[key]) for key in tensors}
+        (args.output / f'checks-{step}.json').write_text(json.dumps(checks) + '\n')
+        bad = {key: value for key, value in checks.items() if not value[0]}
+        any_failed |= bool(bad)
+        print('STYLE_CHECK', step, len(checks)-len(bad), '/', len(checks), bad, flush=True)
+    raise SystemExit(int(any_failed))
+
+
+def observe(name, observed):
+    def hook(_module, _inputs, output):
+        if not isinstance(output, torch.Tensor):
+            return
+        observed[f'{name}/fwd'] = output
+        if output.requires_grad:
+            output.register_hook(lambda grad: observed.__setitem__(f'{name}/dY', grad))
+    return hook
+
+
+if __name__ == '__main__':
+    main()

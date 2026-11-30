@@ -21,8 +21,8 @@ from aie.utils.compile.utils import compile_external_kernel, compile_mlir_module
 
 def operation_mask(raw):
     mask = int(raw, 0)
-    if not 0 < mask < 64:
-        raise argparse.ArgumentTypeError('select at least one of the six unary operations')
+    if not 0 < mask < 128:
+        raise argparse.ArgumentTypeError('select at least one of the seven unary operations')
     return mask
 
 
@@ -31,6 +31,7 @@ parser.add_argument('directory', type=Path)
 parser.add_argument('mask', type=operation_mask)
 args = parser.parse_args()
 out, mask = args.directory, args.mask
+object_values = 2080 if mask & 64 else 1056
 out.mkdir()
 project = out / 'project'
 project.mkdir()
@@ -43,10 +44,10 @@ with mlir_mod_ctx() as ctx:
     def dev():
         shim, compute = tile(0, 0), tile(0, 2)
         x = buffer(compute, type_of(1024), name='x')
-        obj = buffer(compute, type_of(1056), name='object')
+        obj = buffer(compute, type_of(object_values), name='object')
         y = buffer(compute, type_of(1024), name='y')
         xe, xf, be, bf, ye, yf = [lock(compute, lock_id=i, init=1 if i % 2 == 0 else 0) for i in range(6)]
-        function = declare_kernels(source, {'x': type_of(1024), 'b': type_of(1056), 'y': type_of(1024)}, {},
+        function = declare_kernels(source, {'x': type_of(1024), 'b': type_of(object_values), 'y': type_of(1024)}, {},
                                    [KernelSpec('unary_chunk', ('x', 'b', 'y'), ('-I'+str(repo/'xdna_train/_designs'), '-DUNARY_MASK='+str(mask)))])['unary_chunk']
         function.resolve()
         kernels.append(function)
@@ -63,17 +64,17 @@ with mlir_mod_ctx() as ctx:
                 use_lock(xe, LockAction.Release, value=1)
                 use_lock(be, LockAction.Release, value=1)
                 use_lock(yf, LockAction.Release, value=1)
-        @runtime_sequence(type_of(1024), type_of(1056), type_of(1024), type_of(1), type_of(1))
+        @runtime_sequence(type_of(1024), type_of(object_values), type_of(1024), type_of(1), type_of(1))
         def sequence(input, object, output, unused0, unused1):
             def task(tile, direction, channel, data, count, locks=None, token=False):
                 return dma.configure(tile, direction, channel,
                     [DmaFrame(data, count, locks=DmaLocks(*locks) if locks else None)], issue_token=token)
             tasks = (
                 task(compute, DMAChannelDir.S2MM, 0, x, 1024, (xe, xf)),
-                task(compute, DMAChannelDir.S2MM, 1, obj, 1056, (be, bf)),
+                task(compute, DMAChannelDir.S2MM, 1, obj, object_values, (be, bf)),
                 task(compute, DMAChannelDir.MM2S, 0, y, 1024, (yf, ye)),
                 task(shim, DMAChannelDir.MM2S, 0, input, 1024),
-                task(shim, DMAChannelDir.MM2S, 1, object, 1056),
+                task(shim, DMAChannelDir.MM2S, 1, object, object_values),
                 task(shim, DMAChannelDir.S2MM, 0, output, 1024, token=True),
             )
             dma.start(*tasks)

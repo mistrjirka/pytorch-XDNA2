@@ -13,7 +13,7 @@ CONTROL_SOURCE = Path(__file__).with_name("window_output_control.cc")
 
 def control_kernel_specs():
     return (KernelSpec("window_output_control", ("b", "control"),
-                       ("-I" + str(CONTROL_SOURCE.parent.parent / "_native"),)),)
+                       ("-Oz", "-I" + str(CONTROL_SOURCE.parent.parent / "_native"),)),)
 
 
 def reset_output_control(control):
@@ -33,13 +33,14 @@ class OutputAttachment:
     export_part: object
     control: object
     recycle_tile: object
+    prepare_saved: object = None
 
     def initialize(self):
         reset_output_control(self.control)
 
     def producer(self, ports, legacy=None, statistics=None):
         return TileOutputs(ports, self.parts, self.read_control, self.export_part, self.control,
-                           self.recycle_tile, legacy, statistics)
+                           self.recycle_tile, legacy, statistics, self.prepare_saved)
 
 
 @dataclass
@@ -52,6 +53,7 @@ class TileOutputs:
     recycle_tile: object
     legacy: object = None
     statistics: object = None
+    prepare_saved: object = None
 
     def release(self, count):
         from aie.dialects.arith import index_cast, subi
@@ -81,14 +83,25 @@ class TileOutputs:
                 self.statistics.apply(tile)
 
             for _ in range_(self.control[1]):
-                # A backward export reads one saved window per tile (word 4),
-                # acquired after the packet like the legacy saved window.
-                # One export call site for both cases: a second copy of the
+                # Word 4 names saved windows acquired after the packet.
+                # One export call site for all cases: a second copy of the
                 # loop cost 1.9 KB of core code and overflowed the head image.
                 # Without a saved window the cursor's frame is passed unlocked
                 # and the kernel never reads it.
                 windows = self.ports.windows
-                for _ in range_(self.control[4]):
+                saved_count = self.control[4]
+                if self.prepare_saved is not None:
+                    from aie.dialects.arith import shrui
+                    # Counts 0/1 retain the existing protocol. Count 2 first
+                    # preserves X's predicate in the held B slot, then frees A
+                    # before acquiring the real buffer in the same A slot.
+                    first_count = shrui(saved_count, constant(1))
+                    saved_count = subi(saved_count, first_count)
+                    for _ in range_(first_count):
+                        windows.wait()
+                        self.prepare_saved(windows.current(), parameters)
+                        windows.release(1)
+                for _ in range_(saved_count):
                     windows.wait()
                 saved = windows.current()
                 for output in range_(self.control[2]):
@@ -98,7 +111,7 @@ class TileOutputs:
                                          index_cast(IntegerType.get_signless(32), output),
                                          index_cast(IntegerType.get_signless(32), ordinal))
                         self.parts.release(1)
-                for _ in range_(self.control[4]):
+                for _ in range_(saved_count):
                     windows.release(1)
                 self.recycle_tile(1)
             for _ in range_(self.control[0]):

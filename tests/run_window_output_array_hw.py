@@ -4,6 +4,7 @@ import ctypes,json,sys
 import numpy as np
 import pyxrt
 repo=Path(__file__).resolve().parents[1];sys.path.insert(0,str(repo/'tests'))
+from generic_streams import COMPLETION_ARGUMENT, COMPLETION_BYTES
 from unary_exports_support import load_host,relocate
 root=Path(sys.argv[1]);host=load_host(root.parent/'host.so')
 legacy_host=ctypes.CDLL(str(root.parent/'legacy_host.so'))
@@ -27,12 +28,12 @@ def unchanged(bo,source):
 def ordered(a):
  v=a.astype(np.int32);return np.where(v&0x8000,0x8000-(v&0x7fff),0x8000+v)
 instr=allocate(max(w.nbytes for w in words.values()),True)
-marker=allocate(256);marker_before=np.full(128,0x7fc1,np.uint16)
+marker=allocate(2*COMPLETION_BYTES);marker_before=np.full(COMPLETION_BYTES,0x7fc1,np.uint16)
 def dispatch(patched,base):
  put(instr,patched);put(marker,marker_before)
  state=kernel(3,instr,len(patched),base,base,base,base,base).wait(10000)
  if state!=pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:raise RuntimeError('Stop on device state '+str(state))
- assert np.array_equal(get(marker,256)[64:],marker_before[64:]),'Completion guard overwritten'
+ assert np.array_equal(get(marker,2*COMPLETION_BYTES)[COMPLETION_BYTES//2:],marker_before[COMPLETION_BYTES//2:]),'Completion guard overwritten'
 first=cases[0]['name'];x=allocate(data[first+'_input'].nbytes);b=allocate(data[first+'_parameters'].nbytes)
 y=allocate(max(c['storage']['bytes'] for c in cases)+128)
 lx=allocate(max(old[c['reference']+'_input'].nbytes for c in legacy))
@@ -76,7 +77,7 @@ def run_legacy(case):
  targets[0,0]=lx.address();targets[1,0]=lb.address();targets[2,0]=ly.address()+case['margin']
  if kind!='plain':targets[3,0]=lsaved.address();targets[4,0]=lsums.address()
  if kind=='dot':targets[3,1]=ldot.address()
- targets[4,1]=marker.address()
+ targets[COMPLETION_ARGUMENT,1]=marker.address()
  patched=words[case['name']].copy()
  count=legacy_host.tagged_legacy_relocate(patched.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),len(patched),lx.address(),
    targets.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),0 if kind=='plain' else 2 if kind=='dot' else 1,int(kind!='plain'))

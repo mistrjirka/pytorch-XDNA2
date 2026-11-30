@@ -1,0 +1,47 @@
+"""Check resident K4 ownership and scatter against the existing pack recipe."""
+from itertools import product
+import unittest
+
+from conv4_adam_fused import (CHUNK, MAP_BYTES, MISSING, SLICE_BYTES, STATE_WORDS,
+                              Conv4AdamFused, drain_runs)
+
+
+class TestConv4AdamFused(unittest.TestCase):
+    def test_reference_sources_and_destinations(self):
+        for cin, cout, components, chunks in ((3, 32, 1, 2), (32, 64, 8, 4), (64, 128, 16, 8)):
+            with self.subTest(cin=cin, cout=cout):
+                spec = Conv4AdamFused(cin, cout, 7, reverse_bias=1)
+                self.assertEqual(len(spec.bands), components)
+                self.assertEqual(max(len(b.chunks) for b in spec.bands), chunks)
+                self.assertEqual(sorted(i for b in spec.bands for i in b.chunks), list(range(spec.chunks)))
+                maps = spec.controls()
+                actual = {}
+                for i, b in enumerate(spec.bands):
+                    for row, slices in enumerate(b.workers()):
+                        scattered = [(d, start + sum(i*step for i, (_, step) in zip(indices, dims[:-1], strict=True)) + j)
+                                     for d, start, dims in drain_runs(slices)
+                                     for indices in product(*(range(n) for n, _ in dims[:-1]))
+                                     for j in range(0, dims[-1][0], SLICE_BYTES)]
+                        self.assertEqual(scattered, [(s.direction, s.destination) for s in slices])
+                        self.assertLessEqual(sum(len(s.sources) * 2 for s in slices), MAP_BYTES)
+                        for j, part in enumerate(slices):
+                            indices = maps[i, row, j*32:(j+1)*32].tolist()
+                            self.assertEqual(indices, list(part.sources))
+                            self.assertNotIn((part.direction, part.destination), actual)
+                            actual[part.direction, part.destination] = tuple(
+                                None if at == MISSING else b.chunks[at//CHUNK]*STATE_WORDS + 2*CHUNK + at%CHUNK
+                                for at in indices)
+                expect = {}
+                for d, recipe in enumerate(spec.recipes):
+                    taps = recipe.mapped_taps()
+                    for tile in recipe.mapping.tiles(taps):
+                        at = recipe.object_layout().band_offset(tile.records[0])
+                        offsets = {p.target-160+j: p.source+j for p in tile.inputs for j in range(p.values)}
+                        for b in range(4):
+                            expect[d, at+b*SLICE_BYTES] = tuple(offsets.get(tile.indices[k*16+4*b+n])
+                                                                for k in range(8) for n in range(4))
+                self.assertEqual(actual, expect)
+
+
+if __name__ == '__main__':
+    unittest.main()

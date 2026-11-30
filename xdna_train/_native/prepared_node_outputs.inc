@@ -4,69 +4,113 @@ step_graph::Tensor prepared_output_view(const at::Tensor& tensor) {
           c10::toString(tensor.scalar_type()), is_xdna(tensor), false};
 }
 
-std::shared_ptr<ZeroWriteVersion> declare_zero_write_version(DeferredNode& node, size_t graph_node,
-                                                           const channel_writes::Zero& operation,
-                                                           const step_graph::Tensor& view) {
+std::shared_ptr<RowWriteVersion> declare_row_write_version(DeferredNode& node, size_t graph_node,
+    const step_graph::Argument& argument, const step_graph::Tensor& view,
+    RowWriteVersion::Basis basis = RowWriteVersion::Zero{}) {
   TORCH_CHECK(!node.done && !node.optimizer && channel_writes::dense_planes(view) &&
               step_graph::contiguous(view) && view.offset == 0,
-              "XDNA zero version: invalid writer or full view");
-  if (const auto& previous = node.zero_write_version) {
+              "XDNA row write version: invalid writer or full view");
+  const auto* rows = std::get_if<RowWriteVersion::Rows>(&basis);
+  TORCH_CHECK(!rows || channel_writes::channel_offset(rows->part, view),
+              "XDNA row write version: invalid written slice");
+  if (const auto& previous = node.row_write_version) {
     TORCH_CHECK(previous->node == graph_node && previous->sequence == node.seq &&
-                channel_writes::same_argument(previous->argument, operation.target) &&
-                channel_writes::same_view(previous->view, view),
-                "XDNA zero version: conflicting declaration for one writer");
+                channel_writes::same_argument(previous->argument, argument) &&
+                channel_writes::same_view(previous->view, view) && previous->basis.index() == basis.index() &&
+                (!rows || channel_writes::same_view(previous->written_view(), rows->part)),
+                "XDNA row write version: conflicting declaration for one writer");
     return previous;
   }
-  auto result = std::make_shared<ZeroWriteVersion>(ZeroWriteVersion{graph_node, node.seq, operation.target, view, std::nullopt});
-  node.zero_write_version = result;
+  auto result = std::make_shared<RowWriteVersion>(RowWriteVersion{
+      graph_node, node.seq, argument, view, std::nullopt, std::move(basis)});
+  node.row_write_version = result;
   return result;
 }
 
-struct ZeroWriteTarget { std::shared_ptr<ZeroWriteVersion> version; at::Tensor tensor; };
-std::optional<ZeroWriteTarget> prepare_zero_write_version(DeferredNode& node, const torch::jit::Stack& stack) {
-  const auto& version = node.zero_write_version;
+struct RowWriteTarget { std::shared_ptr<RowWriteVersion> version; at::Tensor tensor; };
+std::optional<RowWriteTarget> prepare_row_write_version(DeferredNode& node, const torch::jit::Stack& stack) {
+  const auto& version = node.row_write_version;
   if (!version) return std::nullopt;
-  TORCH_CHECK(version->sequence == node.seq && !version->completed, "XDNA zero version: writer was reused");
+  TORCH_CHECK(version->sequence == node.seq && !version->completed, "XDNA row write version: writer was reused");
   const auto& tensor = adam_engine::tensor_argument_at(version->argument, stack, 0);
   auto* allocation = is_xdna(tensor) ? xdna_allocation_of(tensor.storage().unsafeGetStorageImpl()) : nullptr;
-  TORCH_CHECK(allocation && !tensor.is_neg() && !tensor.is_conj() && tensor_view_matches(tensor, version->view) &&
-              prepared_results::whole_alias(version->view, prepared_output_view(tensor), tensor.storage().nbytes(), allocation->bytes),
-              "XDNA zero version: destination is not the declared whole storage");
-  return ZeroWriteTarget{version, tensor};
+  TORCH_CHECK(allocation && !tensor.is_neg() && !tensor.is_conj() && tensor_view_matches(tensor, version->written_view()) &&
+              prepared_results::whole_alias(version->view, version->view, tensor.storage().nbytes(), allocation->bytes),
+              "XDNA row write version: destination is not the declared whole storage");
+  return RowWriteTarget{version, tensor};
 }
 
-void complete_zero_write_version(DeferredNode& node, const std::optional<ZeroWriteTarget>& target) {
+void complete_row_write_version(DeferredNode& node, const std::optional<RowWriteTarget>& target) {
   if (!target) {
-    TORCH_CHECK(!node.zero_write_version, "XDNA zero version: declaration arrived after its writer started");
+    TORCH_CHECK(!node.row_write_version, "XDNA row write version: declaration arrived after its writer started");
     return;
   }
   const auto& version = target->version;
   auto* allocation = xdna_allocation_of(target->tensor.storage().unsafeGetStorageImpl());
-  TORCH_CHECK(version == node.zero_write_version && !version->completed && version->sequence == node.seq && allocation &&
-              !target->tensor.is_neg() && !target->tensor.is_conj() && tensor_view_matches(target->tensor, version->view) &&
-              prepared_results::whole_alias(version->view, prepared_output_view(target->tensor), target->tensor.storage().nbytes(), allocation->bytes),
-              "XDNA zero version: destination changed during its writer");
-  ZeroWriteVersion::Completed completed{target->tensor.storage().getWeakStorageImpl(), allocation_stamp(*allocation)};
-  static_assert(std::is_nothrow_move_assignable_v<std::optional<ZeroWriteVersion::Completed>>);
+  TORCH_CHECK(version == node.row_write_version && !version->completed && version->sequence == node.seq && allocation &&
+              !target->tensor.is_neg() && !target->tensor.is_conj() && tensor_view_matches(target->tensor, version->written_view()) &&
+              prepared_results::whole_alias(version->view, version->view, target->tensor.storage().nbytes(), allocation->bytes),
+              "XDNA row write version: destination changed during its writer");
+  RowWriteVersion::Completed completed{target->tensor.storage().getWeakStorageImpl(), allocation_stamp(*allocation)};
+  static_assert(std::is_nothrow_move_assignable_v<std::optional<RowWriteVersion::Completed>>);
   version->completed = std::move(completed);
-  node.zero_write_version.reset();
+  node.row_write_version.reset();
 }
 
-void discard_zero_write_version(DeferredNode& node) {
-  if (node.zero_write_version) node.zero_write_version->completed.reset();
-  node.zero_write_version.reset();
+void discard_row_write_version(DeferredNode& node) {
+  if (node.row_write_version) node.row_write_version->completed.reset();
+  node.row_write_version.reset();
 }
 
+bool whole_copy_target_matches(const row_initialization::CopyWrite& copy,const at::Tensor& target) {
+  const auto* whole=copy.whole_target();
+  auto* allocation=is_xdna(target) ? xdna_allocation_of(target.storage().unsafeGetStorageImpl()) : nullptr;
+  return whole && allocation && !target.is_neg() && !target.is_conj() &&
+      (channel_writes::same_view(whole->view,copy.value.view) ||
+       channel_writes::whole_reshape(whole->view,copy.value.view)) && tensor_view_matches(target,whole->view) &&
+      prepared_results::whole_reshape_alias(copy.value.view,prepared_output_view(target),target.storage().nbytes(),allocation->bytes);
+}
+
+struct GraphWriteOrigin {
+  size_t node;
+  uint64_t sequence;
+  std::optional<size_t> output;
+};
+struct PreparedPreviousWrite {
+  const step_graph::Tensor* view;
+  const step_graph::Tensor* written;
+  const RowWriteVersion::Completed* completed;
+  std::variant<GraphWriteOrigin,row_declarations::Boundary> origin;
+  bool zero;
+};
+std::optional<PreparedPreviousWrite> inspect_prepared_write(const PreparedWriteVersion& version) {
+  return std::visit([](const auto& value) -> std::optional<PreparedPreviousWrite> {
+    if constexpr(std::is_same_v<std::decay_t<decltype(value)>,std::shared_ptr<const RowWriteVersion>>) {
+      if (!value) return std::nullopt;
+      return PreparedPreviousWrite{&value->view,&value->written_view(),value->completed ? &*value->completed : nullptr,
+          GraphWriteOrigin{value->node,value->sequence,std::nullopt},std::holds_alternative<RowWriteVersion::Zero>(value->basis)};
+    } else if constexpr(std::is_same_v<std::decay_t<decltype(value)>,PublishedWriteVersion>) {
+      return PreparedPreviousWrite{&value.view,&value.view,&value.completed,
+          GraphWriteOrigin{value.node,value.sequence,value.output.index},false};
+    } else {
+      return PreparedPreviousWrite{&value.view,&value.view,&value.completed,value.source,false};
+    }
+  },version);
+}
 bool prepared_alias_matches(const PreparedNodeResults::Rows& rows, const at::Tensor& tensor, XdnaAllocation& allocation) {
-  if (std::holds_alternative<PreparedNodeResults::Whole>(rows.scope))
-    return prepared_results::whole_alias(rows.view, prepared_output_view(tensor), tensor.storage().nbytes(), allocation.bytes);
-  const auto& scope = std::get<PreparedNodeResults::ZeroBased>(rows.scope);
-  if (!scope.zero || !scope.zero->completed || !channel_writes::channel_offset(scope.part, scope.zero->view) ||
+  if (const auto* whole=std::get_if<PreparedNodeResults::Whole>(&rows.scope))
+    return (!whole->written || tensor_view_matches(tensor,*whole->written)) &&
+        (!whole->allocation || (whole->allocation->lock() && whole->allocation->lock() == allocation.identity)) &&
+        (whole->written ? prepared_results::whole_reshape_alias(rows.view,prepared_output_view(tensor),tensor.storage().nbytes(),allocation.bytes)
+                        : prepared_results::whole_alias(rows.view,prepared_output_view(tensor),tensor.storage().nbytes(),allocation.bytes));
+  const auto& scope = std::get<PreparedNodeResults::WriteBased>(rows.scope);
+  const auto previous=inspect_prepared_write(scope.previous);
+  if (!previous || !previous->completed || !channel_writes::channel_offset(scope.part, *previous->view) ||
       !tensor_view_matches(tensor, scope.part)) return false;
-  const auto owner = scope.zero->completed->storage.lock();
+  const auto owner = previous->completed->storage.lock();
   return owner && owner.get() == tensor.storage().unsafeGetStorageImpl() &&
-      allocation_matches(scope.zero->completed->allocation, allocation) &&
-      prepared_results::whole_alias(rows.view, scope.zero->view, tensor.storage().nbytes(), allocation.bytes);
+      allocation_matches(previous->completed->allocation, allocation) &&
+      prepared_results::whole_alias(rows.view, *previous->view, tensor.storage().nbytes(), allocation.bytes);
 }
 
 // Called only after the producer's completion fence. Staging is not a logical
@@ -131,20 +175,46 @@ void stage_node_results(DeferredNode& node, std::vector<at::Tensor> results) {
   node.prepared_results = std::move(prepared);
 }
 
-void stage_zero_based_copy(DeferredNode& node, size_t graph_node, at::Tensor result,
-                          const channel_writes::Value& value, std::shared_ptr<const ZeroWriteVersion> zero) {
-  TORCH_CHECK(zero && value.assignments.size() == 1 && node.out_meta.size() == 1 && node.out_meta[0].alias_arg >= 0 &&
-              zero->node == value.zero && zero->sequence < node.seq && zero->node < graph_node &&
-              channel_writes::same_view(zero->view, value.view) && tensor_view_matches(result, value.view),
-              "XDNA prepared copy: missing full zero basis or single-copy result");
-  const auto& assignment = value.assignments[0];
+void stage_channel_copy(DeferredNode& node, size_t graph_node, at::Tensor result,
+                        const row_initialization::CopyWrite& copy, PreparedWriteVersion previous_version) {
+  const auto previous=inspect_prepared_write(previous_version);
+  const auto& value=copy.value;
+  TORCH_CHECK(previous && !value.assignments.empty() && node.out_meta.size() == 1 && node.out_meta[0].alias_arg >= 0 &&
+              channel_writes::same_view(*previous->view, value.view) && tensor_view_matches(result, value.view),
+              "XDNA prepared copy: missing full predecessor or copy result");
+  const auto& assignment = value.assignments.back();
+  if (const auto* ready=copy.ready_target()) {
+    const auto* boundary=std::get_if<row_declarations::Boundary>(&previous->origin);
+    TORCH_CHECK(boundary && boundary->node==graph_node && boundary->argument==ready->argument.index &&
+                ready->argument.elements.empty() && !ready->producer && !ready->view.pending &&
+                size_t(node.out_meta[0].alias_arg)==ready->argument.index && value.assignments.size()==1 &&
+                !previous->zero && channel_writes::same_view(ready->view,assignment.target) &&
+                channel_writes::same_view(*previous->written,value.view),
+                "XDNA prepared copy: boundary does not match the original target read");
+  } else {
+    const auto* origin=std::get_if<GraphWriteOrigin>(&previous->origin);
+    const bool first_copy = value.assignments.size() == 1;
+    const size_t root=std::visit([](const auto& item){return item.node;},copy.preserved().root);
+    const size_t predecessor=first_copy ? root : value.assignments[value.assignments.size()-2].node;
+    const auto& predecessor_view=first_copy ? value.view : value.assignments[value.assignments.size()-2].target;
+    const auto* output=std::get_if<step_graph::Output>(&copy.preserved().basis.origin);
+    const auto* output_root=std::get_if<row_initialization::OutputRoot>(&copy.preserved().root);
+    TORCH_CHECK(origin && origin->sequence<node.seq && origin->node<graph_node &&
+                origin->node==predecessor && copy.preserved().basis.node==predecessor &&
+                (!first_copy || !output_root || (output && output->index==output_root->output)) &&
+                !copy.reads_previous_rows()==previous->zero &&
+                origin->output==(output ? std::optional<size_t>{output->index} : std::nullopt) &&
+                channel_writes::same_view(copy.preserved().basis.view,predecessor_view) &&
+                channel_writes::same_view(*previous->written,predecessor_view),
+                "XDNA prepared copy: predecessor does not match the ordered assignments");
+  }
   const auto first = channel_writes::channel_offset(assignment.target, value.view);
   TORCH_CHECK(assignment.node == graph_node && first && *first == assignment.first &&
               assignment.channels == assignment.target.sizes[1] && assignment.source.view.sizes == assignment.target.sizes &&
               channel_writes::dense_planes(assignment.source.view) && assignment.source.view.sid != value.view.sid &&
               (!assignment.source.producer || *assignment.source.producer < assignment.node),
               "XDNA prepared copy: assignment does not match its write");
-  PreparedNodeResults::ZeroBased scope{std::move(zero), assignment.target};
+  PreparedNodeResults::WriteBased scope{std::move(previous_version), assignment.target};
   static_assert(std::is_nothrow_move_assignable_v<PreparedNodeResults::Scope>);
   std::vector<at::Tensor> results;
   results.push_back(std::move(result));
@@ -193,6 +263,22 @@ void publish_prepared_node_results(DeferredNode& node, torch::jit::Stack& stack)
         auto* allocation = xdna_allocation_of(storage);
         TORCH_CHECK(allocation && prepared_alias_matches(*rows, tensor, *allocation),
                     "XDNA prepared output: alias lacks a current whole-view or zero-based write proof");
+        if (rows->preserved) {
+          const auto& saved=*rows->preserved;
+          const auto& snapshot=saved.snapshot;
+          auto* owner=is_xdna(snapshot) ? xdna_allocation_of(snapshot.storage().unsafeGetStorageImpl()) : nullptr;
+          const auto value=owner ? virtual_value_peek(snapshot) : nullptr;
+          bool pending=false;
+          if (owner) {
+            std::lock_guard<std::mutex> guard(owner->pending_mutex);
+            pending=bool(owner->pending_host_write);
+          }
+          TORCH_CHECK(owner && owner!=allocation && allocation_matches(saved.stamp,*allocation) &&
+                      !snapshot.is_neg() && !snapshot.is_conj() && snapshot.dtype()==tensor.dtype() &&
+                      snapshot.sizes()==tensor.sizes() && snapshot.strides()==tensor.strides() && snapshot.storage_offset()==0 &&
+                      value && ready_row_value(*value) && !pending && !owner->pending_value.load(std::memory_order_acquire),
+                      "XDNA prepared output: old input is not an independent completed whole-root snapshot");
+        }
         TORCH_CHECK(std::find(aliases.begin(), aliases.end(), storage) == aliases.end(),
                     "XDNA prepared output: overlapping output destinations");
         aliases.push_back(storage);
@@ -201,9 +287,19 @@ void publish_prepared_node_results(DeferredNode& node, torch::jit::Stack& stack)
       [&](Target& target) {
         if (!target.allocation) return;
         recheck(target);
-        wait_pending_host_write(target.allocation);
-        recheck(target);
-        materialize_dependents(target.allocation);
+        if (target.rows->preserved) {
+          // A declared input prefix already copied the old whole value. Its
+          // immutable rows preserve saved reads without executing the obsolete
+          // canonical host reader that this original-event overwrite replaces.
+          const auto& saved=*target.rows->preserved;
+          TORCH_CHECK(allocation_matches(saved.stamp,*target.allocation),
+                      "XDNA prepared output: preserved input changed before its read barrier");
+          materialize_dependents(target.allocation,[&](const at::Tensor&) -> SavedSnapshot {return saved.snapshot;});
+        } else {
+          wait_pending_host_write(target.allocation);
+          recheck(target);
+          materialize_dependents(target.allocation);
+        }
       }, recheck,
       [&](Target& target, auto&& result) {
         if (!target.allocation) {
@@ -211,6 +307,9 @@ void publish_prepared_node_results(DeferredNode& node, torch::jit::Stack& stack)
           return;
         }
         auto& rows = std::get<PreparedNodeResults::Rows>(result);
+        // Old readers have been preserved at the event. A completed old host
+        // job must not mask the new device rows from subsequent consumers.
+        release_pending_host_write(target.allocation);
         {
           std::lock_guard<std::mutex> guard(target.allocation->virtual_mutex);
           target.allocation->virtual_value = std::move(rows.value);
@@ -221,6 +320,7 @@ void publish_prepared_node_results(DeferredNode& node, torch::jit::Stack& stack)
           target.allocation->pending_value.store(false, std::memory_order_release);
           ++target.allocation->write_epoch;
         }
+        retire_observed_device_value(target.allocation);
         completed.emplace_back(std::move(target.tensor));
       });
   stack = std::move(completed);

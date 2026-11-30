@@ -54,6 +54,15 @@ inline bool valid_shape(const Shape& shape) {
   }
   return true;
 }
+// Free-standing dense dW consumes one sample/pixel row of each operand
+// per reduction position. Folded Linear supplies its physical K here.
+inline std::optional<int64_t> map_rows(const Request& r) {
+  if (!valid_shape(r.input) || !valid_shape(r.gradient) || !valid_shape(r.weight) ||
+      r.transposed || r.stride != 1 || r.padding != 0 || r.weight[2] != 1 || r.weight[3] != 1 ||
+      r.weight[0] != r.gradient[1] || r.weight[1] != r.input[1] || r.input[0] != r.gradient[0] ||
+      r.input[2] != r.gradient[2] || r.input[3] != r.gradient[3]) return std::nullopt;
+  return r.input[0] * r.input[2] * r.input[3];
+}
 inline std::optional<Choices> plan(const Shape& input, const Shape& gradient, const Shape& weight,
                                    int64_t stride, int64_t padding, bool transposed) {
   if (!valid_shape(input) || !valid_shape(gradient) || !valid_shape(weight) || weight[2] != weight[3] ||

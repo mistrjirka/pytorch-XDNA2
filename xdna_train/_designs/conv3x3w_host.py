@@ -89,8 +89,9 @@ def prologue_object(scale, shift, slope, batch, height, width, row0=0):
     """One 64-channel chunk's prologue parameters (stage 7, conv3x3w --prologue)
     as the B object the core reads: bf16 scale and fp32 shift per 8-channel
     block, each block's 8 values repeated for 8 rows (one 64-lane vector),
-    then int32 {wp, (H+2)*wp, m_total, slope as bf16 bits << 16, 1, row0}
-    (row0: first grid row of this dispatch, for a conv run as pieces).  Missing
+    then int32 {wp, (H+2)*wp, m_total, BF16 slope/flags, 1, row0, pad, FP32 slope}.
+    Word 3 bit 2 enables word 7 for non-BF16-exact finite slopes.
+    (row0: first grid row of this dispatch, for a conv run as pieces). Missing
     channels (a partial chunk) get scale 0, shift 0, so they stay 0."""
     wp, m_total, _ = geometry(batch, height, width)
     sc = np.zeros(K_STEP, np.float32)
@@ -100,8 +101,13 @@ def prologue_object(scale, shift, slope, batch, height, width, row0=0):
     o = np.zeros(PROLOGUE_OBJ, np.uint8)
     o[:1024] = bf16_bits(np.tile(sc.reshape(8, 1, 8), (1, 8, 1)).reshape(-1)).view(np.uint8)
     o[1024:3072] = np.tile(sh.reshape(8, 1, 8), (1, 8, 1)).reshape(-1).view(np.uint8)
-    slope_bits = int(bf16_bits(np.array([slope], np.float32))[0]) << 16
-    hdr = np.array([wp, (height + 2) * wp, m_total, slope_bits, 1, row0, 0, 0], np.uint32)
+    scalar = np.array([slope], np.float32)
+    scalar_bits = int(scalar.view(np.uint32)[0])
+    exact = (scalar_bits & 0x7fffffff) < 0x7f800000 and bool(scalar_bits & 0xffff)
+    slope_bits = int(bf16_bits(scalar)[0]) << 16
+    # Keep legacy/manual headers compatible; bit 2 enables FP32 word 7.
+    hdr = np.array([wp, (height + 2) * wp, m_total, slope_bits | (4 if exact else 0),
+                    1, row0, 0, scalar_bits if exact else 0], np.uint32)
     o[3072:3104] = hdr.view(np.uint8)
     return o
 

@@ -30,30 +30,52 @@ class ForwardStreamLayoutTest(unittest.TestCase):
         source = r'''
 #include "program_stream.h"
 #include "window_stream.h"
+#include "pixel_linear.h"
 using WindowStream=window_stream::Descriptor;
 #include "forward_row_values.h"
 #include "row_declarations.h"
+#include "slice_sum_handoff.h"
+#include "instruction_binding.h"
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <map>
 #include <string>
 #include <vector>
 #define TORCH_CHECK(ok, ...) do{if(!(ok))throw std::runtime_error("layout mismatch");}while(false)
 
 using InputLayouts=std::array<forward_row_values::InputLayout,2>;
 enum class LayoutContract {Internal,Conditional};
+struct ShimBo{};
+struct Target {ShimBo* bo;uint64_t off;};
+using Targets=std::map<uint32_t,std::vector<Target>>;
+inline void bank_replay_port(Targets& t, uint32_t port, const std::vector<std::vector<Target>>& per_block) {
+  if(per_block.empty())throw std::runtime_error("a replayed port has no bound blocks");
+  for(size_t b=0;b<per_block.size();++b) {
+    if(per_block[b].empty() || per_block[b].size()!=per_block[0].size())
+      throw std::runtime_error("a replayed port's blocks have uneven views");
+    for(size_t j=0;j<per_block[b].size();++j) {
+      const auto patch=instruction_binding::window_block_patch(port,uint32_t(b),uint32_t(j),0);
+      t[patch.port].push_back(per_block[b][j]);
+    }
+  }
+}
 struct Exec;
-struct Handler {window_stream::Normal(Exec::*describe_normal_recipe)(size_t)=nullptr;};
+struct Handler {window_stream::Normal(Exec::*describe_normal_recipe)(size_t)=nullptr;
+  bool(Exec::*prepare_inputs)(size_t)=nullptr;};
 struct Grid {
-  int64_t groups=2,wp=18,gs=3,m_total=324,read_rows=324,B=2,H=16;
+  int64_t groups=2,wp=18,gs=3,m_total=324,read_rows=324,B=2,H=16,W=16;
 ''' + widths + r'''
   int64_t conv_groups(int64_t c)const{return narrow(c)?4:groups;}
+  size_t margin(int64_t c)const{return size_t(wp+1)*size_t(bw(c))*2;}
+  size_t dbytes(int64_t c)const{return size_t(read_rows)*size_t(bw(c))*2+margin(c);}
 ''' + geometry + r'''
 };
 void add_stream(std::vector<WindowStream>& list,const WindowStream& stream){list.push_back(stream);}
 std::atomic<uint64_t> g_declared_forward_windows{0},g_declared_forward_boundary_windows{0};
 struct Exec {
-  struct Stage {const Handler* handler=nullptr;int64_t combine=0;std::string scalar;};
+  struct Stage {const Handler* handler=nullptr;size_t node=0;int64_t combine=0,subtract=0,src=-1,src2=-1;
+    std::string scalar;std::optional<pixel_linear::Matrix> pixel_matrix;};
   struct Source {std::vector<int> at;int64_t rs=0;};
   struct Part {int64_t c;Source src;bool merged;};
   struct MergeRun {const Part* part;size_t b,stream;};
@@ -64,13 +86,16 @@ struct Exec {
   std::vector<std::vector<size_t>> sk{1};
   using NormalRecipe=program_stream::Required<window_stream::Normal>;
   struct NormalWindow {InputLayouts inputs;WindowStream descriptor;LayoutContract contract=LayoutContract::Internal;
-    std::array<std::optional<row_declarations::Output>,2> publications;};
+    std::array<std::optional<row_declarations::Reference>,2> publications;};
   size_t n_st=1,count=1;
   Grid g;
   std::vector<Stage> S{1};
-  std::vector<int64_t> cin{256},cout{128};
+  std::vector<int64_t> cin{256},cout{128},cout_r{128};
+  std::vector<std::vector<int64_t>> users{1};
   std::vector<bool> bias{false},k1{false},stats{false};
   std::vector<std::array<std::optional<forward_row_values::Source>,2>> source_plans{1};
+  struct Projection {std::vector<int> tiles;};
+  std::vector<std::array<std::optional<Projection>,2>> input_projections{1};
   std::vector<std::array<Source,2>> src{1};
   std::vector<std::optional<NormalRecipe>> normal_recipes{1};
   std::vector<std::optional<NormalWindow>> normal_windows{1};
@@ -78,6 +103,17 @@ struct Exec {
   std::vector<std::vector<int>> exports{1};
   std::vector<std::optional<WindowStream>> export_streams{1};
   std::shared_ptr<const step_graph::Dataflow> provenance;
+  // The spliced slice-sum and resident-block helpers reference these; the
+  // probe never populates them (no order nodes or layout passes here).
+  struct SliceNode {struct Schema {std::string name()const{return {};}};struct Op {Schema schema()const{return {};}};
+    struct Meta {int64_t alias_arg=-1;};Op op;std::vector<Meta> out_meta;};
+  std::vector<const SliceNode*> order;
+  const SliceNode& node(size_t k)const{return *order.at(k);}
+  bool prepare_sum_inputs(size_t){return false;}
+  struct LayoutAttachment {size_t producer;};
+  struct LayoutMaterialize {int probe_only=0;};
+  using LayoutInput=std::variant<LayoutAttachment,LayoutMaterialize>;
+  std::vector<std::optional<LayoutInput>> layout_inputs{1};
   size_t source_count(size_t)const{return count;}
   void streams_input_copy(size_t){}  // a copy needs runtime buffers (run_cat_copy_rows.py)
 ''' + methods + composite + r'''
@@ -89,42 +125,72 @@ SETUP
   for(size_t field=0;field<program_stream::kWindowFields.size();++field){
     program_stream::WindowSelectors selection{};selection[field]=1;
     WindowStream stream;stream.in_cin=256;stream.chunks=4;stream.apply_selectors(selection);
-    assert(stream.selectors()==selection && stream.in_cin==256 && stream.chunks==4);
+    assert(stream.in_cin==256 && stream.chunks==4);
+    // Geometry selectors round-trip through the descriptor. dense/fold_worker/
+    // sample_stream are request modes for catalogue selection, never geometry.
+    if(field<=program_stream::selector_index("log_sigmoid_backward"))
+      assert(stream.selectors()==selection);
+    else
+      assert(stream.selectors()==program_stream::WindowSelectors{});
   }
   Handler conv{&Exec::describe_conv_recipe},sum{&Exec::describe_sum_recipe},opaque;
+  {
+    pixel_linear::Matrix forward({17,27,1,1},pixel_columns::Layout(3,9),pixel_linear::Direction::Forward);
+    assert(forward.input_channels()==576 && forward.output_channels()==17 && forward.zero_chunks()==1);
+    assert((forward.output_shape({8,576,1,1})==dw_stream::Shape{8,17,1,1}));
+    Exec e;e.g.wp=3;e.cout[0]=17;e.cin[0]=640;e.S[0].handler=&conv;e.S[0].pixel_matrix=forward;
+    e.declare_normal_recipes();InputLayouts input{};input[0]={576,1};
+    auto fields=e.describe_normal_window(0,input,"local declaration");
+    assert(fields.chunks==10 && fields.prologue==2 && fields.narrow);
+    assert((fields.srcs==std::vector<std::pair<int64_t,int64_t>>{{9,576},{1,64}}));
+    e.bias[0]=true;e.declare_normal_recipes();fields=e.describe_normal_window(0,input,"local declaration");
+    assert(fields.chunks==11 && fields.srcs.size()==3);
+    e.bias[0]=false;e.cout[0]=576;
+    e.S[0].pixel_matrix.emplace(dw_stream::Shape{17,27,1,1},pixel_columns::Layout(3,9),pixel_linear::Direction::Transpose);
+    e.declare_normal_recipes();input[0]={64,1};fields=e.describe_normal_window(0,input,"local declaration");
+    assert(fields.chunks==1 && fields.prologue==1 && !fields.narrow && fields.classes.empty());
+    assert((e.S[0].pixel_matrix->effective_weight()==dw_stream::Shape{576,17,3,3}));
+  }
+
   static_assert(!std::is_default_constructible_v<window_stream::Normal>);
   const std::vector<std::vector<Exec::Part>> layouts{
     {{128,{{1},128},false}},
     {{32,{{1},64},false},{32,{{2},64},false},{32,{{3},64},false}},
     {{256,{{1,2},128},true},{32,{{3},64},false}}};
-  for(const auto& parts:layouts)for(int64_t output:{64,128,256})for(bool bias:{false,true})for(bool stats:{false,true}){
-    Exec e;e.S[0].handler=&conv;e.parts[0]=parts;e.cout[0]=output;e.bias[0]=bias;e.stats[0]=stats;
-    int64_t channels=0;size_t merges=0;
+  for(const auto& parts:layouts)for(int64_t output:{64,128,256})for(bool bias:{false,true})for(bool stats:{false,true})for(bool pointwise:{false,true}){
+    Exec e;e.S[0].handler=&conv;e.parts[0]=parts;e.cout[0]=output;e.bias[0]=bias;e.stats[0]=stats;e.k1[0]=pointwise;
+    int64_t channels=0;size_t merged_parts=0;
     std::vector<std::pair<int64_t,int64_t>> sources;
     for(const auto& part:e.parts[0]){
       channels+=part.c;e.part_chunks[0]+=Grid::pad(part.c)/64;
       const int64_t chunks=Grid::pad(part.c)/64/int64_t(part.src.at.size());
       for(size_t block=0;block<part.src.at.size();++block)sources.emplace_back(chunks,part.src.rs);
-      if(part.merged)merges+=part.src.at.size();
+      if(part.merged)++merged_parts;
     }
     e.cin[0]=Grid::pad(channels);e.declare_normal_recipes();assert(e.stream.empty());
     e.stats[0]=!stats; // The primitive owns its declared statistics requirement.
     e.streams_cat_conv(0);
-    assert(e.stream.size()==merges+size_t(Grid::blocks(output)) && e.merge_runs.size()==merges);
+    // One merge stream per merged part and one main stream per op, replayed
+    // over blocks when two or more; each replayed template moves identical
+    // bytes to identical addresses as the per-block streams it replaces.
+    assert(e.stream.size()==merged_parts+1 && e.merge_runs.size()==merged_parts);
     if(bias)sources.emplace_back(1,64);
-    for(size_t block=0;block<size_t(Grid::blocks(output));++block){
-      const auto& matrix=e.stream[merges+block];assert(e.sk[0][block]==merges+block);
+    {
+      const auto& matrix=e.stream[merged_parts];assert(e.sk[0].size()==1 && e.sk[0][0]==merged_parts);
       assert(matrix.groups==(output==64?4:2) && matrix.wp==18 && matrix.narrow==(output==64) && matrix.stats==stats);
-      assert(matrix.chunks==e.part_chunks[0]+int(bias) && matrix.in_cin==0 && matrix.srcs==sources && matrix.prologue==1 && matrix.kernel==0);
-      if(bias)assert(matrix.classes==std::vector<int64_t>({e.part_chunks[0],1,0,0,0}));
+      assert(matrix.chunks==e.part_chunks[0]+int(bias) && matrix.in_cin==0 && matrix.srcs==sources && matrix.prologue==(pointwise?2:1) && matrix.kernel==0);
+      assert(matrix.block_replay==(Grid::blocks(output)>=2?Grid::blocks(output):0));
+      if(pointwise)assert(matrix.classes==std::vector<int64_t>({0,e.part_chunks[0]+int(bias),0,0,0}));
+      else if(bias)assert(matrix.classes==std::vector<int64_t>({e.part_chunks[0],1,0,0,0}));
       else assert(matrix.classes.empty());
     }
     size_t index=0;
-    for(const auto& part:e.parts[0])for(size_t block=0;block<part.src.at.size();++block){
+    for(const auto& part:e.parts[0]){
       if(!part.merged)continue;
       const auto& run=e.merge_runs[index];const auto& merge=e.stream[index];
-      assert(run.part==&part && run.b==block && run.stream==index);
+      assert(run.part==&part && run.b==0 && run.stream==index);
       assert(merge.merge==16 && merge.wp==18 && merge.groups==2 && merge.chunks==part.src.rs/64);
+      assert(merge.block_replay==(part.src.at.size()>=2?int64_t(part.src.at.size()):0));
       ++index;
     }
   }
@@ -172,7 +238,7 @@ SETUP
     const auto bound=e.normal_window(0);assert(bound.key()==planned.key() && bound.args()==planned.args());
     e.g.wp=38;e.cin[0]=64;
     InputLayouts original{{{stride,blocks},{}}};
-    const auto retained=e.describe_normal_window(0,original);
+    const auto retained=e.describe_normal_window(0,original,"global declaration");
     assert(retained.key()==planned.key() && retained.args()==planned.args());
     e.g.wp=18;e.cin[0]=channels;
     assert(g_declared_forward_windows==before+1);
@@ -230,6 +296,12 @@ SETUP
   global.normal_windows[0].reset();flow.writes[0][0].origin=step_graph::Output{1};
   global.provenance=std::make_shared<const step_graph::Dataflow>(flow);
   global.declare_global_windows(table);assert(!global.normal_windows[0]);
+  // A secondary result needs its own declared role, never a primary fallback.
+  table.declare({0,1},{view,{0,*rows,2,forward_row_values::Identity{}}});
+  global.declare_global_windows(table);assert(global.normal_windows[0]);
+  assert(global.normal_windows[0]->publications[0] &&
+         std::get<row_declarations::Output>(*global.normal_windows[0]->publications[0]).index==1);
+  global.normal_windows[0].reset();
   // A mutation's full value is not output zero. Its format can still feed a
   // later normal window, without inventing a saved-output publication key.
   auto written_view=view;written_view.xdna=true;
@@ -238,12 +310,34 @@ SETUP
   row_declarations::Table written;
   written.declare_written(flow,0,{written_view,{0,*rows,2,forward_row_values::Identity{}}});
   global.declare_global_windows(written);assert(global.normal_windows[0]);
-  assert(!global.normal_windows[0]->publications[0]);
+  assert(global.normal_windows[0]->publications[0] &&
+         std::holds_alternative<row_declarations::Written>(*global.normal_windows[0]->publications[0]));
   global.normal_windows[0].reset();flow.reads[1][0].producer=1;
   global.provenance=std::make_shared<const step_graph::Dataflow>(flow);
   global.declare_global_windows(written);assert(!global.normal_windows[0]);
+  // The consumer reads the adapter's compact rows, not the parent's width.
+  Exec compact;compact.S[0].handler=&sum;compact.count=2;compact.cin[0]=compact.cout[0]=64;
+  compact.input_projections[0][0]=Exec::Projection{{0}};
+  compact.source_plans[0][0]=forward_row_values::Argument{1,0};
+  auto narrow=*rows;narrow.row_stride=64;
+  compact.source_plans[0][1]=forward_row_values::Value{0,narrow,1,forward_row_values::Identity{}};
+  compact.declare_normal_recipes();compact.declare_global_windows(row_declarations::Table{});
+  assert(compact.normal_windows[0] && compact.normal_windows[0]->inputs[0].row_stride==128);
+  compact.src[0][0]={std::vector<int>{0},128};compact.src[0][1]={std::vector<int>{1},64};
+  assert(compact.normal_window(0).key()==compact.normal_windows[0]->descriptor.key());
   Exec missing;missing.S[0].handler=&opaque;
-  bool missing_recipe=false;try{missing.describe_normal_window(0,InputLayouts{});}catch(const std::bad_optional_access&){missing_recipe=true;}assert(missing_recipe);
+  Exec bad_layout;bad_layout.S[0].handler=&conv;bad_layout.S[0].node=17;
+  bad_layout.declare_normal_recipes();
+  for (const auto* path : {"local declaration", "global declaration", "runtime binding"}) {
+    bool incomplete=false;
+    try { bad_layout.describe_normal_window(0,InputLayouts{{{128,3},{}}},path); }
+    catch (const window_stream::IncompleteTapRows& error) {
+      const std::string message=error.what();
+      incomplete=message.find(std::string("operand=0 chunks=4 blocks=3 stride=128 stage=0 event=17 path=")+path)!=std::string::npos;
+    }
+    assert(incomplete);
+  }
+  bool missing_recipe=false;try{missing.describe_normal_window(0,InputLayouts{},"runtime binding");}catch(const std::bad_optional_access&){missing_recipe=true;}assert(missing_recipe);
   program_stream::WindowSelectors prologue{};prologue[program_stream::selector_index("prologue")]=16;
   window_stream::MatrixRows matrix{1,18,false,program_stream::window_features(prologue)};
   bool reordered=false;try{window_stream::TapRows invalid(matrix,{window_stream::InputRows{0,2,4},window_stream::FixedRows{1,64,0}},16,4);}

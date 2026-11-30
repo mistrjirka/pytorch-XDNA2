@@ -121,7 +121,7 @@ assert torch.equal(got, reference_gradient), "saved gradient changed after param
 assert dw_runs() - runs_before == 1, "saved state dW was not deferred"
 assert dw_count(records) == 1, "state reader bypassed the common submission service"
 stream = records[0]["streams"][0]
-assert stream["key"].endswith("_g") and "--g-state 1" in stream["arguments"], stream
+assert stream["key"].endswith("_g_R") and "--g-state 1 --snapshot 1" in stream["arguments"], stream
 print("Saved gradient exact after parameter/state-entry collection", flush=True)
 # A direct gradient read has no optimizer-supplied batch. It must not start an
 # independent model's gradient. The existing async-off switch keeps both pending.

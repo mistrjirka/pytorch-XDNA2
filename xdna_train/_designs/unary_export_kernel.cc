@@ -11,10 +11,25 @@
 #include "channel_placement.h"
 #endif
 
+#if UNARY_EXPORT_MASK & 2048
+#include "log_sigmoid_backward.h"
+#ifdef UNARY_SAVED_INPUT_ONLY
+// The current B lease spans both saved A windows and all exports. Only this
+// unused local prefix changes, never packet records or the source DDR object.
+extern "C" void unary_export_saved_input(const bfloat16* saved,void* parameters) {
+  static_assert(unary_log_sigmoid::negative_mask_words+unary_export_packet::saved_predicates_word<=
+                unary_export_packet::records_word);
+  unary_log_sigmoid::preserve_input_predicates<WIN_R>(reinterpret_cast<const uint16_t*>(saved),
+      static_cast<uint32_t*>(parameters)+unary_export_packet::saved_predicates_word);
+}
+#endif
+#endif
+
+#ifndef UNARY_SAVED_INPUT_ONLY
 // Bits 0..2: tanh, sigmoid, clamp. Bits 3..5: their backwards, which read a
 // saved window (the forward output for tanh / sigmoid, the input for clamp).
 // Bits 6, 7: abs (the sign bit cleared, torch keeps a NaN's payload) and sgn.
-static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 2047);
+static_assert(UNARY_EXPORT_MASK >= 0 && UNARY_EXPORT_MASK <= 4095);
 
 // Invalid lanes went in as zero but leave the math as f(0). A vector select is
 // smaller than a lane loop (the head image is code bound). It is a leaf of its
@@ -46,8 +61,26 @@ extern "C" void unary_export_part(const bfloat16* tile, const bfloat16* saved, c
   const auto* stored = reinterpret_cast<const uint16_t*>(saved);
   auto* target = reinterpret_cast<uint16_t*>(part);
 #if UNARY_EXPORT_MASK & 1024
+  if (spec.mode == packet::Mode::ChannelReplace || spec.mode == packet::Mode::ChannelKeep) {
+    channel_placement::replace_part(source, stored, target, {spec.first, spec.lower, spec.channels},
+                                    spec.upper, WIN_R, unsigned(ordinal), valid);
+    aie::set_rounding(rounding);
+    return;
+  }
+  if (spec.mode == packet::Mode::ChannelSpan) {
+    channel_placement::copy_span_part(source, stored, target, spec.first, spec.channels, WIN_R,
+                                      unsigned(ordinal), valid);
+    aie::set_rounding(rounding);
+    return;
+  }
   if (spec.mode == packet::Mode::ChannelPlace) {
     channel_placement::copy_part(source, target, {spec.first, spec.lower, spec.channels}, shape.columns,
+                                 unsigned(ordinal), valid);
+    aie::set_rounding(rounding);
+    return;
+  }
+  if (spec.mode == packet::Mode::ConstantFill) {
+    channel_placement::fill_part(target, uint16_t(spec.lower), spec.channels, shape.columns,
                                  unsigned(ordinal), valid);
     aie::set_rounding(rounding);
     return;
@@ -60,8 +93,12 @@ extern "C" void unary_export_part(const bfloat16* tile, const bfloat16* saved, c
     return;
   }
 #endif
-  const bool backward = spec.mode == packet::Mode::TanhBackward || spec.mode == packet::Mode::SigmoidBackward ||
-                        spec.mode == packet::Mode::ClampBackward;
+  bool backward = spec.mode == packet::Mode::TanhBackward || spec.mode == packet::Mode::SigmoidBackward ||
+                  spec.mode == packet::Mode::ClampBackward;
+#if UNARY_EXPORT_MASK & 2048
+  backward = backward || spec.mode == packet::Mode::LogSigmoidBackward;
+  alignas(64) uint16_t negative[16];
+#endif
   alignas(64) uint16_t kept[16];
 #if UNARY_EXPORT_MASK & 256
   if (spec.mode == packet::Mode::ChannelSum) {
@@ -87,9 +124,13 @@ extern "C" void unary_export_part(const bfloat16* tile, const bfloat16* saved, c
       const unsigned input = spec.first + column;
       const bool real = valid.contains(row) && column < spec.channels && input < channels;
       target[at] = real ? source[unary_tile::offset(narrow ? half : input / 64, row, input % 64)] : 0;
-      if constexpr (UNARY_EXPORT_MASK & 56) {
+      if constexpr (UNARY_EXPORT_MASK & (56|2048)) {
         const unsigned block = narrow ? half : input / 64, c = input % 64;
         kept[lane] = real && backward ? stored[(c / 8) * WIN_R * 8 + (block * (WIN_R / 2) + row) * 8 + c % 8] : 0;
+#if UNARY_EXPORT_MASK & 2048
+        negative[lane] = real && spec.mode == packet::Mode::LogSigmoidBackward ?
+            unary_log_sigmoid::input_predicate(object+packet::saved_predicates_word,block,row,c) : 0;
+#endif
       }
       if (real) keep |= 1U << lane;
     }
@@ -126,7 +167,12 @@ extern "C" void unary_export_part(const bfloat16* tile, const bfloat16* saved, c
       unary_log_sigmoid::forward(target + index, target + index,
           spec.mode == packet::Mode::LogSigmoidBuffer ? unary_log_sigmoid::Output::Buffer : unary_log_sigmoid::Output::Value);
 #endif
+#if UNARY_EXPORT_MASK & 2048
+    if (spec.mode == packet::Mode::LogSigmoidBackward)
+      unary_log_sigmoid::backward(target+index,negative,kept,target+index);
+#endif
     zero_invalid(target + index, keep);
   }
   aie::set_rounding(rounding);
 }
+#endif

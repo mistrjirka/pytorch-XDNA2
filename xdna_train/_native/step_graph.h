@@ -13,6 +13,18 @@
 #include <vector>
 
 namespace step_graph {
+// native_batch_norm mutates these inputs although its schema does not mark
+// them writable. They are also read, before the mutation.
+inline bool batch_norm_running_write(const std::string& name, size_t argument) {
+  return name == "aten::native_batch_norm" && (argument == 3 || argument == 4);
+}
+// Owner-free description copied only from an actual stamped completed field.
+// It describes storage coordinates, never a root inferred from an alias.
+struct FieldRoot {
+  int64_t values; size_t field; int64_t cin=0,cout=0;
+  // Persisted Dense order. Separate from the native 3x3 cin/cout ABI.
+  int64_t dense_k=0,dense_o=0,dense_c=0,dense_pixels=0;
+};
 struct Tensor {
   int64_t sid = -1;
   std::vector<int64_t> sizes, strides;
@@ -20,6 +32,14 @@ struct Tensor {
   std::string dtype;
   bool xdna = true;
   bool pending = false;  // a deferred output not made yet (backend graphs only)
+  std::optional<FieldRoot> field_root;
+  std::vector<int64_t> row_root_shape; // actual ready row owner's full shape, not view-derived
+  std::vector<int64_t> pool_stripe_signature; // non-owning geometry of the stamped index producer
+  bool ready_relu_mask = false; // versioned plain ReLU over whole ready rows, for threshold only
+  // k, o, fold channels, fold pixels of a current Dense P pack cached on a
+  // compact weight: an earlier dense consumer's physical order demand.
+  std::vector<int64_t> dense_weight_order;
+  std::optional<bool> dense_forward_bias; // observed majority for this P version
 };
 struct Value {
   enum Kind { None, Tensor_, Scalar, Bool, Ints, Bools, List } kind = None;
@@ -29,12 +49,21 @@ struct Value {
   std::vector<int64_t> ints;
   std::vector<bool> bools;
   std::vector<Value> list;
+  // Preserve the integer before forming the compatibility numeric field.
+  std::optional<int64_t> scalar_int;
+  static Value integer(int64_t n) {
+    Value v;
+    v.kind=Scalar;
+    v.scalar_int=n;
+    v.num=double(n);
+    return v;
+  }
 };
 struct Node {
   std::string op;  // "aten::add.Tensor": schema name "." overload
   int64_t seq = 0;
   std::vector<Value> args;
-  std::vector<int> writes;          // written arguments (schema, out=)
+  std::vector<int> writes;          // written arguments, including known hidden writes
   std::vector<std::optional<Tensor>> out;  // fresh outputs (sid, meta)
   std::vector<int> out_alias;       // per output: the argument it aliases, or -1
 };

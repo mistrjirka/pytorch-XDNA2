@@ -118,6 +118,31 @@ conv_a = [where for seq, op, where in plan["placement"] if op == "aten::convolut
           and by_seq[seq]["args"][1]["sh"] == [2, 64, 16, 16] and by_seq[seq]["args"][9][0]]
 check("conv a's dX of the summed gradient is a Dx stage", len(conv_a) == 1 and conv_a[0].endswith(" dx"), str(conv_a))
 
+# A uniform 2-D write must remain observable through aliases and ordered with
+# readers on either side of it, even though flat consumers use its scalar.
+with torch.no_grad():
+    seed = torch.tensor(3.0, dtype=torch.bfloat16, device="xdna")
+    divisor = torch.tensor(7, dtype=torch.long)
+    dst = torch.full((2, 32), 2.0, dtype=torch.bfloat16, device="xdna")
+    alias = dst.view(-1)
+    before_write = dst.clone()
+    torch.div(seed.expand_as(dst), divisor, out=dst)
+    after_write = dst.clone()
+    dst.fill_(5)
+    expected = torch.div(torch.tensor(3.0, dtype=torch.bfloat16), divisor)
+    check("uniform write preserves prior and subsequent readers and aliases",
+          torch.equal(before_write.cpu(), torch.full((2, 32), 2.0, dtype=torch.bfloat16))
+          and torch.equal(after_write.cpu(), expected.expand(2, 32))
+          and torch.equal(alias.cpu(), torch.full((64,), 5.0, dtype=torch.bfloat16)))
+    xdna_train.synchronize()
+    prior = xdna_train.allocator_stats()['lazy_materialized']
+    torch.div(seed.expand_as(dst), divisor, out=dst)
+    xdna_train.synchronize()
+    check("synchronize does not materialize the unread broadcast",
+          xdna_train.allocator_stats()['lazy_materialized'] == prior)
+    check("uniform write is visible to external alias reader",
+          torch.equal(alias.cpu(), expected.expand(64)))
+
 # A host read of a flat result (outside the rewritten ops): the assembled parts.
 with torch.no_grad():
     fx, ft = net.f(net.c(x.to("xdna"))), net.f(t.to("xdna"))
@@ -178,3 +203,4 @@ for n, p in reference.named_parameters():
     rel = float((grads[n] - p.grad).norm() / p.grad.norm().clamp_min(1e-12))
     check(f"{n} gradient within 5 % of CPU fp32", rel <= 0.05, f"relative error {rel:.4f}")
 print("ALL OK" if not failures else f"FAILED: {failures}")
+raise SystemExit(1 if failures else 0)

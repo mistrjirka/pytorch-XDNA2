@@ -1,0 +1,11 @@
+### Part 1: remove the remaining packs and unpacks (the point of the lazy graph)
+
+Why they remain: laziness only removes a pack when every consumer can read rows and apply the pending pointwise itself. Three consumers cannot: the separate dW program (no BN + activation), forward convs with several sources or an upsample, and CPU ops.
+
+- **P1. Prologue tee (new).** The forward conv with prologue already holds `act(BN(x))` in core L1. Each core also writes its own 64 central rows to DDR (second core MM2S, free shim S2MM, DMA reads the A buffer, MLIR patch like spike14 `patch_ov.py`). That is the dW's X as rows (`x_rs`, already readable). Then drop the `!keep` gate (forward `plan(..., true)` call in `torch_xdna_device.cpp`). lab04 about -14 ms. General for BN -> conv.
+- **P2. Multi-source forward read (layout step 3).** Each 64-channel chunk from its own source BO through DDR_PATCH arg_plus, with that source's prologue parameters. Sources under 64 channels (the 3-channel image) stay a small host pack. With P1 the pack really disappears instead of moving to the dW. lab04 conv11 about -10 ms. General for skip connections.
+- **P3. Upsample fold.** `conv3x3(up2(x))` as 4 phase convs on the small grid (tap classes as stride 2), 2.25x fewer MACs. With P2 for `upconv(cat(a, b))`. lab04 upconv1 + upconv2 about -14 ms pack. General for decoders.
+- **P4. Cache sync audit (new, small).** `unpack_sync` 162 calls, 18.8 ms. Sync only the byte range a reader touches, once per buffer per step, and skip it when A2 lookahead shows an NPU reader.
+- **P5. BN statistics on the core (stage 8 unpark).** After P1-P3 the stats pass is the main CPU reader of forward rows. Column reduction through neighbour-core memory, one 1 KB result per column (shares the free shim S2MM with P1: check the channel count first).
+- **P6. Fused BN + activation backward (stage 9b + gradient-sum epilogue), open.** Apply activation backward and collect channel sums in the producing dX epilogue. Apply `dx = A*g + B*x + C` in the next dX/dW prologue while reading g and saved x. Keep gradient sums on the NPU. Separate full-tensor activation/BN dispatches do not complete this item. Any-BO patching removes the previous 5-BO limit.
+
