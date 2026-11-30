@@ -31,20 +31,23 @@ def test_mixed_cpu_op_and_host_placement_are_named():
     }
 
 
-@pytest.mark.parametrize(('model', 'count'), [('style_net', 3), ('unet', 5)])
-def test_affine_pack_allowance_requires_exact_shapes_and_counts(model, count):
+@pytest.mark.parametrize(('model', 'counts'), [('style_net', [1, 1, 1]), ('unet', [1, 1, 1, 2, 3])])
+def test_affine_pack_allowance_requires_exact_shapes_and_counts(model, counts):
     expected = expected_affine_packs(model)
-    assert len(expected) == count
+    assert sorted(expected.values()) == counts
     host = expected.copy()
-    steps = {1: {'cpu': {}, 'host': host}}
-    assert fallback_violations(steps, 1, expected_host=expected) == {}
+    warm = {}
+    steps = {1: {'cpu': {}, 'host': host}, 2: {'cpu': {}, 'host': warm}}
+    assert fallback_violations(steps, 2, expected_host=expected) == {}
     first, second, *_ = expected
-    host[first] = 2
+    host[first] += 1
     del host[second]
     host['dW X host packing'] = 1
-    assert fallback_violations(steps, 1, expected_host=expected) == {
-        '1': {'non_scalar_cpu': {}, 'host': {first: 2, 'dW X host packing': 1},
-              'missing_host': {second: 1}},
+    warm[first] = 1
+    assert fallback_violations(steps, 2, expected_host=expected) == {
+        '1': {'non_scalar_cpu': {}, 'host': {first: expected[first] + 1, 'dW X host packing': 1},
+              'missing_host': {second: expected[second]}},
+        '2': {'non_scalar_cpu': {}, 'host': {first: 1}},
     }
 
 

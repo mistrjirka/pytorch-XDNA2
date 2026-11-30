@@ -1,17 +1,18 @@
 """Strict zoo fallback policy, shared by fresh and resumed arms."""
 
 
-# Final item-6b exception: one pack of each listed affine operand per step.
+# Cold-start-only affine X packs; keys are shapes, counts are distinct
+# producer activations. U-Net's encoder and decoder reuse shapes, not X.
 _AFFINE_X_SHAPES = {
-    'style_net': ((40, 128, 9, 9), (40, 128, 18, 18), (40, 64, 36, 36)),
-    'unet': ((8, 32, 96, 96), (8, 64, 48, 48), (8, 128, 24, 24),
-             (8, 96, 96, 96), (8, 192, 48, 48)),
+    'style_net': {(40, 128, 9, 9): 1, (40, 128, 18, 18): 1, (40, 64, 36, 36): 1},
+    'unet': {(8, 32, 96, 96): 3, (8, 64, 48, 48): 2, (8, 128, 24, 24): 1,
+             (8, 96, 96, 96): 1, (8, 192, 48, 48): 1},
 }
 
 
 def expected_affine_packs(model):
-    return {'dW X affine host packing [' + ', '.join(map(str, shape)) + ']': 1
-            for shape in _AFFINE_X_SHAPES.get(model, ())}
+    return {'dW X affine host packing [' + ', '.join(map(str, shape)) + ']': count
+            for shape, count in _AFFINE_X_SHAPES.get(model, {}).items()}
 
 
 def fallback_violations(steps, total, *, expected_host=None):
@@ -31,7 +32,7 @@ def fallback_violations(steps, total, *, expected_host=None):
                        'aten::_local_scalar_dense scalar bookkeeping: BatchNorm cumulative D2H'}
         host = {reason: count for reason, count in receipt['host'].items()
                 if count and reason not in bookkeeping}
-        expected = expected_host or {}
+        expected = (expected_host or {}) if str(step) == '1' else {}
         unexpected = {reason: count for reason, count in host.items()
                       if count != expected.get(reason)}
         missing = {reason: count for reason, count in expected.items() if reason not in host}

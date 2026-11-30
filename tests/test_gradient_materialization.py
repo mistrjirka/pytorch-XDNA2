@@ -66,6 +66,7 @@ int main(){
 
     def test_actual_add_branch_materializes_demanded_value_instead_of_omitting_sum(self):
         planner=(ROOT/'xdna_train/_native/step_planner.inc').read_text()
+        start=planner.index('constexpr auto kUnclaimedGradientSum');reason=planner[start:planner.index('\n',start)]
         start=planner.index('      bool written_sum =');statement=planner[start:planner.index('\n',start)]
         start=planner.index('      if (!composite && !written_sum && n.op')
         branch=planner[start:planner.index('      } else {\n        const auto *a',start)]
@@ -80,6 +81,7 @@ int grid_of(const Tensor&){return 0;}
 struct Stage {enum Kind {None,Sum};Kind kind=None;int dz=0,skip=0;
  struct {backward_results::Rows publication;}result_recipe;};
 using Kind=Stage::Kind;
+''' +reason+r'''
 std::pair<bool,std::string> select(bool demanded){
  const size_t i=0;std::set<size_t>demanded_writers;if(demanded)demanded_writers.insert(i);
  bool composite=false,ordinary=false;std::string why;Stage sk;

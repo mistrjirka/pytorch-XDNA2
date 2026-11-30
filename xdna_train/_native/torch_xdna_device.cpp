@@ -1107,6 +1107,7 @@ bool lazy_graph_enabled();
 bool lazy_debug();
 void copy_receipt(const DeferredNode*, const char* route, const char* detail);
 void copy_route(const char* route, const char* detail);
+void account_clone_host_copy();
 
 
 ShimDevice* xdna_device() {
@@ -2659,9 +2660,11 @@ void host_storage_copy(
       " and ",
       dst.sizes());
   if (defer_copy_behind_pending_write(src, dst)) {
+    account_clone_host_copy();
     return;
   }
   if (auto scalar=try_read_row_scalar(src)) {
+    account_clone_host_copy();
     cpu_alias(dst).copy_(*scalar, false);
     mark_host_dirty(dst);
     return;
@@ -2670,6 +2673,7 @@ void host_storage_copy(
   if (src.numel() == 0) {
     return;
   }
+  account_clone_host_copy();
   if (src.scalar_type() == dst.scalar_type() &&
       src.is_contiguous() && dst.is_contiguous() &&
       !src.is_conj() && !src.is_neg() && !dst.is_conj() && !dst.is_neg()) {
@@ -10416,6 +10420,7 @@ at::Tensor cat_xdna(
   if(fast_cat && try_device_cat(tensors,out,dim))return out;
   if (try_leaky) if (auto attached=lazy_cat(tensors,dim); attached.defined()) return attached;
   ScopedMappedCpu mapped_phase("aten::cat");
+  record_host_placement("aten::cat host: contiguous or strided CPU copy");
   copy_route("mapped_cpu",fast_cat ? "no standalone or attached cat route; see decline entries" :
                                       "input or output is not contiguous");
   if (fast_cat) {
@@ -10586,8 +10591,11 @@ at::Tensor upsample_nearest2d_xdna(
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
   if (auto out = lazy_upsample2x(self, output_size, scales_h, scales_w); out.defined()) {
+    copy_route("attached", "nearest-2x virtual source");
     return out;
   }
+  record_host_placement("aten::upsample_nearest2d host: CPU interpolation");
+  copy_route("mapped_cpu", "no virtual nearest-2x source");
   ScopedMappedCpu mapped_phase("aten::upsample_nearest2d");
   TORCH_CHECK(
       self.dim() == 4 && output_size.size() == 2,
@@ -11547,9 +11555,11 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
       dw_stream::geometry(effective.input,effective.gradient,effective.weight,false,conv3x3w_strips);
   if (!plan || !planned_dw_program()) return std::nullopt;
   const auto fields=prepare_dw_field_inputs(*plan,std::move(published));
-  if (!fields.input && !x3.defined())
+  if (!fields.input && !x3.defined()) {
+    record_host_placement("aten::convolution_backward_overrideable host: dW input transform");
     x3=std::holds_alternative<Columns>(selected.transform) ? im2col_input(input,K,stride,padding) :
         phase_channels(transposed ? grad_output : input);
+  }
   TORCH_CHECK((fields.input || shape(x3)==selected.input) && (fields.gradient || shape(dy3)==selected.gradient),
               "transformed dW operands do not match their declared geometry");
   const DwOperands operands{dw_operand(x3,fields.input),dw_operand(dy3,fields.gradient)};
@@ -11614,6 +11624,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
   set_pending_host_write(gw, job);
   if (output_mask[2] && !gb.defined()) gb = run_selected_conv_bias_fallback();
   if (output_mask[2] && !gb.defined()) {
+    record_host_placement("aten::convolution_backward_overrideable host: CPU bias gradient");
     // The bias is over the output channels of the conv (a transposed conv's
     // too): grad_output's.
     ensure_host_current(grad_output);
@@ -11729,6 +11740,7 @@ convolution_backward_overrideable_xdna(
     // input and weight host-current (unet: each conv before a BatchNorm).
     // TODO: dY's channel sums from the stage that wrote it (a BatchNorm
     // backward's output), no host read of dY.
+    record_host_placement("aten::convolution_backward_overrideable host: CPU bias gradient");
     ScopedMappedCpu mapped_phase("aten::convolution_backward.bias");
     ensure_host_current(grad_output);
     AdoptHostAllocations adopt;
@@ -11736,6 +11748,8 @@ convolution_backward_overrideable_xdna(
     cpu_mask[2] = false;
   }
   if (cpu_mask[0] || cpu_mask[1] || cpu_mask[2]) {
+    record_host_placement(c10::str("aten::convolution_backward_overrideable host: CPU gradients",
+        cpu_mask[0] ? " dX" : "", cpu_mask[1] ? " dW" : "", cpu_mask[2] ? " dBias" : ""));
     ScopedMappedCpu mapped_phase("aten::convolution_backward.cpu_mapped");
     ensure_host_current(grad_output);
     ensure_host_current(input);
@@ -12136,7 +12150,8 @@ bool copy_receipts_enabled() {
 bool is_copy_site(const DeferredNode& n) {
   const auto& name=n.op.schema().name();
   return name=="aten::_copy_from" || name=="aten::_copy_from_and_resize" || name=="aten::copy_" ||
-         name=="aten::cat" || name=="aten::clone" || name=="aten::permute" || name=="aten::narrow" ||
+         name=="aten::cat" || name=="aten::clone" || name=="aten::upsample_nearest2d" ||
+         name=="aten::permute" || name=="aten::narrow" ||
          name=="aten::slice" || name=="aten::view" || name=="aten::reshape" || name=="aten::_reshape_alias" ||
          name=="aten::as_strided" || name=="aten::transpose";
 }
@@ -12150,6 +12165,12 @@ void copy_receipt(const DeferredNode* n,const char* route,const char* detail) {
   if(n==g_lazy_running && std::strcmp(route,"decline")!=0)copy_route_recorded=true;
 }
 void copy_route(const char* route,const char* detail) { copy_receipt(g_lazy_running,route,detail); }
+void account_clone_host_copy() {
+  // native::clone dispatches a copy; only count the actual mapped copy,
+  // never attachment or a DMA copy selected by the private-use backend.
+  if (g_lazy_running && g_lazy_running->op.schema().name() == "aten::clone")
+    record_host_placement("aten::clone host: mapped CPU copy");
+}
 
 std::optional<uint64_t> planned_deferred_producer(const char* engine) {
   if (!g_lazy_running || !g_lazy_running->deferred_engine || *g_lazy_running->deferred_engine != engine)

@@ -864,6 +864,7 @@ std::set<size_t> expression_writers(const Graph& graph,const step_graph::Dataflo
 }
 
 constexpr std::string_view kAdamDeviceBookkeeping="scalar bookkeeping: fused Adam step";
+constexpr auto kUnclaimedGradientSum = "add: a gradient sum its backward reader takes";
 
 Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step_graph::Dataflow& dataflow,
                const row_initialization::ReadyParents& ready_parents,std::set<size_t>& required) {
@@ -3025,7 +3026,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           why = "gradient sum: terms in another submission";
       } else if (!composite && !written_sum && backward_gradient_sum(i)) {
         // A gradient sum its backward reader takes (skip sum, extra).
-        why = "add: a gradient sum its backward reader takes";
+        why = kUnclaimedGradientSum;
       } else {
         const auto *a = T(n, 0), *b = T(n, 1);
         const auto grid = [&](size_t argument) {
@@ -3370,6 +3371,10 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           p.stages.push_back(st);
         }
       }
+    } else if (n.op == "aten::cat." || n.op == "aten::upsample_nearest2d." || n.op == "aten::clone.") {
+      // Their private-use node can attach a virtual value, launch a copy, or
+      // write bytes on the host. The owning route accounts for the last case.
+      p.placement[size_t(i)] = "runtime: virtual value or copy";
     } else {
       why = no_engine(n);
     }
@@ -3432,6 +3437,11 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     if (st.dropped) continue;
     if (st.kind == Kind::Dw) {
       auto& at = p.placement[size_t(st.node)];
+      const auto& mask = g[size_t(st.node)].args.at(9);
+      // A frozen-input convolution has no dX to place. Its original node
+      // binds the dW job, and actual mapped dW/dBias is accounted at runtime.
+      if (at.starts_with("host:") && mask.kind == Value::Bools && mask.bools.size() == 3 && !mask.bools[0])
+        at.clear();
       if (auto per_op = at.find(" (dW per op)"); per_op != std::string::npos) at.erase(per_op);
       at += std::string(at.empty() ? "" : "; ") + "dW in weight_update #" + std::to_string(st.sub);
       continue;
@@ -3503,6 +3513,12 @@ Plan plan_step(const Graph& g,const row_initialization::ReadyParents& ready_pare
     const auto previous=required.size();
     Plan p = plan_pass(g, banned, dataflow,ready_parents,required);
     demand_deferred_gradient_values(g,dataflow,p,required);
+    // A successful backward fusion replaces this provisional reason with its
+    // published skip sum. If no reader claimed it, complete the rounded add
+    // at its original event with the existing Combine path instead.
+    for (size_t node = 0; node < g.size(); ++node)
+      if (p.placement[node] == std::string("host: ") + kUnclaimedGradientSum)
+        required.insert(node);
     // Conditional consumer contracts can discover a required completion only
     // after their ordinary lowering selects its actual operand. Resolve the
     // monotone demand closure before accepting placements or banning stages.
