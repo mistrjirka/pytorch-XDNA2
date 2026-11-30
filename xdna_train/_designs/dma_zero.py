@@ -38,9 +38,24 @@ def emit_linear_zeros(program,dma,target,offset,length,*,element_bytes=1):
     extents=split_range(length//4,min(8,length//4))
     # A memory queue admits 4 starts × 256 repeats × 4 KiB.
     bound=4*256*DMA_ZERO_BYTES//4
-    waves=(tuple((col,DmaFrame(target,4*min(bound,len(span)-first)//element_bytes,
-                                (offset+4*(span.start+first))//element_bytes),
-                        0,4*min(bound,len(span)-first))
-                 for col,span in enumerate(extents) if first<len(span))
-           for first in range(0,max(map(len,extents)),bound))
-    emit_zero_waves(program,dma,waves)
+    def waves():
+        def drain(col, start, size):
+            return col, DmaFrame(target,size//element_bytes,start//element_bytes), 0, size
+        for first in range(0,max(map(len,extents)),bound):
+            bulk, fringe = [], []
+            for col,span in enumerate(extents):
+                if first>=len(span):
+                    continue
+                start=offset+4*(span.start+first)
+                size=4*min(bound,len(span)-first)
+                full,tail=divmod(size,DMA_ZERO_BYTES)
+                # A partial page after three full queue starts needs its own
+                # wave when the fourth start already has full-page work.
+                if full>3*256 and tail:
+                    size-=tail
+                    fringe.append(drain(col,start+size,tail))
+                bulk.append(drain(col,start,size))
+            yield tuple(bulk)
+            if fringe:
+                yield tuple(fringe)
+    emit_zero_waves(program,dma,waves())

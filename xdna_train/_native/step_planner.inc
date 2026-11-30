@@ -329,6 +329,7 @@ struct Plan {
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_pools;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_float_pools;
   std::map<size_t,float_loss_plan::Operation> float_losses;
+  std::map<size_t,size_t> compact_zeros;
   std::vector<size_t> threshold_backward_rows;
   std::map<size_t,bf16_mse_plan::Operation> bf16_mse_operations;
   std::vector<size_t> conv_biases;
@@ -1872,6 +1873,17 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       } catch(const std::invalid_argument& error){reason=error.what();}
       p.placement[size_t(i)]=reason.empty()?"completed Float MSE":"host: "+reason;
       continue;
+    }
+    if(check=="constant_init" && n.op=="aten::zero_." && n.out_alias==std::vector<int>{0}) {
+      const auto* target=dataflow.read(size_t(i),0);
+      if(target && !target->view.sizes.empty() && target->view.sizes.size()<=2 &&
+          channel_writes::writes_only(dataflow,size_t(i),target->argument,target->view)) {
+        if(auto bytes=float_device_layout::compact_bytes(target->view);bytes && *bytes<=instruction_binding::kRegion) {
+          p.compact_zeros.emplace(size_t(i),*bytes);
+          p.placement[size_t(i)]="completed compact DMA zero";
+          continue;
+        }
+      }
     }
     if(check=="float_cast" || (check=="channel_init" && T(n,0) && T(n,1) && T(n,0)->dtype!=T(n,1)->dtype &&
         ((T(n,0)->dtype=="BFloat16" && T(n,1)->dtype=="Float") ||
@@ -3522,6 +3534,7 @@ Plan plan_step(const Graph& g,const row_initialization::ReadyParents& ready_pare
       for(const auto& [node,operation]:p.adaptive_pools)before.push_back(node);
       for(const auto& [node,operation]:p.adaptive_float_pools)before.push_back(node);
       for(const auto& [node,operation]:p.float_losses)before.push_back(node);
+      for(const auto& [node,bytes]:p.compact_zeros)before.push_back(node);
       for(const auto node:p.threshold_backward_rows)before.push_back(node);
       for(const auto& [node,operation]:p.bf16_mse_operations)before.push_back(node);
       for(const auto& [node,operation]:p.scalar_folds)before.push_back(node);

@@ -7244,6 +7244,13 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
                eps = arg(10).toDouble();
   auto ps = arg(0).toTensorVector(), gs = arg(1).toTensorVector(), ms = arg(2).toTensorVector(),
        vs = arg(3).toTensorVector(), ss = arg(5).toTensorVector();
+  const auto step_value=[&](size_t index) {
+    const auto& tensor=ss.at(index);
+    if(tensor.device().is_cpu())return tensor.item<double>();
+    ScopedNativeSpan span("adam.step_counter_device");
+    ensure_host_current(tensor);
+    return cpu_alias(tensor).item<double>();
+  };
   // Shared mutable roots require one combined write transaction. Decline the
   // whole call before creating/preparing any private state: routing individual
   // aliases to CPU beside a device update would still race root publication.
@@ -7335,7 +7342,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
         auto controls=own_buffer(64);
         auto f=acquire_npu_out_fresh(dense->update.forward_bytes(),output_pool);
         auto d=acquire_npu_out_fresh(dense->update.dx_bytes(),output_pool);
-        ensure_host_current(ss[i]); const auto t=cpu_alias(ss[i]).item<double>();
+        const auto t=step_value(i);
         const float prm[8]={float(-lr/(1-std::pow(b1,t))),float(1/std::sqrt(1-std::pow(b2,t))),float(eps),
                             float(1-b1),float(b2),float(1-b2),float(adamw?0:wd),float(adamw?1-lr*wd:1)};
         std::memcpy(controls->ptr,prm,sizeof(prm));
@@ -7460,7 +7467,6 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
                   row_gradient_layout::Source{{1,gs[i].numel(),1,1},rows}}};
         }
       }
-      ensure_host_current(ss[i]);
       std::optional<parameter_layout::Demand> packing;
       if(request.packing && invocation.parameter_pack_program) {
         const auto& shape=request.packing->recipe;
@@ -7472,7 +7478,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
         if(boundary) packing=*boundary;
         else if(local) packing=*local;
       }
-      by_step[cpu_alias(ss[i]).item<double>()].push_back({i, {&ps[i], &gs[i], &ms[i], &vs[i]}, std::move(gradient),std::move(packing)});
+      by_step[step_value(i)].push_back({i, {&ps[i], &gs[i], &ms[i], &vs[i]}, std::move(gradient),std::move(packing)});
     }
     const auto add_flat_run = [&](double t, std::vector<FlatInput> inputs,
                                   std::optional<program_stream::Stream> resident_four = {}) {
@@ -7658,8 +7664,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     if (auto& dwrt = conv3x3w_dw_runtime_slot()) host_dws = claim_pending_dws(dwrt.get(), nullptr, *bound_batch);
     for (size_t i = 0; i < ps.size(); ++i) {
       if (!npu[i]) continue;
-      ensure_host_current(ss[i]);
-      const double t = cpu_alias(ss[i]).item<double>();
+      const double t = step_value(i);
       NativeRun run{i,npu[i], program_of(optimizer_execution::parameter_request(selected, i)),
                     native_state_sources[i],native_gradient_transfer(gradient_inputs[i])};
       const std::array<const at::Tensor*,3> tensors{&ps[i],&ms[i],&vs[i]};
@@ -12696,6 +12701,7 @@ ChainDryRun& chain_dry_run() {
 #include "tiled_pool_backward_execution.inc"
 #include "adaptive_pool_execution.inc"
 #include "float_loss_execution.inc"
+#include "compact_zero_execution.inc"
 #include "bf16_mse_execution.inc"
 #include "threshold_backward_rows_execution.inc"
 #include "column_bias_execution.inc"
@@ -13480,6 +13486,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_pools;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_float_pools;
   std::map<size_t,float_loss_plan::Operation> float_losses;
+  std::map<size_t,size_t> compact_zeros;
   std::map<size_t,bf16_mse_plan::Operation> bf16_mse_operations;
   std::vector<size_t> threshold_backward_rows;
   std::vector<size_t> conv_biases;
@@ -13564,6 +13571,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       adaptive_pools=plan.adaptive_pools;
       adaptive_float_pools=plan.adaptive_float_pools;
       float_losses=plan.float_losses;
+      compact_zeros=plan.compact_zeros;
       if(lazy_debug())for(size_t node=0;node<order.size();++node)
         if(const auto* input=step_plan::T(g[node],0); input && input->dtype=="Float" &&
             order[node]->op.schema().name()=="aten::log_sigmoid_forward" && !float_losses.count(node))
@@ -13695,6 +13703,8 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       prepared.emplace(node,adaptive_pool_exec::prepare(node,operation,order,provenance));
     for(const auto& [node,operation]:adaptive_float_pools)
       prepared.emplace(node,adaptive_float_pool_exec::prepare(node,operation,order,provenance));
+    for(const auto& [node,bytes]:compact_zeros)
+      prepared.emplace(node,compact_zero_exec::prepare(node,bytes,order,provenance));
     for(const auto& [node,operation]:float_losses) {
       auto execution=float_loss_exec::prepare(node,operation,order,provenance);
       if(!execution && operation.mode==float_loss_plan::Mode::LogSigmoid && lazy_debug())

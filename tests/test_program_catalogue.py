@@ -58,6 +58,38 @@ class ProgramRequestTest(unittest.TestCase):
                 self.assertEqual(emit.call_args.args[-1].tasks, tasks)
                 self.assertEqual(program.complete_stage.call_args.args[0], name)
 
+    def test_compact_zero_accepts_only_aligned_bounded_dma_extents(self):
+        from program_catalogue import HalfwordCopyRequest
+        from program_streams import create_program_stream
+
+        request = ProgramRequest((HalfwordCopyRequest(),))
+        self.assertEqual(create_program_stream(request, 'halfword_copy', {'halfword_copy': 'z,516'}).key,
+                         'halfword_copy_z_516')
+        for extent in (0, -4, 6, (1 << 28) + 4):
+            with self.assertRaises(ValueError):
+                create_program_stream(request, 'halfword_copy', {'halfword_copy': f'z,{extent}'})
+
+    def test_compact_zero_keeps_partial_page_within_queue_limit(self):
+        from unittest.mock import patch
+        from dma_zero import DMA_ZERO_BYTES, emit_linear_zeros
+
+        # Every column has 900 pages plus one word. The fifth start must
+        # not be issued beside four full-page queue starts.
+        extent = 8 * (900 * DMA_ZERO_BYTES + 4)
+        with patch('dma_zero.emit_zero_waves') as emit:
+            emit_linear_zeros(None, None, None, 0, extent)
+            waves = list(emit.call_args.args[2])
+        self.assertEqual([len(wave) for wave in waves], [8, 8])
+        spans = sorted((frame.offset, frame.offset + frame.length)
+                       for wave in waves for _, frame, _, _ in wave)
+        self.assertEqual(spans[0][0], 0)
+        self.assertEqual(spans[-1][1], extent)
+        self.assertEqual([e for _, e in spans[:-1]], [s for s, _ in spans[1:]])
+        for wave in waves:
+            for _, _, _, size in wave:
+                full, tail = divmod(size, DMA_ZERO_BYTES)
+                self.assertLessEqual((full + 255) // 256 + bool(tail), 4)
+
     def test_split_float_families_are_separate_declared_engines(self):
         from program_catalogue import FloatLossRequest, FloatElementwiseRequest, FloatSigmoidRequest, FloatBNRequest
         from float_loss import FloatLoss, FloatElementwise, FloatSigmoid, FloatBN

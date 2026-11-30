@@ -430,6 +430,18 @@ def create_program_stream(request, family, options):
         replay_args = geometry.pop('raster_replay')
         if replay_args and not geometry['halfword_copy'].startswith('r,'):
             raise ValueError('raster_replay applies only to r, halfword rasters')
+        if geometry['halfword_copy'].startswith('z,'):
+            from dma_zero import emit_linear_zeros
+            size = int(geometry['halfword_copy'][2:])
+            if not 0 < size <= marker_offset or size % 4:
+                raise ValueError('compact DMA zero requires a whole aligned binding')
+            word = np.ndarray[(4,), np.dtype[np.uint8]]
+            target_type = np.ndarray[(size,), np.dtype[np.uint8]]
+            def emit(program, dma, source, old, target, scratch, marker):
+                # Each wave fences its destination. No compute workers or
+                # per-tensor host zero buffer are needed.
+                emit_linear_zeros(program, dma, target, 0, size)
+            return ProgramStream(f'halfword_copy_z_{size}', (word, word, target_type, word, marker_type), emit)
         if geometry['halfword_copy'].startswith('s,'):
             from affine_word_copy import QuadraticScatter, emit_affine_words
             spec=QuadraticScatter(**geometry)

@@ -360,7 +360,7 @@ def _install_scoped_param_swap() -> None:
 
 
 def _prefer_fused_optimizer(optimizer, args, kwargs) -> None:
-    """Default XDNA optimizers to PyTorch's fused CPU kernels.
+    """Default eligible XDNA groups to PyTorch's fused dispatch.
 
     PyTorch picks the `foreach` implementation by default for a PrivateUse1
     device, i.e. ~10 list ops per step that each run as a CPU fallback; the
@@ -387,6 +387,18 @@ def _prefer_fused_optimizer(optimizer, args, kwargs) -> None:
             p.device.type == "xdna" and p.is_floating_point() and not optimizer.state.get(p)
             for p in params
         ):
+            # Non-capturable Adam already accepts CPU steps in its tensor-list
+            # grouping. Use its normal state initializer while fused is unset
+            # so the counter stays on CPU; still dispatch the fused weight update.
+            if type(optimizer) in (torch.optim.Adam, torch.optim.AdamW) and not group["capturable"]:
+                from torch.optim.optimizer import _get_scalar_dtype
+
+                optimizer._init_group(group, [], [], [], [], [], [])
+                dtype = _get_scalar_dtype(is_fused=True)
+                for p in params:
+                    state = optimizer.state.get(p)
+                    if state:
+                        state["step"] = state["step"].to(dtype=dtype)
             group["fused"] = True
 
 
