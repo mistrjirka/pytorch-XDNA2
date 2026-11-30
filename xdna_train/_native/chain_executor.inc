@@ -2220,29 +2220,27 @@ struct ExecBase {
     return view;
   }
   bool load_selected_stream(size_t prerequisites) {
-    if (selected_kernels.empty() || stream.empty()) return false;
-    const auto assigned = program_stream::align_schedule(program_stages, stream, program_stream::catalogue());
+    if (stream.empty()) return false;
     segments.clear();
     std::vector<const SelectedProgram*> owners;
-    for (size_t i = 0; i < stream.size(); ++i) {
-      const auto* owner = selected_kernels.at(parameter_field_requests.size() + prerequisites + assigned[i]).get();
-      if (owners.empty() || owners.back() != owner) {
-        owners.push_back(owner);
-        segments.push_back({nullptr, i, 0});
-      }
-      ++segments.back().count;
-    }
     try {
-      for (size_t s = 0; s < segments.size(); ++s) {
-        const auto first = stream.begin() + segments[s].first;
-        segments[s].program = selected_chain_program(*owners[s], std::span(first, segments[s].count));
+      const auto assigned = program_stream::align_schedule(program_stages, stream, program_stream::catalogue());
+      for (size_t i = 0; i < stream.size(); ++i) {
+        const auto* owner = selected_kernels.at(parameter_field_requests.size() + prerequisites + assigned[i]).get();
+        TORCH_CHECK(owner, "missing selected image for ", stream[i].key);
+        if (owners.empty() || owners.back() != owner) {
+          owners.push_back(owner);
+          segments.push_back({nullptr, i, 0});
+        }
+        ++segments.back().count;
       }
-    } catch (const std::runtime_error& error) {
-      // A stream the design cannot build is missing coverage, not a resource
-      // split. The compatibility path reports it and keeps the existing fallback.
-      if (lazy_debug()) std::fprintf(stderr, "lazy %s: selected stream failed: %s\n", contract.what, error.what());
-      segments.clear();
-      return false;
+    } catch (const std::exception& error) {
+      TORCH_CHECK(false, "XDNA selected-stream schedule mismatch; executor=", contract.what,
+                  " first=", stream.front().key, " last=", stream.back().key, ": ", error.what());
+    }
+    for (size_t s = 0; s < segments.size(); ++s) {
+      const auto first = stream.begin() + segments[s].first;
+      segments[s].program = selected_chain_program(*owners[s], std::span(first, segments[s].count));
     }
     prog = segments.front().program;
     g_selected_submissions.fetch_add(1, std::memory_order_relaxed);
@@ -2458,11 +2456,14 @@ std::unique_ptr<ExecBase> prepare(const ExecutorContract& contract, Args&&... ar
 
 bool run_prepared(std::unique_ptr<ExecBase>& prepared) {
   if (!prepared) return false;
-  // Program selection precedes all graph effects. An unselected submission
-  // belongs wholly to the ordinary node fallback, so do not borrow device
-  // sources, wait producers or allocate prefix data before discovering that
-  // there is no verified program. Selected executions keep strict bind checks.
-  if (!g_conv_engines.load() || !execution_enabled(prepared->contract) || prepared->selected_kernels.empty()) {
+  // A disabled executor or one with no declared kernels may decline before
+  // touching its sources. A declared, enabled executor must have an image.
+  const bool enabled = g_conv_engines.load() && execution_enabled(prepared->contract);
+  const bool selected = !prepared->selected_kernels.empty();
+  TORCH_CHECK(!enabled || selected || prepared->declared_kernels().empty(),
+              "XDNA selected-stream schedule mismatch; executor=", prepared->contract.what,
+              ": declared kernels have no selected image");
+  if (!enabled || !selected) {
     if(prepared->read_event)copy_receipt(prepared->order.at(*prepared->read_event).get(),"decline",
         prepared->selected_kernels.empty()?"no verified executor image":"executor disabled");
     if(lazy_debug() && prepared->read_event &&
@@ -7115,7 +7116,6 @@ struct Exec : ExecBase {
   }
 
   bool load_programs() {
-    program_stream::validate_schedule(program_stages, stream, program_stream::catalogue());
     size_t prerequisites = 0;
     for (const auto& runs : prerequisite_runs) prerequisites += runs.size();
     if (load_selected_stream(prerequisites)) {
@@ -7128,10 +7128,7 @@ struct Exec : ExecBase {
       }
       return true;
     }
-    // No verified program covers this submission (a failed whole-step choice,
-    // a stream the design cannot build): its nodes run on the host (step 6:
-    // the fixed per-fragment programs are gone).
-    return skip("no selected program");
+    return skip("no lowered streams");
   }
 
   bool run_prerequisites() {
@@ -10549,9 +10546,8 @@ struct Exec : ExecBase {
   }
 
   bool load_programs() {
-    program_stream::validate_schedule(program_stages, stream, program_stream::catalogue());
     if (load_selected_stream(0)) return true;
-    return skip("no selected program");  // as the forward chain's
+    return skip("no lowered streams");
   }
 
   bool host_objects() {

@@ -4220,7 +4220,8 @@ instruction_cache::Templates::Lease load_instruction_template(const InstructionA
 // stream's selected image. Physical context addresses are not identities.
 // Streams lower at the selected image's final ABI, and a chosen image is never
 // replaced by a per-submission choice.
-ChainProgram* selected_chain_program(const program_selection::Program& selected, std::span<const program_stream::Stream> stream) {
+ChainProgram* selected_chain_program(const program_selection::Program& selected,
+                                    std::span<const program_stream::Stream> stream) try {
   static std::mutex mutex;  // main thread and the async dW helper
   static auto* programs = new std::map<program_kernel::Identity, ChainProgram>();  // process lifetime
   ChainProgram* prog;
@@ -4259,6 +4260,10 @@ ChainProgram* selected_chain_program(const program_selection::Program& selected,
   for (const auto& [canonical, entry] : missing)
     (void)load_instruction_template(instruction_asset(*prog, entry));
   return prog;
+} catch (const std::exception& error) {
+  TORCH_CHECK(false, "XDNA selected-stream build/validation failed; image=", selected.identity.image,
+              " first=", stream.empty() ? "<none>" : stream.front().key,
+              " last=", stream.empty() ? "<none>" : stream.back().key, ": ", error.what());
 }
 
 // Same-dtype compact copies retain the destination StorageImpl. The old
@@ -13238,7 +13243,7 @@ void run_lazy_result(DeferredNode& n, LazyResult kind) {
 
 // Chooses the images of a step's kernels, once per structure (reused while its
 // kernels' requirements stay the same). False when no verified image set
-// covers them: those kernels then run on the host.
+// covers them: a declared NPU schedule must not silently run on the host.
 bool choose_step_images(const step_schedule::KernelReferences& kernels, chain_exec::StepSelection& selection) {
   auto runs = step_schedule::selection_runs(kernels);
   const auto& requirements = runs.requirements;
@@ -13258,9 +13263,9 @@ bool choose_step_images(const step_schedule::KernelReferences& kernels, chain_ex
     selection.requirement_lengths = lengths;
     selection.requirements_fingerprint = runs.fingerprint;
     selection.programs.clear();
-    const auto service = program_compiler_service();
-    if (!service) return false;
     try {
+      const auto service = program_compiler_service();
+      TORCH_CHECK(service, "program compiler is not configured");
       const auto plan = service->prepare_images(requirements, program_stream::catalogue());
       const auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result);
       TORCH_CHECK(ready, "no verified program set covers this step");
@@ -13281,8 +13286,8 @@ bool choose_step_images(const step_schedule::KernelReferences& kernels, chain_ex
     } catch (const std::exception& error) {
       selection.programs.clear();
       chain_exec::g_failed_program_choices.fetch_add(1, std::memory_order_relaxed);
-      record_host_placement("whole-step program choice failed");
-      std::fprintf(stderr, "torch-xdna2: whole-step program choice failed; its chains run on the host. %s\n", error.what());
+      TORCH_CHECK(false, "XDNA whole-step image selection failed; schedule=", runs.fingerprint,
+                  " kernels=", kernels.size(), " runs=", requirements.size(), ": ", error.what());
     }
   }
   return !selection.programs.empty();
@@ -13351,14 +13356,7 @@ void select_step_programs(const execution_pipeline::Timeline& timeline, const st
     if (assigned && previous_flush) selection = candidate;
     if(metadata)metadata->assigned=assigned;
   }
-  if (!assigned) {
-    if(lazy_debug())for(const auto& [start,execution]:prepared)
-      if(const auto* loss=dynamic_cast<const float_loss_exec::Exec*>(execution.get());
-          loss && loss->operation.mode==float_loss_plan::Mode::LogSigmoid)
-        std::fprintf(stderr,"lazy Float #%lu mode=%u whole-step image selection failed\n",
-            (unsigned long)order.at(loss->node)->seq,unsigned(loss->operation.mode));
-    return;
-  }
+  if (!assigned) return;  // no kernels were declared
   size_t next = 0;
   for (auto& [start, execution] : prepared) {
     if (!execution) continue;

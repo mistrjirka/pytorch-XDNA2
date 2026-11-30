@@ -25,7 +25,8 @@ class BackwardProgramScheduleTest(unittest.TestCase):
             return native[at:native.index(stop, at)]
 
         records = section("  using MatrixRecipe =", "  std::vector<window_inputs::Inputs> inputs")
-        methods = section("  void declare_window_program_stages(", "  WindowStream describe_upsample_geometry(")
+        methods = section("  WindowStream bn_bias_fold(", "  struct ExactBnCopy")
+        methods += section("  void declare_window_program_stages(", "  WindowStream describe_upsample_geometry(")
         source = r'''
 #include "program_stream.h"
 #include "window_stream.h"
@@ -33,7 +34,10 @@ class BackwardProgramScheduleTest(unittest.TestCase):
 #define TORCH_CHECK(ok,...) do{if(!(ok))throw std::runtime_error("missing handler");}while(false)
 using StreamList=program_stream::StreamList;
 using Need=program_partition::Requirement;
-struct Grid {static int64_t blocks(int64_t c){return (c+127)/128;}};
+struct Grid {
+  static int64_t blocks(int64_t c){return (c+127)/128;}
+  static int64_t bw(int64_t c){return c<=64?64:128;}
+};
 // Mirrors bn_gradient_plan::supported_saved_channels (its header chain pulls
 // in torch, which this probe must not include); the probe never links the
 // native one, it only needs the same admission predicate.
@@ -41,6 +45,7 @@ namespace bn_gradient_plan { inline bool supported_saved_channels(int64_t channe
   return channels>0 && channels<=128 && !(channels&1);
 } }
 using WindowStream=window_stream::Descriptor;
+void add_stream(StreamList& streams,const WindowStream& s){streams.push_back({"conv3x3w",s.key(),s.args(),s.selectors()});}
 struct Exec;
 struct Handler {void(Exec::*declare_program_stages)(size_t)=nullptr;};
 struct Exec {
@@ -52,6 +57,7 @@ struct Exec {
   std::vector<int64_t>cw{128};
   std::vector<int64_t>cw_r{0};  // never set here; narrow packs stay off
   std::vector<std::vector<int>>bn_narrows{1};  // never populated here; per-narrow packs are constant
+  std::vector<bool>bn_bias{false};
   std::vector<const Handler*>stage_handlers{1};
   std::vector<StreamList>geometry_streams{1};
   std::vector<program_stream::ScheduledKernel>program_stages;
@@ -135,6 +141,11 @@ SETUP
       StreamList expanded;if(computed)expanded.push_back(dx);expanded.push_back(split_stream);expanded.push_back(sum);check(e,expanded);
     }
   }
+  Exec ordered_bias;ordered_bias.stage_handlers[0]=&bn;ordered_bias.geometry_streams[0]={coef,materialize};
+  ordered_bias.bn_bias[0]=true;
+  StreamList ordered{coef,materialize};add_stream(ordered,ordered_bias.bn_bias_fold(0));
+  check(ordered_bias,ordered);
+  assert(ordered_bias.program_stages.back().keep_with_previous);
   Exec e;e.stage_handlers[0]=&bn;e.geometry_streams[0]={coef,materialize};check(e,{coef,materialize});
   for(StreamList bad:{StreamList{coef},StreamList{materialize,coef},StreamList{coef,main}}){
     bool rejected=false;try{program_stream::validate_schedule(e.program_stages,bad,c);}catch(const std::invalid_argument&){rejected=true;}assert(rejected);
