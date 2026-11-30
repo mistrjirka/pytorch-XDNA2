@@ -16,7 +16,9 @@ def main():
     parser.add_argument('output',type=Path)
     parser.add_argument('config',type=Path,help='pinned A/B native, design and CPU reference identities')
     parser.add_argument('--unmatched',action='append',default=[],help='model with a known missing A cache asset')
-    parser.add_argument('--b-only',action='store_true',help='capture one B arm against the saved references')
+    selection=parser.add_mutually_exclusive_group()
+    selection.add_argument('--b-only',action='store_true',help='capture one B arm against the saved references')
+    selection.add_argument('--single-arm',choices=('A1','B1','B2','A2'),help='run one named arm from its own pinned configuration')
     args=parser.parse_args()
     args.output.mkdir(parents=True,exist_ok=True)
     config=json.loads(args.config.read_text())
@@ -42,7 +44,9 @@ def main():
     def median_row(timings):
         return {k:statistics.median(timings[i][k] for i in (6,7,8))
                 for k in ('wall_ms','cpu_ms','dispatch_ms','dispatches')}
-    for arm in (('B1',) if args.b_only else ('A1','B1','B2','A2')):
+    arms=(args.single_arm,) if args.single_arm else ('B1',) if args.b_only else ('A1','B1','B2','A2')
+    for arm in arms:
+        baseline=arm.startswith('A')
         build=config[arm[0]]
         summary[arm]={}
         parity[arm]={}
@@ -76,11 +80,14 @@ def main():
             if model=='vgg11_128': env['XDNA_STREAMING_LINEAR']='1'
             command=[py,str(tests/'_main7_cached_native.py'),str(tests/'run_style_direct_abba.py'),
                      str(out),str(Path(reference['directory']).expanduser()),'--model',model,'--check-step',str(step),
-                     '--steps','8','--direct','--strict-fallbacks']
+                     '--steps','8','--direct', '--record-fallbacks-only' if baseline else '--strict-fallbacks']
             if expect_affine:
                 command+=['--expect-affine-packs']
-            if arm.startswith('A'):
+            cache_only=baseline and not (args.single_arm and 'pythonpath' in build)
+            if cache_only:
                 command+=['--pinned-design',build['design']]
+            else:
+                command+=['--expected-design',build['design']]
             pending=[]
             timings={}
             with (out/'run.log').open('w') as log, subprocess.Popen(command,env=env,stdout=subprocess.PIPE,
@@ -88,7 +95,7 @@ def main():
                 for line in child.stdout:
                     log.write(line)
                     print(line,end='',flush=True)
-                    if arm.startswith('A') and (out/'unexpected-compiler-request').exists():
+                    if cache_only and (out/'unexpected-compiler-request').exists():
                         child.terminate()
                         break
                     if line.startswith('STYLE_BEGIN '):
@@ -101,7 +108,7 @@ def main():
                             dispatch_ms=sum(pending),dispatches=len(pending),
                             loss=float(loss) if math.isfinite(float(loss)) else str(loss))
                 rc=child.wait()
-            if arm.startswith('A') and (out/'unexpected-compiler-request').exists():
+            if cache_only and (out/'unexpected-compiler-request').exists():
                 unmatched[model]=f'missing A cache asset: {out}/run.log'
                 save()
                 print('BATCH_UNMATCHED',model,unmatched[model],flush=True)
@@ -119,12 +126,13 @@ def main():
             nonfinite=[i for i,data in timings.items() if isinstance(data['loss'],str)]
             if nonfinite: parity[arm][model]['nonfinite_steps']=nonfinite
             save()
-            if rc and not any(parity[arm][model].values()):
+            if rc and not any(v for k,v in parity[arm][model].items() if not (baseline and k=='fallbacks')):
                 raise RuntimeError(f'{arm} {model} exited {rc} with no recorded parity failure: {out}/run.log')
     for model in config['models']:
         print('BATCH_MEDIANS',model,'unmatched' if model in unmatched else 'matched',
               {a:summary[a][model] for a in summary if model in summary[a]},flush=True)
-    if any(any(checks.values()) for arm in parity.values() for checks in arm.values()):
+    if any(value for arm, models in parity.items() for checks in models.values()
+           for key, value in checks.items() if not (arm.startswith('A') and key=='fallbacks')):
         raise SystemExit(1)
 
 

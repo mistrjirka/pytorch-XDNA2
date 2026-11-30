@@ -34,8 +34,10 @@ def main():
     parser.add_argument('--check-step', type=int, default=5)
     parser.add_argument('--steps',type=int,help='continue with unchecked steady steps')
     parser.add_argument('--pinned-design',help='load existing compiler assets for this identity only')
+    parser.add_argument('--expected-design',help='check the imported runtime design identity before training')
     parser.add_argument('--strict-fallbacks', action='store_true', help='fail on non-scalar CPU fallbacks and unexpected host placements')
     parser.add_argument('--expect-affine-packs', action='store_true', help='require exactly the named affine operand packs in strict accounting')
+    parser.add_argument('--record-fallbacks-only', action='store_true', help='capture fallback accounting without enforcing it (baseline only)')
     args = parser.parse_args()
     total=args.steps or args.check_step
     if total<args.check_step: parser.error('steps must include the check step')
@@ -64,11 +66,14 @@ def main():
     import xdna_train
     from xdna_train.device import _C
     from xdna_tools.design_sources import program_source_identity
+    design = program_source_identity(Path(xdna_train.__file__).resolve().parent / '_designs')
+    if args.expected_design and design != args.expected_design:
+        raise RuntimeError(f'imported design {design} does not match expected {args.expected_design}')
     xdna_train.register_xdna_device()
-    if args.strict_fallbacks and not hasattr(_C, 'host_placement_stats'):
+    account_fallbacks = args.strict_fallbacks or args.record_fallbacks_only
+    if account_fallbacks and not hasattr(_C, 'host_placement_stats'):
         parser.error('strict zoo fallback checks require a native build with always-on accounting')
     xdna_train.set_npu_mode(2)
-    design = program_source_identity(Path(__file__).resolve().parents[1] / 'xdna_train/_designs')
     if args.pinned_design:
         from xdna_tools.toolchain import cache_root
         design=args.pinned_design
@@ -84,7 +89,7 @@ def main():
     optimizer = torch.optim.Adam(model.parameters(), zoo_adam_lr(args.model))
     any_failed = False
     fallback_steps = {}
-    compact = args.strict_fallbacks or args.model == 'vgg11_128'
+    compact = account_fallbacks or args.model == 'vgg11_128'
     loss_samples = {}
     # Same opt-in native timeline as capture_model_crossings.py. Keep it off
     # for unprofiled timing arms; use the same setting for compared arms.
@@ -99,7 +104,7 @@ def main():
                 hooks.append(module.register_forward_hook(observe(name, observed)))
             _C.record_program_streams(True)
         xdna_train.synchronize()
-        if args.strict_fallbacks:
+        if account_fallbacks:
             _C.reset_fallback_stats()
         print(f'STYLE_BEGIN {step}', flush=True)
         if profile_spans and not checked:
@@ -129,7 +134,7 @@ def main():
         xdna_train.synchronize()
         elapsed = time.perf_counter() - start
         cpu_elapsed = time.process_time() - cpu_start
-        if args.strict_fallbacks:
+        if account_fallbacks:
             fallback_steps[step] = {'cpu': dict(_C.fallback_stats()), 'host': dict(_C.host_placement_stats())}
             (args.output / 'fallback-checks.json').write_text(json.dumps(fallback_steps) + '\n')
         if profile_spans and not checked:
