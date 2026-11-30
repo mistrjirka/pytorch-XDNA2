@@ -9,6 +9,17 @@ def test_scalar_cpu_bookkeeping_passes():
     assert fallback_violations(steps, 1) == {}
 
 
+def test_bn_counter_bookkeeping_does_not_cover_unrelated_int64_increments():
+    events = {'aten::add_ scalar bookkeeping: BatchNorm increment (no D2H)': 1,
+              'aten::_local_scalar_dense scalar bookkeeping: BatchNorm cumulative read': 1,
+              'aten::_local_scalar_dense scalar bookkeeping: BatchNorm cumulative D2H': 1}
+    assert fallback_violations({1: {'cpu': {}, 'host': events}}, 1) == {}
+    events['aten::add_ host: unrecognized int64 scalar increment'] = 1
+    assert fallback_violations({1: {'cpu': {}, 'host': events}}, 1)['1']['host'] == {
+        'aten::add_ host: unrecognized int64 scalar increment': 1,
+    }
+
+
 def test_mixed_cpu_op_and_host_placement_are_named():
     steps = {1: {'cpu': {'aten::zero_': {'calls': 4, 'non_scalar_calls': 2}}, 'host': {}},
              2: {'cpu': {}, 'host': {'aten::linear host: unsupported layout': 1,

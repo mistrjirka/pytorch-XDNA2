@@ -300,6 +300,8 @@ def register_xdna_device() -> None:
         register_optimizer_step_pre_hook,
     )
 
+    torch.nn.modules.module.register_module_forward_pre_hook(_enter_batchnorm_counter)
+    torch.nn.modules.module.register_module_forward_hook(_leave_batchnorm_counter, always_call=True)
     register_optimizer_step_post_hook(_bump_fused_param_versions)
     if os.environ.get("XDNA_FUSED_OPTIMIZER", "1") == "1":
         register_optimizer_step_pre_hook(_prefer_fused_optimizer)
@@ -357,6 +359,18 @@ def _install_scoped_param_swap() -> None:
     module.to = scoped(module.to, to_targets)
     module.to_empty = scoped(module.to_empty, lambda *, device=None, **k: is_xdna(device))
     module.xdna = scoped(module.xdna, lambda *a, **k: True)
+
+
+def _enter_batchnorm_counter(module, inputs) -> None:
+    if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
+        counter = module._buffers.get('num_batches_tracked')
+        if module.training and counter is not None and counter.device.type == 'xdna':
+            _C._push_batchnorm_counter(id(module), counter, module.momentum is None)
+
+
+def _leave_batchnorm_counter(module, inputs, output) -> None:
+    if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
+        _C._pop_batchnorm_counter(id(module))
 
 
 def _prefer_fused_optimizer(optimizer, args, kwargs) -> None:

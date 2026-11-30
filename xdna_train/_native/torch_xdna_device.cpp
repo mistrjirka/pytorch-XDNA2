@@ -9321,6 +9321,8 @@ at::Tensor& add__xdna(at::Tensor& self, const at::Tensor& other, const at::Scala
     add_lazy_into(self, self, other, *v);
     return self;
   }
+  if(self.scalar_type()==at::kLong && self.dim()==0)
+    record_host_placement("aten::add_ host: unrecognized int64 scalar increment");
   return at::native::call_fallback_fn<&xdna_cpu_fallback, at::_ops::add__Tensor>::call(
       self, other, alpha);
 }
@@ -15188,6 +15190,51 @@ C10_REGISTER_GUARD_IMPL(PrivateUse1, XdnaGuardImpl)
 // stay direct: they never read or write data).
 #define XDNA_LAZY_FN(name, fn) TORCH_FN((LazyKernel<name, &fn>::call))
 
+// The module hooks scope permission to the exact registered TensorImpl, not
+// every int64 scalar or even another view of the same storage.
+struct BatchNormCounterScope {
+  uintptr_t module;
+  at::Tensor counter;
+  bool cumulative;
+};
+thread_local std::vector<BatchNormCounterScope> batchnorm_counters;
+const BatchNormCounterScope* batchnorm_counter_scope(const at::Tensor& candidate) {
+  if(candidate.defined() && is_xdna(candidate) && candidate.scalar_type()==at::kLong &&
+     candidate.dim()==0 && !candidate.storage_offset() && !candidate.is_neg() && !candidate.is_conj() &&
+     candidate.storage().nbytes()==sizeof(int64_t)) {
+    for(auto it=batchnorm_counters.rbegin();it!=batchnorm_counters.rend();++it)
+      if(candidate.is_same(it->counter))return &*it;
+  }
+  return nullptr;
+}
+
+at::Tensor& lazy_add_inplace_xdna(at::Tensor& self,const at::Tensor& other,const at::Scalar& alpha) {
+  if(!g_lazy_inside && !batchnorm_counters.empty() && batchnorm_counter_scope(self) &&
+      alpha.isIntegral(false) && alpha.toLong()==1 && other.device().is_cpu() && other.dim()==0 &&
+      other.scalar_type()==at::kLong && other.item<int64_t>()==1) {
+    static const auto op=lazy_find_op("add_.Tensor");
+    resolve_for_access(self,true,op);
+    auto* allocation=allocation_from_tensor(self);
+    if(allocation && allocation->mapped && allocation->coherency!=XdnaCoherency::DeviceDirty &&
+       !allocation->pending_value.load() && !has_unresolved_host_value(*allocation)) {
+      const auto ready=[&] {
+        std::lock_guard<std::mutex> guard(allocation->virtual_mutex);
+        return !allocation->virtual_value && allocation->dependents.empty() && allocation->affine_readers.empty();
+      };
+      if(ready()) {
+        uint64_t value;
+        std::memcpy(&value,allocation->mapped,sizeof(value));
+        ++value;
+        std::memcpy(allocation->mapped,&value,sizeof(value));
+        mark_host_dirty(self);
+        record_host_placement("aten::add_ scalar bookkeeping: BatchNorm increment (no D2H)");
+        return self;
+      }
+    }
+  }
+  return LazyKernel<"add_.Tensor",&add__xdna>::call(self,other,alpha);
+}
+
 TORCH_LIBRARY(xdna, m) {
   m.def("_fold_pixels(Tensor self) -> Tensor");
   m.def("_pixel_linear(Tensor input, Tensor weight, Tensor? bias, int channels, int pixels, bool transpose=False) -> Tensor");
@@ -15247,7 +15294,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("leaky_relu_", XDNA_LAZY_FN("leaky_relu_", leaky_relu__xdna));
   m.impl("leaky_relu_backward", XDNA_LAZY_FN("leaky_relu_backward", leaky_relu_backward_xdna));
   m.impl("add.Tensor", XDNA_LAZY_FN("add.Tensor", add_tensor_xdna));
-  m.impl("add_.Tensor", XDNA_LAZY_FN("add_.Tensor", add__xdna));
+  m.impl("add_.Tensor", TORCH_FN(lazy_add_inplace_xdna));
   m.impl("relu", XDNA_LAZY_FN("relu", relu_xdna));
   m.impl("relu_", XDNA_LAZY_FN("relu_", relu__xdna));
   m.impl("threshold_backward", XDNA_LAZY_FN("threshold_backward", threshold_backward_xdna));
@@ -15565,6 +15612,20 @@ void xdna_cpu_fallback_run(const c10::OperatorHandle& op, torch::jit::Stack* sta
 void xdna_cpu_fallback(
     const c10::OperatorHandle& op,
     torch::jit::Stack* stack) {
+  if(!batchnorm_counters.empty() && op.schema().name()=="aten::_local_scalar_dense" && stack->back().isTensor()) {
+    const auto& counter=stack->back().toTensor();
+    if(const auto* scope=batchnorm_counter_scope(counter);scope && scope->cumulative) {
+      resolve_for_access(counter,false,op);
+      const auto* allocation=allocation_from_tensor(counter);
+      TORCH_CHECK(allocation,"BatchNorm counter has no allocation");
+      const bool readback=allocation->coherency==XdnaCoherency::DeviceDirty;
+      const auto step=cpu_alias(counter).item<int64_t>();
+      record_host_placement("aten::_local_scalar_dense scalar bookkeeping: BatchNorm cumulative read");
+      if(readback)record_host_placement("aten::_local_scalar_dense scalar bookkeeping: BatchNorm cumulative D2H");
+      stack->back()=c10::IValue(step);
+      return;
+    }
+  }
   std::optional<LazyDecision> lazy;
   if (lazy_graph_enabled() && !g_lazy_inside) {
     lazy = lazy_try_defer(op, stack);
@@ -16302,6 +16363,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return out;
   });
 
+  m.def("_push_batchnorm_counter", [](uintptr_t module,const at::Tensor& counter,bool cumulative) {
+    batchnorm_counters.push_back({module,counter,cumulative});
+  });
+  m.def("_pop_batchnorm_counter", [](uintptr_t module) {
+    if(!batchnorm_counters.empty() && batchnorm_counters.back().module==module)batchnorm_counters.pop_back();
+  });
   m.def("reset_fallback_stats", []() {
     std::lock_guard<std::mutex> guard(fallback_stats_mutex());
     fallback_stats_map().clear();
