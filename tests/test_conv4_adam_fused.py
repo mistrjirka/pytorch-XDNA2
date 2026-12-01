@@ -8,9 +8,11 @@ from conv4_adam_fused import (CHUNK, MAP_BYTES, MISSING, SLICE_BYTES, STATE_WORD
 
 class TestConv4AdamFused(unittest.TestCase):
     def test_reference_sources_and_destinations(self):
-        for cin, cout, components, chunks in ((3, 32, 1, 2), (32, 64, 8, 4), (64, 128, 16, 8)):
-            with self.subTest(cin=cin, cout=cout):
-                spec = Conv4AdamFused(cin, cout, 7, reverse_bias=1)
+        for cin, cout, components, chunks, mode, directions in (
+                (3, 32, 1, 2, 7, 3), (32, 64, 8, 4, 7, 3), (64, 128, 16, 8, 7, 3),
+                (3, 32, 1, 2, 1, 2), (32, 64, 8, 4, 3, 3), (64, 128, 16, 8, 3, 3)):
+            with self.subTest(cin=cin, cout=cout, mode=mode, directions=directions):
+                spec = Conv4AdamFused(cin, cout, mode, reverse_bias=1, directions=directions)
                 self.assertEqual(len(spec.bands), components)
                 self.assertEqual(max(len(b.chunks) for b in spec.bands), chunks)
                 self.assertEqual(sorted(i for b in spec.bands for i in b.chunks), list(range(spec.chunks)))
@@ -33,6 +35,8 @@ class TestConv4AdamFused(unittest.TestCase):
                                 for at in indices)
                 expect = {}
                 for d, recipe in enumerate(spec.recipes):
+                    if not directions & (1 << d):
+                        continue
                     taps = recipe.mapped_taps()
                     for tile in recipe.mapping.tiles(taps):
                         at = recipe.object_layout().band_offset(tile.records[0])

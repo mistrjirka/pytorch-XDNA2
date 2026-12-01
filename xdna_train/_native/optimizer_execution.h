@@ -1,6 +1,7 @@
 #pragma once
 
 #include "adam_layout.h"
+#include "parameter_layout.h"
 #include "parameter_pack_layout.h"
 #include "program_stream.h"
 #include "deferred_batches.h"
@@ -13,8 +14,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-namespace parameter_layout { class Demands; }
 
 namespace program_selection { struct Program; }
 
@@ -213,6 +212,50 @@ inline bool resident_four_shape(const parameter_pack::Shape& shape) {
   return shape.kernel==4 && ((shape.cin<=3 && shape.cout<=32) ||
       (shape.cin<=64 && shape.cout<=128 && shape.cin%32==0 && shape.cout%32==0));
 }
+// The resident ABI has one FourForward/Stem port and one FourReverse port.
+// A ConvTranspose forward consumes FourReverse; the logical F/D names do
+// not identify these physical ports. Bind them without changing either layout.
+struct ResidentFourPacks {
+  std::array<std::optional<size_t>, 2> port_to_pack;
+  int64_t forward_mode = 1;
+  bool reverse_bias = false;
+  std::optional<parameter_matrix::Stem> stem;
+
+  unsigned directions() const {
+    return unsigned(port_to_pack[0].has_value()) | (unsigned(port_to_pack[1].has_value()) << 1);
+  }
+};
+
+inline std::optional<ResidentFourPacks> resident_four_packs(const parameter_layout::Demand& demand) {
+  ResidentFourPacks result;
+  const auto bind = [&](size_t logical, int64_t slot, int64_t mode, const parameter_matrix::Projection& projection) {
+    size_t port;
+    if (const auto* forward = std::get_if<parameter_matrix::FourForward>(&projection)) {
+      if (slot != 10 || mode != (1 | (forward->prologue ? 2 : 0) | (forward->bias ? 4 : 0))) return false;
+      port = 0;
+      result.forward_mode = mode;
+    } else if (const auto* reverse = std::get_if<parameter_matrix::FourReverse>(&projection)) {
+      if (slot != 10 || mode != 1) return false;
+      port = 1;
+      result.reverse_bias = reverse->bias;
+    } else if (const auto* stem = std::get_if<parameter_matrix::Stem>(&projection)) {
+      if (logical != 0 || slot != 10 || mode || demand.dx) return false;
+      port = 0;
+      result.forward_mode = 0;
+      result.stem = *stem;
+    } else {
+      return false;
+    }
+    if (result.port_to_pack[port]) return false;
+    result.port_to_pack[port] = logical;
+    return true;
+  };
+  if ((demand.forward && !bind(0, 10, demand.forward->stride2, demand.forward->projection)) ||
+      (demand.dx && !bind(1, demand.dx->slot, demand.dx->stride2, demand.dx->projection)) || !result.directions())
+    return std::nullopt;
+  return result;
+}
+
 inline bool resident_four_request(const FlatRequest& request) {
   return request.packing && resident_four_shape(request.packing->recipe);
 }

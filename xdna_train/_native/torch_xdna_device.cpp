@@ -6518,36 +6518,30 @@ struct FlatArena {
 std::atomic<uint64_t> g_conv4_adam_published_packs{0};
 std::atomic<uint64_t> g_conv4_adam_legacy_packs{0};
 
-std::optional<program_stream::Stream> resident_four_stream(const FlatInput& input) {
+struct ResidentFourRun {
+  program_stream::Stream stream;
+  optimizer_execution::ResidentFourPacks packs;
+};
+
+std::optional<ResidentFourRun> resident_four_stream(const FlatInput& input) {
   if (!input.packing) return std::nullopt;
   const auto& w = *input.tensors[0];
   const auto shape = parameter_pack::original_shape(w.dim(), [&](size_t d) { return w.size(d); });
   if (!shape || !optimizer_execution::resident_four_shape(*shape)) return std::nullopt;
-  const auto& [f, d] = *input.packing;
-  const auto* forward = f ? std::get_if<parameter_matrix::FourForward>(&f->projection) : nullptr;
-  const auto* reverse = d ? std::get_if<parameter_matrix::FourReverse>(&d->projection) : nullptr;
-  const auto* stem = f ? std::get_if<parameter_matrix::Stem>(&f->projection) : nullptr;
-  // A stem (im2col) k4 forward: the fused kernel writes the Stem layout its
-  // 1x1 consumer reads. Forward-only; a Stem reverse demand stays legacy.
-  // Any admissible k4 shape publishes; the projection (not the shape) decides.
-  if (stem && !d && shape->kernel == 4) {
-    if (!optimizer_execution::resident_four_shape(*shape)) return std::nullopt;
-    const auto ci = std::to_string(shape->cin), co = std::to_string(shape->cout);
-    const auto s = std::to_string(stem->stride), p = std::to_string(stem->padding);
-    const auto family = "conv4_adam";
-    return program_stream::Stream{family, program_stream::catalogue().submission_key(family,
-        "i"+ci+"_o"+co+"_f0_b0_d1_s"+s+"_p"+p),
-        "--cin "+ci+" --cout "+co+" --forward-mode 0 --reverse-bias 0 --directions 1 --stem-stride "+s+" --stem-padding "+p, {}};
-  }
-  if ((!f && !d) || (f && !forward) || (d && (!reverse || d->stride2 != 1 || d->slot != 10)))
-    return std::nullopt;
+  const auto packs = optimizer_execution::resident_four_packs(*input.packing);
+  if (!packs) return std::nullopt;
   const auto ci = std::to_string(shape->cin), co = std::to_string(shape->cout);
-  const auto j = std::to_string(f ? f->stride2 : 1), b = std::to_string(reverse && reverse->bias);
-  const auto mask = std::to_string(unsigned(bool(f)) + 2 * unsigned(bool(d)));
+  const auto j = std::to_string(packs->forward_mode), b = std::to_string(packs->reverse_bias);
+  const auto mask = std::to_string(packs->directions());
+  auto key = "i"+ci+"_o"+co+"_f"+j+"_b"+b+"_d"+mask;
+  auto args = "--cin "+ci+" --cout "+co+" --forward-mode "+j+" --reverse-bias "+b+" --directions "+mask;
+  if (const auto& stem = packs->stem) {
+    const auto s = std::to_string(stem->stride), p = std::to_string(stem->padding);
+    key += "_s"+s+"_p"+p;
+    args += " --stem-stride "+s+" --stem-padding "+p;
+  }
   const auto family = "conv4_adam";
-  return program_stream::Stream{family, program_stream::catalogue().submission_key(family,
-      "i"+ci+"_o"+co+"_f"+j+"_b"+b+"_d"+mask),
-      "--cin "+ci+" --cout "+co+" --forward-mode "+j+" --reverse-bias "+b+" --directions "+mask, {}};
+  return ResidentFourRun{{family, program_stream::catalogue().submission_key(family,key),std::move(args),{}},*packs};
 }
 
 void prepare_resident_four_controls(FlatMember& member, const program_stream::Stream& stream,
@@ -7544,7 +7538,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     FlatArena* arena;
     std::vector<FlatInput> inputs;
     double t;
-    std::optional<program_stream::Stream> resident_four;
+    std::optional<ResidentFourRun> resident_four;
   };
   std::vector<FlatRun> flat_runs;
   if (invocation.flat_program) {
@@ -7614,7 +7608,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       by_step[step_value(i)].push_back({i, {&ps[i], &gs[i], &ms[i], &vs[i]}, std::move(gradient),std::move(packing)});
     }
     const auto add_flat_run = [&](double t, std::vector<FlatInput> inputs,
-                                  std::optional<program_stream::Stream> resident_four = {}) {
+                                  std::optional<ResidentFourRun> resident_four = {}) {
       std::vector<std::array<const at::Tensor*, 3>> members;
       for (const auto& input : inputs) members.push_back({input.tensors[0], input.tensors[2], input.tensors[3]});
       auto& arena = flat_arena(members);
@@ -7636,7 +7630,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
     };
     for (auto& [t, inputs] : by_step) {
       std::vector<FlatInput> legacy;
-      std::vector<std::pair<FlatInput,program_stream::Stream>> resident;
+      std::vector<std::pair<FlatInput,ResidentFourRun>> resident;
       for (auto& input : inputs) {
         auto stream = invocation.conv4_update_program ? resident_four_stream(input) : std::nullopt;
         if (stream) resident.emplace_back(std::move(input),std::move(*stream));
@@ -7705,7 +7699,7 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       TORCH_CHECK(shape,"flat parameter has no declared coefficient geometry");
       if(input.packing->forward) prepare_parameter_pack(member.packed[0],*shape,false,10,input.packing->forward->stride2,input.packing->forward->projection);
       if(input.packing->dx) prepare_parameter_pack(member.packed[1],*shape,true,input.packing->dx->slot,input.packing->dx->stride2,input.packing->dx->projection);
-      if(run.resident_four) prepare_resident_four_controls(member,*run.resident_four,*invocation.conv4_update_program);
+      if(run.resident_four) prepare_resident_four_controls(member,run.resident_four->stream,*invocation.conv4_update_program);
     }
   for (const auto& run : flat_runs)
     flat_prepare(*run.arena, run.inputs, lr, b1, b2, wd, eps, run.t, adamw);
@@ -7926,15 +7920,18 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
         if (run.resident_four) {
           TORCH_INTERNAL_ASSERT(arena.members.size()==1);
           const auto& member=arena.members.front();
-          const auto& packed=member.packed;
-          const auto& demand=*run.inputs.front().packing;
-          const bool f=bool(demand.forward), d=bool(demand.dx);
-          stream.push_back(*run.resident_four);
+          const auto output = [&](size_t port, const std::shared_ptr<Conv3x3wPacked>& unused) -> chain_exec::Target {
+            if (const auto index=run.resident_four->packs.port_to_pack[port]) {
+              const auto& packed=member.packed[*index];
+              TORCH_INTERNAL_ASSERT(packed);
+              return {packed->result->bo,packed->layout.packed_offset};
+            }
+            return {unused->bo,0};
+          };
+          stream.push_back(run.resident_four->stream);
           owners.push_back(invocation.conv4_update_program);
           targets.push_back({{0,{{arena.s->bo,0}}}, {1,{{arena.p->bo,0},{member.resident_four_controls->bo,0}}},
-                             {2,{{arena.s->bo,0}}},
-                             {3,{{f ? packed[0]->result->bo : arena.f->bo, f ? packed[0]->layout.packed_offset : 0}}},
-                             {4,{{d ? packed[1]->result->bo : arena.d->bo, d ? packed[1]->layout.packed_offset : 0}}}});
+                             {2,{{arena.s->bo,0}}}, {3,{output(0,arena.f)}}, {4,{output(1,arena.d)}}});
           continue;
         }
         for (const auto& [window, layout] : arena.windows) {
