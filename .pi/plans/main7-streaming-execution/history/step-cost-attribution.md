@@ -1,3 +1,5 @@
+> **OLD — historical record.** See the [current plan](../plan.md).
+
 # Zoo steady-step cost attribution — A3
 
 **VGG is paying for dense weight state and padded dense traffic; StyleNet is close enough that one bad boundary can decide the result; AE needs a different packing and backward data path, not just fewer launches.** None of the latest parity receipts establishes a wall-clock speedup.
@@ -37,19 +39,10 @@ Source: `~/.cache/torch-xdna2/gates/a3-native.rQV0Oi/`. Sum `^lazy dispatch` up 
 | AE | `npu_conv3x3w.dw.run` | 1 / 30.214 | joined `dw:g35_w66…`, `dw:g10_w34…` etc. |
 | AE | `npu_float_loss` / `npu_column_bias` | 6 / 11.542; 3 / 9.960 | `cast_786432` pair 6.142; MSE `reduce_n786432_m7_f0` 2.396; `bias16x32x64x64…`, `bias16x64x32x32…`, `bias16x3x128x128…` 4.611/2.859/2.490 |
 
-### Host time and fallbacks
+### Scalar bookkeeping and host timing
 
-**Wall minus dispatch sum is unknown for all A3 models.** `supervise.py` runs `scratch/parity/model_parity.py`, which prints losses, not elapsed steps. Build elapsed lines are not step timers. The parity loop also does state `.cpu()` snapshots and pre-update grad readbacks plus CPU FP32/BF16 references on the checked steps. Those sync/flush boundaries change the device schedule too (e.g. StyleNet 83 → 96 pieces). No host-chain execution is reported, which does not mean no CPU work.
-
-| Fallback lines (run total) | `add_` | `zero_` | `_local_scalar_dense` | Other |
-|---|---:|---:|---:|---|
-| VGG (158) | 88 = 22 optimizer counters × 4 | 50, all first step | 4 | 16: `_log_softmax`, `nll_loss_forward`, `nll_loss_backward`, `_log_softmax_backward_data`, each once/step (C100 logits, batch 8) |
-| StyleNet (518) | 396 = (50 optimizer counters + 16 BN `num_batches_tracked`) × 6 | 116 = 50 scalar + 66 vector, all first step | 6 | — |
-| AE (76) | 48 = 12 optimizer counters × 4 | 24 = 12 scalar + 12 bias-vector, all first step | 4 | — |
-
-The optimizer-counter adds immediately precede `_fused_adam_`; scalar loss reads match `loss.item()` after `opt.step()` and can force a flush. The zero shapes/order point to **first-use Adam step/moment initialization**, not a recurring gradient fill: modern Adam's `zero_grad()` defaults to `set_to_none=True` (explicit in `model_zoo.py`). StyleNet's 66 vectors fit 33 vector parameters × two moments; AE's 12 fit six biases × two. VGG's 22 scalars plus 28 moment tensors include large FC matrices, so not all cold `zero_`s are cheap. The gate reports counts, not per-fallback latency; VGG CE is real CPU arithmetic and a potential synchronization boundary despite the small tensor.
-
-For performance acceptance, use synchronized wall time on warmed, unchecked steps, with stage counts from the **same** steps. `benchmarks/model_zoo.py::_worker` times from after initial sync through `.item()` (different AdamW/loss setup from parity; add or verify a completion boundary after update when comparing). `tests/capture_model_crossings.py` already has explicit end sync, `step_wall_s`, `step_cpu_s` and native costs. Profile inclusive spans without double-counting: lazy capture/plan/`value_metadata`, prepare/pack/cache misses & instruction upload, CPU fallbacks, readback/sync, and item. A3 standalone FC1 output sync (~13 ms) and mapped verification (44–56 s before banding) show how much a **different harness** can omit from dispatch timings; neither is an estimate for resident zoo steady steps. Use repeated same-state runs or ABBA: the plan documents 30–50% swings on untouched engines.
+Adam step counters are scalars; `loss.item()` after `opt.step()` can force a flush before the scalar read.
+For performance acceptance, use synchronized wall time on warmed, unchecked steps, with stage counts from the **same** steps. `benchmarks/model_zoo.py::_worker` times from after initial sync through `.item()` (different AdamW/loss setup from parity; add or verify a completion boundary after update when comparing). `tests/capture_model_crossings.py` already has explicit end sync, `step_wall_s`, `step_cpu_s` and native costs. Profile inclusive spans without double-counting: lazy capture/plan/`value_metadata`, prepare/pack/cache misses & instruction upload, readback/sync, and item. A3 standalone FC1 output sync (~13 ms) and mapped verification (44–56 s before banding) show how much a **different harness** can omit from dispatch timings; neither is an estimate for resident zoo steady steps. Use repeated same-state runs or ABBA: the plan documents 30–50% swings on untouched engines.
 
 ## Traffic and floors
 

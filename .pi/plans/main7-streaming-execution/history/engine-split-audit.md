@@ -1,3 +1,5 @@
+> **OLD — historical record.** See the [current plan](../plan.md).
+
 # Engine split audit: A2 combined-final zoo
 
 **Split `float_loss+transport` first.** BF16 Adam widen is the clearest case: roughly 3–5% of that engine’s code on the core that also owns its other modes. Attach widening to optimizer ingress (or remove it when A3 replaces the route); attach column bias and dW compact to dW where the original data and order are available. Next, separate the row-map and stream-reduction providers in `float_reduce`; retain data-configured operations *within* the resulting rows engine. `parameter_pack` also has a small bias-only path next to a much larger generic packet processor. None of the seven failed unions has a verified post-change fit.
@@ -19,7 +21,7 @@ Reference `7e8619…` (`copy + float_loss[frame,transport]`): 6,320 B body + 10,
 | Mode | Body span estimate + kernel closure, B | Confirmed zoo mode | Active footprint in reference | Decision |
 |---|---:|---|---:|---|
 | BF16 add | ≤880 + 992 (entry 336) | No named add key | ≤11% | Split generic row add from transport; lower to rows op when possible |
-| BF16 threshold backward | ≤880 + 256 | Threshold nodes recorded, no named standalone `float_loss` threshold dispatch | ≤7% | Attach to backward tile publication or consuming ingress if mask and original dY are available; keep a narrowly linked fallback otherwise |
+| BF16 threshold backward | ≤880 + 256 | Threshold nodes recorded, no named standalone `float_loss` threshold dispatch | ≤7% | Attach to backward tile publication or consuming ingress if mask and original dY are available |
 | BF16 Adam widen | ~304 + 128 | V 12, H 2 | ~3%; ~4% in a transport-only variant before shared control | Attach/remove via A3; not a general loss-engine mode |
 | Raster column sum | ~2,464 + 2,800 (both singleton and parallel branches charged) | A 8 raster, 0 dense-style grouped keys | ≤31%; one raster path is smaller | Attach exact sum to dW where legal; specialize the residual bias route |
 | Ordered compact NCHW leaf + combine/drain | ~1,136 + 2,784 | A 4 compact; multiple stages within one dispatch | ~23% | Same bias family; use exact dW attachment or residual specialized provider |
@@ -32,7 +34,7 @@ The reference fractions charge the full combined engine; actual transport-only v
 
 | Engine / mode | Body + kernel evidence, B | Zoo evidence | Per-dispatch footprint / decision |
 |---|---|---|---|
-| `float_reduce[cast]`: cast only | Successful recipe, no ELF. `loss_cast_frame` closure 1,280 in mixed builds; standalone has its own single loop | Both cast directions in S/A; cast-only association A `e096f0…` | No unrelated mode body; **keep as fallback**, attach to egress/ingress where format, exact rounding and other observers permit |
+| `float_reduce[cast]`: cast only | Successful recipe, no ELF. `loss_cast_frame` closure 1,280 in mixed builds; standalone has its own single loop | Both cast directions in S/A; cast-only association A `e096f0…` | No unrelated mode body; attach to egress/ingress where format, exact rounding and other observers permit |
 | Mixed `float_reduce`: true streaming reduce | ~1.2–1.5 KiB of body on `1197bd…`, 6,032 kernel/helper closure | A `m2`; S/A `reduce_n` keys include maps too | ≤~60% of mixed reduce code (~12.8–13 KiB including map/dispatcher); no evidence of 10% for the *family*; individual opcode smaller |
 | Mixed `float_reduce`: float map, seeded map, cast and sigmoid/ReLU | ~1.2–1.5 KiB of body, 7,392 closure on `1197bd…` or 6,368 on `39d8d8…`/`db04b8…`; cast entry/helper 1,280 is included in map | A `m7` and `sigmoid_*`; S `m11/12/13/15`; S/A `cast_*` | Map family ≤~69% on `1197bd…`; a cast alone ≤~22% charging its whole outer map loop and the cast closure, not the other map opcodes. Split map vs true reduce at link admission; attach casts/activations. Keep data-selected pointwise ops rather than making one image per opcode |
 | Mixed `float_reduce`: BF16 blocked, norm, stats, edge | Source-only; no matching fragment in the 45; blocked controls an extra `scf.if` and stash | Not established here | Keep streaming reductions in their own selectable family; gate unrelated lowering paths at link admission; no byte claim |
@@ -62,7 +64,7 @@ The reference fractions charge the full combined engine; actual transport-only v
 
 `plan.md` §C.2 and the resolved 2026-11-21 decision, plus `C-engines.md` §3.2/§8, place **exact dY channel sums in the conv/Linear’s own dW**, not a sum of the previous producer’s output plus a combine pass. `shared_engines.py:121–130` wires the ordinary conv and map kernels for that attachment; `torch_xdna_device.cpp` attaches side results on eligible jobs. The gate still logs **12 `npu_column_bias` submissions, all in conv_autoencoder** (four each for 16×3×128×128 compact, 16×32×64×64 raster, 16×64×32×32 raster). The precise compact vs raster route is determined by `emit_bf16_column_sum` (`float_loss.py:758–770`): `column_bias_nchw.CompactNchw` describes frames consumed by `column_bias_ordered.emit_nchw_ordered`, and `column_bias_raster.emit_raster_bias` consumes raster dY. Both select **`float_loss`**; neither Python file is an independent linked engine. The ordered compact route uses FP32 partials and ordered combine/drain; raster shards channels and maintains row order, with scratch for narrow tails. `63661b…` has direct replay evidence for compact and raster keys. Dense H1's dbias pass and V/S absence of these executor keys do not establish exact coverage of every bias in those models.
 
-This is a residual conflict with the target, not evidence the ordinary attachment is missing. The current `TransposedPhases` path (`torch_xdna_device.cpp:11195–11197` and `column_bias_execution.inc` opening comment) reverses X and dY for dW: the ordinary bias tap on the *second* operand would sum X. Retain the fallback until a fragment can sum original dY at its actual dW ingress (phase-aware ownership, no repeated counts across passes/taps and correct crop/padding). Verify the original FP32 accumulation/ordered combine and BF16 publication before replacing it. A producer epilogue is not a drop-in fix. Forward `parameter_pack:bias_v…` is unrelated to dbias.
+This is a residual conflict with the target, not evidence the ordinary attachment is missing. The current `TransposedPhases` path (`torch_xdna_device.cpp:11195–11197` and `column_bias_execution.inc` opening comment) reverses X and dY for dW: the ordinary bias tap on the *second* operand would sum X.  Verify the original FP32 accumulation/ordered combine and BF16 publication before replacing it. A producer epilogue is not a drop-in fix. Forward `parameter_pack:bias_v…` is unrelated to dbias.
 
 ## Priority and union-fit predictions
 
@@ -166,7 +168,7 @@ Replayed all 60 A3 inventory request IDs from `a3-accept.8S3DiL/image-audit.tsv`
 
 A further selected bias-packet image (`a9024245a60ace31` → `39f8f2b51d833d8e`) went 13,792 → 9,136 B max code, with new body/kernel-helper sizes 2,832/6,160 B. All per-request sizes and conflict receipts are in the gate's `image-audit.tsv` and `image-symbol-sizes.tsv`; `-` indicates a missing retained ELF, not zero bytes.
 
-Locked VGG, StyleNet, AE and dense H1 all passed their model checks with no amdxdna journal delta, no per-op fallback count increases and no host-run chains. AE retained all 12 standalone column-bias dispatches over the four-step gate. The comparison in `dispatch-comparison.tsv` is single-run and does not support a speed claim. No two-size isolated exact hardware parity was run for the operations proposed for attachment, and no such attachment is accepted here.
+Locked VGG, StyleNet, AE and dense H1 all passed their model checks with no amdxdna journal delta. AE retained all 12 standalone column-bias dispatches over the four-step gate. The comparison in `dispatch-comparison.tsv` is single-run and does not support a speed claim. No two-size isolated exact hardware parity was run for the operations proposed for attachment, and no such attachment is accepted here.
 
 ### Follow-up replay, 2026-11-27
 

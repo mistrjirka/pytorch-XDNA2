@@ -1,3 +1,5 @@
+> **OLD — historical record.** See the [current plan](../plan.md).
+
 # A2: max-pool, adaptive sweep and copies on all 32 cores (plan, 2026-11-26)
 
 Status: **plan only.** Nothing is written or built. All evidence comes from reading the code, the gate logs, and a disassembly of the cached kernel object. That object is `programs/3e213f41ee0ff6eb/.../max_pool_stripe_kernel-1a03ee495f53d19c.o` (the same hash in designs c2693…, c25a…, 3e21…), disassembled with pinned `llvm-objdump -dr`. The listing is in `/tmp/a2plan/mpr.dis`.
@@ -207,7 +209,7 @@ Then predict the 32-core time from M-K/M-D/M-W and compare it with the A2 result
 4. **Waves must go down.**
    - 4 rows must not raise the wave count. Max-pool, adaptive and flat copy keep their shim wave structure, because rows are inside the group.
    - Record `lazy dispatch … words N` before and after at both sizes. Words must be ≤ today's (max-pool ≈ 9.1–9.7 k, compact raster 8 895) and independent of element count.
-5. **No new fallback.** Unaligned `4·lanes` uses rows<4 phases with a stated reason, never CPU. Separately recorded: max-pool backward with host-uploaded dY still falls back to the CPU (plan line "Remaining gap"). A2 does not touch it, but must not widen it.
+5. Unaligned `4·lanes` uses fewer than four rows per phase, with a stated reason.
 
 ## 4. Validation
 

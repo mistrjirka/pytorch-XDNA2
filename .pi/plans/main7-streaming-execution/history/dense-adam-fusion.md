@@ -1,3 +1,5 @@
+> **OLD — historical record.** See the [current plan](../plan.md).
+
 # Dense Adam fusion: BF16 G in, P/M/V + forward F + transposed D out
 
 Approved item 4 of "Next steps approved 2026-11-26" (plan.md). This is the planning record (read-only investigation, 2026-11-26). Nothing here is written, built, host-tested or hardware-verified yet.
@@ -57,7 +59,6 @@ There is no split of the 305 ms between widen and Adam in the steady state. The 
 - `StateFieldValue` already has a slot for version-bound packed variants: `parameter_packs` (`N/torch_xdna_device.cpp:5649-5653`, conv weights only).
 
 **Native planning.**
-- `step_planner.inc:3253-3268` builds `DenseRequest`. A failed dense plan is swallowed by `catch(...) {} continue;`, and the parameter then takes the host optimizer (comment :3220-3221). This is an existing silent path; see §6.
 - `step_planner.inc:393-396` declares `float_loss transport` + `adam` for dense.
 - `assign_optimizer_images` expects two dense programs (`dense_widen_program`, `dense_update_program`, `N/torch_xdna_device.cpp:13085-13098`; `optimizer_execution.h:323`).
 
@@ -230,7 +231,6 @@ In the fused stream the same placement becomes the D(a)/F(a) BDs of §2. The pac
 **In-order NPU queue.** Writing bias slots into a shared F assumes submissions retire in order. Verify against `submit_weight_update` and the event executor before relying on it; otherwise the bias pack writes a fresh F copy (D3).
 
 **Existing silent paths found.** These are not introduced here but must not mask fused failures.
-- `step_planner.inc:3264`: `catch(...) {}` + `continue` → host optimizer for the dense root. Fused-specific geometry limits must throw from a place that reports, not inside that catch.
 - The cold rebuild path must log a reason under `XDNA_LAZY_GRAPH_DEBUG` and increment its counter.
 
 **Speed.** Fusion removes the widen (~150 ms by the old split) and both FC1 packs (~200 + 215 ms). It keeps Adam math (~155 ms) plus pack compute per quad. `pack_half` cost per half is unmeasured; S0 measures it.
@@ -257,5 +257,3 @@ Order: S0 ∥ S1 → S2 → S3 → S4 → S5 → S6. S4's native work can start 
 - **D4:** Non-Adam optimizers keep the per-use pack. This is a known limitation, recorded and not hidden.
 
 ## Status
-
-2026-11-27 — Production dense Adam fusion, isolated H1/FC2 A/B, integrated H1, and combined regressions passed. FC1 bounded-band zero-G smoke exited 0; strict chained bit/byte A/B passed at H1 and FC2. The production -O2 engine reads compact G, publishes stamped F/D, leaves the 10 KB state layout unchanged, and runs in one steady numerical submission. Bias-only, minority forward, and user-write invalidation were checked on integrated H1. The final VGG/StyleNet/AE/H1 gate passed, with unchanged CPU fallback counts and no host chains or journal delta. The observed image audit verified 49 links and 11 capacity conflicts handled by the catalogue; eight of the 12 fused candidates link. Same-machine FC1 Adam + forward + dX ABBA medians: 755.655→287.886 ms (detailed words, counts, memory and spreads in `plan.md`). Strict FC1 raw A/B, individual `load_state_dict`/non-Adam hardware fixtures, and removal of the legacy widen compiler path used by A/B remain open; the legacy path is not used by native dense Adam. Dense row-egress and K4 fan-out remain unchanged.

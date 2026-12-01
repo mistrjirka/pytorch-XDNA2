@@ -1,6 +1,8 @@
+> **OLD — historical record.** See the [current plan](../plan.md).
+
 # Static DMA audit — emit-time loops vs the template + replay rule (2026-11-27)
 
-> **Do not trust the "Fixed" verdicts below as current.** The 2026-12-01 measurements in `plan.md` ("TOP PRIORITY" section) showed that instruction streams still grow with data size. Confirmed regressions include V10 bias table (3,798 → 4,197 words at 4× channels), and emitters added since this audit also grow (grouped spatial, AE sigmoid backward). The re-audit is `~/programy/torch-xdna2-evidence/gates/step-profile-20261201/diagnosis-and-static-reaudit.md`. Keep this file as the record of the 27 November audit.
+> **Do not trust the "Fixed" verdicts below as current.** The 2026-12-01 measurements in [plan history](plan-history.md) showed that instruction streams still grow with data size. Confirmed regressions include V10 bias table (3,798 → 4,197 words at 4× channels), and emitters added since this audit also grow (grouped spatial, AE sigmoid backward). The re-audit is `~/programovani/xdna/torch/evidence/gates/step-profile-20261201/diagnosis-and-static-reaudit.md`. Keep this file as the record of the 27 November audit.
 
 Gate: plan.md "Acceptance changed 2026-11-22". Method: read-only code audit, no NPU run.
 Rule: every DMA-emitting loop and every native per-block/per-chunk fan-out has trip
@@ -59,9 +61,6 @@ HW-zoo = strict five-zoo parity on batch B (design `c43cdb85e81057a3` / native `
   capacity/`MAX_ITER`).
 
 ### V2. `copy_engine` per-element / per-part BD fan-out → same U-Net/StyleNet singles
-- `xdna_train/_designs/copy_engine.py:87` (`for i in range(count)` recursion fallback:
-  one tap per outer element when the ND stride is unencodable), `:47-55` (per-chunk
-  single BDs when the iteration pattern is `None`), `:161`
   (`for first in range(0, len(sources), slots)` — fresh `dma.configure` per part).
 - Growth: BDs/configures grow with element/row/source count instead of one template
   + replay.
@@ -125,7 +124,7 @@ HW-zoo = strict five-zoo parity on batch B (design `c43cdb85e81057a3` / native `
 - Growth: configures/starts grow with channels. (AE raster bias 2–7 ms; fix while touching.)
 - Fix: the ring + `for first in range(0, full, cap)` replay in the same file (`:101-107`).
 
-### V9. `loss_reduce` per-channel BD fallback (conditional)
+### V9. `loss_reduce` per-channel BD growth
 - `xdna_train/_designs/loss_reduce_stream.py:438-444`
   (`taps.extend(DmaFrame(...) for c in range(self.channels))`,
   `... for i in range(members)`) when `plane >= SHIM_STRIDE_HALFWORDS`.
