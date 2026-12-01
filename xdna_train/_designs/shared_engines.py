@@ -1,6 +1,7 @@
 """Image adapters for existing engines, without replacing their arithmetic."""
 from shared_program import ImageEngine, PreparedEngine
 from spatial_window import spatial_window_engine, spatial_window_bias_engine
+from grouped_spatial import depthwise_window_engine, depthwise_dw_engine, grouped_window_engine, grouped_dw_engine
 from spatial_dw import spatial_dw_engine
 
 

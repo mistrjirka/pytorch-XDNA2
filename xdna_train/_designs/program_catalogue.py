@@ -5,8 +5,10 @@ import json
 
 if __package__:
     from .engine_catalogue import ProgramSelection, WINDOW_STREAM_MODES, WINDOW_STREAM_ATTACHMENTS, WINDOW_STREAM_FIELDS, ENGINES
+    from .grouped_spatial import FAMILIES as GROUPED_SPATIAL
 else:
     from engine_catalogue import ProgramSelection, WINDOW_STREAM_MODES, WINDOW_STREAM_ATTACHMENTS, WINDOW_STREAM_FIELDS, ENGINES
+    from grouped_spatial import FAMILIES as GROUPED_SPATIAL
 
 
 PROFILE = "broadcast_split_one_hot_v1"
@@ -25,6 +27,7 @@ class ImageEngineSpec:
 
 
 IMAGE_ENGINES = {
+    **{family: ImageEngineSpec(family, family+'_engine', family+'_', family+':') for family in GROUPED_SPATIAL},
     "window": ImageEngineSpec("conv3x3w", "window_engine", ""),
     "spatial_window": ImageEngineSpec("spatial_window", "spatial_window_engine", "spatial_window_", "spatial_window:"),
     "spatial_window_bias": ImageEngineSpec("spatial_window_bias", "spatial_window_bias_engine", "spatial_window_bias_", "spatial_window_bias:"),
@@ -88,6 +91,18 @@ class DwRequest:
 @dataclass(frozen=True)
 class SpatialDwRequest:
     name = 'dw_spatial'
+
+    def to_dict(self):
+        return {'engine': self.name}
+
+
+@dataclass(frozen=True)
+class GroupedSpatialRequest:
+    name: str
+
+    def __post_init__(self):
+        if self.name not in GROUPED_SPATIAL:
+            raise ValueError('invalid grouped spatial request')
 
     def to_dict(self):
         return {'engine': self.name}
@@ -268,7 +283,7 @@ class FloatMeanRequest(FloatLossRequest):
     name = 'float_mean'
 
 
-EngineRequest = CopyRequest | WindowRequest | SpatialWindowRequest | DwRequest | SpatialDwRequest | OptimizerRequest | ParameterPackRequest | AdaptivePoolRequest | FloatLossRequest | FloatElementwiseRequest | FloatSigmoidRequest | FloatBNRequest | FloatCERequest | FloatReduceRequest
+EngineRequest = CopyRequest | WindowRequest | SpatialWindowRequest | DwRequest | SpatialDwRequest | GroupedSpatialRequest | OptimizerRequest | ParameterPackRequest | AdaptivePoolRequest | FloatLossRequest | FloatElementwiseRequest | FloatSigmoidRequest | FloatBNRequest | FloatCERequest | FloatReduceRequest
 
 
 def _object(value, keys, label):
@@ -304,6 +319,8 @@ def parse_engine(value):
         return SpatialWindowBiasRequest()
     if name == 'dw_spatial':
         return SpatialDwRequest()
+    if name in GROUPED_SPATIAL:
+        return GroupedSpatialRequest(name)
     if name == "state":
         return OptimizerRequest()
     if name == 'dense_adam':
@@ -353,7 +370,7 @@ class ProgramRequest:
 
     def __post_init__(self):
         if (not isinstance(self.engines, tuple) or not self.engines or
-                any(not isinstance(e, (CopyRequest, WindowRequest, SpatialWindowRequest, DwRequest, SpatialDwRequest, OptimizerRequest, ParameterPackRequest, AdaptivePoolRequest, FloatLossRequest, FloatElementwiseRequest, FloatSigmoidRequest, FloatBNRequest, FloatCERequest, FloatReduceRequest)) for e in self.engines)):
+                any(not isinstance(e, (CopyRequest, WindowRequest, SpatialWindowRequest, DwRequest, SpatialDwRequest, GroupedSpatialRequest, OptimizerRequest, ParameterPackRequest, AdaptivePoolRequest, FloatLossRequest, FloatElementwiseRequest, FloatSigmoidRequest, FloatBNRequest, FloatCERequest, FloatReduceRequest)) for e in self.engines)):
             raise ValueError("program request needs engine variants")
         if len({e.name for e in self.engines}) != len(self.engines):
             raise ValueError("program request engines must be unique")

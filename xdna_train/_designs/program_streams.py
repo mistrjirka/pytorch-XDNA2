@@ -99,6 +99,11 @@ def create_program_stream(request, family, options):
         from spatial_dw import SpatialDwStream
         return SpatialDwStream(**bind_stream_options(SpatialDwStream,options)).stream()
 
+    from grouped_spatial import FAMILIES, GroupedSpatialStream
+    if engine.name in FAMILIES:
+        opts = bind_stream_options(GroupedSpatialStream,dict(options,name=engine.name))
+        return GroupedSpatialStream(**opts).stream()
+
     if engine.name in ('spatial_window','spatial_window_bias'):
         from spatial_window import SpatialStream
         from window_stream import BufferTarget, WindowBuffers, WindowPlacement, create_window_stream
@@ -1021,6 +1026,11 @@ def main():
     parser.add_argument("--request", required=True, help="program request as JSON from the catalogue")
     parser.add_argument("--keep-prj", action="store_true")
     kinds = parser.add_subparsers(dest="family", required=True)
+    from grouped_spatial import FAMILIES, GroupedSpatialStream
+    for family in FAMILIES:
+        command=kinds.add_parser(family)
+        for name in inspect.signature(GroupedSpatialStream).parameters:
+            if name!='name': command.add_argument('--'+name.replace('_','-'),type=int,required=True)
     dw_spatial=kinds.add_parser('dw_spatial')
     from spatial_dw import SpatialDwStream
     for name in inspect.signature(SpatialDwStream).parameters:

@@ -29,7 +29,8 @@ DMA_ZERO_BYTES = 4096
 
 def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: StoragePlan, *,
                                  input_depth: int, second_depth: int, output_depth: int,
-                                 parameter_count: int = 4, dma_zero: bool = False):
+                                 parameter_count: int = 4, dma_zero: bool = False,
+                                 depthwise_partials: bool = False):
     import numpy as np
     from aie.dialects.aie import WireBundle, buffer, flow, lock, packetflow, tile
 
@@ -61,7 +62,8 @@ def create_broadcast_split_array(core_storage: StoragePlan, memory_storage: Stor
             zeros = buffer(mt, np.ndarray[(zero_bytes,), np.dtype[np.int8]],
                            name=f"memory_zero_{column}", address=524288-zero_bytes,
                            initial_value=np.zeros(zero_bytes,np.int8))
-        memory.append(MemoryBinding(mt, mt_arena, ml, zeros))
+        partials = (lock(mt, lock_id=16, init=1), lock(mt, lock_id=17, init=0)) if depthwise_partials else None
+        memory.append(MemoryBinding(mt, mt_arena, ml, zeros, partials))
         col_cores = []
         for row in range(4):
             ct = tile(column, row + 2)
@@ -120,6 +122,7 @@ class MemoryBinding:
     # Both inputs count row parts (INPUT_PARTS per group).
     locks: tuple
     zero: object = None
+    partial_locks: tuple | None = None
 
 
 @dataclass(frozen=True)
