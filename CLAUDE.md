@@ -4,6 +4,7 @@ Project knowledge: [docs/agent-context/README.md](docs/agent-context/README.md).
 
 At the start of a task, read in this order:
 
+0. The **"START HERE"** section at the top of [.pi/plans/main7-streaming-execution/plan.md](.pi/plans/main7-streaming-execution/plan.md): latest progress, the paused item, next steps and open decisions.
 1. [.agents/skills/xdna-training-goals/SKILL.md](.agents/skills/xdna-training-goals/SKILL.md): goal, working rules and shortcut incidents 1–7.
 2. The "TOP PRIORITY" section and the latest dated entries at the top of [.pi/plans/main7-streaming-execution/plan.md](.pi/plans/main7-streaming-execution/plan.md). This is the current plan, status and priority order.
 3. [POLICIES.md](docs/agent-context/POLICIES.md) for the older standing rules.

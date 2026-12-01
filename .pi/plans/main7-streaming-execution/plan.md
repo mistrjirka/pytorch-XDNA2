@@ -3,6 +3,52 @@
 Status: **approved order A → B → C → D; implementation in progress.** See the resolved decisions and progress below.
 The rule and acceptance changes were agreed in conversation on 2026-11-21 ("I probably agree with everything").
 
+## START HERE: where we are (handoff, 2026-12-01 evening; work paused by the user)
+
+**Read first:** this section; then `.agents/skills/xdna-training-goals/SKILL.md` (rules, incidents 1–7); then the "TOP PRIORITY" section below and its dated entries. No agent or NPU run is active. The branch `feat/packed-layout` is pushed to origin, and the working tree is clean at the commit that adds this section.
+
+**Goal.** Train any PyTorch network fully on the XDNA2 NPU (no non-scalar CPU fallback), with strict numerics, and **faster than CPU BF16**.
+
+**Where it stands.**
+- **Correctness and coverage: done for the test set.** Twelve fixtures (5 zoo models plus K4, depthwise, grouped, dilated and stride-2 coverage models) pass strict numerics with zero non-scalar CPU fallback. The only exception is 8 StyleNet/U-Net affine dW host packs on step 1 (option F, below).
+- **Speed: still 2–11× slower than the CPU.** Last five-zoo ABBA (`f510100`, `~/programy/torch-xdna2-evidence/gates/zoo-cache-fix-f510100/receipt.md`), NPU vs fresh CPU BF16 (performance profile) in ms: AE 270 vs 36, ResNet18 591 vs 69, U-Net 542 vs 103, StyleNet 528 vs 291, VGG11 954 vs 342. Since then AE dropped to about 202 ms in a focused run (`ada6a95` + `7c282fb`, sigmoid backward 76 → 6.3 ms). That isn't zoo-gated yet.
+
+**What we learned about the slowness (2026-12-01; details in the dated entries below).**
+1. The useful matrix math is only 0.3–3.7 ms per step. Everything else is overhead.
+2. Instruction words cost about 9 ns each, so they are **not** the main time sink. An 82% word cut on one launch saved only 2.7 ms. The rule that words must not grow with size still stands.
+3. Real causes, measured:
+   - launches far over their physical floor: scalar software-float kernels, lane and padding waste, the Adam transport (`gates/step7-physical-floors/excess-by-model.md`);
+   - host time 48–295 ms per step (binding/upload 71 ms and context acquisition 45 ms in ResNet18);
+   - the **hardware limit of 16 contexts per process**, while ResNet18 uses 24 images, so every steady step does 24 context creates and destroys (`gates/context-churn-20261201/`);
+   - 12–80 image switches per step at about 2 ms each;
+   - steady F/D weight repacking (fixed for AE; U-Net 8, ResNet 3, StyleNet 2 and VGG 1 launches remain; K3/K7 need a memtile transform).
+4. Images are capability unions where **every core links every engine of the image**, so the window forward/backward unions exceed 16 KB per core. That forces splits and switches (`gates/structure-diagnosis-20261201/report.md`).
+5. Fixed today: program-cache identity (`a578720`; a second process compiles 0 programs). The gate harness now freezes sources, warms up untimed, and rejects compiling in timed arms.
+
+**User's priority order (2026-12-01).**
+1. Launches over their physical floor.
+2. Host waits.
+3. ResNet18 structure (fit a step in ≤16 contexts with zero reloads).
+4. Instruction streams as a symptom of the design: per-tile unrolled transactions instead of resident data movement.
+5. Program switches.
+
+**Paused item (uncommitted):** ResNet18 binding replay, which patches changed input BO addresses instead of re-uploading instructions. Patch and handoff: `~/programy/torch-xdna2-evidence/gates/resnet-binding-replay/{wip-binding-replay.patch,HANDOFF.md}`. Five of six host tests pass; there's no NPU run yet.
+
+**Next steps, in order.**
+1. Finish binding replay (see its HANDOFF).
+2. Fit every model into ≤16 contexts with zero steady reloads. **Report the image-composition design to the user before building it** (per-core engine placement, or composition by phase).
+3. VGG `npu_dense_linear.prepare` (116 ms host).
+4. The remaining steady F/D repacks via memtile.
+5. Then a five-zoo strict gate with ABBA against `f510100`, reporting indicators 1–5.
+
+**Open user decisions.**
+- **Option F** (forward publishes the X it used for dW, removing the 8 step-1 affine packs): recommended, low priority. Not approved yet.
+- **Conv3d:** the user wants it, as a depth dimension of the existing spatial engine, after the performance work. Its arithmetic contract (block-float like 2D) needs the user's OK.
+- **Workspace move** to `~/programovani/xdna/` (proposal: `~/programovani/xdna/notes/XDNA-REORG-PROPOSAL.md`). Root and layout approved; still open is whether the LLM experiments move too. Do the move only when no agent or NPU run is active.
+- Doc staleness audit: `~/programovani/xdna/notes/docs-staleness-20261201.md`. Misleading docs were marked in `41af5c5`, but `docs/usage.md` Placement still needs a rewrite.
+
+**Evidence locations.** Durable receipts are in `~/programy/torch-xdna2-evidence/gates/<run>/`. `~/.cache/torch-xdna2` is scratch. The Python with torch is `/home/jirka/programovani/magistr/nis/.venv/bin/python`.
+
 ## TOP PRIORITY (user, 2026-12-01): instruction streams must not grow with data size
 
 The user: "it's important to fix the issue where the list must not grow with the data size … this is horrible, the performance is bad; record the exact indicators we are trying to fix." This rule was agreed on 2026-11-21 and has been reported as "mostly fixed" since the static DMA audit. Measurement shows it is **not met**. Until the indicators below reach their targets, this item comes before new op coverage (ConvNeXt, Conv3d, etc.).
