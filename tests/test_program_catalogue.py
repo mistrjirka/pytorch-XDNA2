@@ -28,6 +28,14 @@ class ProgramRequestTest(unittest.TestCase):
         contract["completion"]["bytes"] = 1
         self.assertEqual(request.stream_contract["completion"]["bytes"], 128)
 
+    def test_spatial_window_has_a_separate_composable_stage(self):
+        from program_catalogue import SpatialWindowRequest
+        request = ProgramRequest((self.conv, SpatialWindowRequest()))
+        self.assertEqual(ProgramRequest.from_dict(request.to_dict()), request)
+        self.assertEqual(request.engine_for('spatial_window').name, 'spatial_window')
+        self.assertEqual(request.engine_for('conv3x3w'), self.conv)
+        self.assertNotEqual(request.identity, ProgramRequest((self.conv,)).identity)
+
     def test_float_sigmoid_family_has_own_key_and_stream(self):
         from program_catalogue import FloatSigmoidRequest, FloatElementwiseRequest
         from float_loss import FloatSigmoid, FloatElementwise
