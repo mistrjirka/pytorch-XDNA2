@@ -30,6 +30,13 @@ The useful matrix math at nominal peak (25 TMAC/s) is only 0.3 / 0.6 / 1.0 / 3.7
 
 **Correction 2026-12-01 (group 2 focused results, `gates/group2-step7-ranking/group2-focused-receipt.md`).** AE sigmoid backward words 163,794 → 29,604 (−82%) saved only 79 → 76 ms; VGG FC1 dense Adam 63,892 → 51,492 words saved 207 → 191 ms. At 9.2 ns/word, instruction words explain about 1 ms per 100k words. The earlier 27–37 ns/word fit across launches was confounded. Words still must not grow with size (the rule stands), but they are **not** the main time sink. Rank further work by measured time over the larger of the DMA floor (bytes / 32 GB/s) and the compute floor (MACs / active-core peak). The AE 76 ms launch is about 300× over both floors.
 
+**User direction 2026-12-01 (priority order for the remaining performance work):**
+1. Launches far over their physical floor (`gates/step7-physical-floors/`): scalar/software-float kernels, lane/padding waste, tiny launches 1,000× over floor. In progress.
+2. **Host waits** (NPU idle 59–333 ms per step), **before** program switches.
+3. **ResNet18 structure:** why its engines/images are so large and why a step needs 110 launches, 24 images and 80 switches.
+4. **Instruction streams as a symptom.** The user: "why are they even there; they might be a symptom of a wrong approach somewhere." The per-word cost is small, but millions of rebuilt BDs per step suggest the design generates per-tile programs instead of the IRON pattern (resident ObjectFIFO/memtile data movement plus a few runtime fills). Find the design decision that makes them necessary, and whether the same cause also drives image count, per-shape engines, compile time and launch count.
+5. Program switches.
+
 **Order.** (1) Overhead diagnosis: compute stub, words-only replay, empty launch and image switch, host gap, and opcode breakdown of the largest streams. (2) Re-audit of every launch over 20k words against `static-dma-audit.md`, including all emitters added since 2026-11-27. (3) Fixes ranked by measured ms. Do not report this item as fixed until indicators 1–5 are measured on a five-zoo gate.
 
 ## ⚠ TOP PRIORITY (user, 2026-12-01): instruction streams must not grow with data size
