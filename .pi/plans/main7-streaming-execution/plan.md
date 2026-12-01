@@ -26,6 +26,8 @@ The useful matrix math at nominal peak (25 TMAC/s) is only 0.3 / 0.6 / 1.0 / 3.7
 4. **NPU busy vs ideal math, and NPU idle (host) time per step:** reported every gate. Target: wall < CPU BF16 for every zoo model.
 5. **Steady weight repacking (`parameter_pack`) launches per step:** target 0 (today AE 10, ResNet 9, U-Net 10, StyleNet 5, VGG 2).
 
+**Progress 2026-12-01** (frozen five-zoo ABBA `944ea77` → `f510100`, `~/programy/torch-xdna2-evidence/gates/zoo-cache-fix-f510100/receipt.md`). Wall ms: AE 402→270, ResNet18 656→591, U-Net 541→542, StyleNet 522→528, VGG11 941→954. Words/step: AE 6.56M→2.19M, ResNet18 10.86M→9.28M, the other three unchanged (8.47M / 7.44M / 3.44M). Steady F/D pack launches: AE 10→0, ResNet18 6→3, U-Net 8, StyleNet 2, VGG 1. Images/switches unchanged. No model beats the fresh CPU baseline yet. Program cache fixed (`a578720`): a second process on the same build compiles 0 programs (ResNet18 step 1 284 s → 5.6 s). Fused-Adam union still 528 B over the 16 KB code limit after `c5d808a`; not admitted.
+
 **Order.** (1) Overhead diagnosis: compute stub, words-only replay, empty launch and image switch, host gap, and opcode breakdown of the largest streams. (2) Re-audit of every launch over 20k words against `static-dma-audit.md`, including all emitters added since 2026-11-27. (3) Fixes ranked by measured ms. Do not report this item as fixed until indicators 1–5 are measured on a five-zoo gate.
 
 ## ⚠ TOP PRIORITY (user, 2026-12-01): instruction streams must not grow with data size
