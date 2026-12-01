@@ -21,8 +21,10 @@ def window_engine(selection=None, *, program="base"):
     outputs = selection is not None and selection.output_mask != 0
     sum_ingress = selection is not None and 'sum' in selection.engines
     epi_ingress = selection is not None and 'epilogue' in selection.fragments
+    sigmoid_ingress = selection is not None and 'sigmoid_backward' in selection.fragments
     core, memory, persistent = window_storage(sum_elements=sums, outputs=outputs, sum_ingress=sum_ingress,
-                                              epi_ingress=epi_ingress, parameter_count=parameter_count)
+                                              epi_ingress=epi_ingress, sigmoid_ingress=sigmoid_ingress,
+                                              parameter_count=parameter_count)
     folded = selection is not None and 'fold_worker' in selection.engines
     sampled = selection is not None and 'sample_stream' in selection.engines
     if sampled:

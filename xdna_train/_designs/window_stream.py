@@ -134,6 +134,8 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
     S_TYPE = np.ndarray[(COMPLETION_BASE + 64,), np.dtype[bfloat16]]
     completion_binding = {"argument": 4, "region_bytes": COMPLETION_BASE * 2, "bytes": 128}
 
+    from window_sigmoid_replay import plan_counted_sigmoid
+
     epi_objects = schedule.epi_resident_objects
     if placement is None:
         window_core, window_memory, persistent = window_storage(sum_ingress=schedule.sum_second_ingress,
@@ -142,6 +144,11 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
         placement = WindowPlacement(plan_stage_storage((window_core,), persistent_bytes=persistent),
                                     plan_stage_storage((window_memory,), persistent_bytes=0, capacity_bytes=524288))
     cc, mc = placement.core.stage(stage_name), placement.memory.stage(stage_name)
+    counted_sigmoid = None
+    if (stream['sigmoid_backward'] and stream['narrow'] and not blocks and not epi_objects
+            and any(f.frame.name == 'sigmoid_b' for f in mc.frames)):
+        counted_sigmoid = plan_counted_sigmoid(schedule, columns=cw.COLS, rows=cw.ROWS,
+                                              object_records=OBJECT_RECORDS)
 
     def transferred(op):
         """Elements (B: records) one shim op moves."""
@@ -497,6 +504,15 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
                     lambda slot: [frame(memory.arena, count*OBJ, slab.offset, DmaLocks(ml[13], ml[13]))
                                   for count in ((epi_objects-1, epi_objects) if epi_pair else (epi_objects,))]
                     if slot == 0 else [])
+            elif column == 0 and counted_sigmoid:
+                slab = mc.frame('sigmoid_b')
+                ready = ml[13]
+                # The single preload is immutable for the whole dispatch.
+                # Each run broadcasts the original two object prefixes.
+                depth = sum(counted_sigmoid.coefficient_lengths)//OBJECT_RECORDS
+                tasks += slot_tasks(('B', 0), memory.tile, D.MM2S, 2, objects, depth,
+                    lambda slot: [frame(memory.arena, count*9, slab.offset, DmaLocks(ready, ready))
+                                  for count in counted_sigmoid.coefficient_lengths] if not slot else [])
             elif column == 0:  # the object broadcast's memory-tile buffer
                 ms = mc.frame("second")
                 tasks += slot_tasks(("B", 0), memory.tile, D.S2MM, 5, objects, ms.frame.depth, lambda slot: [
@@ -1011,6 +1027,45 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
                 dma.free_synced(stage_tasks)
                 stage_tasks.clear()
 
+        def emit_counted_sigmoid(tensors):
+            from dma_program import ResidentDmaWave
+
+            slab = mc.frame('sigmoid_b')
+            mem = array.memory[0]
+            for i,value in ((12,1), (13,0)):
+                npu_write32(address=lock_value_address(0,1,i), value=value)
+            receive = dma.configure(mem.tile,D.S2MM,5,[frame(mem.arena,slab.frame.frame_bytes,slab.offset,
+                                     DmaLocks(mem.locks[12],mem.locks[13]))])
+            source = shim_task(counted_sigmoid.coefficient,tensors,input_token=True,configure=dma.configure)
+            dma.start(receive,source)
+            # This token frees the shim BD. Actual memtile readiness is
+            # enforced independently by the broadcast ring's lock.
+            dma.retire_sources((source,))
+            stage_tasks.append(receive)
+            resident = ResidentDmaWave(dma)
+            for start,count,group in counted_sigmoid.batches():
+                latest = planned_bounds[group]
+                for ring in stage:
+                    ring.ensure(latest[ring.end])
+                specs, drains = [], []
+                for col, entries in enumerate(counted_sigmoid.columns):
+                    incoming, outgoing = [], []
+                    for entry in entries:
+                        target = tensors[entry.port]
+                        dims = ((count,entry.advance),*entry.dimensions) if count > 1 else entry.dimensions
+                        f = frame(target.data, int(np.prod([n for n,_ in entry.dimensions])),
+                                  target.origin+entry.offset+start*entry.advance, dims=dims)
+                        (outgoing if entry.direction == 'drain' else incoming).append(f)
+                    shim = array.shims[col]
+                    drains.append(len(specs))
+                    specs.extend(((shim,D.S2MM,0,tuple(outgoing),count-1,True),
+                                  (shim,D.MM2S,0,tuple(incoming),count-1,False)))
+                resident.launch(specs,drains)
+                for ring in stage:
+                    n = latest[ring.end]
+                    ring.progress(max(0,n-dummy_objects) if ring.end[0]=='B' else n)
+            resident.finish()
+
         tensors = {"x": buffers.x, "b": buffers.b, "c": buffers.c, "xe": buffers.xe, "s": buffers.s, "carry": buffers.carry}
         # The tile's free lock counts parts; valid only while drained.
         for column in range(cw.COLS):
@@ -1215,6 +1270,8 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
             if state is not None:
                 for resident in (*state['banks'].values(), state['boundary']):
                     resident.finish()
+        elif counted_sigmoid:
+            emit_counted_sigmoid(tensors)
         elif any(op.kind=='fill' and op.wait for op in schedule.ops):
             emit_staged_inputs()
         else:

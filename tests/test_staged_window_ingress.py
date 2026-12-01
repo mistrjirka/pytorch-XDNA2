@@ -73,6 +73,30 @@ class StagedWindowIngress(unittest.TestCase):
                 self.assertLessEqual(measurements[0][0], measurements[1][0])
                 self.assertEqual(len({fixed for _, fixed in measurements[1:]}), 1)
 
+    def test_sigmoid_backward_grows_only_by_counted_ring_pushes(self):
+        from conv3x3w import stream_key
+
+        tail = ('--wp 130 --chunks 1 --srcs 1:128 --classes 0,1,0,0,0 '
+                '--prologue 2 --narrow 1 --exports 1 --sigmoid-backward 1 --saved 64')
+        opts = dict(srcs='1:128', classes='0,1,0,0,0', prologue=2, narrow=1,
+                    exports=1, sigmoid_backward=1, saved=64)
+        measurements = []
+        for groups in (32, 128):
+            cost = Counter()
+            counts, _, _, issues, _, encoded, _, _, _ = emit(
+                'conv3x3w', stream_key(groups, 130, 1, **opts), f'--groups {groups} {tail}',
+                encode_unlinked=True, selection=(('conv',), ('prologue', 'sigmoid_backward')),
+                resident_cost=cost)
+            self.assertFalse(issues)
+            self.assertEqual(cost['templates'], 1)
+            self.assertEqual(cost['refills'], 0)
+            measurements.append((counts, encoded))
+        (small, small_bytes), (large, large_bytes) = measurements
+        for op in ('aie.dma_bd', 'aiex.dma_configure_task', 'aiex.dma_start_task', 'aiex.npu.address_patch'):
+            self.assertEqual(small[op], large[op], op)
+        self.assertEqual(large_bytes - small_bytes,
+                         (large['aiex.npu.write32'] - small['aiex.npu.write32']) * 24)
+
     def test_split_ingress_replays_resident_bank(self):
         # Pin the former zoo routes independently of subsequent captures.
         cases = (

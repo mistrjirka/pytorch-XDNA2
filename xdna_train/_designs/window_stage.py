@@ -11,6 +11,7 @@ from arena_port import ArenaPort, frame_view
 from stage_storage import FrameStorage, StageStorage, StorageType as T, align_up, require_integer
 from window_kernels import declare_window_kernels
 from window_worker import WORKER_KERNELS, create_window_worker, emit_spatial_windows
+from window_sigmoid_replay import SIGMOID_B_OBJECTS
 from aie.dialects.aie import LockAction, buffer, lock, use_lock
 from aie.dialects.aiex import v8bfp16ebs8
 
@@ -56,7 +57,8 @@ EPI_B_OBJECTS = 21
 
 
 def window_storage(*, sum_elements=SUMS[0], outputs=False, sum_ingress=False, epi_ingress=False,
-                   parameter_count=PARAMETERS, tile_rows=cw.M_CORE, window_rows=WIN, stage_name='window'):
+                   sigmoid_ingress=False, parameter_count=PARAMETERS, tile_rows=cw.M_CORE,
+                   window_rows=WIN, stage_name='window'):
     require_integer(sum_elements, "window sum elements", minimum=4)
     frames = (
         FrameStorage("in", (window_rows, K), T.BF16, 1),
@@ -77,6 +79,8 @@ def window_storage(*, sum_elements=SUMS[0], outputs=False, sum_ingress=False, ep
         # slab; the rest is split between its alternating B receives.
         memory_frames = (memory_frames[0], FrameStorage('epi_b', (EPI_B_OBJECTS*K, cw.N//8), T.BFP8, 1),
                          *memory_frames[1:])
+    if sigmoid_ingress:
+        memory_frames += (FrameStorage('sigmoid_b', (SIGMOID_B_OBJECTS*K, cw.N//8), T.BFP8),)
     memory = StageStorage(stage_name, memory_frames, 0)
     memory_bytes = sum(f.stride * f.depth for f in memory_frames)
     if memory_bytes > 512 * 1024:

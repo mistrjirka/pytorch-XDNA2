@@ -23,6 +23,7 @@ _PROGRAM_SOURCES = {
     "window_shared": ("conv3x3w.py", "conv3x3w_kernel.cc", *_DESIGN_MODULES["conv3x3w"],
                       "arena_port.py", "broadcast_split_dataflow.py", "dma_program.py", "dma_resources.py",
                       "split_transfers.py", "stage_storage.py", "window_stage.py", "stage_barriers.py", "window_stream.py", "window_pool_raster.py",
+                      "window_sigmoid_replay.py",
                       # Tagged output exports, loaded when a selection requests them.
                       "window_output.py", "window_output_control.cc", "unary_fragments.py", "unary_export_kernel.cc",
                       "unary_math.h", "unary_bits.h", "unary_tile_geometry.h", "channel_reduction.h", "channel_reduction_bits.h", "log_sigmoid.h", "log_sigmoid_backward.h", "log_sigmoid_gradient_bits.h", "channel_placement.h", "../_native/unary_export_packet.h"),

@@ -154,7 +154,7 @@ def emit_program(placement):
                                          output_depth=1, parameter_count=placement.parameter_count,
                                          dma_zero=any(e.name=='halfword_copy' for e in placement.engines),
                                          depthwise_partials=any(e.name=='depthwise_dw' for e in placement.engines))
-    if any(f.frame.name == 'epi_b' for layout in placement.memory.stages for f in layout.frames):
+    if any(f.frame.name in ('epi_b', 'sigmoid_b') for layout in placement.memory.stages for f in layout.frames):
         from dataclasses import replace
         first = array.memory[0]
         locks = tuple(lock(first.tile, lock_id=i, init=0) for i in (12, 13, 14, 15))
