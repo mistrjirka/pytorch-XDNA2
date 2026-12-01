@@ -4,10 +4,25 @@
     "native": "~/.cache/torch-xdna2/native/_torch_xdna2_51f4bd8cc76b8daf/_torch_xdna2_51f4bd8cc76b8daf.so"
   },
   "models": {
-    "conv_autoencoder": {"directory": "~/.cache/torch-xdna2/gates/bn-prenarrow-bias/refs-conv_autoencoder", "check_step": 4},
-    "resnet18": {"directory": "~/.cache/torch-xdna2/gates/bn-prenarrow-bias/refs-resnet18", "check_step": 4},
-    "style_net": {"directory": "~/.cache/torch-xdna2/gates/style-direct/refs", "check_step": 5},
-    "unet": {"directory": "~/.cache/torch-xdna2/gates/bn-prenarrow-bias/fold-layout-integration/tensors", "check_step": 4},
-    "vgg11_128": {"directory": "~/programy/torch-xdna2-evidence/gates/vgg-zoo-lr.QS83d9/refs", "check_step": 4}
+    "conv_autoencoder": {
+      "directory": "~/programovani/xdna/torch/evidence/gates/zoo-references/conv_autoencoder",
+      "check_step": 4
+    },
+    "resnet18": {
+      "directory": "~/programovani/xdna/torch/evidence/gates/zoo-references/resnet18",
+      "check_step": 4
+    },
+    "style_net": {
+      "directory": "~/programovani/xdna/torch/evidence/gates/zoo-references/style_net",
+      "check_step": 5
+    },
+    "unet": {
+      "directory": "~/programovani/xdna/torch/evidence/gates/zoo-references/unet",
+      "check_step": 4
+    },
+    "vgg11_128": {
+      "directory": "~/programovani/xdna/torch/evidence/gates/vgg-zoo-lr.QS83d9/refs",
+      "check_step": 4
+    }
   }
 }
