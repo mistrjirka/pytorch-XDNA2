@@ -1,4 +1,5 @@
 """Ownership of resident flat Adam P chunks for a four-phase coefficient pack."""
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import cached_property
 from itertools import groupby
@@ -338,13 +339,48 @@ class Conv4AdamFused:
         flush()
         return tuple(scheduled)
 
+    def worker_rows(self, band):
+        rows = band.workers()
+        if self.kernel != 1:
+            return rows
+
+        from dma_resources import DmaChannel, DmaDirection
+
+        n = len(band.chunks)
+        state_bds = 1 if band.chunks == tuple(range(band.chunks[0], band.chunks[0] + n)) else n
+        # All shim channels share one bank. State input, PMV output and
+        # the worker maps must stay resident alongside F/D.
+        limit = len(DmaChannel(0, 0, DmaDirection.S2MM, 0).descriptor_bank) - 2*state_bds - 1
+
+        def count(workers):
+            return sum(sum(1 for _ in drain_runs(row)) for row in workers)
+
+        if count(rows) <= limit:
+            return rows
+
+        # Identical record rectangles can have an outer slot stride even
+        # when another rectangle lies between their bases in address order.
+        # Feed these rectangles to the pack kernel together, then derive
+        # the actual affine destinations from that same reordered map.
+        ordered = tuple(sorted(band.slices, key=lambda p: (p.direction, p.destination)))
+        by_shape = defaultdict(list)
+        first = 0
+        for direction, _, dimensions in drain_runs(ordered):
+            end = first + prod(extent for extent, _ in dimensions) // SLICE_BYTES
+            by_shape[direction, dimensions].extend(ordered[first:end])
+            first = end
+        grouped = tuple(part for parts in by_shape.values() for part in parts)
+        alternate = tuple(grouped[len(grouped) * r // ROWS:len(grouped) * (r + 1) // ROWS]
+                          for r in range(ROWS))
+        return alternate if count(alternate) <= limit else rows
+
     def controls(self, columns=8):
         """Immutable relocation payload: FP32 Adam scalars then per-band maps."""
         import numpy as np
         bands = self.scheduled_bands(columns)
         maps = np.zeros((len(bands), ROWS, MAP_BYTES // 2), np.uint16)
         for i, band in enumerate(bands):
-            for row, slices in enumerate(band.workers()):
+            for row, slices in enumerate(self.worker_rows(band)):
                 flat = [at for part in slices for at in part.sources]
                 if len(flat) > maps.shape[2] or len(band.chunks) > MAX_CHUNKS:
                     raise ValueError('four-phase resident wave exceeds its data budget')
@@ -521,7 +557,7 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
     def waves():
         for first in range(0, len(bands), columns):
             wave = bands[first:first + columns]
-            workers = [band.workers() for band in wave]
+            workers = [spec.worker_rows(band) for band in wave]
             counts = tuple(update_counts(wave))
             packs = tuple(tuple(map(len, rows)) for rows in workers)
             up, pmv_drains = update_specs(wave)

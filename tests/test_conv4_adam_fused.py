@@ -57,6 +57,20 @@ class TestConv4AdamFused(unittest.TestCase):
                 self.assertTrue(all(len(band.chunks) == ROWS for band in bands))
                 self.assertEqual([i for band in bands for i in band.chunks], list(range(spec.chunks)))
 
+    def test_ragged_pointwise_scatters_fit_with_state_in_the_same_bank(self):
+        spec = Conv4AdamFused(512, 100, 0, kernel=1)
+        band = spec.bands[0]
+        rows = spec.worker_rows(band)
+        self.assertCountEqual([part for row in rows for part in row], band.slices)
+        self.assertTrue(all(rows))
+        self.assertEqual(sum(sum(1 for _ in drain_runs(row)) for row in rows), 11)
+        for row in rows:
+            destinations = [(d, start + sum(i*step for i, (_, step) in zip(indices, dims[:-1], strict=True)) + j)
+                            for d, start, dims in drain_runs(row)
+                            for indices in product(*(range(n) for n, _ in dims[:-1]))
+                            for j in range(0, dims[-1][0], SLICE_BYTES)]
+            self.assertEqual(destinations, [(s.direction, s.destination) for s in row])
+
     def test_reference_sources_and_destinations(self):
         for cin, cout, components, chunks, mode, directions in (
                 (3, 32, 1, 2, 7, 3), (32, 64, 8, 4, 7, 3), (64, 128, 16, 8, 7, 3),
