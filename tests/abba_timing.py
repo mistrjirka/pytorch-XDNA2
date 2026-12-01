@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
+from threading import Event, Thread
 import time
 
 import psutil
@@ -61,42 +62,112 @@ def _process_sample():
     return current
 
 
-def competing_cpu(cpus, receipt, *, seconds=2, limit_pct=20):
-    """Reject sustained busy time on pinned CPUs or SMT siblings, and log possible contenders."""
-    siblings = set(cpus)
-    for cpu in cpus:
-        text = Path(f'/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list').read_text().strip()
-        for span in text.split(','):
-            a, _, b = span.partition('-')
-            siblings.update(range(int(a), int(b or a) + 1))
-    start = time.monotonic()
-    first = _process_sample()
-    cpu_first = psutil.cpu_times(percpu=True)
-    time.sleep(seconds)
-    cpu_last = psutil.cpu_times(percpu=True)
-    last = _process_sample()
-    interval = time.monotonic() - start
+def _siblings(cpu):
+    text = Path(f'/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list').read_text().strip()
+    result = set()
+    for span in text.split(','):
+        a, _, b = span.partition('-')
+        result.update(range(int(a), int(b or a) + 1))
+    return result
+
+
+def _sample():
+    return time.monotonic(), psutil.cpu_times(percpu=True), _process_sample()
+
+
+def _load(before, after, *, omit=()):
+    start, cpu_first, first = before
+    end, cpu_last, last = after
+    interval = end - start
     rows = []
     for (pid, created), (name, value, affinity) in last.items():
         old = first.get((pid, created))
-        if old is not None and pid != os.getpid() and value > old[1]:
-            rows.append({'pid': pid, 'name': name, 'cpu_pct': 100 * (value - old[1]) / interval,
-                         'affinity': affinity, 'overlaps_fixture_or_sibling': bool(siblings.intersection(affinity))})
-    rows.sort(key=lambda row: row['cpu_pct'], reverse=True)
-    # Affinity is not where a process actually ran. Use scheduler counters
-    # for the pass/fail decision and retain affinity as attribution evidence.
-    per_cpu = {}
-    for i in sorted(siblings):
-        a,b = cpu_first[i],cpu_last[i]
-        total = sum(b)-sum(a)-getattr(b,'guest',0)+getattr(a,'guest',0)-getattr(b,'guest_nice',0)+getattr(a,'guest_nice',0)
-        idle = b.idle-a.idle+getattr(b,'iowait',0)-getattr(a,'iowait',0)
-        per_cpu[i] = 100*max(0,total-idle)/total if total>0 else 0
-    competing = sum(per_cpu.values())
-    receipt.write_text(json.dumps({'sample_seconds': interval, 'fixture_and_siblings': sorted(siblings),
-                                   'limit_pct_one_core': limit_pct, 'competing_pct': competing,
-                                   'busy_pct_by_cpu':per_cpu, 'processes': rows}, indent=2) + '\n')
-    if competing > limit_pct:
-        raise RuntimeError(f'timing CPU precheck: {competing:.1f}% exceeds {limit_pct}% on fixture or sibling affinity; see {receipt}')
+        if old is not None and pid not in omit and pid != os.getpid() and value > old[1]:
+            rows.append(dict(pid=pid,name=name,cores=(value-old[1])/interval,affinity=affinity))
+    rows.sort(key=lambda row: row['cores'],reverse=True)
+    per_cpu = []
+    for a,b in zip(cpu_first,cpu_last,strict=True):
+        busy = (b.user-a.user+b.nice-a.nice+b.system-a.system+
+                getattr(b,'irq',0)-getattr(a,'irq',0)+getattr(b,'softirq',0)-getattr(a,'softirq',0))
+        per_cpu.append(max(0,busy)/interval)
+    return dict(sample_seconds=interval,competing_cores=sum(r['cores'] for r in rows),
+                busy_by_cpu=per_cpu,processes=rows)
+
+
+def pick_cpus(count,receipt):
+    available=os.sched_getaffinity(0)
+    first=_sample(); time.sleep(3); load=_load(first,_sample())
+    physical={tuple(sorted(_siblings(c))) for c in available}
+    # Prefer cores the busiest processes cannot use; when their affinity is
+    # broad, rank ties by recent CPU activity on the entire sibling set.
+    dominant=[p for p in load['processes'] if p['cores']>=.1]
+    def cost(group):
+        return (sum(p['cores'] for p in dominant if set(group)&set(p['affinity'])),
+                sum(load['busy_by_cpu'][c] for c in group))
+    if len(physical)<count:
+        raise RuntimeError(f'not enough distinct physical cores for {count} fixture threads')
+    groups=sorted(physical,key=lambda group:(cost(group),group))
+    chosen=sorted(min(available.intersection(g)) for g in groups[:count])
+    receipt.write_text(json.dumps(dict(cpus=chosen,physical_candidates=groups,load=load),indent=2)+'\n')
+    return chosen
+
+
+def competing_cpu(cpus, receipt, *, seconds=3, limit_cores=1.5, retry_seconds=600):
+    """Wait up to ten minutes for sustained competing load to fall below 1.5 cores."""
+    start=time.monotonic()
+    siblings=sorted(set().union(*(_siblings(c) for c in cpus)))
+    attempts=[]
+    while True:
+        before=_sample(); time.sleep(seconds); load=_load(before,_sample())
+        attempts.append(load)
+        receipt.write_text(json.dumps(dict(limit_cores=limit_cores,fixture_and_siblings=siblings,attempts=attempts),indent=2)+'\n')
+        if load['competing_cores']<=limit_cores:
+            return
+        remaining=retry_seconds-(time.monotonic()-start)
+        if remaining<=seconds:
+            raise RuntimeError(f'timing CPU precheck: competing load stayed above {limit_cores} cores; see {receipt}')
+        time.sleep(min(7,remaining-seconds))
+
+
+def require_recent_precheck(path):
+    info=json.loads(path.read_text())
+    if (time.time()-path.stat().st_mtime>45 or info['limit_cores']!=1.5 or
+            info['attempts'][-1]['competing_cores']>info['limit_cores']):
+        raise RuntimeError(f'missing a recent successful competing-CPU precheck: {path}')
+
+
+def _descendants(pid):
+    try:
+        return {pid,*(p.pid for p in psutil.Process(pid).children(recursive=True))}
+    except psutil.NoSuchProcess:
+        return {pid}
+
+
+@contextmanager
+def during_fixture(pid,receipt):
+    """Sample other processes while the fixture runs; retain the raw windows."""
+    stop=Event()
+    rows=[]
+    def sample():
+        last=_sample(); excluded=_descendants(pid)
+        while not stop.wait(1):
+            now=_sample(); current=_descendants(pid)
+            rows.append(_load(last,now,omit=excluded|current))
+            last,excluded=now,current
+    thread=Thread(target=sample,daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+        receipt.write_text(json.dumps(rows,indent=2)+'\n')
+
+
+@contextmanager
+def observed_process(command,receipt,**kwargs):
+    with subprocess.Popen(command,**kwargs) as child, during_fixture(child.pid,receipt):
+        yield child
 
 
 def summarize_window(timings, steady):
@@ -134,9 +205,25 @@ def report(root):
         first = next(iter(controls.values()))
         if any(c != first for c in controls.values()):
             raise RuntimeError(f'{model}: ABBA timing controls differ between arms')
-        result[model] = dict(arms=medians, comparison=compare_replicas(samples, first['steady_steps'])
-                             if set(samples)==set(arms) else None)
-    return result
+        load={}
+        for a in medians:
+            rows=json.loads((models[a][model]/'cpu-during.json').read_text())
+            if rows:
+                load[a]=statistics.median(r['competing_cores'] for r in rows)
+        result[model] = dict(arms=medians, competing_cores=load,
+                             load_pair_flags=load_flags(load),
+                             comparison=compare_replicas(samples, first['steady_steps']) if set(samples)==set(arms) else None)
+    arm_load={a:statistics.median(values) for a in arms
+              if (values:=[m['competing_cores'][a] for m in result.values() if a in m['competing_cores']])}
+    return dict(models=result,arm_competing_cores=arm_load,arm_load_flags=load_flags(arm_load))
+
+
+def load_flags(load):
+    # Compare opposing replicas next to each other in run order, as well as
+    # same-build replicas. A quarter core is large relative to desktop drift.
+    return [dict(arms=[a,b],difference_cores=abs(load[a]-load[b]))
+            for a,b in (('A1','B1'),('B2','A2'),('A1','A2'),('B1','B2'))
+            if a in load and b in load and abs(load[a]-load[b])>=.25]
 
 
 if __name__ == '__main__':

@@ -3,7 +3,8 @@ from unittest.mock import patch
 
 import pytest
 
-from abba_timing import compare_replicas, cpu_list, performance_profile, summarize_window
+from abba_timing import (compare_replicas, competing_cpu, cpu_list, load_flags, performance_profile,
+                         require_recent_precheck, summarize_window)
 
 
 def test_power_profile_restored_after_failure(tmp_path):
@@ -39,3 +40,22 @@ def test_host_median_uses_stepwise_residual_and_replica_spread():
     host = compare_replicas(arms, steady)['host_ms']
     assert host['spread_ms'] == {'A': 1, 'B': 2}
     assert not host['within_both_spreads']
+
+
+def test_competing_load_retries_and_records_refused_sample(tmp_path):
+    p=tmp_path/'preflight.json'
+    with patch('abba_timing._sample'), patch('abba_timing.time.sleep'), patch('abba_timing._siblings',return_value={2,3}), \
+         patch('abba_timing._load',side_effect=[{'competing_cores':1.51},{'competing_cores':.6}]):
+        competing_cpu([2],p)
+    require_recent_precheck(p)
+    assert [r['competing_cores'] for r in json.loads(p.read_text())['attempts']]==[1.51,.6]
+    assert load_flags({'A1':.4,'B1':.6,'B2':.8,'A2':.4})==[
+        {'arms':['B2','A2'],'difference_cores':.4}]
+
+
+def test_sustained_load_times_out_without_changing_threshold(tmp_path):
+    with patch('abba_timing._sample'), patch('abba_timing.time.sleep'), patch('abba_timing._siblings',return_value={2}), \
+         patch('abba_timing.time.monotonic',side_effect=[0,598]), \
+         patch('abba_timing._load',return_value={'competing_cores':1.6}):
+        with pytest.raises(RuntimeError,match='stayed above 1.5 cores'):
+            competing_cpu([2],tmp_path/'preflight.json')

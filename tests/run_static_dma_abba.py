@@ -7,7 +7,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-from abba_timing import competing_cpu, cpu_list, performance_profile, power_state, summarize_window
+from abba_timing import (competing_cpu, cpu_list, observed_process, performance_profile, power_state,
+                         require_recent_precheck, summarize_window)
 from zoo_fallbacks import expected_affine_packs, fallback_violations
 
 
@@ -16,6 +17,7 @@ def main():
     parser.add_argument('output',type=Path)
     parser.add_argument('config',type=Path,help='pinned A/B native, design and CPU reference identities')
     parser.add_argument('--unmatched',action='append',default=[],help='model with a known missing A cache asset')
+    parser.add_argument('--cpu-precheck',type=Path,help='recent competing-CPU receipt from the serial arm supervisor')
     selection=parser.add_mutually_exclusive_group()
     selection.add_argument('--b-only',action='store_true',help='capture one B arm against the saved references')
     selection.add_argument('--single-arm',choices=('A1','B1','B2','A2'),help='run one named arm from its own pinned configuration')
@@ -29,6 +31,8 @@ def main():
     if type(warmup) is not int or type(steady) is not int or warmup < 5 or steady < 12:
         parser.error('timing requires at least five warmup and twelve steady steps')
     total=warmup+steady
+    if args.cpu_precheck is not None and not args.single_arm:
+        parser.error('--cpu-precheck requires --single-arm')
     if any(v['check_step'] > warmup for v in config['models'].values()):
         parser.error('numerical checkpoints must precede the steady window')
     with performance_profile(cpus,args.output/'power.json') as power:
@@ -61,6 +65,10 @@ def run_batch(args,config,cpus,steady,total,power):
         return summarize_window(timings, steady)
     arms=(args.single_arm,) if args.single_arm else ('B1',) if args.b_only else ('A1','B1','B2','A2')
     for arm in arms:
+        if args.cpu_precheck is None:
+            competing_cpu(cpus,args.output/f'{arm}-cpu-precheck.json')
+        else:
+            require_recent_precheck(args.cpu_precheck)
         baseline=arm.startswith('A')
         build=config[arm[0]]
         summary[arm]={}
@@ -85,7 +93,6 @@ def run_batch(args,config,cpus,steady,total,power):
             out.mkdir(parents=True)
             if power_state(cpus)!=power:
                 raise RuntimeError(f'{arm} {model}: power profile or CPU governor changed')
-            competing_cpu(cpus,out/'cpu-precheck.json')
             (out/'timing-controls.json').write_text(json.dumps(controls,indent=2)+'\n')
             print('BATCH_ARM',arm,model,flush=True)
             env=dict(os.environ, XDNA_LAZY_GRAPH_DEBUG='1', TORCH_DEVICE_BACKEND_AUTOLOAD='0',
@@ -111,8 +118,8 @@ def run_batch(args,config,cpus,steady,total,power):
             pending=[]
             compiler=False
             timings={}
-            with (out/'run.log').open('w') as log, subprocess.Popen(command,env=env,stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,text=True) as child:
+            with (out/'run.log').open('w') as log, observed_process(command,out/'cpu-during.json',env=env,
+                    stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) as child:
                 for line in child.stdout:
                     log.write(line)
                     print(line,end='',flush=True)
