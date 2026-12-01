@@ -39,13 +39,20 @@ def emit_spatial_windows(windows, weights, tiles, kernels, rtp):
     from aie.ir import IntegerType
 
     i32 = IntegerType.get_signless(32)
+    biased='spatial_window_bias' in kernels
+    zero=kernels['zero_spatial_bias_tile' if biased else 'zero_spatial_tile']
+    mac=kernels['spatial_window_bias_mac' if biased else 'spatial_window_mac']
     for band in range_(rtp[0]):
         tile = tiles.acquire(1)
         window = windows.acquire(1)
-        kernels['zero_spatial_tile'](tile)
+        zero(tile)
         for tap in range_(rtp[10]*rtp[10]):
             coefficient = weights.acquire(1)
-            kernels['spatial_window_mac'](window, coefficient, tile, index_cast(i32,tap), rtp, index_cast(i32,band))
+            mac(window, coefficient, tile, index_cast(i32,tap), rtp, index_cast(i32,band))
+            weights.release(1)
+        if 'spatial_window_bias' in kernels:
+            bias = weights.acquire(1)
+            kernels['spatial_window_bias'](window,bias,tile,rtp)
             weights.release(1)
         windows.release(1)
         tiles.release(1)

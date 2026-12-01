@@ -286,6 +286,13 @@ void spatial_window_mac(const bfloat16 *__restrict pWin,
       pWin,pB,pC,rtp[19],false,map,rtp[18]);
   aie::set_rounding(saved_rounding);
 }
+#ifdef SPATIAL_BIAS
+void spatial_window_bias(const bfloat16* window,const bfp16ebs8* bias,bfloat16* out,const int32_t* rtp) {
+  const auto saved_rounding=aie::swap_rounding(aie::rounding_mode::conv_even);
+  matmul_window_scratch<DIM_M/8,DIM_K/8,DIM_N/8,8,8,8,WIN_R,bfloat16,true>(window,bias,out,rtp[19],true);
+  aie::set_rounding(saved_rounding);
+}
+#endif
 #endif
 
 #ifdef DENSE_WINDOW_ONLY

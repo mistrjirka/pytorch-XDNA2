@@ -13,10 +13,10 @@ from npu_tolerance import within
 
 
 class Model(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, bias=False):
         super().__init__()
         self.stem = torch.nn.Conv2d(64, 32, 3, padding=1, bias=False)
-        self.spatial = torch.nn.Conv2d(32, 32, 4, bias=False)
+        self.spatial = torch.nn.Conv2d(32, 32, 4, bias=bias)
         self.suffix = torch.nn.Conv2d(32, 32, 3, padding=1, bias=False)
         self.requires_grad_(False)
         # Identity K3 coefficients isolate the spatial pass. Doubling the
@@ -37,8 +37,8 @@ def forward_backward(model, x, dy):
         return (model(x, False),)
     x.requires_grad_()
     y = model(x, True)
-    inputs = (x, model.spatial.weight) if model.spatial.weight.requires_grad else (x,)
-    return (y, *torch.autograd.grad(y, inputs, dy))
+    params = (p for p in (model.spatial.weight, model.spatial.bias) if p is not None and p.requires_grad)
+    return (y, *torch.autograd.grad(y, (x, *params), dy))
 
 
 def main():
@@ -47,17 +47,20 @@ def main():
     p.add_argument('size', type=int, choices=(13, 29, 63))
     p.add_argument('--dx', action='store_true')
     p.add_argument('--dw', action='store_true')
+    p.add_argument('--bias', action='store_true')
     a = p.parse_args()
-    if a.dw and not a.dx:
-        p.error('--dw requires --dx to test the joint gradient event')
+    if (a.dw or a.bias) and not a.dx:
+        p.error('--dw and --bias require --dx to test the joint gradient event')
     torch.manual_seed(7)
     torch.set_num_threads(4)
     xdna_train.register_xdna_device()
     xdna_train.set_npu_mode(2)
     from xdna_train.device import _C
 
-    model = Model()
+    model = Model(bias=a.bias)
     model.spatial.weight.requires_grad_(a.dw)
+    if a.bias:
+        model.spatial.bias.requires_grad_(True)
     rng = torch.Generator().manual_seed(7)
     x = (torch.randint(-8, 9, (2, 64, a.size, a.size), generator=rng).float() / 32).bfloat16()
     size = a.size - 3
@@ -82,7 +85,7 @@ def main():
         streams = _C.record_program_streams(False)
         actual = [t.cpu().detach() for t in outputs]
         parity = [within(t, b.detach(), f.detach()) for t, b, f in zip(actual, bf, fp)]
-        routes = [s for event in streams for s in event['streams'] if s['family'] == 'spatial_window']
+        routes = [s for event in streams for s in event['streams'] if s['family'] in ('spatial_window', 'spatial_window_bias')]
         records.append(dict(wall_ns=end-begin, timeline=timeline, cpu=cpu, host=host, streams=streams,
                             parity=parity, hashes=[sha256(t.contiguous().view(torch.int16).numpy().tobytes()).hexdigest()
                                                    for t in actual]))
@@ -93,6 +96,7 @@ def main():
             raise AssertionError(parity)
         assert len(routes) == (2 if a.dx else 1), routes
         assert sum(s['family'] == 'dw_spatial' for event in streams for s in event['streams']) == int(a.dw)
+        assert sum(event['phase'] == 'npu_column_bias' for event in streams) == int(a.bias)
         assert not any(v['non_scalar_calls'] for v in cpu.values()), cpu
 
 

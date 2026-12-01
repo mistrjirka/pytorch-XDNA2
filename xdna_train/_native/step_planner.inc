@@ -597,8 +597,13 @@ std::optional<spatial_window::Geometry> spatial_convolution(const Node& n,bool r
   if(n.args.size()<9 || !whole(x) || !whole(w) || x->sizes[1]!=w->sizes[reverse?0:1] ||
      x->sizes[1]>64 || w->sizes[reverse?1:0]>128 || !ints_are(n.args[5],1) || num(n.args[6])!=0 || num(n.args[8])!=1)
     return std::nullopt;
-  if(reverse ? n.args.size()<10 || n.args[9].kind!=Value::Bools || n.args[9].bools.size()!=3 || !n.args[9].bools[0]
-             : n.args[2].kind!=Value::None) return std::nullopt;
+  if (reverse) {
+    if(n.args.size()<10 || n.args[9].kind!=Value::Bools || n.args[9].bools.size()!=3 || !n.args[9].bools[0])
+      return std::nullopt;
+  } else if(n.args[2].kind!=Value::None) {
+    const auto* bias=T(n,2);
+    if(!per_channel(bias,w->sizes[0]) || bias->offset || !step_graph::contiguous(*bias))return std::nullopt;
+  }
   const auto k=w->sizes[2];
   if(k<1 || k>4 || w->sizes[3]!=k || n.args[3].ints.size()!=2 || n.args[4].ints.size()!=2)
     return std::nullopt;

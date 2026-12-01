@@ -186,7 +186,7 @@ class BoundWindowCore:
             else:
                 self.worker(*arguments, outputs=self._outputs(oe))
 
-        if 'spatial_window_mac' in self.kernels:
+        if 'spatial_window_mac' in self.kernels or 'spatial_window_bias_mac' in self.kernels:
             gate.wait_for_value(1)
             emit_spatial_windows(xp, bp, cp, self.kernels, self.binding.parameters)
             return

@@ -99,11 +99,11 @@ def create_program_stream(request, family, options):
         from spatial_dw import SpatialDwStream
         return SpatialDwStream(**bind_stream_options(SpatialDwStream,options)).stream()
 
-    if engine.name=='spatial_window':
+    if engine.name in ('spatial_window','spatial_window_bias'):
         from spatial_window import SpatialStream
         from window_stream import BufferTarget, WindowBuffers, WindowPlacement, create_window_stream
         shape=SpatialStream(**bind_stream_options(SpatialStream,options))
-        key, recipe=shape.describe()
+        key, recipe=shape.describe(with_bias=engine.name=='spatial_window_bias')
         descriptor=create_window_stream(**recipe)
         def emit(program,dma,x,b,c,xe,s):
             program.select_engine(engine.name)
@@ -113,7 +113,7 @@ def create_program_stream(request, family, options):
                 program.array,dma,program.completed,targets,
                 complete=lambda tasks: program.complete_stage(engine.name,dma,s,marker_offset//2,
                                                                element_bytes=2,upstream=tasks))
-        return ProgramStream('spatial_window_'+key,descriptor.argument_types,emit)
+        return ProgramStream(IMAGE_ENGINES[engine.name].prefix+key,descriptor.argument_types,emit)
 
     if isinstance(engine, WindowRequest):
         from dense_sample_stream import FIELDS as SAMPLE_FIELDS, emit_sample_stream, sample_key, sample_spec
@@ -1025,10 +1025,11 @@ def main():
     from spatial_dw import SpatialDwStream
     for name in inspect.signature(SpatialDwStream).parameters:
         dw_spatial.add_argument('--'+name.replace('_','-'),type=int,required=True)
-    spatial=kinds.add_parser('spatial_window')
     from spatial_window import SpatialStream
-    for name in inspect.signature(SpatialStream).parameters:
-        spatial.add_argument('--'+name.replace('_','-'),type=str if name=='bands' else int,required=True)
+    for family in ('spatial_window','spatial_window_bias'):
+        spatial=kinds.add_parser(family)
+        for name in inspect.signature(SpatialStream).parameters:
+            spatial.add_argument('--'+name.replace('_','-'),type=str if name=='bands' else int,required=True)
     kinds.add_parser('float_reduce').add_argument('--loss-reduce', required=True)
     kinds.add_parser('float_mean').add_argument('--reduce-mean', type=int, required=True)
     kinds.add_parser('adaptive_sweep').add_argument('--sweep', required=True)

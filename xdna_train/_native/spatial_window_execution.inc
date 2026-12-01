@@ -16,7 +16,11 @@ struct Exec final : ExecBase {
   std::optional<spatial_window::Plan> recipe;
   std::optional<PublishedRowSource> source;
   std::optional<size_t> source_offset;
-  std::shared_ptr<Conv3x3wPacked> result, coefficients;
+  std::shared_ptr<Conv3x3wPacked> result, coefficients, bias_coefficients;
+  std::optional<step_graph::Read> bias_read;
+  std::optional<allocation_version::Stamp> bias_version;
+  at::Tensor bias_matrix;
+  std::optional<row_copy::Plan> bias_copy;
 
   Exec(size_t event, spatial_window::Geometry shape,
        const std::vector<std::shared_ptr<DeferredNode>>& nodes,
@@ -33,11 +37,29 @@ struct Exec final : ExecBase {
     output.lead=0;
   }
   bool reverse() const { return backward_results!=nullptr; }
+  bool biased() const { return bool(bias_read); }
+  int64_t taps() const { return geometry.kernel*geometry.kernel; }
+  std::string family() const { return biased()?"spatial_window_bias":"spatial_window"; }
   bool prepare_metadata() override {
     if(reverse())parameter_layouts[0].push_back(parameter_layout::request(*provenance,{int(node),2},
                                                    parameter_layout::Dx{9,0,parameter_matrix::Original{}}));
-    else parameter_layouts[0].push_back(parameter_layout::forward(*provenance,{int(node),1},false,false,false));
+    else {
+      parameter_layouts[0].push_back(parameter_layout::forward(*provenance,{int(node),1},false,false,false));
+      if(const auto* read=provenance->read(node,2); read && chain_match::tensor_arg(*order.at(node),2)) {
+        bias_read=*read;
+        // The small bias object is written after the actual weight taps in
+        // the existing F spare, not into any tap or parameter state field.
+        bias_copy.emplace(row_copy::Plan{2*kObj,size_t(taps()+2)*kObj,{}});
+        bias_copy->add(kObj,(taps()+1)*kObj,kObj,1,kObj,kObj);
+      }
+    }
     return true;
+  }
+  step_schedule::Kernels declared_kernels() const override {
+    auto fields=parameter_field_kernels();
+    if(biased())fields.emplace_back(program_stream::catalogue().select("parameter_pack",std::nullopt).needs);
+    fields.insert(fields.end(),program_stages.begin(),program_stages.end());
+    return fields;
   }
   void declare_values(row_declarations::Table& table) const override {
     if(auto view=output_view(node,0))
@@ -63,7 +85,9 @@ struct Exec final : ExecBase {
     const auto rows=layout.bytes/sizeof(uint16_t)/size_t(layout.row_stride);
     recipe=spatial_window::make(geometry,layout.row_stride,int64_t(rows));
     if(!recipe || !recipe->bind(layout,cin)) {recipe.reset();return;}
-    program_stages.emplace_back(program_stream::catalogue().select("spatial_window",std::nullopt).needs);
+    const auto& catalogue=program_stream::catalogue();
+    if(biased())program_stages.emplace_back(catalogue.select("copy",std::nullopt).needs);
+    program_stages.emplace_back(catalogue.select(family(),std::nullopt).needs);
   }
   bool sources_ready() const override {
     return (recipe && !producer_fell_back(read)) || skip("direct spatial source lacks a guarded resident raster");
@@ -93,21 +117,47 @@ struct Exec final : ExecBase {
     return true;
   }
   void lower() {
-    const auto family=std::string("spatial_window");
-    stream.push_back({family,program_stream::catalogue().submission_key(family,recipe->key(cin,cout)),recipe->args(cin,cout)});
+    const auto& catalogue=program_stream::catalogue();
+    if(biased())stream.push_back({"copy",catalogue.submission_key("copy",bias_copy->copy_key()),bias_copy->copy_args()});
+    const auto name=family();
+    stream.push_back({name,catalogue.submission_key(name,recipe->key(cin,cout)),recipe->args(cin,cout)});
   }
-  bool load_programs(){return load_selected_stream(0);}
-  bool run_prerequisites(){return true;}
+  bool load_programs(){return load_selected_stream(biased()?1:0);}
+  bool run_prerequisites(){
+    if(!biased())return true;
+    const auto* t=chain_match::tensor_arg(*order.at(node),2);
+    TORCH_CHECK(t && !t->is_neg() && !t->is_conj() && tensor_view_matches(*t,bias_read->view),
+                "spatial convolution: bias view changed");
+    auto* storage=t->storage().unsafeGetStorageImpl();
+    auto* allocation=xdna_allocation_of(storage);
+    TORCH_CHECK(allocation,"spatial convolution: bias has no completed device allocation");
+    bias_version=allocation_stamp(*allocation);
+    const auto& version=t->unsafeGetTensorImpl()->version_counter();
+    bias_matrix=tensor_on_storage(c10::intrusive_ptr<c10::StorageImpl>::reclaim_copy(storage),
+                                  {cout,1,1,1},{1,1,1,1},0,at::kBFloat16,
+                                  version.enabled()?version.current_version():0);
+    // The existing Cin1 canonical coefficient pack reads exactly these
+    // BF16 values. This metadata view does not copy or widen the vector.
+    adam_engine::prepare_completed_parameter_field(bias_matrix,parameter_layout::Forward{0},
+                                                   selected_kernels.at(parameter_field_requests.size()));
+    return true;
+  }
   bool host_objects(){
     const auto* w=chain_match::tensor_arg(*order.at(node),reverse()?2:1);
-    const auto bytes=(geometry.kernel*geometry.kernel+!reverse())*kObj;
+    const auto bytes=(taps()+int(!reverse())+int(biased()))*kObj;
     TORCH_CHECK(w,"spatial convolution: missing canonical weight");
     coefficients=npu_adam_b(*w,reverse(),0,bytes,reverse()?9:10);
     TORCH_CHECK(coefficients,"spatial convolution: declared current F/D object is missing");
+    if(biased()) {
+      bias_coefficients=npu_adam_b(bias_matrix,false,0,2*kObj,10);
+      TORCH_CHECK(bias_coefficients && allocation_matches(bias_version,*allocation_from_tensor(bias_matrix)),
+                  "spatial convolution: declared bias coefficient is not current");
+    }
     scratch=acquire_npu_out(kScratchBytes);
     return true;
   }
   bool bind(){
+    if(biased())targets.push_back({{0,{{bias_coefficients->bo,0}}},{2,{{coefficients->bo,0}}}});
     targets.push_back({{0,{{source->rows.npu->bo,*source_offset}}},{1,{{coefficients->bo,reverse()?0:kObj}}},
                        {2,{{result->bo,0}}}});
     return true;
@@ -117,7 +167,9 @@ struct Exec final : ExecBase {
     // Do not pay a D2H for an NPU reader of this version. Observation of
     // the mapped BO invalidates host lines on demand.
     result->host_readback_pending=true;
-    auto y=grid.rows_tensor(result,cout,128,true,false);
+    if(biased())TORCH_CHECK(allocation_matches(bias_version,*allocation_from_tensor(bias_matrix)),
+                           "spatial convolution: bias changed during submission");
+    auto y=grid.rows_tensor(result,cout,128,!biased(),false);
     auto& rows=*virtual_value_of(y)->rows;
     rows.zero_channels=true;
     rows.block_stride=output.rows.block_stride;
