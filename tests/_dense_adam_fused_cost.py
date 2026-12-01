@@ -6,7 +6,8 @@ import re
 FORMULA = ('Each co128×ci128 pair is 16 state chunks. A column counts up to 64 pairs; '
            'the 20-bit iteration-stride limit can force single-pair replay. Group eight '
            'columns per wave. A new geometry installs 4 ingress and 12 drain BDs per '
-           'active column; equal consecutive geometry patches addresses and pushes '
+           'active column; an inactive column retains its bank. Equal consecutive '
+           'geometry on a column patches addresses and pushes '
            '3 queues behind 1 fence. One fixed scalar broadcast and completion; '
            'an optional 16-chunk padded tail omits F/D.')
 
@@ -24,11 +25,15 @@ def expected_fused_shim(key):
         if not width or not panels:
             continue
         n = cap if max(width//8*2560,o//64*2304)<=stride else 1
+        runs = (k//128+n-1)//n
+        if k//128 % runs == 0:
+            n = k//128//runs
         full, tail = divmod(k//128,n)
         for trip, strips in ((n,full),(tail,bool(tail))):
             jobs=width//128*panels*strips
             waves.extend((width if trip>1 else 0,trip,min(columns,jobs-i)) for i in range(0,jobs,columns))
-    configured = sum(signature[2] for signature,_ in groupby(waves))
+    configured = sum(1 for col in range(columns)
+                     for _, _group in groupby(shape[:2] for shape in waves if col < shape[2]))
     starts = sum(shape[2] for shape in waves)
     padding = pairs%2
     return {

@@ -11,6 +11,9 @@ from enum import Enum
 from stage_storage import require_integer
 
 
+DMA_QUEUE_MAX_PASSES = 1 << 8  # queue repeat encodes passes minus one
+
+
 def reserve_descriptor_ids(used, channel: DmaChannel, count: int) -> tuple[int, ...] | DmaOverflow:
     require_integer(count, "descriptor count")
     available = tuple(i for i in channel.descriptor_bank if i not in used)
@@ -71,7 +74,7 @@ def queue_command(channel: DmaChannel, descriptor: int, repeat_count: int):
     if channel.row < 2 or descriptor not in channel.descriptor_bank:
         raise ValueError("core queue start needs a core descriptor")
     require_integer(repeat_count, "repeat count", minimum=0)
-    if repeat_count > 255:
+    if repeat_count >= DMA_QUEUE_MAX_PASSES:
         raise ValueError("DMA repeat count exceeds its eight-bit field")
     direction_offset = 0x10 if channel.direction == DmaDirection.MM2S else 0
     address = (channel.column << 25) | (channel.row << 20) | (0x1DE04 + 8 * channel.index + direction_offset)
@@ -83,7 +86,7 @@ def memtile_queue_command(channel: DmaChannel, descriptor: int, repeat_count: in
         raise ValueError("memtile queue start needs a descriptor from its channel's bank")
     require_integer(descriptor, "descriptor ID", minimum=0)
     require_integer(repeat_count, "repeat count", minimum=0)
-    if repeat_count > 255:
+    if repeat_count >= DMA_QUEUE_MAX_PASSES:
         raise ValueError("DMA repeat count exceeds its eight-bit field")
     # Pinned v1.3.4 masks queue IDs with 0xF. Memtile IDs need six bits.
     direction_offset = 0x30 if channel.direction == DmaDirection.MM2S else 0

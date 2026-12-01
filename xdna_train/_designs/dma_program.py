@@ -9,7 +9,7 @@ their buffer layouts remain outside this module.
 from dataclasses import dataclass
 from math import prod
 
-from dma_resources import (DmaChannel, DmaDirection, DmaLease, DmaOverflow,
+from dma_resources import (DMA_QUEUE_MAX_PASSES, DmaChannel, DmaDirection, DmaLease, DmaOverflow,
                            DmaResources, memtile_queue_command, queue_command)
 from stage_storage import require_integer
 
@@ -175,7 +175,8 @@ class ProgramDma:
 
         require_integer(passes, "ring passes")
         state = self._rings[id(ring)]
-        runs = [min(256, passes - start) for start in range(0, passes, 256)]
+        runs = [min(DMA_QUEUE_MAX_PASSES, passes - start)
+                for start in range(0, passes, DMA_QUEUE_MAX_PASSES)]
         overflow = self.resources.queue_entries(ring.lease, len(runs))
         if isinstance(overflow, DmaOverflow):
             raise DmaCapacityError(overflow)

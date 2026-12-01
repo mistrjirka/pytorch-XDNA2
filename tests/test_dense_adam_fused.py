@@ -49,6 +49,9 @@ class DenseAdamFusedTest(unittest.TestCase):
                     panels = o//panel if width == panel else 1
                     cap = min(MAX_ITER, (k//128*(o//128)+COLS-1)//COLS)
                     limit = cap if max(width//8*STATE_WORDS, o//64*OBJECT_WORDS) <= MAX_STRIDE else 1
+                    runs_needed = (k//128 + limit-1)//limit
+                    if k//128 % runs_needed == 0:
+                        limit = k//128//runs_needed
                     n, tail = divmod(k//128, limit)
                     pairs = width//128
                     full_jobs = n * panels * pairs
@@ -89,7 +92,7 @@ class DenseAdamFusedTest(unittest.TestCase):
     def test_fc1_bisect_isolates_trip_count_and_wave_count(self):
         from run_dense_adam_fused_hw import BISECT
 
-        cases = {'trip64': [64], 'transition': [64, 4, 64, 4],
+        cases = {'trip64': [64], 'transition': [34, 34, 34],
                  **{f'waves{n}': [4] * n for n in (2, 4, 8, 18)}}
         self.assertEqual(set(BISECT), set(cases))
         for name, shape in BISECT.items():
@@ -98,6 +101,16 @@ class DenseAdamFusedTest(unittest.TestCase):
             self.assertLess(spec.k * spec.o, 11_000_000)
             self.assertEqual([{column.count for column in wave} for wave in waves],
                              [{count} for count in cases[name]])
+
+    def test_fc1_uses_only_two_panel_banks_without_iteration_tails(self):
+        for outputs, wave_count in ((1024, 4), (4096, 16)):
+            waves = tuple(DenseAdamFused(25088, outputs, 1, 384).waves())
+            self.assertEqual(len(waves), wave_count)
+            self.assertTrue(all(len(w) == COLS for w in waves))
+            self.assertEqual({c.count for w in waves for c in w}, {49})
+            for i in range(COLS):
+                shapes = [tuple(t.dimensions for t in (*w[i].pmv, *w[i].gradient, *w[i].output)) for w in waves]
+                self.assertEqual(sum(a != b for a,b in zip(shapes,shapes[1:])), 1)
 
     def test_zoo_shapes_use_all_columns(self):
         for shape in ((25088, 4096, 1, 384), (4096, 4096, 1, 1024),
@@ -157,8 +170,10 @@ class DenseAdamFusedTest(unittest.TestCase):
         from aie.dialects.aie import AIEDevice, device
         from aie.dialects.aiex import runtime_sequence
         from aie.extras.context import mlir_mod_ctx
+        from collections import Counter
         from dense_adam_fused import REGION_WORDS, dense_optimizer_engine, emit_fused
         from dma_program import ProgramDma
+        from dma_resources import DMA_QUEUE_MAX_PASSES
         from program_catalogue import STREAM_ABI
         from shared_program import emit_program, place_program
 
@@ -169,16 +184,34 @@ class DenseAdamFusedTest(unittest.TestCase):
             extents = (state, REGION_WORDS+state//5, state, spec.forward.output_words,
                        REGION_WORDS+marker['bytes']//4)
             with self.subTest(shape=shape), mlir_mod_ctx() as ctx:
+                ring_starts = Counter()
+
+                class CountedDma(ProgramDma):
+                    def queue_ring(self, ring, passes):
+                        ring_starts[ring.lease.channel.column] += 1
+                        self.assert_pass_bound(passes)
+                        super().queue_ring(ring, passes)
+
+                    @staticmethod
+                    def assert_pass_bound(passes):
+                        assert 0 < passes <= DMA_QUEUE_MAX_PASSES
+
                 @device(AIEDevice.npu2)
                 def array():
                     program = emit_program(place_program((dense_optimizer_engine(),)))
                     @runtime_sequence(*(np.ndarray[(n,), np.dtype[np.int32]] for n in extents))
                     def sequence(*args):
-                        dma = ProgramDma()
+                        dma = CountedDma()
                         emit_fused(program,dma,*args,spec,lambda tasks: program.complete_stage(
                             'dense_adam',dma,args[4],marker['region_bytes']//4,element_bytes=4,upstream=tasks))
 
                 ctx.module.operation.verify()
+                if shape == (25088,4096,1,384):
+                    # 16 invariant local rings per full column (three
+                    # ingress/routing, three per core row, one output).
+                    expected = {c: 16*((sum(w[c].count for w in spec.waves() if c < len(w)) + 255)//256)
+                                for c in range(8)}
+                    self.assertEqual(ring_starts, expected)
 
     def test_rejects_oversize_pack(self):
         with self.assertRaisesRegex(ValueError, '256 MiB'):

@@ -4,6 +4,7 @@ from itertools import islice
 from math import prod
 
 from dense_state_order import chunk
+from dma_resources import DMA_QUEUE_MAX_PASSES
 from dense_weight_pack import (
     CHUNK, COLS, HALF_WORDS, MAX_ITER, MAX_STRIDE, OBJECT_WORDS,
     STATE_WORDS, DensePack,
@@ -118,6 +119,13 @@ class DenseAdamFused:
         count_cap = min(MAX_ITER, (jobs_at_count_one+COLS-1)//COLS)
         for width in dict.fromkeys(min(self.panel, self.o-co) for co in range(0, self.o, self.panel)):
             limit = count_cap if max(width//8*STATE_WORDS, self.o//64*OBJECT_WORDS) <= MAX_STRIDE else 1
+            pairs_along_k = strips//2
+            # Use uniform iteration geometry if the minimum number of BD
+            # runs tiles K exactly. E.g. 196 pairs use 4 × 49 rather than
+            # 3 × 64 + 4; same number of starts, no short-K BD reinstall.
+            n_runs = (pairs_along_k + limit-1)//limit
+            if pairs_along_k % n_runs == 0:
+                limit = pairs_along_k//n_runs
             panels = range(0, self.o-width+1, self.panel) if width == self.panel else (self.o-width,)
             pairs = width // 128
 
@@ -333,27 +341,38 @@ def emit_fused(program,dma,state,gradient,updated,forward,transposed,spec,comple
             dims = transfer.dimensions
             return DmaFrame(bo,prod(n for n,_ in dims[-3:]),offset+transfer.offset,dimensions=dims)
 
-        resident = ResidentDmaWave(dma)
-        progress = [0]*COLS
+        # A partial array wave leaves the other columns' shim banks intact.
+        # Patch/start every active column before consuming the drain tokens.
+        residents = [ResidentDmaWave(dma) for _ in range(columns)]
+        progress = [0]*columns
+        queued = [0]*columns
         for wave in waves:
-            launches, drains = [], []
             for col,job in enumerate(wave):
                 shim = array.shims[col]
-                for task in rings[col]:
-                    dma.queue_ring(task,job.count)
-                drains.append(len(launches))
+                need = progress[col] + job.count
+                if need > queued[col]:
+                    # The local rings have invariant geometry/addresses. Use
+                    # the whole repeat field across successive shim waves.
+                    # A shim wave spans <=64 passes, so at most the previous
+                    # entry and one new entry can be live on a local queue.
+                    end = min(counts[col], queued[col] + DMA_QUEUE_MAX_PASSES)
+                    for task in rings[col]:
+                        dma.queue_ring(task, end - queued[col])
+                    queued[col] = end
                 targets = (updated,forward,transposed) if packing else (updated,)
-                launches.extend((
+                launches = [
                     (shim,D.S2MM,0,tuple(frame(targets[i%len(targets)],x) for i,x in enumerate(job.output)),job.count-1,True),
-                    (shim,D.MM2S,0,tuple(frame(state,x) for x in job.pmv),job.count-1,False)))
+                    (shim,D.MM2S,0,tuple(frame(state,x) for x in job.pmv),job.count-1,False)]
                 if job.gradient:
                     launches.append((shim,D.MM2S,1,tuple(frame(gradient,x,REGION_WORDS) for x in job.gradient),job.count-1,False))
-            resident.launch(launches,drains)
+                residents[col].launch(launches, (0,), synchronize=False)
             for col,job in enumerate(wave):
+                residents[col].fence()
                 progress[col] += job.count
                 for task in rings[col]:
                     dma.ring_progress(task,progress[col])
-        resident.finish()
+        for resident in residents:
+            resident.finish()
         complete(tuple(task for tasks in rings for task in tasks))
 
     work = tuple(spec.waves())
