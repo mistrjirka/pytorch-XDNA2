@@ -1,5 +1,7 @@
 # Active project rules
 
+> **Newer rules take precedence:** `.agents/skills/xdna-training-goals/SKILL.md` (working rules, incidents 1–7) and `.pi/plans/main7-streaming-execution/plan.md` ("TOP PRIORITY" section and the user's priority order of 2026-12-01: launches over their physical floor → host waits → ResNet structure → instruction streams as a symptom → program switches). The rules below are from November.
+
 These rules summarize the explicitly recorded November 11 verification decision and earlier project principles. For exact wording, open the linked source excerpts.
 
 ## Verification (newer policy takes precedence)

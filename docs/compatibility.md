@@ -1,5 +1,7 @@
 # Compatibility and coverage
 
+> **Historical snapshot (October 2026).** The "CPU fallback" entries below describe the October hybrid design. On the current branch, non-scalar operations run on the NPU or fail with a named error. Current coverage is tracked by the strict zoo gate and `tests/coverage/plan_census.py`.
+
 Reviewed on 2026-10-14 by an independent audit of an earlier snapshot; the findings that
 matter for this page were fixed afterwards and are marked below. This matrix records **small tested
 motifs**, not certification that every model in a family works. The review was

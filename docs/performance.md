@@ -2,6 +2,8 @@
 
 [Back to the README](../README.md)
 
+> **Historical (October 2026 design).** These results are from the hybrid CPU/NPU design of 13 October 2026. They do not describe the current all-NPU branch, which is currently 2–7× slower than CPU BF16 on the five reference models. Current measurements: `.pi/plans/main7-streaming-execution/plan.md`, "TOP PRIORITY" section.
+
 ## Recorded model-zoo results
 
 These measurements were recorded on 2026-10-13 for backend commit `fae72c2`.

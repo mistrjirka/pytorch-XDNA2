@@ -2,9 +2,11 @@
 
 This is the compact, navigable record for the composable NPU execution project (`torch-xdna2-packed`). The former single 1.16 MB Claude Code plan has been archived without losing any text.
 
+> **Since 2026-11-21 the current plan, status and priorities live in [`.pi/plans/main7-streaming-execution/plan.md`](../../.pi/plans/main7-streaming-execution/plan.md) (see its "TOP PRIORITY" section), and the working rules in [`.agents/skills/xdna-training-goals/SKILL.md`](../../.agents/skills/xdna-training-goals/SKILL.md). Read those first.** This tree is the history up to mid-November.
+
 **Read in this order:**
 
-1. [CURRENT.md](./CURRENT.md): latest known status, current work, next step.
+1. [CURRENT.md](./CURRENT.md): status snapshot of 16 November 2026 (historical).
 2. [POLICIES.md](./POLICIES.md): active project constraints and verification rules.
 3. [NAVIGATION.md](./NAVIGATION.md): how to find topics, record updates, and recover history.
 4. Open a **specific** topic below. Do not load the entire archive into an LLM context.

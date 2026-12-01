@@ -1,5 +1,7 @@
 # Static DMA audit — emit-time loops vs the template + replay rule (2026-11-27)
 
+> **Do not trust the "Fixed" verdicts below as current.** The 2026-12-01 measurements in `plan.md` ("TOP PRIORITY" section) showed that instruction streams still grow with data size. Confirmed regressions include V10 bias table (3,798 → 4,197 words at 4× channels), and emitters added since this audit also grow (grouped spatial, AE sigmoid backward). The re-audit is `~/programy/torch-xdna2-evidence/gates/step-profile-20261201/diagnosis-and-static-reaudit.md`. Keep this file as the record of the 27 November audit.
+
 Gate: plan.md "Acceptance changed 2026-11-22". Method: read-only code audit, no NPU run.
 Rule: every DMA-emitting loop and every native per-block/per-chunk fan-out has trip
 count constant or `ceil(size / named bound)`, same-geometry waves as one template +

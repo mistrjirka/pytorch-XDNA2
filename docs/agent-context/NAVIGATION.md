@@ -4,7 +4,8 @@
 
 | Your question | First file | Next file |
 |---|---|---|
-| What should be done next? | [CURRENT.md](./CURRENT.md) | Latest [updates](./updates/README.md) |
+| What should be done next? | [plan.md](../../.pi/plans/main7-streaming-execution/plan.md), "TOP PRIORITY" section | [xdna-training-goals skill](../../.agents/skills/xdna-training-goals/SKILL.md) |
+| What was the status in mid-November? | [CURRENT.md](./CURRENT.md) (16 Nov snapshot) | Latest [updates](./updates/README.md) |
 | Which rules must this work follow? | [POLICIES.md](./POLICIES.md) | [Original policy records](./policies/README.md) |
 | Why was a design chosen? | [Architecture](./design/architecture/README.md) | [Engine catalogue and optimizer design](./design/engine-catalogue/README.md) |
 | Where is an old test, commit, failure, or task ID recorded? | [History](./history/README.md) | [B5 worklog](./history/b5-implementation/README.md) or [step 7 dW](./history/step7-dw/README.md) |

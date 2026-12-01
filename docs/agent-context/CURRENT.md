@@ -1,5 +1,7 @@
 # Current status: composable NPU execution
 
+> **Historical snapshot (16–18 November 2026). Not the current status.** The current plan, measured indicators and priority order are in [`.pi/plans/main7-streaming-execution/plan.md`](../../.pi/plans/main7-streaming-execution/plan.md) ("TOP PRIORITY" section). The working rules are in [`.agents/skills/xdna-training-goals/SKILL.md`](../../.agents/skills/xdna-training-goals/SKILL.md). Later facts not reflected here: strict zoo with no non-scalar CPU fallback; NPU currently 2–7× slower than CPU BF16; program cache identity fixed (`a578720`); 16 hardware contexts per process.
+
 **Snapshot:** 16 November 2026, based on the former Claude Code plan last modified at 13:30 Prague time. This document is an index of recorded evidence, **not a new validation run**.
 
 - **Project**: `/home/jirka/programy/torch-xdna2-packed`.

@@ -187,6 +187,8 @@ the progress messages still appear).
 
 ## Placement
 
+> **Out of date on the current branch.** Since commit `332d9c7` (2026-11-30), an unsupported non-scalar operation that would use the boxed CPU fallback fails with a named error instead of running on the CPU. Scalar bookkeeping (Adam step counters, BatchNorm `num_batches_tracked`) stays on the host. The strict zoo gate also counts CPU paths inside specialized convolution overrides. This section needs rewriting once the remaining placement rules are final.
+
 Every operation an NPU engine supports runs on the NPU; the rest runs on the CPU
 over XDNA storage, and the step plan names each such op as missing coverage
 (`XDNA_LAZY_GRAPH_DEBUG=1` prints the plans). Placement is never chosen by timing:

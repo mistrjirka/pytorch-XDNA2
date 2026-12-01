@@ -1,5 +1,7 @@
 # Full-frame XDNA Conv backward plan
 
+> **Historical plan (October 2026).** Parts of it, such as leaving dbias on the CPU, contradict the current all-NPU rule. The current plan is `.pi/plans/main7-streaming-execution/plan.md`.
+
 ## Goal
 
 Accelerate the actual style-transfer full-frame training workload, not proxy patch geometry.

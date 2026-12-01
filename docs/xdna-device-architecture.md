@@ -1,5 +1,7 @@
 # XDNA PyTorch Device Architecture
 
+> **Superseded on placement (2026-11-21).** This document treats CPU and NPU as both eligible engines and keeps small operations on the CPU. The current rule is that every non-scalar operation runs on the NPU, and an unsupported one fails with a named error instead of falling back to the CPU. See `.agents/skills/xdna-training-goals/SKILL.md` and `.pi/plans/main7-streaming-execution/plan.md`. The device and runtime background below is still useful.
+
 ## Goal
 
 The public interface should be ordinary PyTorch:

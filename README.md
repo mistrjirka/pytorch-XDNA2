@@ -88,6 +88,8 @@ Details and the exact module pattern are in [usage](docs/usage.md#fused-regions)
 
 ## Performance and limits
 
+> **Status, December 2026.** The numbers and the scope in this section describe the October 2026 design. In that design the NPU ran selected 3×3 convolutions and everything else ran on the CPU. The current development branch (`feat/packed-layout`) runs every non-scalar operation on the NPU, and is currently **2–7× slower than CPU BF16** on the five reference models while the overhead is being removed. See `.pi/plans/main7-streaming-execution/plan.md` on that branch for the measured status.
+
 The [recorded 12-workload benchmark](docs/performance.md) on Ryzen AI 9 365
 measured **1.21x CPU BF16 throughput on average** (geometric mean), with individual
 results from 0.97x to 2.03x. It used AC power and 10 CPU threads (the PyTorch default on this machine). Gains include CPU
