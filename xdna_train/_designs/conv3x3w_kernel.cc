@@ -119,16 +119,31 @@ static inline aie::vector<bfloat16, N> slope_activation(aie::vector<bfloat16, N>
 // (1152 B) took the stack's spare (see the stack size in conv3x3w.py).
 // nb: output blocks (8 per half; 16 = both halves).
 template <unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s,
-          unsigned t, unsigned win_r, typename Output, bool ones_capable = false>
+          unsigned t, unsigned win_r, typename Output, bool ones_capable = false, bool spatial = false>
 void matmul_window_scratch(const bfloat16 *__restrict pWin,
                            const bfp16ebs8 *__restrict pB,
-                           Output *__restrict pC, unsigned nb, bool ones = false) {
+                           Output *__restrict pC, unsigned nb, bool ones = false,
+                           const int16_t* map = nullptr, unsigned active = colA) {
   constexpr unsigned sizeC = r * t;
   constexpr unsigned blk_stride = win_r * 8;
   alignas(64) static uint8_t scratch_bytes[2 * colA * 72];
   bfp16ebs8 *scratch = reinterpret_cast<bfp16ebs8 *>(scratch_bytes);
 
   for (unsigned z = 0; z < rowA; z += 2) {
+    bool first_contiguous=false, second_contiguous=false;
+    if constexpr (spatial) {
+      // Classify each panel once for all its input-channel blocks.
+      const auto* panel=map+z*8;
+      bool live=false;
+      first_contiguous=panel[0]>=0;
+      second_contiguous=panel[8]>=0;
+      for (unsigned j=0;j<8;++j) {
+        live |= panel[j]>=0 || panel[j+8]>=0;
+        first_contiguous &= panel[j]==panel[0]+int(j);
+        second_contiguous &= panel[j+8]==panel[8]+int(j);
+      }
+      if (!live) continue;
+    }
     {
       aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out(scratch);
       const bfloat16 *__restrict pA1 = pWin + z * 64;
@@ -136,7 +151,7 @@ void matmul_window_scratch(const bfloat16 *__restrict pWin,
       // Interleaved [k block][row block]: one input stream reads both rows
       // (three block streams in one loop crash Peano: "immediate operand
       // value -48 is not a multiple of 64").
-      for (unsigned i = 0; i < colA; ++i) {
+      for (unsigned i = 0; i < (spatial ? active : colA); ++i) {
         aie::accum<accfloat, 64> a0, a1;
         if (ones_capable && ones) {
           // The bias coefficient object is sparse in k=0. Generate its
@@ -146,6 +161,20 @@ void matmul_window_scratch(const bfloat16 *__restrict pWin,
           const auto x = i == 0 ? aie::select(zero, aie::broadcast<bfloat16, 64>(1.0f), mask) : zero;
           a0 = x;
           a1 = x;
+        } else if constexpr (spatial) {
+          const auto* block=pWin+i*blk_stride;
+          const auto read=[&](const int16_t* panel, bool contiguous) -> aie::vector<bfloat16,64> {
+            if (contiguous) return aie::load_unaligned_v<64>(block+panel[0]*8,8);
+            alignas(64) bfloat16 gather[64];
+            for (unsigned j=0;j<8;++j) {
+              const int row=panel[j];
+              const auto lanes=row<0 ? aie::zeros<bfloat16,8>() : aie::load_unaligned_v<8>(block+row*8,8);
+              aie::store_v(gather+j*8,lanes);
+            }
+            return aie::load_v<64>(gather);
+          };
+          a0=read(map+z*8,first_contiguous);
+          a1=read(map+(z+1)*8,second_contiguous);
         } else {
           a0 = aie::load_unaligned_v<64>(pA1, 8); pA1 += blk_stride;
           a1 = aie::load_unaligned_v<64>(pA2, 8); pA2 += blk_stride;
@@ -168,7 +197,7 @@ void matmul_window_scratch(const bfloat16 *__restrict pWin,
       aie::accum<accfloat, sizeC> c01(aie::load_v<sizeC>(pC1 + sizeC));
       aie::accum<accfloat, sizeC> c10(aie::load_v<sizeC>(pC2));
       aie::accum<accfloat, sizeC> c11(aie::load_v<sizeC>(pC2 + sizeC));
-      for (unsigned i = 0; i < colA; i += 4) {
+      for (unsigned i = 0; i < (spatial ? active : colA); i += 4) {
         const auto A0b0 = sA.pop(); const auto A1b0 = sA.pop();
         const auto B00 = pBstream.pop(); const auto B10 = pBstream.pop();
         const auto A0b1 = sA.pop(); const auto A1b1 = sA.pop();
@@ -213,6 +242,51 @@ extern "C" {
 #define DIM_N 64
 #endif
 
+
+#ifdef SPATIAL_WINDOW_ONLY
+// Separate link-time fragment. It owns legacy tap-offset words 6..23 and
+// the unused phase/stats words 54..61 of its stream, never the ordinary
+// window engine's live geometry. See spatial_window::Plan on the host.
+void spatial_window_mac(const bfloat16 *__restrict pWin,
+                        const bfp16ebs8 *__restrict pB,
+                        bfloat16 *__restrict pC, int32_t tap, const int32_t* rtp, int32_t band) {
+  static_assert(DIM_M%16==0 && DIM_K==64 && DIM_N==64);
+  const int h=rtp[6], w=rtp[7], oh=rtp[8], ow=rtp[9], k=rtp[10];
+  const int stride=rtp[11], pad=rtp[12], batch_count=rtp[17];
+  const int first=rtp[13]+band*(32*DIM_M), period=(oh+2)*(ow+2);
+  int batch=first/period;
+  const int pixel=first-batch*period;
+  int y=pixel/(ow+2)-1, x=pixel%(ow+2)-1;
+  const auto* wave=rtp+54;
+  int wave_start=0;
+  while (band>=wave[0]) { wave_start=wave[0]; wave+=2; }
+  const int anchor=wave[1]+(band-wave_start)*rtp[21];
+  const int ty=tap/k, dy=ty-pad, dx=tap-ty*k-pad, pitch=w+2;
+  const int valid_begin=dx<0 ? (-dx+stride-1)/stride : 0;
+  const int valid_end=dx>=w ? 0 : std::min(ow,(w-1-dx)/stride+1);
+  alignas(32) int16_t map[DIM_M];
+  for (int i=0;i<DIM_M;i+=16)
+    aie::store_v(map+i,aie::broadcast<int16_t,16>(-1));
+  for (int i=0;i<DIM_M && batch<batch_count;) {
+    const int run=std::min(DIM_M-i,ow+1-x);
+    const int iy=y*stride+dy;
+    if (y>=0 && y<oh && iy>=0 && iy<h) {
+      const int lo=std::max(x,valid_begin);
+      const int hi=std::min(x+run,valid_end);
+      int row=(batch*(h+2)+iy+1)*pitch+lo*stride+dx+1-anchor;
+      for (int ox=lo;ox<hi;++ox,row+=stride)
+        if (row>=0 && row<WIN_R) map[i+(ox-x)]=row;
+    }
+    i+=run;
+    x=-1;
+    if (++y==oh+1) { y=-1; ++batch; }
+  }
+  const auto saved_rounding=aie::swap_rounding(aie::rounding_mode::conv_even);
+  matmul_window_scratch<DIM_M/8,DIM_K/8,DIM_N/8,8,8,8,WIN_R,bfloat16,false,true>(
+      pWin,pB,pC,rtp[19],false,map,rtp[18]);
+  aie::set_rounding(saved_rounding);
+}
+#endif
 
 #ifdef DENSE_WINDOW_ONLY
 // A dense tile uses the same 16 KiB C allocation as conv: 32x128 FP32
