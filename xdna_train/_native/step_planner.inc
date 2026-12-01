@@ -326,6 +326,7 @@ struct Plan {
   std::map<size_t,max_pool_plan::Operation> stripe_pools;
   std::map<size_t,step_graph::Read> tiled_pools;
   std::map<size_t,spatial_window::Geometry> spatial_convolutions, spatial_backwards;
+  std::map<size_t,dw_stream::Shape> spatial_weight_gradients;
   std::map<size_t,std::array<step_graph::Read,3>> tiled_pool_backwards;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_pools;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_float_pools;
@@ -610,6 +611,19 @@ std::optional<spatial_window::Geometry> spatial_convolution(const Node& n,bool r
   if(out[0]!=shape.batch || out[1]!=w->sizes[reverse?1:0] || out[2]!=recipe->out_height || out[3]!=recipe->out_width)
     return std::nullopt;
   return shape;
+}
+std::optional<dw_stream::Shape> spatial_dw_geometry(const Node& n) {
+  const auto* d=T(n,0);const auto* x=T(n,1);const auto* w=T(n,2);
+  if(n.args.size()<10 || !whole(d) || !whole(x) || !whole(w) || x->sizes[1]!=32 || d->sizes[1]!=32 ||
+     !ints_are(n.args[3],1) || !ints_are(n.args[4],0) || !ints_are(n.args[5],1) || num(n.args[6])!=0 || num(n.args[8])!=1 ||
+     n.args[9].kind!=Value::Bools || n.args[9].bools.size()!=3 || !n.args[9].bools[1] ||
+     n.out.size()<2 || !n.out[1] || !whole(&*n.out[1]))return std::nullopt;
+  const auto k=w->sizes[2];
+  if((k!=2 && k!=4) || w->sizes[3]!=k || w->sizes[0]!=32 || w->sizes[1]!=32 ||
+     d->sizes[0]!=x->sizes[0] || d->sizes[2]!=x->sizes[2]-k+1 || d->sizes[3]!=x->sizes[3]-k+1 ||
+     d->sizes[0]<1 || d->sizes[0]>64 || d->sizes[2]<1 || d->sizes[3]<1 ||
+     d->sizes[2]>4096/d->sizes[0]/d->sizes[3])return std::nullopt;
+  return dw_stream::Shape{32,32,k,k};
 }
 bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2); }
 // A 4x4 stride-2 pad-1 transposed conv backward whose dX the chain computes
@@ -1437,6 +1451,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         pr = producer_of(r, x);
       }
       if (pr != i || x->sid != out->sid) continue;
+      if(spatial_dw_geometry(n))return true;
       const auto native = native_dw_geometry(n);
       if (native && native->work.recipe.strips == 1 && !native->work.recipe.stride2) return true;
       // A 1x1 stride-1 dW (style_net's conv12) is the centre tap of the 3x3
@@ -2101,7 +2116,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       }
     }
     if (check == "convolution_backward") {
-      if (auto native = native_dw_geometry(n))
+      if(auto spatial=spatial_dw_geometry(n); spatial && dataflow.read(size_t(i),0) && dataflow.read(size_t(i),1))
+        p.spatial_weight_gradients.emplace(size_t(i),*spatial);
+      else if (auto native = native_dw_geometry(n))
         p.dw_declarations.push_back({i, gradient_source::dx_operands(i), std::move(*native)});
       else if (auto operands = transformed_dw_operands(n))
         p.dw_declarations.push_back({i, gradient_source::dx_operands(i),
@@ -3609,6 +3626,7 @@ Plan plan_step(const Graph& g,const row_initialization::ReadyParents& ready_pare
       for(const auto& [node,read]:p.tiled_pools)before.push_back(node);
       for(const auto& [node,shape]:p.spatial_convolutions)before.push_back(node);
       for(const auto& [node,shape]:p.spatial_backwards)before.push_back(node);
+      for(const auto& [node,shape]:p.spatial_weight_gradients)before.push_back(node);
       for(const auto& [node,reads]:p.tiled_pool_backwards)before.push_back(node);
       for(const auto& [node,operation]:p.adaptive_pools)before.push_back(node);
       for(const auto& [node,operation]:p.adaptive_float_pools)before.push_back(node);

@@ -34,11 +34,11 @@ class Model(torch.nn.Module):
 
 def forward_backward(model, x, dy):
     if dy is None:
-        return model(x, False), None
+        return (model(x, False),)
     x.requires_grad_()
     y = model(x, True)
-    grad, = torch.autograd.grad(y, x, dy)
-    return y, grad
+    inputs = (x, model.spatial.weight) if model.spatial.weight.requires_grad else (x,)
+    return (y, *torch.autograd.grad(y, inputs, dy))
 
 
 def main():
@@ -46,7 +46,10 @@ def main():
     p.add_argument('out', type=Path)
     p.add_argument('size', type=int, choices=(13, 29, 63))
     p.add_argument('--dx', action='store_true')
+    p.add_argument('--dw', action='store_true')
     a = p.parse_args()
+    if a.dw and not a.dx:
+        p.error('--dw requires --dx to test the joint gradient event')
     torch.manual_seed(7)
     torch.set_num_threads(4)
     xdna_train.register_xdna_device()
@@ -54,6 +57,7 @@ def main():
     from xdna_train.device import _C
 
     model = Model()
+    model.spatial.weight.requires_grad_(a.dw)
     rng = torch.Generator().manual_seed(7)
     x = (torch.randint(-8, 9, (2, 64, a.size, a.size), generator=rng).float() / 32).bfloat16()
     size = a.size - 3
@@ -69,14 +73,14 @@ def main():
         _C.mapped_cpu_timeline()
         _C.record_program_streams(True)
         begin = time.monotonic_ns()
-        y, dx = forward_backward(device, xx, dd)
+        outputs = forward_backward(device, xx, dd)
         xdna_train.synchronize()
         end = time.monotonic_ns()
         timeline = _C.mapped_cpu_timeline()
         cpu = dict(_C.fallback_stats())
         host = dict(_C.host_placement_stats())
         streams = _C.record_program_streams(False)
-        actual = [t.cpu().detach() for t in (y, dx) if t is not None]
+        actual = [t.cpu().detach() for t in outputs]
         parity = [within(t, b.detach(), f.detach()) for t, b, f in zip(actual, bf, fp)]
         routes = [s for event in streams for s in event['streams'] if s['family'] == 'spatial_window']
         records.append(dict(wall_ns=end-begin, timeline=timeline, cpu=cpu, host=host, streams=streams,
@@ -88,6 +92,7 @@ def main():
             torch.save(dict(actual=actual, bf16=bf, fp32=fp, x=x, dy=dy), a.out.with_suffix('.pt'))
             raise AssertionError(parity)
         assert len(routes) == (2 if a.dx else 1), routes
+        assert sum(s['family'] == 'dw_spatial' for event in streams for s in event['streams']) == int(a.dw)
         assert not any(v['non_scalar_calls'] for v in cpu.values()), cpu
 
 
