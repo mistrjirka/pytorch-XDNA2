@@ -45,26 +45,6 @@ The useful matrix math at nominal peak (25 TMAC/s) is only 0.3 / 0.6 / 1.0 / 3.7
 
 **Order.** (1) Overhead diagnosis: compute stub, words-only replay, empty launch and image switch, host gap, and opcode breakdown of the largest streams. (2) Re-audit of every launch over 20k words against `static-dma-audit.md`, including all emitters added since 2026-11-27. (3) Fixes ranked by measured ms. Do not report this item as fixed until indicators 1–5 are measured on a five-zoo gate.
 
-## ⚠ TOP PRIORITY (user, 2026-12-01): instruction streams must not grow with data size
-
-**This is the main reason the NPU is slower than the CPU.** Antipattern 1 is not done. The 2026-11-21 rule ("instructions per op do not grow with tensor size") was fixed only for the items the 27 Nov static audit found (V1–V13). Steady steps still send millions of instruction words. Until every row below meets its target, nothing else may be reported as a performance fix, and no new engine or coverage work starts before this. New engines must pass the growth check (below) before they are wired in.
-
-**Baseline indicators** (steady step 7, build `944ea77`, arm B1, `~/programy/torch-xdna2-evidence/gates/conv-census-next/final-abba/B1/B1/*/run.log`; profile script and chart `~/programy/torch-xdna2-evidence/gates/step-profile-20261201/`):
-
-| Model | Step wall ms | CPU BF16 ms* | Launches/step | Distinct images/step | Instruction words/step | Max words/launch | Launches >20k words | NPU busy ms | NPU idle ms | Matrix math at nominal peak, ms |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| AE | 402 | 62 | 34 | 9 | 6.56M | 508k | 31 | 343 | 59 | 0.3 |
-| ResNet18 | 635 | 95 | 113 | 19 | 10.86M | 523k | 91 | 483 | 152 | 0.6 |
-| U-Net | 527 | 121 | 90 | 13 | 8.48M | 519k | 67 | 433 | 94 | 1.0 |
-| StyleNet | 497 | 392 | 100 | 15 | 7.46M | 522k | 80 | 412 | 85 | 3.7 |
-| VGG11 | 981 | 415 | 62 | 18 | 3.44M | 515k | 32 | 648 | 333 | 2.5 |
-
-\*CPU baselines are to be re-measured under the performance power profile with the same harness (October `docs/performance.md`: ResNet18 CPU 53.7 ms, XDNA 46.6 ms; geomean XDNA 1.21× faster on 12 workloads).
-
-**Targets** (the same table is reported after every performance batch, from the same step and harness):
-- Instruction words per launch are **size-independent**: fixed setup plus a hardware-minimum replay per wave (resident BDs, address patch, queue push, required fences). Each remaining repeat names its hardware bound (BD count, field width). Expected order: a few thousand words per launch, not hundreds of thousands.
-- **Growth check:** for every engine/emitter, the host-only emit at two sizes (≥4× apart in the size-dependent dimension) gives equal words, or a difference fully explained by a named hardware bound. This joins acceptance for new and changed engines and runs in the host tests.
-- Zero launches >20k words without
 ## Goal and constraints
 
 **Original intent (user, 2026-11-21):** the system is *"intended to be faster and more efficient than CPU, with ideally every operation on NPU and not being stalled by host transitions and data preparations."* This restates the original design:
