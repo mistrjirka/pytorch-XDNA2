@@ -19,11 +19,12 @@ import time
 
 from abba_timing import (competing_cpu, compare_replicas, cpu_list, observed_process,
                          performance_profile, power_state)
+from zoo_fixture import vgg_fixture_identity
 
 TESTS = Path(__file__).resolve().parent
 REPO = TESTS.parent
 HARNESS_FILES = ('run_phased_zoo_abba.py', 'run_serial_npu_gate.py', 'run_style_direct_abba.py',
-                 '_main7_cached_native.py', 'abba_timing.py')
+                 '_main7_cached_native.py', 'abba_timing.py', 'zoo_fixture.py')
 ZOO = ('conv_autoencoder', 'resnet18', 'unet', 'style_net', 'vgg11_128')
 ARMS = ('A1', 'B1', 'B2', 'A2')
 STEADY = 12
@@ -78,6 +79,33 @@ def workloads(config, phase, focus=None):
     return (*names, *(name for name in config['models'] if name not in ZOO and name not in unsupported))
 
 
+def fixture_steps(phase, model, check_step, warmup_steps):
+    if phase in ARMS:
+        return warmup_steps + STEADY
+    # The untimed zoo pass also visits the regular post-checkpoint planner.
+    return warmup_steps + 2 if model in ZOO else check_step
+
+
+def preflight_references(config, phases, warmup_steps, focus):
+    required_steps = {}
+    for phase in phases:
+        for model in workloads(config, phase, focus):
+            steps = fixture_steps(phase, model, config['models'][model]['check_step'], warmup_steps)
+            required_steps[model] = max(required_steps.get(model, 0), steps)
+    for model, total in required_steps.items():
+        reference = config['models'][model]
+        for backend in ('cpu_bf16', 'cpu_fp32'):
+            root = Path(reference['directory']).expanduser() / backend
+            for s in (1, reference['check_step']):
+                (root/f'step-{s}'/'index.json').resolve(strict=True)
+            if model == 'vgg11_128':
+                if json.loads((root/'fixture.json').read_text()) != vgg_fixture_identity():
+                    raise ValueError(f'wrong VGG reference fixture: {root}')
+                losses = json.loads((root/'losses.json').read_text())
+                if not all(str(s) in losses for s in range(1, total+1)):
+                    raise ValueError(f'VGG reference needs losses through step {total}: {root}')
+
+
 def receipt(log, supervisor, *, cache_only, steady, total):
     if supervisor['exit_status'] or (cache_only and (supervisor['compiler_active_s'] != 0 or
                                                      any(marker in log for marker in COMPILER_MARKERS))):
@@ -125,9 +153,7 @@ def run_fixture(out, phase, model, config, cpus, power, warmup_steps, harness, b
     library = Path(build['native']).expanduser().resolve(strict=True)
     refs = Path(reference['directory']).expanduser().resolve(strict=True)
     check = reference['check_step']
-    # The untimed zoo pass also visits the regular post-checkpoint planner.
-    # Coverage-only fixtures need only the strict checks, once per build.
-    total = warmup_steps + STEADY if cache_only else warmup_steps + 2 if model in ZOO else check
+    total = fixture_steps(phase, model, check, warmup_steps)
     steady = range(warmup_steps+1, total+1) if cache_only else ()
     issue = out/'unexpected-compiler-request'
     options = ['--expected-design', build['design']]
@@ -211,6 +237,8 @@ def main():
     if any(v['check_step'] > warmup for v in config['models'].values()):
         parser.error('numerical checkpoints must precede the measured window')
     cpus = cpu_list(config['timing']['cpus'])
+    phases = (args.phase,) if args.phase else ('warm-A', 'warm-B', *ARMS)
+    preflight_references(config, phases, warmup, args.focus)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     tag = args.phase or 'all'
@@ -220,7 +248,7 @@ def main():
     started = time.monotonic()
     try:
         with performance_profile(cpus, args.output/f'power-{tag}.json') as power:
-            for phase in (args.phase,) if args.phase else ('warm-A', 'warm-B', *ARMS):
+            for phase in phases:
                 statuses[phase] = {}
                 for model in workloads(config, phase, args.focus):
                     report, timings = run_fixture(args.output/phase/model, phase, model, config, cpus, power, warmup,

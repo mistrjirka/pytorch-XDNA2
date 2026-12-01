@@ -1,6 +1,10 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from run_phased_zoo_abba import ARMS, ZOO, receipt, workloads
+from run_phased_zoo_abba import ARMS, ZOO, preflight_references, receipt, workloads
+from zoo_fixture import vgg_fixture_identity
 
 
 def fixture_log(total):
@@ -37,6 +41,22 @@ class TestPhasedZooAbba(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'compiler'):
             receipt(fixture_log(17), dict(exit_status=0, compiler_active_s=.01, fixture_elapsed_s=1),
                     cache_only=True, steady=range(6, 18), total=17)
+
+    def test_short_reference_fails_before_a_full_gate_but_can_warm(self):
+        with TemporaryDirectory() as temporary:
+            refs = Path(temporary)
+            for backend in ('cpu_bf16', 'cpu_fp32'):
+                root = refs / backend
+                for s in (1, 4):
+                    checkpoint = root / f'step-{s}'
+                    checkpoint.mkdir(parents=True)
+                    (checkpoint/'index.json').write_text('[]')
+                (root/'fixture.json').write_text(json.dumps(vgg_fixture_identity()))
+                (root/'losses.json').write_text(json.dumps({s: 1. for s in range(1, 9)}))
+            config = {'models': {'vgg11_128': {'directory': str(refs), 'check_step': 4}}}
+            preflight_references(config, ('warm-B',), 5, 'vgg11_128')
+            with self.assertRaisesRegex(ValueError, 'through step 17'):
+                preflight_references(config, ('warm-B', *ARMS), 5, 'vgg11_128')
 
     def test_missing_steady_step_is_rejected(self):
         with self.assertRaisesRegex(ValueError, 'incomplete'):
