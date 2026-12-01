@@ -261,7 +261,8 @@ void spatial_window_mac(const bfloat16 *__restrict pWin,
   int wave_start=0;
   while (band>=wave[0]) { wave_start=wave[0]; wave+=2; }
   const int anchor=wave[1]+(band-wave_start)*rtp[21];
-  const int ty=tap/k, dy=ty-pad, dx=tap-ty*k-pad, pitch=w+2;
+  const int spacing=rtp[14];
+  const int ty=tap/k, dy=ty*spacing-pad, dx=(tap-ty*k)*spacing-pad, pitch=w+2;
   const int valid_begin=dx<0 ? (-dx+stride-1)/stride : 0;
   const int valid_end=dx>=w ? 0 : std::min(ow,(w-1-dx)/stride+1);
   alignas(32) int16_t map[DIM_M];

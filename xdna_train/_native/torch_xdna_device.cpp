@@ -13542,7 +13542,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   std::map<size_t,max_pool_plan::Operation> stripe_pools;
   std::map<size_t,step_graph::Read> tiled_pools;
   std::map<size_t,spatial_window::Geometry> spatial_convolutions, spatial_backwards;
-  std::map<size_t,dw_stream::Shape> spatial_weight_gradients;
+  std::map<size_t,spatial_window::WeightGradient> spatial_weight_gradients;
   std::map<size_t,grouped_spatial::Geometry> grouped_forwards, grouped_backwards, grouped_weight_gradients;
   std::map<size_t,std::array<step_graph::Read,3>> tiled_pool_backwards;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_pools;

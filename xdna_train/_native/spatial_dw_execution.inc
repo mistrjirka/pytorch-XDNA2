@@ -7,7 +7,7 @@ const ExecutorContract contract{"spatial dW","npu_spatial_dw.metadata","npu_spat
 struct Exec final : ExecBase {
   static constexpr std::array<size_t,2> operands{1,0};
   size_t node;
-  dw_stream::Shape weight_shape;
+  spatial_window::WeightGradient geometry;
   std::array<step_graph::Read,2> reads;
   std::unordered_map<size_t,LazyResult>& lazy;
   std::array<std::optional<window_inputs::RowStorage>,2> layouts;
@@ -16,10 +16,11 @@ struct Exec final : ExecBase {
   std::array<size_t,2> offsets{};
   at::Tensor result;
 
-  Exec(size_t event,dw_stream::Shape weight,const std::vector<std::shared_ptr<DeferredNode>>& nodes,
+  Exec(size_t event,spatial_window::WeightGradient shape,const std::vector<std::shared_ptr<DeferredNode>>& nodes,
        std::shared_ptr<const step_graph::Dataflow> flow,std::unordered_map<size_t,LazyResult>& lazy)
-      : ExecBase(nodes,1,spatial_dw_exec::contract,std::move(flow)),node(event),weight_shape(weight),
+      : ExecBase(nodes,1,spatial_dw_exec::contract,std::move(flow)),node(event),geometry(shape),
         reads{*provenance->read(event,operands[0]),*provenance->read(event,operands[1])},lazy(lazy) {}
+  std::string family() const { return geometry.dilation==1 ? "dw_spatial" : "dw_dilated"; }
   bool prepare_metadata() override{return true;}
   void declare_values(row_declarations::Table&) const override {}
   void require_saved_sources(SavedSources& store,size_t consumer,size_t) const override {
@@ -39,7 +40,7 @@ struct Exec final : ExecBase {
       }
       if(!layouts[i] || (layouts[i]->row_stride!=64 && layouts[i]->row_stride!=128))return;
     }
-    program_stages.emplace_back(program_stream::catalogue().select("dw_spatial",std::nullopt).needs);
+    program_stages.emplace_back(program_stream::catalogue().select(family(),std::nullopt).needs);
   }
   bool sources_ready()const override {
     for(size_t i=0;i<reads.size();++i)
@@ -68,6 +69,7 @@ struct Exec final : ExecBase {
       offsets[i]=*offset;
       flush_for_npu_read(*sources[i]->rows.npu,"spatial dW input");
     }
+    const auto& weight_shape=geometry.weight;
     result=xdna_empty_like_shape({c10::SymInt(weight_shape[0]),c10::SymInt(weight_shape[1]),
                                  c10::SymInt(weight_shape[2]),c10::SymInt(weight_shape[3])},at::kBFloat16);
     prepare_npu_output(result);
@@ -76,11 +78,13 @@ struct Exec final : ExecBase {
   void lower() {
     const auto& x=reads[0].view.sizes;
     const auto n=[](auto value){return std::to_string(value);};
-    const auto b=n(x[0]),h=n(x[2]),w=n(x[3]),k=n(weight_shape[2]);
+    const auto b=n(x[0]),h=n(x[2]),w=n(x[3]),k=n(geometry.weight[2]),d=n(geometry.dilation);
     const auto xs=n(layouts[0]->row_stride),ds=n(layouts[1]->row_stride);
-    const auto family=std::string("dw_spatial");
-    stream.push_back({family,program_stream::catalogue().submission_key(family,"b"+b+"_h"+h+"_w"+w+"_k"+k+"_x"+xs+"_d"+ds),
-                      "--batch "+b+" --height "+h+" --width "+w+" --kernel "+k+" --x-stride "+xs+" --dy-stride "+ds});
+    const auto name=family();
+    const auto key=geometry.dilation==1 ? "b"+b+"_h"+h+"_w"+w+"_k"+k+"_x"+xs+"_d"+ds : b+"_"+h+"_"+w+"_"+d+"_"+xs+"_"+ds;
+    const auto mode=geometry.dilation==1 ? " --kernel "+k : " --dilation "+d;
+    stream.push_back({name,program_stream::catalogue().submission_key(name,key),
+                      "--batch "+b+" --height "+h+" --width "+w+mode+" --x-stride "+xs+" --dy-stride "+ds});
   }
   bool load_programs(){return load_selected_stream(0);}
   bool run_prerequisites(){return true;}
@@ -101,7 +105,7 @@ struct Exec final : ExecBase {
   }
   bool run()override{return execution_pipeline::run(*this);}
 };
-inline std::unique_ptr<ExecBase> prepare(size_t node,dw_stream::Shape weight,
+inline std::unique_ptr<ExecBase> prepare(size_t node,spatial_window::WeightGradient weight,
     const std::vector<std::shared_ptr<DeferredNode>>& order,std::shared_ptr<const step_graph::Dataflow> flow,
     std::unordered_map<size_t,LazyResult>& lazy){
   return chain_exec::prepare<Exec>(contract,node,weight,order,std::move(flow),std::ref(lazy));

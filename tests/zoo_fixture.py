@@ -12,7 +12,7 @@ def zoo_adam_lr(model: str) -> float:
 
 
 def uses_seeded_sum(model: str) -> bool:
-    return model in ('tiny_k4', 'mobile_depthwise', 'regnet_grouped')
+    return model in ('tiny_k4', 'mobile_depthwise', 'regnet_grouped', 'aspp_dilated')
 
 
 def zoo_loss_input(model: str, output):

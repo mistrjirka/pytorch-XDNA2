@@ -28,8 +28,8 @@ struct Exec final : ExecBase {
        std::shared_ptr<const step_graph::Dataflow> flow,std::unordered_map<size_t,LazyResult>* backwards)
       : ExecBase(nodes,1,spatial_window_exec::contract,std::move(flow)),node(event),
         read(*provenance->read(event,0)),geometry(shape),backward_results(backwards),
-        grid(geometry.batch,conv_input_geometry::output_axis(geometry.in_height,geometry.kernel,geometry.stride,geometry.padding),
-             conv_input_geometry::output_axis(geometry.in_width,geometry.kernel,geometry.stride,geometry.padding)),
+        grid(geometry.batch,conv_input_geometry::output_axis(geometry.in_height,geometry.span(),geometry.stride,geometry.padding),
+             conv_input_geometry::output_axis(geometry.in_width,geometry.span(),geometry.stride,geometry.padding)),
         cin(read.view.sizes.at(1)),cout(output_view(node,0)->sizes.at(1)),
         output(grid.output_plan(R::ceil_div(grid.m_total,spatial_window::kGroupRows)*spatial_window::kGroupRows,128)) {
     // The device writes the entire padded prefix, including the leading

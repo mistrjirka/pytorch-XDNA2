@@ -59,6 +59,7 @@ class SpatialStream:
     cout: int
     advance: int
     bands: str
+    dilation: int = 1
 
     def describe(self,*,with_bias=False):
         from mapped_weight_pack import compact_key
@@ -67,12 +68,14 @@ class SpatialStream:
         from aie.dialects.aiex import v8bfp16ebs8
         import conv3x3w as cw
         from window_stream import create_window_stream
+        span = (self.kernel-1)*self.dilation+1
         if (min(self.batch,self.height,self.width,self.kernel,self.stride,self.cin,self.cout) < 1 or
-                self.kernel > 4 or not 0 <= self.padding < self.kernel or self.in_stride not in (64,128) or
-                self.cin > 64 or self.cout > 128 or self.advance < 0 or self.advance*self.in_stride//2 >= 1<<20):
+                self.kernel > 4 or self.dilation not in (1,2,4) or not 0 <= self.padding < span or
+                self.in_stride not in (64,128) or self.cin > 64 or self.cout > 128 or
+                self.advance < 0 or self.advance*self.in_stride//2 >= 1<<20):
             raise ValueError('invalid direct spatial window geometry')
-        oh=(self.height+2*self.padding-self.kernel)//self.stride+1
-        ow=(self.width+2*self.padding-self.kernel)//self.stride+1
+        oh=(self.height+2*self.padding-span)//self.stride+1
+        ow=(self.width+2*self.padding-span)//self.stride+1
         if min(oh,ow)<1:
             raise ValueError('empty spatial convolution result')
         step=cw.ROWS*cw.COLS*TILE_ROWS
@@ -102,7 +105,7 @@ class SpatialStream:
             for col in range(cw.COLS):
                 words={0:groups,21:self.advance,cw.RTP_BDROP:0}
                 words.update(enumerate((self.height,self.width,oh,ow,self.kernel,self.stride,self.padding,
-                                        (col*cw.ROWS+row)*TILE_ROWS,0,0,0,self.batch,
+                                        (col*cw.ROWS+row)*TILE_ROWS,self.dilation,0,0,self.batch,
                                         ((self.cin+31)//32)*4,((self.cout+15)//16)*2),start=6))
                 end=0
                 for i,(count,bases) in enumerate(waves):
@@ -132,4 +135,6 @@ class SpatialStream:
                   groups=groups,wp=ow+2,chunks=1,in_cin=self.in_stride,slots=1)
         # Shared interval tables are safe to reuse only for identical wave and tensor geometry.
         prefix='_'.join(str(getattr(self,k)) for k in ('batch','height','width','kernel','stride','padding','in_stride','cin','cout','advance'))
+        if self.dilation != 1:
+            prefix += f'_d{self.dilation}'
         return prefix+'_'+compact_key(self.bands),opts

@@ -17,8 +17,9 @@ using namespace spatial_window;
 void verify(Geometry g) {
   const auto plan=make(g,64,10240);
   assert(plan);
-  const auto out_h=(g.in_height+2*g.padding-g.kernel)/g.stride+1;
-  const auto out_w=(g.in_width+2*g.padding-g.kernel)/g.stride+1;
+  const auto receptive_field=1+(g.kernel-1)*g.dilation;
+  const auto out_h=(g.in_height+2*g.padding-receptive_field)/g.stride+1;
+  const auto out_w=(g.in_width+2*g.padding-receptive_field)/g.stride+1;
   assert(plan->out_height==out_h && plan->out_width==out_w);
   const int64_t op=out_w+2, ip=g.in_width+2;
   const int64_t oa=(out_h+2)*op, ia=(g.in_height+2)*ip;
@@ -37,7 +38,7 @@ void verify(Geometry g) {
           if(b>=g.batch || y<0 || y>=out_h || x<0 || x>=out_w) continue;
           for(int64_t dy=0; dy<g.kernel; ++dy)
             for(int64_t dx=0; dx<g.kernel; ++dx) {
-              const auto iy=y*g.stride+dy-g.padding, ix=x*g.stride+dx-g.padding;
+              const auto iy=y*g.stride+dy*g.dilation-g.padding, ix=x*g.stride+dx*g.dilation-g.padding;
               if(iy<0 || iy>=g.in_height || ix<0 || ix>=g.in_width) continue;
               const auto src=b*ia+(iy+1)*ip+ix+1;
               assert(anchor<=src && src<anchor+kWindow);
@@ -46,7 +47,8 @@ void verify(Geometry g) {
             }
         }
         const auto interval=tile_extent(*plan,first);
-        assert(interval.begin==first_used && interval.end==last_used);
+        if(g.dilation==1) assert(interval.begin==first_used && interval.end==last_used);
+        else if(last_used) assert(interval.begin<=first_used && interval.end>=last_used);
       }
   }
   assert(group==plan->groups && group*kGroupRows>=g.batch*oa);
@@ -69,6 +71,11 @@ int main() {
   }
   verify({2,20,16,5,2,4});
   verify({3,9,13,2,2,1});
+  for(const int64_t rate:{2,4}) {
+    verify({2,16,16,3,1,rate,rate});
+    verify({2,24,24,3,1,rate,rate});
+  }
+  assert(!make({2,24,24,3,1,3,3},64,16384));
   assert(!make({2,13,13,4,1,4},64,16384));
   assert(!make({2,63,63,4,1,0},64,288));
   assert(!make({2,63,63,4,1,0},63,10240));

@@ -3,6 +3,7 @@ from shared_program import ImageEngine, PreparedEngine
 from spatial_window import spatial_window_engine, spatial_window_bias_engine
 from grouped_spatial import depthwise_window_engine, depthwise_dw_engine, grouped_window_engine, grouped_dw_engine
 from spatial_dw import spatial_dw_engine
+from dilated_dw import dilated_dw_engine
 
 
 def window_engine(selection=None, *, program="base"):

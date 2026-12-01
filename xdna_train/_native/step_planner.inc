@@ -327,7 +327,7 @@ struct Plan {
   std::map<size_t,max_pool_plan::Operation> stripe_pools;
   std::map<size_t,step_graph::Read> tiled_pools;
   std::map<size_t,spatial_window::Geometry> spatial_convolutions, spatial_backwards;
-  std::map<size_t,dw_stream::Shape> spatial_weight_gradients;
+  std::map<size_t,spatial_window::WeightGradient> spatial_weight_gradients;
   std::map<size_t,grouped_spatial::Geometry> grouped_forwards, grouped_backwards, grouped_weight_gradients;
   std::map<size_t,std::array<step_graph::Read,3>> tiled_pool_backwards;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_pools;
@@ -597,7 +597,7 @@ std::string conv_reason(const Node& n) {
 std::optional<spatial_window::Geometry> spatial_convolution(const Node& n,bool reverse) {
   const auto* x=T(n,0);const auto* w=T(n,reverse?2:1);
   if(n.args.size()<9 || !whole(x) || !whole(w) || x->sizes[1]!=w->sizes[reverse?0:1] ||
-     x->sizes[1]>64 || w->sizes[reverse?1:0]>128 || !ints_are(n.args[5],1) || num(n.args[6])!=0 || num(n.args[8])!=1)
+     x->sizes[1]>64 || w->sizes[reverse?1:0]>128 || n.args[5].ints.size()!=2 || num(n.args[6])!=0 || num(n.args[8])!=1)
     return std::nullopt;
   if (reverse) {
     if(n.args.size()<10 || n.args[9].kind!=Value::Bools || n.args[9].bools.size()!=3 || !n.args[9].bools[0])
@@ -609,9 +609,11 @@ std::optional<spatial_window::Geometry> spatial_convolution(const Node& n,bool r
   const auto k=w->sizes[2];
   if(k<1 || k>4 || w->sizes[3]!=k || n.args[3].ints.size()!=2 || n.args[4].ints.size()!=2)
     return std::nullopt;
-  const auto s=n.args[3].ints[0],p=n.args[4].ints[0];
-  if(s<1 || (reverse && s!=1) || !ints_are(n.args[3],s) || p<0 || p>=k || !ints_are(n.args[4],p))return std::nullopt;
-  spatial_window::Geometry shape{x->sizes[0],x->sizes[2],x->sizes[3],k,s,reverse?k-1-p:p};
+  const auto s=n.args[3].ints[0],p=n.args[4].ints[0],d=n.args[5].ints[0];
+  if(!ints_are(n.args[5],d) || (d!=1 && ((d!=2 && d!=4) || k!=3 || s!=1))) return std::nullopt;
+  const auto last=(k-1)*d;
+  if(s<1 || (reverse && s!=1) || !ints_are(n.args[3],s) || p<0 || p>last || !ints_are(n.args[4],p))return std::nullopt;
+  spatial_window::Geometry shape{x->sizes[0],x->sizes[2],x->sizes[3],k,s,reverse?last-p:p,d};
   const auto recipe=spatial_window::make(shape,64,1<<20);
   if(!recipe || n.out.empty() || !n.out[0] || !whole(&*n.out[0])) return std::nullopt;
   const auto& out=n.out[0]->sizes;
@@ -640,18 +642,22 @@ std::optional<grouped_spatial::Geometry> group_geometry(const Node& n,bool backw
     return std::nullopt;
   return geometry;
 }
-std::optional<dw_stream::Shape> spatial_dw_geometry(const Node& n) {
+std::optional<spatial_window::WeightGradient> spatial_dw_geometry(const Node& n) {
   const auto* d=T(n,0);const auto* x=T(n,1);const auto* w=T(n,2);
   if(n.args.size()<10 || !whole(d) || !whole(x) || !whole(w) || x->sizes[1]!=32 || d->sizes[1]!=32 ||
-     !ints_are(n.args[3],1) || !ints_are(n.args[4],0) || !ints_are(n.args[5],1) || num(n.args[6])!=0 || num(n.args[8])!=1 ||
+     !ints_are(n.args[3],1) || n.args[5].ints.size()!=2 || num(n.args[6])!=0 || num(n.args[8])!=1 ||
      n.args[9].kind!=Value::Bools || n.args[9].bools.size()!=3 || !n.args[9].bools[1] ||
      n.out.size()<2 || !n.out[1] || !whole(&*n.out[1]))return std::nullopt;
-  const auto k=w->sizes[2];
-  if((k!=2 && k!=4) || w->sizes[3]!=k || w->sizes[0]!=32 || w->sizes[1]!=32 ||
-     d->sizes[0]!=x->sizes[0] || d->sizes[2]!=x->sizes[2]-k+1 || d->sizes[3]!=x->sizes[3]-k+1 ||
-     d->sizes[0]<1 || d->sizes[0]>64 || d->sizes[2]<1 || d->sizes[3]<1 ||
-     d->sizes[2]>4096/d->sizes[0]/d->sizes[3])return std::nullopt;
-  return dw_stream::Shape{32,32,k,k};
+  const auto k=w->sizes[2], dilation=n.args[5].ints[0];
+  if(w->sizes[3]!=k || w->sizes[0]!=32 || w->sizes[1]!=32 || !ints_are(n.args[5],dilation) ||
+     d->sizes[0]!=x->sizes[0] || d->sizes[0]<1) return std::nullopt;
+  if(dilation!=1) {
+    if(k!=3 || (dilation!=2 && dilation!=4) || !ints_are(n.args[4],dilation) || x->sizes!=d->sizes ||
+       x->sizes[0]>2 || x->sizes[2]<8 || x->sizes[2]>32 || x->sizes[3]<8 || x->sizes[3]>32) return std::nullopt;
+  } else if((k!=2 && k!=4) || !ints_are(n.args[4],0) || d->sizes[2]!=x->sizes[2]-k+1 ||
+            d->sizes[3]!=x->sizes[3]-k+1 || d->sizes[0]>64 || d->sizes[2]<1 || d->sizes[3]<1 ||
+            d->sizes[2]>4096/d->sizes[0]/d->sizes[3]) return std::nullopt;
+  return spatial_window::WeightGradient{{32,32,k,k},dilation};
 }
 bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2); }
 // A 4x4 stride-2 pad-1 transposed conv backward whose dX the chain computes
@@ -1555,12 +1561,15 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     }
     return true;
   };
-  const auto dx_read_by_grouped = [&](int producer) {
+  const auto dx_read_by_direct_spatial = [&](int producer) {
     for(int node=producer+1;node<nn;++node) {
       const auto* read=dataflow.read(size_t(node),0);
       if(!read || read->writer()!=producer || dataflow.output(*read)!=0)continue;
-      if(g[size_t(node)].op=="aten::convolution_backward_overrideable." && group_geometry(g[size_t(node)],true))
-        return true;
+      const auto& consumer=g[size_t(node)];
+      if(consumer.op!="aten::convolution_backward_overrideable.")continue;
+      if(group_geometry(consumer,true))return true;
+      if(const auto shape=spatial_convolution(consumer,true); shape && shape->dilation!=1)return true;
+      if(const auto dw=spatial_dw_geometry(consumer); dw && dw->dilation!=1)return true;
     }
     return false;
   };
@@ -3317,7 +3326,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // A dX read in channel slices, or only by max pool backwards (unet's
       // and vgg's encoder: the pool backward reads the Dx rows; an act
       // backward reading the dX fuses it instead).
-      if (int b = read_sliced(i) || dx_read_only_by_pool_backward(i) || dx_read_by_grouped(i) ? dz_of(i) : -1; b >= 0) {
+      if (int b = read_sliced(i) || dx_read_only_by_pool_backward(i) || dx_read_by_direct_spatial(i) ? dz_of(i) : -1; b >= 0) {
         st.kind = Kind::Dx;
         st.result_recipe.publication = backward_results::DxRows{};
         st.result_recipe.sources = {{i, LazyResult::DwOnly}};
@@ -3337,7 +3346,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         st.gradient_inputs = gradient_source::dense(b, false, gradient_source::dx_operands(i));
         if (place(st, "bwd", grid_of(*T(n, 1)), {b}, low->needs) >= 0) why = "";
       } else if (conv_bwd_ok(n) && dz_of(i) < 0 && whole(T(n, 0)) &&
-                 (dx_read_only_by_pool_backward(i) || read_sliced(i) || dx_read_by_grouped(i) || dx_unfused(i))) {
+                 (dx_read_only_by_pool_backward(i) || read_sliced(i) || dx_read_by_direct_spatial(i) || dx_unfused(i))) {
         // A finished dY (a loss gradient part) whose dX only max pool
         // backwards read (lab04's perceptual VGG), that is read in channel
         // slices (a cat's sources, run_conv_multi_source) or that no reader
@@ -3450,7 +3459,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
               const dw_stream::Shape weight{shape->cout,shape->cin,shape->kernel,shape->kernel};
               const auto spatial = p.spatial_weight_gradients.find(dw->producer);
               const auto grouped = p.grouped_weight_gradients.find(dw->producer);
-              spatial_gradient = (spatial != p.spatial_weight_gradients.end() && spatial->second == weight) ||
+              spatial_gradient = (spatial != p.spatial_weight_gradients.end() && spatial->second.weight == weight) ||
                                  (grouped != p.grouped_weight_gradients.end() && grouped->second.weight() == weight);
               flat_source = spatial_gradient;
               for (const auto& declared : p.dw_declarations)

@@ -21,6 +21,12 @@ inline constexpr int64_t kOuterStrideWords = 1 << 20;
 
 struct Geometry {
   int64_t batch, in_height, in_width, kernel, stride, padding;
+  int64_t dilation = 1;
+  int64_t span() const { return (kernel-1)*dilation+1; }
+};
+struct WeightGradient {
+  std::array<int64_t,4> weight;
+  int64_t dilation = 1;
 };
 struct Wave {
   int64_t groups = 0;
@@ -48,6 +54,7 @@ struct Plan {
     for(auto field:{geometry.batch,geometry.in_height,geometry.in_width,geometry.kernel,geometry.stride,
                     geometry.padding,row_stride,cin,cout,group_advance})
       out+=std::to_string(field)+'_';
+    if (geometry.dilation!=1) out+="d"+std::to_string(geometry.dilation)+'_';
     return out+parameter_matrix::compact_key(bands());
   }
   std::string args(int64_t cin,int64_t cout) const {
@@ -55,7 +62,7 @@ struct Plan {
     return "--batch "+n(geometry.batch)+" --height "+n(geometry.in_height)+" --width "+n(geometry.in_width)+
            " --kernel "+n(geometry.kernel)+" --stride "+n(geometry.stride)+" --padding "+n(geometry.padding)+
            " --in-stride "+n(row_stride)+" --cin "+n(cin)+" --cout "+n(cout)+" --advance "+n(group_advance)+
-           " --bands "+bands();
+           " --bands "+bands()+(geometry.dilation==1 ? "" : " --dilation "+n(geometry.dilation));
   }
 
   // This is a geometry/capacity guard only. The caller must additionally
@@ -78,7 +85,10 @@ inline Extent tile_extent(const Plan& plan, int64_t first) {
   const auto op=plan.out_width+2, ip=g.in_width+2;
   const auto oa=(plan.out_height+2)*op, ia=(g.in_height+2)*ip;
   const auto end=std::min(first+kTile,g.batch*oa);
-  const auto first_live_x=std::max<int64_t>(0,-conv_input_geometry::floor_div(g.kernel-1-g.padding,g.stride));
+  // Clipping the endpoints of the full tap span may keep unused rows,
+  // but must cover every in-bounds point of the dilated grid.
+  const auto tap_end=g.span()-1;
+  const auto first_live_x=std::max<int64_t>(0,-conv_input_geometry::floor_div(tap_end-g.padding,g.stride));
   const auto last_live_x=std::min(plan.out_width-1,(g.in_width-1+g.padding)/g.stride);
   Extent span{plan.input_rows,0};
   for (auto position=first;position<end;) {
@@ -87,10 +97,10 @@ inline Extent tile_extent(const Plan& plan, int64_t first) {
     const auto count=std::min(end-position,op-(ox+1));
     const auto lo=std::max(ox,first_live_x), hi=std::min(ox+count-1,last_live_x);
     const auto iy=oy*g.stride-g.padding;
-    if (oy>=0 && oy<plan.out_height && lo<=hi && iy<g.in_height && iy+g.kernel>0) {
+    if (oy>=0 && oy<plan.out_height && lo<=hi && iy<g.in_height && iy+tap_end>=0) {
       const auto x0=std::max<int64_t>(0,lo*g.stride-g.padding);
-      const auto x1=std::min(g.in_width-1,hi*g.stride-g.padding+g.kernel-1);
-      const auto y0=std::max<int64_t>(0,iy), y1=std::min(g.in_height-1,iy+g.kernel-1);
+      const auto x1=std::min(g.in_width-1,hi*g.stride-g.padding+tap_end);
+      const auto y0=std::max<int64_t>(0,iy), y1=std::min(g.in_height-1,iy+tap_end);
       span.begin=std::min(span.begin,sample*ia+(y0+1)*ip+x0+1);
       span.end=std::max(span.end,sample*ia+(y1+1)*ip+x1+2);
     }
@@ -106,17 +116,19 @@ inline Extent tile_extent(const Plan& plan, int64_t first) {
 // producer's raster or changing how tensor versions are tracked.
 inline std::optional<Plan> make(const Geometry& g, int64_t row_stride, int64_t guarded_rows) {
   if ((row_stride!=64 && row_stride!=128) || g.batch<=0 || g.in_height<=0 || g.in_width<=0 ||
-      g.padding<0 || g.padding>=g.kernel || g.stride<=0) return std::nullopt;
+      g.kernel<1 || (g.dilation!=1 && g.dilation!=2 && g.dilation!=4) ||
+      g.padding<0 || g.stride<=0) return std::nullopt;
   // The shim outer iteration stride is in whole words. Use the same
   // representable range for geometry controls before taking any products.
   for (auto value : {g.batch,g.in_height,g.in_width,g.kernel,g.stride})
     if (value>=kOuterStrideWords) return std::nullopt;
-  if (g.in_height+2*g.padding<g.kernel || g.in_width+2*g.padding<g.kernel) return std::nullopt;
+  if (g.padding>=g.span() || g.in_height+2*g.padding<g.span() || g.in_width+2*g.padding<g.span())
+    return std::nullopt;
   Plan plan{};
   plan.geometry=g;
   plan.row_stride=row_stride;
-  plan.out_height=conv_input_geometry::output_axis(g.in_height,g.kernel,g.stride,g.padding);
-  plan.out_width=conv_input_geometry::output_axis(g.in_width,g.kernel,g.stride,g.padding);
+  plan.out_height=conv_input_geometry::output_axis(g.in_height,g.span(),g.stride,g.padding);
+  plan.out_width=conv_input_geometry::output_axis(g.in_width,g.span(),g.stride,g.padding);
   constexpr auto max_output_rows=kMaxWaves*kMaxWaveGroups*kGroupRows;
   if (plan.out_height+2>max_output_rows/g.batch/(plan.out_width+2)) return std::nullopt;
   const auto out_rows=g.batch*(plan.out_height+2)*(plan.out_width+2);

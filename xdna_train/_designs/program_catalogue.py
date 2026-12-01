@@ -33,6 +33,7 @@ IMAGE_ENGINES = {
     "spatial_window_bias": ImageEngineSpec("spatial_window_bias", "spatial_window_bias_engine", "spatial_window_bias_", "spatial_window_bias:"),
     "dw": ImageEngineSpec("conv3x3w_dw", "dw_engine", "dw_", "dw:"),
     "dw_spatial": ImageEngineSpec("dw_spatial", "spatial_dw_engine", "dw_spatial_", "dw_spatial:"),
+    "dw_dilated": ImageEngineSpec("dw_dilated", "dilated_dw_engine", "dw_dilated_", "dw_dilated:"),
     "state": ImageEngineSpec("adam", "optimizer_engine", "adam_", "adam:"),
     "dense_adam": ImageEngineSpec("dense_adam", "dense_optimizer_engine", "dense_adam_", "dense_adam:"),
     "conv_adam": ImageEngineSpec("conv_adam", "conv_optimizer_engine", "conv_adam_", "conv_adam:"),
@@ -94,6 +95,11 @@ class SpatialDwRequest:
 
     def to_dict(self):
         return {'engine': self.name}
+
+
+@dataclass(frozen=True)
+class DilatedDwRequest(SpatialDwRequest):
+    name = 'dw_dilated'
 
 
 @dataclass(frozen=True)
@@ -319,6 +325,8 @@ def parse_engine(value):
         return SpatialWindowBiasRequest()
     if name == 'dw_spatial':
         return SpatialDwRequest()
+    if name == 'dw_dilated':
+        return DilatedDwRequest()
     if name in GROUPED_SPATIAL:
         return GroupedSpatialRequest(name)
     if name == "state":

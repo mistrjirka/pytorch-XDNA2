@@ -98,6 +98,9 @@ def create_program_stream(request, family, options):
     if engine.name=='dw_spatial':
         from spatial_dw import SpatialDwStream
         return SpatialDwStream(**bind_stream_options(SpatialDwStream,options)).stream()
+    if engine.name=='dw_dilated':
+        from dilated_dw import DilatedDwStream
+        return DilatedDwStream(**bind_stream_options(DilatedDwStream,options)).stream()
 
     from grouped_spatial import FAMILIES, GroupedSpatialStream
     if engine.name in FAMILIES:
@@ -1031,15 +1034,18 @@ def main():
         command=kinds.add_parser(family)
         for name in inspect.signature(GroupedSpatialStream).parameters:
             if name!='name': command.add_argument('--'+name.replace('_','-'),type=int,required=True)
-    dw_spatial=kinds.add_parser('dw_spatial')
     from spatial_dw import SpatialDwStream
-    for name in inspect.signature(SpatialDwStream).parameters:
-        dw_spatial.add_argument('--'+name.replace('_','-'),type=int,required=True)
+    from dilated_dw import DilatedDwStream
+    for family, spec in (('dw_spatial', SpatialDwStream), ('dw_dilated', DilatedDwStream)):
+        command=kinds.add_parser(family)
+        for name in inspect.signature(spec).parameters:
+            command.add_argument('--'+name.replace('_','-'),type=int,required=True)
     from spatial_window import SpatialStream
     for family in ('spatial_window','spatial_window_bias'):
         spatial=kinds.add_parser(family)
-        for name in inspect.signature(SpatialStream).parameters:
-            spatial.add_argument('--'+name.replace('_','-'),type=str if name=='bands' else int,required=True)
+        for name, parameter in inspect.signature(SpatialStream).parameters.items():
+            flags = dict(required=True) if parameter.default is inspect.Parameter.empty else dict(default=parameter.default)
+            spatial.add_argument('--'+name.replace('_','-'),type=str if name=='bands' else int,**flags)
     kinds.add_parser('float_reduce').add_argument('--loss-reduce', required=True)
     kinds.add_parser('float_mean').add_argument('--reduce-mean', type=int, required=True)
     kinds.add_parser('adaptive_sweep').add_argument('--sweep', required=True)

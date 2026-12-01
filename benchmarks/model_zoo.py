@@ -173,6 +173,24 @@ def _regnet_grouped():
     return model, lambda g: (torch.randn(1, channels, 16, 16, generator=g), torch.ones(1, channels, 8, 8)), lambda x, _: x.sum()
 
 
+class _ASPP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.stem = nn.Conv2d(32, 32, 1, bias=False)
+        self.branches = nn.ModuleList(nn.Sequential(
+            nn.Conv2d(32, 32, 3, padding=rate, dilation=rate, bias=False),
+            nn.Conv2d(32, 32, 1, bias=False), nn.BatchNorm2d(32), nn.ReLU(),
+        ) for rate in (2, 4))
+
+    def forward(self, x):
+        x = self.stem(x)
+        return self.branches[0](x) + self.branches[1](x)
+
+
+def _aspp_dilated():
+    return _ASPP(), lambda g: (torch.randn(2, 32, 24, 24, generator=g), torch.ones(2, 32, 24, 24)), lambda x, _: x.sum()
+
+
 class _EmbedBag(nn.Module):
     def __init__(self):
         super().__init__()
@@ -209,6 +227,7 @@ MODELS = {
     "tiny_k4": _tiny_k4,
     "mobile_depthwise": _mobile_depthwise,
     "regnet_grouped": _regnet_grouped,
+    "aspp_dilated": _aspp_dilated,
     "embedding": _embedding,
     "style_net": _style_net,
 }
