@@ -30,7 +30,7 @@ class TestPhasedZooAbba(unittest.TestCase):
         self.assertEqual(timing['compile_s'], 0)
 
     def test_compiler_in_step_one_invalidates_timing_even_if_not_sampled(self):
-        before_step_one = 'torch-xdna2: compiling 1 NPU kernel programs\n'
+        before_step_one = 'torch-xdna2: compiling 1 NPU kernel programs (first run after an install)\n'
         with self.assertRaisesRegex(ValueError, 'compiler'):
             receipt(before_step_one + fixture_log(17), dict(exit_status=0, compiler_active_s=0, fixture_elapsed_s=1),
                     cache_only=True, steady=range(6, 18), total=17)

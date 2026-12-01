@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
 """Warm each pinned build once, then supervise cache-only ABBA of the five zoo models.
 
-Uses the same config schema as run_static_dma_abba.py. The optional
-unmatched_baseline list may name unsupported coverage fixtures, not a zoo
-model. This controller owns the NPU lock through its per-fixture supervisor;
-do not wrap it in another supervisor that holds the same lock.
+Extends the run_static_dma_abba.py config: A and B each declare a git
+commit as well as native/design identities. This controller archives both
+sources and pins the same harness files for all processes. The optional
+unmatched_baseline list may name unsupported coverage fixtures, not zoo
+models. Do not wrap this controller in a supervisor holding the NPU lock.
 """
 import argparse
 import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tarfile
 import time
 
 from abba_timing import (competing_cpu, compare_replicas, cpu_list, observed_process,
                          performance_profile, power_state)
 
 TESTS = Path(__file__).resolve().parent
+REPO = TESTS.parent
+HARNESS_FILES = ('run_phased_zoo_abba.py', 'run_serial_npu_gate.py', 'run_style_direct_abba.py',
+                 '_main7_cached_native.py', 'abba_timing.py')
 ZOO = ('conv_autoencoder', 'resnet18', 'unet', 'style_net', 'vgg11_128')
 ARMS = ('A1', 'B1', 'B2', 'A2')
 STEADY = 12
@@ -25,12 +31,43 @@ COMPILE_CAP_S = 3100  # one cold model under the existing <1h gate budget
 WORK_CAP_S = 140  # normal zoo runtime takes seconds once compiler activity is excluded
 SCOPE_BYTES = 11_435_302_912  # matched VGG-scoped limit, retained prior RSS peak ~9 GiB
 MIN_FREE_BYTES = 9_203_444 * 1024 + (3 << 30)
-COMPILER_MARKERS = ('torch-xdna2: compiling ', 'torch-xdna2: NPU kernel programs:',
-                    'torch-xdna2: native extension compiled')
+# Native compilation cannot run under the pinned loader. The native
+# loader's mtime-based banner can still say "compiling" for an archive.
+COMPILER_MARKERS = (' NPU kernel programs (first run', 'torch-xdna2: NPU kernel programs:')
 
 
 def save(path, data):
     path.write_text(json.dumps(data, indent=2, allow_nan=False) + '\n')
+
+
+def frozen_inputs(output, config):
+    frozen = output/'pinned-inputs'
+    frozen.mkdir(exist_ok=True)
+    harness = frozen/'harness'
+    harness.mkdir(exist_ok=True)
+    for name in HARNESS_FILES:
+        data = (TESTS/name).read_bytes()
+        dest = harness/name
+        if dest.exists() and dest.read_bytes() != data:
+            raise ValueError(f'cannot reuse a receipt with a different harness: {dest}')
+        dest.write_bytes(data)
+    builds = {}
+    for arm in ('A', 'B'):
+        commit = subprocess.check_output(['git', 'rev-parse', '--verify', f'{config[arm]["commit"]}^{{commit}}'],
+                                         cwd=REPO, text=True).strip()
+        archive = frozen/(commit+'.tar.gz')
+        tree = frozen/commit
+        if not archive.exists():
+            subprocess.run(['git', 'archive', '--format=tar.gz', f'--output={archive}', commit], cwd=REPO, check=True)
+        if not tree.exists():
+            temp = tree.with_suffix('.extracting')
+            temp.mkdir()
+            with tarfile.open(archive, 'r:gz') as tar:
+                tar.extractall(temp, filter='data')
+            temp.rename(tree)
+        builds[arm] = dict(commit=commit, archive=str(archive), tree=str(tree))
+    save(frozen/'builds.json', builds)
+    return harness, builds
 
 
 def workloads(config, phase, focus=None):
@@ -78,9 +115,12 @@ def receipt(log, supervisor, *, cache_only, steady, total):
                 warmup_and_checks_s=elapsed_s-compile_s-timed_s, timed_s=timed_s), timings
 
 
-def run_fixture(out, phase, model, config, cpus, power, warmup_steps):
+def run_fixture(out, phase, model, config, cpus, power, warmup_steps, harness, builds):
     cache_only = phase in ARMS
-    build = config[phase[0] if cache_only else phase[-1]]
+    arm = phase[0] if cache_only else phase[-1]
+    build = config[arm]
+    source = builds[arm]
+    tree = Path(source['tree'])
     reference = config['models'][model]
     library = Path(build['native']).expanduser().resolve(strict=True)
     refs = Path(reference['directory']).expanduser().resolve(strict=True)
@@ -101,15 +141,15 @@ def run_fixture(out, phase, model, config, cpus, power, warmup_steps):
     for k in ('NPU_DISPATCH_TIMEOUT_MS', 'XDNA_DETERMINISM_FIXTURE_PAYLOAD', 'MAIN7_COMPARISON_SOURCE_NATIVE',
               'XDNA_STREAMING_LINEAR'):
         env.pop(k, None)
-    env.update(PYTHONPATH=build['pythonpath'], MAIN7_NATIVE_LIBRARY=str(library), EXPECTED_NATIVE=library.stem,
+    env.update(PYTHONPATH=f'{tree}:{tree / "tests"}', MAIN7_NATIVE_LIBRARY=str(library), EXPECTED_NATIVE=library.stem,
                XDNA_LAZY_GRAPH='1', XDNA_LAZY_GRAPH_DEBUG='1', XDNA_COPY_RECEIPTS='1',
                XDNA_PROFILE_MAPPED_CPU='2' if model in ZOO else '0', TORCH_DEVICE_BACKEND_AUTOLOAD='0')
     if model == 'vgg11_128':
         env['XDNA_STREAMING_LINEAR'] = '1'
-    cmd = [sys.executable, str(TESTS/'run_serial_npu_gate.py'), '--output', str(out),
+    cmd = [sys.executable, str(harness/'run_serial_npu_gate.py'), '--output', str(out),
            '--compile-seconds', str(0 if cache_only else COMPILE_CAP_S), '--run-seconds', str(WORK_CAP_S),
            '--memory-max-bytes', str(SCOPE_BYTES), '--', 'taskset', '--cpu-list', ','.join(map(str, cpus)),
-           sys.executable, str(TESTS/'_main7_cached_native.py'), str(TESTS/'run_style_direct_abba.py'),
+           sys.executable, str(harness/'_main7_cached_native.py'), str(harness/'run_style_direct_abba.py'),
            str(out), str(refs), '--model', model, '--check-step', str(check), '--steps', str(total),
            '--direct', '--strict-fallbacks', *options]
     out.mkdir(parents=True)
@@ -118,14 +158,14 @@ def run_fixture(out, phase, model, config, cpus, power, warmup_steps):
     save(out/'memory-preflight.json', dict(available_bytes=available, minimum_bytes=MIN_FREE_BYTES, scope_bytes=SCOPE_BYTES))
     if available < MIN_FREE_BYTES:
         raise RuntimeError(f'{phase}/{model}: host memory below preflight bound')
-    save(out/'fixture-config.json', dict(command=cmd, design=build['design'], native=str(library), cpus=cpus,
-                                        steady_steps=list(steady), power=power))
+    save(out/'fixture-config.json', dict(command=cmd, source=source, harness=str(harness), design=build['design'],
+                                        native=str(library), cpus=cpus, steady_steps=list(steady), power=power))
     competing_cpu(cpus, out/'cpu-before.json')
     if power_state(cpus) != power:
         raise RuntimeError('power policy changed before fixture')
     print('BEGIN', phase, model, flush=True)
     with (out/'supervisor.log').open('wb') as log:
-        with observed_process(cmd, out/'cpu-during.json', env=env, stdout=log, stderr=-2) as child:
+        with observed_process(cmd, out/'cpu-during.json', cwd=tree, env=env, stdout=log, stderr=-2) as child:
             status = child.wait()
     save(out/'exit.json', dict(status=status, unexpected_compiler_request=issue.exists()))
     if power_state(cpus) != power or status or issue.exists():
@@ -163,8 +203,8 @@ def main():
     if set(config.get('unmatched_baseline', ())) & set(ZOO):
         parser.error('missing zoo baselines are not valid ABBA inputs')
     for build in ('A', 'B'):
-        if not config[build].get('pythonpath'):
-            parser.error('each build must provide a pinned source PYTHONPATH')
+        if not config[build].get('commit'):
+            parser.error('each build must provide a git commit for its source snapshot')
     warmup = config['timing'].get('warmup_steps', 5)
     if type(warmup) is not int or warmup < 5 or config['timing'].get('steady_steps', STEADY) != STEADY:
         parser.error('timing requires at least five warm-up steps and exactly twelve measured steps')
@@ -175,6 +215,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     tag = args.phase or 'all'
     save(args.output/f'config-{tag}.json', config)
+    harness, builds = frozen_inputs(args.output, config)
     statuses, metrics = {}, {}
     started = time.monotonic()
     try:
@@ -182,7 +223,8 @@ def main():
             for phase in (args.phase,) if args.phase else ('warm-A', 'warm-B', *ARMS):
                 statuses[phase] = {}
                 for model in workloads(config, phase, args.focus):
-                    report, timings = run_fixture(args.output/phase/model, phase, model, config, cpus, power, warmup)
+                    report, timings = run_fixture(args.output/phase/model, phase, model, config, cpus, power, warmup,
+                                                  harness, builds)
                     statuses[phase][model] = report
                     if phase in ARMS:
                         metrics.setdefault(model, {})[phase] = timings
