@@ -28,6 +28,7 @@ IMAGE_ENGINES = {
     "window": ImageEngineSpec("conv3x3w", "window_engine", ""),
     "spatial_window": ImageEngineSpec("spatial_window", "spatial_window_engine", "spatial_window_", "spatial_window:"),
     "dw": ImageEngineSpec("conv3x3w_dw", "dw_engine", "dw_", "dw:"),
+    "dw_spatial": ImageEngineSpec("dw_spatial", "spatial_dw_engine", "dw_spatial_", "dw_spatial:"),
     "state": ImageEngineSpec("adam", "optimizer_engine", "adam_", "adam:"),
     "dense_adam": ImageEngineSpec("dense_adam", "dense_optimizer_engine", "dense_adam_", "dense_adam:"),
     "conv_adam": ImageEngineSpec("conv_adam", "conv_optimizer_engine", "conv_adam_", "conv_adam:"),
@@ -76,6 +77,14 @@ class DwRequest:
 
     def to_dict(self):
         return {"engine": self.name}
+
+
+@dataclass(frozen=True)
+class SpatialDwRequest:
+    name = 'dw_spatial'
+
+    def to_dict(self):
+        return {'engine': self.name}
 
 
 @dataclass(frozen=True)
@@ -253,7 +262,7 @@ class FloatMeanRequest(FloatLossRequest):
     name = 'float_mean'
 
 
-EngineRequest = CopyRequest | WindowRequest | SpatialWindowRequest | DwRequest | OptimizerRequest | ParameterPackRequest | AdaptivePoolRequest | FloatLossRequest | FloatElementwiseRequest | FloatSigmoidRequest | FloatBNRequest | FloatCERequest | FloatReduceRequest
+EngineRequest = CopyRequest | WindowRequest | SpatialWindowRequest | DwRequest | SpatialDwRequest | OptimizerRequest | ParameterPackRequest | AdaptivePoolRequest | FloatLossRequest | FloatElementwiseRequest | FloatSigmoidRequest | FloatBNRequest | FloatCERequest | FloatReduceRequest
 
 
 def _object(value, keys, label):
@@ -285,6 +294,8 @@ def parse_engine(value):
         return DwRequest()
     if name == 'spatial_window':
         return SpatialWindowRequest()
+    if name == 'dw_spatial':
+        return SpatialDwRequest()
     if name == "state":
         return OptimizerRequest()
     if name == 'dense_adam':
@@ -334,7 +345,7 @@ class ProgramRequest:
 
     def __post_init__(self):
         if (not isinstance(self.engines, tuple) or not self.engines or
-                any(not isinstance(e, (CopyRequest, WindowRequest, SpatialWindowRequest, DwRequest, OptimizerRequest, ParameterPackRequest, AdaptivePoolRequest, FloatLossRequest, FloatElementwiseRequest, FloatSigmoidRequest, FloatBNRequest, FloatCERequest, FloatReduceRequest)) for e in self.engines)):
+                any(not isinstance(e, (CopyRequest, WindowRequest, SpatialWindowRequest, DwRequest, SpatialDwRequest, OptimizerRequest, ParameterPackRequest, AdaptivePoolRequest, FloatLossRequest, FloatElementwiseRequest, FloatSigmoidRequest, FloatBNRequest, FloatCERequest, FloatReduceRequest)) for e in self.engines)):
             raise ValueError("program request needs engine variants")
         if len({e.name for e in self.engines}) != len(self.engines):
             raise ValueError("program request engines must be unique")

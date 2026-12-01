@@ -95,6 +95,10 @@ def create_program_stream(request, family, options):
                 engine.name,dma,args[4],marker_offset//4,element_bytes=4,upstream=tasks))
         return ProgramStream(spec.key,types,emit)
 
+    if engine.name=='dw_spatial':
+        from spatial_dw import SpatialDwStream
+        return SpatialDwStream(**bind_stream_options(SpatialDwStream,options)).stream()
+
     if engine.name=='spatial_window':
         from spatial_window import SpatialStream
         from window_stream import BufferTarget, WindowBuffers, WindowPlacement, create_window_stream
@@ -1017,6 +1021,10 @@ def main():
     parser.add_argument("--request", required=True, help="program request as JSON from the catalogue")
     parser.add_argument("--keep-prj", action="store_true")
     kinds = parser.add_subparsers(dest="family", required=True)
+    dw_spatial=kinds.add_parser('dw_spatial')
+    from spatial_dw import SpatialDwStream
+    for name in inspect.signature(SpatialDwStream).parameters:
+        dw_spatial.add_argument('--'+name.replace('_','-'),type=int,required=True)
     spatial=kinds.add_parser('spatial_window')
     from spatial_window import SpatialStream
     for name in inspect.signature(SpatialStream).parameters:
