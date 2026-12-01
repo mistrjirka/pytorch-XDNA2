@@ -1,13 +1,13 @@
-"""Run the matched five-zoo A/B/B/A batch inside one serial NPU scope."""
+"""Run matched A/B/B/A fixtures inside a supervised serial NPU scope."""
 import argparse
 import json
 import math
 import os
 from pathlib import Path
-import statistics
 import subprocess
 import sys
 
+from abba_timing import competing_cpu, cpu_list, performance_profile, power_state, summarize_window
 from zoo_fallbacks import expected_affine_packs, fallback_violations
 
 
@@ -22,6 +22,20 @@ def main():
     args=parser.parse_args()
     args.output.mkdir(parents=True,exist_ok=True)
     config=json.loads(args.config.read_text())
+    timing=config['timing']
+    cpus=cpu_list(timing['cpus'])
+    warmup=timing.get('warmup_steps', 5)
+    steady=timing.get('steady_steps', 12)
+    if type(warmup) is not int or type(steady) is not int or warmup < 5 or steady < 12:
+        parser.error('timing requires at least five warmup and twelve steady steps')
+    total=warmup+steady
+    if any(v['check_step'] > warmup for v in config['models'].values()):
+        parser.error('numerical checkpoints must precede the steady window')
+    with performance_profile(cpus,args.output/'power.json') as power:
+        run_batch(args,config,cpus,range(warmup+1,total+1),total,power)
+
+
+def run_batch(args,config,cpus,steady,total,power):
     tests=Path(__file__).resolve().parent
     py=sys.executable
     summary={}
@@ -39,11 +53,12 @@ def main():
         receipt = path / 'fallback-checks.json'
         if not receipt.is_file():
             raise RuntimeError(f'cannot accept {path}: strict fallback receipt missing')
-        checked['fallbacks'] = fallback_violations(json.loads(receipt.read_text()), 8, expected_host=expected_host)
+        checked['fallbacks'] = fallback_violations(json.loads(receipt.read_text()), total, expected_host=expected_host)
         return checked
     def median_row(timings):
-        return {k:statistics.median(timings[i][k] for i in (6,7,8))
-                for k in ('wall_ms','cpu_ms','dispatch_ms','dispatches')}
+        if set(timings)!=set(range(1,total+1)) or any(not timings[i]['dispatches'] or timings[i]['compiler'] for i in steady):
+            raise RuntimeError('missing or compiling steady steps; do not compare this timing window')
+        return summarize_window(timings, steady)
     arms=(args.single_arm,) if args.single_arm else ('B1',) if args.b_only else ('A1','B1','B2','A2')
     for arm in arms:
         baseline=arm.startswith('A')
@@ -51,22 +66,27 @@ def main():
         summary[arm]={}
         parity[arm]={}
         for model,reference in config['models'].items():
-            if model in unmatched and arm!='B1': continue
+            if baseline and model in unmatched: continue
             expect_affine = build.get('expect_affine_packs', False)
             expected_host = expected_affine_packs(model) if expect_affine else None
             out=args.output/arm/model
             library=Path(build['native']).expanduser().resolve(strict=True)
             identity=dict(native=library.stem,design=build['design'])
+            controls=dict(cpus=cpus,power=power,steady_steps=list(steady))
             if (out/'timings.json').is_file():
                 assert json.loads((out/'identity.json').read_text())==identity
                 timings={int(i):data for i,data in json.loads((out/'timings.json').read_text()).items()}
-                assert set(timings)==set(range(1,9))
+                assert json.loads((out/'timing-controls.json').read_text()) == json.loads(json.dumps(controls))
                 summary[arm][model]=median_row(timings)
                 parity[arm][model]=model_checks(out,reference['check_step'],expected_host)
                 save()
                 print('BATCH_REUSE',arm,model,flush=True)
                 continue
             out.mkdir(parents=True)
+            if power_state(cpus)!=power:
+                raise RuntimeError(f'{arm} {model}: power profile or CPU governor changed')
+            competing_cpu(cpus,out/'cpu-precheck.json')
+            (out/'timing-controls.json').write_text(json.dumps(controls,indent=2)+'\n')
             print('BATCH_ARM',arm,model,flush=True)
             env=dict(os.environ, XDNA_LAZY_GRAPH_DEBUG='1', TORCH_DEVICE_BACKEND_AUTOLOAD='0',
                      MAIN7_NATIVE_LIBRARY=str(library),EXPECTED_NATIVE=library.stem)
@@ -78,9 +98,9 @@ def main():
                 env['MAIN7_COMPARISON_SOURCE_NATIVE']=Path(config['B']['native']).stem
             step=reference['check_step']
             if model=='vgg11_128': env['XDNA_STREAMING_LINEAR']='1'
-            command=[py,str(tests/'_main7_cached_native.py'),str(tests/'run_style_direct_abba.py'),
+            command=['taskset','--cpu-list',','.join(map(str,cpus)),py,str(tests/'_main7_cached_native.py'),str(tests/'run_style_direct_abba.py'),
                      str(out),str(Path(reference['directory']).expanduser()),'--model',model,'--check-step',str(step),
-                     '--steps','8','--direct', '--record-fallbacks-only' if baseline else '--strict-fallbacks']
+                     '--steps',str(total),'--direct', '--record-fallbacks-only' if baseline else '--strict-fallbacks']
             if expect_affine:
                 command+=['--expect-affine-packs']
             cache_only=baseline and not (args.single_arm and 'pythonpath' in build)
@@ -89,6 +109,7 @@ def main():
             else:
                 command+=['--expected-design',build['design']]
             pending=[]
+            compiler=False
             timings={}
             with (out/'run.log').open('w') as log, subprocess.Popen(command,env=env,stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,text=True) as child:
@@ -100,12 +121,16 @@ def main():
                         break
                     if line.startswith('STYLE_BEGIN '):
                         pending=[]
+                        compiler=False
+                    elif 'torch-xdna2: compiling ' in line or 'torch-xdna2: native extension compiled' in line:
+                        compiler=True
                     elif line.startswith('lazy dispatch '):
                         pending.append(float(line.split()[3]))
                     elif line.startswith('STYLE_END '):
                         _,index,wall,loss,cpu=line.split()
-                        timings[int(index)]=dict(wall_ms=float(wall)*1000,cpu_ms=float(cpu)*1000,
-                            dispatch_ms=sum(pending),dispatches=len(pending),
+                        wall_ms, dispatch_ms=float(wall)*1000,sum(pending)
+                        timings[int(index)]=dict(wall_ms=wall_ms,cpu_ms=float(cpu)*1000,
+                            dispatch_ms=dispatch_ms,host_ms=wall_ms-dispatch_ms,dispatches=len(pending),compiler=compiler,
                             loss=float(loss) if math.isfinite(float(loss)) else str(loss))
                 rc=child.wait()
             if cache_only and (out/'unexpected-compiler-request').exists():
@@ -113,15 +138,17 @@ def main():
                 save()
                 print('BATCH_UNMATCHED',model,unmatched[model],flush=True)
                 continue
-            if rc and not (rc==1 and set(timings)==set(range(1,9)) and
+            if rc and not (rc==1 and set(timings)==set(range(1,total+1)) and
                            all((out/f'checks-{i}.json').is_file() for i in (1,step)) and
                            (out/'fallback-checks.json').is_file()):
                 raise RuntimeError(f'{arm} {model} failed before capture completed: {out}/run.log')
             actual=json.loads((out/'identity.json').read_text())
             assert actual==identity,(arm,model,actual)
-            assert set(timings)==set(range(1,9)) and all(timings[i]['dispatches'] for i in (6,7,8)),(arm,model,timings)
-            (out/'timings.json').write_text(json.dumps(timings,indent=2)+'\n')
+            if power_state(cpus)!=power:
+                raise RuntimeError(f'{arm} {model}: power profile or CPU governor changed during fixture')
+            (out/'raw-timings.json').write_text(json.dumps(timings,indent=2)+'\n')
             summary[arm][model]=median_row(timings)
+            (out/'timings.json').write_text(json.dumps(timings,indent=2)+'\n')
             parity[arm][model]=model_checks(out,step,expected_host)
             nonfinite=[i for i,data in timings.items() if isinstance(data['loss'],str)]
             if nonfinite: parity[arm][model]['nonfinite_steps']=nonfinite

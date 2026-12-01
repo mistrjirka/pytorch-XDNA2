@@ -268,10 +268,17 @@ def main():
     parser.add_argument('model', choices=model_zoo.MODELS)
     parser.add_argument('output', type=Path)
     parser.add_argument('backend', choices=('cpu_bf16', 'cpu_fp32', 'xdna'))
-    parser.add_argument('--check-step', required=True, type=int)
+    parser.add_argument('--check-step', type=int)
     parser.add_argument('--steps', type=int, help='continue with unchecked steps after the check')
+    parser.add_argument('--vgg-loss-only', action='store_true', help='extend the CPU VGG loss trace without duplicating checkpoint tensors')
     args = parser.parse_args()
-    if args.check_step < 1:
+    if args.vgg_loss_only:
+        if args.model!='vgg11_128' or args.backend=='xdna' or not args.steps or args.steps<1 or args.check_step is not None:
+            parser.error('--vgg-loss-only needs CPU VGG and positive --steps without --check-step')
+        torch.set_num_threads(4)
+        capture(args.model,args.output,set(),args.backend,args.steps)
+        return
+    if args.check_step is None or args.check_step < 1:
         parser.error('check step must be positive')
     if args.backend == 'xdna' and args.model != 'unet':
         parser.error('native row capture currently supports only U-Net')
