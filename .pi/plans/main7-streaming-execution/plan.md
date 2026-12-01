@@ -37,6 +37,12 @@ The useful matrix math at nominal peak (25 TMAC/s) is only 0.3 / 0.6 / 1.0 / 3.7
 4. **Instruction streams as a symptom.** The user: "why are they even there; they might be a symptom of a wrong approach somewhere." The per-word cost is small, but millions of rebuilt BDs per step suggest the design generates per-tile programs instead of the IRON pattern (resident ObjectFIFO/memtile data movement plus a few runtime fills). Find the design decision that makes them necessary, and whether the same cause also drives image count, per-shape engines, compile time and launch count.
 5. Program switches.
 
+**Structural diagnosis 2026-12-01** (`~/programy/torch-xdna2-evidence/gates/structure-diagnosis-20261201/report.md`; read-only, ResNet18 step 7, `f510100`): 110 launches = 103 logical submissions + 7 instruction-size splits; 24 images, 80 switches.
+- **Images are not per-shape code.** Each image is a union of engine/fragment capabilities, and every worker links every engine body of the image, gated by an RTP selector (`shared_program.py:130–187`). The window forward (16.8 KB) and backward (21.1 KB) unions exceed the 16 KB per-core limit. That causes splits, and graph order then forces re-entry (`70f0f95c → 25f6e087 → a2337a6d` repeated).
+- **Instruction words are ahead-of-time unrolled runtime transactions:** 54% BD writes and patches, 28% core-local RTP writes.
+- **Host gap 142.6 ms:** binding 70.8 ms (of which 44.7 ms is context acquisition: the context cache is capped at 15 against 24 images per step; 65/110 replay misses from binding changes; 28.3 MiB of instructions uploaded per step); other native 50.8; planner 7.6; Python 9.2; sync 3.3. VGG: `npu_dense_linear.prepare` alone takes 116 ms.
+- **Proxies (not additive):** switches about 164 ms, words about 85 ms, excess device work about 79 ms over the DMA reference.
+
 **Order.** (1) Overhead diagnosis: compute stub, words-only replay, empty launch and image switch, host gap, and opcode breakdown of the largest streams. (2) Re-audit of every launch over 20k words against `static-dma-audit.md`, including all emitters added since 2026-11-27. (3) Fixes ranked by measured ms. Do not report this item as fixed until indicators 1–5 are measured on a five-zoo gate.
 
 ## ⚠ TOP PRIORITY (user, 2026-12-01): instruction streams must not grow with data size
