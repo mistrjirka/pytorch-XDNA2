@@ -42,9 +42,9 @@ The rule and acceptance changes were agreed in conversation on 2026-11-21 ("I pr
 5. Then a five-zoo strict gate with ABBA against `f510100`, reporting indicators 1–5.
 
 **Open user decisions.**
-- **Option F** (forward publishes the X it used for dW, removing the 8 step-1 affine packs): recommended, low priority. Not approved yet.
-- **Conv3d:** the user wants it, as a depth dimension of the existing spatial engine, after the performance work. Its arithmetic contract (block-float like 2D) needs the user's OK.
-- **Workspace move** to `~/programovani/xdna/` (proposal: `~/programovani/xdna/notes/XDNA-REORG-PROPOSAL.md`). Root and layout approved; still open is whether the LLM experiments move too. Do the move only when no agent or NPU run is active.
+- **Option F: APPROVED (user, 2026-12-01: "yes, otherwise we violate the rules").** The forward conv publishes the transformed X it actually used, and dW consumes it. This removes the 8 step-1 StyleNet/U-Net affine host packs. Same tolerances; the strict zoo must pass. Analysis: `~/programy/torch-xdna2-evidence/gates/fast-exact-dw.3t70J1/option-f.md`. Not started.
+- **Conv3d: DECIDED.** Do it as a depth dimension of the existing spatial engine, after the performance work. Arithmetic: whichever is faster (user, 2026-12-01: "it should probably be what is faster, otherwise it doesn't make any sense"). That's block-float BFP16 like 2D conv, because AIE2P has no native fast exact-BF16 matmul (`docs/OPTIMIZATION_LOG.md`). Confirm with a measured two-size ns/MAC comparison when the probe is built. Not started.
+- **Workspace move** to `~/programovani/xdna/` (proposal: `~/programovani/xdna/notes/XDNA-REORG-PROPOSAL.md`). Root and layout approved. LLM experiments already moved to `~/programovani/xdna/llm/` (symlinks at the old paths). The torch move is still pending; do it only when no agent or NPU run is active.
 - Doc staleness audit: `~/programovani/xdna/notes/docs-staleness-20261201.md`. Misleading docs were marked in `41af5c5`, but `docs/usage.md` Placement still needs a rewrite.
 
 **Evidence locations.** Durable receipts are in `~/programy/torch-xdna2-evidence/gates/<run>/`. `~/.cache/torch-xdna2` is scratch. The Python with torch is `/home/jirka/programovani/magistr/nis/.venv/bin/python`.
