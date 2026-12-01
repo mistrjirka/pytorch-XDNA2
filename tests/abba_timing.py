@@ -20,8 +20,14 @@ def cpu_list(values):
     return sorted(values)
 
 
+def _system_env():
+    # The distro CLI uses env python3 and imports the distro's Gio module;
+    # running the otherwise pinned fixture with a venv must not shadow it.
+    return dict(os.environ,PATH='/usr/bin:/bin:'+os.environ.get('PATH',''))
+
+
 def power_state(cpus):
-    profile = subprocess.check_output(['powerprofilesctl', 'get'], text=True).strip()
+    profile = subprocess.check_output(['powerprofilesctl', 'get'], text=True,env=_system_env()).strip()
     base = Path('/sys/devices/system/cpu')
     return {'profile': profile, 'governors': {
         cpu: (base / f'cpu{cpu}/cpufreq/scaling_governor').read_text().strip() for cpu in cpus
@@ -35,7 +41,7 @@ def performance_profile(cpus, receipt):
     changed = False
     try:
         if before['profile'] != 'performance':
-            subprocess.run(['powerprofilesctl', 'set', 'performance'], check=True)
+            subprocess.run(['powerprofilesctl', 'set', 'performance'], check=True,env=_system_env())
             changed = True
         record['run'] = power_state(cpus)
         receipt.write_text(json.dumps(record, indent=2) + '\n')
@@ -44,7 +50,7 @@ def performance_profile(cpus, receipt):
         yield record['run']
     finally:
         if changed:
-            subprocess.run(['powerprofilesctl', 'set', before['profile']], check=True)
+            subprocess.run(['powerprofilesctl', 'set', before['profile']], check=True,env=_system_env())
         record['after'] = power_state(cpus)
         receipt.write_text(json.dumps(record, indent=2) + '\n')
 
