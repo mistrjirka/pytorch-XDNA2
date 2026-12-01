@@ -157,6 +157,43 @@ inline program_coordination::Cached compile(const Job& job) {
   return *result;
 }
 
+// The digest is only a filename index; a read compares the complete
+// schedule signature before using any assignment. Bump the directory version
+// when a planner policy change must discard previously checked choices.
+inline std::filesystem::path assignment_path(const Compiler& compiler, const std::string& signature) {
+  uint64_t hash = 14695981039346656037ull;
+  for (unsigned char byte : signature) hash = (hash ^ byte) * 1099511628211ull;
+  return compiler.root / compiler.source / "assignments-v1" / std::to_string(hash);
+}
+
+inline std::string read_assignment(const std::filesystem::path& path, const std::string& signature, size_t count) {
+  std::ifstream input(path, std::ios::binary);
+  std::string header(signature.size(), '\0'), assignment(count * 16, '\0');
+  if (!input.read(header.data(), header.size()) || header != signature ||
+      !input.read(assignment.data(), assignment.size()) || input.peek() != std::char_traits<char>::eof()) return {};
+  return assignment;
+}
+
+inline void publish_assignment(const std::filesystem::path& path, const std::string& bytes) {
+  // Optional metadata: a read-only cache can still reuse verified artifacts.
+  // Interrupted or concurrent writers cannot publish a partial assignment.
+  std::error_code error;
+  std::filesystem::create_directories(path.parent_path(), error);
+  if (error) return;
+  auto temporary = path.string() + ".XXXXXX";
+  const int fd = mkostemp(temporary.data(), O_CLOEXEC);
+  if (fd < 0) return;
+  size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto written = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) break;
+    offset += size_t(written);
+  }
+  if (close(fd) == 0 && offset == bytes.size()) std::filesystem::rename(temporary, path, error);
+  std::filesystem::remove(temporary, error);
+}
+
 enum class Completion { Ready, Conflict, Failed };
 struct Observer {
   std::function<void()> queued;
@@ -209,9 +246,22 @@ class Service {
 
   program_coordination::Plan prepare_proposals(program_coordination::Proposals proposals,
                                                const program_stream::Catalogue& catalogue) {
+    const auto signature = program_coordination::schedule_signature(proposals, catalogue);
+    const auto path = assignment_path(compiler_, signature);
+    const auto previous = read_assignment(path, signature, proposals.stages.size());
     for (;;) {
-      auto plan = program_coordination::coordinate(proposals, catalogue, compiler_.root, compiler_.source);
-      if (plan.builds.empty()) return plan;
+      auto plan = program_coordination::coordinate(proposals, catalogue, compiler_.root, compiler_.source, previous);
+      if (plan.builds.empty()) {
+        if (auto* ready = std::get_if<program_partition::Ready>(&plan.choice.result); ready && !proposals.stages.empty()) {
+          std::string assignment;
+          for (const auto offset : proposals.offsets) {
+            const auto& canonical = plan.choice.candidates.at(ready->programs.at(offset)).identity;
+            assignment += plan.cached.at(canonical).outcome.request_identity;
+          }
+          if (assignment != previous) publish_assignment(path, signature + assignment);
+        }
+        return plan;
+      }
       std::vector<std::pair<Job, Future>> jobs;
       for (const auto& build : plan.builds) {
         Job job{compiler_, catalogue, build.request, Image{plan.proposals.requests.at(build.request).needs}};

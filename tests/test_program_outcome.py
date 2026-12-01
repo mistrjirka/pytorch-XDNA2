@@ -6,11 +6,13 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from xdna_train._designs.program_catalogue import DwRequest, ProgramRequest
-from xdna_train._designs.program_outcome import export_program_outcome, program_requirement
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'xdna_train/_designs'))
+from program_catalogue import DwRequest, ProgramRequest
+from program_outcome import export_program_outcome, program_requirement
 
 SOURCE = "0123456789abcdef"
 REQUEST = ProgramRequest((DwRequest(),))

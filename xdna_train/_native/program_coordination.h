@@ -411,9 +411,65 @@ struct Plan {
   std::vector<Build> builds;
 };
 
+// A schedule cache records a decision, not a compiler fact. New compatible
+// images discovered by later flushes must not move this schedule's streams to
+// a different final image ABI on restart.
+inline std::string schedule_signature(const Proposals& proposals, const program_stream::Catalogue& catalogue) {
+  std::string signature;
+  for (const auto& needs : proposals.stages.requirements) signature += catalogue.request_json(needs) + '\n';
+  signature += '\n';
+  for (size_t i = 0; i < proposals.stages.size(); ++i)
+    signature += std::to_string(proposals.stages.ids[i]) + (proposals.stages.cuts[i] ? '+' : '-');
+  return signature + '\n';
+}
+
+inline std::optional<Choice> restore_choice(const Proposals& proposals, const std::map<std::string, Cached>& cached,
+                                            const program_stream::Catalogue& catalogue, const std::string& assignment) {
+  const auto count = proposals.stages.size();
+  if (!count || assignment.size() != count * 16) return std::nullopt;
+  std::vector<pp::Candidate> images, rejections;
+  std::map<std::string, size_t> by_id;
+  for (const auto& [canonical, entry] : cached) {
+    pp::Requirement provides{catalogue.target + "/" + catalogue.profile, entry.outcome.capabilities};
+    if (auto* conflict = std::get_if<pp::Rejected>(&entry.outcome.result))
+      rejections.push_back({canonical, std::move(provides), *conflict});
+    else {
+      by_id.emplace(entry.outcome.request_identity, images.size());
+      images.push_back({canonical, std::move(provides), pp::Verified{}});
+    }
+  }
+  pp::Ready ready;
+  std::vector<size_t> chosen;
+  for (size_t i = 0; i < count; ++i) {
+    const auto found = by_id.find(assignment.substr(i * 16, 16));
+    if (found == by_id.end() || !pp::covers(images[found->second], proposals.stages[i])) return std::nullopt;
+    chosen.push_back(found->second);
+    ready.programs.insert(ready.programs.end(), proposals.lengths[i], found->second);
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const auto& left = images[chosen[(i + count - 1) % count]];
+    const auto& right = images[chosen[i]];
+    if (left.identity == right.identity) continue;
+    if (!proposals.stages.cuts[i] || left.provides.profile != right.provides.profile) return std::nullopt;
+    auto joined = left.provides;
+    joined.capabilities.insert(right.provides.capabilities.begin(), right.provides.capabilities.end());
+    const auto known = cached.find(catalogue.request_json(joined));
+    auto proof = known == cached.end() ? rejected_subset({"", std::move(joined), pp::Unbuilt{}}, rejections)
+        : (std::holds_alternative<pp::Rejected>(known->second.outcome.result)
+            ? std::optional{std::get<pp::Rejected>(known->second.outcome.result)} : std::nullopt);
+    if (!proof) return std::nullopt;
+    ready.switches.push_back(proposals.offsets[i]);
+    ready.conflicts.push_back(*proof);
+  }
+  return Choice{std::move(images), std::move(ready)};
+}
+
 inline Plan coordinate(Proposals proposals, const program_stream::Catalogue& catalogue,
-                       const std::filesystem::path& root, const std::string& source) {
+                       const std::filesystem::path& root, const std::string& source,
+                       const std::string& assignment = {}) {
   auto cached = load_cache(root, source, catalogue, proposals);
+  if (auto choice = restore_choice(proposals, cached, catalogue, assignment))
+    return {std::move(proposals), std::move(*choice), std::move(cached), {}};
   Facts facts;
   for (const auto& [canonical, entry] : cached) {
     if (auto* conflict = std::get_if<pp::Rejected>(&entry.outcome.result)) facts.emplace(canonical, *conflict);
