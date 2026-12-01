@@ -163,6 +163,16 @@ def _mobile_depthwise():
     return model, lambda g: (torch.randn(1, 128, 16, 16, generator=g), torch.ones(1, 128, 8, 8)), lambda x, _: x.sum()
 
 
+def _regnet_grouped():
+    channels = 64
+    def block(stride):
+        return [nn.Conv2d(channels, channels, 3, stride=stride, padding=1, groups=8, bias=False),
+                nn.Conv2d(channels, channels, 1, bias=False), nn.BatchNorm2d(channels), nn.ReLU()]
+
+    model = nn.Sequential(nn.Conv2d(channels, channels, 1, bias=False), *block(1), *block(2))
+    return model, lambda g: (torch.randn(1, channels, 16, 16, generator=g), torch.ones(1, channels, 8, 8)), lambda x, _: x.sum()
+
+
 class _EmbedBag(nn.Module):
     def __init__(self):
         super().__init__()
@@ -198,6 +208,7 @@ MODELS = {
     "conv_autoencoder": _conv_autoencoder,
     "tiny_k4": _tiny_k4,
     "mobile_depthwise": _mobile_depthwise,
+    "regnet_grouped": _regnet_grouped,
     "embedding": _embedding,
     "style_net": _style_net,
 }

@@ -41,6 +41,11 @@ def main():
     args = parser.parse_args()
     total=args.steps or args.check_step
     if total<args.check_step: parser.error('steps must include the check step')
+    for backend in ('cpu_bf16', 'cpu_fp32'):
+        for step in (1, args.check_step):
+            index = args.references / backend / f'step-{step}' / 'index.json'
+            if not index.is_file():
+                parser.error(f'missing numerical reference index: {index}')
     args.output.mkdir(parents=True, exist_ok=True)
     vgg_losses = None
     if args.model == 'vgg11_128':
