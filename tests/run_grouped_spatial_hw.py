@@ -14,22 +14,23 @@ root=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(root),str(root/'xdna_train/_designs')]
 
 
-def cases(family=None):
+def cases(family=None, selected_stride=None):
     for c,g in ((128,128),(64,8)):
         if family and family != ('depthwise' if c==g else 'grouped'):
             continue
         for h in (16,32):
-            for stride in (1,2) if c==g else (1,):
-                yield c,g,h,stride,f'{g}-{h}-{stride}'
+            for stride in (1, 2):
+                if selected_stride is None or stride == selected_stride:
+                    yield c,g,h,stride,f'{g}-{h}-{stride}'
 
 
-def refs(out):
+def refs(out,family,stride):
     import torch
     import torch.nn.functional as F
     from conv3x3w_host import bf16_bits
     torch.set_num_threads(2)
     out.mkdir(parents=True,exist_ok=True)
-    for c,g,h,s,key in cases():
+    for c,g,h,s,key in cases(family,stride):
         n=(h-1)//s+1
         prng=torch.Generator().manual_seed(519+h+g)
         x,w,d=(torch.randn(shape,generator=prng)*.25 for shape in ((1,c,h,h),(c,c//g,3,3),(1,c,n,n)))
@@ -42,24 +43,24 @@ def refs(out):
         np.savez(out/f'{key}.npz',x=raster(x),y=raster(d),w=bf16_bits(w.detach().numpy()),**rs)
 
 
-def build(out,family):
+def build(out,family,stride):
     from program_catalogue import GroupedSpatialRequest,ProgramRequest
     from program_streams import build_catalogue_stream
     out.mkdir(parents=True,exist_ok=True)
     manifest={}
-    for c,g,h,s,key in cases(family):
+    for c,g,h,s,key in cases(family,stride):
         profile='depthwise' if c==g else 'grouped'
         for mode,flat in (('fwd',0),('fwd',1),('dx',1),('dw',0)):
-            family=profile+('_dw' if mode=='dw' else '_window')
-            req=ProgramRequest((GroupedSpatialRequest(family),))
+            engine=profile+('_dw' if mode=='dw' else '_window')
+            req=ProgramRequest((GroupedSpatialRequest(engine),))
             opts=dict(height=h,width=h,channels=c,stride=s,reverse=int(mode=='dx'),x_stride=c,y_stride=c,flat=flat)
-            folder,k,_=build_catalogue_stream(out,req,family,opts,keep_prj=True)
+            folder,k,_=build_catalogue_stream(out,req,engine,opts,keep_prj=True)
             manifest[f'{key}-{mode}-{flat}']=(str(folder),k)
             (out/'streams.json').write_text(json.dumps(manifest,indent=2)+'\n')
             print(key,mode,flat,k,flush=True)
 
 
-def run(out,ref,family):
+def run(out,ref,family,stride):
     import pyxrt
     from conv3x3w_host import bf16_value
     from flat_weight_pack import CHUNK,STATE_WORDS
@@ -67,7 +68,7 @@ def run(out,ref,family):
     dev=pyxrt.device(0)
     entries=json.loads((out/'streams.json').read_text());result={}
     instances={}
-    for c,g,h,s,key in cases(family):
+    for c,g,h,s,key in cases(family,stride):
         d=np.load(ref/f'{key}.npz')
         for op,flat in (('fwd',0),('fwd',1),('dx',1),('dw',0)):
             case=f'{key}-{op}-{flat}'
@@ -108,7 +109,8 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('stage',choices=('refs','build','run'));p.add_argument('output',type=Path);p.add_argument('--refs',type=Path)
     p.add_argument('--family',choices=('depthwise','grouped'))
+    p.add_argument('--stride',type=int,choices=(1,2))
     a=p.parse_args()
-    if a.stage=='refs':refs(a.output)
-    elif a.stage=='build':build(a.output,a.family)
-    else:run(a.output,a.refs,a.family)
+    if a.stage=='refs':refs(a.output,a.family,a.stride)
+    elif a.stage=='build':build(a.output,a.family,a.stride)
+    else:run(a.output,a.refs,a.family,a.stride)
