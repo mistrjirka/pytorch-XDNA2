@@ -72,7 +72,7 @@ forward, loss, backward and optimizer calls remain the same.
 
 Non-scalar operations must run on the NPU or fail by name. Adam updates run on the NPU; the host handles Adam step counters, BatchNorm `num_batches_tracked` and `.item()` reads. Some legacy CPU paths still need to be removed, and the current counters do not cover every override.
 
-Performance work is ongoing. The December 1 handoff describes a roughly 2–11× slowdown vs CPU BF16. The latest full ABBA (`f510100`) and fresh CPU BF16 timings under the performance profile are below. No zoo model beats CPU yet.
+Performance work is ongoing. The latest full ABBA (`f510100`) and fresh CPU BF16 timings under the performance profile are below. No zoo model beats CPU yet.
 
 | Model | NPU steady step (ms) | CPU BF16 (ms) |
 |---|---:|---:|
@@ -82,7 +82,7 @@ Performance work is ongoing. The December 1 handoff describes a roughly 2–11×
 | StyleNet | 528 | 291 |
 | VGG11 | 954 | 342 |
 
-These arms span about 1.8–8.6×. See the [current plan](.pi/plans/main7-streaming-execution/plan.md#start-here) for the measurements and remaining work.
+The NPU is currently 1.8–8.6× slower than CPU BF16. See the [current plan](.pi/plans/main7-streaming-execution/plan.md#start-here) for the measurements and remaining work.
 
 - General NPU convolutions use BFP16 and assume finite operands. Check loss and gradients for your model; see [numerical limits](docs/compatibility.md).
 - Concurrent NPU processes can exhaust hardware contexts and fail to initialize.

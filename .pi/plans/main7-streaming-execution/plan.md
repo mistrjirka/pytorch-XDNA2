@@ -6,7 +6,7 @@
 
 **Goal:** train any PyTorch network fully on the XDNA2 NPU, with strict numerics and a steady step faster than CPU BF16. Twelve fixtures pass strict numerics; the five zoo models are still slower than CPU BF16. The known step-1 affine host packs are open, not part of the design.
 
-**Resume at ResNet18 binding replay.** It patches changed input BO addresses instead of re-uploading instructions. The patch and `HANDOFF.md` are in `gates/resnet-binding-replay/`; five of six host tests passed, with no NPU run on the patch. Report the image-composition design to the user before building it.
+**Resume at ResNet18 binding replay.** It patches changed input BO addresses instead of re-uploading instructions. The patch and `HANDOFF.md` are in `gates/resnet-binding-replay/`; five of six host tests passed, with no NPU run on the patch.
 
 **Locations:** working tree `~/programovani/xdna/torch/wt/packed-layout` (`feat/packed-layout`); Git store `~/programovani/xdna/torch/repo`; durable evidence `~/programovani/xdna/torch/evidence/gates/` (abbreviated `gates/` below). Zoo CPU references are in `gates/zoo-references/`, except VGG’s revised-learning-rate set in `gates/vgg-zoo-lr.QS83d9/refs`; see [zoo-reference-config.json](zoo-reference-config.json). `~/.cache/torch-xdna2` is scratch. The workspace map is `~/programovani/xdna/README.md`; old `~/programy/...` paths are compatibility symlinks only. Python with torch: `/home/jirka/programovani/magistr/nis/.venv/bin/python`.
 
@@ -70,7 +70,7 @@ Use [plan history](history/README.md) and the [November agent-context archive](.
 
 **Coverage:** twelve fixtures (five zoo plus K4, depthwise, grouped, dilated and stride-2) pass strict numerics with zero non-scalar CPU ops in the existing counters. Many CPU-compute overrides are not counted, so these results do not prove zero non-scalar CPU computation. The known exception to resident data movement is eight StyleNet/U-Net affine dW host packs on step 1. This is coverage evidence for those fixtures, not a claim that every override has been closed.
 
-**Speed:** last full five-zoo ABBA, `f510100`, vs fresh CPU BF16 baselines under the performance profile. None beats CPU. The handoff calls the overall gap 2–11×; the rounded pairs in this table imply about 1.8–8.6×.
+**Speed:** last full five-zoo ABBA, `f510100`, vs fresh CPU BF16 baselines under the performance profile. None beats CPU: the NPU is 1.8–8.6× slower.
 
 | Model | NPU steady step (ms) | CPU BF16 (ms) | Instruction words/step | Steady F/D repacks |
 |---|---:|---:|---:|---:|
