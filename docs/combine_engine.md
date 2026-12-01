@@ -43,17 +43,17 @@ operation and a channel broadcast per source.
   `window.sum` executor. `Stage::combine` sets source 1 to multiply.
 - A 1-channel operand (either argument) broadcasts into the other's channels
   when those fit one 8-channel block (lab04's mask times the 3 colour
-  channels). The stage's channels are the wider operand's
+  channels). The pass's channels are the wider operand's
   (`declare_add_channels`).
 - Each source's prologue object uses that source's own channel count:
   `write_prologue_object` zeroes channels past it.
 - An `out=` result (`mul.out`) publishes into its allocation
   (`publish_out_rows`).
-- A stage's aliased output (`tanh.out` writing its out argument) now links as
-  that stage's output (`from()` through `Dataflow::output`). This lets the
+- A pass's aliased output (`tanh.out` writing its out argument) now links as
+  that pass's output (`from()` through `Dataflow::output`). This lets the
   product read the unary exports.
 - `aten::sub.Tensor` / `aten::sub.out` (alpha 1, equal shapes) are the same
-  stage as a plain sum: `negate_prologue` flips source 1's prologue scale and
+  pass as a plain sum: `negate_prologue` flips source 1's prologue scale and
   shift, and a + (-b) rounds once like torch (negation is exact). The
   subtrahend's prologue must be an identity for that. A subtrahend with a
   pending BatchNorm or activation (-act(z) is no affine of z), or an outside
@@ -61,8 +61,8 @@ operation and a channel broadcast per source.
   subtract instead (operation 2): a - b in fp32, one rounding, also bit-equal
   (`run_combine_hw.py` `w - h`, `blend - target`).
 - `run_combine_hw.py`: the broadcast and equal-shape products and two
-  differences (both operands NPU stages; one from outside) are bit-equal to
-  torch, with no stage skipped.
+  differences (both operands NPU passes; one from outside) are bit-equal to
+  torch, with no pass skipped.
 
 - Operations with a constant (`Stage::scalar`): `x + c`, `x * c`, `x / c`,
   `x - c` and `c - x` (`add.Tensor`, `mul`, `div`, `sub`), with c a scalar, a
@@ -73,14 +73,14 @@ operation and a channel broadcast per source.
   scalars, as a mean's gradient `expand(g) / N`. The executor reads its first
   element only. TODO: the host node that makes it still fills every element;
   and the backward uses of such a constant (gradient times c) wait for
-  backward combine stages (lab04's loss backward, plan file census).
+  backward combine passes (lab04's loss backward, plan file census).
   - Source 0 is x. `write_constant_prologue` sets its prologue to `x * scale
     + shift`, which rounds once like torch's single op (torch computes in
     float with the constant as float).
   - Source 1 is a ones tensor (cached per shape, packed through `host.rows`).
     The combine engine multiplies by it, which is exact for every value
     (-0, inf, NaN). A `0 * x + 1` constant from x would turn inf into NaN.
-  - `constant_prologue` reads the constant at run time. It skips the stage
+  - `constant_prologue` reads the constant at run time. It skips the pass
     when the op is no exact affine (a factor that is not bf16).
   - `x / c` uses the prologue's divide mode (`conv3x3w_kernel.cc` `divide`,
     fragment `divide`, stream key `_D`). torch computes
@@ -90,7 +90,7 @@ operation and a channel broadcast per source.
     pieces (`p1 + p2 + p3 = r`). The core accumulates `x * p1 + x * p2 + x * p3`
     in fp32, which rounds once, so it computes `fl32(x * r)`. Zero and
     infinite x take a separate path (the accumulator gives +0 for zeros, and
-    `inf * 0` pieces are NaN). Every division stage carries the fragment,
+    `inf * 0` pieces are NaN). Every division pass carries the fragment,
     because the divisor is known only at execution. A divisor without such an
     r (0, inf, NaN, or none found) stays on the host. The NPU flushes subnormal
     inputs and partial products, so quotients below about 2^-110 differ from
@@ -109,30 +109,30 @@ operation and a channel broadcast per source.
   channels 0..7 alone, which 3-channel tests cannot see.
 - `run_combine_hw.py` adds `(t + 1) / 2`, `1 - m`, `t * std + mean`
   (per-channel bf16 constants) and 64-channel `w * 0.5`, `w - w * 0.5`:
-  bit-equal to torch, no stage skipped, and it plans one captured step to
-  require all 11 forward elementwise ops on NPU stages (a host result is
+  bit-equal to torch, no pass skipped, and it plans one captured step to
+  require all 11 forward elementwise ops on NPU passes (a host result is
   exact too).
 
-- Unary exports of a sum or combine stage (one 64-channel plane): lab04's
+- Unary exports of a sum or combine pass (one 64-channel plane): lab04's
   `clamp` of its blend. The planner links a whole `out=` result through its
   aliased write and reads the producer's channels from the input (an `out=`
   node lists no output). `run_combine_hw.py` clamps the blend and requires
-  the clamp on an NPU unary stage. `build_window_exports_hw.py
+  the clamp on an NPU unary pass. `build_window_exports_hw.py
   --prologue-sums` proves the prologue sum's exports on hardware (their own
   image: the conv image with the prologue exceeds the code limit).
 
 ## Mean (loss reduction)
 
 - `pow(x, 2)` (x times x), `pow(x, 1)` and `-x` (x's prologue, scale 1 or -1,
-  times ones) are `add` stages of the affine path.
+  times ones) are `add` passes of the affine path.
 - The lazy graph records forward loss ops after the backward (only
   `loss.item()` reads them). A backward elementwise op on the same grid may
   open an engine-less forward submission first. `plan_step` bans only the
   opener of a dropped submission, so the loss ops join the forward
   submission in the next pass (`run_unary_planner.py`).
 
-- `aten::mean.` (no dtype) of a whole sum or combine stage output is a
-  `mean` stage (planner_catalogue "mean", handler `window.mean`). The
+- `aten::mean.` (no dtype) of a whole sum or combine pass output is a
+  `mean` pass (planner_catalogue "mean", handler `window.mean`). The
   producer's stream option `stats` selects the `reduce` fragment (selector
   `reduce`, not `stats`): the stream sums each channel (`stats_group`, sum
   mode `rtp[RTP_MINNER] == 2`: the tile's two 64-pixel halves are separate
@@ -151,11 +151,11 @@ operation and a channel broadcast per source.
   statistics call cost 240. Without `reduce`, `stats_group` compiles to the
   same code as before (`-DSUM_STATS` adds the sum origins) and the drain
   stays before the transform.
-- Statistics and exports are exclusive per stream: a mean of a stage with
-  unary exports, or a unary of a stage with a mean, stays on the host.
+- Statistics and exports are exclusive per stream: a mean of a pass with
+  unary exports, or a unary of an engine output with a mean, is unsupported and must fail by name.
 - Hardware proof of the stream: `build_window_exports_hw.py --prologue-sums`
   adds a statistics variant of the prologue sum (C unchanged, sums exact).
-- `aten::sum` with dtype float32 is the same stage (`Stage::total`): it
+- `aten::sum` with dtype float32 is the same pass (`Stage::total`): it
   publishes the channel sums' fp32 total, not divided. A flat perceptual
   loss's mean is the sum of its parts' fp32 sums (`flat_parts.inc`,
   `run_flat_parts_hw.py`).
@@ -172,11 +172,11 @@ operation and a channel broadcast per source.
   the sign for zero results), or when a network reads a zero's sign: a
   kernel change rebuilds every cached image.
 
-- `clone` needs no stage: `clone_xdna` makes the clone another lazy value of
-  its source (no copy), and a consumer stage reads the source rows with their
+- `clone` needs no pass: `clone_xdna` makes the clone another lazy value of
+  its source (no copy), and a consumer pass reads the source rows with their
   pending prologue. `run_combine_hw.py` requires clones of a conv output and
   of 64- and 128-channel `leaky_relu(bn(conv))` to equal their sources.
-  A clone as a copy stage was tried and dropped: an extra pass, and it
+  A clone as a copy pass was tried and dropped: an extra pass, and it
   exposed that a BatchNorm output has two views. NPU consumers apply the
   coefficients in the prologue (bf16 scale), while the host-published value
   differs by about 1 bf16 ulp on 128 channels. TODO: one arithmetic for both
@@ -190,8 +190,8 @@ operation and a channel broadcast per source.
   one coefficient write per consumer, each in that consumer's layout, and
   the first saves the statistics (`coef` in `chain_executor.inc`).
   `run_clone_planner.py` and `run_clone_residual_hw.py` (bit-equal graph
-  steps, every planned stage on the NPU, within 1 % of CPU fp32) cover it.
-  TODO: an in-place skip sum as its own stage (rows written back into self).
+  steps, every planned pass on the NPU, within 1 % of CPU fp32) cover it.
+  TODO: an in-place skip sum as its own pass (rows written back into self).
 
 TODO: the cost of the ones source (a second window read per tile), and a
-two-op affine as one stage, are speed work for step 8.
+two-op affine as one pass, are speed work for step 8.

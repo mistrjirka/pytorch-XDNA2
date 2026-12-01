@@ -1,5 +1,7 @@
 # Fusion analysis: lazy pointwise values and the op graph (2026-10-23)
 
+> October 2026 hybrid era. These lab04 timings and proposals predate the current whole-step planner.
+
 Goal: run cheap per-element ops (BatchNorm apply, activations) inside the next
 op that reads the data anyway, instead of as separate passes over the tensor.
 Long term the same records move into the NPU conv prologue and the tensors stay
@@ -83,7 +85,6 @@ Counters per lab04 step: 40 created, 18 consumed, 29 materialized. The
 materializations are writes eager also did, moved later, so they cost nothing
 extra. The other networks show the same shape:
 
-- resnet18, unet: most convs run on the CPU (stride 2, 1x1, 7x7, cost model).
   Every lazy value is materialized (20 of 20, 10 of 10).
 - torchvision uses `relu_` (in place) and `relu`, which are not lazy yet.
 - transformer: no conv, no BatchNorm. The pointwise ops sit between matmuls
@@ -213,7 +214,7 @@ speed, or if the NPU kernel is rebuilt for other reasons.
 
 ## Stage 6: faster pack, 64-wide window, direct conv input
 
-Each part measured on lab04 (B64, 64x64, `XDNA_NPU_MODE=2`), ABBA, 25 steps.
+Each part measured on lab04 (B64, 64x64), ABBA, 25 steps.
 
 - Pack stores (`store_packed_row`): a full 64-channel packed row is two
   whole cache lines, written with streaming stores. A normal store first reads
@@ -244,14 +245,6 @@ Each part measured on lab04 (B64, 64x64, `XDNA_NPU_MODE=2`), ABBA, 25 steps.
     In lab04 forward every conv input is a lazy `LeakyReLU(BN(...))`, which
     needs the BN and activation on the NPU core (not built), so only dX
     convs read directly.
-  - The CPU dW of small convs read dY as NCHW, which ends the rows chain: the
-    16x16 trunk (14 convs, 2.4 GMAC dW each, under the 3 GMAC NPU dW gate)
-    never reached a direct read. The gate is now 2 GMAC (`device.py`): lab04
-    median 423-441 vs 533-557 ms per step with the trunk dW on the NPU
-    (mostly not the direct read: the CPU dW competed with host work). 1 GMAC
-    was measured before as 20-45 % slower for 1.2-1.3 GMAC convs (program
-    switch), so the gate stops above those. Zoo (noisy, ABBA): style_net and
-    conv_autoencoder faster, resnet18, unet and vgg11 within noise.
   - Removing a pack exposes the NPU time it overlapped: lab04 pack -6 to -10
     ms, dX NPU wait +6 ms. Net 1-3 % with the trunk dW on the NPU.
 - Layout: the rows kernels take block and row strides per operand

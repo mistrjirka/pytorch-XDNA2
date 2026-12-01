@@ -24,7 +24,7 @@ Comparison base: `7431f25`. Counts are editorial deletion/replacement blocks (se
 | `docs/development.md` | 24 |
 | `docs/fusion-analysis.md` | 3 |
 | `docs/gradient_layouts.md` | 11 |
-| `docs/history/MODES_AUDIT.md` | 25 |
+| `docs/history/MODES_AUDIT.md` | 31 |
 | `docs/history/agent-context-2026-11/CURRENT.md` | 9 |
 | `docs/history/agent-context-2026-11/design/architecture/014-active-architecture-frontier-2026-11-02.md` | 1 |
 | `docs/history/agent-context-2026-11/design/architecture/018-what-is-not-a-shortcut-keep.md` | 1 |
@@ -34,6 +34,7 @@ Comparison base: `7431f25`. Counts are editorial deletion/replacement blocks (se
 | `docs/history/agent-context-2026-11/design/architecture/027-program-boundary-rules.md` | 1 |
 | `docs/history/agent-context-2026-11/design/engine-catalogue/036-sum-engine-spike-and-benchmark-set-census-2026-10-27.md` | 1 |
 | `docs/history/agent-context-2026-11/design/engine-catalogue/040-step-4-graph-capture-partition-cache.md` | 3 |
+| `docs/history/agent-context-2026-11/design/engine-catalogue/041-step-4-planner-design-2026-10-28-for-review-before-c/part-01-chronological-01.md` | 1 |
 | `docs/history/agent-context-2026-11/design/engine-catalogue/042-optimizer-engine-design-2026-10-29-for-review-before/part-01-chronological-01.md` | 6 |
 | `docs/history/agent-context-2026-11/design/engine-catalogue/042-optimizer-engine-design-2026-10-29-for-review-before/part-02-chronological-02.md` | 2 |
 | `docs/history/agent-context-2026-11/design/engine-catalogue/043-step-5-missing-engines-one-at-a-time.md` | 1 |
@@ -71,14 +72,14 @@ Comparison base: `7431f25`. Counts are editorial deletion/replacement blocks (se
 | `docs/history/agent-context-2026-11/updates/2026-11-16/notes.md` | 3 |
 | `docs/history/agent-context-2026-11/updates/2026-11-17/notes.md` | 1 |
 | `docs/history/agent-context-2026-11/updates/2026-11-18/notes.md` | 5 |
-| `docs/history/compatibility.md` | 31 |
+| `docs/history/compatibility.md` | 34 |
 | `docs/history/fullframe-conv-backward-plan.md` | 4 |
 | `docs/history/performance.md` | 4 |
 | `docs/research/regions_vgg_pilot.md` | 1 |
 | `docs/research/residual_block_design_gate.md` | 3 |
 | `docs/research/style_step_breakdown.md` | 5 |
 | `docs/system-dependencies.md` | 1 |
-| `docs/usage.md` | 13 |
+| `docs/usage.md` | 14 |
 | `docs/window_outputs.md` | 1 |
 | `docs/xdna-device-architecture.md` | 12 |
 

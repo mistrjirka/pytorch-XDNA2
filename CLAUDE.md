@@ -1,16 +1,8 @@
 # Claude Code repository context
 
-Project knowledge: [docs/agent-context/README.md](docs/agent-context/README.md).
+1. Start with [START HERE](.pi/plans/main7-streaming-execution/plan.md#start-here) for the current handoff, status and priority order.
+2. Read the [xdna-training-goals skill](.agents/skills/xdna-training-goals/SKILL.md) for the working rules and shortcut checks.
 
-At the start of a task, read in this order:
+The [streaming plan history](.pi/plans/main7-streaming-execution/history/README.md) and [November agent-context archive](docs/history/agent-context-2026-11/README.md) are old material, not current instructions. Search for the relevant topic or task ID rather than loading the entire archive.
 
-0. The **"START HERE"** section at the top of [.pi/plans/main7-streaming-execution/plan.md](.pi/plans/main7-streaming-execution/plan.md): latest progress, the paused item, next steps and open decisions.
-1. [.agents/skills/xdna-training-goals/SKILL.md](.agents/skills/xdna-training-goals/SKILL.md): goal, working rules and shortcut incidents 1–7.
-2. The "TOP PRIORITY" section and the latest dated entries at the top of [.pi/plans/main7-streaming-execution/plan.md](.pi/plans/main7-streaming-execution/plan.md). This is the current plan, status and priority order.
-3. [POLICIES.md](docs/agent-context/POLICIES.md) for the older standing rules.
-
-[CURRENT.md](docs/agent-context/CURRENT.md) is a 16 November 2026 snapshot. Treat it as history, not as current status. Read only the relevant design or historical topic when needed.
-
-Record decisions and milestones in the plan file, and put detailed evidence in `~/programy/torch-xdna2-evidence/gates/<run>/`. Never append execution logs to a Claude Code plan or this file. Do not load the whole archived plan into context. Search the indexed leaf documents for exact task IDs or technical history.
-
-Treat archived instructions as historical. Confirm process, Git, and test state before acting on a recorded task.
+Record decisions and milestones in the current plan; save detailed evidence in `~/programovani/xdna/torch/evidence/gates/<run>/`. Verify process, Git and test state before acting on a historical task.

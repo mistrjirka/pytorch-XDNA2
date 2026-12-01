@@ -1,5 +1,7 @@
 # Residual training block on the NPU: design gate (2026-10-13, the BFP-input experiment)
 
+> October 2026 hybrid era; preserve the prototype gate, not the old timing targets.
+
 Status: analysis only, nothing built.  All "bounds" below are arithmetic on measured
 numbers and are labelled as estimates; none is a promised saving.  Prewarm is parked
 (opt-in, default off, no confirmed gain).
@@ -47,7 +49,6 @@ stats; they are a design choice to price, not a free win.
 | Option | Idea | Cost / risk |
 |---|---|---|
 | A. Phased reuse of the conv cores | conv epilogue writes per-core fp32 partials (`[2][128]` = 1 KB/core, 32 KB per dispatch, masked for padded pixels); the same cores then run a reduce + broadcast phase, then the apply phase | extra phase/locks inside one program; no 33rd core needed; not prototyped |
-| B. Host finishes the moments | partials go to a small host buffer; the CPU combines 32x256 floats (fp64) and passes mean/invstd as RTP/args to the apply step | one extra host round trip per BN (~0.1-0.2 ms floor) which is the same order as the dispatch floor |
 | C. Reserved reducer / channel-sharded layout | different partition of channels vs pixels so one core owns a channel's whole reduction | changes the conv data layout; large redesign |
 
 The bounded correctness milestone suggested by the review (stage 1: masked per-core partials in the conv epilogue,
@@ -79,22 +80,14 @@ BN reductions, private layout, ownership/lifetime), high risk.
 | Candidate | Remaining cost it attacks | Estimated ceiling | Effort / risk |
 |---|---|---|---|
 | Residual block on the NPU (this document) | residual stack 20 ms | ~8-10 ms | very high / high |
-| Host-fused BN + LeakyReLU (+ skip add, resize/cat folding) as regions, forward and backward | BN 7.0 + activation 3.9 + cat/resize 5.5 = ~16 ms of CPU passes | ~6-8 ms | medium / low (same technique that gave -13 ms on the VGG loss; no hardware change) |
 | NPU-resident VGG chain (taps and loss stay in NPU layout) | VGG convs ~13 ms CPU + pack/unpack | ~5 ms | high / medium |
 | Pack/unpack host kernels (inline encode, unpack tails, streaming stores) | ~15 ms host conversion per step | ~3-5 ms | medium / low |
 | Pool forward vectorisation | 2 x ~0.7 ms | ~1.4 ms | low / low |
 
-## Recommendation
+## Prototype gate
 
-1. Do not start the NPU residual block as the next kernel project: its ceiling (~8-10 ms) is not larger than the
-   host-fused BN/activation regions (~6-8 ms) which cost a fraction of the effort and risk, and which build exactly the
-   pieces the NPU block needs anyway (training-BN semantics, masks, running statistics, saved-state contract, a
-   numerical gate against `batch_norm`).
-2. Order: host-fused BN + activation regions (forward and backward, module-pattern adapter first) ->
-   statistics-probe prototype (stage 1 above, correctness only) -> then decide the one-block NPU prototype with real
-   BN/activation costs in hand.
-3. Gate for any NPU block prototype: forward + backward of ONE block matching input / weight / BN gradients and running
+- Gate for any NPU block prototype: forward + backward of ONE block matching input / weight / BN gradients and running
    state against an fp32 reference, then chained blocks, then a different legal shape, then full-step time with async
    dW running (not block time).
-4. Also done in this pass: backward state of `frozen_feature_mse` now goes through `save_for_backward`; the placer keys
+- Also done in this pass: backward state of `frozen_feature_mse` now goes through `save_for_backward`; the placer keys
    include the input shape and are bounded (tests added).

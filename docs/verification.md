@@ -86,7 +86,7 @@ bash ~/.cache/torch-xdna2/gates/tools/verify_gate_resume.sh --step-7-complete NA
 ```
 
 Gate-wide `prebuild_used.sh` requires the same leading flag. These entry points
-remain local tooling, not packaged project commands. The flag makes the stage
+remain local tooling, not packaged project commands. The flag makes the verification phase
 boundary explicit. It is not permission to claim unfinished work is complete.
 Stopped older wrappers omit the flag and cannot silently restart a broad run.
 

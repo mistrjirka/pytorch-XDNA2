@@ -1,7 +1,5 @@
 # XDNA PyTorch Device Architecture
 
-> **Superseded on placement (2026-11-21).** This document treats CPU and NPU as both eligible engines and keeps small operations on the CPU. The current rule is that every non-scalar operation runs on the NPU, and an unsupported one fails with a named error instead of falling back to the CPU. See `.agents/skills/xdna-training-goals/SKILL.md` and `.pi/plans/main7-streaming-execution/plan.md`. The device and runtime background below is still useful.
-
 ## Goal
 
 The public interface should be ordinary PyTorch:
@@ -21,10 +19,7 @@ The public interface should be ordinary PyTorch:
     optimizer.step()
 
 The XDNA backend must preserve normal PyTorch semantics while being at least as
-fast as the existing direct-XRT experiments. The device abstraction is not a
-requirement that every scalar operation execute on an AIE core. It defines one
-shared XDNA memory/execution domain in which CPU and NPU are both eligible
-engines.
+fast as the existing direct-XRT experiments. The goal is a steady step faster than CPU BF16, with non-scalar work on the NPU.
 
 ## Non-negotiable performance lessons
 
@@ -36,12 +31,11 @@ The experiments in this repository established several constraints:
    copying NPU outputs into fresh CPU tensors.
 3. Large rectangular GEMMs and selected style-transfer convolutions beat CPU when run as
    resident NPU programs.
-4. Small/unfavourable operations should stay on CPU.
-5. Packing and conservative host/device synchronization erase much of the raw
+4. Packing and conservative host/device synchronization erase much of the raw
    NPU advantage.
-6. Merely placing multiple kernels in one XRT hw_context does not guarantee that
+5. Merely placing multiple kernels in one XRT hw_context does not guarantee that
    switching their AIE programs is cheap.
-7. Graph-level scheduling is therefore required for peak performance.
+6. Graph-level scheduling is therefore required for peak performance.
 
 Any first-class `xdna` device design that reintroduces per-op copies,
 per-op BO allocation, or frequent AIE program changes is a regression even if
@@ -63,22 +57,14 @@ its API looks cleaner.
        |      +-- coherency state
        |      +-- physical layout metadata
        |
-       +-- eager compatibility
-       |      |
-       |      +-- resident NPU primitive when profitable
-       |      +-- CPU implementation over the same mapped BO otherwise
-       |
-       +-- torch.compile / AOTAutograd performance path
+       +-- lazy-graph performance path
               |
               +-- graph partitioning
               +-- layout assignment
               +-- liveness + arena allocation
-              +-- cost model
               +-- fusion
               +-- AIE-program-aware scheduling
               +-- resident dispatch
-
-CPU and NPU must operate on the same storage whenever possible.
 
 ## Storage model
 
@@ -113,9 +99,8 @@ Track at minimum:
 Rules:
 
 - NPU -> NPU: no host synchronization.
-- CPU -> CPU: no device synchronization.
-- CPU operation after NPU write: one sync-from-device.
-- NPU operation after CPU write: one sync-to-device.
+- A host read after an NPU write (e.g. scalar readback): one sync-from-device.
+- An NPU read after an explicit host upload: one sync-to-device.
 - explicit `.cpu()`: synchronize then copy only because the user requested a
   CPU storage object.
 
@@ -156,24 +141,6 @@ High-value cases:
 - channel concatenation followed by Conv should become multiple source regions
   in the Conv schedule, not a copied concat tensor.
 
-## CPU fallback policy
-
-Generic PyTorch CPU fallback is useful for correctness but is not the desired
-steady-state path. Since XDNA BOs are host-mapped, a CPU-selected operation
-should execute on a CPU alias of the same storage, then update coherency
-metadata.
-
-The `xdna` device means XDNA memory/execution domain, not "AIE only".
-
-This allows the cost model to choose, for example:
-
-- large Conv/GEMM -> NPU
-- small pointwise/reduction -> CPU
-- Adam -> CPU initially
-- fused graph region -> NPU
-
-without moving tensors out of the XDNA device.
-
 ## Execution model
 
 ### Eager
@@ -182,22 +149,9 @@ Eager PrivateUse1 operators provide correctness and interactive usability.
 Implement only operators needed for semantics or operations that are naturally
 cheap/resident. Do not attempt to reproduce CUDA's huge eager kernel surface.
 
-### Compiled
+### Captured graph
 
-`torch.compile(..., backend="xdna")` is the performance path.
-
-Compile forward and backward with AOTAutograd, then lower whole regions:
-
-    graph
-      -> partition
-      -> layout assignment
-      -> liveness
-      -> arena assignment
-      -> kernel/fusion selection
-      -> AIE-program-aware schedule
-      -> executable plan
-
-The runtime should invoke an executable plan, not interpret FX nodes.
+The lazy graph captures the training step. The planner selects layouts, engines and fragments from the catalogue, then schedules chains with resident handoffs. See the [current plan](../.pi/plans/main7-streaming-execution/plan.md) for admission and acceptance rules.
 
 ## Backward scheduling
 
@@ -208,9 +162,6 @@ are independent until the optimizer step. Where autograd dependencies permit,
 propagate dX through a region first, then batch compatible dW work. This can
 convert many fwd/dX <-> dW program switches into one phase transition per
 training step.
-
-The scheduler cost model must include resident-program state, not only
-hw_context identity.
 
 ## style-transfer-specific fusion opportunities that should generalize
 
@@ -228,16 +179,7 @@ Also eliminate materialized:
 
 These are graph/layout optimizations, not style-transfer hard-coding.
 
-## Optimizer
-
-Keep Adam on CPU initially unless measurement proves otherwise. It is
-FP32/pointwise/memory-heavy and the CPU can operate directly on host-mapped XRT
-storage. This gives normal `optimizer.step()` semantics with no tensor
-migration.
-
-Later measure AIE implementations independently.
-
-## Device implementation phases
+## Historical device implementation phases
 
 ### Phase 0: ABI-stable development device
 
@@ -278,9 +220,8 @@ Gate: PrivateUse1 Conv/GEMM latency <= 1.05x direct-XRT latency.
 - Conv/BN/LeakyReLU regions;
 - concat and nearest upsample elimination;
 - BCE/reductions as appropriate;
-- CPU Adam over shared XDNA storage initially.
 
-## Performance gates
+## Early performance gates (historical)
 
 1. XDNA device Conv <= 1.05x the corresponding direct XRT Conv.
 2. Rectangular Linear fwd+dX+dW <= about 2.3 ms, targeting the direct

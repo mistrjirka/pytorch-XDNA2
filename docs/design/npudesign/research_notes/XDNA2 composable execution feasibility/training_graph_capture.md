@@ -101,7 +101,6 @@ Vendors split into three camps. Gaudi and MTIA keep an eager-looking front end a
 ### Inferences
 - No vendor found that kept a pure runtime lazy recorder as its primary training path after 2023. Gaudi deprecated it, Ascend moved to TorchAir, XLA added a Dynamo bridge, and Neuron added a native `torch.compile` backend.
 - The common architecture is: PyTorch capture (Dynamo and AOTAutograd), a vendor-neutral IR boundary (ATen, FX, or StableHLO), then a vendor compiler. XDNA2 can adopt the same shape without inventing a new frontend.
-- Whole-graph compilation with fallback is the practical target. Cerebras and Graphcore show the upside. Their fixed-shape restrictions show what XDNA2 must not adopt.
 - Reported vendor gains for compilation are mostly qualitative. The only numeric lazy-versus-eager training comparison found is a third-party single-model result.
 
 ### Gaps

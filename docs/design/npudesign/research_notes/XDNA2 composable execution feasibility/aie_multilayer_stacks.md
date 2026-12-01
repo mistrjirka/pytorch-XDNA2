@@ -17,14 +17,12 @@ The production stack is an ONNX Runtime execution provider that partitions the O
 - Overlay binaries are device-family-specific: `4x4.xclbin` for PHX/HPT and `AMD_AIE2P_4x4_Overlay.xclbin` for STX/KRK. The `1x4.xclbin` (PHX/HPT) and `AMD_AIE2P_Nx4_Overlay.xclbin` (STX/KRK) "are no longer supported and should not be used" — [AMD Ryzen AI docs, latest](https://ryzenai.docs.amd.com/en/latest/modelrun.html); also [Runtime Setup 1.3](https://ryzenai.docs.amd.com/en/1.3/runtime_setup.html)
 - Backends: `X2` is the default target for STX/KRK and newer devices; `X1` is the legacy backend. For PHX/HPT INT8 CNN models the `xclbin` option must point at the 4x4 file — [AMD Ryzen AI docs, latest](https://ryzenai.docs.amd.com/en/latest/modelrun.html)
 - BF16 models "do not use xclbin"; they take a compile configuration file instead — [AMD Ryzen AI docs, latest](https://ryzenai.docs.amd.com/en/latest/modelrun.html)
-- CPU fallback is configurable in Ryzen AI 1.4: "CPU fallback or exception" for the ONNX Runtime EP — [Ryzen AI 1.4 release notes via Runtime Setup docs](https://ryzenai.docs.amd.com/en/1.4/modelrun.html)
 - The documented provider option `preferred_data_storage` (auto / vectorized for CNNs / unvectorized for Transformers) is the only layout-related knob exposed at the EP boundary — [AMD Ryzen AI docs, latest](https://ryzenai.docs.amd.com/en/latest/modelrun.html)
 - On the open-source path, MLIR-AIE's `aiecc` C++ compiler generates NPU instructions plus CDO/PDI/xclbin artifacts. A community IRON example loads an xclbin together with a separate instruction file through XRT — [Phoronix on MLIR-AIE 1.3](https://phoronix.com/news/MLIR-AIE-1.3); [Phoenix NPU1 IRON kernels](https://huggingface.co/mrtib/phoenix-npu1-iron-kernels)
 
 ### Inferences
 - The production flow behaves like a fixed device overlay plus a compiled per-model instruction/data schedule, not like one fully custom bitstream per network. The overlay name (`4x4_Overlay`) and the per-model compile cache support this reading. Whether the per-model artifact contains per-layer control code in the DPU sense is **unverified**; AMD's public docs never say.
 - The `4x4` versus `1x4` names describe array shape (columns x rows) of the AIE partition exposed to the NPU runtime. Ryzen AI 1.5 notes that 4 columns have shim access to memory, which matches the 4x4 choice (see CHARM and Rösti below).
-- The EP boundary is coarse: unsupported ops fall back to CPU, which forces a host round trip and a layout conversion at each fallback edge. The 398/400 split shows this is rare for a supported CNN, but a training backend must expect elementwise/normalization ops to be the fallback candidates unless NPU kernels exist.
 - For an XDNA2 training backend, the production stack offers no public mechanism for chaining layers inside one program with explicit layouts. A custom compiler such as the proposed one must build that itself, on the IRON/MLIR-AIE level.
 
 ### Gaps

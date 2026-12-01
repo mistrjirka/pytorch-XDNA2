@@ -118,14 +118,14 @@ completed reads. Readers registered during preservation remain queued too.
 Bounded native contexts now supply a shared parameter through the Adam DMA
 prologue. `_P`/`--copy-p 1` binds destination S in argument0 region0 and the
 stamped current source S in region1. Only P fields move. G/M/V remain untouched,
-and the original Adam stage follows the completed copy with no extra dispatch.
+and the original Adam pass follows the completed copy with no extra dispatch.
 The source owner stays live through submission completion. F/D readiness does
 not establish P validity. Exact allocation generation, epoch, shape and extent do.
 Focused A/B/A updates pass CPU P and both independent moment pairs with two real
 P-input streams and zero host state fills. Native finite DMA rings admit at most512
 rounds, including the separate scalar-input frame. Larger3x3 states use the same
 windowed flat-state engine, its producer/raw G handoffs and device coefficient
-packer. They do not fall back to CPU Adam because of native ring capacity.
+packer.
 
 Completed P/M/V readers own a stamped `StateFieldValue`: actual S, member
 coordinates, physical field and flat or native-tiled value order. Successful
@@ -255,13 +255,10 @@ convolutions read all saved fields exactly, without CPU fills or row packing.
 Legacy whole-source keys and controls retain their original encoding. Focused
 first-update hardware checks read three different channel slices in flat and
 native P/M/V, including native tile boundaries, with exact backward outputs and
-zero host field fills or row packing. Host fallback preserves the contiguous C
-segment ABI. Its packed descriptor owner retains any normalized CPU copies until
-the final read. CPU derivatives, adds and host row preparation use the same
-source normalization without re-entering the dependent-read barrier. Contiguous
-sources retain their old fast paths. A strided raw-row view cannot borrow its
+zero host field fills or row packing.
+A strided raw-row view cannot borrow its
 unprojected parent descriptor. TODO(D3): route those non-field sources through
-an explicit projection when a matching model read still reaches host fallback.
+an explicit NPU projection or fail by name.
 
 The primitive does not publish a tensor or claim row readiness. Normal forward
 consumers declare an optional repeated packing kernel before selection. An exact
@@ -292,7 +289,7 @@ Normal backward tensor slots use the same field-read declaration and private
 converter. A raw gradient slot accepts only an untransformed field. Forward
 consumers may apply a retained transform in their prologue. Both paths validate
 the exact view, selected writer, field role and state order at binding. Backward
-prefixes run before that stage's saved projections and window work. The private
+prefixes run before that pass's saved projections and window work. The private
 row descriptor is not a ready sidecar or a replacement for the logical field.
 Gradient, raw saved input and raw saved buffer bindings share one exact-read
 source list. Each entry owns its declaration and optional private conversion,
@@ -360,10 +357,7 @@ compilation. Four-axis bounded gradient reads now compose the existing checked
 storage view with the actual field or row root, before its physical layout map.
 Both optimizer families consume one parsed finished-source record before state
 creation. Only an actual physical reader admits strided G. Canonical host G still
-requires a contiguous, zero-offset view. CPU fused fallback normalizes read-only
-G views for canonical P when `grad_scale` and `found_inf` are absent, because
-Torch 2.14's CPU kernel otherwise ignores their strides. This copy belongs only
-to CPU compatibility, not the device handoff. Focused flat/native field and row
+requires a contiguous, zero-offset view. Focused flat/native field and row
 checks each pass two updates with exact moments, P within one BF16 ULP and
 unchanged source roots. View creation and transfers perform zero host field
 fills or row materializations. All233 actual keys match their factories across
@@ -381,10 +375,10 @@ Unrecognized views, other physical row formats and lazy expressions keep opaque
 pre-claim resolution. The extra NPU widening pass remains a documented transfer cost.
 
 Optimizer gradient reads now demand a completed activation value when the existing
-ReLU/leaky-ReLU copy stage can supply it. The planner follows exact gradient-list
+ReLU/leaky-ReLU copy pass can supply it. The planner follows exact gradient-list
 paths and writer versions for supported parameter/moment metadata. It declares the
-existing activation-copy stage at the original activation event, including its
-field-row prefixes and full stage barrier. The optimizer then binds completed rows
+existing activation-copy pass at the original activation event, including its
+field-row prefixes and full pass barrier. The optimizer then binds completed rows
 through the existing bounded gradient reader. No materialization dispatch is hidden
 inside an opaque callback or added after dW claims. This extension is not yet
 hardware-verified. Canonical four-dimensional activation inputs and finite slopes
@@ -396,8 +390,7 @@ still require declared arithmetic, format and dependency adapters.
 Column fields now have a bounded spatial-window read map. It keeps im2col's
 channel/kernel-row/kernel-column order and writes exact zeros for taps outside
 the original view. Original read authority and flat/native state order stay
-separate from the effective image. The host im2col fallback runs only when no
-captured input or actual published stem rows exist. A published stem input keeps
+separate from the effective image. A published stem input keeps
 its owned row format, including real border pixels, even when its scalar shape
 matches the column layout. Focused flat C3/K5 and native C63:65/K5 checks retain
 exact old gradients through overwrite and source release with zero field host
@@ -447,7 +440,7 @@ TODO(B4): cover other state-source formats without inferring readiness from a
 cache entry. Those cases keep their explicit host compatibility path.
 TODO(D3): write these objects at the optimizer event once complete consumer
 layout demands own the destinations. The current route adds an NPU layout pass
-per output block and stages compact records through DDR.
+per output block and passes compact records through DDR.
 
 ## BatchNorm parameter fields
 
@@ -459,13 +452,10 @@ Exact parameter views and allocation stamps guard reuse. Failed writes invalidat
 the stamp before submission, so a later consumer refreshes rather than reuses
 partially written fields.
 
-The forward coefficient stage also retains an immutable affine object. Delayed
+The forward coefficient pass also retains an immutable affine object. Delayed
 host readers decode that forward's scale and shift, not newer parameter values.
-The host-only fallback synchronizes the parameters explicitly and uses a read-only
-unchecked alias. The ordinary alias preserves readers and would recursively
-enter the same affine lock.
 
-Backward stages register their activation-object geometry and B destination.
+Backward passes register their activation-object geometry and B destination.
 A later forward writes those objects through coefficient output region1. Content
 tokens reject another forward's values, expired buffers, host overwrites and
 optimizer D repacking. A missing match reads the retained affine without reading
@@ -498,7 +488,7 @@ original-order host reader, not retag an ordinary center-gradient callback.
 This reusable transport does not by itself activate flatten/Linear graph support.
 
 The pixel Linear integration retains the original weight Tensor and explicit
-channel/pixel geometry. Its CPU fallback, F/D packing and original-order dW
+channel/pixel geometry. Its F/D packing and original-order dW
 reader implement that same operation. A flatten view is reconstructed from the
 actual Linear input, not substituted with its base Tensor, so view gradients
 and hooks stay in the autograd path. The flatten wrapper also saves the original
@@ -549,7 +539,7 @@ physical padding with original parameters. Forward and transposed coefficient
 objects use the existing gather/quantizer engine, not permuted BFP records.
 This format alone does not activate flatten/Linear or its dW transfer. Those
 consumers still need retained original read identities and an explicit inverse
-source binding. Existing stage and parameter size limits remain in force.
+source binding. Existing pass and parameter size limits remain in force.
 
 Ordinary/phase3x3 and1x1 object slots come from the actual consumer layouts. A1x1 dX still uses its existing nine-tap
 window with only the center object nonzero. Padding follows the window contract,
@@ -614,7 +604,7 @@ observation. All37748736 values in each independent moment field match CPU,
 and P meets the existing one-BF16-ULP contract. This is not model residency.
 
 Saved device versions, opaque dependencies and other architecture work remain
-open. Unsupported cases execute their actual fallback, never disappear because
+open. Unsupported cases must fail by name, never disappear because
 no transfer was selected. TODO(B3/B4/D3): finish these transfers and lifetimes
 before main step7 completion.
 
@@ -632,4 +622,4 @@ computation and publishing a lazy host view are separate lifetime events.
 The pure index extraction alone changed no optimizer eligibility. Producer
 projection and guarded reader bindings activate the coverage described above.
 Ordinary BF16 gradient conversion, dW batching, other original inverse transforms
-and fallback remain unchanged. Full acceptance waits for main step7 completion.
+remain unchanged. Full acceptance waits for main step7 completion.

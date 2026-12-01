@@ -18,7 +18,7 @@ decomposes it into comparisons and `where`.
   The four control words follow the sum block in persistent core memory.
 - `WindowStage.bind` creates part locks 8 (free) and 9 (full). The stream reads
   them from `ProgramImage.engine_resources("window")["export_parts"]` and must
-  reset them, like the other stage locks, for each dispatch.
+  reset them, like the other pass locks, for each dispatch.
 - `create_window_worker(..., outputs=...)` resets the control words once per
   dispatch and wraps only the tap walk and the window transform. The tap
   wrapper applies the legacy epilogue and statistics after it decodes the
@@ -55,7 +55,7 @@ tagged exports:
   objects per iteration are the sources' prologue objects, then the packet.
   Its `rtp[RTP_CORE]` already holds the doubled core origin, so its packet
   takes `core_scale` 1 (`window_exports::tile_shape`). With scale 2 the
-  exporter's row base doubled and later rows came out zero. Materialize without a prologue is the standalone unary stage
+  exporter's row base doubled and later rows came out zero. Materialize without a prologue is the standalone unary pass
   (rows -> f -> rows). Statistics, coefficients, epilogues, phase, pool, max,
   merge, split and fold streams reject them.
 
@@ -83,10 +83,10 @@ the packet and the dispatch times out.
 ## Graph lowering
 
 - `planner_catalogue` lowering `unary` takes `aten::tanh.out`,
-  `aten::sigmoid.out` and `aten::clamp.out`. Its input is a conv stage's
+  `aten::sigmoid.out` and `aten::clamp.out`. Its input is a conv pass's
   output or a channel slice of it (`step_plan::channel_slice`), so lab04's
   `tanh(out[:, :3])` and `sigmoid(out[:, 3:4])` are two exports of the head
-  conv. The stage joins the conv's forward submission.
+  conv. The pass joins the conv's forward submission.
 - The planner keeps the op on the host, with a reason, when no export tile
   exists:
   - the producer is not a plain one-block 3x3 or 1x1 conv (a 1x1, pad 0, is
@@ -98,7 +98,7 @@ the packet and the dispatch times out.
   - `describe_normal_window` adds the exports and their selectors to the
     conv's descriptor, so image selection sees the fragments.
   - Export 0 is a Copy of the conv's own rows. It keeps C region 0, so the
-    conv's other readers are unchanged. Unary stage j takes C region j.
+    conv's other readers are unchanged. Unary pass j takes C region j.
   - `host_conv` writes the packet (`window_exports::write_packet`) as the last
     B object.
   - The result keeps the conv's row stride and publishes into the op's `out=`
@@ -141,7 +141,7 @@ the packet and the dispatch times out.
   Forward elementwise declarations distinguish a known graph-parent range from
   an external read awaiting real parent metadata. They never infer parent
   extent from the partial view. Both executor families share the ready-parent
-  parser and bounded capture. Unknown external layouts keep named fallback.
+  parser and bounded capture. Unknown external layouts fail with a named error.
 - Fresh value/buffer results declare separate output roles with the same row
   geometry. Bounded capture uses the requested result index, never output 0
   as a substitute. `secondary1` projects a slice of the actual forward buffer
@@ -161,7 +161,7 @@ the packet and the dispatch times out.
 - `tanh_backward.grad_input` and `sigmoid_backward.grad_input` take the
   `activation_backward` check. Their mask is `backward_mask::Unary`: the saved
   forward output (argument 1) is read where a ReLU backward reads its result.
-- The stage is the same identity window pass as an activation backward, with
+- The pass is the same identity window pass as an activation backward, with
   one export (the derivative, C region 0) in place of the legacy epilogue. It
   has no statistic sums, so a BatchNorm backward of it stays on the host.
 - The stream's `saved` option (`_qS`, the saved rows' row stride) sends one
@@ -180,7 +180,7 @@ the packet and the dispatch times out.
   (`backward_results::OutRows`).
 - A unary backward alone in a submission still dispatches: it is NPU work the
   per-op path would run on the host. TODO: lab04's two backwards run as two
-  single-stage dispatches, and the slice-backward and add that merge them
+  single-engine launches, and the slice-backward and add that merge them
   into the conv's gradient stay on the host. Step 4's two-input elementwise
   engine and the loss engine join them into one chain.
 
@@ -196,9 +196,9 @@ the packet and the dispatch times out.
 - Tag 7 keeps the raw tile immutable. It writes each independent export through
   one separately locked 512-bf16 row-major slot, then recycles the raw tile
   without signalling raw-output readiness.
-- A stage without an attachment publishes its raw tile without reading another
+- A pass without an attachment publishes its raw tile without reading another
   parameter object.
-- The common all-worker completion barrier must finish before another stage
+- The common all-worker completion barrier must finish before another pass
   changes parameters, descriptors or lock counts.
 
 The five control words mean legacy action, export action, export count,
@@ -206,7 +206,7 @@ producer tile index and saved window (backward exports). The decoder writes
 all but the tile index. Initialize the
 counter once at dispatch entry. It is not a new numerical RTP allocation.
 
-The host must validate a uniform stage action and matching DMA transfers before
+The host must validate a uniform pass action and matching DMA transfers before
 upload. Tag 7 packets come from `unary_parameters::write`, including explicit
 producer geometry and requested-operation checks. A materialize/sum binding
 without legacy saved-value support must not accept a legacy epilogue request.
@@ -263,7 +263,7 @@ TODO: each producer loop emits its own copy of the controller, so a
 materialize loop adds about 2.7 KB of code. One shared release routine would
 leave more room for attachments. Revisit when a needed request is rejected for
 code. The scalar per-lane gather and rounding paths are a second candidate.
-Trigger met (2026-11-09): since the act-copy stages (combine loop, about
+Trigger met (2026-11-09): since the act-copy passes (combine loop, about
 3.8 KB per image), conv_autoencoder needs 3 images per step instead of 2:
 the conv + combine + copy union with prologue, epilogue and sigmoid backward
 needs 18,592 B of code (20,352 with dW). Scheduled with step 8 (one more
@@ -315,5 +315,5 @@ Only exact whole-storage contiguous bf16 four-dimensional destinations are
 supported by this row publication path. A partial or strided destination cannot
 replace a storage-wide lazy value. Such writes need a device scatter or a
 per-view storage protocol. Reject them before selecting this attachment, rather
-than publish the wrong view. Production unary lowering does not stage these
+than publish the wrong view. Production unary lowering does not pass these
 results yet.

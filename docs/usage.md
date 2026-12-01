@@ -84,8 +84,7 @@ torch-xdna2-setup --retry  # Explicit retry after fixing a failed setup
 ```
 
 Setup is serialized across processes. An interrupted environment is never marked
-ready. A failed automatic attempt emits a warning, retains its `setup.log` and
-falls back to CPU convolution. Repeated automatic attempts have a 10-minute
+ready. A failed automatic attempt emits a warning and retains its `setup.log`. Repeated automatic attempts have a 10-minute
 cooldown; explicit `--retry` bypasses it. Restart the training process after
 repairing compiler setup so the families are configured again.
 
@@ -109,8 +108,7 @@ first of these that exists:
 If none exists, automatic setup runs unless `XDNA_AUTO_SETUP=0` or offline mode is set.
 
 A new convolution shape can still require another instruction stream. Those
-streams compile on demand and are cached separately; while they build, the
-operation uses CPU fallback. Managed streams are keyed by compiler lock and source
+streams compile on demand and are cached separately. Managed streams are keyed by compiler lock and source
 hash, so changing the compiler cannot reuse an incompatible stream. Build errors
 print an actionable warning and identify the family's `build.log`.
 
@@ -138,13 +136,11 @@ Python environment can also select a different installed backend.
 
 ## Check which paths a workload uses
 
-A tensor reporting `device='xdna'` may still be processed by the CPU. CPU fallback
-keeps the logical device while running supported CPU kernels over mapped memory.
 
 Enable profiling before starting the application:
 
 ```bash
-XDNA_PROFILE_MAPPED_CPU=1 XDNA_PROFILE_FALLBACK=1 python train.py
+XDNA_PROFILE_MAPPED_CPU=1 python train.py
 ```
 
 After a complete training step, inspect the counters in that process:
@@ -153,7 +149,6 @@ After a complete training step, inspect the counters in that process:
 import xdna_train
 
 print(xdna_train.mapped_cpu_stats())
-print(xdna_train.fallback_stats())
 ```
 
 Entries such as `npu_conv3x3w.fwd.run`, `.dx.run` and `.dw.run` show actual
@@ -173,52 +168,11 @@ so an update of either recompiles them). Everything you wait for is announced on
 stderr with the prefix `torch-xdna2:` (compiler download, native extension,
 kernel programs); a warm cache prints nothing.
 
-Shapes are discovered while the first training step runs, which uses the CPU for
-convolutions whose program does not exist yet. At the end of that step (the
-optimizer step) training pauses until all requested programs are compiled, then
-continues on the NPU. Shapes that first appear later are handled the same way at
-the next optimizer step. Up to `XDNA_BUILD_JOBS` programs compile at once (default:
-one job per logical CPU, 20 on a 20-thread machine). The limit is shared across
-engine families. `xdna_train.wait_for_builds()` does the same wait on
-demand (useful in scripts without an optimizer). Set `XDNA_WAIT_FOR_BUILDS=0` to
-keep the old behaviour (train on the CPU while programs compile in the background;
-the progress messages still appear).
-`XDNA_WAIT_FOR_BUILDS_MAX_S` (default 3600) caps one wait.
-
-## Placement
-
-> **Out of date on the current branch.** Since commit `332d9c7` (2026-11-30), an unsupported non-scalar operation that would use the boxed CPU fallback fails with a named error instead of running on the CPU. Scalar bookkeeping (Adam step counters, BatchNorm `num_batches_tracked`) stays on the host. The strict zoo gate also counts CPU paths inside specialized convolution overrides. This section needs rewriting once the remaining placement rules are final.
-
-Every operation an NPU engine supports runs on the NPU; the rest runs on the CPU
-over XDNA storage, and the step plan names each such op as missing coverage
-(`XDNA_LAZY_GRAPH_DEBUG=1` prints the plans). Placement is never chosen by timing:
-while a step still mixes CPU and NPU work, a CPU path that times faster measures the
-unfinished NPU design, not the engine. There is no size floor and no warm-up
-tuning, so steady-state timing can start after the first steps (shape learning,
-stream builds, plan replay).
-
-For a controlled comparison, choose a mode before starting the application:
-
-| Mode | Eligible computation |
-|---|---|
-| `0` | CPU paths over XDNA storage |
-| `1` | NPU paths except NPU weight gradients |
-| `2` | All supported NPU paths (default) |
-
-```bash
-XDNA_NPU_MODE=1 python train.py
-```
-
-`xdna_train.set_npu_mode(1)` changes the mode in an existing process. Mode 0 still
-has XDNA storage and dispatch overhead; compare against a model on
-`torch.device("cpu")` for a native CPU baseline.
-
-See [the environment-variable reference](MODES_AUDIT.md) for feature switches,
-host-thread counts, buffer-cache limits and removed settings. Set variables before
-import unless a public runtime setter is documented. Removed variables produce a
-warning and have no effect.
+`XDNA_BUILD_JOBS` limits concurrent builds; `xdna_train.wait_for_builds()` waits for requested builds, with `XDNA_WAIT_FOR_BUILDS_MAX_S` capping one wait.
 
 ## Runtime behavior
+
+Unsupported non-scalar ops must fail by name; the host handles scalar bookkeeping such as Adam step counters, BatchNorm `num_batches_tracked`, and `.item()` reads.
 
 Importing `xdna_train` builds/loads the native bridge and registers `xdna` through
 PyTorch's `PrivateUse1` backend slot. It cannot share that slot with another backend
@@ -234,30 +188,9 @@ Successful registration also changes these behaviors:
   `fused` nor `foreach` was explicitly chosen. Optimizer hooks also maintain
   parameter versions and wait for pending kernel builds. `XDNA_FUSED_OPTIMIZER=0` disables the
   automatic fused choice.
-- A process-wide CPU allocator wrapper lets CPU fallback results use NPU-visible
-  storage. Other allocations pass through. `XDNA_ADOPT_HOST_OUTPUTS=0` disables it.
 - Backward runs on the calling thread for the thread that registered the device.
   This also affects unrelated backward calls on that thread. Set
   `XDNA_AUTOGRAD_THREAD=1` before import to retain PyTorch's default threading.
-
-## Fused regions
-
-Optional host-side fusions that remove CPU passes and intermediate tensors. Convolutions still dispatch
-through the normal backend (NPU or CPU), the fused part is native CPU code. They compute in BF16 with fewer
-rounding steps than the eager graph, so results differ slightly (loss curves over 400 real steps matched within 0.1%
-per 40-step window). `XDNA_REGIONS=0` disables them.
-
-- `regions.fuse_perceptual_loss(loss_module, features_attr="perceptual_vgg")`: for a loss whose
-  `compute_perceptual_loss` runs `getattr(loss_module, features_attr).model.features` (a `Sequential` of
-  `Conv2d`, `ReLU`, `MaxPool2d(2)`), compares the layers listed in `.feature_layers` and uses frozen weights.
-  Every call re-checks the layers (exact types, conv attributes, hooks, parametrizations, parameter identity,
-  `requires_grad`); anything that no longer matches runs the module's own method. Measured: a style-transfer training step 107 to 93 ms (`benchmarks/step_timeline.py --fuse-loss`: about 107 to 95 ms).
-- `regions.fuse_norm_activation(bn, act)`: declare that `act` (`nn.ReLU` or `nn.LeakyReLU`) is applied directly
-  to the output of `bn` (`nn.BatchNorm2d`). Used only above 4 MB per tensor (`XDNA_REGION_NORM_ACT_MIN_BYTES`).
-  More accurate than eager BF16 on large layers; the full-step gain is small (about 1-3 ms, within noise).
-
-A fused model can be `copy.deepcopy`'d (copy a paired norm and activation together) and its `state_dict` is
-unchanged; `torch.save(model)` of the whole object is not supported. The regions are once-differentiable.
 
 ## Lazy pointwise values
 
@@ -304,9 +237,6 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
 - When that conv also has an NPU weight gradient (inputs of at most 128 channels, 256 for a cat), the NPU writes the
   transformed input once as rows for it while the CPU goes on, so neither pass packs it on the host.
   `xdna_train.allocator_stats()["conv3x3w_materialize_runs"]` counts these dispatches.
-- With measured placement (the default), each such conv shape also times this direct read against a
-  host pack (which can hide behind the NPU) on a few calls and keeps the faster one.
-  `XDNA_CONV3X3W_TRACE=1` prints the choice.
 - Channel slices of multi-block conv/dX outputs can feed the next conv prologue from their existing
   buffer. The slice must fit one 128-channel output block. A whole multi-block tensor still needs
   packing.
@@ -320,7 +250,7 @@ XDNA path bit for bit, except the BatchNorm running variance (within one bf16 st
 ## Lazy graph (default)
 
 Ops on `xdna` are recorded instead of run at their call. The step planner works on the recorded graph: it
-places each op on an NPU engine stage or the host, joins stages into NPU submissions, runs each step's dW and
+selects engines and joins them into chains within NPU launches, runs each step's dW and
 optimizer step as one weight-update submission, and replays the plan on later steps. `XDNA_LAZY_GRAPH=0` runs
 every op at its call instead (no planner).
 
@@ -354,12 +284,12 @@ freed without being read can be discarded without running it.
 `torch.xdna.synchronize()` does not force these deferred gradients. Include the
 optimizer step when timing training. For a backward-only benchmark, explicitly
 read every gradient being measured, for example with `.cpu()`, and account for
-that readback cost. See [benchmark methodology](performance.md#reproducing-the-measurements).
+that readback cost. See [benchmark methodology](../.pi/plans/main7-streaming-execution/plan.md#evidence-gates).
 
-`XDNA_ASYNC_DW` (default `1`) starts the deferred weight-gradient passes earlier. With the lazy graph (the default), the step plan starts them on a helper thread after the step's last convolution backward, or runs them inside the optimizer step's NPU submission when the same flush holds it. On the per-op path (`XDNA_LAZY_GRAPH=0`): once the backend has seen two training steps with the same number K of NPU input-gradient (dX) calls in backward, a helper thread starts the deferred dW passes right after the K-th dX call of the next steps, so they overlap the CPU work that remains in backward. The step's pending weight gradients run as one NPU submission, whoever starts them first (the helper, the optimizer step or a reader of one gradient). The first two steps, and models whose NPU dX count per step is not stable, keep the lazy behaviour. To check whether it is active, call `xdna_train.async_dw_stats()`; it returns `enabled`, `kicks` (helper wake-ups), `started_by_helper` (jobs the helper started) and `dx_per_step` (the learned K, 0 until two steps agree). Set `XDNA_ASYNC_DW=0` before import to turn it off. A weight-gradient job that the helper thread already started is awaited when its gradient is read.
+`XDNA_ASYNC_DW` (default `1`) starts the deferred weight-gradient passes earlier. With the lazy graph (the default), the step plan starts them on a helper thread after the step's last convolution backward, or runs them inside the optimizer step's NPU submission when the same flush holds it. On the per-op path (`XDNA_LAZY_GRAPH=0`): once the backend has seen two training steps with the same number K of NPU input-gradient (dX) calls in backward, a helper thread starts the deferred dW passes right after the K-th dX call of the next steps. The step's pending weight gradients run as one NPU submission, whoever starts them first (the helper, the optimizer step or a reader of one gradient). The first two steps, and models whose NPU dX count per step is not stable, keep the lazy behaviour. To check whether it is active, call `xdna_train.async_dw_stats()`; it returns `enabled`, `kicks` (helper wake-ups), `started_by_helper` (jobs the helper started) and `dx_per_step` (the learned K, 0 until two steps agree). Set `XDNA_ASYNC_DW=0` before import to turn it off. A weight-gradient job that the helper thread already started is awaited when its gradient is read.
 
 ## Further reading
 
 [Backend architecture](xdna-device-architecture.md) describes mapped tensor
-storage, CPU fallback and NPU dispatch. [Development](development.md) lists
+storage, coherency and NPU dispatch. [Development](development.md) lists
 correctness tests and coverage tools.

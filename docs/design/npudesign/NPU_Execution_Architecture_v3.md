@@ -1,5 +1,7 @@
 # Composable NPU Execution Architecture
 
+> Design record: the lazy-graph planner and whole-step images implement parts of this proposal. In current usage a chain is a sequence of engines inside one launch; see the [current plan](../../../.pi/plans/main7-streaming-execution/plan.md) for status.
+
 *Design proposal, revised 27 October 2026. This describes the intended execution model, not an implemented or benchmarked system.*
 
 ## 1. Core idea

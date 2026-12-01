@@ -1,5 +1,7 @@
 # Local baseline: current backend vs the proposed architecture (measured 2026-10-27)
 
+> October 2026 hybrid era; baseline numbers are historical.
+
 Source: repository `/home/jirka/programy/torch-xdna2-packed` (branch `feat/packed-layout`, HEAD 7043ec6), lab04 GAN training (MyNet + VGG perceptual loss, B64, 64x64, bf16), power-saver profile. These are local measurements, not web sources.
 
 ## Measured step breakdown (torch.profiler, 3 steps, 376-419 ms per step; values per step)
@@ -24,7 +26,6 @@ Rough split: NPU busy ~150 ms of ~380 ms. Host time between NPU engines (packs, 
 | Several stages per NPU program | Not done. Every conv layer is a separate host dispatch (~0.1-0.2 ms fixed). Host runs CPU ops between stages. |
 | Program switch only when needed, ~2.5 ms | Measured: hw_context switch between xclbins ~2.6 ms. Applied already: dW is a separate xclbin, all dW passes batched after the last dX so only one switch per step. |
 | Graph-aware compile | Not done. Runtime lazy recording with small lookahead; per-shape instruction streams cached; layout choice local per op (measured direct-vs-packed choice). |
-| Non-conv engines (normalization, elementwise, reductions, optimizer) on NPU | Not done: BN stats, BN backward, activation backward (except epilogue cases), gradient adds, pooling, upsample, loss, Adam all on CPU. |
 | Normalization may be its own engine | Confirmed locally: fusing BN backward into the consumer dX (P6) was correct but 27 % slower (521 vs 411 ms): a two-input conv stream reduced groups in flight; host pass cost only ~0.8 ms per layer. |
 | Epilogue "save in other layout" | Proven in a spike 2026-10-27: upsample-fold conv writes its output with a chained shim BD pattern straight into the standard big-grid layout. BD budget (16 per shim tile) and the task queue depth (4) are the limits. |
 

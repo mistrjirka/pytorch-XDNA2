@@ -1,13 +1,12 @@
 # style-transfer training step: where the 108 ms go (experimental BFP-input kernel, not merged, 2026-10-13)
 
+> October 2026 hybrid era; the timing method is historical.
+
 Baseline for the offload plan (handoff removal vs. CPU-tail offload).  One
-steady-state step, mode 2 (`XDNA_NPU_MODE=2`, `XDNA_CONV3X3W_SYNC_BUILD=1`), B40
+steady-state step, mode 2 (historical probe configuration), B40
 36x36, StyleNet(3,3,5) + VGG19/L1 loss, BF16, 10 threads, AC.  Wall 107.8 ms
 unprofiled; the profiled step below is 110 ms, so the shares are representative.
 
-**Measure with `XDNA_NPU_MODE=2` pinned.**  Without it the step autotuner may
-still be sampling or sit on CPU-only mode, the NPU convs silently never run (no
-`TRACE` lines, 158-189 ms steps) and every per-op profile is of the CPU fallback.
 
 Reproduce: `benchmarks/step_timeline.py <out.json>` (chrome trace of one step),
 then `benchmarks/step_timeline_buckets.py <out.json> <loss_start_ms> <bwd_start_ms>`
@@ -50,7 +49,7 @@ step, hidden under the 26 ms residual/encoder backward tail.
 What the trace supports: main-thread host time by operator kind in one profiled
 step.  It does not give a helper-thread or NPU-device timeline, and the "NPU conv
 calls" row is the exclusive time of `aten::*convolution*_overrideable`, a native
-dispatch wrapper that also runs for the CPU-fallback branch; read it as "dispatch
+dispatch wrapper; read it as "dispatch
 wrapper incl. NPU pack/wait/unpack", not as hardware-proven NPU time.
 
 - Largest recorded blocks: CPU convs 42.5 (serial forward/loss work AND the
@@ -69,18 +68,15 @@ wrapper incl. NPU pack/wait/unpack", not as hardware-proven NPU time.
 
 ## Capture settings (P0 closeout)
 
-`step_timeline.py` now takes `--mode 2|1|0|auto`, `--threads`, saves
-`<out>.meta.json` (commit, torch, env, requested/actual NPU mode, autotune
-result, async-dW counters, native counters per step, unprofiled wall times), and
+`step_timeline.py` now takes `--threads`, saves
+`<out>.meta.json` (commit, torch, env, async-dW counters, native counters per step, unprofiled wall times), and
 writes named `step:*` phase spans that `step_timeline_buckets.py` reads (no manual
 timestamps).  The bucket script keeps one stack per (pid, tid).  Wall time comes
 from separate unprofiled steps.  It is still a synthetic probe (fixed random B40
 inputs, Adam without weight decay, no loader/scheduler/validation); a warmed
 real-data run is still to be confirmed.
 
-Re-measured with the new script (fixed mode 2, 10 threads): 106.2 ms median
-unprofiled.  Automatic policy: the autotuner selected mode 2 (samples 108-136 ms,
-noisy; median wall 114 ms in that run).
+Re-measured with the new script (fixed mode 2, 10 threads): 106.2 ms median unprofiled.
 
 ## Prewarm experiment (opt-in `XDNA_PREWARM_FWD=1`, default off)
 

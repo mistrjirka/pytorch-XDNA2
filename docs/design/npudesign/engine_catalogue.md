@@ -88,7 +88,7 @@ Estimates for new pieces are guesses based on the measured epilogue (1.7 KB for 
 
 ## 7. Next
 
-1. Census of gradient adds on the benchmark set: which path (rows add, mixed, lazy, CPU fallback), how often both inputs are NPU rows, host ms.
+1. Census of gradient adds on the benchmark set: which NPU route is used or which coverage error is reported, how often both inputs are NPU rows, and host time.
 2. Decide with that census: integrate the sum engine (one dispatch per add) now, or only inside the multi-stage program (plan step 3).
 3. BN backward engine (two inputs: g and saved x).
 4. Verify dense/linear as a 1-tap window matmul.

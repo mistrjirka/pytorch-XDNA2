@@ -82,6 +82,8 @@ proof that hardware initialization succeeded.
 
 ## Training coverage
 
+Use the strict zoo and coverage fixtures for current acceptance. The older motif command is a diagnostic, not proof of complete NPU execution.
+
 The installed coverage command trains smaller MLP, residual CNN, U-Net-like,
 Transformer, depthwise, embedding and style-transfer motifs:
 
@@ -91,14 +93,10 @@ torch-xdna2-coverage --motif style-mini --steps 5 --threads 16
 torch-xdna2-coverage --motif transformer --json
 ```
 
-`style-mini` keeps the style-transfer graph while reducing its image size to 72x68. Many
-convolutions then run on the CPU, so it checks compatibility at that size rather
-than reproducing full-frame acceleration. The command reports whole-step timing,
-CPU fallback operations and mapped-CPU handlers.
 
 For backend changes, compare the affected workload and unrelated motifs. Check
 numerical agreement and dispatch counts as well as wall time. See
-[performance methodology](performance.md#reproducing-the-measurements).
+[performance methodology](../.pi/plans/main7-streaming-execution/plan.md#evidence-gates).
 
 ## Dense layers
 
@@ -149,7 +147,7 @@ This lowering needs whole contiguous BF16 images, height at most64,
 for EACH physical block. Partial logical chunks fold explicit zero channels.
 The constant matrix excludes those channels, and backward broadcasts only the
 logical gradient. DMA requires declared zero channels before reading padding.
-Other dtypes, axes and shapes keep their existing fallback. Frozen 1x1 weight
+Unsupported dtypes, axes and shapes must fail by name. Frozen 1x1 weight
 objects use a bounded, weak-storage cache with full content/view tags. They
 repack after writes, not every step. Tests `run_pixel_fold_hw.py` and
 `run_spatial_mean_hw.py` cover exact DMA payloads, forward tolerance, exact
@@ -170,7 +168,7 @@ Stage handoffs carry up to `kMaxStageChannels` (4096) channels. Open:
 
 The window design keeps kernel declarations in `window_kernels.py`, FIFO allocation
 in `window_dataflow.py`, chained DMA tasks in `dma_tasks.py`, and compatibility
-program selection in `window_program.py`. `conv3x3w.py` emits stage streams.
+program selection in `window_program.py`. `conv3x3w.py` emits launch streams.
 `engine_catalogue.py` declares kernel dependencies and supported fragment
 attachments. `window_fragments.py` holds the per-chunk input prologue, tile
 epilogue and output statistics, each with its own kernels and saved state.
@@ -179,9 +177,9 @@ fragments to them. Without an explicit engine set it preserves the existing
 shared worker, instruction for instruction. These modules do
 not yet compose dW and Adam into the same program.
 
-`core_stages.py` binds compatible chunk stages to one worker and captures all
+`core_stages.py` binds compatible chunk passes to one worker and captures all
 runtime parameters before releasing its dispatch barrier. `dw_engine.py` and
-`adam_engine.py` supply the weight-gradient, optimizer and weight-pack stage
+`adam_engine.py` supply the weight-gradient, optimizer and weight-pack pass
 bodies. Adam and packing reuse the same FIFO handles through this composer.
 Their numerical C++ kernels and full-tensor dependency barriers are unchanged.
 Physical data-path allocation still lives in the family generators.
@@ -228,7 +226,7 @@ profile and the image a shared-profile family is built into (`shared_image`).
 
 The planner's engine catalogue is `xdna_train/planner_catalogue.py`, loaded with
 `set_planner_catalogue` before any family is configured. Each entry maps graph
-ops to a named check in the planner, the stage kinds it makes, the program
+ops to a named check in the planner, the pass kinds it makes, the program
 fragments it adds, and for the activation backward the order of gradient
 producers its epilogue can follow. The catalogue is not a compiler input, so
 editing it does not invalidate built programs.
@@ -314,11 +312,11 @@ branches on 32-lane vectors crash Peano (RegBankSelect "Why do we split?").
 A loop per decay mode costs about 15 KB of code. A bf16-piece rewrite needed
 fewer multiplies but more conversions, and was slower as written.
 
-## Shared stage storage
+## Shared pass storage
 
-`stage_storage.py` proposes one aligned byte arena for stages separated by full
-DMA drains. Frames and alternating slots cannot overlap inside a stage. Different
-stages reuse the arena, so reserve the largest stage and stack, not their sum.
+`stage_storage.py` proposes one aligned byte arena for passes separated by full
+DMA drains. Frames and alternating slots cannot overlap inside a pass. Different
+passes reuse the arena, so reserve the largest pass and stack, not their sum.
 `arena_offset` includes any padding required after the stack and persistent
 storage. `StorageOverflow` is a partition result, not a reason to omit an engine.
 These are storage proposals. Linked globals, actual stack use, routes, channels,
@@ -364,7 +362,7 @@ views over that arena. Pass low-level AIE buffer and lock handles. Views change
 shape and element type without a copy. Use the low-level `memref.ViewOp` for byte
 offsets: the extras `memref.view` helper interprets its shift in target elements.
 Reset each core cursor to the same slot as its DMA chain. After a full drain,
-restore free-lock counts when the next stage changes buffer depth. Input gating
+restore free-lock counts when the next pass changes buffer depth. Input gating
 alone is insufficient at a dispatch boundary: dW acquires and zeroes output
 before reading input, so gate the dispatch before that output acquire.
 
@@ -390,30 +388,30 @@ input 1 takes one object broadcast from memory tile (0, 1) to all 32 cores, so a
 weight object is read from DDR once. Outputs return through a per-row gather. It owns buffers, locks
 and routes, not arithmetic or scheduling. `tests/build_mixed_array_hw.py` runs the
 complete 128x128 3x3 dW on 24 cores into canonical gradient state, Adam on all 32
-cores and both weight packs, in one image and one submission. Grid size and stage
+cores and both weight packs, in one image and one submission. Grid size and pass
 counts are runtime parameters: the 8x8 and 16x16 builds link identical core ELFs.
 `tests/run_mixed_array_hw.py OUT8 OUT16` loads only the first image and replays
 both streams.
 
 `weight_update.py` is the production program on this path. One core image runs
 the dW engine (columns 0-5), Adam and both weight packs (all 32 cores). Each stream
-enables only its stages through runtime parameters. dW streams keep
+enables only its passes through runtime parameters. dW streams keep
 `conv3x3w_dw.py`'s arguments and layouts, Adam streams keep `adam.py`'s state order
 and buffers, so the backend binds them as before. The backend no longer loads
 this program itself (plan step 6): dW and Adam streams run on whole-step images
 that hold the same engines, so a step's dW passes and its Adam submission need no
 program switch when one image covers them. `weight_update.py --out DIR dw|adam
-...` still builds `dw_<key>.bin` and `adam_<key>.bin` for the hardware checks. `split_transfers.py` holds the shared stage transfers.
+...` still builds `dw_<key>.bin` and `adam_<key>.bin` for the hardware checks. `split_transfers.py` holds the shared pass transfers.
 Check the streams with `tests/run_conv3x3w_dw_hw.py DIR SHAPES --combined` and
 `tests/run_adam_hw.py DIR ... --combined`. The old `conv3x3w_dw.py` and `adam.py`
 generators remain as layout references and stand-alone programs.
 
 Parameters without a packed 3x3 layout (biases, norms, other kernel shapes) step
 in one flat arena per optimizer call: an Adam stream with `--cin 0 --cout 0`
-(key `n<chunks>_i0_o0_f0_d0`) runs only the Adam stage. Each parameter owns whole
+(key `n<chunks>_i0_o0_f0_d0`) runs only the Adam pass. Each parameter owns whole
 1024-value chunks in torch order, so one dispatch covers every small parameter.
 The arena's F/D arguments remain small placeholders for the Adam stream.
-A declared `parameter_pack` stage can separately read updated P and write real
+A declared `parameter_pack` pass can separately read updated P and write real
 consumer objects for partial3x3 and1x1 weights. Direct native3x3,
 stride-two3x3, center1x1, ordinary/transposed4x4, column and stem dWs supply
 original-weight FP32 G by a producer tee or an explicit immutable-raw mover.
@@ -429,7 +427,7 @@ Only the actual reader-owned typed result and projection can bypass host G.
 Shared job prerequisites are not unchanged-value proof. Pending targets bind
 before any read can launch their batch, without precreating moment state.
 Immutable raw C serves saved reads, ready producers and multiple consumers.
-The flat packing stage follows Adam in the same whole-step schedule and owns
+The flat packing pass follows Adam in the same whole-step schedule and owns
 its selected image. The existing integer quantizer is unchanged. Aligned P
 envelopes avoid odd-BF16 DMA offsets, and the core selects original values.
 The window's actual channel padding controls object slots, including129->256.
@@ -455,14 +453,14 @@ contents are not an output contract.
 The retired shared test covered plain/direct and multi-source conv, prologue, epilogue
 and dot sums, statistics, coefficients forward/backward, narrow and wide grids,
 materialize/sum, phase, pool, selected max and the DMA-only merge/split/fold/unfold
-movers. Standing rings keep descriptors stable across long stages. Terminal
+movers. Standing rings keep descriptors stable across long passes. Terminal
 output drains bound their queue occupancy. Long copy patterns are sliced into
 drained rectangular transfers within the shim's descriptor bank. Keep adjacent
 complete rows in one rectangle: expanding each row into a descriptor can bloat
 a single stream beyond the instruction-buffer limit.
 
 Each worker emits a completion marker after its tail, including dummy B reads.
-The stream awaits all 32 markers before the next stage writes parameters. The
+The stream awaits all 32 markers before the next pass writes parameters. The
 reusable builder, `window_shared.py`, declares the markers in region one of `S`
 (the existing 256 MiB address-region ABI). Its resource report's
 `stream_contract.completion` describes the argument, region and 128-byte scratch
@@ -484,8 +482,7 @@ a whole batch. Full lazy regression and quick_check pass. Four training steps
 of all five conv-zoo models in one process preserve baseline losses exactly.
 Their numerical buffer sizes, offsets and aliases also match after removing
 only the declared private scratch targets and restoring first-use numbering.
-The known unsupported wide three-source U-Net stream still falls back on both
-paths. This is port verification, not full NPU coverage or a speed result.
+This is port verification, not full NPU coverage or a speed result.
 
 Copy and object broadcasts share memory-tile input 5 but count its locks
 differently, so each drained dispatch restores that path's free count. The same
@@ -496,7 +493,7 @@ intermittent wrong rows in a combine stream after field-gradient packing. Queue 
 whole task group's demand at once: separate starts for a narrow iteration's two
 B fills can exhaust four queue slots at an odd geometry-object boundary.
 Use `--joined` on the runner with identical core images to check changed modes
-and shapes without a host boundary between stages. It also accepts a shared
+and shapes without a host boundary between passes. It also accepts a shared
 cache's `KEY.layout.json` instead of a test-artifact directory.
 
 `window_stage.py` exposes storage, kernel declarations and bound core bodies
@@ -576,7 +573,7 @@ and 1024 B stack. These are placement results, not training performance results.
 `tests/run_shared_program_hw.py` reuses the independent changed-order window/dW
 check, then checks a joined window -> canonical G -> Adam/pack submission.
 The source rows, gradient and optimizer state do not cross the host between
-stages. `tests/build_shared_image_hw.py` builds dW-only, optimizer-only and
+passes. `tests/build_shared_image_hw.py` builds dW-only, optimizer-only and
 combined images to check that unrequested computations are absent.
 `tests/run_shared_program_build.py` checks stack rebudgeting, rejected-resource
 publication, failed stream replacement and static-ABI rejection without hardware.
@@ -617,8 +614,8 @@ A missing or half-published image remains unbuilt. A ready report must cover all
 turning into a resource split. The native check can consume real image and
 conflict reports without loading another NPU context.
 
-`partition_program_requests()` forms canonical unions of distinct stage requests,
-not shapes or layers. It removes proposals whose stage coverage is already
+`partition_program_requests()` forms canonical unions of distinct pass requests,
+not shapes or layers. It removes proposals whose pass coverage is already
 provided by a better candidate, then calls the native chooser. Exact conflicts
 remain available as boundary evidence. Equal-cost verified programs avoid
 unnecessary compilation. Request generation has no forward/backward/dW cases.
@@ -632,7 +629,7 @@ and needed 147 images for lab04's output head. Now:
   also serves as its split proof.
 - Built images that reach two switches (the minimum without one image) end the
   search.
-- Otherwise greedy maximal runs over forced blocks (stages joined by a
+- Otherwise greedy maximal runs over forced blocks (passes joined by a
   forbidden cut) start at every block. Each chain's first unknown union is
   compiled, all chains in parallel. A rejected block makes the plan infeasible.
 - The switch DP then runs over built images only.
@@ -641,7 +638,7 @@ The training executor now carries typed stream descriptors: family, key,
 unchanged build arguments and fixed-size window selector values. The compiler
 and native resolver read the same mode/attachment rules exported by
 `engine_catalogue.py`. Requirements come from each emitted stream, including
-copy, phase and pool pre-runs, not the graph stage's Conv/Epi label. dW and
+copy, phase and pool pre-runs, not the graph pass's Conv/Epi label. dW and
 optimizer entries retain their own family build arguments.
 
 `_C.record_program_streams()` records this ordered schedule beside the existing
@@ -733,14 +730,13 @@ without changing stream keys, bindings or execution order.
 TODO(B5): the compatibility `phase+pool` assignment remains until whole-step
 selection consumes the lowered schedule. Shapes and actual prerequisite
 selectors must drive that choice, not a containing Conv label. Metadata-only
-whole-graph lowering, term-based stages, unified scheduling and safe context
+whole-graph lowering, term-based passes, unified scheduling and safe context
 retirement still remain integration work. No active program selector changed.
 
 Verification: full native regression, six-step ResNet18 and quick_check pass.
 A fresh four-step five-model run keeps exact baseline losses and numerical
 bindings, with unchanged typed streams and native cold coordination. Offline
-checks retain only the two known missing-pytest imports. The existing U-Net
-fallback remains. This check predates the prologue ownership correction.
+checks retain only the two known missing-pytest imports. This check predates the prologue ownership correction.
 
 ### Prologue store ownership
 
@@ -759,26 +755,26 @@ preserving stores without a guard buffer, host pass or changed arithmetic.
 The compile-time even-window assertion protects the channel-block stride.
 
 `tests/sum_buffer_hw.cpp` checks this ownership contract with distinct integer
-coefficient tags, immutable inputs and two joined stages over three replays.
+coefficient tags, immutable inputs and a two-engine chain over three replays.
 Build its host probe with `tests/build_sum_buffer_hw.py OUTPUT`, then run
 `tests/run_sum_buffer_hw.py OUTPUT CACHE...` against prebuilt legacy/shared
 caches. It never compiles an NPU key during a test. The fixture needs the
 `g15_w38_c2_s2x128-2x128_p_a2` stream and its `coef+epilogue` image.
 
-### Catalogue stage handlers
+### Catalogue pass handlers
 
 Forward stream lowering, host-object setup and result publication dispatch
-through registered stage handlers selected by `stage_handlers.fwd`. Each
+through registered pass handlers selected by `stage_handlers.fwd`. Each
 handler owns those phases for its engine or fragment role. Shape and tap
 variants reuse the existing numerical methods in unchanged order. The native
 loader rejects unknown, missing or wrong-kind handlers before replacing the
-live catalogue. Chain stages retain stable registry pointers, not per-step
+live catalogue. Chain passes retain stable registry pointers, not per-step
 callback allocations or Python objects.
 
 Forward handlers now also own primary declarations, allocation, normal source
 preparation and normal buffer bindings. Prerequisite preparation/binding,
 remaining prerequisite controllers, legacy matching policies and optimizer
-scheduling still need to move to the common stage protocol. This is not a unified executor. Whole-step program
+scheduling still need to move to the common pass protocol. This is not a unified executor. Whole-step program
 selection remains inactive. No numerical kernel or stream-cache source changes.
 
 The handler gate checks captured-plan equivalence, registry validation, full
@@ -795,8 +791,7 @@ consumes this same decomposition. `gradient_reads` and `gradient_adds` in the
 pure plan report expose those origins for equivalence and dependency checks.
 
 The Grad enum is retired, but Kind and source-form matching remain. A failed speculative match still resets
-its legacy form label. Retained origins survive independently, without changing
-that fallback or placement policy. Selected primitive inputs are now retained
+its legacy form label. Retained origins survive independently. Selected primitive inputs are now retained
 separately at matching, as described below. They drive input projection, while
 prerequisite controllers still need full operand recipes.
 
@@ -940,21 +935,20 @@ The alias-view case is part of quick_check.
 ### Finished gradient source records
 
 `gradient_sources.h` carries each finished gradient term as one record: its
-reader node and operand, plus either an outside tensor or a producer-stage
+reader node and operand, plus either an outside tensor or a producer-pass
 channel slice. Outside means outside the current submission, not CPU placement.
 Planner dependencies, fused-add bookkeeping and the executor's input list use
 that record. The parallel `extras` / `extra_src` / `extra_c0` arrays are gone.
 
 When a producer belongs to another submission, lowering keeps the original
-tensor read and drops the stage-relative slice. That tensor already represents
+tensor read and drops the pass-relative slice. That tensor already represents
 the slice, so applying its offset again would be wrong. Stage zero is a valid
 producer. `tests/test_gradient_sources.py` checks both cases without an NPU.
 
 Verification: full native regression, six-step ResNet18 and quick_check pass.
 Fresh four-step runs of all five zoo models keep exact baseline losses and
 numerical bindings, unchanged streams and valid native coordination. Offline
-checks have 152 passes and the same two missing-pytest import errors. The known
-U-Net fallback remains. This check predates the prologue ownership correction.
+checks have 152 passes and the same two missing-pytest import errors. This check predates the prologue ownership correction.
 
 Finished terms and selected dense/prerequisite-result inputs now retain their
 source records through input projection. Prerequisite-producing computations,
@@ -968,13 +962,13 @@ runs failed despite exact row-view resolution. Instrumentation masked the
 later-proven coefficient-slot overwrite, so those passing diagnostics alone
 were not sufficient to accept the migration.
 
-Backward inputs name producer-stage rows, retained tensor rows or a
+Backward inputs name producer-pass rows, retained tensor rows or a
 prerequisite-buffer value. There is no implicit `OwnRows` reference or
 Grad-dependent lookup while binding. A merged buffer carries its block width,
 while a split buffer can expose one contiguous multi-phase view. Prerequisite
 values resolve after their handlers allocate them, before dispatch.
 
-The value table refers to fixed per-stage buffer slots owned by the current
+The value table refers to fixed per-pass buffer slots owned by the current
 executor. It does not borrow an allocation that can disappear before completion.
 Tensor-row values retain their owners. The four-class transposed-dX handler uses
 an explicit buffer value too, but its control/weights are not generalized here.
@@ -983,7 +977,7 @@ projection. Prerequisite controllers still need complete operand recipes.
 
 ### Shared backward window inputs
 
-The normal backward window path has one typed input list per stage. Stream
+The normal backward window path has one typed input list per pass. Stream
 arguments, weight-object counts and buffer bindings consume the same list.
 Each input names its rows, channel block, chunk count, row stride, dense or
 identity weights and padding prologue. A four-phase upsample identity retains
@@ -998,7 +992,7 @@ Verification: a fresh four-step run of all five zoo models has exact baseline
 losses and numerical buffer bindings. Typed stream counts and cold coordination
 also match. Full native regression, six-step ResNet18 and quick_check pass.
 Offline discovery has 151 passes and the same two missing-pytest imports.
-The known U-Net wide three-source fallback remains unchanged. This passing
+This passing
 StyleNet run does not resolve its previously reproduced intermittent drift.
 
 TODO(B2/B3): the list now comes from retained selected planner inputs, but
@@ -1048,7 +1042,7 @@ weights or runs pending tensor writers. It plans output storage first, then
 `prepare_transforms` performs the existing data work in the same transform order.
 Prepared shapes must match their declared plan before source binding.
 
-This preserves the existing 64-channel stem transform limit and im2col fallback.
+This preserves the 64-channel stem transform limit.
 The host boundary transforms remain coverage work, not a permanent CPU-placement
 choice. Source lookup, including lazy composite materialization, is still an
 effectful preparation phase. Do not mistake this geometry separation for active
@@ -1077,14 +1071,14 @@ The current execution-side source preparation still has effects.
 
 Forward metadata now declares each internal row producer and its layout before
 allocating buffers. BatchNorm/activation views retain that producer, row stride
-and block count. Their transform is explicit: identity, coefficient-stage input
-or activation. The coefficient stage already folds its sole consumer's
+and block count. Their transform is explicit: identity, coefficient-pass input
+or activation. The coefficient pass already folds its sole consumer's
 activation, so that view keeps the coefficient reference rather than applying
 the activation twice.
 
 Input declarations distinguish graph arguments, prepared boundary transforms
 and internal row values. Execution resolves an internal value to its producer's
-allocated slot and the declared block offsets, without rediscovering its stage
+allocated slot and the declared block offsets, without rediscovering its pass
 kind or inspecting attached runtime rows. Pool values retain their wider
 max/index stride and one contiguous block. Unsupported view compositions stay
 unresolved and cannot be bound as a different producer.
@@ -1098,9 +1092,9 @@ complete whole-step source lowering or active program selection.
 
 ### Selected backward input recipes
 
-`backward_stage.h` holds the submission-local backward stage model and its
-pure input projection. Each selected input record declares dense stage reads,
-identity reads from stage rows or named tensor slots, merge/upsample prerequisite
+`backward_stage.h` holds the submission-local backward pass model and its
+pure input projection. Each selected input record declares dense pass reads,
+identity reads from pass rows or named tensor slots, merge/upsample prerequisite
 results, or the separate transposed split controller. Tensor reads retain the
 original reader/operand. A decomposed gradient also retains its root read,
 because a fallback can consume the finished sum rather than execute its leaves.
@@ -1174,8 +1168,7 @@ readiness remain validation/execution checks. Supported per-op optimizers build
 their own one-node plan through the same selector. Flush preparation clears
 stale node selections before applying the current captured plan.
 
-The declared node handler executes the joined dW/step and remaining host
-fallback. The hook constructs one-node plans for supported per-op optimizers.
+The declared node handler executes the joined dW and optimizer work. The hook constructs one-node plans for supported per-op optimizers.
 Initialization,
 per-parameter mutation/accumulation/clipping/read deadlines and remaining
 per-op/deferred authority remain B4 work. Fixed program selection and
@@ -1202,25 +1195,25 @@ not a new coverage or program-selection claim.
 ### Retained selected backward inputs
 
 A matched gradient form now retains its selected primitive inputs in the pure
-plan: dense stage rows, finished tensor reads, stage-row views or prerequisite
+plan: dense pass rows, finished tensor reads, pass-row views or prerequisite
 results. Selection writes these records while it resolves the graph. It does
 not convert `Grad` into a second composition enum during executor preparation.
 Original gradient leaves and add origins remain separate provenance, because a
 fallback can read a finished root instead of recomputing those leaves.
 
-Submission conversion localizes selected stage references once and rejects a
+Submission conversion localizes selected pass references once and rejects a
 missing local producer. Input projection consumes these records, then appends
 retained finished terms in their existing order. Dense padding policy is
 selected with its producer. Identity padding and consumer-versus-producer row
 widths preserve the current ABI. Synthetic coefficient readers and bare skip
-sums/dX stages declare inputs too, without assuming an activation-gradient root.
+sums/dX passes declare inputs too, without assuming an activation-gradient root.
 
 Dense input records also retain their gradient/input/weight tensor reads and
 output channel slice. Normal dX metadata reads its dimensions from these
 operands. Weight preparation uses the declared weight and slice for both NPU
-packed views and host packing. It no longer reads the legacy stage's `conv`
+packed views and host packing. It no longer reads the legacy pass's `conv`
 or `c0` fields. Mutation and synchronization remain at their original points.
-Submission localization changes producer-stage indices, not graph reads or
+Submission localization changes producer-pass indices, not graph reads or
 channel offsets. Projection rejects invalid reads, unaligned slices and more
 than one dense matrix, which the current window weight controller cannot pack.
 
@@ -1262,7 +1255,7 @@ Phase geometry, source preparation, tap-class choice, shortcut stream geometry
 and weight-object preparation consume that record. The optimizer's packed
 layout notification remains at the original use point. Four phase convolutions
 still precede the merge, with unchanged block order, allocation and sync order.
-Neither graph reads nor channel offsets are submission-local stage indices.
+Neither graph reads nor channel offsets are submission-local pass indices.
 
 The source and weight phases no longer dispatch on `FromDx2`. Result
 effects are declared by the planner's temporary policy adapter. Planner
@@ -1289,7 +1282,7 @@ program selection remain unfinished.
 Upsample backward records distinguish a computed dX from a finished tensor
 read. A computed dX retains its gradient/input/weight reads and channel slice.
 A finished read already contains that slice, so it has no second channel offset
-to apply. Both the standalone upsample-reduction stage and a split prerequisite
+to apply. Both the standalone upsample-reduction pass and a split prerequisite
 feeding an epilogue use the same source declaration.
 
 Geometry, source preparation, stream construction, weights and bindings consume
@@ -1314,7 +1307,7 @@ Submission conversion rejects a missing epilogue mask. Mask preparation reads
 this data rather than rediscovering the operator schema or checking `FromEpi`.
 
 Primary-gradient preparation follows the input plan's declared tensor slot.
-An extras-only stage has no primary slot. The executor no longer carries a
+An extras-only pass has no primary slot. The executor no longer carries a
 separate `extras_only` flag or dispatches these reads through `FromOutside`.
 Materialization and mask/gradient ordering stay at their existing execution
 points. No mask tensor is resolved during pure planning.
@@ -1327,19 +1320,19 @@ selection remain unfinished.
 
 ### Plan-owned backward result effects
 
-Source selection retains each backward stage's publication mode and lazy
+Source selection retains each backward pass's publication mode and lazy
 result recipe. Placement composes the ordered actions before checking where
-the stage can run. Publication distinguishes no
+the pass can run. Publication distinguishes no
 node, adopted dX rows, ordinary rows, epilogue rows with channel statistics and
 BatchNorm results. Lazy actions name graph nodes and their deferred behavior.
-The plan report exposes these as each backward stage's `result` field.
+The plan report exposes these as each backward pass's `result` field.
 
-Execution applies those actions, then publishes rows in the same stage order.
+Execution applies those actions, then publishes rows in the same pass order.
 It no longer reconstructs result behavior from `Grad`. `BackwardStage` therefore
 has no `Grad`, `conv`, `conv2`, `up`, `add`, `padd`, `c0`, `dx_rows`, `dz`, `skip`
 or `sum_adds` fields. Tensor-slot declarations also decide whether extra
 materialization is needed. Graph result-node identities are not localized as
-producer-stage indices.
+producer-pass indices.
 
 `backward_results::compose` reads the retained source recipe and input/add
 origins, not legacy composition flags. TODO(B2/B4): feed those explicit effects
@@ -1352,12 +1345,12 @@ whole-step schedule, optimizer initialization/hazards or active program choice.
 The catalogue-selected forward handlers now own output declaration, allocation
 and normal input arity as well as lowering, host setup and result publication.
 Their metadata callbacks declare primary rows or coefficient/activation views
-in stage order with no runtime. The common controller then declares source
-references from those values. It no longer switches on stage kinds to build
+in pass order with no runtime. The common controller then declares source
+references from those values. It no longer switches on pass kinds to build
 output storage, affine views, allocation policy or input counts.
 
 Allocation remains in the execution phase. Each callback consumes its declared
-recipe, then the common loop allocates that stage's statistics buffers. Pool
+recipe, then the common loop allocates that pass's statistics buffers. Pool
 prefix/tail flush ordering remains distinct and unchanged. Metadata handlers
 must not load images, resolve pending values or allocate device buffers.
 
@@ -1381,7 +1374,7 @@ coefficients, gradient sums, plain dX and upsample reduction. Each handler owns
 primary output declaration, mask/saved-row preparation, normal stream lowering,
 host objects and normal bindings. A registered capability states whether its
 window carries an epilogue. The backward executor no longer switches on its
-legacy stage kind for these phases.
+legacy pass kind for these phases.
 
 The native loader validates both forward and backward handler maps before
 publishing the catalogue. Missing, unknown, wrong-kind and foreign-family
@@ -1458,7 +1451,7 @@ output records the written argument view, not an invented returned-output
 layout. Multiple views or outputs can share a storage ID without losing their
 individual metadata or write origins.
 
-The planner computes this trace once, reuses it while rejecting dropped-stage
+The planner computes this trace once, reuses it while rejecting dropped-pass
 placements and retains it in the final plan. Existing producer/hazard queries
 consume that same trace. Their conservative storage-based placement policy is
 unchanged. The plan report adds `value_reads` for inspecting provenance.
@@ -1486,7 +1479,7 @@ and resize factor. Shape checks bound expansion by the consumer's channel
 extent. It does not flatten a sliced composite output as if it were whole.
 The report exposes `value_parts`, including unsupported projection reasons.
 
-A forward stage's unambiguous primary output has fixed single-value part
+A forward pass's unambiguous primary output has fixed single-value part
 cardinality. When every leaf has that declaration, source preparation consumes the declared channel
 geometry and checks the actual resolved segment count/factors. Affine payloads,
 row buffers and ownership still resolve at their existing effectful points.
@@ -1521,7 +1514,7 @@ is retained by the metadata plan.
 
 `lazy_graph_boundary_source_snapshots` in allocator diagnostics counts successful
 ready-source snapshots. The model-zoo lowered-stream test requires this path on
-StyleNet's boundary image input. Pure tests prove that stage and future-opaque
+StyleNet's boundary image input. Pure tests prove that pass and future-opaque
 sources do not invoke the boundary callback, and reject missing, mismatched or
 overflowing expansions. Row strides, future opaque formats, full source-layout
 propagation, transformed dW and B4 hazards remain unfinished.
@@ -1573,7 +1566,7 @@ profiler scope at the same point and keeps the original submission labels.
 Backward copy/phase prerequisites already belong to its main joined stream,
 so its external-prerequisite hook is empty, not a claim that no work exists.
 
-Forward/backward still have specialized state classes and stage handler
+Forward/backward still have specialized state classes and pass handler
 families. Their lifecycle uses the common owner below. The phase controller
 is not the complete executor or optimizer schedule. B4 authority, graph-global value lifetimes/layouts, active B5, C1 and
 remaining engines still need migration.
@@ -1585,7 +1578,7 @@ common base interface. Stable executor contracts carry enable checks and the
 unchanged metadata/prepare/submission labels. Shared preparation stays outside
 the replay-map lock and after the active-arena guard.
 
-Each executor owns its moved chain metadata, so stage and slot references do
+Each executor owns its moved chain metadata, so pass and slot references do
 not borrow a caller container. The executor itself never moves. The event map
 preserves multiple submissions at one start, with forwards before backwards as
 before. Each owner dies before the next submission, even when execution is
@@ -1595,18 +1588,18 @@ The lazy-result map outlives all prepared owners.
 Pure tests cover duplicate events, null/disabled owners, move-consumption,
 immediate destruction, future events and exception propagation. Specialized
 family state/model adapters and weight-update ownership remain migration work.
-This does not complete common stage lowering, bounded saved-value lifetimes,
+This does not complete common pass lowering, bounded saved-value lifetimes,
 B4 scheduling/hazards, active B5 or C1.
 
 ### Logical activation versus folded coefficient objects
 
 Forward row values distinguish plain coefficients from activated coefficients.
 Both use the same existing NPU coefficient object, but the activated value keeps
-its slope and coefficient-stage reference. Creating it does not change the
+its slope and coefficient-pass reference. Creating it does not change the
 unactivated BatchNorm value. Repeated activation is not silently overwritten.
 
 `coefficient_stage` selects the existing physical binding for either value,
-including stage zero. It does not apply activation again. This separates logical
+including pass zero. It does not apply activation again. This separates logical
 meaning from one consumer's folded control payload before graph-global row
 expressions are propagated. Global publication/ownership and physical source
 strides still need integration.
@@ -1616,7 +1609,7 @@ strides still need integration.
 After local metadata preparation, both executor families export owner-free
 primary row declarations. A second pass resolves composite outputs against the
 complete table, before graph execution. Declarations name graph-global physical
-producers and semantic coefficient/activation references, not local stage slots.
+producers and semantic coefficient/activation references, not local pass slots.
 They describe a layout, not proof that a physical tensor still has that format.
 
 Output roles are explicit. Source projection requires an unambiguous primary
@@ -1680,7 +1673,7 @@ The result compiler no longer reconstructs policy from `Grad`, `conv`, `up` or
 other composition fields.
 
 Synthetic coefficient-only epilogues explicitly publish no node. Speculative
-stage resets and outside-placement fallback restore their publication recipe.
+pass resets and outside-placement fallback restore their publication recipe.
 Original gradient sums remain provenance, not a substitute for the selected
 source's effects. Existing execution consumes the same final result plan.
 
@@ -1689,7 +1682,7 @@ full hazard/state/optimizer authority and active B5 remain unfinished.
 
 ### Effect-owned submission deadlines
 
-Placement composes a stage's result plan once, then runs no later than its
+Placement composes a pass's result plan once, then runs no later than its
 earliest replaced graph node. This keeps original ops from releasing inputs
 before fused work uses them. Prefix, extra, sum and source effects all contribute,
 including dW-only actions. The deadline rule has no `Kind` or `Grad` cases.
@@ -1704,7 +1697,7 @@ Placement read/hazard and matching/report adapters still need retirement.
 Placement reads data operands from the same selected sources as execution:
 linked dense inputs read weights, computed dX prerequisites read gradients and
 weights, pools read gradients and indices, and finished sources keep their exact
-reader/operand. Shape-only inputs do not consume data. Required stage links
+reader/operand. Shape-only inputs do not consume data. Required pass links
 carry internal rows. Masks keep their declared graph read.
 
 Outside extras are included for every source, including local row views and
@@ -1728,13 +1721,13 @@ identity is not complete view-overlap or optimizer hazard analysis.
 
 ### Retired Grad policy
 
-Selected inputs decide whether a stage is identity-only. Dense and prerequisite
+Selected inputs decide whether a pass is identity-only. Dense and prerequisite
 inputs retain the existing standalone admission behavior without source-form
 cases. Successfully placed result effects own fused adds. Per-node placement
 labels also come from those effects, with original-op names from the catalogue.
 
 The Grad enum is removed. `legacy_gradient` preserves only the existing `grad`
-report text and stage descriptions. No decision reads it. TODO(B1/B2): remove
+report text and pass descriptions. No decision reads it. TODO(B1/B2): remove
 that compatibility label with the old report schema after the Kind model and
 source-form matcher migrate. This is not a replacement composition enum.
 
@@ -1770,7 +1763,7 @@ handoff does not complete that authority or active whole-step selection.
 can be unconditional or supplied by a local primary/secondary link. When that
 link crosses a submission, the original argument becomes an outside read.
 Masks and dynamic selected backward operands add their exact reads separately.
-The placement read controller no longer switches on stage kind.
+The placement read controller no longer switches on pass kind.
 
 Python and native boundaries reject missing/foreign roles, duplicate or invalid
 arguments, invalid link slots and extra fields before publishing a catalogue.
@@ -1778,7 +1771,7 @@ Exported rules own their nested dictionaries. Pure linked-read tests and native
 catalogue-only availability/rejection tests guard the contract.
 
 TODO(B1/B3): replace the two legacy link slots and role-key adapter with the
-common stage-input model. These rules cover current handler data reads, not
+common pass-input model. These rules cover current handler data reads, not
 complete optimizer/mutation hazards or WU placeholders. New engine interfaces
 still need their execution/layout support, not merely another read rule.
 
@@ -1809,10 +1802,9 @@ every value it reads must be written before that start (`ready_at` in
 `place`). Without that check, a stride-2 block written `c2(...) + ds(h)`
 (autograd records the shortcut's conv backward first) placed its input act
 backward before the submission making its dY. The submission then read that
-dY through a nested flush, which ran the dY's stages per op, and the later
+dY through a nested flush, which ran the dY's passes per op, and the later
 submission found its nodes finished ("backward operand has no tensor").
-Such a stage now runs on the host (TODO in `place`); `run_phase_rows_dw.py`
-covers both block orders.
+`run_phase_rows_dw.py` covers both block orders.
 
 Known dead work: when a step's gradients are dropped unread
 (`zero_grad(set_to_none=True)` before any read), that step's planned backward
@@ -2014,7 +2006,7 @@ layout, change admission, or move a physical mutation ahead of its dependencies.
 Prepared executors declare owner-free weight reads plus Forward or Dx packing
 requirements before graph effects. The forward catalogue handler uses declared
 split/phase geometry and bias presence. Backward dense and phase primitives
-supply prologue slot and shortcut counts. A stage owns a list, not one mode:
+supply prologue slot and shortcut counts. A pass owns a list, not one mode:
 dense and phase sources must not replace each other's weight requests.
 
 One common binder resolves each exact reader/operand and checks tensor identity
@@ -2124,13 +2116,13 @@ Replay copies those paths into the explicit optimizer invocation. After external
 gradient demands bind and before engine admission or any dW claim, preparation resolves the original
 stack paths and preserves their live XDNA readers. It validates bounds and leaf
 types, skips CPU/undefined tensors and runs before parameter lists are filtered
-for host fallback. Planned execution does not reconstruct P/M/V roles from live
+Planned execution does not reconstruct P/M/V roles from live
 parameter state. Supported single-op optimizers use the same declared paths,
 not a selected-state write helper.
 
 This transfers the optimizer barrier policy, not every graph hazard. Prepared
-stages can execute before their node event, so their write/read effects still
-need correct stage deadlines. Device-only saved-state versions, packed-layout
+passes can execute before their node event, so their write/read effects still
+need correct pass deadlines. Device-only saved-state versions, packed-layout
 mutation/version planning, opaque/direct dependencies and active program
 selection remain open.
 
@@ -2196,7 +2188,7 @@ each placement, preserving stream order and saved-stat replicas.
 Phase/pool prerequisite streams also lower during metadata preparation. The
 split-versus-phase choice comes from the declared auxiliary recipe, not whether
 a runtime split has already allocated rows. Existing geometry supplies stream
-arguments, duplicate-key sharing and per-stage stream indices. Source admission,
+arguments, duplicate-key sharing and per-pass stream indices. Source admission,
 packing, image loading, dispatch and publication stay at their original points.
 The compatibility phase/pool program choice remains an open B5 adapter.
 
@@ -2294,11 +2286,10 @@ the gate's fingerprints are selected-program runs.
 
 dW jobs and optimizer steps hold the image their schedule position chose. Their
 submission splits where the image changes, so a state dW still completes before
-the optimizer step that reads it. A dW or optimizer step without an image choice
-runs on the CPU; no fixed weight-update image exists (plan step 6).
+the optimizer step that reads it. Missing image coverage must fail by name.
 
-A failed whole-step image choice runs that structure's chains, dW and optimizer
-steps on the host in the current process. A compiler failure is not evidence of a
+
+A compiler failure is not evidence of a
 hardware resource split.
 
 ### Output storage regions
@@ -2320,7 +2311,7 @@ integration work. This storage contract alone does not fuse a unary operation.
 for the existing blocked window tile. `unary_export_part` leaves that tile
 unchanged and produces one row-major 512-bf16 part. Independent raw, tanh,
 sigmoid and clamp exports share this 1-KiB output slot. The caller owns the
-part locks, DMA scatter, complete stage barrier and logical result publication.
+part locks, DMA scatter, complete pass barrier and logical result publication.
 
 `unary_parameters` validates source columns, bounded clamp arguments and the
 compiled operation set before changing the parameter object. The shared wire
@@ -2415,7 +2406,7 @@ identity helper as splits. Metadata never tests an output buffer to decide
 sharing. Root admission and allocation stay at their existing execution points.
 
 The unique `pstream` cache is not an execution schedule. Metadata separately
-retains the actual typed runs per stage: one phase entry per input block for
+retains the actual typed runs per pass: one phase entry per input block for
 roots only, and one pool entry per pool result. Execution consumes those exact
 lists without constructing another stream schedule. Shared readers retain their
 root's output and emit no extra run. Phase roots still run before pools.
@@ -2423,11 +2414,11 @@ root's output and emit no extra run. Phase roots still run before pools.
 Tests distinguish shared output from shared compiler words, blocked inputs,
 independent same-shaped tensors, phase/split domains and repeated declaration.
 This closes external prerequisite count/order, not forward composite formats,
-main-stage order or active whole-step graph program selection.
+main-pass order or active whole-step graph program selection.
 
 ### Declared forward split ownership
 
-Each forward split recipe names its producing stage during metadata
+Each forward split recipe names its producing pass during metadata
 preparation. The existing exact Tensor identity rule selects the earliest
 split producer. Equal storage or equal shapes do not imply shared input.
 There is no separate late split-owner array.
@@ -2452,7 +2443,7 @@ profile and capabilities of every actual lowered stream against that list.
 Unknown source strides remain late executable arguments, not fake metadata.
 A missing declaration or changed kernel rejects before loading or dispatch.
 Pure actual-method tests cover narrow/multi-block inputs, computed/finished
-upsampling, pool2/pool3, phase groups, transposed split and mismatched stages.
+upsampling, pool2/pool3, phase groups, transposed split and mismatched passes.
 
 This supplies the backward part of the future common program schedule. The
 forward composite/live-sharing order and full dW/optimizer integration still
@@ -2562,7 +2553,7 @@ and active whole-step program selection remain unfinished.
 One declared dW list now carries either native scalar geometry or transformed
 operand choices, with exact gradient/input/weight reads. Native records pair
 geometry with catalogue-derived kernel requirements before jobs or optimizer
-state exist. Dropping a dX stage does not discard its requested dW metadata.
+state exist. Dropping a dX pass does not discard its requested dW metadata.
 
 Replay binds the declaration to its original node. Runtime native geometry
 consumes it only after its original dtype/attribute checks and exact source
@@ -2713,9 +2704,9 @@ the source descriptors and class totals, preserving class order and rejecting
 missing, incomplete or reordered inputs. Ordinary forward convolutions reuse
 this recipe, including blocked inputs, bias and pointwise taps.
 
-Transposed forward stages declare their matrix recipe, output-block count and
+Transposed forward passes declare their matrix recipe, output-block count and
 merge descriptor before input buffers exist. Late lowering only binds the real
-source row layout and emits four matrix stages followed by the retained merge
+source row layout and emits four matrix passes followed by the retained merge
 for each output block. Bias remains the first class-0 source, the input uses
 class 4, and the existing prologue/kernel convention remains unchanged.
 
@@ -2771,7 +2762,7 @@ Numerical compiler sources and caches do not change. Specialized prerequisites,
 backward primitive recipes, common execution state and whole-step selection
 remain unfinished work.
 
-### Normal-stage program modes before row layouts
+### Normal-pass program modes before row layouts
 
 Registered normal forward constructors declare selectors independently of
 source row strides and block counts. The existing compiler catalogue converts
@@ -2850,14 +2841,14 @@ lowering still needs external/prerequisite/mask layouts and whole-step recipes.
 
 ### Early backward input declarations
 
-Backward inputs made only from declared stage rows or prerequisite buffers now
+Backward inputs made only from declared pass rows or prerequisite buffers now
 project before data preparation. Dense blocks, sliced identity rows, merged
 rows and four-phase upsample rows retain their exact chunk counts, row strides,
 weight modes and prologue instructions. Prerequisite sources reference stable
 producer-owned slots while those slots are still unallocated. Binding observes
 the later allocation or replacement without retaining a stale buffer pointer.
 
-A stage containing any external tensor-row input stays entirely late. Its actual
+A pass containing any external tensor-row input stays entirely late. Its actual
 prepared row layout still determines the stride. Masks, auxiliary source
 formats and their stream descriptors remain unfinished early-lowering work.
 No graph writer, allocation, pack or sync runs during the internal projection.
@@ -2904,7 +2895,7 @@ the planner's `Kind`, retained shape/source-form flags, planner input-padding
 adapters or the two family-specific states. Those remain B2/B3 work. Complete
 source layouts, active whole-step selection and general C1/D/E remain open.
 
-The actual relation-method test uses stages without role tags. It guards direct
+The actual relation-method test uses passes without role tags. It guards direct
 and compatible-affine consumers, both input slots, slopes, missing capabilities,
 invalid source links and the existing multiple-consumer rejection. Full training
 checks guard unchanged boundary conversions and saved-stat publication order.
@@ -2923,7 +2914,7 @@ They no longer reconstruct consumer layout from `Kind`. Registered matrix and
 identity handlers select the existing geometry factories. Object extents and
 byte offsets are checked, and malformed slots/overflow reject before use. The
 metadata retains no Tensor/BO owner. Physical writes still occur in the existing
-coefficient stage, behind its normal producer barrier.
+coefficient pass, behind its normal producer barrier.
 
 Pure layout tests apply placements to poisoned object tables, checking every
 coefficient slot, untouched weight/other-input slots, output replicas and exactly
@@ -2971,8 +2962,7 @@ Compilation, input preparation and execution never run under the cache mutex.
 The node retains exact schema writes, parameter/moment reads and gradient paths.
 `bind_optimizer` shares version and batch-scope binding with captured replay.
 A single-op input has no preceding graph writer. Its external dW jobs bind from
-the actual gradient, even with an empty parameter selection or engine-off CPU
-fallback. No null invocation, independent eligibility policy or claim-all path
+the actual gradient, even with an empty parameter selection. No null invocation, independent eligibility policy or claim-all path
 remains in the optimizer engine.
 
 `Origin::Captured` and `Origin::SingleOp` distinguish execution counters.
@@ -3013,23 +3003,18 @@ validates the original gradient paths, complete list coverage, selected state
 input identities and declared write paths before resolving input work. It binds
 actual external gradient jobs, then preserves the declared old-value readers.
 Only then may execution check engine mode, runtime availability and supported
-semantics, create state or claim dW work. CPU fallback runs after the same
-preparation, even with an empty engine selection.
+semantics, create state or claim dW work.
 
 One `BoundInvocation` pairs the immutable invocation recipe with its bound dW
 inputs. A missing current-graph batch means an explicit empty scope, not claim
-all. Required external job IDs still bind, so a fallback gradient reader cannot
+all. Required external job IDs still bind, so a gradient reader cannot
 consume a different optimizer's pending work. The context adds no tensor/BO
 owner or thread-local scheduling policy. Partial NPU execution still filters
 lists only after preparation has read the original paths.
 
-The exact production-method test guards preparation before both engine and
-fallback, empty/current scopes, opaque inputs, saved readers, complete validation
+The exact production-method test guards preparation before execution, empty/current scopes, opaque inputs, saved readers, complete validation
 before effects and failure propagation without claims/writes. The registered
 cross-flush scope runner also disables the optimizer engine for fresh A/B
-updates. Each planned CPU optimizer must consume only its own dW and match CPU
-P/M/V in both captured and single-op execution. Other per-op engines remain C1
-work. Opaque callback internals,
 device saved-value snapshots and full alias/layout/version authority remain
 B4 work, not NPU residency.
 
@@ -3042,11 +3027,7 @@ An empty selection stays authoritative. The engine no longer reads selection
 or demands through the currently running node's thread-local pointer.
 
 The existing optimizer Node event calls its declared handler directly inside
-normal deferred-node dispatch, grad-mode, device and error scopes. It does not
-enter through the per-op CPU fallback hook. Partial NPU execution passes the
-already-filtered parameter lists directly to the same profiled CPU fallback.
-Redispatching that filtered optimizer would re-enter engine selection with the
-original indices, so the node executor must not do that.
+normal deferred-node dispatch, grad-mode, device and error scopes.
 
 Supported per-op optimizer calls now enter through an actual one-node plan.
 There is no null-invocation engine policy. Supported semantics, initialization
@@ -3058,7 +3039,7 @@ This entry handoff is not active whole-step program selection.
 `optimizer_steps.handler` reports the catalogue selection. Native publication
 rejects missing, unknown and non-optimizer bindings before replacing the live
 catalogue. The pure exact-executor test guards empty/partial/full selections,
-catalogue handler choice, filtered fallback and exception propagation. Existing
+catalogue handler choice, filtered parameter lists and exception propagation. Existing
 first-state, external-scope and five-model tests require real planned executions.
 
 ### Common dW execution ownership
@@ -3194,7 +3175,7 @@ The retained earlier five-model exact comparison is not a fresh training run
 or a fix for the intermittent StyleNet issue.
 
 The active graph caller still needs lowering separated from loading, including
-phase/pool pre-runs. B2/B3 term-based generic stages and B4 unified scheduling
+phase/pool pre-runs. B2/B3 term-based generic passes and B4 unified scheduling
 remain open. Production window/dW/Adam/submission contexts now use the leases
 above. Older holders and capacity-pressure policy still need integration. C1 per-op
 plans, D general head/loss/optimizer/layout coverage and E cleanup/evaluation
@@ -3294,32 +3275,32 @@ The dW has no prologue, so it reads only rows that hold 0 at the grid's
 padding positions and margins (`XdnaConvRows::zero_padding`,
 `conv_direct_input`):
 
-- Activation copy stages (`dw_input` in the planner): a sum stage with the
+- Activation copy passes (`dw_input` in the planner): a sum pass with the
   scalar operation `act` writes act(BN(z)) for a 1-strip native dW's X.
   In-place activations (`relu_`) get one too. A 1x1 stride-1 dW counts as
   native: `dw_by_3x3` runs it as the centre tap of the 3x3 dW of the same X
   (`Center`), so it reads the same rows (`run_center_dw_rows.py`). A
   transposed 4x4 stride-2 dW is the 3x3 dW with the conv's input as its dY
   (`TransposedPhases`), so the same rows serve as dY (`run_phase_rows_dw.py`).
-  Its X (the gradient's phases) comes from the transposed dX stage: when
-  the planner sees that dW (`transposed_dw_phases`), that stage writes the
+  Its X (the gradient's phases) comes from the transposed dX pass: when
+  the planner sees that dW (`transposed_dw_phases`), that pass writes the
   gradient's phases with the phase run instead of the split
   (`TransposedSplit::phases`). The split is DMA only and leaves the half
   grid's padding unwritten; the phase run writes every position, the padding
   0 (identity prologue). The rows are attached to the gradient
   (`XdnaPhaseRows`) and the dW reads them in place, as `PaddedPhases` when the
   gradient is not whole 64-channel chunks (a decoder's 32 or 3 channels). One
-  gradient block only (C <= 128), as the transposed dX stage, and no wide
+  gradient block only (C <= 128), as the transposed dX pass, and no wide
   gradient grid (W <= 64: the phase mode reads packed windows). TODO: a wide
   gradient (conv_autoencoder's last decoder conv, 128 x 128) keeps the split
   and its dW the host phase split; needs a wide phase mode in the design.
-- Sum stage outputs (adds, products, differences, an activation copy, a loss
+- Sum pass outputs (adds, products, differences, an activation copy, a loss
   gradient) are zero-padded rows with zero padded channels: each source's
   prologue zeroes the padding positions and the channels past its own
   (`results_rows`). So a narrow head's dW reads a 1- or 3-channel loss
   gradient as dY in place (`run_loss_dy_rows.py`). An `aten::mse_loss` node is
   one host op, so its backward still packs (TODO: a catalogue lowering of
-  `mse_loss` / `mse_loss_backward` into sum stages).
+  `mse_loss` / `mse_loss_backward` into sum passes).
 - Channel sums (`aten::sum.IntList_out`, axis 1 or -3, `keepdim=True`,
   BF16 input/output) use the `channel_sum` tile-output attachment. It reduces
   the source channel range in FP32, rounds once to BF16, and exports channel
@@ -3332,8 +3313,7 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   up to 128, both tile halves, padding, cancellation and non-finite values.
   TODO: multi-block producers need FP32 partials across tiles before the
   final BF16 round. Other axes/output dtypes/dropped dimensions need their
-  own layout recipe. Revisit when such a reduction reaches a stage, not by
-  interpreting its missing attachment as a permanent CPU placement.
+  own layout recipe.
 - `log_sigmoid_forward` exports its value and the BF16 `exp(-abs(x))` buffer
   used by `log_sigmoid_backward`. Keep their output roles together. Publish
   fresh tuple results through `finish_node`, not the out= alias publisher.
@@ -3345,13 +3325,11 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   asks the native compiler service about the complete producer request.
   A compatible verified image keeps the exports attached. An exact verified
   resource conflict moves the last logical output group to a materialize
-  stage over the producer's NPU rows. Value and saved buffer never split.
+  pass over the producer's NPU rows. Value and saved buffer never split.
   The normal whole-step chooser selects its program. No host row pack or
-  independent unary scheduler is added. Ordinary compiler failures retain
-  the existing whole-step fallback, never become resource-split evidence.
+  independent unary scheduler is added. Ordinary compiler failures are not resource-split evidence.
   TODO: lower `log_sigmoid_backward` and secondary-output row handoffs through
-  the catalogue. Until then, general log-sigmoid backward reads the exported
-  saved buffer on the host. BCE uses its existing sigmoid-based backward.
+  the catalogue. BCE uses its existing sigmoid-based backward.
 - A mean or FP32 sum of unary output rows uses the existing sum/combine
   engine with a masked identity source and constant ones. The pass owns its
   scratch rows and per-channel statistics. Read back only those statistics,
@@ -3379,7 +3357,7 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   a conv reading such rows would sum the padded channels.
 - Input copies of convs that read cat / upsample parts (`Stage::copy_input`):
   when a 1-strip native dW reads such a conv's input as X and every part spans
-  whole 128-channel blocks, the conv stage also writes one sum-engine copy per
+  whole 128-channel blocks, the conv pass also writes one sum-engine copy per
   input block (the part times ones, its prologue applied, after the merges of
   upsampled parts). The copy becomes the input's value once the submission
   completes. The write epoch stays: the data does not change, only its form
@@ -3387,26 +3365,26 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   32): one copy per 64-channel chunk, written at its channel offset into
   block rows (the sum's output row stride, `_o`). Every part but the last must
   be whole chunks, the last whole 8-channel groups: the dW drops the padded
-  columns. A part whose prologue a coefficient stage writes gets no copy (its
+  columns. A part whose prologue a coefficient pass writes gets no copy (its
   objects exist only in the conv's own B buffers). A last part that is a host
   tensor (style_net's and the lab models' 3-channel image: 195 = 128 + 64 + 3)
   is copied from its host rows, whose padded channels are 0, so the copy's
   rows carry `XdnaConvRows::zero_channels` and the dW reads a channel count
   that ends inside a bfp16 group (zeros do not move the group's exponent).
-  Other boundary parts keep the host pack. TODO(step 7): a backward stage reading
+  Other boundary parts keep the host pack. TODO(step 7): a backward pass reading
   a gradient slice at a 64-channel offset (64 + 32: c1's dY arrives as 32-wide
   per-op rows).
-- A dX of a finished dY, and an epilogue stage reading a finished tensor
+- A dX of a finished dY, and an epilogue pass reading a finished tensor
   (its primary gradient or an extra term), apply an identity prologue: NPU
-  rows of an earlier stage hold junk at the padding rows, and the prologue
-  zeroes them, so the stage reads those rows in place instead of copying the
+  rows of an earlier pass hold junk at the padding rows, and the prologue
+  zeroes them, so the pass reads those rows in place instead of copying the
   tensor to the host and packing it (`grad_rows`). lab04's perceptual-loss
   gradients into VGG take this path.
-- The ones source of an act copy or an x op c stage (x * 1, then x's
+- The ones source of an act copy or an x op c pass (x * 1, then x's
   prologue) is one constant buffer per shape and row geometry, packed once per
   process outside the replay arena (`ones_host_rows`). Packed per submission
   it was half of lab04's host row packs (30 -> 14 per step). The debug log
-  (`XDNA_LAZY_GRAPH_DEBUG`) names the stage that reads each remaining host
+  (`XDNA_LAZY_GRAPH_DEBUG`) names the pass that reads each remaining host
   rows pack ("lazy sources of #N", then "lazy host rows").
 - All of this needs the forward and its backward in one graph: the planner
   only places a copy when it sees the dW that reads it. A mid-step `.item()`
@@ -3420,7 +3398,7 @@ padding positions and margins (`XdnaConvRows::zero_padding`,
   the optimizer still runs everything (`run_isolated_scalar_read.py`). The
   bigger graph also exposed a join that published an out= result before the
   host node that makes the target storage (Normalize's `sub_` into a clone):
-  `can_join` now also checks the stage's write targets.
+  `can_join` now also checks the pass's write targets.
   TODO(step 7): a read that does need pending forward work (logging an
   intermediate value) still splits the step. Needs cross-flush planning (the
   previous step's later flushes as the readers). Revisit: a model doing so.
@@ -3469,9 +3447,9 @@ prologue header's slope word marks ReLU. Test: `run_nan_mask.py`.
 
 - [Runtime behavior](usage.md#runtime-behavior): import effects and user-visible controls.
 - [Device architecture](xdna-device-architecture.md): tensor storage, coherency and dispatch.
-- [Environment variables](MODES_AUDIT.md): defaults, overrides and removed experiments.
+- [Historical modes audit](history/MODES_AUDIT.md): October 2026 settings and experiments.
 - [Optimization log](OPTIMIZATION_LOG.md): historical measurements and decisions.
-- [Full-frame backward design](fullframe-conv-backward-plan.md): the specialized decoder path.
+- [Full-frame backward design](history/fullframe-conv-backward-plan.md): historical specialized decoder design.
 
 The main implementation lives in [device.py](../xdna_train/device.py),
 [torch_xdna_device.cpp](../xdna_train/_native/torch_xdna_device.cpp) (which includes the step

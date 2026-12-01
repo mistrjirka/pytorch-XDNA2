@@ -176,6 +176,6 @@ torch-xdna2-setup --retry
 
 Set `XDNA_AUTO_SETUP=0` before importing to disable automatic installation.
 `UV_OFFLINE=1` also prevents first-time downloads. Cached toolchains still work;
-missing convolution programs use CPU fallback. An explicit `XDNA_IRON_PYTHON`,
+missing convolution programs must produce a named error if they cannot be built. An explicit `XDNA_IRON_PYTHON`,
 including an empty value, takes precedence. See [usage](usage.md#convolution-compiler)
 for cache locations, existing compiler environments and build logs.

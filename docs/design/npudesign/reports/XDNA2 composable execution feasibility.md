@@ -1,5 +1,7 @@
 # Layout and code memory gate XDNA2 composability
 
+> October 2026 hybrid era. Baseline timings are historical.
+
 The backend sits about five structural steps from the proposal, not one optimization away. It has the fragment mechanism for conv3x3 and a working one-switch-per-step policy for weight gradients. It has no multi-stage program, no graph-wide layout assignment, no NPU engines for the non-conv chain, and no plan for the 16 KB per-core code limit. Local measurements put about 87 ms of the 380 ms step in host pack, unpack and sync, and about 120-135 ms in CPU elementwise and normalization work. A realistic first target is 230-270 ms, with a floor near 200-240 ms unless stages hand data over on-chip. The proposal is reasonable in direction and broadly correct about the hardware, but its 2.5 ms switch figure conflates three different costs, its 16 KB code limit makes program splitting the default, and its DDR-between-stages rule leaves the dominant NPU-side data movement in place.
 
 Labels in this report: **local** means measured on the lab04 part and recorded in [local_baseline.md](/home/jirka/Dokumenty/npudesign/research_notes/XDNA2%20composable%20execution%20feasibility/local_baseline.md). **Published** means a public source with a link. **Unverified** means inferred, reported without a benchmark, or not yet measured on this part. The two numbers that most need local confirmation are the in-stream device-image reload cost and the inter-stage barrier.
@@ -83,7 +85,6 @@ The DMA limits then decide which handoffs are legal. A direct layout change must
 | dX -> activation backward plus BN backward | two-input stage, same layout | do not fuse into dX, 27% slower locally |
 | conv -> pool or upsample | rows layout, spatial change | upsample-fold descriptor pattern proven |
 | conv -> dW | reduction over the batch | real full barrier, separate stage |
-| any -> CPU fallback (1x1, stem, Adam) | host read, unpack, clflush | reintroduces the 87 ms cost |
 | permute or channels-last | descriptor-heavy re-layout | likely exceeds 16 buffer descriptors |
 
 The **27% regression** is the strongest local signal about normalization. Fusing BN backward into the consumer dX was correct but ran **521 ms against 411 ms**, because the consumer read two input tensors and kept fewer groups in flight (local). A separate host pass cost only **0.8 ms per layer**. Published practice agrees. BNFF splits BN into a producer-side statistics pass and a consumer-side apply pass ([BNFF](https://ar5iv.labs.arxiv.org/html/1807.01702)). NVIDIA puts BN statistics in the producer conv epilogue and BN apply in the consumer, and later moves apply into weight gradients ([MLPerf v2.1](https://developer.nvidia.com/blog/leading-mlperf-training-2-1-with-full-stack-optimizations-for-ai/)). cuDNN keeps BN backward as its own engine or pairs it with activation backward ([cuDNN](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.10.2/api/cudnn-cnn-library.html)). The proposal's decision to leave normalization undecided is right. The answer is a separate BN backward stage, with statistics in the producer epilogue and apply in the consumer prologue.

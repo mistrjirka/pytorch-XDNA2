@@ -1,5 +1,5 @@
 # Agent entry point
 
-Start with the **"START HERE"** section at the top of [.pi/plans/main7-streaming-execution/plan.md](.pi/plans/main7-streaming-execution/plan.md). It has the latest progress, the paused item, next steps and open decisions. Then read [.agents/skills/xdna-training-goals/SKILL.md](.agents/skills/xdna-training-goals/SKILL.md) for the working rules and shortcut incidents.
+Start with [START HERE](.pi/plans/main7-streaming-execution/plan.md#start-here), then read the [xdna-training-goals skill](.agents/skills/xdna-training-goals/SKILL.md) for the working rules and shortcut checks.
 
-[CLAUDE.md](CLAUDE.md) has the full reading order. `docs/agent-context/` is history up to mid-November 2026.
+The [streaming plan history](.pi/plans/main7-streaming-execution/history/README.md) and [November agent-context archive](docs/history/agent-context-2026-11/README.md) are old material, not current instructions.
