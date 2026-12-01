@@ -26,6 +26,8 @@ PACK_BYTES = MAX_SLICES * SLICE_BYTES
 CORE_IN = MAX_CHUNKS * P_BYTES + MAP_BYTES
 CORE_OUT = max(PMV_BYTES, PACK_BYTES)
 ENGINE = 'conv4_adam'
+# The shared program puts its dispatch selector just after the engine RTPs.
+MODE_RTP, COUNT_RTP, PACKS_RTP, WAVES_RTP = range(4)
 
 
 def engine():
@@ -75,7 +77,7 @@ def engine():
                 i32 = IntegerType.get_signless(32)
                 zero = arith.constant(i32, 0)
                 prm = frame_view(core.arena, layout.frame('params'))
-                mode, count = core.parameters[0], core.parameters[1]
+                mode, count = core.parameters[MODE_RTP], core.parameters[COUNT_RTP]
                 inp.reset(); out.reset()
                 scalars = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, mode, zero), has_else=True)
                 with InsertionPoint(scalars.then_block):
@@ -83,25 +85,31 @@ def engine():
                     inp.release(1)
                     scf.yield_([])
                 with InsertionPoint(scalars.else_block):
-                    stepping = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, mode, arith.constant(i32, 1)), has_else=True)
-                    with InsertionPoint(stepping.then_block):
-                        for _ in range_(count):
+                    one = arith.constant(i32, 1)
+                    step_only = arith.cmpi(arith.CmpIPredicate.eq, mode, one)
+                    pack_only = arith.cmpi(arith.CmpIPredicate.eq, mode, arith.constant(i32, 2))
+                    wave_mode = arith.cmpi(arith.CmpIPredicate.eq, mode, arith.constant(i32, 3))
+                    nsteps = arith.select(pack_only, zero, count)
+                    npacks = arith.select(step_only, zero, arith.select(pack_only, count, core.parameters[PACKS_RTP]))
+                    nwaves = arith.select(wave_mode, core.parameters[WAVES_RTP], one)
+                    for _ in range_(nwaves):
+                        for _ in range_(nsteps):
                             kernels[update](inp.acquire(1), out.acquire(1), prm, zero)
                             out.release(1)
                             inp.release(1)
-                        scf.yield_([])
-                    with InsertionPoint(stepping.else_block):
-                        kernels['pack_resident_four'](inp.acquire(1), out.acquire(1),
-                                                      arith.constant(i32, MAX_CHUNKS * CHUNK), count)
-                        out.release(1)
-                        inp.release(1)
-                        scf.yield_([])
+                        packing = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sgt, npacks, zero))
+                        with InsertionPoint(packing.then_block):
+                            kernels['pack_resident_four'](inp.acquire(1), out.acquire(1),
+                                                          arith.constant(i32, MAX_CHUNKS * CHUNK), npacks)
+                            out.release(1)
+                            inp.release(1)
+                            scf.yield_([])
                     scf.yield_([])
             return emit
         return PreparedEngine(tuple(kernels.values()), bind)
 
-    return ImageEngine(ENGINE, ENGINE + ':v1', StageStorage(ENGINE, slots, 0x2000),
-                       StageStorage(ENGINE, memories, 0), 64, 2, 1, prepare)
+    return ImageEngine(ENGINE, ENGINE + ':v2', StageStorage(ENGINE, slots, 0x2000),
+                       StageStorage(ENGINE, memories, 0), 64, WAVES_RTP + 1, 1, prepare)
 
 
 @dataclass(frozen=True)
@@ -300,7 +308,8 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
     from aie.dialects.aie import DMAChannelDir as D
     from aie.dialects.aiex import npu_write32
     from broadcast_split_dataflow import PACKET_BROADCAST, PACKET_ROWS, lock_value_address
-    from dma_program import DmaFrame as Frame, DmaLocks as Locks
+    from dma_program import DmaFrame as Frame, DmaLocks as Locks, ResidentDmaWave
+    from dma_resources import DmaChannel, DmaDirection
 
     if not 1 <= columns <= 8:
         raise ValueError('invalid resident column count')
@@ -314,12 +323,16 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
     def set_lock(col, row, lock, value):
         npu_write32(address=lock_value_address(col, row, lock), value=value)
 
-    def phase(mode, counts):
-        program.select_engine(ENGINE, active=lambda c, r: c < len(counts) and counts[c][r] > 0)
+    def phase(mode, counts, packs=(), waves=1):
+        program.select_engine(ENGINE, active=lambda c, r: c < len(counts) and
+                              (counts[c][r] > 0 or bool(packs) and packs[c][r] > 0))
         for col, cores in enumerate(array.cores):
             for row, core in enumerate(cores):
-                core.parameters[0] = mode
-                core.parameters[1] = counts[col][row] if col < len(counts) else 0
+                core.parameters[MODE_RTP] = mode
+                core.parameters[COUNT_RTP] = counts[col][row] if col < len(counts) else 0
+                if mode == 3:
+                    core.parameters[PACKS_RTP] = packs[col][row] if col < len(packs) else 0
+                    core.parameters[WAVES_RTP] = waves
                 set_lock(col, row + 2, 4, 1)
                 set_lock(col, row + 2, 6, 1)
 
@@ -339,47 +352,60 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
     dma.start(*setup)
     complete(setup)
 
-    for first in range(0, len(spec.bands), columns):
-        wave = spec.bands[first:first + columns]
-        # Tiny-by-construction: Adam owns whole 1024-lane chunks, so e.g.
-        # 3→32 uses two update workers. Pack workers still share the records.
-        phase(1, [tuple(len(range(r, len(b.chunks), ROWS)) for r in range(ROWS)) for b in wave])
+    def update_counts(wave):
+        # Adam owns whole 1024-lane chunks; no worker can share one chunk.
+        return [tuple(len(range(r, len(b.chunks), ROWS)) for r in range(ROWS)) for b in wave]
+
+    def recipe(tile, direction, channel, frames, token=False):
+        return (tile, direction, channel, tuple(frames), 0, token)
+
+    def configure(specs):
+        return [dma.configure(t, d, ch, frames, repeat_count=repeat, issue_token=token)
+                for t, d, ch, frames, repeat, token in specs]
+
+    def update_specs(wave):
         tasks, drains = [], []
         for c, band in enumerate(wave):
             mem, shim = array.memory[c], array.shims[c]
             put, get = input_gate(mem)
             n = len(band.chunks)
-            tasks.extend((dma.configure(shim, D.MM2S, 0, [Frame(s, STATE_WORDS, i * STATE_WORDS) for i in band.chunks]),
-                          dma.configure(mem.tile, D.S2MM, 4, [Frame(mem.arena, n * RECORD_BYTES, mi, locks=put)]),
-                          dma.configure(mem.tile, D.MM2S, 0, [Frame(mem.arena, RECORD_BYTES, mi + k * RECORD_BYTES,
-                                                                  packet=(0, PACKET_ROWS[k % ROWS]),
-                                                                  locks=get if k == 0 else None) for k in range(n)])))
+            start = band.chunks[0]
+            consecutive = band.chunks == tuple(range(start, start + n))
+            # Count contiguous state records in one shim BD. The interleaved
+            # PMV drain's 3072 halfwords exceed the 10-bit inner word wrap;
+            # use three 1024-halfword rows instead, without crossing G fields.
+            ingress = ([Frame(s, n * STATE_WORDS, start * STATE_WORDS)] if consecutive else
+                       [Frame(s, STATE_WORDS, i * STATE_WORDS) for i in band.chunks])
+            egress = ([Frame(o, n * 3 * CHUNK, start * STATE_WORDS + 2 * CHUNK,
+                             dimensions=((n, STATE_WORDS), (3, CHUNK), (CHUNK, 1)))] if consecutive else
+                      [Frame(o, 3 * CHUNK, i * STATE_WORDS + 2 * CHUNK) for i in band.chunks])
+            tasks.extend((recipe(shim, D.MM2S, 0, ingress),
+                          recipe(mem.tile, D.S2MM, 4, [Frame(mem.arena, n * RECORD_BYTES, mi, locks=put)]),
+                          recipe(mem.tile, D.MM2S, 0, [Frame(mem.arena, RECORD_BYTES, mi + k * RECORD_BYTES,
+                                                           packet=(0, PACKET_ROWS[k % ROWS]),
+                                                           locks=get if k == 0 else None) for k in range(n)])))
             for row, core in enumerate(array.cores[c]):
                 slots = range(row, n, ROWS)
                 if not slots:
                     continue
                 ie, iff, _, _, oe, of, _ = core.locks
                 mf, md = mem.locks[2 + 2 * row:4 + 2 * row]
-                set_lock(c, 1, 2 + 2 * row, len(slots))
-                tasks.extend((dma.configure(core.tile, D.S2MM, 0, [Frame(core.arena, RECORD_BYTES, ci, locks=Locks(ie, iff)) for _ in slots]),
-                              dma.configure(core.tile, D.MM2S, 0, [Frame(core.arena, PMV_BYTES, xo, locks=Locks(of, oe)) for _ in slots]),
-                              dma.configure(mem.tile, D.S2MM, row, [Frame(mem.arena, PMV_BYTES, pmv + k * PMV_BYTES, locks=Locks(mf, md)) for k in slots])))
-            tasks.append(dma.configure(mem.tile, D.MM2S, 1, [Frame(mem.arena, PMV_BYTES, pmv + k * PMV_BYTES,
+                tasks.extend((recipe(core.tile, D.S2MM, 0, [Frame(core.arena, RECORD_BYTES, ci, locks=Locks(ie, iff)) for _ in slots]),
+                              recipe(core.tile, D.MM2S, 0, [Frame(core.arena, PMV_BYTES, xo, locks=Locks(of, oe)) for _ in slots]),
+                              recipe(mem.tile, D.S2MM, row, [Frame(mem.arena, PMV_BYTES, pmv + k * PMV_BYTES, locks=Locks(mf, md)) for k in slots])))
+            tasks.append(recipe(mem.tile, D.MM2S, 1, [Frame(mem.arena, PMV_BYTES, pmv + k * PMV_BYTES,
                                              locks=Locks(mem.locks[3 + 2 * (k % ROWS)], mem.locks[2 + 2 * (k % ROWS)])) for k in range(n)]))
-            drains.append(dma.configure(shim, D.S2MM, 0, [Frame(o, 3 * CHUNK, i * STATE_WORDS + 2 * CHUNK) for i in band.chunks], issue_token=True))
-        dma.start(*tasks, *drains)
-        dma.retire_drained(tasks + drains, drains)
-        complete(())
+            drains.append(recipe(shim, D.S2MM, 0, egress, True))
+        return tasks, drains
 
-        workers = [band.workers() for band in wave]
-        phase(2, [tuple(map(len, rows)) for rows in workers])
+    def pack_specs(first, wave, workers):
         tasks, transfer = [], []
         for c, (band, rows) in enumerate(zip(wave, workers, strict=True)):
             mem, shim = array.memory[c], array.shims[c]
             put, get = input_gate(mem)
             maps_at = map_offset + (first + c) * ROWS * MAP_BYTES // 2
-            tasks.extend((dma.configure(shim, D.MM2S, 0, [Frame(controls, ROWS * MAP_BYTES // 2, maps_at)]),
-                          dma.configure(mem.tile, D.S2MM, 4, [Frame(mem.arena, ROWS * MAP_BYTES, mi, locks=put)])))
+            tasks.extend((recipe(shim, D.MM2S, 0, [Frame(controls, ROWS * MAP_BYTES // 2, maps_at)]),
+                          recipe(mem.tile, D.S2MM, 4, [Frame(mem.arena, ROWS * MAP_BYTES, mi, locks=put)])))
             packets, drain = [], []
             for row, slices in enumerate(rows):
                 if not slices:
@@ -387,8 +413,6 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
                 core = array.cores[c][row]
                 ie, iff, other, _, oe, of, _ = core.locks
                 mf, md = mem.locks[2 + 2 * row:4 + 2 * row]
-                set_lock(c, 1, 2 + 2 * row, 1)
-                set_lock(c, row + 2, 2, 1)
                 length = len(slices) * SLICE_BYTES
                 map_length = len(slices) * GROUP_LANES * SLICE_GROUPS * WORD_BYTES
                 ps = band.p_bytes
@@ -397,10 +421,12 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
                                        dimensions=((len(band.chunks), PMV_BYTES), (P_BYTES, 1))),
                                 Frame(mem.arena, map_length, mi + row * MAP_BYTES, packet=packet,
                                       locks=get if not packets else None)))
-                tasks.extend((dma.configure(core.tile, D.S2MM, 0, [Frame(core.arena, ps, ci, locks=Locks(ie, iff, 1, 0)),
-                                                                   Frame(core.arena, map_length, ci + MAX_CHUNKS * P_BYTES, locks=Locks(other, iff))]),
-                              dma.configure(core.tile, D.MM2S, 0, [Frame(core.arena, length, xo, locks=Locks(of, oe))]),
-                              dma.configure(mem.tile, D.S2MM, row, [Frame(mem.arena, length, coeff + row * PACK_BYTES, locks=Locks(mf, md))])))
+                # The P packet releases the maps BD's input credit. Maps in
+                # turn release the worker; no host reset of this lock per wave.
+                tasks.extend((recipe(core.tile, D.S2MM, 0, [Frame(core.arena, ps, ci, locks=Locks(ie, other)),
+                                                            Frame(core.arena, map_length, ci + MAX_CHUNKS * P_BYTES, locks=Locks(other, iff))]),
+                              recipe(core.tile, D.MM2S, 0, [Frame(core.arena, length, xo, locks=Locks(of, oe))]),
+                              recipe(mem.tile, D.S2MM, row, [Frame(mem.arena, length, coeff + row * PACK_BYTES, locks=Locks(mf, md))])))
                 offset = coeff + row * PACK_BYTES
                 for i, (direction, at, dims) in enumerate(drain_runs(slices)):
                     size = prod(n for n, _ in dims)
@@ -408,19 +434,88 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
                     drain.append((Frame(mem.arena, size, offset, locks=Locks(md, mf) if i == 0 else None),
                                   Frame((f, d)[direction], size // 2, at // 2, dimensions=halfword_dims)))
                     offset += size
-            tasks.append(dma.configure(mem.tile, D.MM2S, 0, packets))
+            tasks.append(recipe(mem.tile, D.MM2S, 0, packets))
             transfer.append(drain)
-        dma.start(*tasks)
-        # Bounded descriptor batches retain the complete local coefficient
-        # slab. Only these final F/D bytes cross DDR, not the intermediate P.
-        for j in range(0, max(map(len, transfer)), 8):
-            sends, receives = [], []
-            for c, drain in enumerate(transfer):
-                if not (batch := drain[j:j + 8]):
-                    continue
-                read, write = zip(*batch, strict=True)
-                sends.append(dma.configure(array.memory[c].tile, D.MM2S, 1, read))
-                receives.append(dma.configure(array.shims[c], D.S2MM, 0, write, issue_token=True))
-            dma.start(*sends, *receives)
-            dma.retire_drained([*sends, *receives], receives)
-        complete(tasks)
+        return tasks, transfer
+
+    def drain_specs(transfer, first, count):
+        sends, receives = [], []
+        for c, drain in enumerate(transfer):
+            if not (batch := drain[first:first + count]):
+                continue
+            read, write = zip(*batch, strict=True)
+            sends.append(recipe(array.memory[c].tile, D.MM2S, 1, read))
+            receives.append(recipe(array.shims[c], D.S2MM, 0, write, True))
+        return sends, receives
+
+    def credits(counts, packs):
+        for c, rows in enumerate(counts):
+            for r, count in enumerate(rows):
+                set_lock(c, 1, 2 + 2*r, max(count, int(bool(packs[c][r]))))
+                if packs[c][r]:
+                    set_lock(c, r + 2, 2, 0)
+
+    def fit(banks):
+        # Simultaneously resident update+pack templates share physical BD
+        # banks even though their entries never occupy the queue together.
+        used = {}
+        for tile, direction, channel, frames, _, _ in banks:
+            dma_dir = DmaDirection.MM2S if direction == D.MM2S else DmaDirection.S2MM
+            c, r = tile.col.value, tile.row.value
+            bank = DmaChannel(c, r, dma_dir, channel).descriptor_bank
+            key = c, r, bank
+            used[key] = used.get(key, 0) + len(frames)
+            if used[key] > len(bank):
+                return False
+        return True
+
+    def waves():
+        for first in range(0, len(spec.bands), columns):
+            wave = spec.bands[first:first + columns]
+            workers = [band.workers() for band in wave]
+            counts, packs = update_counts(wave), [tuple(map(len, rows)) for rows in workers]
+            up, pmv_drains = update_specs(wave)
+            pack, transfer = pack_specs(first, wave, workers)
+            send, fd_drains = drain_specs(transfer, 0, max(map(len, transfer)))
+            uend, pend = tuple(range(len(up), len(up)+len(pmv_drains))), tuple(range(len(pack)+len(send), len(pack)+len(send)+len(fd_drains)))
+            u, p = up+pmv_drains, pack+send+fd_drains
+            if fit(u+p):
+                sig = counts, packs, ResidentDmaWave.fixed_signature(u,uend), ResidentDmaWave.fixed_signature(p,pend)
+            else:
+                sig = None
+            yield sig, (counts, packs, u, uend, p, pend, pack, transfer)
+
+    for signature, members in groupby(waves(), key=lambda w: w[0]):
+        if signature is not None:
+            resident = [w for _, w in members]
+            counts, packs = resident[0][:2]
+            phase(3, counts, packs, len(resident))
+            credits(counts, packs)
+            update, packing = ResidentDmaWave(dma), ResidentDmaWave(dma)
+            for _, _, u, uend, p, pend, _, _ in resident:
+                # PMV publication fences its local P before coefficient reads;
+                # F/D completion frees the same staging slots for the next band.
+                update.launch(u,uend)
+                packing.launch(p,pend)
+            update.finish(); packing.finish()
+            complete(())
+            continue
+        for _, (counts, packs, u, uend, _, _, pack, transfer) in members:
+            # Irregular tails can exceed the shared shim BD bank. Retain the
+            # staged drains, each bounded to eight descriptors, for these waves.
+            phase(1, counts)
+            credits(counts, [(0,)*ROWS for _ in counts])
+            tasks = configure(u)
+            dma.start(*tasks)
+            dma.retire_drained(tasks,[tasks[i] for i in uend])
+            complete(())
+            phase(2, packs)
+            credits([(0,)*ROWS for _ in packs], packs)
+            tasks = configure(pack)
+            dma.start(*tasks)
+            for j in range(0, max(map(len, transfer)), 8):
+                send, receive = drain_specs(transfer, j, 8)
+                sends, receives = configure(send), configure(receive)
+                dma.start(*sends,*receives)
+                dma.retire_drained([*sends,*receives],receives)
+            complete(tasks)

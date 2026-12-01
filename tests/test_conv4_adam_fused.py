@@ -2,12 +2,17 @@
 from itertools import product
 import unittest
 
-from conv4_adam_fused import (CHUNK, MAP_BYTES, MISSING, SLICE_BYTES, STATE_WORDS,
-                              Conv4AdamFused, drain_runs)
+from conv4_adam_fused import (CHUNK, MAP_BYTES, MISSING, SLICE_BYTES, STATE_WORDS, WAVES_RTP,
+                              Conv4AdamFused, drain_runs, engine)
+from shared_program import place_program
 from flat_weight_pack import weight_pack_tiles
 
 
 class TestConv4AdamFused(unittest.TestCase):
+    def test_wave_rtps_do_not_overlap_dispatch_selector(self):
+        layout = place_program((engine(),))
+        self.assertGreater(layout.selector, WAVES_RTP)
+
     def test_pointwise_projection_matches_legacy_objects(self):
         for cin, cout, mode, directions, dslot in (
                 (32, 1, 0, 3, 10), (64, 3, 0, 3, 9), (64, 128, 1, 1, 10),

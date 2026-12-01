@@ -26,27 +26,36 @@ def recipes(spec):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
-    parser.add_argument('--columns', type=int, choices=(1, 8), default=1)
+    parser.add_argument('--columns', type=int, choices=(1, 4, 8), default=1)
     geometry = parser.add_mutually_exclusive_group()
     geometry.add_argument('--tiny', action='store_true', help='measure the 3→32 K4 geometry')
     geometry.add_argument('--pointwise', nargs=2, type=int, metavar=('CIN', 'COUT'))
+    geometry.add_argument('--four', nargs=2, type=int, metavar=('CIN', 'COUT'))
+    parser.add_argument('--pointwise-forward-only', action='store_true',
+                        help='test the consumer recipe used by the K1 word-growth pair')
     parser.add_argument('--prepare-only', action='store_true')
     args = parser.parse_args()
+    if args.pointwise_forward_only and not args.pointwise:
+        parser.error('--pointwise-forward-only requires --pointwise')
     if args.pointwise:
-        spec = Conv4AdamFused(*args.pointwise, 0, kernel=1)
+        forward_only = args.pointwise_forward_only
+        spec = Conv4AdamFused(*args.pointwise, int(forward_only), directions=1 if forward_only else 3, kernel=1)
+    elif args.four:
+        spec = Conv4AdamFused(*args.four, 3, reverse_bias=1)
     else:
         spec = Conv4AdamFused(3, 32, 7, reverse_bias=1) if args.tiny else Conv4AdamFused(64, 128, 3)
     root = args.output / program_source_identity(ROOT / 'xdna_train/_designs')
     path = root / ENGINE
     key = f'{ENGINE}_i{spec.cin}_o{spec.cout}_c{args.columns}'
     if args.pointwise:
-        key += '_k1'
+        key += '_k1_forward' if args.pointwise_forward_only else '_k1'
     adam = ProgramRequest((OptimizerRequest(),))
     pack = ProgramRequest((ParameterPackRequest(),))
     baseline = path / (key + '.baseline.json')
     marker = STREAM_ABI['completion']
     maps = spec.controls()
-    all_recipes = tuple(recipes(spec))
+    all_recipes = tuple(direction if spec.directions & (1 << i) else ()
+                        for i, direction in enumerate(recipes(spec)))
     if args.prepare_only:
         from adam import CORES
         from program_streams import build_catalogue_stream, create_program_stream
@@ -125,6 +134,9 @@ def main():
     sb, empty = buffer(p, old_state), buffer(p, np.zeros(64, np.uint8))
     old_pack = []
     for original, direction in zip(outputs, all_recipes, strict=True):
+        if not direction:
+            old_pack.append(original)
+            continue
         initial = np.concatenate((np.zeros(direction[0].packed_offset, np.uint8), original))
         out = buffer(p, initial)
         for recipe in direction:
@@ -143,6 +155,14 @@ def main():
         np.testing.assert_array_equal(new[-64:], initial[-64:])
     np.testing.assert_array_equal(new_state[-32:], state[-32:])
     print(f'K{spec.kernel} exact P/M/V and F/D, guards intact;', new_perf, 'versus', tuple(np.sum(old_perf, axis=0)), flush=True)
+    from conv4_adam_fused import ROWS
+    workers = [(sum(min(ROWS, len(b.chunks)) for b in wave),
+                sum(bool(row) for b in wave for row in b.workers()))
+               for first in range(0, len(spec.bands), args.columns)
+               for wave in (spec.bands[first:first + args.columns],)]
+    print(f'ns per coefficient (one dispatch sample): resident {new_perf[1] / spec.values:.3f}; '
+          f'legacy {sum(ns for _, ns in old_perf) / spec.values:.3f}; '
+          f'workers (Adam, F/D) per wave: {workers}', flush=True)
 
 
 if __name__ == '__main__':
