@@ -92,7 +92,7 @@ struct Bf16ColumnSumStream {
     using adam_layout::layout_sum;
     if(n<=0 || c<=0 || h<=0 || w<=0 || r.strips!=1 || r.base<0 || r.block_stride<0 ||
        r.wp!=layout_sum(w,2) || r.rows!=layout_product(n,layout_product(layout_sum(h,2),r.wp)) ||
-       (lanes!=64 && lanes!=128) || (c>lanes && !plane_stride))
+       (lanes!=64 && lanes!=128 && !(lanes==4 && c<=lanes)) || (c>lanes && !plane_stride))
       throw std::invalid_argument("invalid BF16 bias raster");
     source_offset=size_t(layout_product(r.base,2));
     check();

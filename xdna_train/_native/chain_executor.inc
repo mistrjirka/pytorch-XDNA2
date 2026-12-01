@@ -636,8 +636,9 @@ struct Grid {
   // pool's: max, then index).
   // sync false: a second tensor over a buffer the caller just synced.
   std::shared_ptr<XdnaConvRows> row_value(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c,
-                                         int64_t rs = 0, bool zero_padding = false) const {
-    const auto layout = row_storage(c, o->bytes, rs);
+                                         int64_t rs = 0, bool zero_padding = false,
+                                         const window_inputs::RowStorage* storage = nullptr) const {
+    const auto layout = storage ? *storage : row_storage(c, o->bytes, rs);
     auto rows = std::make_shared<XdnaConvRows>();
     rows->base = static_cast<const uint16_t*>(o->ptr) + layout.base;
     rows->npu = o.get();
@@ -651,13 +652,14 @@ struct Grid {
     return rows;
   }
   at::Tensor rows_tensor(const std::shared_ptr<Conv3x3wPacked>& o, int64_t c, int64_t rs = 0,
-                        bool zero_padding = false, bool sync = true) const {
+                        bool zero_padding = false, bool sync = true,
+                        const window_inputs::RowStorage* storage = nullptr) const {
     if (sync) {
       TORCH_CHECK(shim_bo_sync_from_device(o->bo) == 0, "failed to sync conv chain output: ", shim_last_error());
       o->host_dirty = false;
     }
     auto value = std::make_shared<XdnaVirtualValue>();
-    value->rows = row_value(o,c,rs,zero_padding);
+    value->rows = row_value(o,c,rs,zero_padding,storage);
     auto r = empty_memory_format({c10::SymInt(B), c10::SymInt(c), c10::SymInt(H), c10::SymInt(W)},
                                  at::ScalarType::BFloat16, at::Layout::Strided, c10::Device(kXdnaType, 0), false,
                                  at::MemoryFormat::Contiguous);
@@ -8116,9 +8118,61 @@ struct Exec : ExecBase {
   bool copy_gradient(size_t k) const {
     return S[k].mask && S[k].mask->log_sigmoid() && S[k].input_plan.finished_identity();
   }
+  static constexpr int64_t kCompactSigmoidPitch = 4;
+  bool compact_sigmoid_output(size_t k) const {
+    return output_plans[k].rows.row_stride == kCompactSigmoidPitch;
+  }
+  static bool compact_split_fits(const Grid& source, const Grid& target) {
+    const auto fits = [batch=source.B](int64_t height, int64_t width, int64_t stride) {
+      const int64_t row = width * stride * 2;
+      return row > 0 && height <= (int64_t(1) << 22) / row && row * height <= int64_t(kRegion) / batch;
+    };
+    return source.B > 0 && source.B % 8 == 0 && source.B <= 512 && source.H % 8 == 0 &&
+        source.W <= 128 && source.W % 2 == 0 && source.B / 8 * (source.H / 8) <= 1024 &&
+        fits(source.H + 2, source.wp, 64) && fits(target.H + 2, target.wp, 256);
+  }
+  bool compact_sigmoid_consumer(size_t k) const {
+    // Only the existing C3 K4 split (and its ordered dB leg) can consume
+    // these rows. Leave the established padded route for any other reader.
+    const auto* unary = S[k].mask ? S[k].mask->unary() : nullptr;
+    const auto* identity = S[k].input_plan.finished_identity();
+    if (!unary || unary->derivative != backward_mask::Derivative::Sigmoid || !identity || !identity->prologue ||
+        !std::holds_alternative<backward_inputs::Tensor>(identity->source) || cw_r[k] != 3 || g.wp <= 66 ||
+        !provenance || !compact_split_fits(g, Grid(g.B,g.H/2,g.W/2))) return false;
+    const size_t producer = size_t(S[k].node);
+    bool found = false;
+    for (size_t i = producer + 1; i < order.size(); ++i)
+      for (const auto& read : provenance->reads.at(i)) {
+        if (read.producer != producer || provenance->output(read) != size_t(0)) continue;
+        const auto& conv = *order[i];
+        const auto* weight = tensor_arg(conv,2);
+        const auto* output = provenance->output_write(read);
+        if (found || read.argument.index != 0 || !read.argument.elements.empty() || !output ||
+            !row_declarations::same_view(output->view, read.view) ||
+            conv.op.schema().name() != "aten::convolution_backward_overrideable" || conv.inputs.size() != 10 ||
+            !conv.inputs[6].toBool() || !weight || weight->dim()!=4 || weight->size(2)!=4 || weight->size(3)!=4 ||
+            conv.out_meta.size() < 2 || !conv.out_meta[0].defined || !conv.out_meta[1].defined) return false;
+        const auto stride = conv.inputs[3].toSymIntVector(), padding = conv.inputs[4].toSymIntVector();
+        if (stride.size()!=2 || stride[0]!=2 || stride[1]!=2 || padding.size()!=2 || padding[0]!=1 || padding[1]!=1)
+          return false;
+        found = true;
+      }
+    return found;
+  }
   void declare_window_output(size_t k) {
     const int64_t width=copy_gradient(k) ? std::max<int64_t>(128,cw[k]) : cw[k];
-    output_plans[k] = g.output_plan(g.conv_groups(width) * R::kGroupOutRows, width);
+    const auto rows = g.conv_groups(width) * R::kGroupOutRows;
+    if (compact_sigmoid_consumer(k)) {
+      const auto lead = row_bytes(g.wp + 1,kCompactSigmoidPitch);
+      const auto bytes = row_bytes(rows + g.wp + 1,kCompactSigmoidPitch);
+      const auto layout = window_inputs::output_rows(g.wp,g.m_total,kCompactSigmoidPitch,bytes/2,bytes);
+      TORCH_INTERNAL_ASSERT(layout);
+      const auto plan = window_inputs::output_buffer(*layout,1,bytes,lead,bytes);
+      TORCH_INTERNAL_ASSERT(plan);
+      output_plans[k] = *plan;
+      return;
+    }
+    output_plans[k] = g.output_plan(rows, width);
   }
   void declare_sum_output(size_t k) { output_plans[k] = g.output_plan(g.gs * kSumGroupRows, cw[k]); }
   bool no_stage_data(size_t) { return true; }
@@ -8296,14 +8350,8 @@ struct Exec : ExecBase {
             s, program_stream::catalogue().select("conv3x3w", s.selectors()).needs};
       } else {
         const auto& outputs = order.at(size_t(split->operands.weight.reader))->out_meta;
-        const auto fits = [batch=gf.B](int64_t height, int64_t width, int64_t stride) {
-          const int64_t row_bytes = width * stride * 2;
-          return height <= (int64_t(1) << 22) / row_bytes &&
-                 row_bytes * height <= int64_t(kRegion) / batch;
-        };
         if (cdy_r[k] == 3 && Grid::bw(cdy[k]) == 64 && outputs.size() > 1 && outputs[1].defined &&
-            gf.B % 8 == 0 && gf.B <= 512 && gf.H % 8 == 0 && gf.W <= 128 && gf.W % 2 == 0 &&
-            gf.B / 8 * (gf.H / 8) <= 1024 && fits(gf.H + 2, gf.wp, 64) && fits(g.H + 2, g.wp, 256)) {
+            compact_split_fits(gf,g)) {
           compact_splits[k].emplace("compact_phase_split", c10::str("compact_phase_split:b",gf.B,"_h",gf.H,"_w",gf.W),
                                     c10::str("--batch ",gf.B," --height ",gf.H," --width ",gf.W), std::nullopt);
         } else {
@@ -9166,7 +9214,8 @@ struct Exec : ExecBase {
         }
       }
       t[1] = {{bbuf[k][size_t(ob)]->bo, 0}};
-      t[2] = {g.block(out[k], copy_gradient(k) ? std::max<int64_t>(128,cw[k]) : cw[k], ob, true)};
+      t[2] = {compact_sigmoid_output(k) ? Target{out[k]->bo, output_plans[k].lead}
+              : g.block(out[k], copy_gradient(k) ? std::max<int64_t>(128,cw[k]) : cw[k], ob, true)};
       if (const auto it = epilogue_carry_values.find(s); it != epilogue_carry_values.end()) {
         auto& carry = epilogue_carry[k];
         if (!carry) {
@@ -9802,7 +9851,7 @@ struct Exec : ExecBase {
     auto op = rows_operand(t);
     std::shared_ptr<XdnaConvRows> r;
     if (op && !op->seg && op->rows->npu && op->rows->strips == 1 && op->rows->wp == gf.wp && op->rows->rows == gf.m_total &&
-        op->rows->row_stride == cyb) {
+        (op->rows->row_stride == cyb || (compact_splits[k] && op->rows->row_stride == kCompactSigmoidPitch))) {
       r = op->rows;
       flush_for_npu_read(*r->npu, "conv chain input");
     } else {
@@ -9815,7 +9864,8 @@ struct Exec : ExecBase {
     }
     host.keep.push_back(r);
     dxt_rs[k] = r->row_stride;
-    if (dxt_rs[k] != cyb) return skip("a transposed conv's dY of other rows");
+    if (dxt_rs[k] != cyb && (!compact_splits[k] || dxt_rs[k] != kCompactSigmoidPitch))
+      return skip("a transposed conv's dY of other rows");
     dxt_x[k] = {r->npu->bo, static_cast<uint64_t>((r->base - static_cast<const uint16_t*>(r->npu->ptr)) * 2)};
     const auto& rows = std::get<TransposedRows>(auxiliary[k]);
     if (split->phases) {
@@ -9830,7 +9880,7 @@ struct Exec : ExecBase {
       TORCH_CHECK(t.scalar_type() == at::kBFloat16 && t.is_contiguous() && !t.storage_offset() &&
                       !t.is_neg() && !t.is_conj() && t.sizes().equals({gf.B,cdy_r[k],gf.H,gf.W}),
                   "compact split: source is not the declared BF16 dY");
-      const uint64_t last_prefix = (uint64_t(gf.m_total - 2 * gf.wp - 3) * cyb + 4) * 2;
+      const uint64_t last_prefix = (uint64_t(gf.m_total - 2 * gf.wp - 3) * dxt_rs[k] + 4) * 2;
       TORCH_CHECK(dxt_x[k].off <= r->npu->bytes && last_prefix <= r->npu->bytes - dxt_x[k].off,
                   "compact split: declared dY raster is shorter than its last live C3 word");
       dxt_source[k] = allocation_stamp(*allocation_from_tensor(t));
@@ -10598,6 +10648,7 @@ struct Exec : ExecBase {
                   "replayed dW blocks need one mask, dot and buffer stride");
     }
     auto descriptor = describe_window(k, mask_stride, dot_stride, buffer_stride);
+    if (compact_sigmoid_output(k)) descriptor.out_rs = kCompactSigmoidPitch;
     const auto& planned = epilogue_windows[k];
     sk[k].push_back(stream.size());
     // The carry fast path is single-block only: a replayed stream uses the
@@ -10653,7 +10704,13 @@ struct Exec : ExecBase {
       if (S[k].input_plan.transposed()) {
         pre_stream[k] = stream.size();
         if (const auto& phases = transposed_phases.at(k)) add_stream(stream, phases->recipe);
-        else if (const auto& compact = compact_splits.at(k)) stream.push_back(*compact);
+        else if (const auto& compact = compact_splits.at(k)) {
+          stream.push_back(*compact);
+          if (dxt_rs[k] == kCompactSigmoidPitch) {
+            stream.back().key += "_s4";
+            stream.back().arguments += " --source-pitch 4";
+          }
+        }
         else emit_split(transposed_splits.at(k).value(), dxt_rs[k]);
       }
       if (S[k].input_plan.phase()) emit_phase_windows(k);
@@ -10796,7 +10853,8 @@ struct Exec : ExecBase {
       // clears the margins: a dW may read these rows in place as dY
       // (conv_direct_input).
       const bool zero_padding = stage_handlers[k]->epilogue || std::string(stage_handlers[k]->kind) == "bnb";
-      auto r = g.rows_tensor(out[k], cw_r[k], copy_gradient(k) ? 128 : 0, zero_padding);
+      const auto* compact = compact_sigmoid_output(k) ? &output_plans[k].rows : nullptr;
+      auto r = g.rows_tensor(out[k], cw_r[k], copy_gradient(k) ? 128 : 0, zero_padding, true, compact);
       // bind_unary_backward passes the logical channel count to tag 7.
       // unary_export_part clears all invalid lanes *after* the derivative.
       // Publish that guarantee so odd-channel dY can bind its existing

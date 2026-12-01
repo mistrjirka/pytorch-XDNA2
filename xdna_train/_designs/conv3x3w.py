@@ -237,6 +237,7 @@ RTP_SEG = RTP_PWIN + 1
 # Pool mode (see conv3x3w(), --pool): 1 = on; it runs the phase mode's loop
 # (RTP_PCH chunks, RTP_PIT units, RTP_PNW windows).
 RTP_QCH = RTP_SEG + 1
+COMPACT_EXPORT_CHANNELS = 4
 # Replay: positive tap iterations per block, negative transform/coef block
 # count, zero for one unreplayed worker invocation. rtp[0] counts only taps.
 RTP_BLOCK_GROUPS = RTP_QCH + 1
@@ -637,7 +638,13 @@ def stream_schedule(*,
     # out_rs (materialize, phase): row stride of the output rows, so the chunk
     # pairs (phase: input blocks) of a wider input land side by side in one
     # buffer (the host points C at their channel offset).
-    assert not out_rs or (mat and out_rs % N == 0) or ((phase or split) and out_rs % 4 == 0 and out_rs >= 4 * chunks * k) \
+    compact_sigmoid = bool(sigmoid_backward and exports == 1 and narrow and out_rs == COMPACT_EXPORT_CHANNELS)
+    if compact_sigmoid and (not shared_transport or groups % 2 or not (prologue == 2 and chunks == 1 and classes == '0,1,0,0,0')
+                            or not srcs or saved != NH or block_replay or
+                            any((sigmoid, clamp, abs, sgn, channel_sum, log_sigmoid, channel_layout,
+                                 tanh, tanh_backward, clamp_backward, log_sigmoid_backward))):
+        raise ValueError('compact sigmoid requires the narrow identity producer and one saved block')
+    assert not out_rs or compact_sigmoid or (mat and out_rs % N == 0) or ((phase or split) and out_rs % 4 == 0 and out_rs >= 4 * chunks * k) \
         or maxp or fold or unfold
     assert not kernel or not (mat or add or phase or pool or merge or split), "--kernel: a conv's taps"
     # Max mode (--max 1, _r): a max pool as a window reduce over the taps
@@ -912,9 +919,10 @@ def stream_schedule(*,
             return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
                                        [2 * M_CORE * c_rs, M_CORE * c_rs, c_rs, 1])
         if narrow:  # half h = group 2it + h, rows 64 channels wide
-            base = (2 * it * GROUP_OUT_ROWS + col * ROWS * M_CORE) * NH
-            return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
-                                       [M_CORE * NH, GROUP_OUT_ROWS * NH, NH, 1])
+            width = COMPACT_EXPORT_CHANNELS if compact_sigmoid else NH
+            base = (2 * it * GROUP_OUT_ROWS + col * ROWS * M_CORE) * width
+            return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, width],
+                                       [M_CORE * width, GROUP_OUT_ROWS * width, width, 1])
         base = (it * GROUP_OUT_ROWS + col * ROWS * M_CORE) * c_rs  # half h = channels 64h..
         return TensorAccessPattern((c_elems,), base, [ROWS, 2, M_CORE, NH],
                                    [M_CORE * c_rs, c_rs // 2 if maxp and out_rs else NH, c_rs, 1])
@@ -1033,7 +1041,7 @@ def stream_schedule(*,
             if merge or split or fu:
                 buf[0] = 0
                 buf[RTP_BDROP] = 0
-            buf[RTP_PCH] = chunks if phase else 0
+            buf[RTP_PCH] = chunks if phase else int(compact_sigmoid)
             if selection is not None and 'epilogue' in selection.fragments:
                 buf[RTP_PU] = epi_carry & 1
 

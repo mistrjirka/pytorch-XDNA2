@@ -38,6 +38,35 @@ __attribute__((noinline)) static void zero_invalid(uint16_t* lanes, unsigned kee
   aie::store_v(lanes, aie::select(aie::zeros<uint16_t, 16>(), aie::load_v<16>(lanes), aie::mask<16>::from_uint32(keep)));
 }
 
+#if defined(RTP_COMPACT_EXPORT) && (UNARY_EXPORT_MASK & 16)
+// One part is eight pixels. Each half produces 64 rows from the same first
+// channel block. Compact the low four lanes of four adjacent pixels into a
+// single vector before doing any derivative work.
+static void sigmoid_c4_part(const uint16_t* source, const uint16_t* saved,
+                            uint16_t* target, unsigned half, unsigned row,
+                            unsigned channels, unary_tile::Pixels valid) {
+  auto pixels = [](const uint16_t* p) {
+    // A saved half starts at WIN_R/2=99 rows on the wide-grid path.
+    return aie::interleave_unzip(aie::load_unaligned_v<16>(p, 8),
+                                 aie::load_unaligned_v<16>(p + 16, 8), 4).first;
+  };
+  const unsigned offset = unary_tile::offset(half, row, 0);
+  const unsigned saved_offset = (half * (WIN_R / 2) + row) * 8;
+  const unsigned lanes = (1u << channels) - 1;
+  for (unsigned j = 0; j < 8; j += 4) {
+    alignas(32) uint16_t g[16], y[16];
+    aie::store_v(g, pixels(source + offset + j * 8));
+    aie::store_v(y, pixels(saved + saved_offset + j * 8));
+    auto* out = target + j * 4;
+    unary_math::backward<2>(unary_math::Backward::Sigmoid, g, y, out);
+    unsigned keep = 0;
+    for (unsigned i = 0; i < 4; ++i)
+      if (valid.contains(row + j + i)) keep |= lanes << (4 * i);
+    zero_invalid(out, keep);
+  }
+}
+#endif
+
 // Keep the producer tile immutable. Independent exports share one 512-value
 // row-major DMA slot, not a full-tile backup or a restore between operations.
 // saved: the tile's saved window (window layout: channel blocks of 8, half h
@@ -60,6 +89,14 @@ extern "C" void unary_export_part(const bfloat16* tile, const bfloat16* saved, c
   const auto* source = reinterpret_cast<const uint16_t*>(tile);
   const auto* stored = reinterpret_cast<const uint16_t*>(saved);
   auto* target = reinterpret_cast<uint16_t*>(part);
+#if defined(RTP_COMPACT_EXPORT) && (UNARY_EXPORT_MASK & 16)
+  if (rtp[RTP_COMPACT_EXPORT]) {
+    // Host lowering admits only narrow sigmoid, first channel 0, C <= 4.
+    sigmoid_c4_part(source, stored, target, half, first_row, spec.channels, valid);
+    aie::set_rounding(rounding);
+    return;
+  }
+#endif
 #if UNARY_EXPORT_MASK & 1024
   if (spec.mode == packet::Mode::ChannelReplace || spec.mode == packet::Mode::ChannelKeep) {
     channel_placement::replace_part(source, stored, target, {spec.first, spec.lower, spec.channels},

@@ -97,6 +97,22 @@ class StagedWindowIngress(unittest.TestCase):
         self.assertEqual(large_bytes - small_bytes,
                          (large['aiex.npu.write32'] - small['aiex.npu.write32']) * 24)
 
+    def test_compact_sigmoid_drains_only_four_lanes_per_pixel(self):
+        import conv3x3w as cw
+
+        opts = dict(wp=130, chunks=1, srcs='1:128', classes='0,1,0,0,0', prologue=2,
+                    narrow=1, exports=1, sigmoid_backward=1, saved=64, engines='conv',
+                    program='prologue+sigmoid_backward', shared_transport=True)
+        for groups in (32, 128):
+            plans = [cw.stream_schedule(groups=groups, out_rs=width, **opts) for width in (0, 4)]
+            for plan, width in zip(plans, (64, 4), strict=True):
+                drains = [op.tap for op in plan.ops if op.kind == 'drain' and op.fifo[0] == 'C']
+                self.assertEqual(len(drains), groups//2 * cw.COLS)
+                self.assertTrue(all(tuple(tap.sizes) == (cw.ROWS, 2, cw.M_CORE, width) for tap in drains))
+                self.assertEqual(dict(plan.params[0])[cw.RTP_PCH], int(width == 4))
+        with self.assertRaisesRegex(ValueError, 'compact sigmoid'):
+            cw.stream_schedule(groups=32, out_rs=4, **dict(opts, prologue=0))
+
     def test_split_ingress_replays_resident_bank(self):
         # Pin the former zoo routes independently of subsequent captures.
         cases = (

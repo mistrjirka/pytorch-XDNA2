@@ -1160,6 +1160,7 @@ def main():
     compact_split = kinds.add_parser('compact_phase_split')
     for field in ('batch', 'height', 'width'):
         compact_split.add_argument('--'+field, type=int, required=True)
+    compact_split.add_argument('--source-pitch', type=int, default=argparse.SUPPRESS)
     halfword_copy = kinds.add_parser('halfword_copy')
     halfword_copy.add_argument('--halfword-copy', required=True)
     halfword_copy.add_argument('--raster-replay', default=argparse.SUPPRESS)

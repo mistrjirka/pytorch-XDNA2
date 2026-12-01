@@ -17,9 +17,11 @@ class CompactPhaseSplit:
     batch: int
     height: int
     width: int
+    source_pitch: int = SOURCE_PITCH
 
     def __post_init__(self):
-        if (not 0 < self.batch <= COLUMNS * 64 or self.batch % COLUMNS or
+        if (self.source_pitch not in (4, SOURCE_PITCH) or
+                not 0 < self.batch <= COLUMNS * 64 or self.batch % COLUMNS or
                 self.height <= 0 or self.height % (2 * ROWS) or
                 not 0 < self.width <= MAX_WIDTH or self.width % 2 or self.visits > 1024):
             raise ValueError('compact phase split requires whole row waves on 32 workers')
@@ -35,7 +37,7 @@ class CompactPhaseSplit:
 
     @property
     def source_image_bytes(self):
-        return (self.height + 2) * (self.width + 2) * SOURCE_PITCH * 2
+        return (self.height + 2) * (self.width + 2) * self.source_pitch * 2
 
     @property
     def padded_image_bytes(self):
@@ -47,7 +49,8 @@ class CompactPhaseSplit:
 
     @property
     def key(self):
-        return f'compact_phase_split_b{self.batch}_h{self.height}_w{self.width}'
+        suffix = '' if self.source_pitch == SOURCE_PITCH else f'_s{self.source_pitch}'
+        return f'compact_phase_split_b{self.batch}_h{self.height}_w{self.width}{suffix}'
 
 
 def compact_phase_split_engine():
@@ -108,7 +111,7 @@ def emit_compact_phase_split(program, dma, source, padded, compact, marker, shap
     pb = shape.width // 2 * 32
     repeats = shape.batch // COLUMNS
     h, w = shape.height // 2, shape.width // 2
-    source_row, padded_row, compact_row = (shape.width + 2) * SOURCE_PITCH * 2, (w + 2) * PADDED_PITCH * 2, (w + 2) * COMPACT_PITCH * 2
+    source_row, padded_row, compact_row = (shape.width + 2) * shape.source_pitch * 2, (w + 2) * PADDED_PITCH * 2, (w + 2) * COMPACT_PITCH * 2
     rings, shims, sinks = [], [], []
 
     def stripe(mem, name):
@@ -126,7 +129,7 @@ def emit_compact_phase_split(program, dma, source, padded, compact, marker, shap
             rings.append(dma.configure_ring(memory.tile, D.S2MM, 4+index,
                          (frame(memory.arena, ROWS*ib, at, DmaLocks(free, ready, 1, ROWS)),)))
             dims = ((repeats, shape.source_image_bytes), (h, 2*source_row),
-                    (shape.width, SOURCE_PITCH*2), (8, 1))
+                    (shape.width, shape.source_pitch*2), (8, 1))
             shims.append(dma.configure(shim, D.MM2S, index, (frame(source, h*ib,
                 col*repeats*shape.source_image_bytes+offset, dims=dims),), repeat_count=repeats-1))
         rings.append(dma.configure_ring(memory.tile,D.MM2S,0,tuple(

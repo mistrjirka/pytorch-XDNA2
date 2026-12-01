@@ -294,7 +294,8 @@ def declare_window_stage(kept, selection, *, sum_elements=SUMS[0], parameter_cou
         from unary_fragments import KERNEL_SOURCE, export_kernel_specs
         from window_output import CONTROL_SOURCE, control_kernel_specs
 
-        kernels.update(declare_kernels(KERNEL_SOURCE, types, {}, export_kernel_specs(mask, core_word=cw.RTP_CORE, window_rows=WIN)))
+        kernels.update(declare_kernels(KERNEL_SOURCE, types, {}, export_kernel_specs(
+            mask, core_word=cw.RTP_CORE, window_rows=WIN, compact_word=cw.RTP_PCH)))
         kernels.update(declare_kernels(CONTROL_SOURCE, types, {}, control_kernel_specs()))
     for kernel in kernels.values():
         kernel.resolve()

@@ -624,7 +624,8 @@ class Bf16ColumnSumStream:
         if self.compact:
             return
         n,c,h,w,pitch,rows,lanes,plane,group = self.geometry
-        if not all((n,c,h,w,pitch,rows)) or lanes not in (64,128) or plane%2 or group%2:
+        if (not all((n,c,h,w,pitch,rows)) or plane%2 or group%2 or
+                (lanes not in (64,128) and not (lanes==4 and c<=4 and not group))):
             raise ValueError('invalid BF16 column sum geometry')
         planes = (c+lanes-1)//lanes
         if group:

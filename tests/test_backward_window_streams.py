@@ -26,7 +26,7 @@ class BackwardWindowStreamsTest(unittest.TestCase):
         geometry = section("  WindowStream conv(", "  // The sum stage of two")
         methods = section("  window_stream::MatrixRows describe_matrix_recipe(", "  void lower_window(")
         unary = section("  bool unary_backward(size_t k)", "\n\n")
-        copy = section("  bool copy_gradient(size_t k)", "  void declare_window_output(")
+        copy = section("  bool copy_gradient(size_t k)", "\n  }") + "\n  }\n"
         recipe_type = section("  using MatrixRecipe =", "  std::vector<std::optional<MatrixRecipe>>")
         handoffs = section("  const row_declarations::Declaration* declared_rows(", "  std::optional<SavedInputProjection> project_ready_boundary(")
         handoffs += "  void plan_row_handoffs(const row_declarations::Table& values) {\n"

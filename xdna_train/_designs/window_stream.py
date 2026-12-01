@@ -98,6 +98,8 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
     bound.apply_defaults()
     stream = bound.arguments
     stream['shared_transport'] = True
+    compact_export = stream['sigmoid_backward'] and stream['out_rs'] == cw.COMPACT_EXPORT_CHANNELS
+    part_bytes = 16 * cw.COMPACT_EXPORT_CHANNELS if compact_export else 1024
     if schedule is None:
         schedule = cw.stream_schedule(**stream)
     blocks = stream['block_replay']
@@ -242,7 +244,8 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
 
 
     units = {"A": WINDOW_ELEMENTS, "A1": WINDOW_ELEMENTS, "XE": WINDOW_ELEMENTS,
-             "C": TILE_ELEMENTS if not raster else cw.ROWS*raster.half_pitch*cw.N, "PC": TILE_ELEMENTS,
+             "C": cw.ROWS * PARTS * part_bytes // 2 if compact_export else
+                  TILE_ELEMENTS if not raster else cw.ROWS*raster.half_pitch*cw.N, "PC": TILE_ELEMENTS,
              "B": OBJECT_RECORDS, "BPRE": OBJECT_RECORDS,
              "M_IN": cw.MERGE_OBJ, "M_OUT": cw.MERGE_OBJ}
     windows, tiles, objects, copies = frames_per_column()
@@ -428,9 +431,10 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
                 tasks += slot_tasks(("A", column), memory.tile, D.MM2S, 0, windows, mi.frame.depth, lambda slot: [
                     frame(memory.arena, part, mi.slot_offset(slot) + row * part, DmaLocks(ml[1], ml[0]),
                           packet=(0, transfers.PACKET_ROWS[row])) for row in range(4)])
+            export_bytes = PARTS * part_bytes if compact_export else row_bytes
             for row in range(4):
                 tasks += slot_tasks(("C", column), memory.tile, D.S2MM, row, tiles, mo.frame.depth, lambda slot, row=row: [
-                    frame(memory.arena, row_bytes, mo.slot_offset(slot) + row * row_bytes, DmaLocks(ml[2 + 2 * row], ml[3 + 2 * row]))])
+                    frame(memory.arena, export_bytes, mo.slot_offset(slot) + row * row_bytes, DmaLocks(ml[2 + 2 * row], ml[3 + 2 * row]))])
             # Core DMA stores [half][row][lane] in the existing memory slot.
             # Read it as [row][half][lane] for row-major shim group iteration.
             if epi_pair or wide_pair:
@@ -443,7 +447,7 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
             elif not raster:
                 mdims = ((tile_rows, cw.NH * 2), (2, tile_rows * cw.NH * 2), (cw.NH * 2, 1)) if schedule.interleave_c and not save_carry else None
                 tasks += slot_tasks(("C", column), memory.tile, D.MM2S, 1, tiles, mo.frame.depth, lambda slot: [
-                    frame(memory.arena, row_bytes, mo.slot_offset(slot) + row * row_bytes,
+                    frame(memory.arena, export_bytes, mo.slot_offset(slot) + row * row_bytes,
                           DmaLocks(ml[3 + 2 * row], ml[2 + 2 * row]), mdims)
                     for row in range(4)])
             inp, second, out = cc.frame("in"), cc.frame("second"), cc.frame("out")
@@ -467,7 +471,7 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
                     part = cc.frame("export_part")
                     tasks += slot_tasks(("C", column), binding.tile, D.MM2S, 0, tiles, 1,
                         lambda slot, binding=binding, free=free, full=full, part=part: [
-                            frame(binding.arena, 1024, part.offset, DmaLocks(full, free))], factor=PARTS)
+                            frame(binding.arena, part_bytes, part.offset, DmaLocks(full, free))], factor=PARTS)
                     continue
                 if save_carry:
                     tasks += slot_tasks(('C', column), binding.tile, D.MM2S, 0, tiles, 1,
