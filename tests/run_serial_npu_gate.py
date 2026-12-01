@@ -6,6 +6,7 @@ SIGKILL timeout: it owns cleanup and its own elapsed/compile budgets.
 """
 import argparse
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -74,7 +75,12 @@ def watch(proc, out, cursor, args):
         now = time.monotonic()
         check_journal(out, cursor)
         if proc.poll() is not None:
-            print(f'Fixture elapsed {now - started:.2f}s; compiler active {compiler_s:.2f}s', flush=True)
+            elapsed = now - started
+            (out / 'supervisor-timing.json').write_text(json.dumps({
+                'fixture_elapsed_s': elapsed, 'compiler_active_s': compiler_s,
+                'compiler_poll_wait_s': 0.25, 'exit_status': proc.returncode,
+            }, indent=2) + '\n')
+            print(f'Fixture elapsed {elapsed:.2f}s; compiler active {compiler_s:.2f}s', flush=True)
             return proc.returncode
         compilers = []
         try:
@@ -116,12 +122,13 @@ def main():
     parser.add_argument('--compile-seconds', type=int, required=True)
     parser.add_argument('--run-seconds', type=int, required=True)
     parser.add_argument('--idle-seconds', type=int, default=120)
+    parser.add_argument('--memory-max-bytes', type=int, default=16 << 30)
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if not command or not DEVICES or os.environ.get('NPU_DISPATCH_TIMEOUT_MS') is not None:
         parser.error('need a command and an accelerator; custom dispatch timeouts are not allowed')
-    if min(args.run_seconds, args.idle_seconds) <= 0 or args.compile_seconds < 0:
+    if min(args.run_seconds, args.idle_seconds, args.memory_max_bytes) <= 0 or args.compile_seconds < 0:
         parser.error('invalid budget')
     args.output.mkdir(parents=True, exist_ok=True)
     unit = f'xdna-gate-{os.getpid()}.scope'
@@ -140,7 +147,7 @@ def main():
         (args.output / 'kernel-before.log').write_text(before)
         with (args.output / 'run.log').open('wb') as log:
             run = ['systemd-run', '--user', '--scope', '--quiet', '--unit', unit,
-                   '-p', 'MemoryMax=16G', '-p', 'MemorySwapMax=2G', *command]
+                   '-p', f'MemoryMax={args.memory_max_bytes}', '-p', 'MemorySwapMax=2G', *command]
             proc = subprocess.Popen(run, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 status = watch(proc, args.output, cursor, args)

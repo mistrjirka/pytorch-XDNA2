@@ -38,9 +38,14 @@ def main():
     parser.add_argument('--strict-fallbacks', action='store_true', help='fail on non-scalar CPU fallbacks and unexpected host placements')
     parser.add_argument('--expect-affine-packs', action='store_true', help='require exactly the named affine operand packs in strict accounting')
     parser.add_argument('--record-fallbacks-only', action='store_true', help='capture fallback accounting without enforcing it (baseline only)')
+    parser.add_argument('--capture-step', type=int, help='save the complete lowered submission trace for one unchecked step')
     args = parser.parse_args()
     total=args.steps or args.check_step
     if total<args.check_step: parser.error('steps must include the check step')
+    if args.capture_step is not None and not 1 < args.capture_step <= total:
+        parser.error('capture step must be in the requested step range, after step 1')
+    if args.capture_step == args.check_step:
+        parser.error('dispatch capture must not overlap a numerical checkpoint')
     for backend in ('cpu_bf16', 'cpu_fp32'):
         for step in (1, args.check_step):
             index = args.references / backend / f'step-{step}' / 'index.json'
@@ -104,6 +109,8 @@ def main():
     profile_spans = os.getenv('XDNA_PROFILE_MAPPED_CPU', '').startswith('2')
     for step in range(1,total+1):
         checked = step in (1, args.check_step)
+        trace = step == args.capture_step
+        profile_step = (trace or profile_spans and args.capture_step is None) and not checked
         capture_bn=checked and args.model=='unet'
         observed = {}
         hooks = []
@@ -115,11 +122,15 @@ def main():
         if account_fallbacks:
             _C.reset_fallback_stats()
         print(f'STYLE_BEGIN {step}', flush=True)
-        if profile_spans and not checked:
+        if profile_step:
             xdna_train.reset_mapped_cpu_stats()
             _C.reset_fallback_stats()
             _C.mapped_cpu_timeline()
             start_ns = time.monotonic_ns()
+        if trace:
+            _C.record_program_streams(True)
+            _C.record_submissions(True)
+            switches_before = {k: v for k, v in xdna_train.allocator_stats().items() if k.startswith('npu_switch:')}
         start = time.perf_counter()
         cpu_start=time.process_time()
         optimizer.zero_grad(set_to_none=True)
@@ -138,12 +149,12 @@ def main():
                 loss.backward()
             # Include the deferred optimizer and (where used) scalar item.
             optimizer.step()
-        if profile_spans and not checked:
+        if profile_step:
             item_start_ns = time.monotonic_ns()
         try:
             if sum_grad is None:
                 value = loss.item()
-            if profile_spans and not checked:
+            if profile_step:
                 sync_start_ns = time.monotonic_ns()
             xdna_train.synchronize()
         except RuntimeError as error:
@@ -160,7 +171,7 @@ def main():
         if sum_grad is not None:
             loss = loss_fn(output.detach().cpu(), batch_cpu[1].to(y.dtype))
             value = loss.item()
-        if profile_spans and not checked:
+        if profile_step:
             end_ns = time.monotonic_ns()
             record = dict(start_ns=start_ns, item_start_ns=item_start_ns,
                           sync_start_ns=sync_start_ns, end_ns=end_ns,
@@ -169,6 +180,14 @@ def main():
                           fallbacks=dict(_C.fallback_stats()),
                           executor_cost=xdna_train.executor_cost_stats())
             (args.output / f'host-timeline-{step}.json').write_text(json.dumps(record) + '\n')
+        elif profile_spans:
+            _C.mapped_cpu_timeline()  # discard spans outside the requested capture step
+        if trace:
+            switches_after = {k: v for k, v in xdna_train.allocator_stats().items() if k.startswith('npu_switch:')}
+            plan = dict(lowered=_C.record_program_streams(False), bindings=_C.record_submissions(False),
+                        schedule=_C.take_program_schedules(), image_transitions={
+                            k: v-switches_before.get(k, 0) for k, v in switches_after.items() if v>switches_before.get(k, 0)})
+            (args.output / f'step-{step}-dispatch-plan.json').write_text(json.dumps(plan) + '\n')
         if args.pinned_design and receipt.exists():
             raise RuntimeError(f'pinned design {design} requested a missing program asset')
         print(f'STYLE_END {step} {elapsed:.9f} {value:.9f} {cpu_elapsed:.9f}', flush=True)
