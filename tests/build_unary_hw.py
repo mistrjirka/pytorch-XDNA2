@@ -48,7 +48,7 @@ with mlir_mod_ctx() as ctx:
         y = buffer(compute, type_of(1024), name='y')
         xe, xf, be, bf, ye, yf = [lock(compute, lock_id=i, init=1 if i % 2 == 0 else 0) for i in range(6)]
         function = declare_kernels(source, {'x': type_of(1024), 'b': type_of(object_values), 'y': type_of(1024)}, {},
-                                   [KernelSpec('unary_chunk', ('x', 'b', 'y'), ('-I'+str(repo/'xdna_train/_designs'), '-DUNARY_MASK='+str(mask)))])['unary_chunk']
+                                   [KernelSpec('unary_chunk', ('x', 'b', 'y'), ('-Oz', '-I'+str(repo/'xdna_train/_designs'), '-DUNARY_MASK='+str(mask)))])['unary_chunk']
         function.resolve()
         kernels.append(function)
         flow(shim, WireBundle.DMA, 0, compute, WireBundle.DMA, 0)

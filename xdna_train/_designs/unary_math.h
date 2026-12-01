@@ -2,6 +2,7 @@
 // masks and saved-value lifetimes. Instantiate only requested operation sets.
 #pragma once
 #include "unary_bits.h"
+#include "sigmoid_backward_vector.h"
 #include <aie_api/aie.hpp>
 
 namespace unary_math {
@@ -176,6 +177,12 @@ template <unsigned Operations>
 __attribute__((noinline)) static void backward(Backward operation, const uint16_t *gradient,
                             const uint16_t *saved, uint16_t *output) {
   static_assert(Operations > 0 && Operations < 4);
+  if constexpr (Operations & 2) {
+    if (Operations == 2 || operation == Backward::Sigmoid) {
+      sigmoid_backward_vector::apply(gradient, saved, output);
+      return;
+    }
+  }
   const int mode = Operations == 1               ? 3
                    : Operations == 2             ? 4
                    : operation == Backward::Tanh ? 3
