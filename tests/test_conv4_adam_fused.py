@@ -2,7 +2,7 @@
 from itertools import product
 import unittest
 
-from conv4_adam_fused import (CHUNK, MAP_BYTES, MISSING, SLICE_BYTES, STATE_WORDS, WAVES_RTP,
+from conv4_adam_fused import (CHUNK, MAP_BYTES, MISSING, ROWS, SLICE_BYTES, STATE_WORDS, WAVES_RTP,
                               Conv4AdamFused, drain_runs, engine)
 from shared_program import place_program
 from flat_weight_pack import weight_pack_tiles
@@ -21,7 +21,7 @@ class TestConv4AdamFused(unittest.TestCase):
                 spec = Conv4AdamFused(cin, cout, mode, directions=directions, kernel=1, dx_slot=dslot)
                 spec.controls()
                 actual = {}
-                for band in spec.bands:
+                for band in spec.scheduled_bands(8):
                     for part in band.slices:
                         for row in range(4):
                             lanes = tuple(None if at == MISSING else band.chunks[at // CHUNK] * CHUNK + at % CHUNK
@@ -47,6 +47,15 @@ class TestConv4AdamFused(unittest.TestCase):
                                 lanes = tuple(source(record.k_group * 8 + lane) for lane in range(8))
                                 expected[direction, dest + 9 * row] = lanes
                 self.assertEqual(actual, expected)
+
+    def test_forward_pointwise_uses_every_adam_row_when_records_fill_the_array(self):
+        for cin, cout in ((64, 512), (128, 256), (256, 512), (512, 128)):
+            with self.subTest(cin=cin, cout=cout):
+                spec = Conv4AdamFused(cin, cout, 1, directions=1, kernel=1)
+                bands = spec.scheduled_bands(8)
+                self.assertEqual(len(bands) % 8, 0)
+                self.assertTrue(all(len(band.chunks) == ROWS for band in bands))
+                self.assertEqual([i for band in bands for i in band.chunks], list(range(spec.chunks)))
 
     def test_reference_sources_and_destinations(self):
         for cin, cout, components, chunks, mode, directions in (

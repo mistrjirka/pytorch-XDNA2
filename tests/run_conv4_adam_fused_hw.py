@@ -53,7 +53,7 @@ def main():
     pack = ProgramRequest((ParameterPackRequest(),))
     baseline = path / (key + '.baseline.json')
     marker = STREAM_ABI['completion']
-    maps = spec.controls()
+    maps = spec.controls(args.columns)
     all_recipes = tuple(direction if spec.directions & (1 << i) else ()
                         for i, direction in enumerate(recipes(spec)))
     if args.prepare_only:
@@ -156,10 +156,11 @@ def main():
     np.testing.assert_array_equal(new_state[-32:], state[-32:])
     print(f'K{spec.kernel} exact P/M/V and F/D, guards intact;', new_perf, 'versus', tuple(np.sum(old_perf, axis=0)), flush=True)
     from conv4_adam_fused import ROWS
+    bands = spec.scheduled_bands(args.columns)
     workers = [(sum(min(ROWS, len(b.chunks)) for b in wave),
                 sum(bool(row) for b in wave for row in b.workers()))
-               for first in range(0, len(spec.bands), args.columns)
-               for wave in (spec.bands[first:first + args.columns],)]
+               for first in range(0, len(bands), args.columns)
+               for wave in (bands[first:first + args.columns],)]
     print(f'ns per coefficient (one dispatch sample): resident {new_perf[1] / spec.values:.3f}; '
           f'legacy {sum(ns for _, ns in old_perf) / spec.values:.3f}; '
           f'workers (Adam, F/D) per wave: {workers}', flush=True)

@@ -1,5 +1,5 @@
 """Ownership of resident flat Adam P chunks for a four-phase coefficient pack."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from itertools import groupby
 from math import prod
@@ -291,11 +291,59 @@ class Conv4AdamFused:
             packed[root(anchor)].append(PackSlice(direction, dest, tuple(local)))
         return tuple(ResidentBand(tuple(chunks[owner]), tuple(packed[owner])) for owner in sorted(chunks))
 
-    def controls(self):
+    def scheduled_bands(self, columns):
+        if self.kernel != 1 or self.directions != 1 or self.chunks < columns * ROWS:
+            # With fewer than one record per core, Adam cannot use more rows
+            # without splitting its 1024-coefficient transport record.
+            return self.bands
+
+        from dma_resources import DmaChannel, DmaDirection
+
+        # One whole Adam record per physical row. The even memtile bank
+        # needs at most 18 BDs at this width; the odd bank needs at most
+        # eight before the final scatters. On the shim leave one BD each
+        # for the counted state read, PMV write and pack-map read.
+        scatter_limit = len(DmaChannel(0, 0, DmaDirection.S2MM, 0).descriptor_bank) - 3
+        scheduled = []
+        pending = []
+
+        def flush():
+            chunks = tuple(chunk for band in pending for chunk in band.chunks)
+            if len(chunks) == ROWS and chunks == tuple(range(chunks[0], chunks[0] + ROWS)):
+                slots = {chunk: i * CHUNK for i, chunk in enumerate(chunks)}
+                combined = ResidentBand(chunks, tuple(
+                    replace(part, sources=tuple(MISSING if at == MISSING else
+                                                slots[band.chunks[at // CHUNK]] + at % CHUNK
+                                                for at in part.sources))
+                    for band in pending for part in band.slices))
+                workers = combined.workers()
+                if (max(map(len, workers)) <= MAX_SLICES and
+                        sum(sum(1 for _ in drain_runs(row)) for row in workers) <= scatter_limit):
+                    scheduled.append(combined)
+                    pending.clear()
+                    return
+            scheduled.extend(pending)
+            pending.clear()
+
+        count = 0
+        for band in self.bands:
+            if count + len(band.chunks) > ROWS:
+                flush()
+                count = 0
+            pending.append(band)
+            count += len(band.chunks)
+            if count >= ROWS:
+                flush()
+                count = 0
+        flush()
+        return tuple(scheduled)
+
+    def controls(self, columns=8):
         """Immutable relocation payload: FP32 Adam scalars then per-band maps."""
         import numpy as np
-        maps = np.zeros((len(self.bands), ROWS, MAP_BYTES // 2), np.uint16)
-        for i, band in enumerate(self.bands):
+        bands = self.scheduled_bands(columns)
+        maps = np.zeros((len(bands), ROWS, MAP_BYTES // 2), np.uint16)
+        for i, band in enumerate(bands):
             for row, slices in enumerate(band.workers()):
                 flat = [at for part in slices for at in part.sources]
                 if len(flat) > maps.shape[2] or len(band.chunks) > MAX_CHUNKS:
@@ -313,7 +361,8 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
 
     if not 1 <= columns <= 8:
         raise ValueError('invalid resident column count')
-    spec.controls()  # check all geometry against the declared frame bounds
+    spec.controls(columns)  # check all geometry against the declared frame bounds
+    bands = spec.scheduled_bands(columns)
     array = program.array
     co = program.placement.core.stage(ENGINE)
     me = program.placement.memory.stage(ENGINE)
@@ -470,10 +519,11 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
         return True
 
     def waves():
-        for first in range(0, len(spec.bands), columns):
-            wave = spec.bands[first:first + columns]
+        for first in range(0, len(bands), columns):
+            wave = bands[first:first + columns]
             workers = [band.workers() for band in wave]
-            counts, packs = update_counts(wave), [tuple(map(len, rows)) for rows in workers]
+            counts = tuple(update_counts(wave))
+            packs = tuple(tuple(map(len, rows)) for rows in workers)
             up, pmv_drains = update_specs(wave)
             pack, transfer = pack_specs(first, wave, workers)
             send, fd_drains = drain_specs(transfer, 0, max(map(len, transfer)))
@@ -485,9 +535,13 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
                 sig = None
             yield sig, (counts, packs, u, uend, p, pend, pack, transfer)
 
-    for signature, members in groupby(waves(), key=lambda w: w[0]):
+    # Ownership is disjoint for both state and coefficient destinations,
+    # so non-adjacent compatible waves can retire under the same template.
+    cohorts = {}
+    for i, (signature, wave) in enumerate(waves()):
+        cohorts.setdefault((signature, None if signature is not None else i), []).append(wave)
+    for (signature, _), resident in cohorts.items():
         if signature is not None:
-            resident = [w for _, w in members]
             counts, packs = resident[0][:2]
             phase(3, counts, packs, len(resident))
             credits(counts, packs)
@@ -500,7 +554,7 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
             update.finish(); packing.finish()
             complete(())
             continue
-        for _, (counts, packs, u, uend, _, _, pack, transfer) in members:
+        for counts, packs, u, uend, _, _, pack, transfer in resident:
             # Irregular tails can exceed the shared shim BD bank. Retain the
             # staged drains, each bounded to eight descriptors, for these waves.
             phase(1, counts)
