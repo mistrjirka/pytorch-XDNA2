@@ -218,9 +218,9 @@ class _WideStride2(nn.Sequential):
         return x
 
 
-def _wide_stride2(height, width, cin, cout):
+def _wide_stride2(height, width, cin, cout, seed_mean=0.0):
     return _WideStride2(cin, cout), lambda g: (torch.randn(2, cin, height, width, generator=g),
-                                              torch.randn(2, cout, height//2, width//2, generator=g)), lambda x, dy: (x*dy).sum()
+                                              torch.randn(2, cout, (height+1)//2, (width+1)//2, generator=g)+seed_mean), lambda x, dy: (x*dy).sum()
 
 
 class _EmbedBag(nn.Module):
@@ -263,6 +263,10 @@ MODELS = {
     "resnet_downsample": _resnet_downsample,
     "wide_stride2_72": lambda: _wide_stride2(16, 72, 256, 512),
     "wide_stride2_128": lambda: _wide_stride2(16, 128, 128, 128),
+    "wide_stride2_130": lambda: _wide_stride2(16, 130, 128, 128, seed_mean=.25),
+    "wide_stride2_160": lambda: _wide_stride2(16, 160, 128, 128, seed_mean=.25),
+    "wide_stride2_odd65": lambda: _wide_stride2(15, 65, 128, 128, seed_mean=.25),
+    "wide_stride2_odd135": lambda: _wide_stride2(17, 135, 128, 128, seed_mean=.25),
     "embedding": _embedding,
     "style_net": _style_net,
 }

@@ -449,7 +449,8 @@ struct PhasePlan {
   int64_t units = 0, read_rows = 0;
 };
 PhasePlan phase_plan(int64_t batch, int64_t height, int64_t wp) {
-  const int64_t hh = height / 2, wph = (wp - 2) / 2 + 2, ip = (height + 2) * wp, per = (hh + 2) * wph;
+  const auto half=conv_input_geometry::half_ceil;
+  const int64_t width=wp-2, hh=half(height), wph=half(width)+2, ip=(height+2)*wp, per=(hh+2)*wph;
   PhasePlan p;
   p.units = R::ceil_div(R::ceil_div(batch * per, 64), 32) * 32;
   int64_t span = 0, max_base = 0;
@@ -461,7 +462,9 @@ PhasePlan phase_plan(int64_t batch, int64_t height, int64_t wp) {
       for (int64_t m = 0; m < 64; ++m) {
         const int64_t q = q0 + m, b = q / per, yh = (q - b * per) / wph, xh = q - b * per - yh * wph;
         if (b < batch && yh > 0 && yh < hh + 1 && xh > 0 && xh < wph - 1) {
-          span = std::max(span, b * ip + (2 * (yh - 1) + a + 1) * wp + 2 * (xh - 1) + 2 - base + 1);
+          const auto y=2*(yh-1)+a, x=2*(xh-1);
+          if(y<height && x<width)
+            span=std::max(span,b*ip+(y+1)*wp+std::min(x+1,width-1)+2-base);
         }
       }
     }
@@ -521,7 +524,8 @@ struct Grid {
     gs = R::ceil_div(m_total, kSumGroupRows);
     read_rows = std::max(rows_alloc_groups(groups) * R::kGroupOutRows, gs * kSumGroupRows) + conv_win_span(wp);
     // ... and what a phase run reads (a stride-2 consumer of an output).
-    if (H % 2 == 0 && W % 2 == 0) read_rows = std::max(read_rows, phase_plan(B, H, wp).read_rows);
+    if ((H%2==0 && W%2==0) || (B%2==0 && H>=2 && W>=2 && W<=conv_input_geometry::kStride2MaxWidth &&
+        read_rows-m_total<3*kConv3x3wWinRows)) read_rows = std::max(read_rows, phase_plan(B,H,wp).read_rows);
     if (H % 2 == 0 && W % 2 == 0 && 2 * wp <= kConv3x3wWinRows) read_rows = std::max(read_rows, pool_plan(B, H, wp).read_rows);
   }
   static bool narrow(int64_t c) { return c <= 64; }
@@ -2953,7 +2957,8 @@ struct Exec : ExecBase {
         const int64_t rows = gup.conv_groups(cout[k]) * R::kGroupOutRows, cb = Grid::bw(cout[k]);
         auxiliary[k] = TransposedRows{row_bytes(rows, cb), row_bytes(rows * Grid::blocks(cout[k]), cb)};
       } else if ((s2[k] || (pool[k] && mx[k] && psh[k].s == 2)) &&
-                 (g.B * g.H * g.W * Grid::bw(cin[k])) % 256 == 0 && !(s2[k] && S[k].phase_rows)) {
+                 (g.B * g.H * g.W * Grid::bw(cin[k])) % 256 == 0 &&
+                 !(s2[k] && (S[k].phase_rows || tensor_arg(node(k),0)->size(2)%2 || tensor_arg(node(k),0)->size(3)%2))) {
         // The split (DMA only) leaves the half grid's pads unwritten: a dW
         // reading the input's phases (S[k].phase_rows) needs the phase run.
         auxiliary[k] = describe_split_rows(k);
@@ -5511,8 +5516,9 @@ struct Exec : ExecBase {
     // controller validates one output grid before any data preparation.
     f0 = s2[k0] ? 2 : 1;
     up0 = tc[k0];
-    gh = up0 ? 2 * (*x0)[2] : (*x0)[2] / f0;
-    gw = up0 ? 2 * (*x0)[3] : (*x0)[3] / f0;
+    const auto half=conv_input_geometry::half_ceil;
+    gh = up0 ? 2*(*x0)[2] : s2[k0] ? half((*x0)[2]) : (*x0)[2];
+    gw = up0 ? 2*(*x0)[3] : s2[k0] ? half((*x0)[3]) : (*x0)[3];
     for (size_t k = 0; k < n_st; ++k) {
       // The handler's grid input, not argument 0: c - x has its 0-d constant
       // there (the planner's "rsub"), and the whole submission fell back.
@@ -5523,9 +5529,10 @@ struct Exec : ExecBase {
       } catch (const c10::Error&) {
         return skip_stage(k, "not one grid: input not 4d");  // shape() checks the rank
       }
-      const int64_t f = s2[k] || (pool[k] && psh[k].s == 2) ? 2 : 1;
-      if (dims[0] != (*x0)[0] ||
-          (tc[k] ? 2 * dims[2] != gh || 2 * dims[3] != gw : dims[2] != gh * f || dims[3] != gw * f)) {
+      const int64_t f = pool[k] && psh[k].s == 2 ? 2 : 1;
+      const bool spatial_matches=tc[k] ? 2*dims[2]==gh && 2*dims[3]==gw :
+          s2[k] ? half(dims[2])==gh && half(dims[3])==gw : dims[2]==gh*f && dims[3]==gw*f;
+      if(dims[0]!=(*x0)[0] || !spatial_matches) {
         return skip_stage(k, "not one grid");
       }
       cin_r[k] = dims[1];
@@ -10161,7 +10168,8 @@ struct Exec : ExecBase {
     }
     g = Grid(x0[0], x0[2], x0[3]);
     if (g.groups > R::kMaxGroups) return skip("grid too large");
-    gh = Grid(g.B, g.H / 2, g.W / 2);
+    const bool phase=std::any_of(S.begin(),S.end(),[](const auto& stage){return stage.input_plan.phase()!=nullptr;});
+    gh = phase ? Grid(g.B,conv_input_geometry::half_ceil(g.H),conv_input_geometry::half_ceil(g.W)) : Grid(g.B,g.H/2,g.W/2);
     gf = Grid(g.B, 2 * g.H, 2 * g.W);
     return true;
   }

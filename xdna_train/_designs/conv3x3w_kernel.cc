@@ -1023,21 +1023,23 @@ void phase_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, 
   const char *__restrict base_p = reinterpret_cast<const char *>(pS);
   const int32_t *__restrict hdr = reinterpret_cast<const int32_t *>(base_p + 3072);
   const int32_t wp = hdr[0], ip = hdr[1], nb = hdr[2] / ip;
-  const int32_t hh = (ip / wp - 2) / 2, wph = (wp - 2) / 2 + 2, per = (hh + 2) * wph;
+  const int32_t full_h=ip/wp-2,full_w=wp-2;
+  const int32_t hh=(full_h+1)/2,wph=(full_w+1)/2+2,per=(hh+2)*wph;
   const int32_t U = rtp[RTP_PU];
   const int32_t u = state[2] * 32 + rtp[RTP_CORE] / 64;
   const int32_t a = u / U, q0 = (u - a * U) * 64;
   const int32_t b0 = q0 / per, yh0 = (q0 - b0 * per) / wph, xh0 = q0 - b0 * per - yh0 * wph;
   const int32_t first = 2 * yh0 - 1 + a;
   const int32_t lo = b0 * ip + (first > 0 ? first : 0) * wp + w * WIN_R;
-  uint32_t valid[2] = {0, 0};
+  uint32_t valid[2][2] = {};
   PNOUNROLL for (int32_t h = 0; h < 2; ++h) {
     int32_t b = b0, yh = yh0, xh = xh0;
     PNOUNROLL for (int32_t m = 0; m < 64; ++m) {
       bfloat16 *__restrict orow = pC + h * 4096 + (m / 8) * 512 + (m % 8) * 8;
-      const bool real = b < nb && yh != 0 && yh != hh + 1 && xh != 0 && xh != wph - 1;
-      const int32_t p = b * ip + (2 * (yh - 1) + a + 1) * wp + 2 * (xh - 1) + h + 1 - lo;
-      if (real) valid[m >> 5] |= 1u << (m & 31);
+      const int32_t yy=2*(yh-1)+a,xx=2*(xh-1)+h;
+      const bool real=b<nb && yy>=0 && yy<full_h && xx>=0 && xx<full_w;
+      const int32_t p=b*ip+(yy+1)*wp+xx+1-lo;
+      if(real)valid[h][m>>5]|=1u<<(m&31);
       if (real && p >= 0 && p < WIN_R) {
         const bfloat16 *__restrict irow = win + p * 8;
         PNOUNROLL for (int32_t j = 0; j < 8; ++j)
@@ -1075,7 +1077,7 @@ void phase_unit(const bfloat16 *__restrict win, const bfp16ebs8 *__restrict pS, 
       acc = aie::mac(acc, x, vsc);
       const auto y = acc.template to_vector<bfloat16>();
       const auto av = slope_activation(y, hdr, x, vsc, vsh);
-      const uint32_t bits = (valid[z >> 2] >> ((z & 3) * 8)) & 0xFFu;
+      const uint32_t bits=(valid[hz>>3][z>>2]>>((z&3)*8))&0xFFu;
       const auto mk = aie::mask<64>::from_uint32(kSpread4p[bits & 15], kSpread4p[bits >> 4]);
       aie::store_v(p, aie::select(zeros, av, mk));
     }

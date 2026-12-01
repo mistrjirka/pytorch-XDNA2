@@ -9,6 +9,25 @@
 namespace conv_input_geometry {
 using Shape = std::array<int64_t, 4>;
 using Axes = std::array<int64_t, 2>;
+// Wider K3 inputs use phase row bands of at most three 198-row windows.
+inline constexpr int64_t kStride2MaxWidth = 160;
+constexpr int64_t half_ceil(int64_t size) { return size/2 + size%2; }
+constexpr bool odd_phase_grid(int64_t batch,int64_t height,int64_t width,int64_t cin,int64_t cout) {
+  // Each ragged phase must still move whole 256-element objects for merge.
+  return batch>0 && batch%2==0 && height>=2 && width>=2 && width<=kStride2MaxWidth &&
+      cin>=128 && cin<=512 && cin%128==0 && cout>=128 && cout<=512 && cout%128==0;
+}
+constexpr const char* stride_family_gap(int64_t height,int64_t width,int64_t kernel,int64_t stride,
+                                        int64_t pad,int64_t dilation) {
+  if(dilation!=1) return nullptr;
+  if(kernel==3 && stride==2 && pad==1) {
+    if(height%2 || width%2) return "odd grid K3/s2/p1";
+    if(width>kStride2MaxWidth) return "wide grid K3/s2/p1";
+  }
+  if(kernel==2 && stride==2 && pad==0) return "K2/s2/p0 downsample";
+  if(kernel==4 && stride==4 && pad==0) return "K4/s4/p0 patch stem";
+  return nullptr;
+}
 struct StemShift { int64_t first, groups, channels; };
 struct Im2col {};
 struct Plan {

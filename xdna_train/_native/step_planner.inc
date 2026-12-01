@@ -570,11 +570,12 @@ std::string native_conv_reason(const Node& n) {
   if (w->sizes.size() != 4 || ((w->sizes[2] != 3 || w->sizes[3] != 3) && !k1 && !k4)) {
     return "conv: kernel " + (w->sizes.size() == 4 ? std::to_string(w->sizes[2]) + "x" + std::to_string(w->sizes[3]) : "?");
   }
-  // Stride 2: its input's 2x2 phases from a phase run before the submission
-  // (conv3x3w --phase), so even sizes.
   const bool s2 = ints_are(n.args[3], 2);
   if (!ints_are(n.args[3], 1) && !s2) return "conv: stride";
-  if (s2 && (x->sizes.size() != 4 || x->sizes[2] % 2 || x->sizes[3] % 2)) return "conv: stride 2 with odd sizes";
+  if (s2 && x->sizes.size()!=4) return "conv: stride-two rank";
+  if (s2 && (x->sizes[2]%2 || x->sizes[3]%2) &&
+      (k1 || k4 || !whole(x) || !conv_input_geometry::odd_phase_grid(x->sizes[0],x->sizes[2],x->sizes[3],w->sizes[1],w->sizes[0])))
+    return "conv: stride 2 with odd sizes";
   if (!ints_are(n.args[4], k1 ? 0 : 1) || !ints_are(n.args[5], 1) || num(n.args[6]) != 0 || num(n.args[8]) != 1) {
     return "conv: padding/dilation/transposed/groups";
   }
@@ -582,10 +583,10 @@ std::string native_conv_reason(const Node& n) {
   // A stride-2 input of several blocks: a phase run per block.
   if (!width_ok(w->sizes[1])) return "conv: cin " + std::to_string(w->sizes[1]);
   if (!width_ok(w->sizes[0])) return "conv: cout " + std::to_string(w->sizes[0]);
-  // Ordinary K3 can read wide full-grid phases as long as the consumer's
-  // half grid stays within the unchanged K3 window geometry.
+  // Ordinary K3 can read wider full-grid phases in resident row bands.
+  // Its half grid then uses the existing wide direct-input windows.
   if (s2 && x->sizes[3] > kConv3x3wMaxWidth &&
-      (k1 || k4 || x->sizes[3]/2 > kConv3x3wMaxWidth || w->sizes[1]<128 || w->sizes[1]>512 ||
+      (k1 || k4 || x->sizes[3] > conv_input_geometry::kStride2MaxWidth || w->sizes[1]<128 || w->sizes[1]>512 ||
        w->sizes[1]%128 || w->sizes[0]<128 || w->sizes[0]>512 || w->sizes[0]%128 || !whole(x)))
     return "conv: stride 2 on width " + std::to_string(x->sizes[3]);
   if (!whole(x) && !channel_view(x)) return "conv: input not a whole NPU tensor";
@@ -701,15 +702,19 @@ bool conv_bwd_s2_ok(const Node& n) {
   const auto *g = T(n, 0), *x = T(n, 1), *w = T(n, 2);
   // dY and dX may be 128-channel blocks (the phase convs read dY's blocks as
   // sources; the phase convs and the merge run per dX block).
-  return grid_ok(g) && grid_ok(x) && x->sizes[0] == g->sizes[0] &&
-         x->sizes[2] == 2 * g->sizes[2] && x->sizes[3] == 2 * g->sizes[3] && w && w->sizes.size() == 4 &&
+  if(!grid_ok(g) || !grid_ok(x) || !w || w->sizes.size()!=4 || x->sizes[0]!=g->sizes[0])return false;
+  const bool odd=x->sizes[2]%2 || x->sizes[3]%2;
+  const auto half=conv_input_geometry::half_ceil;
+  const bool geometry=odd ? w->sizes[2]==3 && conv_input_geometry::odd_phase_grid(x->sizes[0],x->sizes[2],x->sizes[3],
+      x->sizes[1],g->sizes[1]) : split_fits(x->sizes[0],x->sizes[2],x->sizes[3],x->sizes[1]);
+  return geometry && half(x->sizes[2])==g->sizes[2] && half(x->sizes[3])==g->sizes[3] &&
          w->sizes[0] == g->sizes[1] && w->sizes[1] == x->sizes[1] && w->sizes[2] == w->sizes[3] &&
          (w->sizes[2] == 3 || w->sizes[2] == 1 || w->sizes[2] == 4) && w->dtype == "BFloat16" && ints_are(n.args[3], 2) &&
          ints_are(n.args[4], w->sizes[2] == 1 ? 0 : 1) && ints_are(n.args[5], 1) &&
          num(n.args[6]) == 0 && num(n.args[8]) == 1 && n.args[9].kind == Value::Bools && !n.args[9].bools.empty() &&
          // Phase streams and merge transfer padded64/128-channel blocks,
          // not the logical channel count of a narrow tensor.
-         n.args[9].bools[0] && split_fits(x->sizes[0],x->sizes[2],x->sizes[3],x->sizes[1]);
+         n.args[9].bools[0];
 }
 // A stride-2 dX the phase convs compute alone (FromDx2): a 1x1 only as
 // the shortcut beside a 3x3 (s2_dx_pair), the phase weights take its
@@ -1519,9 +1524,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     const auto* x = T(g[size_t(i)], 0);
     if (!x || x->sizes.size() != 4 || 4 * dw_operand_geometry::padded_width(x->sizes[1]) >= dw_stream::kMaxDirectRowStride)
       return false;
-    // Native stride-2 dW reads the half-grid phase raster. Only the
-    // older transformed dW consumers below still require a narrow input.
-    if (x->sizes[3]/2 + 2 > dw_stream::kMaxPackedWp) return false;
+    // Native stride-2 dW reads the half-grid phase raster. Its wide
+    // reader takes resident rows; transformed consumers stay narrow.
+    if (x->sizes[3] > conv_input_geometry::kStride2MaxWidth) return false;
     // Whole 64-channel chunks: every reader below; else only a 4x4 dW, which
     // reads the padded phases (dw_operand_geometry::PaddedPhases).
     const bool whole_chunks = x->sizes[1] % 64 == 0;

@@ -3972,6 +3972,10 @@ struct XdnaConv3x3wDwRuntime {
       return rows;
     };
     Conv3x3wDwInputs result{capture(operands.input,true,p.cin),capture(operands.gradient,false,p.cout)};
+    // Wider stride-two is a resident-only route: never replace these
+    // exact published phase/dY rows with CPU phase packing.
+    if(p.stride2 && p.wp>dw_stream::kMaxPackedWp)
+      TORCH_CHECK(result.input && result.gradient,"XDNA missing coverage: wide stride-two dW needs resident phase and dY raster bands");
     // Wide grids and extended input-channel passes have no packed X format.
     // Missing boundary rows use the existing host-written direct format.
     if ((p.wp > dw_stream::kMaxPackedWp || p.chunks > dw_stream::kMaxChunks) && !p.x_rs) {
@@ -11345,6 +11349,11 @@ at::Tensor convolution_cpu_xdna(
 // catalogue entry.
 at::Tensor im2col_input(const at::Tensor& input,int64_t K,
                           c10::SymIntArrayRef stride,c10::SymIntArrayRef padding) {
+  if(g_npu_mode.load(std::memory_order_relaxed)>0 && stride.size()==2 && stride[0]==stride[1] &&
+     padding.size()==2 && padding[0]==padding[1] && input.dim()==4)
+    if(const auto* reason=conv_input_geometry::stride_family_gap(input.size(2),input.size(3),K,
+            stride[0].expect_int(),padding[0].expect_int(),1))
+      TORCH_CHECK(false,"XDNA missing coverage: convolution forward ",reason," would require host im2col for ",input.sizes());
   record_host_placement("aten::convolution host: im2col input transform");
   ScopedMappedCpu phase("aten::convolution.im2col");
   ensure_host_current(input);
@@ -11363,6 +11372,16 @@ at::Tensor im2col_input(const at::Tensor& input,int64_t K,
   return cols;
 }
 
+
+const char* conv_stride_family_gap(const at::Tensor& input, const at::Tensor& weight,
+    c10::SymIntArrayRef stride, c10::SymIntArrayRef padding, c10::SymIntArrayRef dilation,
+    bool transposed, const c10::SymInt& groups) {
+  if(transposed || groups!=1 || input.dim()!=4 || weight.dim()!=4 || weight.size(2)!=weight.size(3) ||
+     stride.size()!=2 || stride[0]!=stride[1] || padding.size()!=2 || padding[0]!=padding[1] ||
+     dilation.size()!=2 || dilation[0]!=dilation[1]) return nullptr;
+  return conv_input_geometry::stride_family_gap(input.size(2),input.size(3),weight.size(2),
+      stride[0].expect_int(),padding[0].expect_int(),dilation[0].expect_int());
+}
 
 at::Tensor convolution_overrideable_xdna(
     const at::Tensor& input,
@@ -11383,6 +11402,9 @@ at::Tensor convolution_overrideable_xdna(
   // unless the window catalogue takes them. Add catalogue engines for them
   // (plan file: "Open coverage"); revisit before the speed work or any
   // full-frame run.
+  if(g_npu_mode.load(std::memory_order_relaxed)>0)
+    if(const auto* reason=conv_stride_family_gap(input,weight,stride,padding,dilation,transposed,groups))
+      TORCH_CHECK(false,"XDNA missing coverage: convolution forward ",reason," has no resident route for ",input.sizes());
   return convolution_cpu_xdna(input, weight, bias, stride, padding, dilation, transposed,
                               output_padding, groups);
 }
@@ -11675,6 +11697,13 @@ convolution_backward_overrideable_xdna(
     c10::SymIntArrayRef output_padding,
     c10::SymInt groups,
     std::array<bool, 3> output_mask) {
+  const int npu_mode = g_npu_mode.load(std::memory_order_relaxed);
+  const auto* gap=npu_mode>1 ? conv_stride_family_gap(input,weight,stride,padding,dilation,transposed,groups) : nullptr;
+  // A selected odd dW may finish after the phase executor has already
+  // published dX; the checked resident dW path below still owns that mask.
+  if(gap && weight.size(2)==3 && (output_mask[0] || output_mask[1]) &&
+     !conv_input_geometry::odd_phase_grid(input.size(0),input.size(2),input.size(3),weight.size(1),weight.size(0)))
+    TORCH_CHECK(false,"XDNA missing coverage: convolution backward ",gap," has no resident route for ",input.sizes());
   if (auto r = dw_by_3x3(grad_output, input, weight, stride, padding, dilation, transposed, output_padding, groups,
                          output_mask)) {
     return *r;
@@ -11683,9 +11712,8 @@ convolution_backward_overrideable_xdna(
   at::Tensor gw;
   at::Tensor gb;
 
-  // dX runs in the plan's Dx/epilogue stages. Any dX still requested here
-  // takes the mapped CPU path; there is no separate eager NPU dX to overlap.
-  const int npu_mode = g_npu_mode.load(std::memory_order_relaxed);
+  if(gap && (output_mask[0] || (weight.size(2)!=3 && output_mask[1])))
+    TORCH_CHECK(false,"XDNA missing coverage: convolution backward ",gap," has no resident route for ",input.sizes());
 
   // Keep the selected deferred NPU dW, even if the plan left dX to this call.
   std::optional<Conv3x3wDwPlan> w3_dw_plan;
@@ -11703,10 +11731,14 @@ convolution_backward_overrideable_xdna(
     if (w3_dw_plan) {
       w3_dw_inputs=prepare_dw_field_inputs(*w3_dw_plan);
       w3_dw_inputs=w3_dw_slot->prepare_row_inputs(*w3_dw_plan,input,grad_output,w3_dw_inputs);
+      if(gap) TORCH_CHECK(w3_dw_inputs.input && w3_dw_inputs.gradient,
+          "XDNA missing coverage: convolution backward ",gap," needs resident phase and dY raster bands");
       w3_dw_slot->describe_passes(*w3_dw_plan);
     }
   }
 
+  if(gap && output_mask[1] && !w3_dw_plan)
+    TORCH_CHECK(false,"XDNA missing coverage: convolution backward ",gap," has no resident route for ",input.sizes());
   auto cpu_mask = output_mask;
   if (w3_dw_plan) {
     gw = xdna_empty_like_shape(weight.sym_sizes(), weight.scalar_type());
@@ -16890,6 +16922,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "program_partition_bindings.inc"
 #include "program_outcome_bindings.inc"
 #include "program_coordination_bindings.inc"
+  m.def("conv_stride_family_gap", &conv_input_geometry::stride_family_gap,
+        "Name of a checked convolution family if its resident plan is absent");
   m.def("plan_step_graph", [](const pybind11::list& nodes) {
     auto g = step_plan::graph_of(nodes);
     return step_plan::describe(g, step_plan::plan_captured_step(g));

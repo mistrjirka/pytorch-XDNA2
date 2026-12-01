@@ -166,10 +166,11 @@ inline std::optional<Plan> geometry(const Shape& input, const Shape& gradient, c
   plan.cout = gradient[1];
   plan.stride2 = stride2;
   if (stride2) {
-    if (plan.cin % kKStep || plan.h % 2 || plan.w % 2 || plan.cin > kMaxChunks * kKStep / 4)
+    if (plan.cin % kKStep || plan.cin > kMaxChunks * kKStep / 4 ||
+        ((plan.h%2 || plan.w%2) && !conv_input_geometry::odd_phase_grid(plan.batch,plan.h,plan.w,plan.cin,plan.cout)))
       return std::nullopt;
-    plan.h /= 2;
-    plan.w /= 2;
+    plan.h=conv_input_geometry::half_ceil(plan.h);
+    plan.w=conv_input_geometry::half_ceil(plan.w);
     plan.cin *= 4;
   }
   if (weight[0] != plan.cout || weight[1] != plan.real_cin || gradient[0] != plan.batch ||
@@ -177,10 +178,9 @@ inline std::optional<Plan> geometry(const Shape& input, const Shape& gradient, c
       plan.cout > kMaxChunks * kKStep) return std::nullopt;
   constexpr int64_t limit = kMaxGroups * kGroupOutRows;
   if (plan.batch > limit || plan.h > limit - 2 || plan.w > limit) return std::nullopt;
-  // A stride-1 grid wider than one packed window is read as one wide strip:
-  // the forward's wide-grid rows in place, else host-written rows (no packed
-  // format at that width). Other grids use the caller's strip policy.
-  if (!stride2 && plan.w + 2 > kMaxPackedWp) {
+  // Wide grids use one direct strip. Stride two binds the forward's
+  // guarded half-grid phase raster instead of a host-packed strip.
+  if (plan.w + 2 > kMaxPackedWp) {
     plan.strips = 1;
     plan.strip_out = plan.grid_w = plan.w;
   } else {

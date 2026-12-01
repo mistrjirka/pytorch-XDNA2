@@ -283,7 +283,8 @@ def phase_plan(batch, height, wp):
     consecutive positions of the standard half grid; its base is the full
     grid row of its first half row (phase_unit in the kernel computes the
     same), and its real positions lie in [base, base + windows * WIN_ROWS)."""
-    hh, wph = height // 2, (wp - 2) // 2 + 2
+    width = wp-2
+    hh, wph = (height+1)//2, (width+1)//2+2
     ip = (height + 2) * wp
     per = (hh + 2) * wph
     units = -(-batch * per // 64)
@@ -301,8 +302,9 @@ def phase_plan(batch, height, wp):
                 b, rem = divmod(q0 + m, per)
                 yh, xh = divmod(rem, wph)
                 if b < batch and 0 < yh < hh + 1 and 0 < xh < wph - 1:
-                    for h in range(2):
-                        span = max(span, b * ip + (2 * (yh - 1) + a + 1) * wp + 2 * (xh - 1) + h + 1 - base + 1)
+                    y, x = 2*(yh-1)+a, 2*(xh-1)
+                    if y<height and x<width:
+                        span=max(span,b*ip+(y+1)*wp+min(x+1,width-1)+2-base)
     return U, bases, -(-span // WIN_ROWS)
 
 
@@ -542,7 +544,7 @@ def stream_schedule(*,
     mat_shift = wp + 1 if wide_mat else 0
     # The phase gather has its own bounds and does not use segmented MAC
     # windows. Its full grid may be wider than the half-grid convolution.
-    if phase and wp > 2 * MAX_WIDTH + 2:
+    if phase and wp > 162:
         raise ValueError('phase input exceeds the bounded half-grid width')
     wide = wp > MAX_WIDTH + 2 and not (wide_mat or phase or add or merge or pool or split or fold or unfold)
     assert not wide or ((in_cin or srcs) and not mat), "wide grid: direct-input convs only"
@@ -578,10 +580,12 @@ def stream_schedule(*,
     # per column into rows of 4 cin channels.  One slot: 4 BDs per window
     # round and column.
     if phase:
-        assert phase % 2 == 0 and wp % 2 == 0 and in_cin and in_cin % k == 0 and chunks * k <= in_cin
+        assert in_cin and in_cin % k == 0 and chunks * k <= in_cin
         assert not (stats or coef or epilogue or mat or add or narrow or classes or srcs or prologue)
         p_batch = groups
         p_units, p_bases, p_nwin = phase_plan(p_batch, phase, wp)
+        if wp > 2 * MAX_WIDTH + 2 and p_nwin > 3:
+            raise ValueError('wide stride-two phase row bands exceed three resident windows')
     # Pool mode (2x2 stride-2 max pool): as phase mode (groups = batch, wp =
     # W + 2, in_cin = the input rows' stride, a chunk's prologue object, an
     # iteration of 32 units), but a unit is 64 positions of both row phases,
@@ -601,12 +605,11 @@ def stream_schedule(*,
         # A window per task on each column's A channel, one iteration in flight.
         assert raster or q_nwin <= 4, "pool: more windows per unit than a shim queue holds"
     if merge:
-        assert merge % 2 == 0 and wp % 2 == 0 and chunks
+        assert chunks and merge>=2 and wp>=4
         assert not (stats or coef or epilogue or mat or add or narrow or classes or srcs or prologue or phase or pool)
-        m_c, m_hh, m_wh = chunks * k, merge // 2, (wp - 2) // 2
-        m_wph, m_ip = m_wh + 2, (merge + 2) * wp
-        m_per = (m_hh + 2) * m_wph
-        assert groups * m_hh * m_wh * m_c % MERGE_OBJ == 0, "merge: phase size not a multiple of MERGE_OBJ"
+        m_c, m_hh, m_wh = chunks*k, (merge+1)//2, (wp-1)//2
+        m_wph, m_ip = m_wh+2, (merge+2)*wp
+        m_per = (m_hh+2)*m_wph
     if split:
         assert split % 2 == 0 and wp % 2 == 0 and chunks and in_cin >= chunks * k
         assert not (stats or coef or epilogue or mat or add or narrow or classes or srcs or prologue or phase or pool
@@ -1186,11 +1189,13 @@ def stream_schedule(*,
         tg = rt.task_group()
         for ph, (pa, pb) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
             col = MERGE_COLS[ph]
+            nh,nw=(merge+1-pa)//2,(wp-1-pb)//2
+            assert groups*nh*nw*m_c % MERGE_OBJ == 0, 'merge: ragged phase is not a multiple of MERGE_OBJ'
             rt.fill(("M_IN", col), x, tap=TensorAccessPattern(
-                (x_elems,), SRC_REGION * ph + (pa * m_wph + pb) * m_c, [groups, m_hh, m_wh, m_c],
+                (x_elems,), SRC_REGION * ph + (pa * m_wph + pb) * m_c, [groups, nh, nw, m_c],
                 [m_per * m_c, m_wph * m_c, m_c, 1]), task_group=tg, wait=False, tile=Tile(col, 0))
             rt.drain(("M_OUT", col), c, tap=TensorAccessPattern(
-                (c_elems,), (pa * wp + pb) * m_c, [groups, m_hh, m_wh, m_c],
+                (c_elems,), (pa * wp + pb) * m_c, [groups, nh, nw, m_c],
                 [m_ip * m_c, 2 * wp * m_c, 2 * m_c, 1]), task_group=tg, wait=True, tile=Tile(col, 0))
         rt.finish_task_group(tg)
     if split:

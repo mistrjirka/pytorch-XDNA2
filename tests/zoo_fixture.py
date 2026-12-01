@@ -11,13 +11,15 @@ def zoo_adam_lr(model: str) -> float:
     return VGG11_128_ZOO_ADAM_LR if model == 'vgg11_128' else DEFAULT_ZOO_ADAM_LR
 
 
+WIDE_STRIDE2_FIXTURES = frozenset(f'wide_stride2_{w}' for w in ('72','128','130','160','odd65','odd135'))
+
+
 def uses_seeded_sum(model: str) -> bool:
-    return model in ('tiny_k4', 'mobile_depthwise', 'regnet_grouped', 'aspp_dilated', 'resnet_downsample',
-                     'wide_stride2_72', 'wide_stride2_128')
+    return model in WIDE_STRIDE2_FIXTURES or model in ('tiny_k4','mobile_depthwise','regnet_grouped','aspp_dilated','resnet_downsample')
 
 
 def fixture_gradients(model_name, model):
-    if model_name in ('wide_stride2_72', 'wide_stride2_128'):
+    if model_name in WIDE_STRIDE2_FIXTURES:
         gradient = model.spatial_input.grad
         if gradient is None:
             raise RuntimeError(f'{model_name} did not publish the spatial input gradient')
