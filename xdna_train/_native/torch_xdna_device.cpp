@@ -250,6 +250,11 @@ constexpr uint64_t kXdnaAllocationMagic = 0x58444e41424f3031ULL; // "XDNABO01"
 thread_local c10::DeviceIndex g_current_device = 0;
 
 void record_host_placement(std::string reason);
+void record_cpu_fallback(const std::string& name, bool non_scalar, uint64_t ns);
+void record_conv_cpu_compute(const std::string& name, std::chrono::steady_clock::time_point start) {
+  record_cpu_fallback(name, true, std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - start).count());
+}
 
 // Timeline-only probes neither change host thread settings nor emit log I/O.
 bool profile_timeline();
@@ -11322,6 +11327,7 @@ at::Tensor convolution_cpu_xdna(
 // catalogue entry.
 at::Tensor im2col_input(const at::Tensor& input,int64_t K,
                           c10::SymIntArrayRef stride,c10::SymIntArrayRef padding) {
+  record_host_placement("aten::convolution host: im2col input transform");
   ScopedMappedCpu phase("aten::convolution.im2col");
   ensure_host_current(input);
   const int64_t B = input.size(0), C = input.size(1);
@@ -11387,6 +11393,7 @@ at::Tensor convolution_cpu_xdna(
   // convolution has no real out= kernel (convolution_out computes into a
   // temporary and copies), so run it functionally and adopt the result.
   at::Tensor out_cpu;
+  const auto compute_start = std::chrono::steady_clock::now();
   {
     AdoptHostAllocations adopt;
     out_cpu = at::_ops::convolution::call(
@@ -11400,6 +11407,7 @@ at::Tensor convolution_cpu_xdna(
         output_padding,
         groups);
   }
+  record_conv_cpu_compute("aten::convolution_overrideable.cpu_forward", compute_start);
   return adopt_or_copy(out_cpu);
 }
 
@@ -11629,7 +11637,9 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> dw_by_3x3(
     // too): grad_output's.
     ensure_host_current(grad_output);
     gb = xdna_empty_like_shape({c10::SymInt(grad_output.size(1))}, weight.scalar_type());
+    const auto compute_start = std::chrono::steady_clock::now();
     cpu_alias(gb).copy_(cpu_alias(grad_output).sum(at::IntArrayRef{0, 2, 3}));
+    record_conv_cpu_compute("aten::convolution_backward_overrideable.cpu[dBias]", compute_start);
     mark_host_dirty(gb);
   }
   return std::make_tuple(at::Tensor(), gw, gb);
@@ -11744,7 +11754,9 @@ convolution_backward_overrideable_xdna(
     ScopedMappedCpu mapped_phase("aten::convolution_backward.bias");
     ensure_host_current(grad_output);
     AdoptHostAllocations adopt;
+    const auto compute_start = std::chrono::steady_clock::now();
     gb = adopt_or_copy(at::sum(cpu_alias(grad_output), {0, 2, 3}));
+    record_conv_cpu_compute("aten::convolution_backward_overrideable.cpu[dBias]", compute_start);
     cpu_mask[2] = false;
   }
   if (cpu_mask[0] || cpu_mask[1] || cpu_mask[2]) {
@@ -11781,6 +11793,7 @@ convolution_backward_overrideable_xdna(
     // requested gradients functionally and adopt them (no dBias for
     // bias-free convs, no temporary-to-output copies).
     std::tuple<at::Tensor, at::Tensor, at::Tensor> grads;
+    const auto compute_start = std::chrono::steady_clock::now();
     {
       AdoptHostAllocations adopt;
       grads = at::_ops::convolution_backward::call(
@@ -11796,6 +11809,15 @@ convolution_backward_overrideable_xdna(
           groups,
           cpu_mask);
     }
+    // One ATen call may compute several gradients. Record its exact mask
+    // without counting the same call/time once for every output.
+    std::string outputs;
+    for (size_t i = 0; i < cpu_mask.size(); ++i) {
+      if (!cpu_mask[i]) continue;
+      if (!outputs.empty()) outputs += ',';
+      outputs += std::array{"dX", "dW", "dBias"}[i];
+    }
+    record_conv_cpu_compute("aten::convolution_backward_overrideable.cpu[" + outputs + "]", compute_start);
     if (cpu_mask[0]) gi = adopt_or_copy(std::get<0>(grads));
     if (cpu_mask[1]) gw = adopt_or_copy(std::get<1>(grads));
     if (cpu_mask[2]) gb = adopt_or_copy(std::get<2>(grads));
@@ -15377,6 +15399,14 @@ std::unordered_map<std::string, FallbackStat>& fallback_stats_map() {
   return *value;
 }
 
+void record_cpu_fallback(const std::string& name, bool non_scalar, uint64_t ns) {
+  std::lock_guard<std::mutex> guard(fallback_stats_mutex());
+  auto& stat = fallback_stats_map()[name];
+  ++stat.calls;
+  stat.non_scalar_calls += non_scalar;
+  stat.total_ns += ns;
+}
+
 std::map<std::string, uint64_t>& host_placement_stats_map() {
   static auto* value = new std::map<std::string, uint64_t>();
   return *value;
@@ -15807,11 +15837,7 @@ void run_profiled_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack*
   if (profile_timeline()) record_native_span("deferred.cpu_fallback", t0, t1);
   const uint64_t ns = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-  std::lock_guard<std::mutex> guard(fallback_stats_mutex());
-  auto& stat = fallback_stats_map()[name];
-  ++stat.calls;
-  stat.non_scalar_calls += !rank.tensor || rank.non_scalar;
-  stat.total_ns += ns;
+  record_cpu_fallback(name, !rank.tensor || rank.non_scalar, ns);
 }
 
 }  // namespace

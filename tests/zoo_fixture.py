@@ -11,5 +11,10 @@ def zoo_adam_lr(model: str) -> float:
     return VGG11_128_ZOO_ADAM_LR if model == 'vgg11_128' else DEFAULT_ZOO_ADAM_LR
 
 
+def zoo_loss_input(model: str, output):
+    # The tiny K4 optimizer fixture uses a sum in the model's own dtype.
+    return output if model == 'tiny_k4' else output.float()
+
+
 def vgg_fixture_identity() -> dict:
     return {'model': 'vgg11_128', 'optimizer': 'Adam', 'lr': VGG11_128_ZOO_ADAM_LR}

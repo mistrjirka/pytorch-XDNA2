@@ -146,6 +146,13 @@ def _conv_autoencoder():
     return m, lambda g: (torch.rand(16, 3, 128, 128, generator=g),) * 2, F.mse_loss
 
 
+def _tiny_k4():
+    m = nn.Sequential(nn.Conv2d(3, 32, 4, bias=False), nn.ReLU(),
+                      nn.Conv2d(32, 32, 4, bias=True), nn.Sigmoid())
+    # Sum keeps this gate about conv coverage, not an unowned MSE operand.
+    return m, lambda g: (torch.randn(2, 3, 16, 16, generator=g), torch.ones(2, 32, 10, 10)), lambda x, _: x.sum()
+
+
 class _EmbedBag(nn.Module):
     def __init__(self):
         super().__init__()
@@ -179,6 +186,7 @@ MODELS = {
     "lstm": _lstm,
     "conv1d_audio": _conv1d_audio,
     "conv_autoencoder": _conv_autoencoder,
+    "tiny_k4": _tiny_k4,
     "embedding": _embedding,
     "style_net": _style_net,
 }

@@ -13,7 +13,7 @@ os.environ.setdefault('XDNA_LAZY_GRAPH', '1')
 import torch
 from capture_zoo_numerics import capture_unet_step, model_zoo
 from npu_tolerance import within
-from zoo_fixture import vgg_fixture_identity, zoo_adam_lr
+from zoo_fixture import vgg_fixture_identity, zoo_adam_lr, zoo_loss_input
 from zoo_fallbacks import expected_affine_packs, fallback_violations
 from zoo_observations import tensor_hash, write_checked_observation
 
@@ -87,6 +87,10 @@ def main():
     x, y = (v.to('xdna', torch.bfloat16 if v.is_floating_point() else v.dtype)
             for v in batch(torch.Generator().manual_seed(0)))
     optimizer = torch.optim.Adam(model.parameters(), zoo_adam_lr(args.model))
+    # The tiny fixture audits convolution, not the standalone sum of an
+    # uncovered convolution's output. Supply that sum's exact dY as batch
+    # input; compute the reported scalar during explicit result observation.
+    tiny_sum_grad = y if args.model == 'tiny_k4' else None
     any_failed = False
     fallback_steps = {}
     compact = account_fallbacks or args.model == 'vgg11_128'
@@ -122,21 +126,36 @@ def main():
             else:
                 loss = tapped
         else:
-            loss = loss_fn(model(x).float(), y.float() if y.is_floating_point() else y)
-            loss.backward()
-            # Include the deferred optimizer and scalar item in the timing.
+            output = model(x)
+            if tiny_sum_grad is not None:
+                output.backward(tiny_sum_grad)
+            else:
+                loss = loss_fn(zoo_loss_input(args.model, output), y.float() if y.is_floating_point() else y)
+                loss.backward()
+            # Include the deferred optimizer and (where used) scalar item.
             optimizer.step()
         if profile_spans and not checked:
             item_start_ns = time.monotonic_ns()
-        value = loss.item()
-        if profile_spans and not checked:
-            sync_start_ns = time.monotonic_ns()
-        xdna_train.synchronize()
+        try:
+            if tiny_sum_grad is None:
+                value = loss.item()
+            if profile_spans and not checked:
+                sync_start_ns = time.monotonic_ns()
+            xdna_train.synchronize()
+        except RuntimeError as error:
+            if account_fallbacks:
+                partial = dict(step=step, cpu=dict(_C.fallback_stats()), host=dict(_C.host_placement_stats()),
+                               error=str(error).splitlines()[0])
+                (args.output / 'fallback-incomplete.json').write_text(json.dumps(partial) + '\n')
+            raise
         elapsed = time.perf_counter() - start
         cpu_elapsed = time.process_time() - cpu_start
         if account_fallbacks:
             fallback_steps[step] = {'cpu': dict(_C.fallback_stats()), 'host': dict(_C.host_placement_stats())}
             (args.output / 'fallback-checks.json').write_text(json.dumps(fallback_steps) + '\n')
+        if tiny_sum_grad is not None:
+            loss = output.detach().cpu().sum()
+            value = loss.item()
         if profile_spans and not checked:
             end_ns = time.monotonic_ns()
             record = dict(start_ns=start_ns, item_start_ns=item_start_ns,

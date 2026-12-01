@@ -20,7 +20,7 @@ os.environ.setdefault('XDNA_LAZY_GRAPH', '1')
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten
-from zoo_fixture import vgg_fixture_identity, zoo_adam_lr
+from zoo_fixture import vgg_fixture_identity, zoo_adam_lr, zoo_loss_input
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'benchmarks'))
@@ -233,7 +233,7 @@ def capture(model_name, directory, steps, backend, total_steps):
         if recorder:
             record_streams(True)
         with recorder if recorder else contextlib.nullcontext():
-            loss = loss_fn(model(x).float(), y.float() if y.is_floating_point() else y)
+            loss = loss_fn(zoo_loss_input(model_name, model(x)), y.float() if y.is_floating_point() else y)
             if recorder:
                 recorder.emit('loss', 'loss', 'output', loss)
                 recorder.phase = 'backward'
