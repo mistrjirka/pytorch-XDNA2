@@ -191,6 +191,38 @@ def _aspp_dilated():
     return _ASPP(), lambda g: (torch.randn(2, 32, 24, 24, generator=g), torch.ones(2, 32, 24, 24)), lambda x, _: x.sum()
 
 
+def _resnet_downsample():
+    m = nn.Sequential(
+        nn.Conv2d(128, 128, 1, bias=False),
+        nn.Conv2d(128, 256, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(256), nn.ReLU(),
+        nn.Conv2d(256, 512, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(512), nn.ReLU(),
+    )
+    return m, lambda g: (torch.randn(2, 128, 28, 28, generator=g), torch.ones(2, 512, 7, 7)), lambda x, _: x.sum()
+
+
+class _WideStride2(nn.Sequential):
+    def __init__(self, cin, cout):
+        # A fixed pointwise producer supplies the existing raster, without
+        # testing the unrelated canonical-input K1 weight gradient.
+        super().__init__(nn.Conv2d(cin, cin, 1, bias=False).requires_grad_(False),
+                         nn.Conv2d(cin, cout, 3, stride=2, padding=1, bias=False),
+                         nn.BatchNorm2d(cout), nn.ReLU())
+
+    def forward(self, x):
+        # The producer's result is the differentiable input under test.
+        # Request the stride-two stage's dX, not a second convolution's dX.
+        x = self[0](x).detach().requires_grad_()
+        self.spatial_input = x
+        for i in range(1, len(self)):
+            x = self[i](x)
+        return x
+
+
+def _wide_stride2(height, width, cin, cout):
+    return _WideStride2(cin, cout), lambda g: (torch.randn(2, cin, height, width, generator=g),
+                                              torch.randn(2, cout, height//2, width//2, generator=g)), lambda x, dy: (x*dy).sum()
+
+
 class _EmbedBag(nn.Module):
     def __init__(self):
         super().__init__()
@@ -228,6 +260,9 @@ MODELS = {
     "mobile_depthwise": _mobile_depthwise,
     "regnet_grouped": _regnet_grouped,
     "aspp_dilated": _aspp_dilated,
+    "resnet_downsample": _resnet_downsample,
+    "wide_stride2_72": lambda: _wide_stride2(16, 72, 256, 512),
+    "wide_stride2_128": lambda: _wide_stride2(16, 128, 128, 128),
     "embedding": _embedding,
     "style_net": _style_net,
 }

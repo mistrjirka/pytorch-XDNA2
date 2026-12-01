@@ -12,7 +12,17 @@ def zoo_adam_lr(model: str) -> float:
 
 
 def uses_seeded_sum(model: str) -> bool:
-    return model in ('tiny_k4', 'mobile_depthwise', 'regnet_grouped', 'aspp_dilated')
+    return model in ('tiny_k4', 'mobile_depthwise', 'regnet_grouped', 'aspp_dilated', 'resnet_downsample',
+                     'wide_stride2_72', 'wide_stride2_128')
+
+
+def fixture_gradients(model_name, model):
+    if model_name in ('wide_stride2_72', 'wide_stride2_128'):
+        gradient = model.spatial_input.grad
+        if gradient is None:
+            raise RuntimeError(f'{model_name} did not publish the spatial input gradient')
+        return {'spatial_input/dX': gradient}
+    return {}
 
 
 def zoo_loss_input(model: str, output):

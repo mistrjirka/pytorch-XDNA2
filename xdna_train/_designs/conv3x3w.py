@@ -540,8 +540,12 @@ def stream_schedule(*,
     # keep their own existing padded-grid origins.
     wide_mat = wp > MAX_WIDTH + 2 and mat and not add and in_cin and exports and not prologue and not phase
     mat_shift = wp + 1 if wide_mat else 0
-    wide = wp > MAX_WIDTH + 2 and not (wide_mat or add or merge or pool or split or fold or unfold)
-    assert not wide or ((in_cin or srcs) and not (phase or mat)), "wide grid: direct-input convs only"
+    # The phase gather has its own bounds and does not use segmented MAC
+    # windows. Its full grid may be wider than the half-grid convolution.
+    if phase and wp > 2 * MAX_WIDTH + 2:
+        raise ValueError('phase input exceeds the bounded half-grid width')
+    wide = wp > MAX_WIDTH + 2 and not (wide_mat or phase or add or merge or pool or split or fold or unfold)
+    assert not wide or ((in_cin or srcs) and not mat), "wide grid: direct-input convs only"
     # A sum reads 128 rows of each window from the core's first output pixel,
     # window row wp + 1: past the 198 rows when wide, so its windows start at
     # that pixel instead (RTP_MATR 0, the prologue's rows from RTP_CORE + wp + 1).

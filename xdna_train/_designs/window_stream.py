@@ -773,7 +773,7 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
             wave = []
             for group, ops in closed_groups():
                 drains = any(x.kind == 'drain' for x in ops)
-                if wave and (raster or wide_pair or phased or not drains or
+                if wave and (raster or wide_pair or phased or (blocks and stream['phase']) or not drains or
                              (blocks and group//group_span != wave[-1][0]//group_span) or
                              not fits_wave([*wave, (group, ops)])):
                     yield wave
@@ -833,7 +833,7 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
             # The phase's one B task precedes the same numerical wave in
             # every channel chunk. Keeping it separately avoids duplicating
             # the eight-BD A chains in the 16-BD shim bank.
-            phase_source = ResidentDmaWave(dma) if stream['phase'] and not blocks else None
+            phase_source = ResidentDmaWave(dma) if stream['phase'] else None
             # A one-time B source (the epilogue's BPRE preload and each
             # pool K-plane's B) must not ride inside the first numerical
             # wave: that wave would need its own BD geometry, and every later
@@ -937,10 +937,12 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
                     shim_task(op, tensors, output_token=last, configure=capture_phase if separate else capture,
                               input_token=separate or not terminals)
                 if terminal:
+                    block = wave[0][0]//group_span if blocks else 0
                     if phase_specs:
-                        # Queue B first, as before, but fence it only after all
-                        # numerical feeds and drains have been armed.
-                        phase_source.launch(phase_specs, (0,), synchronize=False)
+                        # Keep a phase B preload out of the replay signature.
+                        # Otherwise waves with/without this single object
+                        # retain competing A chains in the same shim bank.
+                        phase_source.launch(phase_specs, (0,), remap=block_operand_remap(block), synchronize=False)
                     if not numerical_started:
                         # A source-only prefix is fenced before the numerical
                         # templates claim the shared shim bank once.
@@ -953,7 +955,6 @@ def create_window_stream(*, placement=None, schedule=None, stage_name='window', 
                         # consuming wave has fenced its drains.
                         preload.launch(pre_specs, (), synchronize=False)
                     if blocks:
-                        block = wave[0][0]//group_span
                         # Every port is banked: the template's geometry is one
                         # block's, so each replayed wave moves identical bytes
                         # to identical addresses as the per-block stream it

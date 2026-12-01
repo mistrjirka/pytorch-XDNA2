@@ -20,7 +20,7 @@ os.environ.setdefault('XDNA_LAZY_GRAPH', '1')
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten
-from zoo_fixture import vgg_fixture_identity, zoo_adam_lr, zoo_loss_input
+from zoo_fixture import fixture_gradients, vgg_fixture_identity, zoo_adam_lr, zoo_loss_input
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'benchmarks'))
@@ -242,6 +242,8 @@ def capture(model_name, directory, steps, backend, total_steps):
             recorder.close_hooks()
             for path, param in model.named_parameters():
                 recorder.emit('gradient', path, 'output', param.grad)
+            for name, gradient in fixture_gradients(model_name, model).items():
+                recorder.emit('gradient', name, 'output', gradient)
             synchronize()
             streams = record_streams(False)
             step_output = output / f'step-{step}'

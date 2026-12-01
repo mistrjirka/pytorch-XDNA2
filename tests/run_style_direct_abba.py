@@ -13,7 +13,7 @@ os.environ.setdefault('XDNA_LAZY_GRAPH', '1')
 import torch
 from capture_zoo_numerics import capture_unet_step, model_zoo
 from npu_tolerance import within
-from zoo_fixture import uses_seeded_sum, vgg_fixture_identity, zoo_adam_lr, zoo_loss_input
+from zoo_fixture import fixture_gradients, uses_seeded_sum, vgg_fixture_identity, zoo_adam_lr, zoo_loss_input
 from zoo_fallbacks import expected_affine_packs, fallback_violations
 from zoo_observations import tensor_hash, write_checked_observation
 
@@ -89,8 +89,8 @@ def main():
         _C.configure_program_compiler(str(programs),design,[sys.executable,'-c',deny,str(receipt)])
     (args.output / 'identity.json').write_text(json.dumps(dict(native=_C.__name__, design=design)) + '\n')
     model.to('xdna', torch.bfloat16)
-    x, y = (v.to('xdna', torch.bfloat16 if v.is_floating_point() else v.dtype)
-            for v in batch(torch.Generator().manual_seed(0)))
+    batch_cpu = batch(torch.Generator().manual_seed(0))
+    x, y = (v.to('xdna', torch.bfloat16 if v.is_floating_point() else v.dtype) for v in batch_cpu)
     optimizer = torch.optim.Adam(model.parameters(), zoo_adam_lr(args.model))
     # Coverage fixtures measure convolution, not their terminal sum. Supply
     # its exact dY; report the scalar during explicit output observation.
@@ -158,7 +158,7 @@ def main():
             fallback_steps[step] = {'cpu': dict(_C.fallback_stats()), 'host': dict(_C.host_placement_stats())}
             (args.output / 'fallback-checks.json').write_text(json.dumps(fallback_steps) + '\n')
         if sum_grad is not None:
-            loss = output.detach().cpu().sum()
+            loss = loss_fn(output.detach().cpu(), batch_cpu[1].to(y.dtype))
             value = loss.item()
         if profile_spans and not checked:
             end_ns = time.monotonic_ns()
@@ -193,6 +193,7 @@ def main():
                 hook.remove()
             tensors = {name: p.grad.detach().cpu() for name, p in model.named_parameters() if p.grad is not None}
             tensors['loss'] = loss.detach().cpu()
+            tensors.update({name: t.detach().cpu() for name, t in fixture_gradients(args.model, model).items()})
             modules = {name: t.detach().cpu() for name, t in observed.items()}
             if not compact:
                 torch.save(dict(values=tensors, module=modules, streams=stream), args.output / f'step-{step}.pt')

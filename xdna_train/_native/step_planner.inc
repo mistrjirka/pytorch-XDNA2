@@ -582,8 +582,12 @@ std::string native_conv_reason(const Node& n) {
   // A stride-2 input of several blocks: a phase run per block.
   if (!width_ok(w->sizes[1])) return "conv: cin " + std::to_string(w->sizes[1]);
   if (!width_ok(w->sizes[0])) return "conv: cout " + std::to_string(w->sizes[0]);
-  // TODO(step 5): the phase run of a wide input (its windows; conv3x3w `wide`).
-  if (s2 && x->sizes[3] > 64) return "conv: stride 2 on width " + std::to_string(x->sizes[3]);
+  // Ordinary K3 can read wide full-grid phases as long as the consumer's
+  // half grid stays within the unchanged K3 window geometry.
+  if (s2 && x->sizes[3] > kConv3x3wMaxWidth &&
+      (k1 || k4 || x->sizes[3]/2 > kConv3x3wMaxWidth || w->sizes[1]<128 || w->sizes[1]>512 ||
+       w->sizes[1]%128 || w->sizes[0]<128 || w->sizes[0]>512 || w->sizes[0]%128 || !whole(x)))
+    return "conv: stride 2 on width " + std::to_string(x->sizes[3]);
   if (!whole(x) && !channel_view(x)) return "conv: input not a whole NPU tensor";
   return "";
 }
@@ -1515,8 +1519,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     const auto* x = T(g[size_t(i)], 0);
     if (!x || x->sizes.size() != 4 || 4 * dw_operand_geometry::padded_width(x->sizes[1]) >= dw_stream::kMaxDirectRowStride)
       return false;
-    // The phase run reads packed windows: no wide grid (conv3x3w.py).
-    if (x->sizes[3] + 2 > dw_stream::kMaxPackedWp) return false;
+    // Native stride-2 dW reads the half-grid phase raster. Only the
+    // older transformed dW consumers below still require a narrow input.
+    if (x->sizes[3]/2 + 2 > dw_stream::kMaxPackedWp) return false;
     // Whole 64-channel chunks: every reader below; else only a 4x4 dW, which
     // reads the padded phases (dw_operand_geometry::PaddedPhases).
     const bool whole_chunks = x->sizes[1] % 64 == 0;
@@ -1529,6 +1534,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
           producer_of(j, xj) != px)
         continue;
       if (const auto native = native_dw_geometry(n); whole_chunks && native && native->work.recipe.stride2) return true;
+      if (x->sizes[3] + 2 > dw_stream::kMaxPackedWp) continue;
       // Phase00: a 1x1 stride-2 dW reads phase (0, 0); Phases: a 4x4 stride-2
       // dW is the 3x3 dW of all four phases as channels (phase_channels, the
       // phase run's channel order).
