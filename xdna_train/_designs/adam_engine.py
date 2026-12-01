@@ -3,14 +3,15 @@ from kernel_declarations import KernelSpec, declare_kernels
 from core_stages import CoreStage
 
 
-def declare_adam_kernels(source, types, include):
+def declare_adam_kernels(source, types, include, *, native_pack=True):
     flags = ("-Oz", "-I{include}",)
     specs = (
         KernelSpec("adam_chunk", ("state", "output", "params"), flags + ("-DADAM_ONLY",)),
         KernelSpec("adam_params", ("state", "params"), flags + ("-DPARAMS_ONLY",)),
-        KernelSpec("pack_half", ("state", "output", "i32"), flags + ("-DPACK_ONLY",)),
     )
-    return declare_kernels(source, types, {"include": include}, specs)
+    if native_pack:
+        specs += (KernelSpec("pack_half", ("state", "output", "i32"), flags + ("-DPACK_ONLY",)),)
+    return declare_kernels(source, types, {"include": include}, specs, shared=True)
 
 
 def adam_stages(in_state, out_state, kernels, params):

@@ -13,6 +13,25 @@ class TestConv4AdamFused(unittest.TestCase):
         layout = place_program((engine(),))
         self.assertGreater(layout.selector, WAVES_RTP)
 
+    def test_joint_update_image_declares_each_common_kernel_once(self):
+        try:
+            from aie.dialects.aie import AIEDevice, device
+            from aie.extras.context import mlir_mod_ctx
+        except ImportError:
+            self.skipTest('requires the pinned IRON compiler Python')
+        from shared_engines import optimizer_engine
+        from shared_program import emit_program
+
+        layout = place_program((optimizer_engine(), engine()), stack_bytes=64)
+        with mlir_mod_ctx() as ctx:
+            @device(AIEDevice.npu2)
+            def image():
+                emit_program(layout)
+            self.assertTrue(ctx.module.operation.verify())
+            ir = str(ctx.module)
+            for symbol in ('adam_chunk', 'adam_params', 'pack_half', 'pack_resident_four'):
+                self.assertEqual(ir.count(f'func.func private @{symbol}('), 1, symbol)
+
     def test_pointwise_projection_matches_legacy_objects(self):
         for cin, cout, mode, directions, dslot in (
                 (32, 1, 0, 3, 10), (64, 3, 0, 3, 9), (64, 128, 1, 1, 10),

@@ -1,4 +1,6 @@
 """Shared external-kernel declarations for engine modules."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -31,7 +33,20 @@ def unique_kernel_specs(specs):
     return tuple(declared.values())
 
 
-def declare_kernels(source, types, defines, specs, *, kept=(), extra_flags=None):
+_shared_kernels = ContextVar('shared_kernels', default=None)
+
+
+@contextmanager
+def shared_kernel_scope():
+    """Share opted-in declarations within one image, never across IR contexts."""
+    token = _shared_kernels.set({})
+    try:
+        yield
+    finally:
+        _shared_kernels.reset(token)
+
+
+def declare_kernels(source, types, defines, specs, *, kept=(), extra_flags=None, shared=False):
     from aie.iron import ExternalFunction
 
     source = Path(source).resolve()
@@ -51,10 +66,20 @@ def declare_kernels(source, types, defines, specs, *, kept=(), extra_flags=None)
         # and AIE's core link-file pass collects unique paths per core. Flags
         # remain ordered: e.g. DW_ONLY and ZERO_ONLY are distinct builds.
         variant = sha256(repr((str(source), source_digest, tuple(flags))).encode()).hexdigest()[:16]
-        kernels[spec.symbol] = ExternalFunction(
-            spec.symbol, object_file_name=f'{source.stem}-{variant}.o',
-            source_file=str(source), arg_types=[types[name] for name in spec.arguments],
-            compile_flags=flags, use_chess=False)
+        args = tuple(types[name] for name in spec.arguments)
+        shared_kernels = _shared_kernels.get() if shared else None
+        signature = (variant, args)
+        if shared_kernels is not None and spec.symbol in shared_kernels:
+            existing, kernel = shared_kernels[spec.symbol]
+            if existing != signature:
+                raise ValueError(f'conflicting shared kernel ABI: {spec.symbol}')
+        else:
+            kernel = ExternalFunction(spec.symbol, object_file_name=f'{source.stem}-{variant}.o',
+                                      source_file=str(source), arg_types=list(args),
+                                      compile_flags=flags, use_chess=False)
+            if shared_kernels is not None:
+                shared_kernels[spec.symbol] = (signature, kernel)
+        kernels[spec.symbol] = kernel
     return kernels
 
 

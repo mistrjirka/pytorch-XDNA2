@@ -28,14 +28,15 @@ CORE_IN = MAX_CHUNKS * P_BYTES + MAP_BYTES
 CORE_OUT = max(PMV_BYTES, PACK_BYTES)
 ENGINE = 'conv4_adam'
 # The shared program puts its dispatch selector just after the engine RTPs.
-MODE_RTP, COUNT_RTP, PACKS_RTP, WAVES_RTP = range(4)
+COUNT_RTP, PACKS_RTP, WAVES_RTP = range(3)
 
 
 def engine():
     from pathlib import Path
     import numpy as np
     from ml_dtypes import bfloat16
-    from adam import PRM, default_aie_kernels
+    from adam import IN_OBJ, OUT_OBJ, PRM, default_aie_kernels
+    from adam_engine import declare_adam_kernels
     from kernel_declarations import KernelSpec, declare_kernels
     from shared_program import ImageEngine, PreparedEngine
     from stage_storage import FrameStorage, StageStorage, StorageType as T
@@ -50,66 +51,71 @@ def engine():
 
     def prepare():
         from aie.dialects import arith, scf
+        from aie.dialects.aie import LockAction, use_lock
         from aie.iron.controlflow import range_
         from aie.ir import InsertionPoint, IntegerType
-        from arena_port import ArenaPort, frame_view
+        from arena_port import frame_view
 
         source = Path(__file__).with_name('adam_kernel.cc')
-        types = {'input': np.ndarray[(CORE_IN // 2,), np.dtype[bfloat16]],
-                 'out': np.ndarray[(CORE_OUT // 2,), np.dtype[bfloat16]],
-                 'prm': np.ndarray[(PRM,), np.dtype[np.float32]], 'i32': np.int32}
-        flags = ('-O2', '-I{include}')
-        params, update = 'conv4_adam_params', 'conv4_adam_chunk'
-        kernels = declare_kernels(source, types, {'include': default_aie_kernels()}, (
-            KernelSpec(params, ('input', 'prm'), flags + ('-DPARAMS_ONLY', f'-Dadam_params={params}')),
-            KernelSpec(update, ('input', 'out', 'prm', 'i32'), flags + ('-DCONV_ADAM_ONLY', f'-Dadam_chunk_g32={update}')),
-            KernelSpec('pack_resident_four', ('input', 'out', 'i32', 'i32'), flags + ('-DCONV4_PACK_ONLY',)),
-        ))
+        types = {'state': np.ndarray[(IN_OBJ,), np.dtype[bfloat16]],
+                 'output': np.ndarray[(OUT_OBJ,), np.dtype[bfloat16]],
+                 'params': np.ndarray[(PRM,), np.dtype[np.float32]], 'i32': np.int32}
+        include = default_aie_kernels()
+        kernels = declare_adam_kernels(source, types, include, native_pack=False)
+        # The publication fragment handles all requested projections via the
+        # map and DMA route. No per-direction or per-layout core variant links.
+        publish, = declare_kernels(source, {
+            **types, 'packed_in': np.ndarray[(CORE_IN // 2,), np.dtype[bfloat16]],
+            'packed_out': np.ndarray[(CORE_OUT // 2,), np.dtype[bfloat16]],
+        }, {'include': include}, (
+            KernelSpec('pack_resident_four', ('packed_in', 'packed_out', 'i32', 'i32'),
+                       ('-Oz', '-I{include}', '-DCONV4_PACK_ONLY')),
+        )).values()
+        kernels['pack_resident_four'] = publish
         for kernel in kernels.values():
             kernel.resolve()
 
         def bind(core, placement, column, row, done):
             layout = placement.core.stage(ENGINE)
             ie, iff, _, _, oe, of, _ = core.locks
-            inp = ArenaPort(core.arena, layout.frame('in'), iff, ie, core.cursors, 0)
-            out = ArenaPort(core.arena, layout.frame('out'), oe, of, core.cursors, 2)
+            inp, out = layout.frame('in'), layout.frame('out')
+            # Both engines use the ordinary state record ABI. The pack arena
+            # is larger, but its leading record matches that ABI exactly.
+            update_in = replace(inp, frame=FrameStorage('in', (IN_OBJ,), T.BF16))
+            update_out = replace(out, frame=FrameStorage('out', (OUT_OBJ,), T.BF16))
+
+            def transfer(kernel, src, dst, *args):
+                use_lock(iff, LockAction.AcquireGreaterEqual, value=1)
+                use_lock(oe, LockAction.AcquireGreaterEqual, value=1)
+                kernel(frame_view(core.arena, src), frame_view(core.arena, dst), *args)
+                use_lock(of, LockAction.Release, value=1)
+                use_lock(ie, LockAction.Release, value=1)
 
             def emit():
                 i32 = IntegerType.get_signless(32)
                 zero = arith.constant(i32, 0)
                 prm = frame_view(core.arena, layout.frame('params'))
-                mode, count = core.parameters[MODE_RTP], core.parameters[COUNT_RTP]
-                inp.reset(); out.reset()
-                scalars = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, mode, zero), has_else=True)
+                nwaves = core.parameters[WAVES_RTP]
+                scalars = scf.IfOp(arith.cmpi(arith.CmpIPredicate.eq, nwaves, zero), has_else=True)
                 with InsertionPoint(scalars.then_block):
-                    kernels[params](inp.acquire(1), prm)
-                    inp.release(1)
+                    use_lock(iff, LockAction.AcquireGreaterEqual, value=1)
+                    kernels['adam_params'](frame_view(core.arena, update_in), prm)
+                    use_lock(ie, LockAction.Release, value=1)
                     scf.yield_([])
                 with InsertionPoint(scalars.else_block):
-                    one = arith.constant(i32, 1)
-                    step_only = arith.cmpi(arith.CmpIPredicate.eq, mode, one)
-                    pack_only = arith.cmpi(arith.CmpIPredicate.eq, mode, arith.constant(i32, 2))
-                    wave_mode = arith.cmpi(arith.CmpIPredicate.eq, mode, arith.constant(i32, 3))
-                    nsteps = arith.select(pack_only, zero, count)
-                    npacks = arith.select(step_only, zero, arith.select(pack_only, count, core.parameters[PACKS_RTP]))
-                    nwaves = arith.select(wave_mode, core.parameters[WAVES_RTP], one)
+                    nsteps, npacks = core.parameters[COUNT_RTP], core.parameters[PACKS_RTP]
                     for _ in range_(nwaves):
                         for _ in range_(nsteps):
-                            kernels[update](inp.acquire(1), out.acquire(1), prm, zero)
-                            out.release(1)
-                            inp.release(1)
+                            transfer(kernels['adam_chunk'], update_in, update_out, prm)
                         packing = scf.IfOp(arith.cmpi(arith.CmpIPredicate.sgt, npacks, zero))
                         with InsertionPoint(packing.then_block):
-                            kernels['pack_resident_four'](inp.acquire(1), out.acquire(1),
-                                                          arith.constant(i32, MAX_CHUNKS * CHUNK), npacks)
-                            out.release(1)
-                            inp.release(1)
+                            transfer(publish, inp, out, arith.constant(i32, MAX_CHUNKS * CHUNK), npacks)
                             scf.yield_([])
                     scf.yield_([])
             return emit
         return PreparedEngine(tuple(kernels.values()), bind)
 
-    return ImageEngine(ENGINE, ENGINE + ':v2', StageStorage(ENGINE, slots, 0x2000),
+    return ImageEngine(ENGINE, ENGINE + ':v3', StageStorage(ENGINE, slots, 0x2000),
                        StageStorage(ENGINE, memories, 0), 64, WAVES_RTP + 1, 1, prepare)
 
 
@@ -408,23 +414,24 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
     def set_lock(col, row, lock, value):
         npu_write32(address=lock_value_address(col, row, lock), value=value)
 
-    def phase(mode, counts, packs=(), waves=1):
-        program.select_engine(ENGINE, active=lambda c, r: c < len(counts) and
-                              (counts[c][r] > 0 or bool(packs) and packs[c][r] > 0))
+    def phase(counts=(), packs=(), *, waves=1):
+        def count(rows, c, r):
+            return rows[c][r] if c < len(rows) else 0
+
+        program.select_engine(ENGINE, active=lambda c, r: c < columns if waves == 0 else
+                              bool(count(counts, c, r) or count(packs, c, r)))
         for col, cores in enumerate(array.cores):
             for row, core in enumerate(cores):
-                core.parameters[MODE_RTP] = mode
-                core.parameters[COUNT_RTP] = counts[col][row] if col < len(counts) else 0
-                if mode == 3:
-                    core.parameters[PACKS_RTP] = packs[col][row] if col < len(packs) else 0
-                    core.parameters[WAVES_RTP] = waves
+                core.parameters[COUNT_RTP] = count(counts, col, row)
+                core.parameters[PACKS_RTP] = count(packs, col, row)
+                core.parameters[WAVES_RTP] = waves
                 set_lock(col, row + 2, 4, 1)
                 set_lock(col, row + 2, 6, 1)
 
     def input_gate(mem):
         return Locks(mem.locks[0], mem.locks[1]), Locks(mem.locks[1], mem.locks[0])
 
-    phase(0, [(1,) * ROWS] * columns)
+    phase(waves=0)
     setup = []
     for c in range(columns):
         mem, shim = array.memory[c], array.shims[c]
@@ -579,7 +586,7 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
     for (signature, _), resident in cohorts.items():
         if signature is not None:
             counts, packs = resident[0][:2]
-            phase(3, counts, packs, len(resident))
+            phase(counts, packs, waves=len(resident))
             credits(counts, packs)
             update, packing = ResidentDmaWave(dma), ResidentDmaWave(dma)
             for _, _, u, uend, p, pend, _, _ in resident:
@@ -593,13 +600,13 @@ def emit(program, dma, s, controls, o, f, d, spec, complete, *, columns, map_off
         for counts, packs, u, uend, _, _, pack, transfer in resident:
             # Irregular tails can exceed the shared shim BD bank. Retain the
             # staged drains, each bounded to eight descriptors, for these waves.
-            phase(1, counts)
+            phase(counts)
             credits(counts, [(0,)*ROWS for _ in counts])
             tasks = configure(u)
             dma.start(*tasks)
             dma.retire_drained(tasks,[tasks[i] for i in uend])
             complete(())
-            phase(2, packs)
+            phase(packs=packs)
             credits([(0,)*ROWS for _ in packs], packs)
             tasks = configure(pack)
             dma.start(*tasks)

@@ -161,8 +161,11 @@ def emit_program(placement):
         array = replace(array, memory=(replace(first, locks=first.locks + locks), *array.memory[1:]))
     for column in range(8):
         flow(array.memory[column].tile, WireBundle.DMA, 3, array.shims[column], WireBundle.DMA, 1)
-    prepared = tuple(e.prepare() for e in placement.engines)
-    kernels = tuple(kernel for engine in prepared for kernel in engine.kernels)
+    from kernel_declarations import shared_kernel_scope
+
+    with shared_kernel_scope():
+        prepared = tuple(e.prepare() for e in placement.engines)
+    kernels = tuple(dict.fromkeys(kernel for engine in prepared for kernel in engine.kernels))
     completed = {}
     for column, cores in enumerate(array.cores):
         for row, binding in enumerate(cores):
