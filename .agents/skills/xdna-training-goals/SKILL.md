@@ -41,6 +41,23 @@ Before reporting an engine as done, check it against every incident above, not o
 - **Design-source edit (full recompile):** a change under `xdna_train/_designs/`, such as kernels, engines, fragments or replay emitters. It is normal plan work: catalogue composition, fragments that link only needed code, and automatic splitting of oversized unions are all part of the approved design. Edits are batched only because each one changes the design identity and recompiles every NPU program.
 - **Native change:** a host C++ change under `xdna_train/_native/`. It needs a rebuild of the native extension only.
 
+## Vocabulary (agreed with the user, 2026-12-01)
+
+Use these words with exactly these meanings in reports and plans.
+
+- **Step:** one training iteration (forward, loss, backward, optimizer).
+- **Launch:** one host call to the NPU. The host submits one instruction list and waits for completion. Logs call it `lazy dispatch`. A launch over the 2 MiB instruction limit is cut into pieces, and each piece counts as a launch.
+- **Engine:** an NPU program for one op family (conv forward, dW, Adam, copy, pack...). A **fragment** (attachment) is a small piece of code that rides inside another engine's pass (bias, activation, channel sums).
+- **Image (xclbin, context):** the compiled package of engines loaded on the NPU at once. Each image occupies one hardware context. A **switch** is a launch that needs a different image than the previous one.
+- **Chain:** several engines run back to back inside one launch, with data handed over on the NPU.
+- **Wave:** one repeat of the same data-movement template within a launch.
+- **Instruction words:** the size of a launch's instruction list. These are not commands streamed live by the host.
+- **Host packing:** the CPU rearranges data into an NPU layout. **NPU repacking:** an NPU pass that only changes layout (incident 5).
+- **Fallback:** an op that should run on the NPU but runs on the CPU.
+- **NPU busy:** the summed launch time of a step. **Host time (NPU idle):** step wall time minus NPU busy.
+- **Physical floor:** max(bytes moved / 32 GB/s, useful MACs / active-core peak) for a launch.
+- Avoid **"stage"**. It was used for both launch and chain.
+
 ## Working rules
 
 - One NPU process at a time, with a memory cap and the gate supervisor (journal fault watch, fail-fast on the first device fault). Give every compile and hardware run a stated budget.
@@ -50,3 +67,23 @@ Before reporting an engine as done, check it against every incident above, not o
 - Keep **written**, **built**, **host-tested** and **hardware-numerics-passed** distinct in every report.
 - Check suspected hardware limits against real evidence: linked code, data and memory-tile reports in the program cache. Do not argue from assumptions.
 - Record decisions and milestones in the plan files. Save durable lessons with the memory tools.
+
+## Hardware gate rules (learned 2026-11-30 … 12-01)
+
+- **Freeze both arms.** A (baseline) and B (candidate) each run from a frozen source and harness snapshot plus a pinned native build. Never point B at the live checkout: commits during a gate silently change B.
+- **Compile first, untimed.** A warm-up pass per build compiles everything. A timed arm that compiles anything is invalid. The program cache is keyed so that a second process on the same build compiles 0 programs (`a578720`). If it doesn't, treat it as a bug.
+- **Coverage fixtures run once per build** (strict numerics and fallback census). ABBA timing covers only the five zoo models, over a 12-step steady window. Step 1 is never timed.
+- **Timing conditions:** use the performance power profile and fixed physical cores. Sample competing CPU load during every arm and flag arms whose load differed. Measure CPU baselines with the same harness under the same profile; power-saver made them about 25% slower.
+- **Memory:** before each arm, check MemAvailable against the measured peak plus headroom. Run under a scoped systemd MemoryMax so a blowup is a named cgroup OOM, not a global kill.
+- **Validate inputs before NPU init.** Reference indexes, paths and configs are checked on the host before any hardware run, so a harness bug never costs a hardware run.
+- **During fixes, run focused checks on the affected model only.** Run the five-zoo gate plus ABBA once at the end of a group of fixes, reporting the TOP PRIORITY indicators.
+- **Never end a turn while a gate is running.** Block on it and report the result. Never start a second NPU process.
+
+## Measured hardware facts and performance method (2026-12-01)
+
+- **16 hardware contexts per process.** The 17th image load fails with `ENOSPC`. A step that uses more than 16 images reloads contexts every step (ResNet18: 24 images, 24 creates and destroys per step, 44.7 ms).
+- **16 KB of code per core.** Every worker of an image links every engine body of that image (`shared_program.py`, RTP-selected). Unions that exceed 16 KB split into more images, which means more switches.
+- **Launch costs:** about 0.22 ms on the same image, about 2.2 ms after a switch. One instruction word costs about 9 ns. Cutting a launch's words by 82% saved 3 ms of 79, so words are rarely the time sink. Words still must not grow with tensor size: buffer limits apply, and so does the host re-upload cost.
+- **AIE2P vector FP32** mul/add is not IEEE RNE even for normal inputs. Accumulation uses the accfloat contract (FP32 partials, one final BF16 RNE, fixed deterministic order). There is no fast exact-BF16 matmul (about 16 MAC/cycle emulated, against BFP16 at full rate), so convolutions use BFP16, except depthwise, which uses BF16 with FP32 accumulation.
+- **Shim limits:** 16 BDs and 4 queue entries per channel, a 1,023 wrap count and a 20-bit word stride. Use memtile data-layout transforms when a layout doesn't fit the shim.
+- **Method:** rank work by measured time over the physical floor, not by word counts or correlations. Attribute a slow launch with a matched stub in a focused fixture (same DMA and locks, compute removed) before fixing it. A cross-launch regression of ms against words is not causal evidence (the 27–37 ns/word fit was confounded).

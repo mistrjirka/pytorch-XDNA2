@@ -51,6 +51,8 @@ The rule and acceptance changes were agreed in conversation on 2026-11-21 ("I pr
 
 ## TOP PRIORITY (user, 2026-12-01): instruction streams must not grow with data size
 
+> **Read with the corrections below.** Later the same day, measurement showed that instruction words cost about 9 ns each and are not the main time sink. The user then set the priority order in START HERE: launches over their physical floor → host waits → ResNet18 structure (≤16 contexts) → instruction streams as a symptom → program switches. The rule that words must not grow with size, and the five indicators, stay as reporting requirements for every zoo receipt. The ≤100k words per step target was the agent's own estimate, not a user requirement.
+
 The user: "it's important to fix the issue where the list must not grow with the data size … this is horrible, the performance is bad; record the exact indicators we are trying to fix." This rule was agreed on 2026-11-21 and has been reported as "mostly fixed" since the static DMA audit. Measurement shows it is **not met**. Until the indicators below reach their targets, this item comes before new op coverage (ConvNeXt, Conv3d, etc.).
 
 **Measured baseline.** Steady step 7, build `944ea77`, arm B1. Source: `~/programy/torch-xdna2-evidence/gates/conv-census-next/final-abba/B1/B1/<model>/run.log`. Graph and data: `~/programy/torch-xdna2-evidence/gates/step-profile-20261201/`.
