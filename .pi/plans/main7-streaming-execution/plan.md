@@ -47,7 +47,7 @@ The rule and acceptance changes were agreed in conversation on 2026-11-21 ("I pr
 - **Workspace move** to `~/programovani/xdna/` (proposal: `~/programovani/xdna/notes/XDNA-REORG-PROPOSAL.md`). Root and layout approved. LLM experiments already moved to `~/programovani/xdna/llm/` (symlinks at the old paths). The torch move is still pending; do it only when no agent or NPU run is active.
 - Doc staleness audit: `~/programovani/xdna/notes/docs-staleness-20261201.md`. Misleading docs were marked in `41af5c5`, but `docs/usage.md` Placement still needs a rewrite.
 
-**Evidence locations.** Durable receipts are in `~/programy/torch-xdna2-evidence/gates/<run>/`. `~/.cache/torch-xdna2` is scratch. The Python with torch is `/home/jirka/programovani/magistr/nis/.venv/bin/python`.
+**Locations (moved 2026-12-01; old `~/programy/...` paths are symlinks).** Working copy: `~/programovani/xdna/torch/wt/packed-layout`. Git store: `~/programovani/xdna/torch/repo`. Durable receipts: `~/programovani/xdna/torch/evidence/gates/<run>/`. Workspace map: `~/programovani/xdna/README.md`. `~/.cache/torch-xdna2` is scratch. The Python with torch is `/home/jirka/programovani/magistr/nis/.venv/bin/python`.
 
 ## TOP PRIORITY (user, 2026-12-01): instruction streams must not grow with data size
 
