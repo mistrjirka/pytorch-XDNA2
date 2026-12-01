@@ -75,7 +75,7 @@ int main(){
   }
 }
 '''.replace('COUNTS',counts)
-        cases=[(ci,co,k,t,s,m) for ci,co in [(3,64),(65,129)] for k in (1,3) for t in (0,1)
+        cases=[(ci,co,k,t,s,m) for ci,co in [(3,64),(32,32),(65,129)] for k in (1,2,3,4) for t in (0,1)
                for s in (9,10) for m in ((0,3) if k==3 else (0,))]
         with tempfile.TemporaryDirectory() as directory:
             cpp=Path(directory)/'packing.cpp'
@@ -100,6 +100,20 @@ int main(){
             self.assertEqual(tuple(map(int,next(lines).split())),tiles[0].header)
             self.assertEqual(tuple(map(int,next(lines).split())),tiles[-1].header)
         self.assertEqual(list(lines),[])
+
+    def test_plain_spatial_objects_keep_tap_order_and_dy_flip(self):
+        for k in (2,4):
+            taps=k*k
+            for transpose in (False,True):
+                slot=9 if transpose else 10  # plain readers do not load a dX prologue
+                objects=weight_objects(65,65,k,transpose,slot)
+                prologue=int(not transpose)
+                self.assertEqual(len(objects.slots),2*taps)
+                for chunk,tap in itertools.product(range(2),range(taps)):
+                    expected=chunk*(taps+prologue)+prologue+(taps-1-tap if transpose else tap)
+                    self.assertEqual(objects.slots[chunk,tap],expected)
+                with self.assertRaisesRegex(ValueError,'unsupported parameter object recipe'):
+                    ParameterPack(32,32,k,int(transpose),count=1,slot=slot,stride2=1,objects=1)
 
     def test_stream_windows_and_header_padding(self):
         request=ParameterPack(3,17,3,count=3)

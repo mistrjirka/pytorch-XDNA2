@@ -315,9 +315,10 @@ inline Layout layout(Shape shape,bool transpose,int64_t slot,int64_t stride2,
   }
   if(order!=parameter_matrix::StateOrder::Flat) throw std::invalid_argument("tiled P requires a mapped packing recipe");
   shape.validate();
-  if(shape.kernel!=1 && shape.kernel!=3)
-    throw std::invalid_argument("original flat packing requires1x1 or3x3 weights");
-  if((slot!=9 && slot!=10) || stride2<0 || stride2>65 || (transpose && shape.kernel==1 && stride2) ||
+  if(shape.kernel>4)
+    throw std::invalid_argument("original flat packing has at most16 taps per coefficient frame");
+  if((slot!=9 && slot!=10) || stride2<0 || stride2>65 || (stride2 && shape.kernel!=1 && shape.kernel!=3) ||
+     (transpose && shape.kernel==1 && stride2) ||
      (!transpose && stride2!=0 && stride2!=1 && stride2!=3 && stride2!=5 && stride2!=7))
     throw std::invalid_argument("invalid flat weight object mode");
   const int64_t n=transpose?shape.cin:shape.cout,k=transpose?shape.cout:shape.cin;
@@ -328,7 +329,8 @@ inline Layout layout(Shape shape,bool transpose,int64_t slot,int64_t stride2,
                       adam_layout::s2_fwd_objects(chunks,stride2,taps)+2;
   else {
     const bool pro=transpose?slot==10:!stride2 || (stride2&2);
-    const int64_t per=transpose?slot:shape.kernel==3?10:1+int64_t(pro);
+    const int64_t per=shape.kernel==1 || shape.kernel==3 ? (transpose?slot:shape.kernel==3?10:1+int64_t(pro))
+                                                       : shape.kernel*shape.kernel+int64_t(pro);
     objects=adam_layout::layout_product(chunks,per)+(transpose?13:4);
   }
   const int64_t tiles=adam_layout::layout_product((n+7)/8,(k+15)/16);

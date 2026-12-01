@@ -93,7 +93,8 @@ class ParameterPack:
             raise ValueError('invalid four-phase packing mode')
         if self.objects not in (0,1) or self.slot not in (9,10):
             raise ValueError('invalid parameter object layout')
-        if not self.projection and self.objects and (self.kernel not in (1,3) or self.stride2>65 or
+        if not self.projection and self.objects and (not 1 <= self.kernel <= 4 or self.stride2>65 or
+                             (self.stride2 and self.kernel not in (1,3)) or
                              (self.transpose and self.kernel==1 and self.stride2) or
                              (not self.transpose and self.stride2 not in (0,1,3,5,7))):
             raise ValueError('unsupported parameter object recipe')

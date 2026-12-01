@@ -107,8 +107,8 @@ def consumer_chunks(channels):
 
 
 def weight_objects(cin, cout, kernel, transpose=False, slot=10, stride2=0, phase_slots=None):
-    if kernel not in (1,3) or slot not in (9,10) or stride2 < 0 or (transpose and kernel==1 and stride2):
-        raise ValueError('window object packing requires a declared1x1 or3x3 matrix')
+    if not 1 <= kernel <= 4 or slot not in (9,10) or stride2 < 0 or (stride2 and kernel not in (1,3)) or (transpose and kernel==1 and stride2):
+        raise ValueError('unsupported window object geometry (at most16 plain taps)')
     n,k=(cin,cout) if transpose else (cout,cin)
     chunks=consumer_chunks(k)
     if kernel==3 and stride2:
@@ -122,9 +122,13 @@ def weight_objects(cin, cout, kernel, transpose=False, slot=10, stride2=0, phase
         objects=used+(13 if transpose else 2)
     else:
         pro=(slot==10) if transpose else (not stride2 or bool(stride2&2))
-        per=slot if transpose else 10 if kernel==3 else 1+int(pro)
-        slots={(ch,t):ch*per+(4 if transpose and kernel==1 else 8-t if transpose else t)+int(pro)
-               for ch in range(chunks) for t in range(kernel*kernel)}
+        taps=kernel*kernel
+        # Original B-object order: channel chunk, then spatial tap. The
+        # backward object reverses the tap order; its optional prologue is
+        # still the first slot. Keep the legacy centre-only dX slot for K1.
+        per=(slot if transpose else 10 if kernel==3 else 1+int(pro)) if kernel in (1,3) else taps+int(pro)
+        slots={(ch,t):ch*per+(4 if transpose and kernel==1 else taps-1-t if transpose else t)+int(pro)
+               for ch in range(chunks) for t in range(taps)}
         objects=chunks*per+(13 if transpose else 4)
     return WeightObjects((n+127)//128,objects,dict(slots))
 

@@ -3,6 +3,7 @@
 import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -22,7 +23,7 @@ from generic_streams import Session,Stream
 parser=argparse.ArgumentParser()
 parser.add_argument('--root',type=Path,required=True)
 parser.add_argument('--prepare-only',action='store_true')
-parser.add_argument('--case',choices=('records','mapped','mapped_one','pixels'),default='records')
+parser.add_argument('--case',choices=('records','mapped','mapped_one','pixels','spatial'),default='records')
 args=parser.parse_args()
 request=ProgramRequest((ParameterPackRequest(),))
 if args.case=='pixels':
@@ -33,6 +34,9 @@ if args.case=='pixels':
                          projection='pixels',pixel_channels=channels,pixels=pixels,objects=1)
             total=ParameterPack(**options,count=1).tile_count
             specs.extend(ParameterPack(**options,first=first,count=min(32,total-first)) for first in range(0,total,32))
+elif args.case=='spatial':
+    specs=[ParameterPack(32,32,k,transpose,count=8,objects=1,slot=9 if transpose else 10)
+           for k in (2,4) for transpose in (0,1)]
 elif args.case=='mapped_one':
     specs=[ParameterPack(3,17,5,projection='columns',objects=1,count=1)]
 elif args.case=='mapped':
@@ -60,10 +64,13 @@ if args.prepare_only:
     def build(spec):
         flags=[item for name in ('cin','cout','kernel','transpose','first','count','objects','slot','stride2','projection','stride','padding','pixel_channels','pixels')
                if getattr(spec,name)!='' for item in ('--'+name.replace('_','-'),str(getattr(spec,name)))]
-        done=subprocess.run(command+flags,capture_output=True,text=True)
+        log=args.root/'compiler'/f'{spec.key}.log'
+        log.parent.mkdir(parents=True,exist_ok=True)
+        with log.open('w') as stream:
+            done=subprocess.run(command+flags,stdout=stream,stderr=subprocess.STDOUT,text=True)
         if done.returncode:
-            raise RuntimeError(done.stdout[-4000:]+done.stderr[-4000:])
-        result=json.loads(done.stdout.strip().splitlines()[-1])
+            raise RuntimeError(f'parameter pack build exited {done.returncode}; see {log}')
+        result=json.loads(log.read_text().strip().splitlines()[-1])
         assert result['key']==spec.key and Path(result['directory'])==directory,result
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(build,specs))
@@ -162,10 +169,14 @@ for i,spec in enumerate(specs):
                 expected=references[band.tap//9][band.n//128,band.k_group//8,band.tap%9,at:at+band.length]
                 actual=got[j*spec.output_bytes+band.source:j*spec.output_bytes+band.source+band.length]
                 assert np.array_equal(actual,expected),('record',i,replay,j,band,actual.tolist(),expected.tolist())
+                if expected_objects is not None:
+                    offset=spec.object_layout().band_offset(band)
+                    expected_objects[offset:offset+band.length]=expected
         if spec.objects:
             assert np.array_equal(got[spec.packed_offset:spec.result_bytes],expected_objects),('object scatter',i,replay)
             assert not got[len(spec.tiles)*spec.output_bytes:32*spec.output_bytes].any(),('inactive core',i,replay)
         assert np.array_equal(program.get(sbo,len(state)),state),('state changed',i,replay)
         assert np.array_equal(program.get(hbo,len(headers),np.uint8),headers),('header changed',i,replay)
         assert not program.get(xbo,INPUT_WORDS*2,np.uint8).any(),('zero template changed',i,replay)
-    print('PARAMETER PACK PASS',i,spec.cin,spec.cout,spec.kernel,spec.transpose,flush=True)
+    print('PARAMETER PACK PASS',i,spec.cin,spec.cout,spec.kernel,spec.transpose,
+          sha256(got[:spec.result_bytes]).hexdigest(),flush=True)
