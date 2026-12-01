@@ -31,6 +31,8 @@ Each of these passed every numerics gate and was only caught by timing or by the
 
 6. **Mode-multiplexed engines (2026-11-26).** One engine (`float_loss`, `float_reduce`) carried unrelated ops (BF16 add, ReLU backward, Adam widen, column sums, dW compact, casts, maps) as RTP-selected loops in one generated core body. Every image paid for every mode's control code (`core_0_2` 3.4–7.6 KB of 16 KB), so unions overflowed and split. Rule: one op family per engine or fragment; an image links only the modes it runs.
 
+7. **"Fixed" reported from an audit, not from measurement (2026-12-01).** Incident 1 was reported as mostly fixed after the static DMA audit. Yet steady steps still sent 3.4–10.9M instruction words in 34–113 launches, with launches up to 523k words. Removing host packs also moved the same work onto the NPU every step (`parameter_pack`), where the host-pack count no longer showed it. Rule: every zoo receipt reports the indicators in the plan's "TOP PRIORITY" section (words per launch and per step, launches, distinct images, NPU busy vs ideal math, NPU idle, steady repack launches). An engine is not done while its words grow with tensor size at two sizes. Removing host work is not done if the same work reappears as a per-step NPU pass.
+
 Before reporting an engine as done, check it against every incident above, not only the one being fixed.
 
 ## Terminology (avoid the recurring debate)
