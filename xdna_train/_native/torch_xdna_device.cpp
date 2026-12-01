@@ -76,6 +76,7 @@
 #include "window_stream.h"
 #include "window_inputs.h"
 #include "spatial_window.h"
+#include "grouped_spatial.h"
 #include "output_storage.h"
 #include "row_padding.h"
 #include "execution_pipeline.h"
@@ -12761,6 +12762,7 @@ ChainDryRun& chain_dry_run() {
 #include "tiled_pool_execution.inc"
 #include "spatial_window_execution.inc"
 #include "spatial_dw_execution.inc"
+#include "grouped_spatial_execution.inc"
 #include "max_pool_stripe_execution.inc"
 #include "tiled_pool_backward_execution.inc"
 #include "adaptive_pool_execution.inc"
@@ -13541,6 +13543,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   std::map<size_t,step_graph::Read> tiled_pools;
   std::map<size_t,spatial_window::Geometry> spatial_convolutions, spatial_backwards;
   std::map<size_t,dw_stream::Shape> spatial_weight_gradients;
+  std::map<size_t,grouped_spatial::Geometry> grouped_forwards, grouped_backwards, grouped_weight_gradients;
   std::map<size_t,std::array<step_graph::Read,3>> tiled_pool_backwards;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_pools;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_float_pools;
@@ -13628,6 +13631,9 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       spatial_convolutions=plan.spatial_convolutions;
       spatial_backwards=plan.spatial_backwards;
       spatial_weight_gradients=plan.spatial_weight_gradients;
+      grouped_forwards=plan.grouped_forwards;
+      grouped_backwards=plan.grouped_backwards;
+      grouped_weight_gradients=plan.grouped_weight_gradients;
       tiled_pool_backwards=plan.tiled_pool_backwards;
       stripe_pools=plan.stripe_pools;
       adaptive_pools=plan.adaptive_pools;
@@ -13764,6 +13770,13 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       prepared.emplace(node,spatial_window_exec::prepare(node,shape,order,provenance,&lazy));
     for(const auto& [node,shape]:spatial_weight_gradients)
       prepared.emplace(node,spatial_dw_exec::prepare(node,shape,order,provenance,lazy));
+    using grouped_spatial::Pass;
+    for(const auto& [node,shape]:grouped_forwards)
+      prepared.emplace(node,grouped_spatial_exec::prepare(node,shape,Pass::Forward,order,provenance,lazy));
+    for(const auto& [node,shape]:grouped_backwards)
+      prepared.emplace(node,grouped_spatial_exec::prepare(node,shape,Pass::InputGradient,order,provenance,lazy));
+    for(const auto& [node,shape]:grouped_weight_gradients)
+      prepared.emplace(node,grouped_spatial_exec::prepare(node,shape,Pass::WeightGradient,order,provenance,lazy));
     for(const auto& [node,reads]:tiled_pool_backwards)
       prepared.emplace(node,tiled_pool_backward_exec::prepare(node,reads,
           reads[2].producer && tiled_pools.count(*reads[2].producer),order,provenance));

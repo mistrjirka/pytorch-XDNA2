@@ -153,6 +153,16 @@ def _tiny_k4():
     return m, lambda g: (torch.randn(2, 3, 16, 16, generator=g), torch.ones(2, 32, 10, 10)), lambda x, _: x.sum()
 
 
+def _mobile_depthwise():
+    def block(stride):
+        return [nn.Conv2d(128, 128, 3, stride=stride, padding=1, groups=128, bias=False),
+                nn.Conv2d(128, 128, 1, bias=False), nn.BatchNorm2d(128), nn.ReLU()]
+
+    # The pointwise stem supplies a resident raster to the first block.
+    model = nn.Sequential(nn.Conv2d(128, 128, 1, bias=False), *block(1), *block(2))
+    return model, lambda g: (torch.randn(1, 128, 16, 16, generator=g), torch.ones(1, 128, 8, 8)), lambda x, _: x.sum()
+
+
 class _EmbedBag(nn.Module):
     def __init__(self):
         super().__init__()
@@ -187,6 +197,7 @@ MODELS = {
     "conv1d_audio": _conv1d_audio,
     "conv_autoencoder": _conv_autoencoder,
     "tiny_k4": _tiny_k4,
+    "mobile_depthwise": _mobile_depthwise,
     "embedding": _embedding,
     "style_net": _style_net,
 }
