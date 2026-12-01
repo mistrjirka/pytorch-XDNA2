@@ -33,6 +33,24 @@ def emit_coefficients(ports, coefficients):
         ports.objects.release(1)
 
 
+def emit_spatial_windows(windows, weights, tiles, kernels, rtp):
+    from aie.dialects.arith import index_cast
+    from aie.iron.controlflow import range_
+    from aie.ir import IntegerType
+
+    i32 = IntegerType.get_signless(32)
+    for band in range_(rtp[0]):
+        tile = tiles.acquire(1)
+        window = windows.acquire(1)
+        kernels['zero_spatial_tile'](tile)
+        for tap in range_(rtp[10]*rtp[10]):
+            coefficient = weights.acquire(1)
+            kernels['spatial_window_mac'](window, coefficient, tile, index_cast(i32,tap), rtp, index_cast(i32,band))
+            weights.release(1)
+        windows.release(1)
+        tiles.release(1)
+
+
 def emit_tap_walk(ports, zero, matmul, groups, tap_classes, prologue=None, epilogue=None,
                   epilogue_count=None, statistics=None, finish=None, *, carry=None,
                   count_override=None, ordinary_count=None, release=None):

@@ -15,8 +15,7 @@ from dma_program import DmaLocks
 import split_transfers as transfers
 from stage_barriers import worker_completion
 from stage_storage import StoragePlan, plan_stage_storage, require_integer
-from window_stage import (K, WIN, WINDOW_ELEMENTS, OBJECT_RECORDS, TILE_ELEMENTS, OBJ, WINDOW, PARTS, PART_FREE_LOCK,
-                          PART_FULL_LOCK, window_storage)
+from window_stage import K, OBJECT_RECORDS, OBJ, PART_FREE_LOCK, PART_FULL_LOCK, window_storage
 from aie.dialects.aie import DMAChannelDir as D
 from aie.dialects.aiex import npu_write32
 
@@ -89,12 +88,18 @@ def block_operand_remap(block, *, include_base=False):
     return remap
 
 
-def create_window_stream(*, placement=None, **stream):
+def create_window_stream(*, placement=None, schedule=None, stage_name='window', tile_rows=cw.M_CORE,
+                         window_rows=cw.WIN_ROWS, **stream):
+    WIN = window_rows
+    WINDOW_ELEMENTS, TILE_ELEMENTS = cw.ROWS*WIN*K, cw.ROWS*tile_rows*cw.N
+    WINDOW = WIN*K*2
+    PARTS = tile_rows*cw.N*2//1024
     bound = inspect.signature(cw.stream_schedule).bind(**stream)
     bound.apply_defaults()
     stream = bound.arguments
     stream['shared_transport'] = True
-    schedule = cw.stream_schedule(**stream)
+    if schedule is None:
+        schedule = cw.stream_schedule(**stream)
     blocks = stream['block_replay']
     group_span = 0
     if blocks:
@@ -132,10 +137,11 @@ def create_window_stream(*, placement=None, **stream):
     epi_objects = schedule.epi_resident_objects
     if placement is None:
         window_core, window_memory, persistent = window_storage(sum_ingress=schedule.sum_second_ingress,
-                                                               epi_ingress=bool(epi_objects))
+                                                               epi_ingress=bool(epi_objects), stage_name=stage_name,
+                                                               tile_rows=tile_rows,window_rows=window_rows)
         placement = WindowPlacement(plan_stage_storage((window_core,), persistent_bytes=persistent),
                                     plan_stage_storage((window_memory,), persistent_bytes=0, capacity_bytes=524288))
-    cc, mc = placement.core.stage("window"), placement.memory.stage("window")
+    cc, mc = placement.core.stage(stage_name), placement.memory.stage(stage_name)
 
     def transferred(op):
         """Elements (B: records) one shim op moves."""
@@ -252,7 +258,7 @@ def create_window_stream(*, placement=None, **stream):
         slab = mc.frame('epi_b')
         if epi_loop:
             mi = mc.frame('in')
-            x_end = mi.offset + stream['chunks']*(WIN+(cw.ROWS-1)*cw.M_CORE)*K*2
+            x_end = mi.offset + stream['chunks']*(WIN+(cw.ROWS-1)*tile_rows)*K*2
             b_base = max(slab.offset, x_end)
             if slab.offset != mi.end or b_base + 14*OBJ > slab.end or epi_objects > 28:
                 raise ValueError('K3 epilogue needs contiguous X plus two seven-object B slots')
@@ -345,7 +351,7 @@ def create_window_stream(*, placement=None, **stream):
             part, row_bytes = mi.frame.frame_bytes // 4, mo.frame.frame_bytes // 4
             if epi_pair or epi_wide_k:
                 mi1 = next(f for f in mc.frames if f.frame.name in ('sum_in', 'epi_xe'))
-                x_rows, xe_rows = WIN+(cw.ROWS-1)*cw.M_CORE, WIN//2+(cw.ROWS-1)*cw.M_CORE
+                x_rows, xe_rows = WIN+(cw.ROWS-1)*tile_rows, WIN//2+(cw.ROWS-1)*tile_rows
                 x_bytes = x_windows*x_rows*K*2
                 xe_bytes = 2*xe_rows*K*2 if epi_pair else mi1.frame.frame_bytes
                 if x_bytes > (b_base-mi.offset if epi_loop else mi.frame.frame_bytes) or xe_bytes > mi1.frame.frame_bytes:
@@ -379,11 +385,11 @@ def create_window_stream(*, placement=None, **stream):
                         stride = K*2 if epi_pair else K*2*x_windows
                         base = mi.offset + source*(x_rows*K*2 if epi_pair else K*2)
                         dims = None if epi_pair else ((WIN, stride), (K*2, 1))
-                        return [frame(memory.arena, WINDOW, base+row*cw.M_CORE*stride,
+                        return [frame(memory.arena, WINDOW, base+row*tile_rows*stride,
                                       DmaLocks(ml[1], ml[0]), dims=dims,
                                       packet=(0, transfers.PACKET_ROWS[row])) for row in range(cw.ROWS)]
                     if epi_pair:
-                        return [frame(memory.arena, WINDOW, mi1.offset+row*cw.M_CORE*K*2,
+                        return [frame(memory.arena, WINDOW, mi1.offset+row*tile_rows*K*2,
                                       DmaLocks(ml[11], ml[10]),
                                       dims=((2, xe_rows*K*2), (WIN//2, K*2), (K*2, 1)),
                                       packet=(0, transfers.PACKET_ROWS[row])) for row in range(cw.ROWS)]
@@ -428,7 +434,7 @@ def create_window_stream(*, placement=None, **stream):
                             for half in range(2) for row in range(cw.ROWS)]
                 tasks += slot_tasks(('C', column), memory.tile, D.MM2S, 1, tiles, mo.frame.depth, epi_output)
             elif not raster:
-                mdims = ((cw.M_CORE, cw.NH * 2), (2, cw.M_CORE * cw.NH * 2), (cw.NH * 2, 1)) if schedule.interleave_c and not save_carry else None
+                mdims = ((tile_rows, cw.NH * 2), (2, tile_rows * cw.NH * 2), (cw.NH * 2, 1)) if schedule.interleave_c and not save_carry else None
                 tasks += slot_tasks(("C", column), memory.tile, D.MM2S, 1, tiles, mo.frame.depth, lambda slot: [
                     frame(memory.arena, row_bytes, mo.slot_offset(slot) + row * row_bytes,
                           DmaLocks(ml[3 + 2 * row], ml[2 + 2 * row]), mdims)
@@ -906,8 +912,8 @@ def create_window_stream(*, placement=None, **stream):
                         col = op.fifo[1]
                         mem = array.memory[col]
                         mo = mc.frame('out')
-                        rows = cw.M_CORE if op.fifo[0] == 'PC' else raster.half_pitch
-                        tile_bytes = cw.M_CORE*cw.N*2
+                        rows = tile_rows if op.fifo[0] == 'PC' else raster.half_pitch
+                        tile_bytes = tile_rows*cw.N*2
                         if raster.lanes == cw.N:
                             # Keep each core's slot until its second half has
                             # drained. The max transfer returns the full token
@@ -922,7 +928,7 @@ def create_window_stream(*, placement=None, **stream):
                         else:
                             frames = [frame(mem.arena, rows*cw.N*2, mo.offset+row*tile_bytes,
                                   DmaLocks(mem.locks[3+2*row], mem.locks[2+2*row]),
-                                  ((rows, cw.NH*2), (2, cw.M_CORE*cw.NH*2), (cw.NH*2, 1)))
+                                  ((rows, cw.NH*2), (2, tile_rows*cw.NH*2), (cw.NH*2, 1)))
                                       for row in range(cw.ROWS)]
                         capture(mem.tile, D.MM2S, 1, frames, repeat_count=op.tap.sizes[0]-1)
                     if last:

@@ -95,6 +95,22 @@ def create_program_stream(request, family, options):
                 engine.name,dma,args[4],marker_offset//4,element_bytes=4,upstream=tasks))
         return ProgramStream(spec.key,types,emit)
 
+    if engine.name=='spatial_window':
+        from spatial_window import SpatialStream
+        from window_stream import BufferTarget, WindowBuffers, WindowPlacement, create_window_stream
+        shape=SpatialStream(**bind_stream_options(SpatialStream,options))
+        key, recipe=shape.describe()
+        descriptor=create_window_stream(**recipe)
+        def emit(program,dma,x,b,c,xe,s):
+            program.select_engine(engine.name)
+            placement=WindowPlacement(program.placement.core,program.placement.memory)
+            targets=WindowBuffers(*(BufferTarget(arg) for arg in (x,b,c,xe,s)))
+            create_window_stream(placement=placement,**recipe).emit(
+                program.array,dma,program.completed,targets,
+                complete=lambda tasks: program.complete_stage(engine.name,dma,s,marker_offset//2,
+                                                               element_bytes=2,upstream=tasks))
+        return ProgramStream('spatial_window_'+key,descriptor.argument_types,emit)
+
     if isinstance(engine, WindowRequest):
         from dense_sample_stream import FIELDS as SAMPLE_FIELDS, emit_sample_stream, sample_key, sample_spec
         if isinstance(options, dict) and set(SAMPLE_FIELDS) & options.keys():
@@ -1001,6 +1017,10 @@ def main():
     parser.add_argument("--request", required=True, help="program request as JSON from the catalogue")
     parser.add_argument("--keep-prj", action="store_true")
     kinds = parser.add_subparsers(dest="family", required=True)
+    spatial=kinds.add_parser('spatial_window')
+    from spatial_window import SpatialStream
+    for name in inspect.signature(SpatialStream).parameters:
+        spatial.add_argument('--'+name.replace('_','-'),type=str if name=='bands' else int,required=True)
     kinds.add_parser('float_reduce').add_argument('--loss-reduce', required=True)
     kinds.add_parser('float_mean').add_argument('--reduce-mean', type=int, required=True)
     kinds.add_parser('adaptive_sweep').add_argument('--sweep', required=True)

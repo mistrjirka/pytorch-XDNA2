@@ -35,7 +35,7 @@ _PROGRAM_SOURCES = {
 # The generic image can contain any registered engine. Source identity and
 # stream ABI include the complete adapter/compiler dependency set.
 _PROGRAM_SOURCES["shared_program"] = tuple(dict.fromkeys((
-    "shared_engines.py", "program_catalogue.py", "program_streams.py", "dw_flat_output.py", "raw_flat_copy.py", "state_parameter_input.py", "state_gradient_input.py", "state_input_copy.py", "row_copy.py", "flat_weight_pack.py", "mapped_weight_pack.py", "parameter_pack.py", "state_rows.py", "row_gradient.py", "field_gradient.py", "bf16_gradient.py", "raw_gradient.py", "image_linear_transport.py", "gradient_norm.py", "gradient_norm_bits.h", "fp32_bf16_bits.h", "pack_flat_kernel.cc", "program_outcome.py", "window_shared.py", *_PROGRAM_SOURCES["window_shared"],
+    "shared_engines.py", "program_catalogue.py", "program_streams.py", "spatial_window.py", "dw_flat_output.py", "raw_flat_copy.py", "state_parameter_input.py", "state_gradient_input.py", "state_input_copy.py", "row_copy.py", "flat_weight_pack.py", "mapped_weight_pack.py", "parameter_pack.py", "state_rows.py", "row_gradient.py", "field_gradient.py", "bf16_gradient.py", "raw_gradient.py", "image_linear_transport.py", "gradient_norm.py", "gradient_norm_bits.h", "fp32_bf16_bits.h", "pack_flat_kernel.cc", "program_outcome.py", "window_shared.py", *_PROGRAM_SOURCES["window_shared"],
     "dense_state_order.py", "dense_state_ingress.py", "dense_state_ingress_kernel.cc",
     "halfword_copy.py", "halfword_copy_kernel.cc", "halfword_leaky_vector.h", "halfword_bits.h", "affine_word_copy.py",
     "adaptive_pool_stream_bits.h", "adaptive_pool_sweep.h", "adaptive_pool_sweep.py", "copy_engine.py", "dma_zero.py", "halfword_copy_rows.py", "halfword_raster_rows.py",

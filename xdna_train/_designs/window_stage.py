@@ -10,7 +10,7 @@ import conv3x3w as cw
 from arena_port import ArenaPort, frame_view
 from stage_storage import FrameStorage, StageStorage, StorageType as T, align_up, require_integer
 from window_kernels import declare_window_kernels
-from window_worker import WORKER_KERNELS, create_window_worker
+from window_worker import WORKER_KERNELS, create_window_worker, emit_spatial_windows
 from aie.dialects.aie import LockAction, buffer, lock, use_lock
 from aie.dialects.aiex import v8bfp16ebs8
 
@@ -56,28 +56,28 @@ EPI_B_OBJECTS = 21
 
 
 def window_storage(*, sum_elements=SUMS[0], outputs=False, sum_ingress=False, epi_ingress=False,
-                   parameter_count=PARAMETERS):
+                   parameter_count=PARAMETERS, tile_rows=cw.M_CORE, window_rows=WIN, stage_name='window'):
     require_integer(sum_elements, "window sum elements", minimum=4)
     frames = (
-        FrameStorage("in", (WIN, K), T.BF16, 1),
+        FrameStorage("in", (window_rows, K), T.BF16, 1),
         FrameStorage("second", (K, cw.N // 8), T.BFP8, 2),
-        FrameStorage("out", (cw.M_CORE, cw.N), T.BF16, 1))
+        FrameStorage("out", (tile_rows, cw.N), T.BF16, 1))
     if outputs:
         frames += (FrameStorage("export_part", (EXPORT_PART,), T.BF16, 1),)
-    core = StageStorage("window", frames, 0xA00)
+    core = StageStorage(stage_name, frames, 0xA00)
     memory_frames = (
-        FrameStorage("in", (cw.ROWS * WIN, K), T.BF16, 1),
+        FrameStorage("in", (cw.ROWS * window_rows, K), T.BF16, 1),
         FrameStorage("second", (K, cw.N // 8), T.BFP8, 2),
-        FrameStorage("out", (TILE_ELEMENTS,), T.BF16, 1))
+        FrameStorage("out", (cw.ROWS*tile_rows*cw.N,), T.BF16, 1))
     if sum_ingress or epi_ingress:
         # The two uses of input 5 are stage-exclusive.
-        memory_frames += (FrameStorage('sum_in' if sum_ingress else 'epi_xe', (cw.ROWS*WIN, K), T.BF16, 1),)
+        memory_frames += (FrameStorage('sum_in' if sum_ingress else 'epi_xe', (cw.ROWS*window_rows, K), T.BF16, 1),)
     if epi_ingress:
         # K3 borrows the beginning of the resident-B range for the wider X
         # slab; the rest is split between its alternating B receives.
         memory_frames = (memory_frames[0], FrameStorage('epi_b', (EPI_B_OBJECTS*K, cw.N//8), T.BFP8, 1),
                          *memory_frames[1:])
-    memory = StageStorage('window', memory_frames, 0)
+    memory = StageStorage(stage_name, memory_frames, 0)
     memory_bytes = sum(f.stride * f.depth for f in memory_frames)
     if memory_bytes > 512 * 1024:
         raise ValueError(f'standalone window memory tile needs {memory_bytes} bytes (limit 524288)')
@@ -107,14 +107,14 @@ class WindowPort(ArenaPort):
 
 
 class TilePort(ArenaPort):
-    """An output tile whose DMA drains it in PARTS runs."""
+    """An output tile whose DMA drains it in 1024-byte runs."""
 
     def acquire(self, count):
-        use_lock(self.acquire_lock, LockAction.AcquireGreaterEqual, value=PARTS)
+        use_lock(self.acquire_lock, LockAction.AcquireGreaterEqual, value=self.placement.frame.frame_bytes//1024)
         return frame_view(self.arena, self.placement, 0)
 
     def release(self, count):
-        use_lock(self.release_lock, LockAction.Release, value=PARTS)
+        use_lock(self.release_lock, LockAction.Release, value=self.placement.frame.frame_bytes//1024)
 
 
 class DispatchGate:
@@ -186,6 +186,10 @@ class BoundWindowCore:
             else:
                 self.worker(*arguments, outputs=self._outputs(oe))
 
+        if 'spatial_window_mac' in self.kernels:
+            gate.wait_for_value(1)
+            emit_spatial_windows(xp, bp, cp, self.kernels, self.binding.parameters)
+            return
         if 'dense_window_mac' not in self.kernels:
             ordinary(gate)
             return

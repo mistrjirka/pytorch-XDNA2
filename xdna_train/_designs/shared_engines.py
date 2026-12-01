@@ -1,5 +1,6 @@
 """Image adapters for existing engines, without replacing their arithmetic."""
 from shared_program import ImageEngine, PreparedEngine
+from spatial_window import spatial_window_engine
 
 
 def window_engine(selection=None, *, program="base"):

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "conv_input_geometry.h"
+#include "parameter_matrix.h"
 #include "window_inputs.h"
 
 #include <algorithm>
@@ -32,6 +33,30 @@ struct Plan {
   int64_t input_rows = 0, read_rows = 0;
   int64_t row_stride = 0, wave_count = 0;
   std::array<Wave, kMaxWaves> waves{};
+
+  std::string bands() const {
+    std::string out;
+    for(int64_t i=0;i<wave_count;++i) {
+      if(i) out+=',';
+      out+=std::to_string(waves[i].groups);
+      for(auto base:waves[i].base) out+=':'+std::to_string(base);
+    }
+    return out;
+  }
+  std::string key(int64_t cin,int64_t cout) const {
+    std::string out;
+    for(auto field:{geometry.batch,geometry.in_height,geometry.in_width,geometry.kernel,geometry.stride,
+                    geometry.padding,row_stride,cin,cout,group_advance})
+      out+=std::to_string(field)+'_';
+    return out+parameter_matrix::compact_key(bands());
+  }
+  std::string args(int64_t cin,int64_t cout) const {
+    const auto n=[](auto value){return std::to_string(value);};
+    return "--batch "+n(geometry.batch)+" --height "+n(geometry.in_height)+" --width "+n(geometry.in_width)+
+           " --kernel "+n(geometry.kernel)+" --stride "+n(geometry.stride)+" --padding "+n(geometry.padding)+
+           " --in-stride "+n(row_stride)+" --cin "+n(cin)+" --cout "+n(cout)+" --advance "+n(group_advance)+
+           " --bands "+bands();
+  }
 
   // This is a geometry/capacity guard only. The caller must additionally
   // prove that it owns a current resident version of this raster.
