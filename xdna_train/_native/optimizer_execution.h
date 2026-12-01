@@ -204,6 +204,8 @@ struct FlatRequest {
   // coefficient field (catalogue coefficient_fields). The field shape is
   // the consumer's, known only when it registers its objects.
   std::optional<program_partition::Requirement> fields;
+  // The graph selects a producer of completed canonical BF16, not a dW job.
+  bool compact_gradient = false;
 };
 // Admission is limited to verified resident-wave bounds; other geometries
 // keep the existing full flat Adam and mapped pack routes.

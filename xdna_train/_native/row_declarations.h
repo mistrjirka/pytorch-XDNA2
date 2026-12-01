@@ -204,6 +204,15 @@ inline std::optional<WriterRows> writer_rows(const Table& table, const step_grap
   if (!declaration) return std::nullopt;
   return WriterRows{reference, declaration};
 }
+// Completed raster consumers accept a fresh output or an exact out= write.
+// A projected/sliced read or a deferred affine transform is not a raster.
+inline std::optional<WriterRows> whole_raster(const Table& table, const step_graph::Dataflow& flow,
+                                               const step_graph::Read& read) {
+  auto writer = writer_rows(table, flow, read);
+  if (!writer || !same_view(writer->declaration->view, read.view) ||
+      !std::holds_alternative<forward_row_values::Identity>(writer->declaration->value.transform)) return std::nullopt;
+  return writer;
+}
 inline std::optional<WriterRows> cast_writer_rows(const Table& table, const step_graph::Dataflow& flow,
                                                   const step_graph::Read& read) {
   auto writer=writer_rows(table,flow,read);

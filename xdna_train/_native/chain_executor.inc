@@ -1284,6 +1284,14 @@ std::optional<PublishedRowSource> capture_published_rows(const DeferredNode& nod
   const auto storage = node.outputs[output].lock();
   return capture_row_storage(storage.get());
 }
+// Geometry is declared separately; the writer reference chooses the exact
+// publication retained across the producer's execution and argument release.
+std::optional<PublishedRowSource> saved_raster(const SavedSources* store,
+                                              const std::optional<row_declarations::Reference>& reference) {
+  if (store && reference) if (const auto* saved = store->find(*reference))
+    if (const auto* rows = std::get_if<PublishedRowSource>(saved)) return *rows;
+  return std::nullopt;
+}
 // Callers validate either the exact whole view or an explicit parent/slice pair.
 bool published_rows_current(const at::Tensor& tensor,const PublishedRowSource& saved) {
   auto* allocation=xdna_allocation_of(tensor.storage().unsafeGetStorageImpl());
@@ -2736,11 +2744,13 @@ struct Exec : ExecBase {
   std::vector<std::vector<UnaryExport>> exports = per_stage<std::vector<UnaryExport>>();
   struct SeparateUnary {
     program_stream::Required<WindowStream> stream;
-    unary_fusion::Rejection reason;
   };
   // A rejected attachment becomes an NPU materialize stage over the same
   // producer rows. Its value and saved buffer remain one logical node.
   std::vector<std::optional<SeparateUnary>> unary_passes = per_stage<std::optional<SeparateUnary>>();
+  std::vector<std::optional<row_declarations::Reference>> unary_references = per_stage<std::optional<row_declarations::Reference>>();
+  std::vector<std::optional<window_inputs::RowStorage>> unary_layouts = per_stage<std::optional<window_inputs::RowStorage>>();
+  std::vector<std::optional<PublishedRowSource>> unary_inputs = per_stage<std::optional<PublishedRowSource>>();
   std::vector<std::shared_ptr<Conv3x3wPacked>> unary_buffer = per_stage<std::shared_ptr<Conv3x3wPacked>>();
   struct LayoutAttachment { size_t producer; };
   struct ConstantLayoutTile { int64_t block; };
@@ -3245,6 +3255,7 @@ struct Exec : ExecBase {
     }
   }
   void require_saved_sources(SavedSources& values, size_t consumer, size_t event) const override {
+    for (const auto& reference : unary_references) if (reference) values.require(*reference,consumer);
     for(const auto& operands:scalar_rows)
       for(const auto& scalar:operands) {
         if(!scalar)continue;
@@ -3368,6 +3379,19 @@ struct Exec : ExecBase {
     declare_previous_rows(values);
     declare_copy_sources(values);
     for (size_t k = 0; k < n_st; ++k) {
+      if (!S[k].raster_unary) continue;
+      const auto* read = provenance->read(S[k].node,0);
+      if (const auto writer = row_declarations::whole_raster(values,*provenance,*read)) {
+        const auto& layout = writer->declaration->value.rows;
+        auto& descriptor = unary_passes[k]->stream.recipe;
+        if ((layout.row_stride != 64 && layout.row_stride != 128) || layout.row_stride < cin_r[k] ||
+            !window_inputs::read_offset(layout,{g.wp,g.m_total,cin_r[k],descriptor.groups*R::kGroupOutRows,0})) continue;
+        descriptor.in_cin = layout.row_stride;
+        unary_layouts[k] = layout;
+        unary_references[k] = writer->source;
+      }
+    }
+    for (size_t k = 0; k < n_st; ++k) {
       if (!S[k].parts || !S[k].parts->fixed() || k1[k] || s2[k] || tc[k] || g.H % 2 || g.W % 2) continue;
       const auto& inputs = S[k].parts->inputs;
       merge_plans[k].resize(inputs.size());
@@ -3405,7 +3429,7 @@ struct Exec : ExecBase {
     for_row_boundaries([](auto& b){ b.version=unbound_row_stamp(); });
     auto recipe=row_recipe(*this,&Exec::scalar_rows,&Exec::layout_previous_plans,&Exec::copy_sources,
         &Exec::merge_plans,&Exec::input_projections,&Exec::normal_windows,&Exec::field_rows_sources,
-        &Exec::raw_rows_sources,&Exec::bias_layouts);
+        &Exec::raw_rows_sources,&Exec::bias_layouts,&Exec::unary_passes,&Exec::unary_layouts,&Exec::unary_references);
     std::vector<std::optional<NormalRecipe>> copies;
     for (const auto& copy:input_copy) copies.push_back(copy.recipe);
     return [recipe=std::move(recipe),copies=std::move(copies)](ExecBase& base){
@@ -4861,7 +4885,7 @@ struct Exec : ExecBase {
   // convolution's finish_node has released its tensor arguments.
   bool compact_tconv_sigmoid(size_t k) const { return compact_sigmoid[k]; }
   bool declares_whole_out_rows(size_t k) const {
-    return compact_tconv_sigmoid(k) || S[k].handler->prepare_inputs==&Exec::prepare_sum_inputs;
+    return S[k].raster_unary || compact_tconv_sigmoid(k) || S[k].handler->prepare_inputs==&Exec::prepare_sum_inputs;
   }
   bool declare_compact_tconv_sigmoid(size_t k) {
     const int p=S[k].src;
@@ -4899,7 +4923,7 @@ struct Exec : ExecBase {
       for (size_t output = 0; output < size_t(unary_exports(k).count); ++output)
         outputs.push_back(unary_record({k, output}));
       window_exports::write_packet(reinterpret_cast<uint32_t*>(p), unary_passes[k]->stream.recipe,
-                                   {g.wp, g.H, g.m_total}, uint32_t(cout_r[size_t(S[k].src)]), outputs);
+                                   {g.wp, g.H, g.m_total}, uint32_t(S[k].raster_unary ? cin_r[k] : cout_r[size_t(S[k].src)]), outputs);
     });
     packet.finish();
     bbuf[k].push_back(packet.bb);
@@ -4914,9 +4938,17 @@ struct Exec : ExecBase {
       return;
     }
     if (!unary_passes[k]) return;
-    const size_t producer = size_t(S[k].src);
     auto& target = targets[sk[k].at(0)];
-    target[0] = {g.block(out[producer], cout[producer], 0)};
+    if (S[k].raster_unary) {
+      const auto& input = *unary_inputs[k];
+      const auto rows = unary_passes[k]->stream.recipe.groups * R::kGroupOutRows;
+      const auto source = g.npu_rows(input.rows,cin_r[k],rows);
+      TORCH_CHECK(source,"unary export source no longer fits its raster");
+      target[0] = {*source};
+    } else {
+      const size_t producer = size_t(S[k].src);
+      target[0] = {g.block(out[producer], cout[producer], 0)};
+    }
     target[1] = {{bbuf[k].at(0)->bo, 0}};
     // Bound: one export tile per unary output (op count, not size).
     for (size_t output = 0; output < size_t(unary_exports(k).count); ++output)
@@ -5425,6 +5457,9 @@ struct Exec : ExecBase {
     if (!x0) { x0 = add_shape(k); k0 = k; }
   }
   void declare_same_channels(size_t k) { cout_r[k] = cin_r[k]; }
+  void declare_unary_geometry(size_t k) {
+    if (S[k].raster_unary && !x0) { x0 = stage_shape(k); k0 = k; }
+  }
   void declare_unary_channels(size_t k) {
     cout_r[k] = node(k).op.schema().name() == "aten::sum" ? 1 : cin_r[k];
   }
@@ -5648,6 +5683,14 @@ struct Exec : ExecBase {
     return x.storage_offset() / (x.size(2) * x.size(3));
   }
   bool declare_unary_relations(size_t k) {
+    if (S[k].raster_unary) {
+      cout[k] = 128;
+      const window_stream::Materialize recipe{g.conv_groups(cout[k]),g.wp,(cin_r[k]+63)/64,unary_exports(k)};
+      const auto& catalogue = program_stream::catalogue();
+      unary_passes[k] = SeparateUnary{{window_stream::describe(recipe,{128,1}),
+                                      catalogue.select("conv3x3w",window_stream::selectors(recipe)).needs}};
+      return true;
+    }
     const int p = S[k].src;
     const std::string kind = p >= 0 && size_t(p) < k ? S[size_t(p)].handler->kind : "";
     if (kind != "conv" && kind != "add") return skip("a unary stage without its conv or sum");
@@ -5742,7 +5785,7 @@ struct Exec : ExecBase {
         stream.in_cin = cout[producer];
         stream.mat = true;
         unary_exports(k).apply(stream, 0);
-        unary_passes[k] = SeparateUnary{{stream, catalogue.select("conv3x3w", stream.selectors()).needs}, detached.reason};
+        unary_passes[k] = SeparateUnary{{stream, catalogue.select("conv3x3w", stream.selectors()).needs}};
         cout[k] = 128;
         if (lazy_debug()) std::visit([&](const auto& reason) {
           using R = std::decay_t<decltype(reason)>;
@@ -6542,12 +6585,27 @@ struct Exec : ExecBase {
   }
 
   bool prepare_unary_inputs(size_t k) {
+    if (S[k].raster_unary) {
+      const auto* read = provenance->read(S[k].node,0);
+      const auto* tensor = tensor_arg(node(k),0);
+      if (!unary_layouts[k] || producer_fell_back(*read) || !tensor || tensor->is_neg() || tensor->is_conj() ||
+          !tensor_view_matches(*tensor,read->view)) return skip_stage(k,"unary needs a declared resident raster");
+      auto source = saved_raster(saved_sources,unary_references[k]);
+      const auto layout = source ? describe_row_storage(source->rows) : std::nullopt;
+      if (!layout || !row_copy::same(*layout,*unary_layouts[k]) ||
+          !row_declarations::same_view(source->view,read->view) || !published_rows_current(*tensor,*source))
+        return skip_stage(k,"unary raster is not the selected version");
+      unary_inputs[k] = std::move(source);
+      return true;
+    }
     const size_t c = size_t(S[k].src);
     // Statistics and cat parts have no export tile (window_exports::tile_shape).
     if (stats[c] || !parts[c].empty()) return skip("a unary export of a conv with statistics or cat inputs");
     return true;
   }
   void results_unary(size_t k) {
+    if (S[k].raster_unary)
+      TORCH_CHECK(published_rows_current(*tensor_arg(node(k),0),*unary_inputs[k]),"unary raster changed during submission");
     const bool reduced = node(k).op.schema().name() == "aten::sum";
     auto rows = g.rows_tensor(out[k], cout_r[k], cout[k], reduced);
     // The export renderer writes zero to every lane outside its channel range
@@ -7707,7 +7765,7 @@ const std::map<std::string, Handler>& handlers() {
                       &Exec::prepare_layout_inputs, &Exec::bind_layout, 1, std::nullopt,
                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                       &Exec::declare_layout_program_stages}},
-    {"window.unary", {"unary", &Exec::no_stage_work, &Exec::stage_shape, &Exec::declare_unary_channels,
+    {"window.unary", {"unary", &Exec::declare_unary_geometry, &Exec::stage_shape, &Exec::declare_unary_channels,
                       &Exec::streams_unary, &Exec::host_unary, &Exec::results_unary,
                       &Exec::declare_unary_output, &Exec::allocate_unary,
                       &Exec::prepare_unary_inputs, &Exec::bind_unary, 0, std::nullopt,
@@ -8345,8 +8403,25 @@ struct Exec : ExecBase {
       if (std::holds_alternative<backward_results::NoNode>(S[k].results.publication)) continue;
       const auto view = output_view(S[k].node, 0);
       const auto& output = output_plans[k];
-      if (view) values.declare({S[k].node, 0}, {*view,
-          {S[k].node, output.rows, output.blocks, forward_row_values::Identity{}}});
+      const auto event = size_t(S[k].node);
+      if (std::holds_alternative<backward_results::OutRows>(S[k].results.publication)) {
+        const auto& meta = order.at(event)->out_meta;
+        if (meta.size() != 1 || meta[0].alias_arg < 0) continue;
+        const auto argument = size_t(meta[0].alias_arg);
+        const auto target = output_view(event, 0, argument);
+        if (!target || target->offset || !step_graph::contiguous(*target) ||
+            target->sizes != std::vector<int64_t>{g.B,cw_r[k],g.H,g.W}) continue;
+        for (const auto& write : provenance->writes.at(event)) {
+          const auto* alias = std::get_if<step_graph::AliasedOutput>(&write.origin);
+          if (alias && alias->index == 0 && alias->argument.index == argument && alias->argument.elements.empty() &&
+              row_declarations::same_view(*target,write.view)) {
+            values.declare_written(*provenance,event,{write.view,
+                {event,output.rows,output.blocks,forward_row_values::Identity{}}});
+            break;
+          }
+        }
+      } else if (view) values.declare({event, 0}, {*view,
+          {event, output.rows, output.blocks, forward_row_values::Identity{}}});
     }
   }
 
@@ -10879,6 +10954,7 @@ ForwardChain forward_chain(const Plan& p, const Submission& sub) {
     cs.pixel_unfold = st.pixel_unfold;
     cs.pixel_matrix = st.pixel_matrix;
     cs.unary_outputs = st.unary_outputs;
+    cs.raster_unary = st.raster_unary;
     cs.subtract = st.subtract;
     cs.scalar = st.scalar;
     cs.scalar_tensor = st.scalar_tensor;

@@ -121,6 +121,18 @@ int main() {
   assert(!row_input_projection::project_input_rows(missing,flow,*flow.read(1,0),1,c));
   missing.declare({0,0},rows(parent));
   assert(!row_input_projection::project_input_rows(missing,flow,*flow.read(1,0),0,c));
+
+  // A finished out= writer has a Written key, not a fresh output role.
+  step_graph::Graph alias_graph(3);
+  alias_graph[0].args={tensor(parent)};alias_graph[0].out={std::nullopt};alias_graph[0].out_alias={0};
+  alias_graph[1].args={tensor(parent)};alias_graph[2].args={tensor(part)};
+  const auto alias_flow=step_graph::trace(alias_graph);
+  row_declarations::Table writes;
+  assert(!row_declarations::whole_raster(writes,alias_flow,*alias_flow.read(1,0)));
+  writes.declare_written(alias_flow,0,rows(parent));
+  const auto raster=row_declarations::whole_raster(writes,alias_flow,*alias_flow.read(1,0));
+  assert(raster && std::get<row_declarations::Written>(raster->source).sid==parent.sid);
+  assert(!row_declarations::whole_raster(writes,alias_flow,*alias_flow.read(2,0)));
 }
 '''.replace('SETUP', catalogue_setup(catalogue()))
         with tempfile.TemporaryDirectory() as folder:

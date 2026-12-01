@@ -214,6 +214,7 @@ struct Stage {
   std::optional<window_stream::UnfoldPixels> pixel_unfold;
   std::optional<pixel_linear::Matrix> pixel_matrix;
   unary_parameters::Outputs unary_outputs = unary_parameters::Outputs::Value;
+  bool raster_unary = false;
   int64_t combine = 0;
   bool subtract = false;  // Add: a - b, source 1's prologue negated (exact: -b, then one rounding)
   // Add: x op c with a constant c (a scalar, a 0-dim tensor or one value per
@@ -1586,6 +1587,12 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     if (k < 0) return low.label + ": " + (low.why_place.empty() ? "input in another submission" : low.why_place);
     return "";
   };
+  const auto spatial_raster_input = [&](size_t reader,size_t argument) {
+    const auto* read = dataflow.read(reader,argument);
+    if (!read || !read->producer || !p.spatial_convolutions.count(*read->producer)) return false;
+    const auto* output = dataflow.output_write(*read);
+    return output && dataflow.output(*read) == 0 && row_declarations::same_view(output->view,read->view);
+  };
   auto projected_input = [&](size_t reader,size_t argument,bool include_prefix=false) -> std::optional<row_input_projection::Declaration> {
     const auto* tensor=T(g[reader],argument);
     const auto* read=dataflow.read(reader,argument);
@@ -2507,6 +2514,12 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         why = "channel sum: needs channel axis, keepdim and input dtype";
       } else if (!x || x->dtype != "BFloat16" || st.c0 < 0) {
         why = "unary: input not a bf16 channel range";
+      } else if (spatial_raster_input(size_t(i),0) && grid_ok(x) && single_block(x->sizes[1])) {
+        st.src = -1;
+        st.raster_unary = true;
+        if (!bounded) why = "unary: clamp without bounds";
+        else if (place(st,low->executor,grid_of(*x),{},low->needs) < 0)
+          why = "unary: raster dependency is not ready";
       } else if (!compact_sigmoid && (!conv || (conv->kind == Kind::Add ? x->sizes.size() != 4 || x->sizes[1] > 64
                            : conv->kind != Kind::Conv || conv->im2col || conv->tconv || stride2(cn) ||
                              (T(cn, 1)->sizes[2] != 3 && T(cn, 1)->sizes[2] != 1)))) {
@@ -2538,7 +2551,8 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             return size_t(declaration.node)==*input->producer;
           });
       if (n.op.rfind("aten::leaky_relu", 0) == 0 && num(n.args[1]) > 1.0) why = "act: slope > 1";
-      else if((demanded_writers.count(size_t(i)) || deferred_input) && grid_ok(T(n,0)) && activation_slope_exact(n)) {
+      else if((demanded_writers.count(size_t(i)) || deferred_input || spatial_raster_input(size_t(i),0)) &&
+              grid_ok(T(n,0)) && activation_slope_exact(n)) {
         // Reuse the existing copy engine at the activation's original event.
         // Every consumer reads real completed rows, including another
         // activation: each original BF16 rounding remains a separate pass.
@@ -3377,7 +3391,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
               at(0).t.sizes[1], at(0).t.sizes[0], adam_engine::stride2_tap_counts()), program_stream::catalogue()),
               dataflow, size_t(i), {0, {k}}, {2, {k}}, {3, {k}}));
         }
-        bool flat_source = true;
+        bool flat_source = true, spatial_gradient = false;
         if (const auto* dw = std::get_if<optimizer_execution::DwGradient>(&source)) {
           dws.push_back(int(dw->producer));
           flat_source = false;
@@ -3385,6 +3399,9 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             const auto& sizes = at(0).t.sizes;
             if (const auto shape=parameter_pack::original_shape(sizes.size(),[&](size_t d){return sizes[d];})) {
               const dw_stream::Shape weight{shape->cout,shape->cin,shape->kernel,shape->kernel};
+              const auto spatial = p.spatial_weight_gradients.find(dw->producer);
+              spatial_gradient = spatial != p.spatial_weight_gradients.end() && spatial->second == weight;
+              flat_source = spatial_gradient;
               for (const auto& declared : p.dw_declarations)
                 if (declared.node == int(dw->producer) && dw_execution::flat_output(declared.recipe, weight))
                   flat_source = true;
@@ -3397,6 +3414,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
             at(2).kind == Value::Tensor_ && at(3).kind == Value::Tensor_ &&
             optimizer_flat_ok(at(0).t, at(1).t, at(2).t, at(3).t)) {
           flat.push_back(optimizer_execution::flat_request(k, dataflow, size_t(i), {0, {k}}, {2, {k}}, {3, {k}}));
+          flat.back().compact_gradient = spatial_gradient;
           // A stage of this graph reads the parameter as a coefficient field:
           // the step can write it there. Without that reader no field exists
           // and the packing engine is not declared for it.
@@ -3460,7 +3478,7 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
       // A supported elementwise stage may open at a boundary input. Keeping
       // it on the host would force preprocessing and its next NPU consumer
       // through another host pass. Readiness still comes from exact reads.
-      const bool product = kd == Kind::Add;
+      const bool product = kd == Kind::Add || st.raster_unary;
       // A max pool is NPU work too (its max-mode streams), even when only the
       // host reads its result (vgg's last pool before the adaptive average).
       const bool pool = kd == Kind::Pool;

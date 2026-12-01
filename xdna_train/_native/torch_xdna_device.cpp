@@ -7566,11 +7566,11 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
       // A host callback is not a physical gradient format. Unknown pending
       // values keep their pre-claim compatibility path until a mover exists.
       if (std::holds_alternative<CanonicalGradient>(gradient) && gradient_in_flight(gs[i])) continue;
-      // A completed device-authoritative vector is already canonical in its
-      // allocation BO. Describe it as one pixel with contiguous channels to
-      // reuse the checked row gather, without changing the tensor or its alias.
+      // Completed device-authoritative canonical BF16 (a bias vector or a
+      // selected spatial dW) has one contiguous run of values. The one-pixel
+      // row recipe maps that run directly into the existing flat G prefix.
       if (std::holds_alternative<CanonicalGradient>(gradient) && invocation.gradient_program &&
-          gs[i].dim()==1 && gs[i].is_contiguous() && gs[i].storage_offset()==0) {
+          (gs[i].dim()==1 || request.compact_gradient) && gs[i].is_contiguous() && gs[i].storage_offset()==0) {
         auto* allocation=allocation_from_tensor(gs[i]);
         bool canonical=!allocation->pending_value.load(std::memory_order_acquire);
         {
@@ -7593,6 +7593,8 @@ bool run_fused(const c10::OperatorHandle& op, torch::jit::Stack* stack,
                   row_gradient_layout::Source{{1,gs[i].numel(),1,1},rows}}};
         }
       }
+      TORCH_CHECK(!request.compact_gradient || std::holds_alternative<CanonicalDeviceGradient>(gradient),
+                  "spatial dW did not publish a completed canonical BF16 gradient for flat Adam");
       std::optional<parameter_layout::Demand> packing;
       if(request.packing && invocation.parameter_pack_program) {
         const auto& shape=request.packing->recipe;
@@ -12715,6 +12717,7 @@ struct ChainStage {
   std::optional<window_stream::UnfoldPixels> pixel_unfold;
   std::optional<pixel_linear::Matrix> pixel_matrix;
   unary_parameters::Outputs unary_outputs = unary_parameters::Outputs::Value;
+  bool raster_unary = false;
   bool subtract = false;    // Add: a - b (step_plan::Stage::subtract)
   std::string scalar;       // Add: x op constant (step_plan::Stage::scalar)
   int scalar_tensor = 0;    // Add: the tensor's argument (step_plan::Stage::scalar_tensor)

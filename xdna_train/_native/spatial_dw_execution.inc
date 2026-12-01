@@ -11,6 +11,7 @@ struct Exec final : ExecBase {
   std::array<step_graph::Read,2> reads;
   std::unordered_map<size_t,LazyResult>& lazy;
   std::array<std::optional<window_inputs::RowStorage>,2> layouts;
+  std::array<std::optional<row_declarations::Reference>,2> references;
   std::array<std::optional<PublishedRowSource>,2> sources;
   std::array<size_t,2> offsets{};
   at::Tensor result;
@@ -22,16 +23,15 @@ struct Exec final : ExecBase {
   bool prepare_metadata() override{return true;}
   void declare_values(row_declarations::Table&) const override {}
   void require_saved_sources(SavedSources& store,size_t consumer,size_t) const override {
-    for(const auto& read:reads)if(read.producer)if(auto index=provenance->output(read))
-      store.require(row_declarations::Output{*read.producer,*index},consumer);
+    for(const auto& reference:references)if(reference)store.require(*reference,consumer);
   }
-  RowRecipe snapshot_row_recipe()override{return row_recipe(*this,&Exec::layouts);}
+  RowRecipe snapshot_row_recipe()override{return row_recipe(*this,&Exec::layouts,&Exec::references);}
   void plan_row_handoffs(const row_declarations::Table& table) override {
     for(size_t i=0;i<reads.size();++i) {
       const auto& read=reads[i];
-      if(const auto* declared=row_declarations::primary_rows(table,*provenance,read)) {
-        if(row_declarations::same_view(declared->view,read.view) &&
-           std::holds_alternative<forward_row_values::Identity>(declared->value.transform))layouts[i]=declared->value.rows;
+      if(const auto writer=row_declarations::whole_raster(table,*provenance,read)) {
+        layouts[i]=writer->declaration->value.rows;
+        references[i]=writer->source;
       } else if(!read.producer) {
         if(const auto* t=chain_match::tensor_arg(*order.at(node),operands[i]))
           if(auto rows=capture_row_storage(t->storage().unsafeGetStorageImpl()))
@@ -56,9 +56,7 @@ struct Exec final : ExecBase {
       const auto* t=chain_match::tensor_arg(*order.at(node),operands[i]);
       if(!t || order.at(node)->done)return false;
       const auto& read=reads[i];
-      if(read.producer && saved_sources)if(auto idx=provenance->output(read))
-        if(const auto* saved=saved_sources->find(row_declarations::Output{*read.producer,*idx}))
-          if(const auto* rows=std::get_if<PublishedRowSource>(saved))sources[i]=*rows;
+      sources[i]=saved_raster(saved_sources,references[i]);
       if(!sources[i])sources[i]=capture_row_storage(t->storage().unsafeGetStorageImpl());
       const auto actual=sources[i]?describe_row_storage(sources[i]->rows):std::nullopt;
       TORCH_CHECK(actual && row_copy::same(*actual,*layouts[i]) && source_current(i),

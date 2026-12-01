@@ -13,6 +13,7 @@ struct Exec final : ExecBase {
   int64_t cin,cout;
   window_inputs::OutputBuffer output;
   std::optional<window_inputs::RowStorage> source_layout;
+  std::optional<row_declarations::Reference> source_reference;
   std::optional<spatial_window::Plan> recipe;
   std::optional<PublishedRowSource> source;
   std::optional<size_t> source_offset;
@@ -66,15 +67,13 @@ struct Exec final : ExecBase {
       table.declare({node,0},{*view,{node,output.rows,output.blocks,forward_row_values::Identity{}}});
   }
   void require_saved_sources(SavedSources& store,size_t consumer,size_t) const override {
-    if(read.producer) if(auto index=provenance->output(read))
-      store.require(row_declarations::Output{*read.producer,*index},consumer);
+    if(source_reference)store.require(*source_reference,consumer);
   }
-  RowRecipe snapshot_row_recipe() override { return row_recipe(*this,&Exec::source_layout,&Exec::recipe); }
+  RowRecipe snapshot_row_recipe() override { return row_recipe(*this,&Exec::source_layout,&Exec::source_reference,&Exec::recipe); }
   void plan_row_handoffs(const row_declarations::Table& table) override {
-    if(const auto* declared=row_declarations::primary_rows(table,*provenance,read)) {
-      if(row_declarations::same_view(declared->view,read.view) &&
-         std::holds_alternative<forward_row_values::Identity>(declared->value.transform))
-        source_layout=declared->value.rows;
+    if(const auto writer=row_declarations::whole_raster(table,*provenance,read)) {
+      source_layout=writer->declaration->value.rows;
+      source_reference=writer->source;
     } else if(!read.producer) {
       if(const auto* t=chain_match::tensor_arg(*order.at(node),0))
         if(auto rows=capture_row_storage(t->storage().unsafeGetStorageImpl()))
@@ -100,9 +99,7 @@ struct Exec final : ExecBase {
   bool prepare_data() {
     const auto* t=chain_match::tensor_arg(*order.at(node),0);
     if(!recipe || !t || order.at(node)->done)return false;
-    if(read.producer && saved_sources)if(auto index=provenance->output(read))
-      if(const auto* saved=saved_sources->find(row_declarations::Output{*read.producer,*index}))
-        if(const auto* rows=std::get_if<PublishedRowSource>(saved))source=*rows;
+    source=saved_raster(saved_sources,source_reference);
     if(!source)source=capture_row_storage(t->storage().unsafeGetStorageImpl());
     const auto actual=source?describe_row_storage(source->rows):std::nullopt;
     // The spatial map masks every halo lane before loading it. Only a

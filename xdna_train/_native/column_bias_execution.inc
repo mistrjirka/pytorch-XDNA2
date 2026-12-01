@@ -9,6 +9,7 @@ struct Exec final : ExecBase {
   size_t node;
   step_graph::Read read;
   std::optional<window_inputs::RowStorage> layout;
+  std::optional<row_declarations::Reference> reference;
   std::optional<float_loss_plan::Bf16ColumnSumStream> recipe;
   std::optional<PublishedRowSource> source;
   at::Tensor result, compact_source;
@@ -30,13 +31,13 @@ struct Exec final : ExecBase {
   bool prepare_metadata() override { return true; }
   void declare_values(row_declarations::Table&) const override {}
   void require_saved_sources(SavedSources& store, size_t consumer, size_t) const override {
-    if (read.producer) if (auto output = provenance->output(read))
-      store.require(row_declarations::Output{*read.producer, *output}, consumer);
+    if (reference) store.require(*reference,consumer);
   }
-  RowRecipe snapshot_row_recipe() override { return row_recipe(*this, &Exec::layout, &Exec::recipe); }
+  RowRecipe snapshot_row_recipe() override { return row_recipe(*this, &Exec::layout, &Exec::reference, &Exec::recipe); }
   void plan_row_handoffs(const row_declarations::Table& table) override {
-    if (const auto* declared = row_declarations::primary_rows(table, *provenance, read)) {
-      if (row_declarations::same_view(declared->view, read.view)) layout = declared->value.rows;
+    if (const auto writer = row_declarations::whole_raster(table,*provenance,read)) {
+      layout = writer->declaration->value.rows;
+      reference = writer->source;
     } else if (!read.producer) {
       if (const auto* t = chain_match::tensor_arg(*order.at(node), 0))
         if (auto ready = capture_row_storage(t->storage().unsafeGetStorageImpl()))
@@ -57,9 +58,7 @@ struct Exec final : ExecBase {
     if (!recipe || order.at(node)->done) return false;
     const auto* t = chain_match::tensor_arg(*order.at(node), 0);
     if (!t || !tensor_view_matches(*t, read.view) || t->is_neg() || t->is_conj()) return false;
-    if (read.producer && saved_sources) if (auto index = provenance->output(read))
-      if (const auto* saved = saved_sources->find(row_declarations::Output{*read.producer, *index}))
-        if (const auto* rows = std::get_if<PublishedRowSource>(saved)) source = *rows;
+    source = saved_raster(saved_sources,reference);
     if (ordered_dw && recipe->compact()) {
       const auto phase = phase_rows_of(*t);
       if (phase && phase->dw_compact) {
