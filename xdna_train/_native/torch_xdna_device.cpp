@@ -75,6 +75,7 @@
 #include "program_stream.h"
 #include "window_stream.h"
 #include "window_inputs.h"
+#include "spatial_window.h"
 #include "output_storage.h"
 #include "row_padding.h"
 #include "execution_pipeline.h"
@@ -1363,12 +1364,25 @@ void sync_value_sources(const XdnaVirtualValue& value) {
 
 void materialize_virtual(c10::StorageImpl* storage, XdnaAllocation* allocation, bool retain_rows);
 
+// Device-to-device row binding uses the existing guard without calling
+// this helper. Only host consumers pay the readback after the output fence.
+const uint16_t* host_rows_base(const XdnaConvRows& rows) {
+  if(rows.npu && rows.npu->host_readback_pending.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> guard(rows.npu->subs_mutex);
+    if(rows.npu->host_readback_pending.load(std::memory_order_relaxed)) {
+      TORCH_CHECK(shim_bo_sync_from_device(rows.npu->bo)==0,"row observer readback failed: ",shim_last_error());
+      rows.npu->host_readback_pending=false;
+    }
+  }
+  return rows.base;
+}
+
 // dst (contiguous NCHW of `sizes`) = the tensor kept in `rows`.
 void unpack_rows_into(const XdnaConvRows& rows, uint16_t* dst, at::IntArrayRef sizes) {
   const int64_t C = sizes[1];
   for (int64_t nb = 0; nb * 128 < C; ++nb) {
     xdna_conv3x3w_unpack_output_strips_range_stats_bf16(
-        rows.base + nb * rows.block_stride, dst, int(sizes[0]), int(sizes[2]), int(sizes[3]),
+        host_rows_base(rows) + nb * rows.block_stride, dst, int(sizes[0]), int(sizes[2]), int(sizes[3]),
         int(rows.strips), int(rows.strip_out), int(std::min<int64_t>(128, C - nb * 128)), int(C),
         int(nb * 128), 0, int(rows.rows), nullptr, nullptr, long(rows.row_stride));
   }
@@ -1448,7 +1462,7 @@ PackedSegments pack_segments(const std::vector<XdnaLazySegment>& segments) {
                        nullptr, 0, 0, 0, 0, 0, seg.dy, seg.dx};
     if (normalized.defined()) out.sources.push_back(std::move(normalized));
     else if (auto rows = rows_of(seg.source)) {
-      ps.rows = rows->base;
+      ps.rows = host_rows_base(*rows);
       ps.block_stride = long(rows->block_stride);
       ps.row_stride = long(rows->row_stride);
       ps.rows_s = int(rows->strips);
@@ -1516,7 +1530,7 @@ void write_virtual_into(const XdnaVirtualValue& value, uint16_t* dst, at::IntArr
     // The unpack the conv skipped.
     for (int64_t nb = 0; nb * 128 < sizes[1]; ++nb) {
       xdna_conv3x3w_unpack_output_strips_range_stats_bf16(
-          rows->base + nb * rows->block_stride, dst, int(B), int(sizes[2]), int(sizes[3]), int(rows->strips),
+          host_rows_base(*rows) + nb * rows->block_stride, dst, int(B), int(sizes[2]), int(sizes[3]), int(rows->strips),
           int(rows->strip_out), int(std::min<int64_t>(128, sizes[1] - nb * 128)), int(C_total),
           int(c_off + nb * 128), 0, int(rows->rows), nullptr, nullptr, long(rows->row_stride));
     }
@@ -1533,7 +1547,7 @@ void write_virtual_into(const XdnaVirtualValue& value, uint16_t* dst, at::IntArr
     if (rows) {
       for (int64_t nb = 0; nb * 128 < n; ++nb) {
         xdna_conv3x3w_unpack_output_strips_range_stats_bf16(
-            rows->base + nb * rows->block_stride, dst, int(B), int(sizes[2]), int(sizes[3]),
+            host_rows_base(*rows) + nb * rows->block_stride, dst, int(B), int(sizes[2]), int(sizes[3]),
             int(rows->strips), int(rows->strip_out), int(std::min<int64_t>(128, n - nb * 128)), int(C_total),
             int(c0 + nb * 128), 0, int(rows->rows), nullptr, nullptr, long(rows->row_stride));
       }
@@ -3329,8 +3343,9 @@ std::shared_ptr<Conv3x3wPacked> acquire_packed(size_t bytes) {
   return acquire_packed_fresh(bytes);
 }
 std::shared_ptr<Conv3x3wPacked> acquire_npu_out(size_t bytes) {
-  if (g_replay) return g_replay->take(true, bytes, [&] { return acquire_npu_out_fresh(bytes); });
-  return acquire_npu_out_fresh(bytes);
+  auto out=g_replay ? g_replay->take(true,bytes,[&]{return acquire_npu_out_fresh(bytes);}) : acquire_npu_out_fresh(bytes);
+  out->host_readback_pending=false; // new ownership, before a new producer publishes it
+  return out;
 }
 
 std::shared_ptr<Conv3x3wPacked> acquire_packed_fresh(size_t bytes) {
@@ -12741,6 +12756,7 @@ ChainDryRun& chain_dry_run() {
 #include "norm_execution.inc"
 #include "composite_execution.inc"
 #include "tiled_pool_execution.inc"
+#include "spatial_window_execution.inc"
 #include "max_pool_stripe_execution.inc"
 #include "tiled_pool_backward_execution.inc"
 #include "adaptive_pool_execution.inc"
@@ -13519,6 +13535,7 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
   flat_composite::Operations composite_operations;
   std::map<size_t,max_pool_plan::Operation> stripe_pools;
   std::map<size_t,step_graph::Read> tiled_pools;
+  std::map<size_t,spatial_window::Geometry> spatial_convolutions, spatial_backwards;
   std::map<size_t,std::array<step_graph::Read,3>> tiled_pool_backwards;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_pools;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_float_pools;
@@ -13603,6 +13620,8 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       scalar_norms=plan.scalar_norms;
       composite_operations=plan.composite_operations;
       tiled_pools=plan.tiled_pools;
+      spatial_convolutions=plan.spatial_convolutions;
+      spatial_backwards=plan.spatial_backwards;
       tiled_pool_backwards=plan.tiled_pool_backwards;
       stripe_pools=plan.stripe_pools;
       adaptive_pools=plan.adaptive_pools;
@@ -13733,6 +13752,10 @@ void run_deferred_all(const std::vector<std::shared_ptr<DeferredNode>>& roots) {
       prepared.emplace(node,max_pool_stripe_exec::prepare(node,pool,order,provenance));
     for(const auto& [node,read]:tiled_pools)
       prepared.emplace(node,tiled_pool_exec::prepare(node,read,order,provenance));
+    for(const auto& [node,shape]:spatial_convolutions)
+      prepared.emplace(node,spatial_window_exec::prepare(node,shape,order,provenance));
+    for(const auto& [node,shape]:spatial_backwards)
+      prepared.emplace(node,spatial_window_exec::prepare(node,shape,order,provenance,&lazy));
     for(const auto& [node,reads]:tiled_pool_backwards)
       prepared.emplace(node,tiled_pool_backward_exec::prepare(node,reads,
           reads[2].producer && tiled_pools.count(*reads[2].producer),order,provenance));

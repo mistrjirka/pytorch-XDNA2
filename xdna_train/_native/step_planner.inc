@@ -325,6 +325,7 @@ struct Plan {
   flat_composite::Operations composite_operations;
   std::map<size_t,max_pool_plan::Operation> stripe_pools;
   std::map<size_t,step_graph::Read> tiled_pools;
+  std::map<size_t,spatial_window::Geometry> spatial_convolutions, spatial_backwards;
   std::map<size_t,std::array<step_graph::Read,3>> tiled_pool_backwards;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_pools;
   std::map<size_t,adaptive_pool::SweepPlan> adaptive_float_pools;
@@ -589,6 +590,26 @@ std::string conv_reason(const Node& n) {
   if (tconv_node(n)) return "";
   auto why = native_conv_reason(n);
   return why.empty() || im2col_node(n) ? "" : why;
+}
+std::optional<spatial_window::Geometry> spatial_convolution(const Node& n,bool reverse) {
+  const auto* x=T(n,0);const auto* w=T(n,reverse?2:1);
+  if(n.args.size()<9 || !whole(x) || !whole(w) || x->sizes[1]!=w->sizes[reverse?0:1] ||
+     x->sizes[1]>64 || w->sizes[reverse?1:0]>128 || !ints_are(n.args[5],1) || num(n.args[6])!=0 || num(n.args[8])!=1)
+    return std::nullopt;
+  if(reverse ? n.args.size()<10 || n.args[9].kind!=Value::Bools || n.args[9].bools.size()!=3 || !n.args[9].bools[0]
+             : n.args[2].kind!=Value::None) return std::nullopt;
+  const auto k=w->sizes[2];
+  if(k<1 || k>4 || w->sizes[3]!=k || n.args[3].ints.size()!=2 || n.args[4].ints.size()!=2)
+    return std::nullopt;
+  const auto s=n.args[3].ints[0],p=n.args[4].ints[0];
+  if(s<1 || (reverse && s!=1) || !ints_are(n.args[3],s) || p<0 || p>=k || !ints_are(n.args[4],p))return std::nullopt;
+  spatial_window::Geometry shape{x->sizes[0],x->sizes[2],x->sizes[3],k,s,reverse?k-1-p:p};
+  const auto recipe=spatial_window::make(shape,64,1<<20);
+  if(!recipe || n.out.empty() || !n.out[0] || !whole(&*n.out[0])) return std::nullopt;
+  const auto& out=n.out[0]->sizes;
+  if(out[0]!=shape.batch || out[1]!=w->sizes[reverse?1:0] || out[2]!=recipe->out_height || out[3]!=recipe->out_width)
+    return std::nullopt;
+  return shape;
 }
 bool stride2(const Node& n) { return n.args.size() > 3 && ints_are(n.args[3], 2); }
 // A 4x4 stride-2 pad-1 transposed conv backward whose dX the chain computes
@@ -2098,6 +2119,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
     if ((check == "convolution" || check == "max_pool") && !output_recorded) {
       why = check == "convolution" ? "conv: output unused (not recorded)" : "pool: output unused (not recorded)";
     } else if (check == "convolution") {
+      if (const auto* read=dataflow.read(size_t(i),0); read && read->producer &&
+          !native_conv_reason(n).empty()) {
+        if(auto spatial=spatial_convolution(n,false)) {
+          p.spatial_convolutions.emplace(size_t(i),*spatial);
+          p.placement[size_t(i)]="completed direct spatial window";
+          continue;
+        }
+      }
       why = conv_reason(n);
       if (why.empty()) {
         st.kind = Kind::Conv;
@@ -3185,6 +3214,14 @@ Plan plan_pass(const Graph& g, const std::unordered_set<int>& banned, const step
         why = no_engine(n);
       }
     } else if (check == "convolution_backward") {
+      if(const auto* read=dataflow.read(size_t(i),0); read && read->producer &&
+         !conv_bwd_ok(n) && !conv_bwd_s2_ok(n) && !tconv_bwd_ok(n)) {
+        if(auto spatial=spatial_convolution(n,true)) {
+          p.spatial_backwards.emplace(size_t(i),*spatial);
+          p.placement[size_t(i)]="completed direct spatial window dX";
+          continue;
+        }
+      }
       // Fused ones get "dX in #k" below; the rest run per op (NPU or CPU).
       why = conv_bwd_ok(n) || conv_bwd_s2_ok(n) ? "conv backward: dX not part of a submission"
                                                  : "conv backward: outside the stage set";
@@ -3570,6 +3607,8 @@ Plan plan_step(const Graph& g,const row_initialization::ReadyParents& ready_pare
       for(const auto& [node,operation]:p.composite_operations)before.push_back(node);
       for(const auto& [node,pool]:p.stripe_pools)before.push_back(node);
       for(const auto& [node,read]:p.tiled_pools)before.push_back(node);
+      for(const auto& [node,shape]:p.spatial_convolutions)before.push_back(node);
+      for(const auto& [node,shape]:p.spatial_backwards)before.push_back(node);
       for(const auto& [node,reads]:p.tiled_pool_backwards)before.push_back(node);
       for(const auto& [node,operation]:p.adaptive_pools)before.push_back(node);
       for(const auto& [node,operation]:p.adaptive_float_pools)before.push_back(node);

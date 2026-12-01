@@ -2,6 +2,7 @@
 
 #include "xrt_shim.h"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -27,6 +28,9 @@ struct Conv3x3wPacked {
   // The CPU may hold dirty lines of it (flush_for_npu_read; guarded by
   // subs_mutex).
   bool host_dirty = true;
+  // Some producers publish rows without a host crossing. The first actual
+  // host observer invalidates mapped lines after the device's output fence.
+  std::atomic<bool> host_readback_pending{false};
   // A native sub-BO keeps storage alive, but not this pool's reuse guard.
   std::shared_ptr<Conv3x3wPacked> parent;
 
