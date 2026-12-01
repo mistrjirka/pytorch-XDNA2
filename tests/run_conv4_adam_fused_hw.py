@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Flat Adam followed by resident K4 F/D publication versus the legacy chain."""
+"""Flat Adam with resident F/D publication versus the legacy chain."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -27,13 +27,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--columns', type=int, choices=(1, 8), default=1)
-    parser.add_argument('--tiny', action='store_true', help='measure the 3→32 geometry')
+    geometry = parser.add_mutually_exclusive_group()
+    geometry.add_argument('--tiny', action='store_true', help='measure the 3→32 K4 geometry')
+    geometry.add_argument('--pointwise', nargs=2, type=int, metavar=('CIN', 'COUT'))
     parser.add_argument('--prepare-only', action='store_true')
     args = parser.parse_args()
-    spec = Conv4AdamFused(3, 32, 7, reverse_bias=1) if args.tiny else Conv4AdamFused(64, 128, 3)
+    if args.pointwise:
+        spec = Conv4AdamFused(*args.pointwise, 0, kernel=1)
+    else:
+        spec = Conv4AdamFused(3, 32, 7, reverse_bias=1) if args.tiny else Conv4AdamFused(64, 128, 3)
     root = args.output / program_source_identity(ROOT / 'xdna_train/_designs')
     path = root / ENGINE
     key = f'{ENGINE}_i{spec.cin}_o{spec.cout}_c{args.columns}'
+    if args.pointwise:
+        key += '_k1'
     adam = ProgramRequest((OptimizerRequest(),))
     pack = ProgramRequest((ParameterPackRequest(),))
     baseline = path / (key + '.baseline.json')
@@ -135,7 +142,7 @@ def main():
         np.testing.assert_array_equal(new, old)
         np.testing.assert_array_equal(new[-64:], initial[-64:])
     np.testing.assert_array_equal(new_state[-32:], state[-32:])
-    print('K4 exact P/M/V and F/D, guards intact;', new_perf, 'versus', tuple(np.sum(old_perf, axis=0)), flush=True)
+    print(f'K{spec.kernel} exact P/M/V and F/D, guards intact;', new_perf, 'versus', tuple(np.sum(old_perf, axis=0)), flush=True)
 
 
 if __name__ == '__main__':

@@ -6527,15 +6527,22 @@ std::optional<ResidentFourRun> resident_four_stream(const FlatInput& input) {
   if (!input.packing) return std::nullopt;
   const auto& w = *input.tensors[0];
   const auto shape = parameter_pack::original_shape(w.dim(), [&](size_t d) { return w.size(d); });
-  if (!shape || !optimizer_execution::resident_four_shape(*shape)) return std::nullopt;
-  const auto packs = optimizer_execution::resident_four_packs(*input.packing);
+  if (!shape) return std::nullopt;
+  const bool pointwise = optimizer_execution::resident_pointwise_shape(*shape);
+  if (!pointwise && !optimizer_execution::resident_four_shape(*shape)) return std::nullopt;
+  const auto packs = pointwise ? optimizer_execution::resident_pointwise_packs(*input.packing)
+                               : optimizer_execution::resident_four_packs(*input.packing);
   if (!packs) return std::nullopt;
   const auto ci = std::to_string(shape->cin), co = std::to_string(shape->cout);
   const auto j = std::to_string(packs->forward_mode), b = std::to_string(packs->reverse_bias);
   const auto mask = std::to_string(packs->directions());
   auto key = "i"+ci+"_o"+co+"_f"+j+"_b"+b+"_d"+mask;
   auto args = "--cin "+ci+" --cout "+co+" --forward-mode "+j+" --reverse-bias "+b+" --directions "+mask;
-  if (const auto& stem = packs->stem) {
+  if (pointwise) {
+    const auto slot = std::to_string(packs->dx_slot);
+    key += "_k1_t"+slot;
+    args += " --kernel 1 --dx-slot "+slot;
+  } else if (const auto& stem = packs->stem) {
     const auto s = std::to_string(stem->stride), p = std::to_string(stem->padding);
     key += "_s"+s+"_p"+p;
     args += " --stem-stride "+s+" --stem-padding "+p;

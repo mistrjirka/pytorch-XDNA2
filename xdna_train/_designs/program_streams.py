@@ -1154,6 +1154,8 @@ def main():
         conv4_adam.add_argument('--'+field.replace('_','-'), type=int, required=True)
     for field in ('stem_stride', 'stem_padding'):
         conv4_adam.add_argument('--'+field.replace('_','-'), type=int, required=False, default=None)
+    conv4_adam.add_argument('--kernel', type=int, default=4)
+    conv4_adam.add_argument('--dx-slot', type=int, default=10)
     kinds.add_parser('copy').add_argument('--row-copy', required=True)
     compact_split = kinds.add_parser('compact_phase_split')
     for field in ('batch', 'height', 'width'):

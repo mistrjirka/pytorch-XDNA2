@@ -4,9 +4,45 @@ import unittest
 
 from conv4_adam_fused import (CHUNK, MAP_BYTES, MISSING, SLICE_BYTES, STATE_WORDS,
                               Conv4AdamFused, drain_runs)
+from flat_weight_pack import weight_pack_tiles
 
 
 class TestConv4AdamFused(unittest.TestCase):
+    def test_pointwise_projection_matches_legacy_objects(self):
+        for cin, cout, mode, directions, dslot in (
+                (32, 1, 0, 3, 10), (64, 3, 0, 3, 9), (64, 128, 1, 1, 10),
+                (128, 256, 1, 1, 10), (256, 512, 1, 1, 10), (512, 100, 0, 3, 10)):
+            with self.subTest(cin=cin, cout=cout, mode=mode, directions=directions, dslot=dslot):
+                spec = Conv4AdamFused(cin, cout, mode, directions=directions, kernel=1, dx_slot=dslot)
+                spec.controls()
+                actual = {}
+                for band in spec.bands:
+                    for part in band.slices:
+                        for row in range(4):
+                            lanes = tuple(None if at == MISSING else band.chunks[at // CHUNK] * CHUNK + at % CHUNK
+                                          for at in part.sources[row::4])
+                            key = (part.direction, part.destination + 9 * row)
+                            self.assertNotIn(key, actual)
+                            actual[key] = lanes
+                expected = {}
+                for direction, recipe in enumerate(spec.recipes):
+                    if not directions & (1 << direction):
+                        continue
+                    layout = recipe.object_layout()
+                    n, k = (cin, cout) if direction else (cout, cin)
+                    for tile in weight_pack_tiles(cin, cout, 1, bool(direction)):
+                        for record in tile.records:
+                            dest = layout.band_offset(record)
+                            for row in range(record.length // 9):
+                                ni = record.n + row
+                                def source(ki):
+                                    if ni >= n or ki >= k:
+                                        return None
+                                    return ki * cin + ni if direction else ni * cin + ki
+                                lanes = tuple(source(record.k_group * 8 + lane) for lane in range(8))
+                                expected[direction, dest + 9 * row] = lanes
+                self.assertEqual(actual, expected)
+
     def test_reference_sources_and_destinations(self):
         for cin, cout, components, chunks, mode, directions in (
                 (3, 32, 1, 2, 7, 3), (32, 64, 8, 4, 7, 3), (64, 128, 16, 8, 7, 3),

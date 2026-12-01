@@ -35,6 +35,15 @@ int main() {
   assert(!resident_four_packs(Demand{Forward{1,FourReverse{}},Dx{9,3,FourForward{true,false}}}));
   assert(!resident_four_packs(Demand{Forward{0,Columns{}}, {}}));
   assert(!resident_four_packs(Demand{}));
+  using optimizer_execution::resident_pointwise_packs;
+  using optimizer_execution::resident_pointwise_shape;
+  assert(resident_pointwise_shape({64,128,1}) && resident_pointwise_shape({512,100,1}));
+  assert(!resident_pointwise_shape({96,128,1}) && !resident_pointwise_shape({64,128,3}));
+  const auto pointwise = resident_pointwise_packs(Demand{Forward{3}, Dx{9,0}});
+  assert(pointwise && pointwise->directions()==3 && pointwise->forward_mode==3 && pointwise->dx_slot==9);
+  assert(pointwise->port_to_pack[0]==0 && pointwise->port_to_pack[1]==1);
+  assert(!resident_pointwise_packs(Demand{Forward{1,Columns{}}, {}}));
+  assert(!resident_pointwise_packs(Demand{{},Dx{10,1}}));
 }
 '''
         with tempfile.TemporaryDirectory() as folder:

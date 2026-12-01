@@ -8,6 +8,7 @@
 #include "deferred_jobs.h"
 #include "float_loss_plan.h"
 #include "step_graph.h"
+#include <bit>
 #include <memory>
 #include <map>
 #include <set>
@@ -220,6 +221,7 @@ struct ResidentFourPacks {
   int64_t forward_mode = 1;
   bool reverse_bias = false;
   std::optional<parameter_matrix::Stem> stem;
+  int64_t dx_slot = 10;
 
   unsigned directions() const {
     return unsigned(port_to_pack[0].has_value()) | (unsigned(port_to_pack[1].has_value()) << 1);
@@ -256,8 +258,37 @@ inline std::optional<ResidentFourPacks> resident_four_packs(const parameter_layo
   return result;
 }
 
+inline bool resident_pointwise_shape(const parameter_pack::Shape& shape) {
+  // Whole aligned power-of-two input rows let each eight-row dX exponent
+  // group stay inside at most four flat chunks. The output cap also bounds
+  // the immutable per-band control BO of the resident engine.
+  return shape.kernel == 1 && shape.cin >= 32 && shape.cin <= 512 &&
+      std::has_single_bit(uint64_t(shape.cin)) && shape.cout > 0 && shape.cout <= 512;
+}
+
+inline std::optional<ResidentFourPacks> resident_pointwise_packs(const parameter_layout::Demand& demand) {
+  ResidentFourPacks result;
+  if (demand.forward) {
+    const auto& f = *demand.forward;
+    if (!std::holds_alternative<parameter_matrix::Original>(f.projection) ||
+        (f.stride2 != 0 && f.stride2 != 1 && f.stride2 != 3 && f.stride2 != 5 && f.stride2 != 7))
+      return std::nullopt;
+    result.forward_mode = f.stride2;
+    result.port_to_pack[0] = 0;
+  }
+  if (demand.dx) {
+    const auto& d = *demand.dx;
+    if (!std::holds_alternative<parameter_matrix::Original>(d.projection) || d.stride2 ||
+        (d.slot != 9 && d.slot != 10)) return std::nullopt;
+    result.dx_slot = d.slot;
+    result.port_to_pack[1] = 1;
+  }
+  return result.directions() ? std::optional{result} : std::nullopt;
+}
+
 inline bool resident_four_request(const FlatRequest& request) {
-  return request.packing && resident_four_shape(request.packing->recipe);
+  return request.packing && (resident_four_shape(request.packing->recipe) ||
+                             resident_pointwise_shape(request.packing->recipe));
 }
 inline FlatRequest flat_request(size_t index, const step_graph::Dataflow& flow, size_t node,
                                 const step_graph::Argument& parameter, const step_graph::Argument& first,

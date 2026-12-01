@@ -4,7 +4,7 @@ from functools import cached_property
 from itertools import groupby
 from math import prod
 
-from flat_weight_pack import CHUNK, HEADER_WORDS, ObjectBand, STATE_WORDS
+from flat_weight_pack import CHUNK, HEADER_WORDS, ObjectBand, STATE_WORDS, pointwise_object_tiles
 from parameter_pack import ParameterPack
 
 GROUP_LANES = 8
@@ -170,6 +170,8 @@ class Conv4AdamFused:
     directions: int = 3
     stem_stride: int | None = None
     stem_padding: int | None = None
+    kernel: int = 4
+    dx_slot: int = 10
 
     def __post_init__(self):
         if self.directions not in (1, 2, 3):
@@ -178,16 +180,25 @@ class Conv4AdamFused:
             raise ValueError('a stem resident pack declares its stride and padding together')
         if self.stem_stride is not None and self.directions != 1:
             raise ValueError('a stem resident pack serves its forward consumer only')
+        if self.kernel not in (1, 4) or self.dx_slot not in (9, 10) or (self.kernel == 4 and self.dx_slot != 10):
+            raise ValueError('unsupported resident optimizer coefficient recipe')
+        if self.kernel == 1 and (self.stem_stride is not None or self.reverse_bias):
+            raise ValueError('pointwise resident pack needs ordinary K1 coefficient objects')
 
     @property
     def key(self):
         base = f'{ENGINE}_i{self.cin}_o{self.cout}_f{self.forward_mode}_b{self.reverse_bias}_d{self.directions}'
+        if self.kernel == 1:
+            return base + f'_k1_t{self.dx_slot}'
         if self.stem_stride is None:
             return base
         return base + f'_s{self.stem_stride}_p{self.stem_padding}'
 
     @cached_property
     def recipes(self):
+        if self.kernel == 1:
+            return (ParameterPack(self.cin, self.cout, 1, objects=1, count=1, stride2=self.forward_mode),
+                    ParameterPack(self.cin, self.cout, 1, transpose=1, objects=1, count=1, slot=self.dx_slot))
         if self.stem_stride is not None:
             forward = ParameterPack(self.cin, self.cout, 4, objects=1, count=1,
                                     projection='stem', stride=self.stem_stride, padding=self.stem_padding)
@@ -202,7 +213,7 @@ class Conv4AdamFused:
 
     @property
     def values(self):
-        return self.cin * self.cout * 16
+        return self.cin * self.cout * self.kernel**2
 
     @property
     def chunks(self):
@@ -222,9 +233,10 @@ class Conv4AdamFused:
         for direction, recipe in enumerate(self.recipes):
             if not self.directions & (1 << direction):
                 continue
-            taps = recipe.mapped_taps()
-            objects = recipe.mapping.objects(taps)
-            for tile in recipe.mapping.tiles(taps):
+            objects = recipe.object_layout()
+            tiles = (recipe.mapping.tiles(recipe.mapped_taps()) if recipe.mapping else
+                     pointwise_object_tiles(recipe.cin, recipe.cout, bool(recipe.transpose), objects))
+            for tile in tiles:
                 band, = tile.records
                 base = objects.band_offset(band)
                 if not isinstance(band, ObjectBand) or band.length != SLICE_BYTES * 4 or base % 4:
@@ -234,6 +246,10 @@ class Conv4AdamFused:
                 addresses = {span.target - HEADER_WORDS - GROUP_LANES * BAND_GROUPS + j: span.source + j
                              for span in tile.inputs for j in range(span.values)}
                 for first in range(0, BAND_GROUPS, SLICE_GROUPS):
+                    if self.kernel == 1:
+                        n = self.cin if recipe.transpose else self.cout
+                        if band.n + first >= ((n + 7) // 8) * 8:
+                            continue
                     src = tuple(-1 if index == MISSING else addresses[index]
                                 for lane in range(GROUP_LANES)
                                 for j in range(first, first + SLICE_GROUPS)

@@ -238,6 +238,27 @@ def gather_weight_group(source_indices, values, band):
     return GatherTile(header,gathered.inputs,(band,),gathered.indices)
 
 
+def pointwise_object_tiles(cin, cout, transpose, objects):
+    """The existing K1 object slots, expressed as whole BFP exponent groups."""
+    n, k = (cin, cout) if transpose else (cout, cin)
+    # The legacy flat tiles write a full 8-by-16 tail, but leave the
+    # other object slots untouched (including padded consumer chunks).
+    padded_k = ((k + 15) // 16) * 16
+    for (chunk, tap), slot in objects.slots.items():
+        if tap != 0:
+            raise ValueError('pointwise object layout has a noncentral coefficient')
+        for first_n in range(0, n, 16):
+            for first_k in range(0, min(64, padded_k - 64 * chunk), 8):
+                def source(row, col):
+                    if row >= n or col >= k:
+                        return None
+                    return col * cin + row if transpose else row * cin + col
+
+                indices = tuple(source(first_n + row, 64 * chunk + first_k + lane)
+                                for lane in range(8) for row in range(16))
+                yield gather_weight_group(indices, cin * cout, ObjectBand(slot, first_n, first_k // 8, 0, 144))
+
+
 def parameter_slices(first, values, target, field=0):
     """Split only at real P/M/V field boundaries, retaining alignment."""
     require_integer(field,'state field',minimum=0)
